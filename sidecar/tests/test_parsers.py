@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ks_sidecar.parsers import _run_soffice_subprocess, parse_document
+from ks_sidecar.rpc import RpcException
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+MODERN_FIXTURES: list[tuple[str, str]] = [
+    ("sample.pdf", "pdf"),
+    ("scanned.pdf", "pdf"),
+    ("sample.pptx", "pptx"),
+    ("sample.docx", "docx"),
+    ("sample.epub", "epub"),
+    ("sample.md", "md"),
+    ("sample.txt", "txt"),
+]
+
+
+def _collect_blocks(sections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for sec in sections:
+        out.extend(sec.get("blocks", []))
+        out.extend(_collect_blocks(sec.get("children", [])))
+    return out
+
+
+def _collect_titles(sections: list[dict[str, Any]]) -> list[str]:
+    titles: list[str] = []
+    for sec in sections:
+        titles.append(sec["title"])
+        titles.extend(_collect_titles(sec.get("children", [])))
+    return titles
+
+
+def _assert_doctree_schema(doctree: dict[str, Any], expected_kind: str) -> None:
+    assert isinstance(doctree["title"], str) and doctree["title"]
+    assert doctree["kind"] == expected_kind
+    assert doctree["lang"] is None or isinstance(doctree["lang"], str)
+    assert isinstance(doctree["page_count"], int) and doctree["page_count"] >= 1
+    assert isinstance(doctree["sections"], list) and len(doctree["sections"]) >= 1
+    assert isinstance(doctree["warnings"], list)
+
+    def check_section(sec: dict[str, Any]) -> None:
+        assert isinstance(sec["title"], str) and sec["title"]
+        assert isinstance(sec["level"], int) and sec["level"] >= 1
+        assert isinstance(sec["page_start"], int) and sec["page_start"] >= 1
+        assert isinstance(sec["page_end"], int) and sec["page_end"] >= sec["page_start"]
+        for blk in sec["blocks"]:
+            assert blk["type"] in ("text", "table", "image", "notes")
+            assert isinstance(blk["page"], int) and blk["page"] >= 1
+            if blk.get("bbox") is not None:
+                assert len(blk["bbox"]) == 4
+            assert blk.get("source") in (None, "native", "ocr", "vision")
+        for child in sec["children"]:
+            check_section(child)
+
+    for section in doctree["sections"]:
+        check_section(section)
+
+
+def _rpc_parse_with_progress(params: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ks_sidecar"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    progress_events: list[dict[str, Any]] = []
+    try:
+        assert proc.stdin is not None
+        assert proc.stdout is not None
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": 42, "method": "parse", "params": params}) + "\n"
+        )
+        proc.stdin.flush()
+
+        result_msg: dict[str, Any] | None = None
+        while True:
+            line = proc.stdout.readline()
+            assert line, f"sidecar exited prematurely; stderr={proc.stderr.read() if proc.stderr else ''}"
+            msg = json.loads(line)
+            if "id" not in msg and msg.get("method") == "progress":
+                progress_events.append(msg)
+                continue
+            result_msg = msg
+            break
+
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 43, "method": "shutdown"}) + "\n")
+        proc.stdin.flush()
+        proc.stdout.readline()
+        assert proc.wait(timeout=10) == 0
+        assert result_msg is not None
+        return result_msg, progress_events
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_fixture_suite_pass_rate_and_doctree_snapshots(tmp_path: Path) -> None:
+    passed = 0
+    total = len(MODERN_FIXTURES)
+
+    for filename, expected_kind in MODERN_FIXTURES:
+        path = FIXTURES_DIR / filename
+        assert path.is_file(), f"Missing fixture: {path}"
+        slides_dir = tmp_path / f"{path.stem}_slides"
+        images_dir = tmp_path / f"{path.stem}_images"
+
+        doctree = parse_document(
+            path,
+            ocr="off" if filename == "scanned.pdf" else "auto",
+            render_slides=(expected_kind == "pptx"),
+            slides_out_dir=slides_dir if expected_kind == "pptx" else None,
+            images_out_dir=images_dir,
+        )
+        _assert_doctree_schema(doctree, expected_kind)
+        passed += 1
+
+    pass_rate = passed / total
+    assert pass_rate >= 0.95
+
+
+def test_pdf_toc_bilingual_and_tables() -> None:
+    resp, progress = _rpc_parse_with_progress({"path": str(FIXTURES_DIR / "sample.pdf"), "ocr": "off"})
+    assert "result" in resp
+    doctree = resp["result"]["doctree"]
+    _assert_doctree_schema(doctree, "pdf")
+    assert doctree["title"] == "KnowStar Sample PDF"
+    assert doctree["page_count"] == 3
+    assert doctree["lang"] == "zh-en"
+
+    titles = _collect_titles(doctree["sections"])
+    assert "Chapter 1 Introduction" in titles
+    assert "Section 1.1 Overview" in titles
+    assert "Chapter 2 机器学习与向量检索" in titles
+    assert "Chapter 3 Metrics Summary" in titles
+
+    blocks = _collect_blocks(doctree["sections"])
+    combined = "\n".join(b.get("text") or "" for b in blocks)
+    assert "hybrid retrieval" in combined
+    assert "梯度下降算法" in combined
+    assert "Recall@10" in combined
+
+    assert len(progress) >= 2
+    for evt in progress:
+        assert "id" not in evt
+        assert evt["params"]["id"] == "42"
+        assert evt["params"]["stage"] == "parse"
+
+
+def test_pptx_notes_tables_images_and_slide_rendering(tmp_path: Path) -> None:
+    slides_dir = tmp_path / "slides"
+    images_dir = tmp_path / "images"
+    doctree = parse_document(
+        FIXTURES_DIR / "sample.pptx",
+        render_slides=True,
+        slides_out_dir=slides_dir,
+        images_out_dir=images_dir,
+    )
+    _assert_doctree_schema(doctree, "pptx")
+    assert doctree["page_count"] == 3
+    assert len(doctree["sections"]) == 3
+
+    blocks = _collect_blocks(doctree["sections"])
+    assert any(b["type"] == "notes" and "Hybrid RRF" in (b["text"] or "") for b in blocks)
+    assert any(b["type"] == "table" and "NDCG@10" in (b["text"] or "") for b in blocks)
+    assert any(
+        b["type"] == "image" and b["image_path"] and Path(b["image_path"]).is_file()
+        for b in blocks
+    )
+
+    slide_images = [
+        Path(b["slide_image_path"])
+        for sec in doctree["sections"]
+        for b in sec["blocks"]
+        if b.get("slide_image_path")
+    ]
+    assert len(slide_images) == 3
+    for png in slide_images:
+        assert png.is_file() and png.stat().st_size > 1000
+
+
+def test_docx_epub_md_txt_parsers() -> None:
+    docx_tree = parse_document(FIXTURES_DIR / "sample.docx")
+    _assert_doctree_schema(docx_tree, "docx")
+    docx_titles = _collect_titles(docx_tree["sections"])
+    assert "Course Syllabus" in docx_titles
+    assert "Grading Policy" in docx_titles
+    docx_blocks = _collect_blocks(docx_tree["sections"])
+    assert any(b["type"] == "table" and "Assignments" in (b["text"] or "") for b in docx_blocks)
+
+    epub_tree = parse_document(FIXTURES_DIR / "sample.epub")
+    _assert_doctree_schema(epub_tree, "epub")
+    assert epub_tree["page_count"] >= 2
+    epub_text = "\n".join(b.get("text") or "" for b in _collect_blocks(epub_tree["sections"]))
+    assert "RapidOCR" in epub_text
+    assert "BGE-M3" in epub_text
+
+    md_tree = parse_document(FIXTURES_DIR / "sample.md")
+    _assert_doctree_schema(md_tree, "md")
+    md_blocks = _collect_blocks(md_tree["sections"])
+    assert any(b["type"] == "table" and "PyMuPDF" in (b["text"] or "") for b in md_blocks)
+    assert any("hello knowstar" in (b.get("text") or "") for b in md_blocks)
+
+    txt_tree = parse_document(FIXTURES_DIR / "sample.txt")
+    _assert_doctree_schema(txt_tree, "txt")
+    txt_titles = _collect_titles(txt_tree["sections"])
+    assert any("Introduction" in t for t in txt_titles)
+    assert any("向量索引" in t for t in txt_titles)
+
+
+@pytest.mark.parametrize("legacy_name", ["legacy.doc", "legacy.ppt"])
+def test_legacy_formats_without_libreoffice_return_structured_error(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_name: str,
+) -> None:
+    monkeypatch.setattr("ks_sidecar.parsers.find_soffice", lambda: None)
+    with pytest.raises(RpcException) as exc_info:
+        parse_document(FIXTURES_DIR / legacy_name)
+    assert exc_info.value.code == -32010
+    assert exc_info.value.data == {"error_code": "legacy_format_needs_libreoffice"}
+
+
+def test_consecutive_headings_preserved_in_markdown(tmp_path: Path) -> None:
+    md_path = tmp_path / "consec.md"
+    md_path.write_text(
+        "# H1\n\n## H2\n\nBody under H2.\n\n# Part Two\n\n## Part Two A\n\n### Trailing Heading\n",
+        encoding="utf-8",
+    )
+    doctree = parse_document(md_path)
+    _assert_doctree_schema(doctree, "md")
+
+    roots = doctree["sections"]
+    assert [sec["title"] for sec in roots] == ["H1", "Part Two"]
+    assert roots[0]["level"] == 1
+    assert [c["title"] for c in roots[0]["children"]] == ["H2"]
+    assert roots[0]["children"][0]["level"] == 2
+    assert any("Body under H2." in (b.get("text") or "") for b in roots[0]["children"][0]["blocks"])
+
+    assert [c["title"] for c in roots[1]["children"]] == ["Part Two A"]
+    assert [c["title"] for c in roots[1]["children"][0]["children"]] == ["Trailing Heading"]
+
+
+def test_consecutive_headings_preserved_in_docx(tmp_path: Path) -> None:
+    from docx import Document
+
+    docx_path = tmp_path / "consec.docx"
+    doc = Document()
+    doc.add_heading("Parent Heading One", level=1)
+    doc.add_heading("Child Heading One-One", level=2)
+    doc.add_paragraph("Body under child heading.")
+    doc.add_heading("Part Two", level=1)
+    doc.add_heading("Part Two A", level=2)
+    doc.add_paragraph("Body under part two A.")
+    doc.save(str(docx_path))
+
+    doctree = parse_document(docx_path)
+    _assert_doctree_schema(doctree, "docx")
+
+    roots = doctree["sections"]
+    assert [sec["title"] for sec in roots] == ["Parent Heading One", "Part Two"]
+    assert [c["title"] for c in roots[0]["children"]] == ["Child Heading One-One"]
+    assert any("Body under child heading." in (b.get("text") or "") for b in roots[0]["children"][0]["blocks"])
+    assert [c["title"] for c in roots[1]["children"]] == ["Part Two A"]
+    assert any("Body under part two A." in (b.get("text") or "") for b in roots[1]["children"][0]["blocks"])
+
+
+def test_consecutive_headings_preserved_in_txt(tmp_path: Path) -> None:
+    txt_path = tmp_path / "consec.txt"
+    txt_path.write_text(
+        "Chapter 1\n\n1.1 Sub\n\nBody text under 1.1.\n\nChapter 2\n",
+        encoding="utf-8",
+    )
+    doctree = parse_document(txt_path)
+    _assert_doctree_schema(doctree, "txt")
+
+    titles = _collect_titles(doctree["sections"])
+    assert titles == ["Chapter 1", "1.1 Sub", "Chapter 2"]
+    blocks = _collect_blocks(doctree["sections"])
+    assert any("Body text under 1.1." in (b.get("text") or "") for b in blocks)
+
+
+def test_pptx_group_shape_extraction(tmp_path: Path) -> None:
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    pptx_path = tmp_path / "grouped.pptx"
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    outer_group = slide.shapes.add_group_shape()
+    tb = outer_group.shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1))
+    tb.text_frame.text = "Text Inside Group Shape"
+    inner_group = outer_group.shapes.add_group_shape()
+    tb_nested = inner_group.shapes.add_textbox(Inches(1), Inches(2), Inches(4), Inches(1))
+    tb_nested.text_frame.text = "Nested Group Text"
+    prs.save(str(pptx_path))
+
+    slides_dir = tmp_path / "slides"
+    doctree = parse_document(pptx_path, render_slides=True, slides_out_dir=slides_dir)
+    _assert_doctree_schema(doctree, "pptx")
+
+    combined = "\n".join(b.get("text") or "" for b in _collect_blocks(doctree["sections"]))
+    assert "Text Inside Group Shape" in combined
+    assert "Nested Group Text" in combined
+    assert (slides_dir / "slide_1.png").is_file()
+
+
+def test_markdown_nested_lists_and_blockquotes_no_duplicate_blocks(tmp_path: Path) -> None:
+    md_path = tmp_path / "nested.md"
+    md_path.write_text(
+        "# Lists\n\n"
+        "- Outer 1\n"
+        "  - Inner 1\n"
+        "- Outer 2\n\n"
+        "# Ordered\n\n"
+        "1. First\n"
+        "   1. Sub\n"
+        "2. Second\n\n"
+        "# Quotes\n\n"
+        "> Outer quote\n"
+        ">\n"
+        "> > Inner quote\n"
+        ">\n"
+        "> Trailing quote\n",
+        encoding="utf-8",
+    )
+    doctree = parse_document(md_path)
+    _assert_doctree_schema(doctree, "md")
+
+    sections = doctree["sections"]
+    assert [s["title"] for s in sections] == ["Lists", "Ordered", "Quotes"]
+
+    list_blocks = sections[0]["blocks"]
+    assert len(list_blocks) == 1
+    assert "Outer 1" in (list_blocks[0]["text"] or "")
+    assert "Inner 1" in (list_blocks[0]["text"] or "")
+    assert "Outer 2" in (list_blocks[0]["text"] or "")
+
+    ordered_blocks = sections[1]["blocks"]
+    assert len(ordered_blocks) == 1
+    assert "First" in (ordered_blocks[0]["text"] or "")
+    assert "Sub" in (ordered_blocks[0]["text"] or "")
+    assert "Second" in (ordered_blocks[0]["text"] or "")
+
+    quote_blocks = sections[2]["blocks"]
+    assert len(quote_blocks) == 1
+    assert "Outer quote" in (quote_blocks[0]["text"] or "")
+    assert "Inner quote" in (quote_blocks[0]["text"] or "")
+    assert "Trailing quote" in (quote_blocks[0]["text"] or "")
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) == 0:
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def test_run_soffice_subprocess_timeout_kills_process_tree(tmp_path: Path) -> None:
+    child_pid_file = tmp_path / "child.pid"
+    parent_script = tmp_path / "spawn_and_sleep.py"
+    parent_script.write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({repr(str(child_pid_file))}).write_text(str(child.pid), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+
+    child_pid: int | None = None
+    start = time.monotonic()
+    try:
+        with pytest.raises(RpcException) as exc_info:
+            _run_soffice_subprocess([sys.executable, str(parent_script)], timeout=0.5)
+        elapsed = time.monotonic() - start
+        assert exc_info.value.code == -32015
+        assert exc_info.value.data == {"error_code": "parse_failed"}
+        assert elapsed < 5.0
+        assert child_pid_file.is_file()
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        assert not _is_pid_alive(child_pid)
+    finally:
+        if child_pid is not None and _is_pid_alive(child_pid):
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/PID", str(child_pid)], capture_output=True, check=False)
+            else:
+                import signal  # noqa: PLC0415
+
+                os.kill(child_pid, signal.SIGKILL)
+
+
+def test_zero_page_pdf_and_zero_slide_pptx_emit_terminal_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pptx import Presentation
+
+    empty_pptx = tmp_path / "empty.pptx"
+    Presentation().save(str(empty_pptx))
+    pptx_events: list[tuple[str, int, int]] = []
+    pptx_tree = parse_document(
+        empty_pptx,
+        render_slides=False,
+        emit_progress=lambda stage, done, total: pptx_events.append((stage, done, total)),
+    )
+    _assert_doctree_schema(pptx_tree, "pptx")
+    assert ("parse", 0, 1) in pptx_events
+    assert pptx_events[-1] == ("parse", 1, 1)
+
+    dummy_pdf = tmp_path / "empty.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4\n")
+
+    class _EmptyPdfDoc:
+        metadata: dict[str, str] = {"title": "Zero Page"}
+
+        def __len__(self) -> int:
+            return 0
+
+        def get_toc(self, simple: bool = True) -> list[Any]:
+            return []
+
+        def __enter__(self) -> "_EmptyPdfDoc":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    import pymupdf  # noqa: PLC0415
+
+    monkeypatch.setattr(pymupdf, "open", lambda *_a, **_kw: _EmptyPdfDoc())
+    pdf_events: list[tuple[str, int, int]] = []
+    pdf_tree = parse_document(
+        dummy_pdf,
+        ocr="off",
+        emit_progress=lambda stage, done, total: pdf_events.append((stage, done, total)),
+    )
+    _assert_doctree_schema(pdf_tree, "pdf")
+    assert ("parse", 0, 1) in pdf_events
+    assert pdf_events[-1] == ("parse", 1, 1)
+
+
+def test_pdf_ocr_rasterization_caps_max_dimension_to_3200px(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pymupdf  # noqa: PLC0415
+
+    big_pdf = tmp_path / "blueprint.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=4000, height=3000)
+    doc.save(str(big_pdf))
+    doc.close()
+
+    captured_dims: list[tuple[int, int]] = []
+
+    def fake_ocr(png_bytes: bytes) -> dict[str, Any]:
+        import io  # noqa: PLC0415
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            captured_dims.append(img.size)
+        return {"text": "Blueprint OCR", "blocks": [{"text": "Blueprint OCR", "bbox": [0, 0, 100, 50]}]}
+
+    monkeypatch.setattr("ks_sidecar.ocr.ocr_image", fake_ocr)
+    doctree = parse_document(big_pdf, ocr="force")
+    _assert_doctree_schema(doctree, "pdf")
+    assert len(captured_dims) == 1
+    w, h = captured_dims[0]
+    assert max(w, h) <= 3200
+    assert w > 0 and h > 0
+
+
+def test_title_hint_preserves_original_stem_for_metalless_docs(tmp_path: Path) -> None:
+    import pymupdf  # noqa: PLC0415
+    from docx import Document  # noqa: PLC0415
+
+    uuid_stem = "01941234-5678-7abc-8def-0123456789ab"
+
+    pdf_path = tmp_path / f"{uuid_stem}.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Metadata-less PDF body text.")
+    doc.set_metadata({})
+    doc.save(str(pdf_path))
+    doc.close()
+
+    docx_path = tmp_path / f"{uuid_stem}.docx"
+    d = Document()
+    d.core_properties.title = ""
+    d.add_paragraph("Metadata-less DOCX body text.")
+    d.save(str(docx_path))
+
+    md_path = tmp_path / f"{uuid_stem}.md"
+    md_path.write_text("Headingless markdown paragraph.", encoding="utf-8")
+
+    txt_path = tmp_path / f"{uuid_stem}.txt"
+    txt_path.write_text("Headingless plain text paragraph.", encoding="utf-8")
+
+    for p in (pdf_path, docx_path, md_path, txt_path):
+        doctree = parse_document(p, ocr="off", title_hint="Lecture 1")
+        _assert_doctree_schema(doctree, p.suffix.lstrip("."))
+        assert doctree["title"] == "Lecture 1"
+        assert uuid_stem not in _collect_titles(doctree["sections"])
+        if p.suffix != ".pdf":
+            assert doctree["sections"][0]["title"] == "Lecture 1"
+
+
+def test_empty_docx_and_empty_spine_epub_emit_terminal_progress(tmp_path: Path) -> None:
+    from docx import Document  # noqa: PLC0415
+    from ebooklib import epub  # noqa: PLC0415
+
+    empty_docx = tmp_path / "empty_body.docx"
+    doc = Document()
+    doc._body.clear_content()
+    doc.save(str(empty_docx))
+
+    docx_events: list[tuple[str, int, int]] = []
+    docx_tree = parse_document(
+        empty_docx,
+        emit_progress=lambda stage, done, total: docx_events.append((stage, done, total)),
+    )
+    _assert_doctree_schema(docx_tree, "docx")
+    assert ("parse", 0, 1) in docx_events
+    assert docx_events[-1] == ("parse", 1, 1)
+
+    empty_epub = tmp_path / "empty_spine.epub"
+    book = epub.EpubBook()
+    book.set_identifier("empty-spine")
+    book.set_title("Empty Spine")
+    book.set_language("en")
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = []
+    epub.write_epub(str(empty_epub), book)
+
+    epub_events: list[tuple[str, int, int]] = []
+    epub_tree = parse_document(
+        empty_epub,
+        emit_progress=lambda stage, done, total: epub_events.append((stage, done, total)),
+    )
+    _assert_doctree_schema(epub_tree, "epub")
+    assert ("parse", 0, 1) in epub_events
+    assert epub_events[-1] == ("parse", 1, 1)
+
+
+def test_ks_disable_soffice_env_overrides_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ks_sidecar.parsers import find_soffice  # noqa: PLC0415
+
+    fake_bin = tmp_path / ("soffice.exe" if os.name == "nt" else "soffice")
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("KS_DISABLE_SOFFICE", "1")
+    assert find_soffice() is None

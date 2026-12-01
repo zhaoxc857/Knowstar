@@ -10,7 +10,12 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::llm::openai_compat;
 use crate::llm::{ChatEvent, ChatMessage, ModelCaps, ModelInfo};
+use crate::materials::import::import_material;
+use crate::materials::{
+    self, Course, ImportEvent, Material, MaterialDetail, StudyPlan, StudyPlanInput,
+};
 use crate::providers::{self, ProviderInput, ProviderView, TestResult};
+use crate::rag::search::{self, SearchHit};
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::SidecarInfo;
 use crate::state::AppState;
@@ -199,4 +204,152 @@ pub fn chat_cancel(state: State<'_, Arc<AppState>>, stream_id: String) -> AppRes
 #[tauri::command]
 pub async fn sidecar_ping(state: State<'_, Arc<AppState>>) -> AppResult<SidecarInfo> {
     state.sidecar.ping().await
+}
+
+#[tauri::command]
+pub fn course_list(
+    state: State<'_, Arc<AppState>>,
+    include_implicit: Option<bool>,
+) -> AppResult<Vec<Course>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::course_list(&conn, include_implicit.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn course_create(
+    state: State<'_, Arc<AppState>>,
+    title: String,
+    description: Option<String>,
+) -> AppResult<Course> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::course_create(&conn, &title, description.as_deref())
+}
+
+#[tauri::command]
+pub fn course_update(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    title: String,
+    description: Option<String>,
+) -> AppResult<Course> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::course_update(&conn, &id, &title, description.as_deref())
+}
+
+#[tauri::command]
+pub fn course_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::course_delete(&mut conn, &id)
+}
+
+#[tauri::command]
+pub fn course_promote(
+    state: State<'_, Arc<AppState>>,
+    course_id: String,
+    title: String,
+    description: Option<String>,
+) -> AppResult<Course> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::course_promote(&conn, &course_id, &title, description.as_deref())
+}
+
+#[tauri::command]
+pub async fn material_import(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    course_id: Option<String>,
+    enable_vision: Option<bool>,
+    on_event: Channel<ImportEvent>,
+) -> AppResult<Material> {
+    import_material(
+        state.inner(),
+        path,
+        course_id,
+        enable_vision,
+        move |ev| {
+            let _ = on_event.send(ev);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn material_list(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    only_implicit: Option<bool>,
+) -> AppResult<Vec<Material>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_list(&conn, course_id.as_deref(), only_implicit.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn material_get(state: State<'_, Arc<AppState>>, id: String) -> AppResult<MaterialDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_get(&conn, &id)
+}
+
+#[tauri::command]
+pub fn material_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_delete(&mut conn, &id)
+}
+
+#[tauri::command]
+pub fn material_move_to_course(
+    state: State<'_, Arc<AppState>>,
+    material_id: String,
+    target_course_id: String,
+) -> AppResult<Material> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_move_to_course(&mut conn, &material_id, &target_course_id)
+}
+
+#[tauri::command]
+pub fn material_read_bytes(state: State<'_, Arc<AppState>>, id: String) -> AppResult<Vec<u8>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_read_bytes(&conn, &state.data_dir, &id)
+}
+
+#[tauri::command]
+pub fn material_read_slide_image(
+    state: State<'_, Arc<AppState>>,
+    material_id: String,
+    page: i32,
+) -> AppResult<String> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_read_slide_image(&conn, &state.data_dir, &material_id, page)
+}
+
+#[tauri::command]
+pub async fn rag_search(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    course_id: Option<String>,
+    material_id: Option<String>,
+    plan_id: Option<String>,
+    limit: Option<u32>,
+) -> AppResult<Vec<SearchHit>> {
+    search::rag_search(state.inner(), query, course_id, material_id, plan_id, limit).await
+}
+
+#[tauri::command]
+pub fn plan_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<StudyPlan>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::plan_list(&conn)
+}
+
+#[tauri::command]
+pub fn plan_upsert(
+    state: State<'_, Arc<AppState>>,
+    input: StudyPlanInput,
+) -> AppResult<StudyPlan> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::plan_upsert(&mut conn, input)
+}
+
+#[tauri::command]
+pub fn plan_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::plan_delete(&mut conn, &id)
 }

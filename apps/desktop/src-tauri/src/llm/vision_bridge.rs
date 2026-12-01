@@ -1,0 +1,856 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use reqwest::Client;
+use rusqlite::Connection;
+
+use crate::llm::{
+    ChatRole, ImageUrlDetail, MultimodalContent, MultimodalMessage, VisionContentPart,
+    openai_compat,
+};
+use crate::providers;
+use crate::secrets::SecretStore;
+use crate::settings::{self, ModelRole};
+use crate::sidecar::{DocSection, DocTree};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionOutcome {
+    pub vision_used: bool,
+    pub vision_skipped_reason: Option<String>,
+    pub warnings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedVisionTarget {
+    role: ModelRole,
+    provider_id: String,
+    model: String,
+    base_url: String,
+    api_key: String,
+}
+
+enum TargetResolution {
+    Ready(ResolvedVisionTarget),
+    Skipped { reason: String, message: String },
+}
+
+fn collect_image_paths_in_section(section: &DocSection, out: &mut Vec<(Vec<usize>, String)>, prefix: &[usize]) {
+    for (b_idx, block) in section.blocks.iter().enumerate() {
+        if block.block_type == "image"
+            && let Some(path) = block
+                .image_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    block
+                        .slide_image_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                })
+        {
+            let mut coord = prefix.to_vec();
+            coord.push(b_idx);
+            out.push((coord, path.to_string()));
+        }
+    }
+    for (c_idx, child) in section.children.iter().enumerate() {
+        let mut next_prefix = prefix.to_vec();
+        next_prefix.push(c_idx);
+        collect_image_paths_in_section(child, out, &next_prefix);
+    }
+}
+
+fn collect_image_targets(doctree: &DocTree) -> Vec<(Vec<usize>, String)> {
+    let mut out = Vec::new();
+    for (s_idx, sec) in doctree.sections.iter().enumerate() {
+        collect_image_paths_in_section(sec, &mut out, &[s_idx]);
+    }
+    out
+}
+
+fn get_block_mut<'a>(doctree: &'a mut DocTree, coord: &[usize]) -> Option<&'a mut crate::sidecar::DocBlock> {
+    let (&first, rest) = coord.split_first()?;
+    let mut section = doctree.sections.get_mut(first)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (&block_idx, child_path) = rest.split_last()?;
+    for &c_idx in child_path {
+        section = section.children.get_mut(c_idx)?;
+    }
+    section.blocks.get_mut(block_idx)
+}
+
+fn resolve_vision_target(conn: &Connection, secrets: &dyn SecretStore) -> TargetResolution {
+    let settings = match settings::get_settings(conn) {
+        Ok(s) => s,
+        Err(e) => {
+            return TargetResolution::Skipped {
+                reason: "settings_error".to_string(),
+                message: format!("Unable to load settings for vision bridge: {e}"),
+            };
+        }
+    };
+
+    let mut saw_missing_key = false;
+
+    for role in [ModelRole::Main, ModelRole::Vision] {
+        let Some(model_ref) = settings.roles.get(&role) else {
+            continue;
+        };
+        let has_vision = match providers::get_model_caps(conn, &model_ref.provider_id, &model_ref.model) {
+            Ok(Some(caps)) => caps.vision,
+            Ok(None) => providers::guess_model_caps(&model_ref.model).vision,
+            Err(_) => false,
+        };
+        if !has_vision {
+            continue;
+        }
+        match providers::get_provider_credentials(conn, secrets, &model_ref.provider_id) {
+            Ok((base_url, api_key)) => {
+                return TargetResolution::Ready(ResolvedVisionTarget {
+                    role,
+                    provider_id: model_ref.provider_id.clone(),
+                    model: model_ref.model.clone(),
+                    base_url,
+                    api_key,
+                });
+            }
+            Err(_) => {
+                saw_missing_key = true;
+            }
+        }
+    }
+
+    if saw_missing_key {
+        TargetResolution::Skipped {
+            reason: "missing_api_key".to_string(),
+            message: "Vision-capable model configured without valid API key; using OCR-only fallback".to_string(),
+        }
+    } else {
+        TargetResolution::Skipped {
+            reason: "no_vision_model".to_string(),
+            message: "No vision-capable model configured for Main or Vision role; image content may be incomplete".to_string(),
+        }
+    }
+}
+
+fn mime_for_image_path(path: &str) -> &'static str {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    }
+}
+
+pub async fn enrich_doctree_with_vision<F>(
+    http: &Client,
+    db: &Mutex<Connection>,
+    secrets: &dyn SecretStore,
+    doctree: &mut DocTree,
+    enable_vision: bool,
+    mut on_progress: F,
+) -> VisionOutcome
+where
+    F: FnMut(u64, u64),
+{
+    let targets = collect_image_targets(doctree);
+    if targets.is_empty() {
+        return VisionOutcome {
+            vision_used: false,
+            vision_skipped_reason: None,
+            warnings: Vec::new(),
+        };
+    }
+
+    if !enable_vision {
+        return VisionOutcome {
+            vision_used: false,
+            vision_skipped_reason: Some("disabled".to_string()),
+            warnings: Vec::new(),
+        };
+    }
+
+    let target = {
+        let Ok(conn) = db.lock() else {
+            return VisionOutcome {
+                vision_used: false,
+                vision_skipped_reason: Some("db_lock_error".to_string()),
+                warnings: vec![(
+                    "vision_skipped".to_string(),
+                    "Database lock unavailable for vision bridge".to_string(),
+                )],
+            };
+        };
+        match resolve_vision_target(&conn, secrets) {
+            TargetResolution::Ready(t) => t,
+            TargetResolution::Skipped { reason, message } => {
+                return VisionOutcome {
+                    vision_used: false,
+                    vision_skipped_reason: Some(reason),
+                    warnings: vec![("vision_skipped".to_string(), message)],
+                };
+            }
+        }
+    };
+
+    let total = targets.len() as u64;
+    let mut succeeded = 0usize;
+    let mut warnings = Vec::new();
+
+    for (idx, (coord, image_path)) in targets.into_iter().enumerate() {
+        on_progress(idx as u64, total);
+
+        let bytes = match std::fs::read(&image_path) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Failed to read image {image_path}: {e}");
+                warnings.push((
+                    "vision_failed".to_string(),
+                    format!("Vision enrichment failed to read image: {e}"),
+                ));
+                continue;
+            }
+        };
+
+        let mime = mime_for_image_path(&image_path);
+        let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+
+        let messages = vec![
+            MultimodalMessage {
+                role: ChatRole::System,
+                content: MultimodalContent::Text(
+                    "Extract all visible text, formulas (in LaTeX), tables, and diagram explanations concisely and accurately for study indexing."
+                        .to_string(),
+                ),
+            },
+            MultimodalMessage {
+                role: ChatRole::User,
+                content: MultimodalContent::Parts(vec![
+                    VisionContentPart::Text {
+                        text: "Describe this educational image/diagram and transcribe any equations or labels."
+                            .to_string(),
+                    },
+                    VisionContentPart::ImageUrl {
+                        image_url: ImageUrlDetail { url: data_uri },
+                    },
+                ]),
+            },
+        ];
+
+        match openai_compat::complete_multimodal(
+            http,
+            &target.base_url,
+            &target.api_key,
+            &target.model,
+            &messages,
+        )
+        .await
+        {
+            Ok((desc, usage)) => {
+                if let Some(ref u) = usage
+                    && let Ok(conn) = db.lock()
+                    && let Err(e) = providers::record_usage(
+                        &conn,
+                        &target.provider_id,
+                        &target.model,
+                        target.role,
+                        u,
+                    )
+                {
+                    log::warn!("Failed to record vision usage: {e}");
+                }
+
+                let trimmed = desc.trim();
+                if !trimmed.is_empty()
+                    && let Some(block) = get_block_mut(doctree, &coord)
+                {
+                    block.source = Some("vision".to_string());
+                    match block.text.as_deref().map(str::trim) {
+                        Some(existing) if !existing.is_empty() => {
+                            block.text = Some(format!("{existing}\n[Vision]\n{trimmed}"));
+                        }
+                        _ => {
+                            block.text = Some(trimmed.to_string());
+                        }
+                    }
+                    succeeded += 1;
+                }
+            }
+            Err(err) => {
+                log::warn!("Vision call failed for {image_path}: {err}");
+                warnings.push((
+                    "vision_failed".to_string(),
+                    format!("Vision enrichment failed for image: {}", err.message),
+                ));
+            }
+        }
+    }
+
+    on_progress(total, total);
+
+    let vision_used = succeeded > 0;
+    let vision_skipped_reason = if vision_used {
+        None
+    } else {
+        Some("vision_failed".to_string())
+    };
+
+    VisionOutcome {
+        vision_used,
+        vision_skipped_reason,
+        warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::db::open_memory;
+    use crate::llm::ModelCaps;
+    use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+    use crate::secrets::MemoryStore;
+    use crate::settings::{AppSettings, ModelRef, set_settings};
+    use crate::sidecar::DocBlock;
+
+    fn sample_doctree_with_image(img_path: &Path) -> DocTree {
+        DocTree {
+            title: "Physics".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "Chapter 1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 1,
+                children: vec![],
+                blocks: vec![DocBlock {
+                    block_type: "image".to_string(),
+                    text: Some("OCR partial".to_string()),
+                    page: 1,
+                    bbox: Some([10.0, 20.0, 100.0, 200.0]),
+                    source: Some("ocr".to_string()),
+                    image_path: Some(img_path.to_string_lossy().into_owned()),
+                    slide_image_path: None,
+                }],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn main_vision_enabled_enriches_block_and_records_usage() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("fig1.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "E = mc^2 diagram" } }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 12 }
+            })))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server.uri(),
+                api_key: Some("sk-vision".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "custom-model",
+            &ModelCaps {
+                vision: true,
+                json: true,
+                tools: true,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "custom-model".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let http = Client::new();
+        let mut doctree = sample_doctree_with_image(&img);
+        let mut progress_steps = Vec::new();
+
+        let outcome = enrich_doctree_with_vision(&http, &db, &secrets, &mut doctree, true, |d, t| {
+            progress_steps.push((d, t));
+        })
+        .await;
+
+        assert!(outcome.vision_used);
+        assert_eq!(outcome.vision_skipped_reason, None);
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(progress_steps, vec![(0, 1), (1, 1)]);
+
+        let block = &doctree.sections[0].blocks[0];
+        assert_eq!(block.source.as_deref(), Some("vision"));
+        let txt = block.text.as_deref().unwrap();
+        assert!(txt.contains("OCR partial"));
+        assert!(txt.contains("E = mc^2 diagram"));
+
+        let usage_count: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM llm_usage WHERE role = 'main' AND prompt_tokens = 50",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(usage_count, 1);
+    }
+
+    #[tokio::test]
+    async fn falls_back_from_non_vision_main_to_vision_role_and_handles_missing_or_500() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("fig2.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "Vision role output" } }],
+                "usage": { "prompt_tokens": 30, "completion_tokens": 10 }
+            })))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "DeepSeek".to_string(),
+                kind: ProviderKind::Deepseek,
+                base_url: server.uri(),
+                api_key: Some("sk-key".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "text-only",
+            &ModelCaps {
+                vision: false,
+                json: true,
+                tools: true,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "vl-helper",
+            &ModelCaps {
+                vision: true,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "text-only".to_string(),
+            },
+        );
+        roles.insert(
+            ModelRole::Vision,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "vl-helper".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let http = Client::new();
+        let mut doctree = sample_doctree_with_image(&img);
+
+        let outcome =
+            enrich_doctree_with_vision(&http, &db, &secrets, &mut doctree, true, |_, _| {}).await;
+        assert!(outcome.vision_used);
+        assert_eq!(
+            doctree.sections[0].blocks[0].source.as_deref(),
+            Some("vision")
+        );
+
+        // Now test runtime HTTP 500 -> does not fail, warns and preserves OCR text
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+            .mount(&server)
+            .await;
+
+        let mut dt_err = sample_doctree_with_image(&img);
+        let err_outcome =
+            enrich_doctree_with_vision(&http, &db, &secrets, &mut dt_err, true, |_, _| {}).await;
+        assert!(!err_outcome.vision_used);
+        assert_eq!(
+            err_outcome.vision_skipped_reason.as_deref(),
+            Some("vision_failed")
+        );
+        assert_eq!(err_outcome.warnings[0].0, "vision_failed");
+        assert_eq!(
+            dt_err.sections[0].blocks[0].text.as_deref(),
+            Some("OCR partial")
+        );
+
+        // Now test unconfigured vision -> OCR-only fallback with warning
+        let empty_db = Mutex::new(open_memory().unwrap());
+        let mut dt_none = sample_doctree_with_image(&img);
+        let none_outcome = enrich_doctree_with_vision(
+            &http,
+            &empty_db,
+            &MemoryStore::new(),
+            &mut dt_none,
+            true,
+            |_, _| {},
+        )
+        .await;
+        assert!(!none_outcome.vision_used);
+        assert_eq!(
+            none_outcome.vision_skipped_reason.as_deref(),
+            Some("no_vision_model")
+        );
+        assert_eq!(none_outcome.warnings[0].0, "vision_skipped");
+    }
+
+    #[tokio::test]
+    async fn missing_image_file_emits_vision_failed_warning_and_preserves_ocr_text() {
+        let dir = tempdir().unwrap();
+        let missing_img = dir.path().join("does_not_exist.png");
+        let valid_img = dir.path().join("fig_ok.png");
+        std::fs::write(&valid_img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "Diagram description" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server.uri(),
+                api_key: Some("sk-vision".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "vl-model",
+            &ModelCaps {
+                vision: true,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "vl-model".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let http = Client::new();
+
+        // Case A: only missing file
+        let mut dt_missing = DocTree {
+            title: "Missing Img".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 1,
+                children: vec![],
+                blocks: vec![DocBlock {
+                    block_type: "image".to_string(),
+                    text: Some("OCR preserved".to_string()),
+                    page: 1,
+                    bbox: None,
+                    source: Some("ocr".to_string()),
+                    image_path: Some(missing_img.to_string_lossy().into_owned()),
+                    slide_image_path: None,
+                }],
+            }],
+        };
+
+        let outcome_a =
+            enrich_doctree_with_vision(&http, &db, &secrets, &mut dt_missing, true, |_, _| {}).await;
+        assert!(!outcome_a.vision_used);
+        assert_eq!(
+            outcome_a.vision_skipped_reason.as_deref(),
+            Some("vision_failed")
+        );
+        assert_eq!(outcome_a.warnings.len(), 1);
+        assert_eq!(outcome_a.warnings[0].0, "vision_failed");
+        assert_eq!(
+            dt_missing.sections[0].blocks[0].text.as_deref(),
+            Some("OCR preserved")
+        );
+
+        // Case B: 1 missing + 1 valid
+        let mut dt_mixed = DocTree {
+            title: "Mixed Img".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 1,
+                children: vec![],
+                blocks: vec![
+                    DocBlock {
+                        block_type: "image".to_string(),
+                        text: Some("OCR preserved".to_string()),
+                        page: 1,
+                        bbox: None,
+                        source: Some("ocr".to_string()),
+                        image_path: Some(missing_img.to_string_lossy().into_owned()),
+                        slide_image_path: None,
+                    },
+                    DocBlock {
+                        block_type: "image".to_string(),
+                        text: None,
+                        page: 1,
+                        bbox: None,
+                        source: Some("ocr".to_string()),
+                        image_path: Some("".to_string()),
+                        slide_image_path: Some(valid_img.to_string_lossy().into_owned()),
+                    },
+                ],
+            }],
+        };
+
+        let outcome_b =
+            enrich_doctree_with_vision(&http, &db, &secrets, &mut dt_mixed, true, |_, _| {}).await;
+        assert!(outcome_b.vision_used);
+        assert_eq!(outcome_b.vision_skipped_reason, None);
+        assert_eq!(outcome_b.warnings.len(), 1);
+        assert_eq!(outcome_b.warnings[0].0, "vision_failed");
+        assert_eq!(
+            dt_mixed.sections[0].blocks[1].text.as_deref(),
+            Some("Diagram description")
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_fs_read_failure_emits_vision_warning_without_raw_path() {
+        let dir = tempdir().unwrap();
+        let secret_dir = dir.path().join("private_user_folder_xyz");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let missing_img = secret_dir.join("missing_diagram_99.png");
+        let valid_img = dir.path().join("valid_diagram.png");
+        std::fs::write(&valid_img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "Valid diagram content" } }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+            })))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server.uri(),
+                api_key: Some("sk-vision".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "vl-model",
+            &ModelCaps {
+                vision: true,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "vl-model".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let http = Client::new();
+        let mut doctree = DocTree {
+            title: "Partial Read Fail".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 2,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 2,
+                children: vec![],
+                blocks: vec![
+                    DocBlock {
+                        block_type: "image".to_string(),
+                        text: Some("OCR fallback page 1".to_string()),
+                        page: 1,
+                        bbox: None,
+                        source: Some("ocr".to_string()),
+                        image_path: Some(missing_img.to_string_lossy().into_owned()),
+                        slide_image_path: None,
+                    },
+                    DocBlock {
+                        block_type: "image".to_string(),
+                        text: None,
+                        page: 2,
+                        bbox: None,
+                        source: Some("ocr".to_string()),
+                        image_path: Some(valid_img.to_string_lossy().into_owned()),
+                        slide_image_path: None,
+                    },
+                ],
+            }],
+        };
+
+        let outcome =
+            enrich_doctree_with_vision(&http, &db, &secrets, &mut doctree, true, |_, _| {}).await;
+        assert!(outcome.vision_used);
+        assert_eq!(outcome.vision_skipped_reason, None);
+        assert_eq!(outcome.warnings.len(), 1);
+        assert_eq!(outcome.warnings[0].0, "vision_failed");
+        let warning_msg = &outcome.warnings[0].1;
+        assert!(
+            warning_msg.to_lowercase().contains("vision"),
+            "Expected vision keyword in warning message: {warning_msg}"
+        );
+        assert!(
+            !warning_msg.contains(&*missing_img.to_string_lossy())
+                && !warning_msg.contains("private_user_folder_xyz")
+                && !warning_msg.contains("missing_diagram_99.png"),
+            "Warning message leaked raw local filesystem path: {warning_msg}"
+        );
+    }
+}

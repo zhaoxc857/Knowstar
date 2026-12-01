@@ -1,9 +1,23 @@
-import { BookOpenCheck, Brain, CheckCircle2, ClipboardList, FileUp, GraduationCap, Repeat, Sparkles, XCircle } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  BookOpenCheck,
+  Brain,
+  CheckCircle2,
+  ClipboardList,
+  ExternalLink,
+  FileUp,
+  GraduationCap,
+  Repeat,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useSettings } from "@/app/useSettings";
+import { MaterialImportPanel } from "@/components/MaterialImportPanel";
+import { buttonVariants } from "@/components/ui/button";
+import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { api } from "@/lib/ipc";
 
 const STAGES = [
   { key: "preview", icon: BookOpenCheck, color: "text-sky-500" },
@@ -17,6 +31,13 @@ export function HomePage() {
   const { t } = useTranslation();
   const { settings } = useSettings();
   const main = settings?.roles.main;
+
+  const standaloneQuery = useQuery({
+    queryKey: ["materials", { onlyImplicit: true }],
+    queryFn: () => api.materialList({ onlyImplicit: true }),
+  });
+
+  const recentFiles = (standaloneQuery.data ?? []).slice(0, 4);
 
   return (
     <div className="flex flex-col gap-8">
@@ -53,17 +74,44 @@ export function HomePage() {
             )}
           </CardContent>
         </Card>
-        <Card className="opacity-70">
+
+        <Card data-testid="home-quick-import-card">
           <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <FileUp className="size-5 text-primary" /> {t("home.importTitle")}
-            </CardTitle>
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2">
+                <FileUp className="size-5 text-primary" /> {t("home.importTitle")}
+              </CardTitle>
+              <Link to="/files" className={buttonVariants({ variant: "ghost", size: "sm" })}>
+                {t("home.viewAllFiles")}
+              </Link>
+            </div>
             <CardDescription>{t("home.importDesc")}</CardDescription>
           </CardHeader>
-          <CardContent>
-            <Button size="sm" variant="secondary" disabled>
-              {t("common.comingSoon")}
-            </Button>
+          <CardContent className="space-y-3">
+            <MaterialImportPanel courseId={null} compact />
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-muted-foreground">{t("home.recentFiles")}</div>
+              {recentFiles.length === 0 ? (
+                <p className="text-xs text-muted-foreground">{t("home.noRecentFiles")}</p>
+              ) : (
+                <div className="space-y-1">
+                  {recentFiles.map((file) => (
+                    <Link
+                      key={file.id}
+                      to={`/reader/${file.id}`}
+                      className="flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-xs transition-colors hover:bg-accent/50"
+                    >
+                      <span className="truncate font-medium">{file.title}</span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <Badge className="uppercase text-[10px]">{file.kind}</Badge>
+                        <ExternalLink className="size-3 text-muted-foreground" />
+                      </span>
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </div>
           </CardContent>
         </Card>
       </div>

@@ -1,13 +1,25 @@
-import { BookOpen, CalendarCheck, FlaskConical, Home, Languages, Moon, Puzzle, Settings, Sun } from "lucide-react";
-import { NavLink, Outlet } from "react-router";
+import {
+  BookOpen,
+  CalendarCheck,
+  FileText,
+  FlaskConical,
+  Home,
+  Languages,
+  Moon,
+  Puzzle,
+  Settings,
+  Sun,
+} from "lucide-react";
+import { NavLink, Outlet, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
-import { Button } from "@/components/ui/button";
 import { useSettings } from "@/app/useSettings";
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 const NAV = [
   { to: "/", key: "home", icon: Home, end: true },
   { to: "/courses", key: "courses", icon: BookOpen },
+  { to: "/files", key: "files", icon: FileText },
   { to: "/plans", key: "plans", icon: CalendarCheck },
   { to: "/skills", key: "skills", icon: Puzzle },
   { to: "/playground", key: "playground", icon: FlaskConical },
@@ -16,6 +28,7 @@ const NAV = [
 export function AppShell() {
   const { t } = useTranslation();
   const { settings, update, resolvedTheme } = useSettings();
+  const isReader = Boolean(useMatch("/reader/*"));
 
   const navItem = ({ isActive }: { isActive: boolean }) =>
     cn(
@@ -66,10 +79,16 @@ export function AppShell() {
           </Button>
         </div>
       </aside>
-      <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-5xl p-8">
-          <Outlet />
-        </div>
+      <main className={cn("flex-1", isReader ? "overflow-hidden" : "overflow-y-auto")}>
+        {isReader ? (
+          <div className="h-full overflow-hidden">
+            <Outlet />
+          </div>
+        ) : (
+          <div className="mx-auto max-w-5xl p-8">
+            <Outlet />
+          </div>
+        )}
       </main>
     </div>
   );

@@ -1,0 +1,365 @@
+import { QueryClient } from "@tanstack/react-query";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Route } from "react-router";
+import type { Course, Material, SearchHit } from "@/lib/ipc";
+import { renderWithProviders } from "@/test/testUtils";
+import { CourseDetailPage } from "./CourseDetailPage";
+import { CoursesPage } from "./CoursesPage";
+
+describe("CoursesPage & CourseDetailPage", () => {
+  afterEach(() => {
+    clearMocks();
+    vi.restoreAllMocks();
+  });
+
+  it("lists explicit courses, creates, renames, and deletes a course", async () => {
+    let courses: Course[] = [
+      {
+        id: "c1",
+        title: "Algorithms",
+        description: "CLRS",
+        isImplicit: false,
+        materialCount: 2,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    mockIPC((cmd, args) => {
+      if (cmd === "course_list") return [...courses];
+      if (cmd === "course_create") {
+        const { title, description } = args as { title: string; description: string | null };
+        const created: Course = {
+          id: "c2",
+          title,
+          description,
+          isImplicit: false,
+          materialCount: 0,
+          createdAt: 2000,
+          updatedAt: 2000,
+        };
+        courses = [...courses, created];
+        return created;
+      }
+      if (cmd === "course_update") {
+        const { id, title, description } = args as {
+          id: string;
+          title: string;
+          description: string | null;
+        };
+        courses = courses.map((c) => (c.id === id ? { ...c, title, description } : c));
+        return courses.find((c) => c.id === id);
+      }
+      if (cmd === "course_delete") {
+        const { id } = args as { id: string };
+        courses = courses.filter((c) => c.id !== id);
+        return undefined;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<CoursesPage />, {
+      route: "/courses",
+      path: "/courses",
+    });
+
+    await screen.findByText("Algorithms");
+
+    // Create new course
+    fireEvent.click(screen.getByRole("button", { name: /创建课程/ }));
+    fireEvent.change(screen.getByLabelText("课程名称"), { target: { value: "Linear Algebra" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByText("Linear Algebra");
+
+    // Rename Algorithms -> Algorithms II
+    const editButtons = screen.getAllByLabelText("编辑");
+    fireEvent.click(editButtons[0]);
+    fireEvent.change(screen.getByLabelText("课程名称"), { target: { value: "Algorithms II" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByText("Algorithms II");
+
+    // Delete first course
+    const deleteButtons = screen.getAllByLabelText("删除");
+    fireEvent.click(deleteButtons[0]);
+    await waitFor(() => expect(screen.queryByText("Algorithms II")).not.toBeInTheDocument());
+  });
+
+  it("imports materials, shows legacy guidance, moves materials, and navigates on scoped search", async () => {
+    const courses: Course[] = [
+      {
+        id: "c1",
+        title: "Physics",
+        description: null,
+        isImplicit: false,
+        materialCount: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "c2",
+        title: "Chemistry",
+        description: null,
+        isImplicit: false,
+        materialCount: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    let materials: Material[] = [
+      {
+        id: "m1",
+        courseId: "c1",
+        kind: "pdf",
+        title: "Mechanics.pdf",
+        filePath: "/docs/mech.pdf",
+        sha256: "h1",
+        pageCount: 10,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: "OCR only",
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const hit: SearchHit = {
+      chunkId: "ck1",
+      materialId: "m1",
+      materialTitle: "Mechanics.pdf",
+      courseId: "c1",
+      sectionId: "s1",
+      sectionTitle: "Newton Laws",
+      pageStart: 3,
+      pageEnd: 3,
+      bboxJson: null,
+      snippet: "Force equals mass times acceleration",
+      score: 0.9,
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "course_list") return courses;
+      if (cmd === "material_list") return [...materials];
+      if (cmd === "material_import") {
+        const { path } = args as { path: string };
+        if (path.endsWith(".ppt")) {
+          throw { code: "legacy_format_needs_libreoffice", message: "soffice not found" };
+        }
+        const added: Material = {
+          id: "m2",
+          courseId: "c1",
+          kind: "md",
+          title: "Optics.md",
+          filePath: path,
+          sha256: "h2",
+          pageCount: 2,
+          parseStatus: "ready",
+          lang: "en",
+          visionUsed: false,
+          visionSkippedReason: null,
+          warnings: [],
+          createdAt: 2000,
+          updatedAt: 2000,
+        };
+        materials = [...materials, added];
+        return added;
+      }
+      if (cmd === "material_move_to_course") {
+        const { materialId, targetCourseId } = args as {
+          materialId: string;
+          targetCourseId: string;
+        };
+        materials = materials.filter((m) => m.id !== materialId);
+        return { ...materials[0], courseId: targetCourseId };
+      }
+      if (cmd === "rag_search") return [hit];
+      return undefined;
+    });
+
+    renderWithProviders(<CourseDetailPage />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+      extraRoutes: [
+        <Route key="reader" path="/reader/:materialId" element={<div>Reader Target</div>} />,
+      ],
+    });
+
+    await screen.findByText("Mechanics.pdf");
+    expect(screen.getByText("未启用识图")).toBeInTheDocument();
+
+    // Legacy .ppt error guidance
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "C:\\old\\slides.ppt" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await screen.findByTestId("legacy-format-guidance");
+
+    // Valid import clears file path and disables empty submit
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "C:\\docs\\Optics.md" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await screen.findByText("Optics.md");
+
+    // Empty file path disables submit button after import resets input
+    const importBtn = screen.getByRole("button", { name: "导入" });
+    expect(importBtn).toBeDisabled();
+
+    // Scoped search navigation
+    fireEvent.change(screen.getByPlaceholderText(/输入关键词/), { target: { value: "Newton" } });
+    fireEvent.submit(screen.getByPlaceholderText(/输入关键词/).closest("form")!);
+    const hitNode = await screen.findByText("Force equals mass times acceleration");
+    fireEvent.click(hitNode);
+    await screen.findByText("Reader Target");
+  });
+
+  it("displays actionError alerts when course_delete, material_move_to_course, or material_delete fails", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    mockIPC((cmd) => {
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c1",
+            title: "Physics",
+            description: null,
+            isImplicit: false,
+            materialCount: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+          {
+            id: "c2",
+            title: "Chemistry",
+            description: null,
+            isImplicit: false,
+            materialCount: 0,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "material_list") {
+        return [
+          {
+            id: "m1",
+            courseId: "c1",
+            kind: "pdf",
+            title: "Mechanics.pdf",
+            filePath: "/docs/mech.pdf",
+            sha256: "h1",
+            pageCount: 10,
+            parseStatus: "ready",
+            lang: "en",
+            visionUsed: false,
+            visionSkippedReason: null,
+            warnings: [],
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "course_delete") {
+        throw { code: "db", message: "cannot delete course" };
+      }
+      if (cmd === "material_move_to_course") {
+        throw { code: "course_not_found", message: "missing target" };
+      }
+      if (cmd === "material_delete") {
+        throw { code: "material_not_found", message: "missing material" };
+      }
+      return undefined;
+    });
+
+    const { unmount } = renderWithProviders(<CoursesPage />, {
+      route: "/courses",
+      path: "/courses",
+    });
+
+    await screen.findByText("Physics");
+    fireEvent.click(screen.getAllByLabelText("删除")[0]);
+    const coursesErr = await screen.findByTestId("courses-action-error");
+    expect(coursesErr).toHaveTextContent("cannot delete course");
+    unmount();
+
+    renderWithProviders(<CourseDetailPage />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    await screen.findByText("Mechanics.pdf");
+    fireEvent.click(screen.getByRole("button", { name: "移入课程" }));
+    const moveErr = await screen.findByTestId("course-detail-action-error");
+    expect(moveErr).toHaveTextContent("missing target");
+
+    fireEvent.click(screen.getByLabelText("删除"));
+    await waitFor(() =>
+      expect(screen.getByTestId("course-detail-action-error")).toHaveTextContent("missing material"),
+    );
+  });
+
+  it("invalidates ['plans'] query when deleting a course or a material", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+
+    mockIPC((cmd) => {
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c1",
+            title: "Physics",
+            description: null,
+            isImplicit: false,
+            materialCount: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "material_list") {
+        return [
+          {
+            id: "m1",
+            courseId: "c1",
+            kind: "pdf",
+            title: "Mechanics.pdf",
+            filePath: "/docs/mech.pdf",
+            sha256: "h1",
+            pageCount: 10,
+            parseStatus: "ready",
+            lang: "en",
+            visionUsed: false,
+            visionSkippedReason: null,
+            warnings: [],
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "course_delete" || cmd === "material_delete") return undefined;
+      return undefined;
+    });
+
+    const { unmount } = renderWithProviders(<CoursesPage />, {
+      route: "/courses",
+      path: "/courses",
+    });
+    await screen.findByText("Physics");
+    fireEvent.click(screen.getByLabelText("删除"));
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
+    );
+    unmount();
+
+    invalidateSpy.mockClear();
+    renderWithProviders(<CourseDetailPage />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+    await screen.findByText("Mechanics.pdf");
+    fireEvent.click(screen.getByLabelText("删除"));
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
+    );
+  });
+});

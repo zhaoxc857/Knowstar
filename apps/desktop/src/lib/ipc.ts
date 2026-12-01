@@ -112,4 +112,151 @@ export const api = {
   },
   chatCancel: (streamId: string) => invoke<void>("chat_cancel", { streamId }),
   sidecarPing: () => invoke<SidecarInfo>("sidecar_ping"),
+
+  // M1: Courses, Materials, Reader, Search & Study Plans
+  courseList: (includeImplicit = false) => invoke<Course[]>("course_list", { includeImplicit }),
+  courseCreate: (title: string, description?: string | null) =>
+    invoke<Course>("course_create", { title, description: description ?? null }),
+  courseUpdate: (id: string, title: string, description?: string | null) =>
+    invoke<Course>("course_update", { id, title, description: description ?? null }),
+  courseDelete: (id: string) => invoke<void>("course_delete", { id }),
+  coursePromote: (courseId: string, title: string, description?: string | null) =>
+    invoke<Course>("course_promote", { courseId, title, description: description ?? null }),
+  materialImport: (
+    params: { path: string; courseId?: string | null; enableVision?: boolean },
+    onEvent: (e: ImportEvent) => void,
+  ) => {
+    const channel = new Channel<ImportEvent>();
+    channel.onmessage = onEvent;
+    return invoke<Material>("material_import", {
+      path: params.path,
+      courseId: params.courseId ?? null,
+      enableVision: params.enableVision,
+      onEvent: channel,
+    });
+  },
+  materialList: (params?: { courseId?: string | null; onlyImplicit?: boolean }) =>
+    invoke<Material[]>("material_list", {
+      courseId: params?.courseId ?? null,
+      onlyImplicit: params?.onlyImplicit,
+    }),
+  materialGet: (id: string) => invoke<MaterialDetail>("material_get", { id }),
+  materialDelete: (id: string) => invoke<void>("material_delete", { id }),
+  materialMoveToCourse: (materialId: string, targetCourseId: string) =>
+    invoke<Material>("material_move_to_course", { materialId, targetCourseId }),
+  materialReadBytes: (id: string) => invoke<number[]>("material_read_bytes", { id }),
+  materialReadSlideImage: (materialId: string, page: number) =>
+    invoke<string>("material_read_slide_image", { materialId, page }),
+  ragSearch: (params: {
+    query: string;
+    courseId?: string | null;
+    materialId?: string | null;
+    planId?: string | null;
+    limit?: number;
+  }) =>
+    invoke<SearchHit[]>("rag_search", {
+      query: params.query,
+      courseId: params.courseId ?? null,
+      materialId: params.materialId ?? null,
+      planId: params.planId ?? null,
+      limit: params.limit,
+    }),
+  planList: () => invoke<StudyPlan[]>("plan_list"),
+  planUpsert: (input: StudyPlanInput) => invoke<StudyPlan>("plan_upsert", { input }),
+  planDelete: (id: string) => invoke<void>("plan_delete", { id }),
 };
+
+export type MaterialKind = "pdf" | "pptx" | "docx" | "epub" | "md" | "txt" | "ppt" | "doc";
+export type ParseStatus = "pending" | "parsing" | "ocr" | "embedding" | "ready" | "failed";
+
+export interface Course {
+  id: string;
+  title: string;
+  description: string | null;
+  isImplicit: boolean;
+  materialCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Material {
+  id: string;
+  courseId: string;
+  kind: MaterialKind;
+  title: string;
+  filePath: string;
+  sha256: string;
+  pageCount: number;
+  parseStatus: ParseStatus;
+  lang: string | null;
+  visionUsed: boolean;
+  visionSkippedReason: string | null;
+  warnings: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SectionNode {
+  id: string;
+  materialId: string;
+  parentId: string | null;
+  ord: number;
+  level: number;
+  title: string;
+  pageStart: number;
+  pageEnd: number;
+}
+
+export interface SlideImage {
+  page: number;
+  imagePath: string;
+  notes: string | null;
+}
+
+export interface MaterialDetail {
+  material: Material;
+  sections: SectionNode[];
+  slideImages: SlideImage[];
+  textContent?: string | null;
+}
+
+export type ImportEvent =
+  | { type: "progress"; stage: string; done: number; total: number }
+  | { type: "deduplicated"; materialId: string }
+  | { type: "warning"; code: string; message: string }
+  | { type: "ready"; material: Material }
+  | { type: "error"; code: string; message: string };
+
+export interface SearchHit {
+  chunkId: string;
+  materialId: string;
+  materialTitle: string;
+  courseId: string;
+  sectionId: string;
+  sectionTitle: string;
+  pageStart: number;
+  pageEnd: number;
+  bboxJson: string | null;
+  snippet: string;
+  score: number;
+}
+
+export interface StudyPlanInput {
+  id?: string;
+  title: string;
+  goal?: string | null;
+  deadline?: number | null;
+  courseId?: string | null;
+  materialIds: string[];
+}
+
+export interface StudyPlan {
+  id: string;
+  title: string;
+  goal: string | null;
+  deadline: number | null;
+  courseId: string | null;
+  materialIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}

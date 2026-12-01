@@ -2,7 +2,9 @@ pub mod commands;
 pub mod db;
 pub mod error;
 pub mod llm;
+pub mod materials;
 pub mod providers;
+pub mod rag;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
@@ -71,7 +73,39 @@ pub fn run() {
             commands::chat_start,
             commands::chat_cancel,
             commands::sidecar_ping,
+            commands::course_list,
+            commands::course_create,
+            commands::course_update,
+            commands::course_delete,
+            commands::course_promote,
+            commands::material_import,
+            commands::material_list,
+            commands::material_get,
+            commands::material_delete,
+            commands::material_move_to_course,
+            commands::material_read_bytes,
+            commands::material_read_slide_image,
+            commands::rag_search,
+            commands::plan_list,
+            commands::plan_upsert,
+            commands::plan_delete,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running KnowStar application");
+        .build(tauri::generate_context!())
+        .expect("error while building KnowStar application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(state) = app_handle.try_state::<Arc<AppState>>()
+            {
+                let sidecar = Arc::clone(&state.sidecar);
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = sidecar.shutdown().await;
+                    });
+                } else {
+                    tauri::async_runtime::block_on(async move {
+                        let _ = sidecar.shutdown().await;
+                    });
+                }
+            }
+        });
 }

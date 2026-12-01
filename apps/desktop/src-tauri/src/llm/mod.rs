@@ -1,5 +1,6 @@
 pub mod openai_compat;
 pub mod sse;
+pub mod vision_bridge;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,4 +51,29 @@ pub enum ChatEvent {
     Reasoning { content: String },
     Done { usage: Option<Usage> },
     Error { code: String, message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImageUrlDetail {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VisionContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrlDetail },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum MultimodalContent {
+    Text(String),
+    Parts(Vec<VisionContentPart>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MultimodalMessage {
+    pub role: ChatRole,
+    pub content: MultimodalContent,
 }

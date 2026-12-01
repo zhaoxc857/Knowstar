@@ -1,0 +1,179 @@
+import { useEffect, useMemo, useRef } from "react";
+import { useTranslation } from "react-i18next";
+import ReactMarkdown from "react-markdown";
+import rehypeKatex from "rehype-katex";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import type { MaterialKind, SectionNode } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+import { findDeepestSection } from "./OutlineSidebar";
+
+interface TextReaderProps {
+  kind: MaterialKind;
+  textContent: string | null | undefined;
+  sections: SectionNode[];
+  currentPage: number;
+  activeSectionId?: string | null;
+  scrollNonce?: number;
+  onSelectSection?: (section: SectionNode) => void;
+}
+
+function normalizeHeading(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function extractNodeText(children: unknown): string {
+  if (typeof children === "string" || typeof children === "number") return String(children);
+  if (Array.isArray(children)) return children.map(extractNodeText).join("");
+  if (children && typeof children === "object" && "props" in children) {
+    return extractNodeText((children as { props?: { children?: unknown } }).props?.children);
+  }
+  return "";
+}
+
+export function TextReader({
+  kind,
+  textContent,
+  sections,
+  currentPage,
+  activeSectionId,
+  scrollNonce = 0,
+  onSelectSection,
+}: TextReaderProps) {
+  const { t } = useTranslation();
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const activeSection = useMemo(() => {
+    if (activeSectionId) {
+      const exact = sections.find((s) => s.id === activeSectionId);
+      if (exact) return exact;
+    }
+    return findDeepestSection(sections, currentPage);
+  }, [activeSectionId, currentPage, sections]);
+
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+
+    let target: Element | null = null;
+    if (activeSection) {
+      target = root.querySelector(`[data-section-id="${activeSection.id}"]`);
+    }
+    if (!target) {
+      target = root.querySelector(`[data-page-start="${currentPage}"]`);
+    }
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [activeSection, currentPage, scrollNonce]);
+
+  const sectionByTitle = useMemo(() => {
+    const map = new Map<string, SectionNode>();
+    for (const sec of sections) {
+      const key = normalizeHeading(sec.title);
+      if (!map.has(key)) map.set(key, sec);
+    }
+    return map;
+  }, [sections]);
+
+  if (!textContent?.trim() && sections.length === 0) {
+    return (
+      <div
+        data-testid="text-empty"
+        className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground"
+      >
+        {t("reader.textEmpty")}
+      </div>
+    );
+  }
+
+  const makeHeading = (Tag: "h1" | "h2" | "h3" | "h4") =>
+    function Heading({ children }: { children?: React.ReactNode }) {
+      const raw = normalizeHeading(extractNodeText(children));
+      const matched = sectionByTitle.get(raw);
+      const isHighlighted = matched && activeSection?.id === matched.id;
+
+      return (
+        <Tag
+          data-section-id={matched?.id}
+          data-page-start={matched?.pageStart}
+          className={cn(
+            "scroll-mt-4 transition-colors",
+            isHighlighted && "rounded-md bg-primary/15 px-2 py-0.5 ring-1 ring-primary/40",
+          )}
+        >
+          {children}
+        </Tag>
+      );
+    };
+
+  return (
+    <div ref={containerRef} className="h-full overflow-y-auto p-6" data-testid="text-reader">
+      <div className="mx-auto max-w-3xl space-y-6">
+        {sections.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 rounded-lg border border-border bg-card/70 p-3">
+            {sections.map((sec) => {
+              const isSelected = activeSection?.id === sec.id;
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  data-section-anchor={sec.id}
+                  data-section-id={kind === "txt" ? sec.id : undefined}
+                  data-page-start={kind === "txt" ? sec.pageStart : undefined}
+                  onClick={() => onSelectSection?.(sec)}
+                  className={cn(
+                    "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                    isSelected
+                      ? "border-primary bg-primary/15 font-medium text-primary"
+                      : "border-border bg-background text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {sec.title} · p.{sec.pageStart}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {textContent?.trim() ? (
+          kind === "txt" ? (
+            <pre className="whitespace-pre-wrap rounded-xl border border-border bg-card p-6 font-mono text-sm leading-7">
+              {textContent}
+            </pre>
+          ) : (
+            <div className="ks-prose rounded-xl border border-border bg-card p-6">
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm, remarkMath]}
+                rehypePlugins={[rehypeKatex]}
+                components={{
+                  h1: makeHeading("h1"),
+                  h2: makeHeading("h2"),
+                  h3: makeHeading("h3"),
+                  h4: makeHeading("h4"),
+                }}
+              >
+                {textContent}
+              </ReactMarkdown>
+            </div>
+          )
+        ) : (
+          <div
+            data-testid="text-empty"
+            className="rounded-xl border border-border bg-card p-6 text-center text-sm text-muted-foreground"
+          >
+            {t("reader.textEmpty")}
+          </div>
+        )}
+
+        {sections.length > 0 && (
+          <div className="sr-only" aria-hidden="true">
+            {sections.map((sec) => (
+              <span key={sec.id} data-section-id={sec.id} data-page-start={sec.pageStart} />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

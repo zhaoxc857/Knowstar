@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+from typing import Any
 
 from ks_sidecar.rpc import handle_line
 
@@ -19,11 +20,16 @@ def main() -> int:
         format="[ks-sidecar] %(levelname)s %(message)s",
     )
 
+    rpc_stdout = sys.stdout
+
+    def emit(payload: dict[str, Any]) -> None:
+        rpc_stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        rpc_stdout.flush()
+
     for raw_line in sys.stdin:
-        response, should_exit = handle_line(raw_line)
+        response, should_exit = handle_line(raw_line, notify=emit)
         if response is not None:
-            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            emit(response)
         if should_exit:
             break
 

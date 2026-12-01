@@ -17,6 +17,27 @@ __pycache__/
 sidecar/build/
 sidecar/dist/
 *.spec
+!sidecar/ks-sidecar.spec
+
+# ML / OCR model weights & caches (never commit large binaries)
+sidecar/models/
+*.onnx
+*.onnx_data
+*.onnx.data
+*.bin
+*.safetensors
+*.ort
+*.pb
+*.pt
+*.pth
+*.gguf
+.hf_cache/
+sidecar/.cache/
+
+# Sidecar test temp artifacts
+sidecar/tests/tmp/
+sidecar/tests/**/tmp/
+*.tmp
 
 # Tauri sidecar binaries (built in CI)
 apps/desktop/src-tauri/binaries/*

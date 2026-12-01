@@ -63,6 +63,42 @@ impl AppError {
     pub fn unknown(message: impl Into<String>) -> Self {
         Self::new("unknown", message)
     }
+
+    pub fn file_not_found(path: &str) -> Self {
+        Self::new("file_not_found", format!("File not found: {path}"))
+    }
+
+    pub fn unsupported_format(message: impl Into<String>) -> Self {
+        Self::new("unsupported_format", message)
+    }
+
+    pub fn legacy_format_needs_libreoffice(message: impl Into<String>) -> Self {
+        Self::new("legacy_format_needs_libreoffice", message)
+    }
+
+    pub fn parse_failed(message: impl Into<String>) -> Self {
+        Self::new("parse_failed", message)
+    }
+
+    pub fn ocr_failed(message: impl Into<String>) -> Self {
+        Self::new("ocr_failed", message)
+    }
+
+    pub fn embed_failed(message: impl Into<String>) -> Self {
+        Self::new("embed_failed", message)
+    }
+
+    pub fn course_not_found(id: &str) -> Self {
+        Self::new("course_not_found", format!("Course not found: {id}"))
+    }
+
+    pub fn material_not_found(id: &str) -> Self {
+        Self::new("material_not_found", format!("Material not found: {id}"))
+    }
+
+    pub fn plan_not_found(id: &str) -> Self {
+        Self::new("plan_not_found", format!("Study plan not found: {id}"))
+    }
 }
 
 impl fmt::Display for AppError {

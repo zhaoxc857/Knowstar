@@ -1,0 +1,186 @@
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { act, renderHook } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { I18nextProvider } from "react-i18next";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
+import { isLegacyFormatError, useErrorText } from "@/lib/errors";
+import { api, type Course, type ImportEvent, type Material, type StudyPlan } from "@/lib/ipc";
+import { loadPdfDocument, toUint8Array } from "@/lib/pdf";
+
+vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
+  GlobalWorkerOptions: { workerSrc: "" },
+  getDocument: vi.fn((opts: { data: Uint8Array }) => ({
+    promise: Promise.resolve({ numPages: 1 }),
+    destroy: vi.fn(),
+    opts,
+  })),
+}));
+
+vi.mock("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url", () => ({
+  default: "/assets/pdf.worker.min.mjs",
+}));
+
+describe("M1 IPC contract & PDF/error helpers", () => {
+  afterEach(async () => {
+    clearMocks();
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+  });
+
+  it("invokes all 16 M1 commands with camelCase payload keys and preserves M0", async () => {
+    const calls: Array<{ cmd: string; payload: unknown }> = [];
+    const sampleCourse: Course = {
+      id: "c1",
+      title: "Calculus",
+      description: "MATH 101",
+      isImplicit: false,
+      materialCount: 1,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const sampleMaterial: Material = {
+      id: "m1",
+      courseId: "c1",
+      kind: "pdf",
+      title: "Lecture 1",
+      filePath: "/tmp/lec1.pdf",
+      sha256: "abc",
+      pageCount: 12,
+      parseStatus: "ready",
+      lang: "en",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const samplePlan: StudyPlan = {
+      id: "p1",
+      title: "Midterm",
+      goal: "Ace exam",
+      deadline: 2000,
+      courseId: "c1",
+      materialIds: ["m1"],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      switch (cmd) {
+        case "sidecar_ping":
+          return { version: "0.1.0", python: "3.12" };
+        case "course_list":
+          return [sampleCourse];
+        case "course_create":
+        case "course_update":
+        case "course_promote":
+          return sampleCourse;
+        case "course_delete":
+        case "material_delete":
+        case "plan_delete":
+          return undefined;
+        case "material_import":
+          return sampleMaterial;
+        case "material_list":
+          return [sampleMaterial];
+        case "material_get":
+          return { material: sampleMaterial, sections: [], slideImages: [], textContent: null };
+        case "material_move_to_course":
+          return sampleMaterial;
+        case "material_read_bytes":
+          return [37, 80, 68, 70];
+        case "material_read_slide_image":
+          return "data:image/png;base64,AAAA";
+        case "rag_search":
+          return [];
+        case "plan_list":
+          return [samplePlan];
+        case "plan_upsert":
+          return samplePlan;
+        default:
+          throw new Error(`Unexpected command: ${cmd}`);
+      }
+    });
+
+    expect(await api.sidecarPing()).toEqual({ version: "0.1.0", python: "3.12" });
+    expect(await api.courseList(false)).toHaveLength(1);
+    await api.courseCreate("Calculus", "MATH 101");
+    await api.courseUpdate("c1", "Calculus II", null);
+    await api.courseDelete("c1");
+    await api.coursePromote("c_imp", "Promoted", null);
+    await api.materialList({ courseId: "c1", onlyImplicit: false });
+    await api.materialGet("m1");
+    await api.materialDelete("m1");
+    await api.materialMoveToCourse("m1", "c2");
+    const bytes = await api.materialReadBytes("m1");
+    expect(bytes).toEqual([37, 80, 68, 70]);
+    expect(await api.materialReadSlideImage("m1", 1)).toBe("data:image/png;base64,AAAA");
+    await api.ragSearch({ query: "eigenvalues", courseId: "c1", limit: 5 });
+    expect(await api.planList()).toHaveLength(1);
+    await api.planUpsert({ title: "Midterm", materialIds: ["m1"] });
+    await api.planDelete("p1");
+
+    const receivedEvents: ImportEvent[] = [];
+    const imported = await api.materialImport(
+      { path: "C:\\docs\\lec1.pdf", courseId: "c1", enableVision: true },
+      (e) => receivedEvents.push(e),
+    );
+    expect(imported.id).toBe("m1");
+
+    expect(calls.map((c) => c.cmd)).toContain("material_read_bytes");
+    expect(calls.find((c) => c.cmd === "material_move_to_course")?.payload).toEqual({
+      materialId: "m1",
+      targetCourseId: "c2",
+    });
+    expect(calls.find((c) => c.cmd === "course_promote")?.payload).toEqual({
+      courseId: "c_imp",
+      title: "Promoted",
+      description: null,
+    });
+  });
+
+  it("normalizes PDF bytes defensively and clones via slice()", async () => {
+    const fromArray = toUint8Array([1, 2, 3]);
+    expect(fromArray).toBeInstanceOf(Uint8Array);
+    expect(Array.from(fromArray)).toEqual([1, 2, 3]);
+
+    const ab = new Uint8Array([4, 5, 6]).buffer;
+    expect(Array.from(toUint8Array(ab))).toEqual([4, 5, 6]);
+
+    const source = new Uint8Array([10, 20, 30]);
+    const task = loadPdfDocument(source) as unknown as { opts: { data: Uint8Array } };
+    expect(task.opts.data).toBeInstanceOf(Uint8Array);
+    expect(task.opts.data).not.toBe(source);
+    expect(Array.from(task.opts.data)).toEqual([10, 20, 30]);
+  });
+
+  it("detects legacy_format_needs_libreoffice AppError", () => {
+    expect(isLegacyFormatError({ code: "legacy_format_needs_libreoffice", message: "no soffice" })).toBe(true);
+    expect(isLegacyFormatError({ code: "parse_failed", message: "bad pdf" })).toBe(false);
+    expect(isLegacyFormatError(new Error("generic"))).toBe(false);
+  });
+
+  it("formats AppError with locale-aware colon in en-US and zh-CN", async () => {
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(I18nextProvider, { i18n, children });
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    const { result: enResult } = renderHook(() => useErrorText(), { wrapper });
+    expect(enResult.current({ code: "file_not_found", message: "/missing.pdf" })).toBe(
+      "File not found: /missing.pdf",
+    );
+
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+    const { result: zhResult } = renderHook(() => useErrorText(), { wrapper });
+    expect(zhResult.current({ code: "file_not_found", message: "/missing.pdf" })).toBe(
+      "找不到文件：/missing.pdf",
+    );
+  });
+});

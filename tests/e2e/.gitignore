@@ -1,0 +1,6 @@
+.generated/
+reports/
+rust_e2e/target/
+__pycache__/
+.pytest_cache/
+*.pyc

@@ -1,0 +1,258 @@
+import { QueryClient } from "@tanstack/react-query";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Route } from "react-router";
+import type { Course, Material } from "@/lib/ipc";
+import { renderWithProviders } from "@/test/testUtils";
+import { HomePage } from "@/features/home/HomePage";
+import { SingleFilePage } from "./SingleFilePage";
+
+describe("SingleFilePage & HomePage Quick Import", () => {
+  afterEach(() => {
+    clearMocks();
+    vi.restoreAllMocks();
+  });
+
+  it("renders active Quick Import on HomePage without comingSoon stub", async () => {
+    const standalone: Material = {
+      id: "m_s1",
+      courseId: "c_implicit",
+      kind: "pdf",
+      title: "QuickNotes.pdf",
+      filePath: "/tmp/QuickNotes.pdf",
+      sha256: "s1",
+      pageCount: 4,
+      parseStatus: "ready",
+      lang: "en",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "settings_get") {
+        return { uiLang: "zh-CN", outputLang: null, theme: "system", roles: {} };
+      }
+      if (cmd === "material_list") return [standalone];
+      return undefined;
+    });
+
+    renderWithProviders(<HomePage />, { route: "/", path: "/" });
+
+    await screen.findByTestId("home-quick-import-card");
+    expect(screen.queryByText("即将推出")).not.toBeInTheDocument();
+    await screen.findByText("QuickNotes.pdf");
+  });
+
+  it("lists standalone files without implicit course wrapper and supports Promote & Move", async () => {
+    const explicitCourses: Course[] = [
+      {
+        id: "c_exp",
+        title: "Discrete Math",
+        description: null,
+        isImplicit: false,
+        materialCount: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    let standaloneFiles: Material[] = [
+      {
+        id: "m1",
+        courseId: "c_imp_1",
+        kind: "pptx",
+        title: "Graphs.pptx",
+        filePath: "/docs/Graphs.pptx",
+        sha256: "g1",
+        pageCount: 15,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "m2",
+        courseId: "c_imp_2",
+        kind: "txt",
+        title: "CheatSheet.txt",
+        filePath: "/docs/CheatSheet.txt",
+        sha256: "g2",
+        pageCount: 1,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "material_list") return [...standaloneFiles];
+      if (cmd === "course_list") return explicitCourses;
+      if (cmd === "material_move_to_course") {
+        const { materialId, targetCourseId } = args as {
+          materialId: string;
+          targetCourseId: string;
+        };
+        standaloneFiles = standaloneFiles.filter((m) => m.id !== materialId);
+        return { id: materialId, courseId: targetCourseId };
+      }
+      if (cmd === "course_promote") {
+        const { courseId, title, description } = args as {
+          courseId: string;
+          title: string;
+          description: string | null;
+        };
+        return {
+          id: courseId,
+          title,
+          description,
+          isImplicit: false,
+          materialCount: 1,
+          createdAt: 2000,
+          updatedAt: 2000,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, {
+      route: "/files",
+      path: "/files",
+      extraRoutes: [
+        <Route key="course" path="/courses/:courseId" element={<div>Promoted Course View</div>} />,
+      ],
+    });
+
+    await screen.findByText("Graphs.pptx");
+    await screen.findByText("CheatSheet.txt");
+    expect(screen.queryByText("c_imp_1")).not.toBeInTheDocument();
+
+    // Move second file into existing course
+    const moveBtns = screen.getAllByRole("button", { name: "移入" });
+    fireEvent.click(moveBtns[1]);
+    await waitFor(() => expect(screen.queryByText("CheatSheet.txt")).not.toBeInTheDocument());
+
+    // Promote first file to a course
+    fireEvent.click(screen.getByRole("button", { name: "升级为课程" }));
+    await screen.findByTestId("promote-course-form");
+    fireEvent.change(screen.getByLabelText("课程名称"), { target: { value: "Graph Theory" } });
+    fireEvent.click(screen.getByRole("button", { name: "确认升级" }));
+
+    await screen.findByText("Promoted Course View");
+    expect(calls.find((c) => c.cmd === "course_promote")?.args).toEqual({
+      courseId: "c_imp_1",
+      title: "Graph Theory",
+      description: null,
+    });
+  });
+
+  it("invalidates ['plans'] query when deleting a standalone material", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+
+    mockIPC((cmd) => {
+      if (cmd === "material_list") {
+        return [
+          {
+            id: "m_sf",
+            courseId: "c_imp",
+            kind: "txt",
+            title: "Notes.txt",
+            filePath: "/docs/Notes.txt",
+            sha256: "sf1",
+            pageCount: 1,
+            parseStatus: "ready",
+            lang: "en",
+            visionUsed: false,
+            visionSkippedReason: null,
+            warnings: [],
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "course_list") return [];
+      if (cmd === "material_delete") return undefined;
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
+    await screen.findByText("Notes.txt");
+
+    fireEvent.click(screen.getByLabelText("删除"));
+    await waitFor(() =>
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
+    );
+  });
+
+  it("clears stale actionError when a subsequent deleteMutation runs and succeeds", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    let standaloneFiles: Material[] = [
+      {
+        id: "m_err_clear",
+        courseId: "c_imp",
+        kind: "txt",
+        title: "RetryFile.txt",
+        filePath: "/docs/RetryFile.txt",
+        sha256: "ec1",
+        pageCount: 1,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "material_list") return [...standaloneFiles];
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c_target",
+            title: "Target Course",
+            description: null,
+            isImplicit: false,
+            materialCount: 0,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "material_move_to_course") {
+        throw { code: "course_not_found", message: "Course not found" };
+      }
+      if (cmd === "material_delete") {
+        standaloneFiles = [];
+        return undefined;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
+    await screen.findByText("RetryFile.txt");
+
+    fireEvent.click(screen.getByRole("button", { name: "移入" }));
+    await screen.findByText(/找不到课程|Course not found/);
+
+    fireEvent.click(screen.getByLabelText("删除"));
+    await waitFor(() =>
+      expect(screen.queryByText("RetryFile.txt")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText(/找不到课程|Course not found/)).not.toBeInTheDocument();
+  });
+});

@@ -1,0 +1,2045 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::db::now_millis;
+use crate::error::{AppError, AppResult};
+use crate::llm::vision_bridge;
+use crate::materials::{
+    ImportEvent, Material, MaterialKind, ParseStatus, SlideImage, get_course, get_material,
+    row_to_material,
+};
+use crate::rag::chunker::{self, ChunkRow, SectionRow};
+use crate::sidecar::{DocSection, DocTree, EmbedParams, ParseParams, SidecarProgress};
+use crate::state::AppState;
+
+const EMBED_BATCH_SIZE: usize = 32;
+pub const EMBEDDING_DIM: usize = 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedSlide {
+    page: i32,
+    image_path: String,
+    notes: Option<String>,
+}
+
+fn compute_sha256_blocking(path: &Path) -> AppResult<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+pub(crate) fn f32_slice_to_le_bytes(vec: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vec.len() * 4);
+    for &val in vec {
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out
+}
+
+fn needs_vision_upgrade(
+    want_vision: bool,
+    vision_used: bool,
+    vision_skipped_reason: Option<&str>,
+) -> bool {
+    want_vision
+        && !vision_used
+        && vision_skipped_reason
+            .map(str::trim)
+            .is_some_and(|r| !r.is_empty())
+}
+
+fn find_active_duplicate(
+    conn: &Connection,
+    course_id: Option<&str>,
+    sha256: &str,
+) -> AppResult<Option<Material>> {
+    let row: Option<(Material, Option<String>)> = match course_id {
+        Some(cid) => conn
+            .query_row(
+                "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
+                        m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
+                        m.text_content, m.created_at, m.updated_at
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.course_id = ?1 AND m.sha256 = ?2
+                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
+                 LIMIT 1",
+                params![cid, sha256],
+                row_to_material,
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
+                        m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
+                        m.text_content, m.created_at, m.updated_at
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE c.is_implicit = 1 AND m.sha256 = ?1
+                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
+                 LIMIT 1",
+                [sha256],
+                row_to_material,
+            )
+            .optional()?,
+    };
+    Ok(row.map(|(m, _)| m))
+}
+
+struct CachedMaterialRecord {
+    kind: String,
+    page_count: i32,
+    lang: Option<String>,
+    vision_used: bool,
+    vision_skipped_reason: Option<String>,
+    warnings_json: String,
+    text_content: Option<String>,
+    sections: Vec<SectionRow>,
+    chunks: Vec<ChunkRow>,
+    embeddings_blob: Vec<u8>,
+    slides: Vec<CachedSlide>,
+}
+
+fn load_material_cache(conn: &Connection, sha256: &str) -> AppResult<Option<CachedMaterialRecord>> {
+    type CacheTuple = (
+        String,
+        i32,
+        Option<String>,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+        String,
+        Vec<u8>,
+        String,
+    );
+    let row: Option<CacheTuple> = conn
+        .query_row(
+            "SELECT kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
+                    text_content, sections_json, chunks_json, embeddings_blob, slides_json
+             FROM material_cache
+             WHERE sha256 = ?1",
+            [sha256],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        kind,
+        page_count,
+        lang,
+        vision_used,
+        vision_skipped_reason,
+        warnings_json,
+        text_content,
+        sections_json,
+        chunks_json,
+        embeddings_blob,
+        slides_json,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let sections: Vec<SectionRow> = serde_json::from_str(&sections_json)?;
+    let chunks: Vec<ChunkRow> = serde_json::from_str(&chunks_json)?;
+    let slides: Vec<CachedSlide> = serde_json::from_str(&slides_json)?;
+
+    // Ensure embedding blob matches chunk count * 1024 * 4 bytes and slide files still exist
+    let expected_blob_len = chunks.len() * EMBEDDING_DIM * 4;
+    if embeddings_blob.len() != expected_blob_len {
+        return Ok(None);
+    }
+    if slides
+        .iter()
+        .any(|s| !s.image_path.is_empty() && !Path::new(&s.image_path).is_file())
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(CachedMaterialRecord {
+        kind,
+        page_count,
+        lang,
+        vision_used: vision_used != 0,
+        vision_skipped_reason,
+        warnings_json,
+        text_content,
+        sections,
+        chunks,
+        embeddings_blob,
+        slides,
+    }))
+}
+
+fn collect_slides_from_section(sec: &DocSection, map: &mut HashMap<i32, SlideImage>) {
+    for block in &sec.blocks {
+        let page = block.page.max(1);
+        if let Some(ref slide_img) = block.slide_image_path
+            && !slide_img.trim().is_empty()
+        {
+            let entry = map.entry(page).or_insert_with(|| SlideImage {
+                page,
+                image_path: slide_img.clone(),
+                notes: None,
+            });
+            if entry.image_path.is_empty() {
+                entry.image_path = slide_img.clone();
+            }
+        }
+        if block.block_type == "notes"
+            && let Some(ref note_txt) = block.text
+        {
+            let trimmed = note_txt.trim();
+            if !trimmed.is_empty() {
+                let entry = map.entry(page).or_insert_with(|| SlideImage {
+                    page,
+                    image_path: String::new(),
+                    notes: None,
+                });
+                match entry.notes {
+                    Some(ref mut existing) => {
+                        existing.push('\n');
+                        existing.push_str(trimmed);
+                    }
+                    None => entry.notes = Some(trimmed.to_string()),
+                }
+            }
+        }
+    }
+    for child in &sec.children {
+        collect_slides_from_section(child, map);
+    }
+}
+
+fn collect_slides(doctree: &DocTree) -> Vec<SlideImage> {
+    let mut by_page: HashMap<i32, SlideImage> = HashMap::new();
+    for sec in &doctree.sections {
+        collect_slides_from_section(sec, &mut by_page);
+    }
+    let mut slides: Vec<SlideImage> = by_page
+        .into_values()
+        .filter(|s| !s.image_path.trim().is_empty())
+        .collect();
+    slides.sort_by_key(|s| s.page);
+    slides
+}
+
+fn append_section_text(sec: &DocSection, out: &mut String) {
+    if !sec.title.trim().is_empty() {
+        let hashes = "#".repeat(sec.level.clamp(1, 6) as usize);
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let _ = write!(out, "{hashes} {}", sec.title.trim());
+    }
+    for block in &sec.blocks {
+        if let Some(ref txt) = block.text {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(trimmed);
+            }
+        }
+    }
+    for child in &sec.children {
+        append_section_text(child, out);
+    }
+}
+
+fn build_text_content(doctree: &DocTree) -> Option<String> {
+    let mut out = String::new();
+    for sec in &doctree.sections {
+        append_section_text(sec, &mut out);
+    }
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn remove_import_files(dest_file: Option<&Path>, asset_dir: Option<&Path>) {
+    if let Some(file) = dest_file
+        && file.exists()
+    {
+        let _ = std::fs::remove_file(file);
+    }
+    if let Some(dir) = asset_dir
+        && dir.exists()
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+struct SupersededFiles {
+    file_path: String,
+    slide_paths: Vec<String>,
+}
+
+fn remove_superseded_files(old: &SupersededFiles, new_dest_file: &Path) {
+    let old_file = Path::new(&old.file_path);
+    if old_file != new_dest_file && old_file.exists() {
+        let _ = std::fs::remove_file(old_file);
+    }
+    for slide_path in &old.slide_paths {
+        let p = Path::new(slide_path);
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(slides_dir) = p.parent() {
+            let _ = std::fs::remove_dir(slides_dir);
+            if let Some(asset_dir) = slides_dir.parent() {
+                let _ = std::fs::remove_dir(asset_dir);
+            }
+        }
+    }
+    let old_asset_dir = old_file.with_extension("");
+    let new_asset_dir = new_dest_file.with_extension("");
+    if old_file.parent() == new_dest_file.parent()
+        && old_asset_dir != new_asset_dir
+        && old_asset_dir.is_dir()
+    {
+        let _ = std::fs::remove_dir_all(&old_asset_dir);
+    }
+}
+
+fn normalize_doctree_run_id_titles(doctree: &mut DocTree, run_id: &str, file_stem: &str) {
+    if doctree.title.trim().is_empty() || doctree.title.trim() == run_id {
+        doctree.title = file_stem.to_string();
+    }
+    fn normalize_sections(sections: &mut [DocSection], run_id: &str, file_stem: &str) {
+        for sec in sections {
+            if sec.title.trim().is_empty() || sec.title.trim() == run_id {
+                sec.title = file_stem.to_string();
+            }
+            normalize_sections(&mut sec.children, run_id, file_stem);
+        }
+    }
+    normalize_sections(&mut doctree.sections, run_id, file_stem);
+}
+
+fn cleanup_failed_import(
+    conn: &mut Connection,
+    material_id: Option<&str>,
+    created_implicit_course_id: Option<&str>,
+    dest_file: Option<&Path>,
+    asset_dir: Option<&Path>,
+) {
+    let now = now_millis();
+    if let Some(mid) = material_id {
+        if created_implicit_course_id.is_some() {
+            let _ = conn.execute(
+                "UPDATE material SET parse_status = 'failed', deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![mid, now],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE material SET parse_status = 'failed', updated_at = ?2 WHERE id = ?1",
+                params![mid, now],
+            );
+        }
+    }
+    if let Some(cid) = created_implicit_course_id {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM material WHERE course_id = ?1 AND deleted_at IS NULL",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if count == 0 {
+            let _ = conn.execute(
+                "UPDATE course SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND is_implicit = 1",
+                params![cid, now],
+            );
+        }
+    }
+    remove_import_files(dest_file, asset_dir);
+}
+
+struct CacheHydrationParams<'a> {
+    material_id: &'a str,
+    existing_material: Option<&'a Material>,
+    requested_course_id: Option<&'a str>,
+    title: &'a str,
+    dest_file_path: &'a Path,
+    sha256: &'a str,
+    cache: CachedMaterialRecord,
+    slides_dir: &'a Path,
+}
+
+fn hydrate_from_cache(
+    conn: &mut Connection,
+    req: CacheHydrationParams<'_>,
+) -> AppResult<Material> {
+    let now = now_millis();
+    let cache = req.cache;
+
+    let mut copied_slides = Vec::with_capacity(cache.slides.len());
+    if !cache.slides.is_empty() {
+        std::fs::create_dir_all(req.slides_dir)?;
+        for slide in &cache.slides {
+            let src = Path::new(&slide.image_path);
+            let file_name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("slide.png");
+            let dest = req.slides_dir.join(file_name);
+            std::fs::copy(src, &dest)?;
+            copied_slides.push(SlideImage {
+                page: slide.page,
+                image_path: dest.to_string_lossy().into_owned(),
+                notes: slide.notes.clone(),
+            });
+        }
+    }
+
+    let mut sec_id_map: HashMap<String, String> = HashMap::with_capacity(cache.sections.len());
+    for sec in &cache.sections {
+        sec_id_map.insert(sec.id.clone(), Uuid::now_v7().to_string());
+    }
+
+    let tx = conn.transaction()?;
+
+    let (target_material_id, target_course_id, old_files) = match req.existing_material {
+        Some(existing) => {
+            let mut old_slide_paths = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT image_path FROM material_slide WHERE material_id = ?1",
+                )?;
+                let rows = stmt.query_map([&existing.id], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    old_slide_paths.push(r?);
+                }
+            }
+            tx.execute("DELETE FROM chunk_vec WHERE material_id = ?1", [&existing.id])?;
+            tx.execute("DELETE FROM chunk WHERE material_id = ?1", [&existing.id])?;
+            tx.execute(
+                "DELETE FROM material_slide WHERE material_id = ?1",
+                [&existing.id],
+            )?;
+            tx.execute("DELETE FROM section WHERE material_id = ?1", [&existing.id])?;
+            tx.execute(
+                "UPDATE material
+                 SET title = ?1, file_path = ?2, page_count = ?3, parse_status = 'ready',
+                     lang = ?4, vision_used = ?5, vision_skipped_reason = ?6, warnings_json = ?7,
+                     text_content = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    req.title,
+                    req.dest_file_path.to_string_lossy().as_ref(),
+                    cache.page_count,
+                    cache.lang,
+                    if cache.vision_used { 1i64 } else { 0i64 },
+                    cache.vision_skipped_reason,
+                    cache.warnings_json,
+                    cache.text_content,
+                    now,
+                    existing.id,
+                ],
+            )?;
+            (
+                existing.id.clone(),
+                existing.course_id.clone(),
+                Some(SupersededFiles {
+                    file_path: existing.file_path.clone(),
+                    slide_paths: old_slide_paths,
+                }),
+            )
+        }
+        None => {
+            let target_cid = match req.requested_course_id {
+                Some(cid) => cid.to_string(),
+                None => {
+                    let cid = Uuid::now_v7().to_string();
+                    tx.execute(
+                        "INSERT INTO course (id, title, is_implicit, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)",
+                        params![cid, req.title, now],
+                    )?;
+                    cid
+                }
+            };
+            tx.execute(
+                "INSERT INTO material (
+                    id, course_id, kind, title, file_path, sha256, page_count, parse_status,
+                    lang, vision_used, vision_skipped_reason, warnings_json, text_content, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'ready', ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                params![
+                    req.material_id,
+                    target_cid,
+                    cache.kind,
+                    req.title,
+                    req.dest_file_path.to_string_lossy().as_ref(),
+                    req.sha256,
+                    cache.page_count,
+                    cache.lang,
+                    if cache.vision_used { 1i64 } else { 0i64 },
+                    cache.vision_skipped_reason,
+                    cache.warnings_json,
+                    cache.text_content,
+                    now,
+                ],
+            )?;
+            (req.material_id.to_string(), target_cid, None)
+        }
+    };
+
+    for sec in &cache.sections {
+        let new_sec_id = sec_id_map
+            .get(&sec.id)
+            .cloned()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        let new_parent_id = sec
+            .parent_id
+            .as_ref()
+            .and_then(|pid| sec_id_map.get(pid).cloned());
+        tx.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                new_sec_id,
+                target_material_id,
+                new_parent_id,
+                sec.ord,
+                sec.level,
+                sec.title,
+                sec.page_start,
+                sec.page_end,
+            ],
+        )?;
+    }
+
+    for slide in &copied_slides {
+        tx.execute(
+            "INSERT INTO material_slide (material_id, page, image_path, notes)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![target_material_id, slide.page, slide.image_path, slide.notes],
+        )?;
+    }
+
+    let stride = EMBEDDING_DIM * 4;
+    for (idx, chunk) in cache.chunks.iter().enumerate() {
+        let new_chunk_id = Uuid::now_v7().to_string();
+        let new_sec_id = sec_id_map
+            .get(&chunk.section_id)
+            .cloned()
+            .unwrap_or_else(|| chunk.section_id.clone());
+        tx.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new_chunk_id,
+                new_sec_id,
+                target_material_id,
+                chunk.ord,
+                chunk.text,
+                chunk.page_start,
+                chunk.page_end,
+                chunk.bbox_json,
+                chunk.token_count,
+            ],
+        )?;
+
+        let start = idx * stride;
+        let end = start + stride;
+        let emb_bytes = &cache.embeddings_blob[start..end];
+        tx.execute(
+            "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
+            params![new_chunk_id, target_material_id, emb_bytes],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE course SET updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+        params![target_course_id, now],
+    )?;
+
+    tx.commit()?;
+
+    if let Some(old_files) = old_files {
+        remove_superseded_files(&old_files, req.dest_file_path);
+    }
+
+    let (mat, _) = get_material(conn, &target_material_id)?;
+    Ok(mat)
+}
+
+pub async fn import_material<F>(
+    state: &Arc<AppState>,
+    path: String,
+    course_id: Option<String>,
+    enable_vision: Option<bool>,
+    on_event: F,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
+    let emit = Arc::new(on_event);
+    let res = import_material_inner(state, path, course_id, enable_vision, Arc::clone(&emit)).await;
+    if let Err(ref err) = res {
+        emit(ImportEvent::Error {
+            code: err.code.to_string(),
+            message: err.message.clone(),
+        });
+    }
+    res
+}
+
+async fn import_material_inner<F>(
+    state: &Arc<AppState>,
+    path: String,
+    course_id: Option<String>,
+    enable_vision: Option<bool>,
+    emit: Arc<F>,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
+    let src_path = PathBuf::from(path.trim());
+    if !src_path.is_file() {
+        return Err(AppError::file_not_found(&path));
+    }
+
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let kind = MaterialKind::from_extension(&ext)?;
+
+    let file_stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled")
+        .to_string();
+
+    let requested_course_id = course_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(ref cid) = requested_course_id {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let _ = get_course(&conn, cid)?;
+    }
+
+    let src_for_hash = src_path.clone();
+    let sha256 = tokio::task::spawn_blocking(move || compute_sha256_blocking(&src_for_hash))
+        .await
+        .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))??;
+
+    let want_vision = enable_vision.unwrap_or(true);
+    let mut upgrading_existing: Option<Material> = None;
+    let mut cache_hit_for_hydration: Option<(CachedMaterialRecord, Option<Material>)> = None;
+
+    // 1. Check active duplicate in target scope
+    {
+        let existing_opt = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            find_active_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
+        };
+        if let Some(existing) = existing_opt {
+            if !needs_vision_upgrade(
+                want_vision,
+                existing.vision_used,
+                existing.vision_skipped_reason.as_deref(),
+            ) {
+                emit(ImportEvent::Deduplicated {
+                    material_id: existing.id.clone(),
+                });
+                emit(ImportEvent::Ready {
+                    material: existing.clone(),
+                });
+                return Ok(existing);
+            }
+
+            let cached_opt = {
+                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                load_material_cache(&conn, &sha256)?
+            };
+            if let Some(cached) = cached_opt
+                && !needs_vision_upgrade(
+                    want_vision,
+                    cached.vision_used,
+                    cached.vision_skipped_reason.as_deref(),
+                )
+            {
+                cache_hit_for_hydration = Some((cached, Some(existing)));
+            } else {
+                upgrading_existing = Some(existing);
+            }
+        }
+    }
+
+    // 2. Check material_cache by sha256
+    if cache_hit_for_hydration.is_none() && upgrading_existing.is_none() {
+        let cached_opt = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            load_material_cache(&conn, &sha256)?
+        };
+
+        if let Some(cached) = cached_opt
+            && !needs_vision_upgrade(
+                want_vision,
+                cached.vision_used,
+                cached.vision_skipped_reason.as_deref(),
+            )
+        {
+            cache_hit_for_hydration = Some((cached, None));
+        }
+    }
+
+    if let Some((cached, existing_for_cache)) = cache_hit_for_hydration {
+        let staging_id = Uuid::now_v7().to_string();
+        let materials_dir = state.data_dir.join("materials");
+        let asset_dir = materials_dir.join(&staging_id);
+        let dest_file = materials_dir.join(format!("{staging_id}.{ext}"));
+        let slides_dir = asset_dir.join("slides");
+
+        let hydrate_res: AppResult<Material> = (|| {
+            std::fs::create_dir_all(&materials_dir)?;
+            std::fs::copy(&src_path, &dest_file)?;
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            hydrate_from_cache(
+                &mut conn,
+                CacheHydrationParams {
+                    material_id: &staging_id,
+                    existing_material: existing_for_cache.as_ref(),
+                    requested_course_id: requested_course_id.as_deref(),
+                    title: &file_stem,
+                    dest_file_path: &dest_file,
+                    sha256: &sha256,
+                    cache: cached,
+                    slides_dir: &slides_dir,
+                },
+            )
+        })();
+
+        let mat = match hydrate_res {
+            Ok(m) => m,
+            Err(err) => {
+                remove_import_files(Some(&dest_file), Some(&asset_dir));
+                return Err(err);
+            }
+        };
+
+        emit(ImportEvent::Deduplicated {
+            material_id: mat.id.clone(),
+        });
+        emit(ImportEvent::Ready {
+            material: mat.clone(),
+        });
+        return Ok(mat);
+    }
+
+    // 3. Cache miss or Vision upgrade -> full import pipeline
+    let run_id = Uuid::now_v7().to_string();
+    let target_material_id = upgrading_existing
+        .as_ref()
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| run_id.clone());
+    let materials_dir = state.data_dir.join("materials");
+    let asset_dir = materials_dir.join(&run_id);
+    let slides_out_dir = asset_dir.join("slides");
+    let images_out_dir = asset_dir.join("images");
+    let dest_file = materials_dir.join(format!("{run_id}.{ext}"));
+
+    let init_res: AppResult<(String, Option<String>)> = (|| {
+        std::fs::create_dir_all(&slides_out_dir)?;
+        std::fs::create_dir_all(&images_out_dir)?;
+        std::fs::copy(&src_path, &dest_file)?;
+
+        if let Some(ref existing) = upgrading_existing {
+            return Ok((existing.course_id.clone(), None));
+        }
+
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let now = now_millis();
+        let tx = conn.transaction()?;
+        let (cid, implicit_cid) = match requested_course_id {
+            Some(cid) => (cid, None),
+            None => {
+                let cid = Uuid::now_v7().to_string();
+                tx.execute(
+                    "INSERT INTO course (id, title, is_implicit, created_at, updated_at) VALUES (?1, ?2, 1, ?3, ?3)",
+                    params![cid, file_stem, now],
+                )?;
+                (cid.clone(), Some(cid))
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO material (
+                id, course_id, kind, title, file_path, sha256, page_count, parse_status,
+                warnings_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 'parsing', '[]', ?7, ?7)",
+            params![
+                target_material_id,
+                cid,
+                kind.as_str(),
+                file_stem,
+                dest_file.to_string_lossy().as_ref(),
+                sha256,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok((cid, implicit_cid))
+    })();
+
+    let (target_course_id, created_implicit_course_id) = match init_res {
+        Ok(ids) => ids,
+        Err(err) => {
+            remove_import_files(Some(&dest_file), Some(&asset_dir));
+            return Err(err);
+        }
+    };
+    let db_mat_id_for_cleanup = if upgrading_existing.is_none() {
+        Some(target_material_id.as_str())
+    } else {
+        None
+    };
+
+    emit(ImportEvent::Progress {
+        stage: "parse".to_string(),
+        done: 0,
+        total: 1,
+    });
+
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<SidecarProgress>();
+    let emit_prog = Arc::clone(&emit);
+    let state_prog = Arc::clone(state);
+    let mat_id_prog = if upgrading_existing.is_none() {
+        Some(target_material_id.clone())
+    } else {
+        None
+    };
+
+    let prog_task = tokio::spawn(async move {
+        let mut switched_to_ocr = false;
+        while let Some(prog) = prog_rx.recv().await {
+            if prog.stage == "ocr" && !switched_to_ocr {
+                switched_to_ocr = true;
+                if let Some(ref mid) = mat_id_prog
+                    && let Ok(conn) = state_prog.db.lock()
+                {
+                    let _ = conn.execute(
+                        "UPDATE material SET parse_status = 'ocr', updated_at = ?2 WHERE id = ?1",
+                        params![mid, now_millis()],
+                    );
+                }
+            }
+            emit_prog(ImportEvent::Progress {
+                stage: prog.stage,
+                done: prog.done,
+                total: prog.total,
+            });
+        }
+    });
+
+    let parse_params = ParseParams {
+        path: dest_file.to_string_lossy().into_owned(),
+        kind: Some(kind.as_str().to_string()),
+        ocr: Some("auto".to_string()),
+        render_slides: Some(matches!(kind, MaterialKind::Pptx | MaterialKind::Ppt)),
+        slides_out_dir: Some(slides_out_dir.to_string_lossy().into_owned()),
+        images_out_dir: Some(images_out_dir.to_string_lossy().into_owned()),
+        title_hint: Some(file_stem.clone()),
+    };
+
+    let parse_res = state.sidecar.parse(parse_params, Some(prog_tx)).await;
+    let _ = prog_task.await;
+
+    let mut doctree = match parse_res {
+        Ok(mut dt) => {
+            normalize_doctree_run_id_titles(&mut dt, &run_id, &file_stem);
+            dt
+        }
+        Err(err) => {
+            if let Ok(mut conn) = state.db.lock() {
+                cleanup_failed_import(
+                    &mut conn,
+                    db_mat_id_for_cleanup,
+                    created_implicit_course_id.as_deref(),
+                    Some(&dest_file),
+                    Some(&asset_dir),
+                );
+            } else {
+                remove_import_files(Some(&dest_file), Some(&asset_dir));
+            }
+            return Err(err);
+        }
+    };
+
+    // Vision bridge
+    let vision_outcome = vision_bridge::enrich_doctree_with_vision(
+        &state.http,
+        &state.db,
+        state.secrets.as_ref(),
+        &mut doctree,
+        want_vision,
+        {
+            let emit_v = Arc::clone(&emit);
+            move |done, total| {
+                emit_v(ImportEvent::Progress {
+                    stage: "vision".to_string(),
+                    done,
+                    total,
+                });
+            }
+        },
+    )
+    .await;
+
+    let mut warnings = doctree.warnings.clone();
+    for (code, message) in &vision_outcome.warnings {
+        warnings.push(message.clone());
+        emit(ImportEvent::Warning {
+            code: code.clone(),
+            message: message.clone(),
+        });
+    }
+
+    // Structural chunking
+    let (sections, chunks) = chunker::chunk_doctree_default(&target_material_id, &doctree);
+
+    // Embedding
+    if upgrading_existing.is_none()
+        && let Ok(conn) = state.db.lock()
+    {
+        let _ = conn.execute(
+            "UPDATE material SET parse_status = 'embedding', updated_at = ?2 WHERE id = ?1",
+            params![target_material_id, now_millis()],
+        );
+    }
+
+    let total_chunks = chunks.len() as u64;
+    emit(ImportEvent::Progress {
+        stage: "embedding".to_string(),
+        done: 0,
+        total: total_chunks,
+    });
+
+    let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
+    for batch in chunks.chunks(EMBED_BATCH_SIZE) {
+        let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
+        let embed_res = state
+            .sidecar
+            .embed(EmbedParams {
+                texts,
+                batch_size: Some(EMBED_BATCH_SIZE),
+            })
+            .await;
+
+        let resp = match embed_res {
+            Ok(r) => r,
+            Err(err) => {
+                if let Ok(mut conn) = state.db.lock() {
+                    cleanup_failed_import(
+                        &mut conn,
+                        db_mat_id_for_cleanup,
+                        created_implicit_course_id.as_deref(),
+                        Some(&dest_file),
+                        Some(&asset_dir),
+                    );
+                } else {
+                    remove_import_files(Some(&dest_file), Some(&asset_dir));
+                }
+                return Err(err);
+            }
+        };
+
+        if resp.embeddings.len() != batch.len()
+            || resp.embeddings.iter().any(|v| v.len() != EMBEDDING_DIM)
+        {
+            let err = AppError::embed_failed(format!(
+                "Sidecar returned {} embeddings (dim={}), expected {} embeddings of dim={EMBEDDING_DIM}",
+                resp.embeddings.len(),
+                resp.dim,
+                batch.len()
+            ));
+            if let Ok(mut conn) = state.db.lock() {
+                cleanup_failed_import(
+                    &mut conn,
+                    db_mat_id_for_cleanup,
+                    created_implicit_course_id.as_deref(),
+                    Some(&dest_file),
+                    Some(&asset_dir),
+                );
+            } else {
+                remove_import_files(Some(&dest_file), Some(&asset_dir));
+            }
+            return Err(err);
+        }
+
+        all_embeddings.extend(resp.embeddings);
+        emit(ImportEvent::Progress {
+            stage: "embedding".to_string(),
+            done: all_embeddings.len() as u64,
+            total: total_chunks,
+        });
+    }
+
+    let slides = collect_slides(&doctree);
+    let text_content = build_text_content(&doctree);
+    let page_count = doctree.page_count.max(1);
+    let final_title = if doctree.title.trim().is_empty() {
+        file_stem.clone()
+    } else {
+        doctree.title.trim().to_string()
+    };
+
+    let mut embeddings_blob = Vec::with_capacity(all_embeddings.len() * EMBEDDING_DIM * 4);
+    for emb in &all_embeddings {
+        embeddings_blob.extend_from_slice(&f32_slice_to_le_bytes(emb));
+    }
+
+    let cached_slides: Vec<CachedSlide> = slides
+        .iter()
+        .map(|s| CachedSlide {
+            page: s.page,
+            image_path: s.image_path.clone(),
+            notes: s.notes.clone(),
+        })
+        .collect();
+
+    let persist_res: AppResult<(Material, Option<SupersededFiles>)> = (|| {
+        let warnings_json = serde_json::to_string(&warnings)?;
+        let sections_json = serde_json::to_string(&sections)?;
+        let chunks_json = serde_json::to_string(&chunks)?;
+        let slides_json = serde_json::to_string(&cached_slides)?;
+
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let now = now_millis();
+        let tx = conn.transaction()?;
+
+        let old_files = if let Some(ref existing) = upgrading_existing {
+            let mut old_slide_paths = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT image_path FROM material_slide WHERE material_id = ?1",
+                )?;
+                let rows = stmt.query_map([&target_material_id], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    old_slide_paths.push(r?);
+                }
+            }
+            tx.execute(
+                "DELETE FROM chunk_vec WHERE material_id = ?1",
+                [&target_material_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chunk WHERE material_id = ?1",
+                [&target_material_id],
+            )?;
+            tx.execute(
+                "DELETE FROM material_slide WHERE material_id = ?1",
+                [&target_material_id],
+            )?;
+            tx.execute(
+                "DELETE FROM section WHERE material_id = ?1",
+                [&target_material_id],
+            )?;
+            Some(SupersededFiles {
+                file_path: existing.file_path.clone(),
+                slide_paths: old_slide_paths,
+            })
+        } else {
+            None
+        };
+
+        for sec in &sections {
+            tx.execute(
+                "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    sec.id,
+                    sec.material_id,
+                    sec.parent_id,
+                    sec.ord,
+                    sec.level,
+                    sec.title,
+                    sec.page_start,
+                    sec.page_end,
+                ],
+            )?;
+        }
+
+        for slide in &slides {
+            tx.execute(
+                "INSERT INTO material_slide (material_id, page, image_path, notes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![target_material_id, slide.page, slide.image_path, slide.notes],
+            )?;
+        }
+
+        for (chunk, emb) in chunks.iter().zip(all_embeddings.iter()) {
+            tx.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    chunk.id,
+                    chunk.section_id,
+                    chunk.material_id,
+                    chunk.ord,
+                    chunk.text,
+                    chunk.page_start,
+                    chunk.page_end,
+                    chunk.bbox_json,
+                    chunk.token_count,
+                ],
+            )?;
+            let emb_bytes = f32_slice_to_le_bytes(emb);
+            tx.execute(
+                "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
+                params![chunk.id, target_material_id, emb_bytes],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE material
+             SET title = ?1, file_path = ?2, page_count = ?3, parse_status = ?4, lang = ?5,
+                 vision_used = ?6, vision_skipped_reason = ?7, warnings_json = ?8,
+                 text_content = ?9, updated_at = ?10
+             WHERE id = ?11",
+            params![
+                final_title,
+                dest_file.to_string_lossy().as_ref(),
+                page_count,
+                ParseStatus::Ready.as_str(),
+                doctree.lang,
+                if vision_outcome.vision_used { 1i64 } else { 0i64 },
+                vision_outcome.vision_skipped_reason,
+                warnings_json,
+                text_content,
+                now,
+                target_material_id,
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE course SET updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![target_course_id, now],
+        )?;
+
+        tx.execute(
+            "INSERT INTO material_cache (
+                sha256, kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
+                text_content, sections_json, chunks_json, embeddings_blob, slides_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+             ON CONFLICT(sha256) DO UPDATE SET
+                kind = excluded.kind,
+                page_count = excluded.page_count,
+                lang = excluded.lang,
+                vision_used = excluded.vision_used,
+                vision_skipped_reason = excluded.vision_skipped_reason,
+                warnings_json = excluded.warnings_json,
+                text_content = excluded.text_content,
+                sections_json = excluded.sections_json,
+                chunks_json = excluded.chunks_json,
+                embeddings_blob = excluded.embeddings_blob,
+                slides_json = excluded.slides_json,
+                updated_at = excluded.updated_at",
+            params![
+                sha256,
+                kind.as_str(),
+                page_count,
+                doctree.lang,
+                if vision_outcome.vision_used { 1i64 } else { 0i64 },
+                vision_outcome.vision_skipped_reason,
+                warnings_json,
+                text_content,
+                sections_json,
+                chunks_json,
+                embeddings_blob,
+                slides_json,
+                now,
+            ],
+        )?;
+
+        tx.commit()?;
+        let (mat, _) = get_material(&conn, &target_material_id)?;
+        Ok((mat, old_files))
+    })();
+
+    let (material, old_files_opt) = match persist_res {
+        Ok(res) => res,
+        Err(err) => {
+            if let Ok(mut conn) = state.db.lock() {
+                cleanup_failed_import(
+                    &mut conn,
+                    db_mat_id_for_cleanup,
+                    created_implicit_course_id.as_deref(),
+                    Some(&dest_file),
+                    Some(&asset_dir),
+                );
+            } else {
+                remove_import_files(Some(&dest_file), Some(&asset_dir));
+            }
+            return Err(err);
+        }
+    };
+
+    if let Some(old_files) = old_files_opt {
+        remove_superseded_files(&old_files, &dest_file);
+    }
+
+    emit(ImportEvent::Ready {
+        material: material.clone(),
+    });
+    Ok(material)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use futures_util::future::BoxFuture;
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::db::open_memory;
+    use crate::materials::{course_create, course_list, material_delete, material_get};
+    use crate::secrets::MemoryStore;
+    use crate::sidecar::{
+        DocBlock, DocSection, DocTree, EmbedResponse, OcrParams, OcrResponse, SidecarClient,
+        SidecarInfo,
+    };
+
+    struct MockSidecar {
+        parse_calls: AtomicUsize,
+        embed_calls: AtomicUsize,
+        legacy_error: bool,
+    }
+
+    impl MockSidecar {
+        fn new(legacy_error: bool) -> Self {
+            Self {
+                parse_calls: AtomicUsize::new(0),
+                embed_calls: AtomicUsize::new(0),
+                legacy_error,
+            }
+        }
+    }
+
+    impl SidecarClient for MockSidecar {
+        fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+            Box::pin(async {
+                Ok(SidecarInfo {
+                    version: "0.1.0".to_string(),
+                    python: "3.12.0".to_string(),
+                })
+            })
+        }
+
+        fn parse(
+            &self,
+            _params: ParseParams,
+            progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+        ) -> BoxFuture<'_, AppResult<DocTree>> {
+            self.parse_calls.fetch_add(1, Ordering::SeqCst);
+            let legacy = self.legacy_error;
+            Box::pin(async move {
+                if legacy {
+                    return Err(AppError::legacy_format_needs_libreoffice(
+                        "LibreOffice is required to convert legacy .ppt/.doc",
+                    ));
+                }
+                if let Some(tx) = progress_tx {
+                    let _ = tx.send(SidecarProgress {
+                        id: 1,
+                        stage: "ocr".to_string(),
+                        done: 1,
+                        total: 1,
+                    });
+                }
+                Ok(DocTree {
+                    title: "Eigenvalues Lecture".to_string(),
+                    kind: "pdf".to_string(),
+                    lang: Some("en".to_string()),
+                    page_count: 3,
+                    warnings: vec![],
+                    sections: vec![DocSection {
+                        title: "Intro".to_string(),
+                        level: 1,
+                        page_start: 1,
+                        page_end: 3,
+                        children: vec![],
+                        blocks: vec![DocBlock {
+                            block_type: "text".to_string(),
+                            text: Some("Eigenvalues and eigenvectors satisfy Av = lambda v.".to_string()),
+                            page: 2,
+                            bbox: Some([0.0, 0.0, 100.0, 50.0]),
+                            source: Some("native".to_string()),
+                            image_path: None,
+                            slide_image_path: None,
+                        }],
+                    }],
+                })
+            })
+        }
+
+        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
+        }
+
+        fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+            self.embed_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let embeddings = params
+                    .texts
+                    .iter()
+                    .map(|_| {
+                        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+                        v[0] = 1.0;
+                        v
+                    })
+                    .collect();
+                Ok(EmbedResponse {
+                    embeddings,
+                    dim: EMBEDDING_DIM,
+                })
+            })
+        }
+    }
+
+    fn make_test_state(data_dir: &Path, sidecar: Arc<dyn SidecarClient>) -> Arc<AppState> {
+        Arc::new(AppState {
+            db: Mutex::new(open_memory().unwrap()),
+            secrets: Arc::new(MemoryStore::new()),
+            http: reqwest::Client::new(),
+            streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            sidecar,
+            data_dir: data_dir.to_path_buf(),
+            app_version: "0.1.0".to_string(),
+        })
+    }
+
+    #[tokio::test]
+    async fn import_sha256_dedup_and_material_cache_skip_sidecar() {
+        let dir = tempdir().unwrap();
+        let src_pdf = dir.path().join("algebra.pdf");
+        std::fs::write(&src_pdf, b"%PDF-1.4 sample content for sha256").unwrap();
+
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), Arc::clone(&mock) as Arc<dyn SidecarClient>);
+
+        let events1 = Arc::new(Mutex::new(Vec::<ImportEvent>::new()));
+        let mat1 = import_material(
+            &state,
+            src_pdf.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            {
+                let ev = Arc::clone(&events1);
+                move |e| ev.lock().unwrap().push(e)
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.embed_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mat1.parse_status, ParseStatus::Ready);
+        assert!(Path::new(&mat1.file_path).is_file());
+
+        // Single-file mode created an implicit course
+        {
+            let conn = state.db.lock().unwrap();
+            let implicit_courses = course_list(&conn, true).unwrap();
+            assert_eq!(implicit_courses.len(), 1);
+            assert!(implicit_courses[0].is_implicit);
+        }
+
+        // Re-import in single-file mode -> deduplicated without sidecar or extra course
+        let events2 = Arc::new(Mutex::new(Vec::<ImportEvent>::new()));
+        let mat2 = import_material(
+            &state,
+            src_pdf.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            {
+                let ev = Arc::clone(&events2);
+                move |e| ev.lock().unwrap().push(e)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mat2.id, mat1.id);
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.embed_calls.load(Ordering::SeqCst), 1);
+        assert!(events2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, ImportEvent::Deduplicated { .. })));
+
+        // Import into a new explicit course -> hits material_cache, zero sidecar calls
+        let course2 = {
+            let conn = state.db.lock().unwrap();
+            course_create(&conn, "Course 2", None).unwrap()
+        };
+        let events3 = Arc::new(Mutex::new(Vec::<ImportEvent>::new()));
+        let mat3 = import_material(
+            &state,
+            src_pdf.to_string_lossy().into_owned(),
+            Some(course2.id.clone()),
+            Some(false),
+            {
+                let ev = Arc::clone(&events3);
+                move |e| ev.lock().unwrap().push(e)
+            },
+        )
+        .await
+        .unwrap();
+        assert_ne!(mat3.id, mat1.id);
+        assert_eq!(mat3.course_id, course2.id);
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.embed_calls.load(Ordering::SeqCst), 1);
+        assert!(events3
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, ImportEvent::Deduplicated { .. })));
+
+        // Delete mat1 and verify chunk_vec is cleaned up
+        {
+            let mut conn = state.db.lock().unwrap();
+            let detail = material_get(&conn, &mat3.id).unwrap();
+            assert_eq!(detail.sections.len(), 1);
+            material_delete(&mut conn, &mat1.id).unwrap();
+            let remaining_vec: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chunk_vec WHERE material_id = ?1",
+                    [&mat1.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining_vec, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn import_surfaces_legacy_libreoffice_error_and_cleans_up_implicit_course() {
+        let dir = tempdir().unwrap();
+        let src_ppt = dir.path().join("legacy_deck.ppt");
+        std::fs::write(&src_ppt, b"legacy ppt bytes").unwrap();
+
+        let mock = Arc::new(MockSidecar::new(true));
+        let state = make_test_state(dir.path(), mock);
+
+        let events = Arc::new(Mutex::new(Vec::<ImportEvent>::new()));
+        let err = import_material(
+            &state,
+            src_ppt.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            {
+                let ev = Arc::clone(&events);
+                move |e| ev.lock().unwrap().push(e)
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.code, "legacy_format_needs_libreoffice");
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, ImportEvent::Error { code, .. } if code == "legacy_format_needs_libreoffice")));
+
+        let conn = state.db.lock().unwrap();
+        assert!(course_list(&conn, true).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_validates_missing_file_and_unsupported_format() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock);
+
+        let missing_err = import_material(
+            &state,
+            dir.path().join("nope.pdf").to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, "file_not_found");
+
+        let bad_ext = dir.path().join("archive.zip");
+        std::fs::write(&bad_ext, b"PK").unwrap();
+        let fmt_err = import_material(
+            &state,
+            bad_ext.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(fmt_err.code, "unsupported_format");
+    }
+
+    struct ConfigurableMockSidecar {
+        parse_calls: AtomicUsize,
+        image_path: Option<PathBuf>,
+        slide_path: Option<PathBuf>,
+        fail_parse: bool,
+        fail_embed: bool,
+    }
+
+    impl SidecarClient for ConfigurableMockSidecar {
+        fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+            Box::pin(async {
+                Ok(SidecarInfo {
+                    version: "0.1.0".to_string(),
+                    python: "3.12.0".to_string(),
+                })
+            })
+        }
+
+        fn parse(
+            &self,
+            params: ParseParams,
+            _progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+        ) -> BoxFuture<'_, AppResult<DocTree>> {
+            self.parse_calls.fetch_add(1, Ordering::SeqCst);
+            let fail = self.fail_parse;
+            let img = self.image_path.clone();
+            let slide_src = self.slide_path.clone();
+            Box::pin(async move {
+                if fail {
+                    return Err(AppError::parse_failed("simulated parse failure"));
+                }
+                let mut blocks = vec![DocBlock {
+                    block_type: "text".to_string(),
+                    text: Some("Base lecture text.".to_string()),
+                    page: 1,
+                    bbox: None,
+                    source: Some("native".to_string()),
+                    image_path: None,
+                    slide_image_path: None,
+                }];
+                if let Some(p) = img {
+                    blocks.push(DocBlock {
+                        block_type: "image".to_string(),
+                        text: Some("OCR partial".to_string()),
+                        page: 1,
+                        bbox: None,
+                        source: Some("ocr".to_string()),
+                        image_path: Some(p.to_string_lossy().into_owned()),
+                        slide_image_path: None,
+                    });
+                }
+                if let Some(src_slide) = slide_src {
+                    let slides_dir = PathBuf::from(params.slides_out_dir.unwrap());
+                    std::fs::create_dir_all(&slides_dir).unwrap();
+                    let dest_slide = slides_dir.join("slide_1.png");
+                    std::fs::copy(&src_slide, &dest_slide).unwrap();
+                    blocks.push(DocBlock {
+                        block_type: "text".to_string(),
+                        text: Some("Slide 1 text".to_string()),
+                        page: 1,
+                        bbox: None,
+                        source: Some("native".to_string()),
+                        image_path: None,
+                        slide_image_path: Some(dest_slide.to_string_lossy().into_owned()),
+                    });
+                }
+                Ok(DocTree {
+                    title: "Lecture".to_string(),
+                    kind: "pdf".to_string(),
+                    lang: Some("en".to_string()),
+                    page_count: 1,
+                    warnings: vec![],
+                    sections: vec![DocSection {
+                        title: "Sec 1".to_string(),
+                        level: 1,
+                        page_start: 1,
+                        page_end: 1,
+                        children: vec![],
+                        blocks,
+                    }],
+                })
+            })
+        }
+
+        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
+        }
+
+        fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+            let fail = self.fail_embed;
+            Box::pin(async move {
+                if fail {
+                    return Err(AppError::embed_failed("simulated embed failure"));
+                }
+                let embeddings = params
+                    .texts
+                    .iter()
+                    .map(|t| {
+                        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+                        if t.contains("Vision diagram insights") {
+                            v[0] = 1.0;
+                        } else {
+                            v[1] = 1.0;
+                        }
+                        v
+                    })
+                    .collect();
+                Ok(EmbedResponse {
+                    embeddings,
+                    dim: EMBEDDING_DIM,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn reimport_with_enable_vision_true_upgrades_skipped_duplicate_and_cache() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::llm::ModelCaps;
+        use crate::materials::material_list;
+        use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+        use crate::rag::search::rag_search;
+        use crate::settings::{AppSettings, ModelRef, ModelRole, set_settings};
+
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("fig.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let pdf1 = dir.path().join("doc_with_img.pdf");
+        std::fs::write(&pdf1, b"%PDF-1.4 with image 1").unwrap();
+        let pdf2 = dir.path().join("doc_with_img_2.pdf");
+        std::fs::write(&pdf2, b"%PDF-1.4 with image 2").unwrap();
+        let pdf_no_img = dir.path().join("doc_no_img.pdf");
+        std::fs::write(&pdf_no_img, b"%PDF-1.4 zero images").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "Vision diagram insights" } }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 6 }
+            })))
+            .mount(&server)
+            .await;
+
+        let mock = Arc::new(ConfigurableMockSidecar {
+            parse_calls: AtomicUsize::new(0),
+            image_path: Some(img.clone()),
+            slide_path: None,
+            fail_parse: false,
+            fail_embed: false,
+        });
+        let state = make_test_state(dir.path(), Arc::clone(&mock) as Arc<dyn SidecarClient>);
+
+        {
+            let conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "OpenAI".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server.uri(),
+                    api_key: Some("sk-vis".to_string()),
+                },
+            )
+            .unwrap();
+            set_model_caps(
+                &conn,
+                &prov.id,
+                "gpt-4o",
+                &ModelCaps {
+                    vision: true,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: None,
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "gpt-4o".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    roles,
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 1. Import into implicit scope with enable_vision = false
+        let mat1 = import_material(
+            &state,
+            pdf1.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!mat1.vision_used);
+        assert_eq!(mat1.vision_skipped_reason.as_deref(), Some("disabled"));
+
+        // 2. Re-import into same scope with enable_vision = true -> upgrades in-place
+        let mat1_up = import_material(
+            &state,
+            pdf1.to_string_lossy().into_owned(),
+            None,
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mat1_up.id, mat1.id);
+        assert!(mat1_up.vision_used);
+        assert_eq!(mat1_up.vision_skipped_reason, None);
+        {
+            let conn = state.db.lock().unwrap();
+            assert_eq!(material_list(&conn, None, false).unwrap().len(), 1);
+            let chunk_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chunk WHERE material_id = ?1",
+                    [&mat1.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let vec_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chunk_vec WHERE material_id = ?1",
+                    [&mat1.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(chunk_count, vec_count);
+        }
+        let hits = rag_search(
+            &state,
+            "Vision diagram insights".to_string(),
+            None,
+            Some(mat1.id.clone()),
+            None,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert!(!hits.is_empty());
+        assert!(hits[0].snippet.contains("Vision diagram insights"));
+
+        // 3. Import pdf2 into Course B with enable_vision = false, then Course C with enable_vision = true -> cache bypass + update
+        let (c_b, c_c) = {
+            let conn = state.db.lock().unwrap();
+            (
+                course_create(&conn, "Course B", None).unwrap(),
+                course_create(&conn, "Course C", None).unwrap(),
+            )
+        };
+        let mat_b = import_material(
+            &state,
+            pdf2.to_string_lossy().into_owned(),
+            Some(c_b.id.clone()),
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!mat_b.vision_used);
+
+        let mat_c = import_material(
+            &state,
+            pdf2.to_string_lossy().into_owned(),
+            Some(c_c.id.clone()),
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_ne!(mat_c.id, mat_b.id);
+        assert!(mat_c.vision_used);
+        assert_eq!(mat_c.vision_skipped_reason, None);
+
+        // 4. 0-image PDF with enable_vision = true still deduplicates on re-import
+        let mock_no_img = Arc::new(ConfigurableMockSidecar {
+            parse_calls: AtomicUsize::new(0),
+            image_path: None,
+            slide_path: None,
+            fail_parse: false,
+            fail_embed: false,
+        });
+        let state_no_img = make_test_state(
+            dir.path(),
+            Arc::clone(&mock_no_img) as Arc<dyn SidecarClient>,
+        );
+        let m_no1 = import_material(
+            &state_no_img,
+            pdf_no_img.to_string_lossy().into_owned(),
+            None,
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!m_no1.vision_used);
+        assert_eq!(m_no1.vision_skipped_reason, None);
+        assert_eq!(mock_no_img.parse_calls.load(Ordering::SeqCst), 1);
+
+        let m_no2 = import_material(
+            &state_no_img,
+            pdf_no_img.to_string_lossy().into_owned(),
+            None,
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(m_no2.id, m_no1.id);
+        assert_eq!(mock_no_img.parse_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn collect_slides_preserves_notes_appearing_before_slide_image_path() {
+        let doctree = DocTree {
+            title: "Slides".to_string(),
+            kind: "pptx".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 2,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "Deck".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 2,
+                children: vec![],
+                blocks: vec![
+                    DocBlock {
+                        block_type: "notes".to_string(),
+                        text: Some("Speaker note".to_string()),
+                        page: 1,
+                        bbox: None,
+                        source: None,
+                        image_path: None,
+                        slide_image_path: None,
+                    },
+                    DocBlock {
+                        block_type: "text".to_string(),
+                        text: Some("Slide body".to_string()),
+                        page: 1,
+                        bbox: None,
+                        source: None,
+                        image_path: None,
+                        slide_image_path: Some("slide_1.png".to_string()),
+                    },
+                    DocBlock {
+                        block_type: "notes".to_string(),
+                        text: Some("Orphan note without slide image".to_string()),
+                        page: 2,
+                        bbox: None,
+                        source: None,
+                        image_path: None,
+                        slide_image_path: None,
+                    },
+                ],
+            }],
+        };
+
+        let slides = collect_slides(&doctree);
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].page, 1);
+        assert_eq!(slides[0].image_path, "slide_1.png");
+        assert_eq!(slides[0].notes.as_deref(), Some("Speaker note"));
+    }
+
+    #[tokio::test]
+    async fn failed_import_cleans_up_disk_files_and_cache_hit_uses_single_uuid() {
+        let dir = tempdir().unwrap();
+        let pdf_fail = dir.path().join("fail_parse.pdf");
+        std::fs::write(&pdf_fail, b"%PDF-1.4 fail").unwrap();
+
+        let mock_fail = Arc::new(ConfigurableMockSidecar {
+            parse_calls: AtomicUsize::new(0),
+            image_path: None,
+            slide_path: None,
+            fail_parse: true,
+            fail_embed: false,
+        });
+        let state_fail = make_test_state(dir.path(), mock_fail);
+
+        let err = import_material(
+            &state_fail,
+            pdf_fail.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "parse_failed");
+
+        let materials_dir = dir.path().join("materials");
+        let entries_after_fail: usize = std::fs::read_dir(&materials_dir).unwrap().count();
+        assert_eq!(entries_after_fail, 0);
+        {
+            let conn = state_fail.db.lock().unwrap();
+            assert!(course_list(&conn, true).unwrap().is_empty());
+        }
+
+        // Cache hydration failure with broken slide.image_path rolls back implicit course
+        {
+            let mut conn = state_fail.db.lock().unwrap();
+            let dest_tmp = materials_dir.join("broken.pdf");
+            std::fs::write(&dest_tmp, b"tmp").unwrap();
+            let cache_err = hydrate_from_cache(
+                &mut conn,
+                CacheHydrationParams {
+                    material_id: "broken-mat",
+                    existing_material: None,
+                    requested_course_id: None,
+                    title: "Broken",
+                    dest_file_path: &dest_tmp,
+                    sha256: "sha-broken",
+                    cache: CachedMaterialRecord {
+                        kind: "pptx".to_string(),
+                        page_count: 1,
+                        lang: None,
+                        vision_used: false,
+                        vision_skipped_reason: None,
+                        warnings_json: "[]".to_string(),
+                        text_content: None,
+                        sections: vec![],
+                        chunks: vec![],
+                        embeddings_blob: vec![],
+                        slides: vec![CachedSlide {
+                            page: 1,
+                            image_path: dir.path().join("missing_slide.png").to_string_lossy().into_owned(),
+                            notes: None,
+                        }],
+                    },
+                    slides_dir: &materials_dir.join("broken-mat").join("slides"),
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(cache_err.code, "io" | "unknown" | "file_not_found") || !cache_err.message.is_empty());
+            assert!(course_list(&conn, true).unwrap().is_empty());
+            let _ = std::fs::remove_file(&dest_tmp);
+            let _ = std::fs::remove_dir_all(materials_dir.join("broken-mat"));
+        }
+
+        // Successful cache hit uses a single unified UUID across material.id, file_path, and slide image_path
+        let slide_src = dir.path().join("src_slide.png");
+        std::fs::write(&slide_src, b"\x89PNG\r\n\x1a\n").unwrap();
+        let pptx_ok = dir.path().join("deck.pptx");
+        std::fs::write(&pptx_ok, b"PK-pptx-bytes").unwrap();
+
+        let dir_ok = tempdir().unwrap();
+        let mock_ok = Arc::new(ConfigurableMockSidecar {
+            parse_calls: AtomicUsize::new(0),
+            image_path: None,
+            slide_path: Some(slide_src),
+            fail_parse: false,
+            fail_embed: false,
+        });
+        let state_ok = make_test_state(dir_ok.path(), Arc::clone(&mock_ok) as Arc<dyn SidecarClient>);
+
+        let m1 = import_material(
+            &state_ok,
+            pptx_ok.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock_ok.parse_calls.load(Ordering::SeqCst), 1);
+
+        let c2 = {
+            let conn = state_ok.db.lock().unwrap();
+            course_create(&conn, "Course 2", None).unwrap()
+        };
+        let m2 = import_material(
+            &state_ok,
+            pptx_ok.to_string_lossy().into_owned(),
+            Some(c2.id),
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock_ok.parse_calls.load(Ordering::SeqCst), 1);
+        assert_ne!(m2.id, m1.id);
+        assert!(m2.file_path.contains(&m2.id), "file_path={} id={}", m2.file_path, m2.id);
+
+        let conn = state_ok.db.lock().unwrap();
+        let detail = material_get(&conn, &m2.id).unwrap();
+        assert_eq!(detail.slide_images.len(), 1);
+        assert!(
+            detail.slide_images[0].image_path.contains(&m2.id),
+            "slide_path={} id={}",
+            detail.slide_images[0].image_path,
+            m2.id
+        );
+    }
+}

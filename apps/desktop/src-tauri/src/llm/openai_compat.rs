@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::llm::sse::SseParser;
-use crate::llm::{ChatEvent, ChatMessage, Usage};
+use crate::llm::{ChatEvent, ChatMessage, MultimodalMessage, Usage};
 
 #[derive(Debug, Deserialize)]
 struct ModelsResponse {
@@ -229,6 +229,71 @@ where
         usage: last_usage.clone(),
     });
     Ok(last_usage)
+}
+
+#[derive(Debug, Serialize)]
+struct MultimodalCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [MultimodalMessage],
+    stream: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamChoice {
+    message: Option<NonStreamMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamMessage {
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamResponse {
+    #[serde(default)]
+    choices: Vec<NonStreamChoice>,
+    usage: Option<ChunkUsage>,
+}
+
+pub async fn complete_multimodal(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[MultimodalMessage],
+) -> AppResult<(String, Option<Usage>)> {
+    let url = format!("{}/chat/completions", normalize_base_url(base_url));
+    let body = MultimodalCompletionRequest {
+        model,
+        messages,
+        stream: false,
+    };
+
+    let resp = http.post(url).bearer_auth(api_key).json(&body).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(map_status_error(status, &text));
+    }
+
+    let parsed: NonStreamResponse = resp.json().await.map_err(|e| {
+        AppError::http(format!("Invalid multimodal completion response: {e}"))
+    })?;
+
+    let content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .unwrap_or_default();
+
+    let usage = parsed.usage.map(|u| Usage {
+        prompt_tokens: u.prompt_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0),
+    });
+
+    Ok((content, usage))
 }
 
 #[cfg(test)]

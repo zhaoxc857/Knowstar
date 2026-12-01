@@ -1,11 +1,30 @@
 use std::path::Path;
+use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 
 use crate::error::AppResult;
 
-const MIGRATIONS: &[(i32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_m1.sql")),
+];
+
+static INIT_SQLITE_VEC: Once = Once::new();
+
+pub fn ensure_sqlite_vec() {
+    INIT_SQLITE_VEC.call_once(|| unsafe {
+        type SqliteExtInit = unsafe extern "C" fn(
+            *mut rusqlite::ffi::sqlite3,
+            *mut *mut std::ffi::c_char,
+            *const rusqlite::ffi::sqlite3_api_routines,
+        ) -> std::ffi::c_int;
+        let init_fn: SqliteExtInit =
+            std::mem::transmute::<*const (), SqliteExtInit>(sqlite_vec::sqlite3_vec_init as *const ());
+        rusqlite::ffi::sqlite3_auto_extension(Some(init_fn));
+    });
+}
 
 pub fn now_millis() -> i64 {
     SystemTime::now()
@@ -15,6 +34,7 @@ pub fn now_millis() -> i64 {
 }
 
 pub fn open_db(path: &Path) -> AppResult<Connection> {
+    ensure_sqlite_vec();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -24,6 +44,7 @@ pub fn open_db(path: &Path) -> AppResult<Connection> {
 }
 
 pub fn open_memory() -> AppResult<Connection> {
+    ensure_sqlite_vec();
     let mut conn = Connection::open_in_memory()?;
     run_migrations(&mut conn)?;
     Ok(conn)
@@ -61,14 +82,29 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
 
-        for table in ["kv", "provider", "provider_model", "llm_usage"] {
+        for table in [
+            "kv",
+            "provider",
+            "provider_model",
+            "llm_usage",
+            "course",
+            "material",
+            "material_slide",
+            "material_cache",
+            "section",
+            "chunk",
+            "chunk_fts",
+            "chunk_vec",
+            "study_plan",
+            "plan_material",
+        ] {
             let exists: i32 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -79,11 +115,110 @@ mod tests {
             assert_eq!(exists, 1, "missing table {table}");
         }
 
+        let vec_ver: String = conn
+            .query_row("SELECT vec_version()", [], |r| r.get(0))
+            .expect("sqlite-vec extension should be loaded");
+        assert!(vec_ver.starts_with('v'), "unexpected vec_version: {vec_ver}");
+
         // Running migrations again must be a no-op without error
         run_migrations(&mut conn).expect("re-running migrations should be idempotent");
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 1);
+        assert_eq!(version_after, 2);
+    }
+
+    #[test]
+    fn fts_triggers_and_vec0_metadata_work() {
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at) VALUES ('c1', 'Math', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m1', 'c1', 'pdf', 'LinAlg', '/tmp/a.pdf', 'abc', 10, 'ready', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s1', 'm1', NULL, 0, 1, 'Eigenvalues', 1, 5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('ch1', 's1', 'm1', 0, '矩阵特征值与特征向量分解定理', 2, 2, NULL, 16)",
+            [],
+        )
+        .unwrap();
+
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH '\"特征值\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1);
+
+        // Update chunk text -> trigger updates FTS index
+        conn.execute(
+            "UPDATE chunk SET text = '线性代数奇异值分解' WHERE id = 'ch1'",
+            [],
+        )
+        .unwrap();
+        let old_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH '\"特征值\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_hits, 0);
+        let new_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH '\"奇异值\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_hits, 1);
+
+        // Insert vector into chunk_vec with material_id metadata & cosine metric
+        let mut emb = vec![0.0_f32; 1024];
+        emb[0] = 1.0;
+        let bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
+        conn.execute(
+            "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES ('ch1', 'm1', ?1)",
+            [&bytes],
+        )
+        .unwrap();
+
+        let (hit_id, dist): (String, f64) = conn
+            .query_row(
+                "SELECT chunk_id, distance FROM chunk_vec WHERE embedding MATCH ?1 AND k = 5 AND material_id IN ('m1') ORDER BY distance ASC",
+                [&bytes],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(hit_id, "ch1");
+        assert!(dist < 1e-6);
+
+        // Delete chunk -> FTS trigger clears index
+        conn.execute("DELETE FROM chunk WHERE id = 'ch1'", [])
+            .unwrap();
+        let after_delete: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH '\"奇异值\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_delete, 0);
     }
 }

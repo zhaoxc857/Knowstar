@@ -1,0 +1,176 @@
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Route } from "react-router";
+import i18n from "@/i18n";
+import { api, type ImportEvent, type Material } from "@/lib/ipc";
+import { renderWithProviders } from "@/test/testUtils";
+import { MaterialImportPanel } from "./MaterialImportPanel";
+
+const SAMPLE_MAT: Material = {
+  id: "mat_imported",
+  courseId: "c1",
+  kind: "pdf",
+  title: "Slides.pdf",
+  filePath: "/docs/Slides.pdf",
+  sha256: "abc123",
+  pageCount: 10,
+  parseStatus: "ready",
+  lang: "en",
+  visionUsed: true,
+  visionSkippedReason: null,
+  warnings: [],
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+describe("MaterialImportPanel", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+  });
+
+  it("displays ImportEvent progress, deduplicated banner, and ready state", async () => {
+    let triggerEvents: ((e: ImportEvent) => void) | null = null;
+    let resolveImport!: (m: Material) => void;
+
+    vi.spyOn(api, "materialImport").mockImplementation(async (_params, onEvent) => {
+      triggerEvents = onEvent;
+      return new Promise<Material>((resolve) => {
+        resolveImport = resolve;
+      });
+    });
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+      extraRoutes: [<Route key="r" path="/reader/:materialId" element={<div>Reader</div>} />],
+    });
+
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "C:\\docs\\Slides.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+
+    await waitFor(() => expect(triggerEvents).not.toBeNull());
+    act(() => {
+      triggerEvents!({ type: "progress", stage: "parsing", done: 3, total: 6 });
+    });
+
+    await screen.findByTestId("import-progress");
+    expect(screen.getByTestId("import-progress")).toHaveTextContent("50%");
+
+    act(() => {
+      triggerEvents!({ type: "deduplicated", materialId: "mat_imported" });
+    });
+    await screen.findByTestId("import-deduplicated");
+
+    await act(async () => {
+      resolveImport(SAMPLE_MAT);
+    });
+    await waitFor(() => expect(screen.queryByTestId("import-progress")).not.toBeInTheDocument());
+  });
+
+  it("localizes Rust/sidecar 'parse' stage in both zh-CN and en-US", async () => {
+    let triggerEvents: ((e: ImportEvent) => void) | null = null;
+    let resolveImport!: (m: Material) => void;
+
+    vi.spyOn(api, "materialImport").mockImplementation(async (_params, onEvent) => {
+      triggerEvents = onEvent;
+      return new Promise<Material>((resolve) => {
+        resolveImport = resolve;
+      });
+    });
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "C:\\docs\\Slides.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+
+    await waitFor(() => expect(triggerEvents).not.toBeNull());
+    act(() => {
+      triggerEvents!({ type: "progress", stage: "parse", done: 1, total: 2 });
+    });
+
+    const prog = await screen.findByTestId("import-progress");
+    expect(prog).toHaveTextContent("解析文档 (1/2)");
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    expect(screen.getByTestId("import-progress")).toHaveTextContent("Parsing document (1/2)");
+
+    await act(async () => {
+      resolveImport(SAMPLE_MAT);
+    });
+    await waitFor(() => expect(screen.queryByTestId("import-progress")).not.toBeInTheDocument());
+  });
+
+  it("localizes ImportEvent::Warning codes in zh-CN and en-US with raw message fallback", async () => {
+    let triggerEvents: ((e: ImportEvent) => void) | null = null;
+    let resolveImport!: (m: Material) => void;
+
+    vi.spyOn(api, "materialImport").mockImplementation(async (_params, onEvent) => {
+      triggerEvents = onEvent;
+      return new Promise<Material>((resolve) => {
+        resolveImport = resolve;
+      });
+    });
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "C:\\docs\\Slides.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+
+    await waitFor(() => expect(triggerEvents).not.toBeNull());
+    act(() => {
+      triggerEvents!({
+        type: "warning",
+        code: "vision_skipped",
+        message: "No vision-capable model configured",
+      });
+      triggerEvents!({
+        type: "warning",
+        code: "vision_failed",
+        message: "Vision enrichment failed for image: timeout",
+      });
+      triggerEvents!({
+        type: "warning",
+        code: "custom_warning",
+        message: "Custom raw fallback message",
+      });
+    });
+
+    expect(await screen.findByTestId("import-warning-vision_skipped")).toHaveTextContent(
+      "本次导入已跳过图像理解，已降级为 OCR 与提取文本。",
+    );
+    expect(screen.getByTestId("import-warning-vision_failed")).toHaveTextContent(
+      "部分图片图像理解调用失败，已降级为 OCR 与文本内容。",
+    );
+    expect(screen.getByTestId("import-warning-custom_warning")).toHaveTextContent(
+      "Custom raw fallback message",
+    );
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    expect(screen.getByTestId("import-warning-vision_skipped")).toHaveTextContent(
+      "Vision analysis was skipped; using OCR and extracted text.",
+    );
+    expect(screen.getByTestId("import-warning-vision_failed")).toHaveTextContent(
+      "Vision analysis failed for one or more images; fell back to OCR and text content.",
+    );
+    expect(screen.getByTestId("import-warning-custom_warning")).toHaveTextContent(
+      "Custom raw fallback message",
+    );
+
+    await act(async () => {
+      resolveImport(SAMPLE_MAT);
+    });
+  });
+});

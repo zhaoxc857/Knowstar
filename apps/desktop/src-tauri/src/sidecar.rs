@@ -5,13 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use crate::error::{AppError, AppResult};
+
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const LONG_RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -20,15 +24,186 @@ pub struct SidecarInfo {
     pub python: String,
 }
 
+fn deserialize_rpc_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    parse_rpc_id(&val).ok_or_else(|| serde::de::Error::custom("expected u64 or numeric string id"))
+}
+
+fn parse_rpc_id(val: &Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn default_page_one() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarProgress {
+    #[serde(deserialize_with = "deserialize_rpc_id")]
+    pub id: u64,
+    pub stage: String,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ParseParams {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub render_slides: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slides_out_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images_out_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocBlock {
+    #[serde(rename = "type")]
+    pub block_type: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default = "default_page_one")]
+    pub page: i32,
+    #[serde(default)]
+    pub bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub slide_image_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocSection {
+    pub title: String,
+    pub level: i32,
+    #[serde(default = "default_page_one")]
+    pub page_start: i32,
+    #[serde(default = "default_page_one")]
+    pub page_end: i32,
+    #[serde(default)]
+    pub blocks: Vec<DocBlock>,
+    #[serde(default)]
+    pub children: Vec<DocSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocTree {
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub lang: Option<String>,
+    #[serde(default)]
+    pub page_count: i32,
+    #[serde(default)]
+    pub sections: Vec<DocSection>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParseResponse {
+    pub doctree: DocTree,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrImageInput {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrParams {
+    pub images: Vec<OcrImageInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrBlock {
+    pub text: String,
+    pub bbox: [f64; 4],
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrPageResult {
+    #[serde(default)]
+    pub page: Option<i32>,
+    pub text: String,
+    #[serde(default)]
+    pub blocks: Vec<OcrBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrResponse {
+    pub results: Vec<OcrPageResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbedParams {
+    pub texts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbedResponse {
+    pub embeddings: Vec<Vec<f32>>,
+    pub dim: usize,
+}
+
+pub trait SidecarClient: Send + Sync {
+    fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>>;
+
+    fn parse(
+        &self,
+        params: ParseParams,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<DocTree>>;
+
+    fn ocr(&self, params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>>;
+
+    fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>>;
+
+    fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 struct SidecarProcess {
     generation: u64,
     stdin: ChildStdin,
-    _child: Child,
+    child: Child,
+}
+
+struct PendingEntry {
+    generation: u64,
+    method: String,
+    tx: oneshot::Sender<AppResult<Value>>,
+    progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    activity: Arc<Notify>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RpcResponse {
-    id: Option<u64>,
+    id: Option<Value>,
     result: Option<Value>,
     error: Option<RpcError>,
     method: Option<String>,
@@ -39,21 +214,74 @@ struct RpcResponse {
 struct RpcError {
     code: i64,
     message: String,
+    #[serde(default)]
+    data: Option<Value>,
 }
+
+#[cfg(test)]
+type CommandBuilder = Box<dyn Fn() -> AppResult<Command> + Send + Sync>;
 
 pub struct SidecarManager {
     #[cfg_attr(debug_assertions, allow(dead_code))]
     resource_dir: Option<PathBuf>,
+    #[cfg(test)]
+    command_builder: Option<CommandBuilder>,
     active: Arc<Mutex<Option<SidecarProcess>>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<AppResult<Value>>>>>,
+    pending: Arc<Mutex<HashMap<u64, PendingEntry>>>,
     next_id: AtomicU64,
     next_gen: AtomicU64,
+}
+
+fn map_rpc_error(method: &str, err: RpcError) -> AppError {
+    let error_code = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("error_code"))
+        .and_then(|v| v.as_str());
+
+    match error_code {
+        Some("legacy_format_needs_libreoffice") => {
+            return AppError::legacy_format_needs_libreoffice(err.message);
+        }
+        Some("unsupported_format") => return AppError::unsupported_format(err.message),
+        Some("parse_failed") => return AppError::parse_failed(err.message),
+        Some("ocr_failed") => return AppError::ocr_failed(err.message),
+        Some("embed_failed") => return AppError::embed_failed(err.message),
+        Some("file_not_found") => return AppError::file_not_found(&err.message),
+        _ => {}
+    }
+
+    if err.code == -32010 {
+        return AppError::legacy_format_needs_libreoffice(err.message);
+    }
+
+    let detail = format!("RPC error {}: {}", err.code, err.message);
+    match method {
+        "parse" => AppError::parse_failed(detail),
+        "ocr" => AppError::ocr_failed(detail),
+        "embed" => AppError::embed_failed(detail),
+        _ => AppError::sidecar_unavailable(detail),
+    }
 }
 
 impl SidecarManager {
     pub fn new(resource_dir: Option<PathBuf>) -> Self {
         Self {
             resource_dir,
+            #[cfg(test)]
+            command_builder: None,
+            active: Arc::new(Mutex::new(None)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
+            next_gen: AtomicU64::new(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_command_builder(builder: CommandBuilder) -> Self {
+        Self {
+            resource_dir: None,
+            command_builder: Some(builder),
             active: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -69,6 +297,17 @@ impl SidecarManager {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> AppResult<Value> {
+        self.call_with_options(method, params, DEFAULT_RPC_TIMEOUT, None)
+            .await
+    }
+
+    pub async fn call_with_options(
+        &self,
+        method: &str,
+        params: Value,
+        idle_timeout: Duration,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> AppResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -79,49 +318,138 @@ impl SidecarManager {
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
 
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().await;
-            pending.insert(id, tx);
-        }
+        let (tx, mut rx) = oneshot::channel();
+        let activity = Arc::new(Notify::new());
 
-        let write_result = {
+        let (proc_generation, write_result) = {
             let mut guard = self.active.lock().await;
             if guard.is_none() {
                 match self.spawn_locked() {
                     Ok(proc) => *guard = Some(proc),
                     Err(err) => {
-                        self.pending.lock().await.remove(&id);
                         return Err(err);
                     }
                 }
             }
 
             let proc = guard.as_mut().expect("sidecar process initialized");
-            match proc.stdin.write_all(line.as_bytes()).await {
+            let proc_generation = proc.generation;
+            {
+                let mut pending = self.pending.lock().await;
+                pending.insert(
+                    id,
+                    PendingEntry {
+                        generation: proc_generation,
+                        method: method.to_string(),
+                        tx,
+                        progress_tx,
+                        activity: Arc::clone(&activity),
+                    },
+                );
+            }
+
+            let res = match proc.stdin.write_all(line.as_bytes()).await {
                 Ok(()) => proc.stdin.flush().await,
                 Err(e) => Err(e),
             }
-            .map_err(|e| AppError::sidecar_unavailable(format!("Failed writing to sidecar: {e}")))
+            .map_err(|e| AppError::sidecar_unavailable(format!("Failed writing to sidecar: {e}")));
+            (proc_generation, res)
         };
 
         if let Err(err) = write_result {
-            *self.active.lock().await = None;
-            self.pending.lock().await.remove(&id);
+            self.reset_process(proc_generation, &err.message).await;
             return Err(err);
         }
 
-        match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(AppError::sidecar_unavailable(
-                "Sidecar closed before responding",
-            )),
-            Err(_) => {
+        let start = tokio::time::Instant::now();
+        let max_total = idle_timeout.saturating_mul(10);
+
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= max_total {
                 self.pending.lock().await.remove(&id);
-                Err(AppError::sidecar_unavailable(format!(
-                    "Sidecar RPC '{method}' timed out"
-                )))
+                let msg = format!("Sidecar RPC '{method}' exceeded maximum duration");
+                self.reset_process(proc_generation, &msg).await;
+                return Err(AppError::sidecar_unavailable(msg));
             }
+            let step = idle_timeout.min(max_total - elapsed);
+            let notified = activity.notified();
+            tokio::pin!(notified);
+            let timer = tokio::time::sleep(step);
+            tokio::pin!(timer);
+
+            tokio::select! {
+                res = &mut rx => {
+                    return match res {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            let msg = "Sidecar closed before responding";
+                            self.reset_process(proc_generation, msg).await;
+                            Err(AppError::sidecar_unavailable(msg))
+                        }
+                    };
+                }
+                _ = &mut notified => {
+                    continue;
+                }
+                _ = &mut timer => {
+                    self.pending.lock().await.remove(&id);
+                    let msg = format!("Sidecar RPC '{method}' timed out");
+                    self.reset_process(proc_generation, &msg).await;
+                    return Err(AppError::sidecar_unavailable(msg));
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(&self) -> AppResult<()> {
+        let gen_opt = {
+            let guard = self.active.lock().await;
+            guard.as_ref().map(|p| p.generation)
+        };
+        let Some(generation) = gen_opt else {
+            return Ok(());
+        };
+        let _ = self
+            .call_with_options(
+                "shutdown",
+                Value::Object(Default::default()),
+                Duration::from_secs(2),
+                None,
+            )
+            .await;
+        self.reset_process(generation, "Sidecar shutting down").await;
+        Ok(())
+    }
+
+    async fn reset_process(&self, expected_generation: u64, reason: &str) {
+        let removed = {
+            let mut guard = self.active.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|p| p.generation == expected_generation)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        {
+            let mut pending_guard = self.pending.lock().await;
+            let matching_ids: Vec<u64> = pending_guard
+                .iter()
+                .filter(|(_, e)| e.generation == expected_generation)
+                .map(|(&id, _)| id)
+                .collect();
+            for pid in matching_ids {
+                if let Some(entry) = pending_guard.remove(&pid) {
+                    let _ = entry.tx.send(Err(AppError::sidecar_unavailable(reason)));
+                }
+            }
+        }
+        if let Some(mut proc) = removed {
+            drop(proc.stdin);
+            let _ = proc.child.kill().await;
         }
     }
 
@@ -174,19 +502,45 @@ impl SidecarManager {
                         }
                         match serde_json::from_str::<RpcResponse>(trimmed) {
                             Ok(msg) => {
-                                if let Some(id) = msg.id {
-                                    let tx = pending.lock().await.remove(&id);
-                                    if let Some(tx) = tx {
+                                if let Some(id) = msg.id.as_ref().and_then(parse_rpc_id) {
+                                    let entry = pending.lock().await.remove(&id);
+                                    if let Some(entry) = entry {
                                         if let Some(err) = msg.error {
-                                            let _ = tx.send(Err(AppError::sidecar_unavailable(
-                                                format!("RPC error {}: {}", err.code, err.message),
-                                            )));
+                                            let app_err = map_rpc_error(&entry.method, err);
+                                            let _ = entry.tx.send(Err(app_err));
                                         } else {
-                                            let _ = tx.send(Ok(msg.result.unwrap_or(Value::Null)));
+                                            let _ = entry
+                                                .tx
+                                                .send(Ok(msg.result.unwrap_or(Value::Null)));
                                         }
                                     }
-                                } else if msg.method.as_deref() == Some("progress") {
-                                    log::info!("[sidecar progress] {:?}", msg.params);
+                                } else if msg.method.as_deref() == Some("progress")
+                                    && let Some(params) = msg.params
+                                {
+                                    match serde_json::from_value::<SidecarProgress>(params) {
+                                        Ok(progress) => {
+                                            let (progress_tx, activity) = {
+                                                let guard = pending.lock().await;
+                                                if let Some(entry) = guard.get(&progress.id) {
+                                                    (
+                                                        entry.progress_tx.clone(),
+                                                        Some(Arc::clone(&entry.activity)),
+                                                    )
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            };
+                                            if let Some(act) = activity {
+                                                act.notify_one();
+                                            }
+                                            if let Some(ptx) = progress_tx {
+                                                let _ = ptx.send(progress);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            log::debug!("Ignoring malformed progress params: {err}");
+                                        }
+                                    }
                                 }
                             }
                             Err(err) => {
@@ -212,21 +566,33 @@ impl SidecarManager {
                 }
             }
             let mut pending_guard = pending.lock().await;
-            for (_, tx) in pending_guard.drain() {
-                let _ = tx.send(Err(AppError::sidecar_unavailable(
-                    "Sidecar process exited unexpectedly",
-                )));
+            let matching_ids: Vec<u64> = pending_guard
+                .iter()
+                .filter(|(_, e)| e.generation == generation)
+                .map(|(&id, _)| id)
+                .collect();
+            for pid in matching_ids {
+                if let Some(entry) = pending_guard.remove(&pid) {
+                    let _ = entry.tx.send(Err(AppError::sidecar_unavailable(
+                        "Sidecar process exited unexpectedly",
+                    )));
+                }
             }
         });
 
         Ok(SidecarProcess {
             generation,
             stdin,
-            _child: child,
+            child,
         })
     }
 
     fn build_command(&self) -> AppResult<Command> {
+        #[cfg(test)]
+        if let Some(builder) = &self.command_builder {
+            return builder();
+        }
+
         #[cfg(debug_assertions)]
         {
             let sidecar_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -271,5 +637,256 @@ impl SidecarManager {
             }
             Ok(cmd)
         }
+    }
+}
+
+impl Drop for SidecarManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.try_lock()
+            && let Some(mut proc) = guard.take()
+        {
+            let _ = proc.child.start_kill();
+        }
+    }
+}
+
+impl SidecarClient for SidecarManager {
+    fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+        Box::pin(async move { SidecarManager::ping(self).await })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async move { SidecarManager::shutdown(self).await })
+    }
+
+    fn parse(
+        &self,
+        params: ParseParams,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<DocTree>> {
+        Box::pin(async move {
+            let val = serde_json::to_value(params)?;
+            let res = self
+                .call_with_options("parse", val, LONG_RPC_IDLE_TIMEOUT, progress_tx)
+                .await?;
+            let parsed: ParseResponse = serde_json::from_value(res).map_err(|e| {
+                AppError::parse_failed(format!("Invalid sidecar parse response: {e}"))
+            })?;
+            Ok(parsed.doctree)
+        })
+    }
+
+    fn ocr(&self, params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+        Box::pin(async move {
+            let val = serde_json::to_value(params)?;
+            let res = self
+                .call_with_options("ocr", val, LONG_RPC_IDLE_TIMEOUT, None)
+                .await?;
+            serde_json::from_value(res)
+                .map_err(|e| AppError::ocr_failed(format!("Invalid sidecar ocr response: {e}")))
+        })
+    }
+
+    fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+        Box::pin(async move {
+            let val = serde_json::to_value(params)?;
+            let res = self
+                .call_with_options("embed", val, LONG_RPC_IDLE_TIMEOUT, None)
+                .await?;
+            serde_json::from_value(res)
+                .map_err(|e| AppError::embed_failed(format!("Invalid sidecar embed response: {e}")))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn python_script_command(script: &str) -> Command {
+        let mut cmd = Command::new("python");
+        cmd.arg("-u").arg("-c").arg(script);
+        cmd
+    }
+
+    #[tokio::test]
+    async fn progress_notifications_reset_timeout_and_forward_events() {
+        let script = r#"
+import sys, json, time
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    if req["method"] == "ping":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"version":"0.1.0","python":"3.12"}}), flush=True)
+        continue
+    # Emit string-encoded progress id and numeric progress id across idle boundary
+    for i, raw_id in enumerate([str(rid), rid, str(rid)], start=1):
+        time.sleep(0.08)
+        print(json.dumps({"jsonrpc":"2.0","method":"progress","params":{"id":raw_id,"stage":"ocr","done":i,"total":3}}), flush=True)
+    time.sleep(0.08)
+    print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"doctree":{"title":"Test","kind":"pdf","lang":"en","page_count":3,"sections":[],"warnings":[]}}}), flush=True)
+"#;
+        let script_owned = script.to_string();
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            Ok(python_script_command(&script_owned))
+        }));
+
+        // Warm up the persistent sidecar process so cold Python startup does not skew idle timeout
+        let info = mgr.ping().await.unwrap();
+        assert_eq!(info.version, "0.1.0");
+
+        let (ptx, mut prx) = mpsc::unbounded_channel();
+        // Total runtime ~320ms exceeds idle_timeout=160ms, so only progress reset keeps it alive
+        let val = mgr
+            .call_with_options(
+                "parse",
+                serde_json::json!({"path": "a.pdf"}),
+                Duration::from_millis(160),
+                Some(ptx),
+            )
+            .await
+            .expect("progress notifications should reset idle timeout");
+
+        let parsed: ParseResponse = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.doctree.title, "Test");
+
+        let p1 = prx.recv().await.unwrap();
+        let p2 = prx.recv().await.unwrap();
+        let p3 = prx.recv().await.unwrap();
+        assert_eq!(p1.stage, "ocr");
+        assert_eq!(p1.done, 1);
+        assert_eq!(p2.done, 2);
+        assert_eq!(p3.done, 3);
+        assert_eq!(p1.id, p2.id);
+        assert_eq!(p2.id, p3.id);
+    }
+
+    #[tokio::test]
+    async fn rpc_error_maps_legacy_libreoffice_and_timeout_triggers() {
+        let script = r#"
+import sys, json, time
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    if method == "parse":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": str(rid),
+            "error": {
+                "code": -32010,
+                "message": "LibreOffice is required for .ppt/.doc",
+                "data": {"error_code": "legacy_format_needs_libreoffice"}
+            }
+        }), flush=True)
+    else:
+        time.sleep(0.5)
+"#;
+        let script_owned = script.to_string();
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            Ok(python_script_command(&script_owned))
+        }));
+
+        let err = mgr
+            .parse(
+                ParseParams {
+                    path: "old.ppt".to_string(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "legacy_format_needs_libreoffice");
+        assert!(err.message.contains("LibreOffice"));
+
+        let timeout_err = mgr
+            .call_with_options(
+                "slow",
+                serde_json::json!({}),
+                Duration::from_millis(80),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.code, "sidecar_unavailable");
+        assert!(timeout_err.message.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_hung_process_and_respawns_for_subsequent_calls() {
+        use std::sync::atomic::AtomicUsize;
+
+        let script = r#"
+import sys, json, time
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    if req["method"] == "ping":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"version":"0.1.0","python":"3.12"}}), flush=True)
+    elif req["method"] == "hang":
+        time.sleep(5)
+"#;
+        let script_owned = script.to_string();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_cb = Arc::clone(&spawn_count);
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            spawn_count_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(python_script_command(&script_owned))
+        }));
+
+        let info1 = mgr.ping().await.unwrap();
+        assert_eq!(info1.version, "0.1.0");
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        let err = mgr
+            .call_with_options(
+                "hang",
+                serde_json::json!({}),
+                Duration::from_millis(80),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "sidecar_unavailable");
+        assert!(err.message.contains("timed out"));
+
+        let info2 = mgr.ping().await.unwrap();
+        assert_eq!(info2.version, "0.1.0");
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shutdown_when_idle_does_not_spawn_and_stops_active_process() {
+        use std::sync::atomic::AtomicUsize;
+
+        let script = r#"
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    if req["method"] == "ping":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"version":"0.1.0","python":"3.12"}}), flush=True)
+    elif req["method"] == "shutdown":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"ok":True}}), flush=True)
+        break
+"#;
+        let script_owned = script.to_string();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_cb = Arc::clone(&spawn_count);
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            spawn_count_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(python_script_command(&script_owned))
+        }));
+
+        mgr.shutdown().await.unwrap();
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+        mgr.ping().await.unwrap();
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        mgr.shutdown().await.unwrap();
+        mgr.ping().await.unwrap();
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
     }
 }

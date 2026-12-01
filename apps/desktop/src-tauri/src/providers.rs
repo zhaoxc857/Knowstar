@@ -106,6 +106,24 @@ fn load_models_for_provider(conn: &Connection, provider_id: &str) -> AppResult<V
     Ok(models)
 }
 
+pub fn get_model_caps(
+    conn: &Connection,
+    provider_id: &str,
+    model_id: &str,
+) -> AppResult<Option<ModelCaps>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT caps_json FROM provider_model WHERE provider_id = ?1 AND model_id = ?2",
+            params![provider_id, model_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+        None => Ok(None),
+    }
+}
+
 fn get_provider_view(
     conn: &Connection,
     secrets: &dyn SecretStore,

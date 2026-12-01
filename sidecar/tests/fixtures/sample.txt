@@ -1,0 +1,7 @@
+1. Introduction
+
+Welcome to KnowStar plain text notes.
+
+第2章 向量索引
+
+使用倒数排名融合算法结合全文检索与向量相似度。

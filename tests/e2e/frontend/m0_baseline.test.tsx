@@ -1,0 +1,115 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { RouterProvider } from "react-router";
+import { describe, expect, it } from "vitest";
+import { router } from "@/app/router";
+import { useErrorText } from "@/lib/errors";
+import { initI18n } from "@/i18n";
+import { mockInvoke, mockState, resetMockState } from "./setup";
+
+function renderApp(initialRoute = "/") {
+  window.location.hash = `#${initialRoute}`;
+  void router.navigate(initialRoute);
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+}
+
+describe("M0 Baseline Frontend E2E", () => {
+  it("T1-M0-02: AppShell renders all navigation links and navigates across hash routes", async () => {
+    resetMockState();
+    renderApp("/");
+
+    expect(await screen.findByText("欢迎使用 KnowStar")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "模型试运行" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "设置" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "设置" }));
+    expect(await screen.findByText("界面语言")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "模型试运行" }));
+    expect(await screen.findByText("验证模型配置与流式输出。")).toBeInTheDocument();
+  });
+
+  it("T1-M0-03: Bilingual zh-CN <-> en-US toggle and light <-> dark theme toggle persist via IPC", async () => {
+    resetMockState();
+    await initI18n("zh-CN");
+    renderApp("/");
+
+    expect(await screen.findByText("欢迎使用 KnowStar")).toBeInTheDocument();
+
+    const langBtn = screen.getByTitle("切换语言");
+    await waitFor(() => expect(langBtn).not.toBeDisabled());
+    fireEvent.click(langBtn);
+
+    expect(await screen.findByText("Welcome to KnowStar")).toBeInTheDocument();
+    expect(document.documentElement.lang).toBe("en-US");
+    expect(mockState.settings.uiLang).toBe("en-US");
+
+    const themeBtn = screen.getByTitle("Toggle theme");
+    fireEvent.click(themeBtn);
+    await waitFor(() => expect(document.documentElement.classList.contains("dark")).toBe(true));
+    expect(mockState.settings.theme).toBe("dark");
+  });
+
+  it("T1-M0-05: Settings provider/models/about tabs & Playground streaming flow work end-to-end against mocked IPC", async () => {
+    resetMockState({
+      settings: { uiLang: "en-US", outputLang: null, theme: "light", roles: {} },
+    });
+    await initI18n("en-US");
+    renderApp("/settings?tab=models");
+
+    // Add DeepSeek provider
+    fireEvent.click(await screen.findByRole("button", { name: /Add provider/i }));
+    const keyInput = screen.getByLabelText("API key");
+    fireEvent.change(keyInput, { target: { value: "sk-e2e-test" } });
+    fireEvent.submit(keyInput.closest("form")!);
+
+    expect(await screen.findByText("https://api.deepseek.com")).toBeInTheDocument();
+    expect((await screen.findAllByText("deepseek-chat")).length).toBeGreaterThanOrEqual(1);
+
+    // Assign main role
+    const mainSelect = screen.getByLabelText("Main model") as HTMLSelectElement;
+    const optVal = Array.from(mainSelect.options).find((o) => o.text === "deepseek-chat")?.value ?? "";
+    expect(optVal).not.toBe("");
+    fireEvent.change(mainSelect, { target: { value: optVal } });
+
+    // Check About tab sidecar ping
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check" }));
+    expect(await screen.findByText(/Running: v0\.1\.0 \(Python 3\.12\.14\)/)).toBeInTheDocument();
+
+    // Navigate to Playground and stream response
+    fireEvent.click(screen.getByRole("link", { name: "Model playground" }));
+    const textarea = await screen.findByPlaceholderText(/Ask something/i);
+    fireEvent.change(textarea, { target: { value: "Hello KnowStar" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    expect(await screen.findByText("Mock response ready.")).toBeInTheDocument();
+    expect(await screen.findByText(/5 prompt \/ 4 completion tokens/)).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith("chat_start", expect.objectContaining({ role: "main" }));
+  });
+
+  it("T2-M0-06: useErrorText translates known codes, falls back to errors.unknown, and handles empty message", async () => {
+    await initI18n("en-US");
+
+    function ErrorProbe({ err }: { err: unknown }) {
+      const errorText = useErrorText();
+      return <div data-testid="probe">{errorText(err)}</div>;
+    }
+
+    const { rerender } = render(<ErrorProbe err={{ code: "auth", message: "bad token" }} />);
+    expect(screen.getByTestId("probe")).toHaveTextContent("Authentication failed. Check your API key: bad token");
+
+    rerender(<ErrorProbe err={{ code: "non_existent_code_xyz", message: "" }} />);
+    expect(screen.getByTestId("probe")).toHaveTextContent(/^Unknown error$/);
+  });
+});
