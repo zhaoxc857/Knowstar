@@ -1,0 +1,19 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::Connection;
+use tokio_util::sync::CancellationToken;
+
+use crate::secrets::SecretStore;
+use crate::sidecar::SidecarManager;
+
+pub struct AppState {
+    pub db: Mutex<Connection>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub http: reqwest::Client,
+    pub streams: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub sidecar: Arc<SidecarManager>,
+    pub data_dir: PathBuf,
+    pub app_version: String,
+}

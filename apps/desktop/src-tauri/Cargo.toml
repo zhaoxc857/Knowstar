@@ -1,0 +1,42 @@
+[package]
+name = "knowstar"
+version = "0.1.0"
+description = "KnowStar – AI-powered full-cycle learning desktop app"
+authors = ["KnowStar contributors"]
+license = "AGPL-3.0-only"
+edition = "2024"
+
+[lib]
+name = "knowstar_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-log = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+thiserror = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
+tokio = { version = "1", features = ["process", "io-util", "sync", "time", "macros", "rt"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+sys-locale = "0.3"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+wiremock = "0.6"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

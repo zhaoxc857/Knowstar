@@ -1,0 +1,13 @@
+{
+  "name": "knowstar-monorepo",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "packageManager": "pnpm@11.16.0",
+  "scripts": {
+    "dev": "pnpm --filter @knowstar/desktop tauri dev",
+    "build": "pnpm --filter @knowstar/desktop tauri build",
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  }
+}

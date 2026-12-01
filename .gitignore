@@ -1,0 +1,24 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Rust
+target/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+sidecar/build/
+sidecar/dist/
+*.spec
+
+# Tauri sidecar binaries (built in CI)
+apps/desktop/src-tauri/binaries/*
+!apps/desktop/src-tauri/binaries/.gitkeep
+apps/desktop/src-tauri/gen/

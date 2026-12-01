@@ -1,0 +1,315 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CheckCircle2, Download, KeyRound, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input, Label, Select } from "@/components/ui/form";
+import { useSettings } from "@/app/useSettings";
+import { useErrorText } from "@/lib/errors";
+import {
+  api,
+  DEEPSEEK_BASE_URL,
+  type ModelCaps,
+  type ModelRole,
+  type ProviderInput,
+  type ProviderKind,
+  type ProviderView,
+} from "@/lib/ipc";
+
+const PROVIDERS_KEY = ["providers"] as const;
+const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
+const CAP_KEYS = ["vision", "json", "tools", "reasoning"] as const;
+
+export function ModelSettings() {
+  const { t } = useTranslation();
+  const providers = useQuery({ queryKey: PROVIDERS_KEY, queryFn: api.providersList });
+  const [editing, setEditing] = useState<ProviderView | "new" | null>(null);
+
+  return (
+    <div className="flex flex-col gap-6">
+      <section>
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-lg font-semibold">{t("settings.models.providers")}</h2>
+          {editing === null && (
+            <Button size="sm" onClick={() => setEditing("new")}>
+              <Plus /> {t("settings.models.addProvider")}
+            </Button>
+          )}
+        </div>
+        <div className="flex flex-col gap-3">
+          {editing === "new" && <ProviderForm onDone={() => setEditing(null)} />}
+          {providers.data?.length === 0 && editing === null && (
+            <p className="rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
+              {t("settings.models.noProviders")}
+            </p>
+          )}
+          {providers.data?.map((p) =>
+            editing !== "new" && editing?.id === p.id ? (
+              <ProviderForm key={p.id} initial={p} onDone={() => setEditing(null)} />
+            ) : (
+              <ProviderCard key={p.id} provider={p} onEdit={() => setEditing(p)} />
+            ),
+          )}
+        </div>
+      </section>
+      <RolesSection providers={providers.data ?? []} />
+    </div>
+  );
+}
+
+function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () => void }) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const errorText = useErrorText();
+  const [form, setForm] = useState<ProviderInput>(
+    initial
+      ? { id: initial.id, name: initial.name, kind: initial.kind, baseUrl: initial.baseUrl, apiKey: "" }
+      : { name: "DeepSeek", kind: "deepseek", baseUrl: DEEPSEEK_BASE_URL, apiKey: "" },
+  );
+
+  const save = useMutation({
+    mutationFn: async (input: ProviderInput) => {
+      const saved = await api.providerUpsert({ ...input, apiKey: input.apiKey?.trim() || undefined });
+      if (saved.hasKey && saved.models.length === 0) {
+        await api.providerFetchModels(saved.id).catch(() => undefined);
+      }
+      return saved;
+    },
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: PROVIDERS_KEY });
+      onDone();
+    },
+  });
+
+  const setKind = (kind: ProviderKind) =>
+    setForm((f) => ({
+      ...f,
+      kind,
+      ...(kind === "deepseek" ? { name: "DeepSeek", baseUrl: DEEPSEEK_BASE_URL } : { name: f.kind === "deepseek" ? "" : f.name, baseUrl: f.kind === "deepseek" ? "" : f.baseUrl }),
+    }));
+
+  return (
+    <Card className="border-primary/40">
+      <CardHeader>
+        <CardTitle>{initial ? t("settings.models.editProvider") : t("settings.models.addProvider")}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <form
+          className="grid gap-4 sm:grid-cols-[140px_1fr] sm:items-center"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate(form);
+          }}
+        >
+          <Label htmlFor="p-kind">{t("settings.models.kind")}</Label>
+          <Select id="p-kind" value={form.kind} onChange={(e) => setKind(e.target.value as ProviderKind)} disabled={!!initial}>
+            <option value="deepseek">{t("settings.models.kinds.deepseek")}</option>
+            <option value="openai_compatible">{t("settings.models.kinds.openai_compatible")}</option>
+          </Select>
+
+          <Label htmlFor="p-name">{t("settings.models.name")}</Label>
+          <Input id="p-name" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+
+          <Label htmlFor="p-url">{t("settings.models.baseUrl")}</Label>
+          <Input
+            id="p-url"
+            required
+            type="url"
+            placeholder="https://api.example.com/v1"
+            value={form.baseUrl}
+            onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
+          />
+
+          <Label htmlFor="p-key">{t("settings.models.apiKey")}</Label>
+          <div>
+            <Input
+              id="p-key"
+              type="password"
+              autoComplete="off"
+              placeholder={initial?.hasKey ? t("settings.models.apiKeySet") : "sk-..."}
+              value={form.apiKey}
+              onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
+            />
+            <p className="mt-1 text-xs text-muted-foreground">{t("settings.models.apiKeyHint")}</p>
+          </div>
+
+          <div className="flex items-center gap-2 sm:col-start-2">
+            <Button type="submit" disabled={save.isPending}>
+              {save.isPending ? t("common.loading") : t("common.save")}
+            </Button>
+            <Button type="button" variant="ghost" onClick={onDone}>
+              {t("common.cancel")}
+            </Button>
+            {save.error && <span className="text-sm text-destructive">{errorText(save.error)}</span>}
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  );
+}
+
+function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: () => void }) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const errorText = useErrorText();
+  const refresh = () => qc.invalidateQueries({ queryKey: PROVIDERS_KEY });
+
+  const test = useMutation({ mutationFn: () => api.providerTest(provider.id) });
+  const fetchModels = useMutation({ mutationFn: () => api.providerFetchModels(provider.id), onSuccess: refresh });
+  const remove = useMutation({ mutationFn: () => api.providerDelete(provider.id), onSuccess: refresh });
+  const setCaps = useMutation({
+    mutationFn: ({ model, caps }: { model: string; caps: ModelCaps }) => api.providerSetModelCaps(provider.id, model, caps),
+    onSuccess: refresh,
+  });
+
+  const error = test.error ?? fetchModels.error ?? remove.error ?? setCaps.error;
+
+  return (
+    <Card>
+      <CardHeader className="flex-row items-start justify-between gap-4">
+        <div className="min-w-0">
+          <CardTitle className="flex items-center gap-2">
+            {provider.name}
+            <Badge>{t(`settings.models.kinds.${provider.kind}`)}</Badge>
+            {provider.hasKey && <KeyRound className="size-4 text-emerald-500" />}
+          </CardTitle>
+          <CardDescription className="mt-1 truncate">{provider.baseUrl}</CardDescription>
+        </div>
+        <div className="flex shrink-0 gap-1">
+          <Button size="sm" variant="outline" onClick={() => test.mutate()} disabled={test.isPending}>
+            <Plug /> {t("common.test")}
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => fetchModels.mutate()} disabled={fetchModels.isPending}>
+            <Download /> {t("settings.models.fetchModels")}
+          </Button>
+          <Button size="icon" variant="ghost" title={t("common.edit")} onClick={onEdit}>
+            <Pencil />
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            title={t("common.delete")}
+            onClick={() => window.confirm(t("settings.models.deleteConfirm", { name: provider.name })) && remove.mutate()}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        {test.data && (
+          <p className="flex items-center gap-1 text-sm text-emerald-600 dark:text-emerald-400">
+            <CheckCircle2 className="size-4" />
+            {t("settings.models.testOk", { latency: test.data.latencyMs, count: test.data.modelCount })}
+          </p>
+        )}
+        {error && (
+          <p className="flex items-center gap-1 text-sm text-destructive">
+            <XCircle className="size-4" /> {errorText(error)}
+          </p>
+        )}
+        <div>
+          <div className="mb-2 text-sm font-medium">{t("settings.models.models")}</div>
+          {provider.models.length === 0 ? (
+            <p className="text-sm text-muted-foreground">{t("settings.models.noModels")}</p>
+          ) : (
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-xs text-muted-foreground">
+                  <th className="py-1 font-normal">ID</th>
+                  {CAP_KEYS.map((k) => (
+                    <th key={k} className="w-16 py-1 text-center font-normal">
+                      {t(`settings.models.caps.${k}`)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {provider.models.map((m) => (
+                  <tr key={m.id} className="border-t border-border">
+                    <td className="py-1.5 font-mono text-xs">{m.id}</td>
+                    {CAP_KEYS.map((k) => (
+                      <td key={k} className="text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`${m.id} ${k}`}
+                          className="accent-primary"
+                          checked={m.caps[k]}
+                          onChange={(e) => setCaps.mutate({ model: m.id, caps: { ...m.caps, [k]: e.target.checked } })}
+                        />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function RolesSection({ providers }: { providers: ProviderView[] }) {
+  const { t } = useTranslation();
+  const { settings, update } = useSettings();
+  if (!settings) return null;
+
+  const encode = (providerId: string, model: string) => `${providerId}::${model}`;
+
+  return (
+    <section>
+      <h2 className="text-lg font-semibold">{t("settings.models.roles")}</h2>
+      <p className="mb-3 mt-1 text-sm text-muted-foreground">{t("settings.models.rolesDesc")}</p>
+      <Card>
+        <CardContent className="grid gap-4 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
+          {ROLES.map((role) => {
+            const current = settings.roles[role];
+            const value = current ? encode(current.providerId, current.model) : "";
+            const caps = current
+              ? providers.find((p) => p.id === current.providerId)?.models.find((m) => m.id === current.model)?.caps
+              : undefined;
+            return (
+              <div key={role} className="contents">
+                <div>
+                  <Label htmlFor={`role-${role}`}>{t(`settings.models.role.${role}`)}</Label>
+                  <p className="mt-1 text-xs text-muted-foreground">{t(`settings.models.roleDesc.${role}`)}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Select
+                    id={`role-${role}`}
+                    value={value}
+                    onChange={(e) => {
+                      const roles = { ...settings.roles };
+                      if (!e.target.value) delete roles[role];
+                      else {
+                        const [providerId, ...rest] = e.target.value.split("::");
+                        roles[role] = { providerId, model: rest.join("::") };
+                      }
+                      update({ roles });
+                    }}
+                  >
+                    <option value="">{t("common.none")}</option>
+                    {providers.map((p) => (
+                      <optgroup key={p.id} label={p.name}>
+                        {p.models.map((m) => (
+                          <option key={m.id} value={encode(p.id, m.id)}>
+                            {m.id}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </Select>
+                  <div className="flex shrink-0 gap-1">
+                    {caps &&
+                      CAP_KEYS.filter((k) => caps[k]).map((k) => <Badge key={k}>{t(`settings.models.caps.${k}`)}</Badge>)}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </CardContent>
+      </Card>
+    </section>
+  );
+}
