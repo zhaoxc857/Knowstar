@@ -164,6 +164,23 @@ export const api = {
   planList: () => invoke<StudyPlan[]>("plan_list"),
   planUpsert: (input: StudyPlanInput) => invoke<StudyPlan>("plan_upsert", { input }),
   planDelete: (id: string) => invoke<void>("plan_delete", { id }),
+  usageSummary: (sinceMs?: number) =>
+    invoke<UsageSummary>("usage_summary", { sinceMs: sinceMs ?? null }),
+  providerBalance: (id: string) => invoke<DeepSeekBalance>("provider_balance", { id }),
+  materialReindex: (
+    params: { id: string; enableVision?: boolean },
+    onEvent: (e: ImportEvent) => void,
+  ) => {
+    const channel = new Channel<ImportEvent>();
+    channel.onmessage = onEvent;
+    return invoke<Material>("material_reindex", {
+      id: params.id,
+      enableVision: params.enableVision,
+      onEvent: channel,
+    });
+  },
+  materialGenerateOutline: (id: string) =>
+    invoke<SectionNode[]>("material_generate_outline", { id }),
 };
 
 export type MaterialKind = "pdf" | "pptx" | "docx" | "epub" | "md" | "txt" | "ppt" | "doc";
@@ -259,4 +276,36 @@ export interface StudyPlan {
   materialIds: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+export interface DeepSeekBalanceInfo {
+  currency: string;
+  totalBalance: string;
+  grantedBalance: string;
+  toppedUpBalance: string;
+}
+
+export interface DeepSeekBalance {
+  isAvailable: boolean;
+  balanceInfos: DeepSeekBalanceInfo[];
+}
+
+export interface ProviderUsageSummary {
+  providerId: string;
+  providerName: string;
+  requests: number;
+  promptTokens: number;
+  completionTokens: number;
+}
+
+export interface UsageSummary {
+  totalRequests: number;
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  todayRequests: number;
+  todayPromptTokens: number;
+  todayCompletionTokens: number;
+  todayCostCny: number;
+  totalCostCny: number;
+  byProvider: ProviderUsageSummary[];
 }

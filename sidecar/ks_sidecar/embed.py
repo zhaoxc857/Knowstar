@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from ks_sidecar.paths import find_bge_m3_files, get_bge_m3_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 EMBEDDING_DIM = 1024
-MAX_TOKEN_LENGTH = 2048
+MAX_TOKEN_LENGTH = 1024
 
 _model_lock = threading.Lock()
 _cached_session: Any = None
@@ -52,6 +53,10 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
             sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            cpu_count = os.cpu_count() or 4
+            sess_opts.intra_op_num_threads = max(1, min(8, cpu_count // 2 if cpu_count >= 8 else cpu_count))
+            sess_opts.inter_op_num_threads = 1
+            sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 
             session = ort.InferenceSession(
                 str(onnx_path),
@@ -91,11 +96,14 @@ def embed_texts(
     if emit_progress is not None:
         emit_progress("embed", 0, total)
 
-    all_embeddings: list[list[float]] = []
+    # Sort by text length to minimize transformer padding waste, then restore original order.
+    order = sorted(range(total), key=lambda idx: len(texts[idx]))
+    ordered_results: list[list[float] | None] = [None] * total
     bs = max(1, batch_size)
 
     for start in range(0, total, bs):
-        batch = texts[start : start + bs]
+        batch_indices = order[start : start + bs]
+        batch = [texts[idx] for idx in batch_indices]
         encodings = tokenizer.encode_batch(batch)
         input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
         attention_mask = np.asarray([enc.attention_mask for enc in encodings], dtype=np.int64)
@@ -147,10 +155,14 @@ def embed_texts(
         norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
         norms = np.maximum(norms, 1e-12)
         normalized = vecs / norms
-        all_embeddings.extend(normalized.astype(float).tolist())
+        batch_vecs = normalized.astype(float).tolist()
+        for orig_idx, vec in zip(batch_indices, batch_vecs):
+            ordered_results[orig_idx] = vec
 
         if emit_progress is not None:
             emit_progress("embed", min(start + len(batch), total), total)
+
+    all_embeddings = [vec for vec in ordered_results if vec is not None]
 
     return {
         "embeddings": all_embeddings,

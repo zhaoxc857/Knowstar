@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/card";
@@ -6,12 +6,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type SearchHit } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
 
 interface SearchPanelProps {
   courseId?: string | null;
   materialId?: string | null;
   planId?: string | null;
   limit?: number;
+  disabledReason?: string | null;
   onSelectHit: (hit: SearchHit) => void;
 }
 
@@ -20,6 +22,7 @@ export function SearchPanel({
   materialId = null,
   planId = null,
   limit = 15,
+  disabledReason = null,
   onSelectHit,
 }: SearchPanelProps) {
   const { t } = useTranslation();
@@ -27,8 +30,24 @@ export function SearchPanel({
 
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [sortBy, setSortBy] = useState<"page" | "relevance">("page");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const sortedHits = useMemo(() => {
+    if (!hits) return null;
+    return [...hits].sort((a, b) => {
+      if (sortBy === "page") {
+        return (
+          a.pageStart - b.pageStart ||
+          a.pageEnd - b.pageEnd ||
+          a.materialTitle.localeCompare(b.materialTitle) ||
+          b.score - a.score
+        );
+      }
+      return b.score - a.score || a.pageStart - b.pageStart;
+    });
+  }, [hits, sortBy]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -55,9 +74,42 @@ export function SearchPanel({
 
   return (
     <div className="flex h-full flex-col gap-3" data-testid="search-panel">
-      <div className="flex items-center gap-2 text-sm font-semibold">
-        <Search className="size-4 text-primary" />
-        <span>{t("search.title")}</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Search className="size-4 text-primary" />
+          <span>{t("search.title")}</span>
+        </div>
+        <div
+          className="inline-flex rounded-md border border-border bg-muted/40 p-0.5 text-[11px]"
+          data-testid="search-sort-toggle"
+        >
+          <button
+            type="button"
+            aria-pressed={sortBy === "page"}
+            onClick={() => setSortBy("page")}
+            className={cn(
+              "rounded px-2 py-0.5 transition-colors",
+              sortBy === "page"
+                ? "bg-background font-medium text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t("search.sortPage")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={sortBy === "relevance"}
+            onClick={() => setSortBy("relevance")}
+            className={cn(
+              "rounded px-2 py-0.5 transition-colors",
+              sortBy === "relevance"
+                ? "bg-background font-medium text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t("search.sortRelevance")}
+          </button>
+        </div>
       </div>
 
       <form onSubmit={handleSubmit} className="flex gap-2">
@@ -66,11 +118,21 @@ export function SearchPanel({
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t("search.placeholder")}
           aria-label={t("search.title")}
+          disabled={Boolean(disabledReason)}
         />
-        <Button type="submit" size="sm" disabled={loading || !query.trim()}>
+        <Button type="submit" size="sm" disabled={Boolean(disabledReason) || loading || !query.trim()}>
           {loading ? t("search.searching") : t("search.submit")}
         </Button>
       </form>
+
+      {disabledReason && (
+        <div
+          data-testid="search-not-ready"
+          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+        >
+          {disabledReason}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -79,15 +141,15 @@ export function SearchPanel({
       )}
 
       <div className="flex-1 space-y-2 overflow-y-auto">
-        {hits === null && !error && (
+        {sortedHits === null && !error && (
           <p className="text-xs leading-5 text-muted-foreground">{t("search.idle")}</p>
         )}
 
-        {hits !== null && hits.length === 0 && (
+        {sortedHits !== null && sortedHits.length === 0 && (
           <p className="text-xs text-muted-foreground">{t("search.empty")}</p>
         )}
 
-        {hits?.map((hit) => {
+        {sortedHits?.map((hit) => {
           const pageLabel =
             hit.pageStart === hit.pageEnd
               ? t("search.pageBadge", { page: hit.pageStart })

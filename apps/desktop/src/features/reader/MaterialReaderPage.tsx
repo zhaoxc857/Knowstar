@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, PanelLeft, Search, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, PanelLeft, RefreshCw, Search, X } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
@@ -8,7 +8,7 @@ import { SearchPanel } from "@/components/SearchPanel";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
-import { api, type SearchHit, type SectionNode } from "@/lib/ipc";
+import { api, type ImportEvent, type SearchHit, type SectionNode } from "@/lib/ipc";
 import { OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
@@ -28,6 +28,7 @@ const KNOWN_READER_WARNING_KEYS = new Set([
   "converted_from_legacy_doc",
   "converted_from_legacy_ppt",
   "ppt_rendered_via_python_fallback",
+  "import_interrupted",
 ]);
 
 function isVisionFailureWarning(warning: string): boolean {
@@ -105,6 +106,7 @@ function ReaderBody({
 }: ReaderBodyProps) {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const { t } = useTranslation();
   const errorText = useErrorText();
 
@@ -115,11 +117,27 @@ function ReaderBody({
   const [pdfNumPages, setPdfNumPages] = useState<number | null>(null);
   const [pdfLoadFailed, setPdfLoadFailed] = useState(false);
   const [scrollNonce, setScrollNonce] = useState(0);
+  const [reindexing, setReindexing] = useState(false);
+  const [reindexProgress, setReindexProgress] = useState<{
+    stage: string;
+    done: number;
+    total: number;
+  } | null>(null);
+  const [reindexError, setReindexError] = useState<string | null>(null);
+  const [generatingOutline, setGeneratingOutline] = useState(false);
+  const [outlineError, setOutlineError] = useState<string | null>(null);
 
   const detailQuery = useQuery({
     queryKey: ["material", materialId],
     queryFn: () => api.materialGet(materialId!),
     enabled: Boolean(materialId),
+    refetchInterval: (query) => {
+      const status = query.state.data?.material.parseStatus;
+      if (status && status !== "ready" && status !== "failed") {
+        return 2500;
+      }
+      return false;
+    },
   });
 
   const knownTotalPages = detailQuery.data
@@ -202,6 +220,50 @@ function ReaderBody({
     jumpToPage(Math.max(1, hit.pageStart), { sectionId: hit.sectionId || null, hit });
   };
 
+  const handleReindex = async (enableVision = false) => {
+    if (!materialId || reindexing) return;
+    setReindexing(true);
+    setReindexProgress(null);
+    setReindexError(null);
+    try {
+      await api.materialReindex({ id: materialId, enableVision }, (ev: ImportEvent) => {
+        if (ev.type === "progress") {
+          setReindexProgress({ stage: ev.stage, done: ev.done, total: ev.total });
+        } else if (ev.type === "error") {
+          setReindexError(errorText({ code: ev.code, message: ev.message }));
+        }
+      });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["material", materialId] }),
+        qc.invalidateQueries({ queryKey: ["materials"] }),
+        qc.invalidateQueries({ queryKey: ["usageSummary"] }),
+        qc.invalidateQueries({ queryKey: ["providerBalance"] }),
+      ]);
+    } catch (err) {
+      setReindexError(errorText(err));
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  const handleGenerateOutline = async () => {
+    if (!materialId || generatingOutline) return;
+    setGeneratingOutline(true);
+    setOutlineError(null);
+    try {
+      await api.materialGenerateOutline(materialId);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["material", materialId] }),
+        qc.invalidateQueries({ queryKey: ["usageSummary"] }),
+        qc.invalidateQueries({ queryKey: ["providerBalance"] }),
+      ]);
+    } catch (err) {
+      setOutlineError(errorText(err));
+    } finally {
+      setGeneratingOutline(false);
+    }
+  };
+
   if (detailQuery.isLoading) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
@@ -234,6 +296,13 @@ function ReaderBody({
     material.warnings.some((w) => w.includes("legacy_format_needs_libreoffice")) ||
     ((material.kind === "ppt" || material.kind === "doc") && material.parseStatus === "failed");
   const hasFailedBanner = material.parseStatus === "failed" && !hasLegacyFormat;
+  const isIndexingInProgress =
+    material.parseStatus !== "ready" && material.parseStatus !== "failed";
+  const canShowReindexAction =
+    !hasLegacyFormat &&
+    (material.parseStatus !== "ready" || (material.parseStatus === "ready" && sections.length === 0));
+  const searchDisabledReason =
+    material.parseStatus !== "ready" ? t("search.notReady") : null;
   const extraWarnings = Array.from(
     new Set(
       material.warnings
@@ -288,7 +357,14 @@ function ReaderBody({
         </div>
       </header>
 
-      {(hasVisionWarning || hasLegacyFormat || hasFailedBanner || extraWarnings.length > 0 || activeHit) && (
+      {(hasVisionWarning ||
+        hasLegacyFormat ||
+        hasFailedBanner ||
+        isIndexingInProgress ||
+        reindexing ||
+        reindexError ||
+        extraWarnings.length > 0 ||
+        activeHit) && (
         <div className="space-y-2 border-b border-border bg-background px-4 py-2.5">
           {hasVisionWarning && (
             <VisionSkippedBanner reason={visionBannerReason} />
@@ -298,9 +374,59 @@ function ReaderBody({
             <div
               role="alert"
               data-testid="material-failed-banner"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-sm text-destructive"
             >
-              {t("reader.parseFailedBanner")}
+              <span>{t("reader.parseFailedBanner")}</span>
+              {canShowReindexAction && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={reindexing}
+                  onClick={() => void handleReindex(false)}
+                >
+                  <RefreshCw className={`size-3.5 ${reindexing ? "animate-spin" : ""}`} />
+                  {reindexing ? t("reader.reindexing") : t("reader.reindex")}
+                </Button>
+              )}
+            </div>
+          )}
+          {isIndexingInProgress && (
+            <div
+              data-testid="material-indexing-banner"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-900 dark:text-amber-200"
+            >
+              <span>
+                {t("reader.indexingInProgress", {
+                  status: t(`import.status.${material.parseStatus}`),
+                })}
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={reindexing}
+                onClick={() => void handleReindex(false)}
+              >
+                <RefreshCw className={`size-3.5 ${reindexing ? "animate-spin" : ""}`} />
+                {reindexing ? t("reader.reindexing") : t("reader.reindex")}
+              </Button>
+            </div>
+          )}
+          {reindexing && reindexProgress && (
+            <div className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+              {t("import.progress", {
+                stage: t(`import.stages.${reindexProgress.stage}`, {
+                  defaultValue: reindexProgress.stage,
+                }),
+                done: reindexProgress.done,
+                total: reindexProgress.total,
+              })}
+            </div>
+          )}
+          {reindexError && (
+            <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {reindexError}
             </div>
           )}
           {extraWarnings.length > 0 && (
@@ -345,6 +471,10 @@ function ReaderBody({
               currentPage={currentPage}
               activeSectionId={activeSectionId}
               onSelectSection={handleSelectSection}
+              onGenerateOutline={() => void handleGenerateOutline()}
+              generatingOutline={generatingOutline}
+              canGenerateOutline={material.parseStatus === "ready"}
+              outlineError={outlineError}
             />
           </div>
         )}
@@ -400,7 +530,11 @@ function ReaderBody({
 
         {showSearch && (
           <aside className="w-80 shrink-0 overflow-hidden border-l border-border bg-card/50 p-3">
-            <SearchPanel materialId={material.id} onSelectHit={handleSelectHit} />
+            <SearchPanel
+              materialId={material.id}
+              disabledReason={searchDisabledReason}
+              onSelectHit={handleSelectHit}
+            />
           </aside>
         )}
       </div>

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -269,7 +271,13 @@ pub async fn complete_multimodal(
         stream: false,
     };
 
-    let resp = http.post(url).bearer_auth(api_key).json(&body).send().await?;
+    let resp = http
+        .post(url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(45))
+        .json(&body)
+        .send()
+        .await?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -294,6 +302,160 @@ pub async fn complete_multimodal(
     });
 
     Ok((content, usage))
+}
+
+#[derive(Debug, Serialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct TextCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat>,
+}
+
+pub async fn complete_text(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    messages: &[ChatMessage],
+    json_mode: bool,
+) -> AppResult<(String, Option<Usage>)> {
+    let url = format!("{}/chat/completions", normalize_base_url(base_url));
+
+    let send_once = |use_json_format: bool| {
+        let body = TextCompletionRequest {
+            model,
+            messages,
+            stream: false,
+            temperature: Some(0.2),
+            response_format: if use_json_format {
+                Some(ResponseFormat {
+                    kind: "json_object",
+                })
+            } else {
+                None
+            },
+        };
+        http.post(&url)
+            .bearer_auth(api_key)
+            .timeout(Duration::from_secs(45))
+            .json(&body)
+            .send()
+    };
+
+    let mut resp = send_once(json_mode).await?;
+    let mut status = resp.status();
+    if !status.is_success()
+        && json_mode
+        && matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+    {
+        resp = send_once(false).await?;
+        status = resp.status();
+    }
+
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(map_status_error(status, &text));
+    }
+
+    let parsed: NonStreamResponse = resp.json().await.map_err(|e| {
+        AppError::http(format!("Invalid text completion response: {e}"))
+    })?;
+
+    let content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .unwrap_or_default();
+
+    let usage = parsed.usage.map(|u| Usage {
+        prompt_tokens: u.prompt_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0),
+    });
+
+    Ok((content, usage))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepSeekBalanceInfo {
+    pub currency: String,
+    pub total_balance: String,
+    pub granted_balance: String,
+    pub topped_up_balance: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeepSeekBalance {
+    pub is_available: bool,
+    pub balance_infos: Vec<DeepSeekBalanceInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireBalanceInfo {
+    currency: String,
+    total_balance: String,
+    #[serde(default)]
+    granted_balance: String,
+    #[serde(default)]
+    topped_up_balance: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireBalanceResponse {
+    #[serde(default)]
+    is_available: bool,
+    #[serde(default)]
+    balance_infos: Vec<WireBalanceInfo>,
+}
+
+pub async fn fetch_deepseek_balance(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+) -> AppResult<DeepSeekBalance> {
+    let url = format!("{}/user/balance", normalize_base_url(base_url));
+    let resp = http
+        .get(url)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(map_status_error(status, &body));
+    }
+
+    let parsed: WireBalanceResponse = resp.json().await.map_err(|e| {
+        AppError::http(format!("Invalid DeepSeek balance response payload: {e}"))
+    })?;
+
+    Ok(DeepSeekBalance {
+        is_available: parsed.is_available,
+        balance_infos: parsed
+            .balance_infos
+            .into_iter()
+            .map(|b| DeepSeekBalanceInfo {
+                currency: b.currency,
+                total_balance: b.total_balance,
+                granted_balance: b.granted_balance,
+                topped_up_balance: b.topped_up_balance,
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -509,6 +671,50 @@ mod tests {
             .await;
 
         let err = list_models(&http, &server.uri(), "bad").await.unwrap_err();
+        assert_eq!(err.code, "auth");
+    }
+
+    #[tokio::test]
+    async fn fetch_deepseek_balance_parses_payload_and_maps_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/user/balance"))
+            .and(header("authorization", "Bearer sk-ds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "is_available": true,
+                "balance_infos": [
+                    {
+                        "currency": "CNY",
+                        "total_balance": "110.00",
+                        "granted_balance": "10.00",
+                        "topped_up_balance": "100.00"
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let http = Client::new();
+        let bal = fetch_deepseek_balance(&http, &server.uri(), "sk-ds")
+            .await
+            .unwrap();
+        assert!(bal.is_available);
+        assert_eq!(bal.balance_infos.len(), 1);
+        assert_eq!(bal.balance_infos[0].currency, "CNY");
+        assert_eq!(bal.balance_infos[0].total_balance, "110.00");
+        assert_eq!(bal.balance_infos[0].granted_balance, "10.00");
+        assert_eq!(bal.balance_infos[0].topped_up_balance, "100.00");
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/user/balance"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("bad key"))
+            .mount(&server)
+            .await;
+
+        let err = fetch_deepseek_balance(&http, &server.uri(), "bad")
+            .await
+            .unwrap_err();
         assert_eq!(err.code, "auth");
     }
 }

@@ -561,6 +561,39 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     Ok(())
 }
 
+pub fn recover_interrupted_imports(conn: &Connection) -> AppResult<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT id, warnings_json
+         FROM material
+         WHERE deleted_at IS NULL
+           AND parse_status IN ('pending', 'parsing', 'ocr', 'embedding')",
+    )?;
+    let stale: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if stale.is_empty() {
+        return Ok(0);
+    }
+
+    let now = now_millis();
+    for (id, raw_warnings) in &stale {
+        let mut warnings: Vec<String> = serde_json::from_str(raw_warnings).unwrap_or_default();
+        if !warnings.iter().any(|w| w == "import_interrupted") {
+            warnings.push("import_interrupted".to_string());
+        }
+        let warnings_json = serde_json::to_string(&warnings)?;
+        conn.execute(
+            "UPDATE material
+             SET parse_status = 'failed', warnings_json = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, warnings_json, now],
+        )?;
+    }
+
+    Ok(stale.len())
+}
+
 pub fn material_move_to_course(
     conn: &mut Connection,
     material_id: &str,

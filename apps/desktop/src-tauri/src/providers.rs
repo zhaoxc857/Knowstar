@@ -400,6 +400,155 @@ pub fn record_usage(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageSummary {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummary {
+    pub total_requests: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub today_requests: u64,
+    pub today_prompt_tokens: u64,
+    pub today_completion_tokens: u64,
+    pub today_cost_cny: f64,
+    pub total_cost_cny: f64,
+    pub by_provider: Vec<ProviderUsageSummary>,
+}
+
+/// Beijing time (UTC+8) peak hours for DeepSeek API: Mon-Fri 09:00-12:00 & 14:00-18:00.
+/// Off-peak hours receive a 50% discount.
+fn is_deepseek_peak_beijing(created_at_ms: i64) -> bool {
+    let beijing_secs = (created_at_ms / 1000).saturating_add(8 * 3600);
+    let days_since_epoch = beijing_secs.div_euclid(86_400);
+    // 1970-01-01 was Thursday (index 3 when Mon=0..Sun=6).
+    let weekday = (days_since_epoch + 3).rem_euclid(7);
+    let hour = beijing_secs.rem_euclid(86_400) / 3600;
+    weekday < 5 && ((9..12).contains(&hour) || (14..18).contains(&hour))
+}
+
+/// Estimates request cost in CNY using DeepSeek official peak/off-peak per-1M-token rates.
+pub(crate) fn estimate_usage_cost_cny(
+    provider_kind: Option<&str>,
+    model: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    created_at_ms: i64,
+) -> f64 {
+    let model_lower = model.to_ascii_lowercase();
+    let is_deepseek =
+        provider_kind == Some("deepseek") || model_lower.contains("deepseek");
+    if !is_deepseek {
+        return 0.0;
+    }
+
+    // Peak CNY prices per 1M tokens: (input_cache_miss, output)
+    let (in_peak, out_peak) = if model_lower.contains("v4-pro") || model_lower.contains("pro") {
+        (9.0, 27.0)
+    } else if model_lower.contains("reasoner") || model_lower.contains("r1") {
+        (4.0, 16.0)
+    } else {
+        // deepseek-flash / deepseek-chat default
+        (2.0, 8.0)
+    };
+
+    let factor = if is_deepseek_peak_beijing(created_at_ms) {
+        1.0
+    } else {
+        0.5
+    };
+
+    ((prompt_tokens as f64) * in_peak + (completion_tokens as f64) * out_peak) * factor / 1_000_000.0
+}
+
+pub fn get_usage_summary(conn: &Connection, since_ms: Option<i64>) -> AppResult<UsageSummary> {
+    let cutoff = since_ms.unwrap_or_else(|| now_millis().saturating_sub(86_400_000));
+
+    let (total_requests, total_prompt, total_completion): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+         FROM llm_usage",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    let (today_requests, today_prompt, today_completion): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+         FROM llm_usage
+         WHERE created_at >= ?1",
+        [cutoff],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+
+    let mut today_cost_cny = 0.0f64;
+    let mut total_cost_cny = 0.0f64;
+    {
+        let mut cost_stmt = conn.prepare(
+            "SELECT p.kind, u.model, COALESCE(u.prompt_tokens, 0), COALESCE(u.completion_tokens, 0), u.created_at
+             FROM llm_usage u
+             LEFT JOIN provider p ON p.id = u.provider_id",
+        )?;
+        let cost_rows = cost_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in cost_rows {
+            let (kind, model, pt, ct, ts) = row?;
+            let cost = estimate_usage_cost_cny(kind.as_deref(), &model, pt, ct, ts);
+            total_cost_cny += cost;
+            if ts >= cutoff {
+                today_cost_cny += cost;
+            }
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT u.provider_id, COALESCE(p.name, u.provider_id),
+                COUNT(*), COALESCE(SUM(u.prompt_tokens), 0), COALESCE(SUM(u.completion_tokens), 0)
+         FROM llm_usage u
+         LEFT JOIN provider p ON p.id = u.provider_id
+         GROUP BY u.provider_id
+         ORDER BY (COALESCE(SUM(u.prompt_tokens), 0) + COALESCE(SUM(u.completion_tokens), 0)) DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ProviderUsageSummary {
+            provider_id: r.get(0)?,
+            provider_name: r.get(1)?,
+            requests: r.get::<_, i64>(2)?.max(0) as u64,
+            prompt_tokens: r.get::<_, i64>(3)?.max(0) as u64,
+            completion_tokens: r.get::<_, i64>(4)?.max(0) as u64,
+        })
+    })?;
+    let mut by_provider = Vec::new();
+    for row in rows {
+        by_provider.push(row?);
+    }
+
+    Ok(UsageSummary {
+        total_requests: total_requests.max(0) as u64,
+        total_prompt_tokens: total_prompt.max(0) as u64,
+        total_completion_tokens: total_completion.max(0) as u64,
+        today_requests: today_requests.max(0) as u64,
+        today_prompt_tokens: today_prompt.max(0) as u64,
+        today_completion_tokens: today_completion.max(0) as u64,
+        today_cost_cny,
+        total_cost_cny,
+        by_provider,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +720,84 @@ mod tests {
         let updated_settings = get_settings(&conn).unwrap();
         assert!(!updated_settings.roles.contains_key(&ModelRole::Main));
         assert!(updated_settings.roles.contains_key(&ModelRole::Vision));
+    }
+
+    #[test]
+    fn usage_summary_aggregates_total_today_and_provider() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let p = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "DeepSeek".to_string(),
+                kind: ProviderKind::Deepseek,
+                base_url: "https://api.deepseek.com".to_string(),
+                api_key: Some("sk-1".to_string()),
+            },
+        )
+        .unwrap();
+
+        record_usage(
+            &conn,
+            &p.id,
+            "deepseek-chat",
+            ModelRole::Main,
+            &Usage {
+                prompt_tokens: 120,
+                completion_tokens: 80,
+            },
+        )
+        .unwrap();
+        record_usage(
+            &conn,
+            &p.id,
+            "deepseek-reasoner",
+            ModelRole::Reasoner,
+            &Usage {
+                prompt_tokens: 300,
+                completion_tokens: 500,
+            },
+        )
+        .unwrap();
+
+        let summary = get_usage_summary(&conn, Some(0)).unwrap();
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.total_prompt_tokens, 420);
+        assert_eq!(summary.total_completion_tokens, 580);
+        assert_eq!(summary.today_requests, 2);
+        assert!(summary.today_cost_cny > 0.0);
+        assert!((summary.today_cost_cny - summary.total_cost_cny).abs() < 1e-9);
+        assert_eq!(summary.by_provider.len(), 1);
+        assert_eq!(summary.by_provider[0].provider_name, "DeepSeek");
+
+        let future_summary = get_usage_summary(&conn, Some(i64::MAX)).unwrap();
+        assert_eq!(future_summary.total_requests, 2);
+        assert_eq!(future_summary.today_requests, 0);
+        assert_eq!(future_summary.today_cost_cny, 0.0);
+        assert!(future_summary.total_cost_cny > 0.0);
+
+        // Verify peak vs off-peak DeepSeek Flash pricing:
+        // 1970-01-05 (Monday) 10:00 Beijing = 02:00 UTC = 4*86400 + 2*3600 = 352800s (peak)
+        let peak_ms = 352_800_i64 * 1000;
+        // 1970-01-05 (Monday) 22:00 Beijing = 14:00 UTC = 4*86400 + 14*3600 = 396000s (off-peak)
+        let off_peak_ms = 396_000_i64 * 1000;
+        let peak_cost = estimate_usage_cost_cny(
+            Some("deepseek"),
+            "deepseek-flash",
+            1_000_000,
+            1_000_000,
+            peak_ms,
+        );
+        let off_peak_cost = estimate_usage_cost_cny(
+            Some("deepseek"),
+            "deepseek-flash",
+            1_000_000,
+            1_000_000,
+            off_peak_ms,
+        );
+        assert!((peak_cost - 10.0).abs() < 1e-6);
+        assert!((off_peak_cost - 5.0).abs() < 1e-6);
     }
 }

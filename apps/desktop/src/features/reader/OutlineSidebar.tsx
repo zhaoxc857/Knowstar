@@ -1,3 +1,4 @@
+import { Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { SectionNode } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -7,6 +8,10 @@ interface OutlineSidebarProps {
   currentPage: number;
   activeSectionId?: string | null;
   onSelectSection: (section: SectionNode) => void;
+  onGenerateOutline?: () => void;
+  generatingOutline?: boolean;
+  canGenerateOutline?: boolean;
+  outlineError?: string | null;
 }
 
 export function findDeepestSection(
@@ -36,6 +41,10 @@ export function OutlineSidebar({
   currentPage,
   activeSectionId,
   onSelectSection,
+  onGenerateOutline,
+  generatingOutline = false,
+  canGenerateOutline = false,
+  outlineError = null,
 }: OutlineSidebarProps) {
   const { t } = useTranslation();
   const resolvedActiveId =
@@ -48,9 +57,33 @@ export function OutlineSidebar({
       data-testid="outline-sidebar"
       className="flex h-full flex-col overflow-hidden border-r border-border bg-card/50"
     >
-      <div className="border-b border-border px-3 py-2.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-        {t("reader.outline")}
+      <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          {t("reader.outline")}
+        </span>
+        {onGenerateOutline && canGenerateOutline && (
+          <button
+            type="button"
+            data-testid="ai-outline-button"
+            disabled={generatingOutline}
+            onClick={onGenerateOutline}
+            title={t("reader.aiOutlineTitle")}
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50"
+          >
+            <Sparkles className={cn("size-3 text-primary", generatingOutline && "animate-pulse")} />
+            <span>{generatingOutline ? t("reader.aiOutlineGenerating") : t("reader.aiOutline")}</span>
+          </button>
+        )}
       </div>
+
+      {outlineError && (
+        <div
+          role="alert"
+          className="mx-2 mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+        >
+          {outlineError}
+        </div>
+      )}
 
       <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
         {sections.length === 0 ? (
@@ -71,7 +104,9 @@ export function OutlineSidebar({
                   "flex w-full items-center justify-between gap-2 rounded-md py-1.5 pr-2 text-left text-xs transition-colors",
                   isActive
                     ? "bg-accent font-medium text-accent-foreground"
-                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                    : section.level === 1
+                      ? "font-medium text-foreground/90 hover:bg-accent/50 hover:text-foreground"
+                      : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                 )}
               >
                 <span className="truncate">{section.title}</span>

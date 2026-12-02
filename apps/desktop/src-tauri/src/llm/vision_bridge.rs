@@ -3,8 +3,11 @@ use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use rusqlite::Connection;
+
+const VISION_CONCURRENCY: usize = 5;
 
 use crate::llm::{
     ChatRole, ImageUrlDetail, MultimodalContent, MultimodalMessage, VisionContentPart,
@@ -205,57 +208,83 @@ where
 
     let total = targets.len() as u64;
     let mut succeeded = 0usize;
-    let mut warnings = Vec::new();
+    let mut completed = 0u64;
+    let mut indexed_warnings: Vec<(usize, String, String)> = Vec::new();
 
-    for (idx, (coord, image_path)) in targets.into_iter().enumerate() {
-        on_progress(idx as u64, total);
+    on_progress(0, total);
 
-        let bytes = match std::fs::read(&image_path) {
-            Ok(b) => b,
-            Err(e) => {
-                log::warn!("Failed to read image {image_path}: {e}");
-                warnings.push((
-                    "vision_failed".to_string(),
-                    format!("Vision enrichment failed to read image: {e}"),
-                ));
-                continue;
+    let mut pending = stream::iter(targets.into_iter().enumerate())
+        .map(|(idx, (coord, image_path))| {
+            let http = http.clone();
+            let base_url = target.base_url.clone();
+            let api_key = target.api_key.clone();
+            let model = target.model.clone();
+            async move {
+                let bytes = match tokio::fs::read(&image_path).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::warn!("Failed to read image {image_path}: {e}");
+                        return (
+                            idx,
+                            coord,
+                            Err((
+                                "vision_failed".to_string(),
+                                format!("Vision enrichment failed to read image: {e}"),
+                            )),
+                        );
+                    }
+                };
+
+                let mime = mime_for_image_path(&image_path);
+                let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+
+                let messages = vec![
+                    MultimodalMessage {
+                        role: ChatRole::System,
+                        content: MultimodalContent::Text(
+                            "Extract all visible text, formulas (in LaTeX), tables, and diagram explanations concisely and accurately for study indexing."
+                                .to_string(),
+                        ),
+                    },
+                    MultimodalMessage {
+                        role: ChatRole::User,
+                        content: MultimodalContent::Parts(vec![
+                            VisionContentPart::Text {
+                                text: "Describe this educational image/diagram and transcribe any equations or labels."
+                                    .to_string(),
+                            },
+                            VisionContentPart::ImageUrl {
+                                image_url: ImageUrlDetail { url: data_uri },
+                            },
+                        ]),
+                    },
+                ];
+
+                match openai_compat::complete_multimodal(&http, &base_url, &api_key, &model, &messages)
+                    .await
+                {
+                    Ok(ok) => (idx, coord, Ok(ok)),
+                    Err(err) => {
+                        log::warn!("Vision call failed for {image_path}: {err}");
+                        (
+                            idx,
+                            coord,
+                            Err((
+                                "vision_failed".to_string(),
+                                format!("Vision enrichment failed for image: {}", err.message),
+                            )),
+                        )
+                    }
+                }
             }
-        };
+        })
+        .buffer_unordered(VISION_CONCURRENCY);
 
-        let mime = mime_for_image_path(&image_path);
-        let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+    while let Some((idx, coord, result)) = pending.next().await {
+        completed += 1;
+        on_progress(completed, total);
 
-        let messages = vec![
-            MultimodalMessage {
-                role: ChatRole::System,
-                content: MultimodalContent::Text(
-                    "Extract all visible text, formulas (in LaTeX), tables, and diagram explanations concisely and accurately for study indexing."
-                        .to_string(),
-                ),
-            },
-            MultimodalMessage {
-                role: ChatRole::User,
-                content: MultimodalContent::Parts(vec![
-                    VisionContentPart::Text {
-                        text: "Describe this educational image/diagram and transcribe any equations or labels."
-                            .to_string(),
-                    },
-                    VisionContentPart::ImageUrl {
-                        image_url: ImageUrlDetail { url: data_uri },
-                    },
-                ]),
-            },
-        ];
-
-        match openai_compat::complete_multimodal(
-            http,
-            &target.base_url,
-            &target.api_key,
-            &target.model,
-            &messages,
-        )
-        .await
-        {
+        match result {
             Ok((desc, usage)) => {
                 if let Some(ref u) = usage
                     && let Ok(conn) = db.lock()
@@ -286,17 +315,17 @@ where
                     succeeded += 1;
                 }
             }
-            Err(err) => {
-                log::warn!("Vision call failed for {image_path}: {err}");
-                warnings.push((
-                    "vision_failed".to_string(),
-                    format!("Vision enrichment failed for image: {}", err.message),
-                ));
+            Err((code, msg)) => {
+                indexed_warnings.push((idx, code, msg));
             }
         }
     }
 
-    on_progress(total, total);
+    indexed_warnings.sort_by_key(|(idx, _, _)| *idx);
+    let warnings: Vec<(String, String)> = indexed_warnings
+        .into_iter()
+        .map(|(_, code, msg)| (code, msg))
+        .collect();
 
     let vision_used = succeeded > 0;
     let vision_skipped_reason = if vision_used {

@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { open } from "@tauri-apps/plugin-dialog";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import i18n from "@/i18n";
@@ -172,5 +173,26 @@ describe("MaterialImportPanel", () => {
     await act(async () => {
       resolveImport(SAMPLE_MAT);
     });
+  });
+
+  it("defaults enableVision to false and supports picking a local file via native dialog", async () => {
+    vi.mocked(open).mockResolvedValueOnce("C:\\docs\\Picked.pdf");
+    const importSpy = vi.spyOn(api, "materialImport").mockResolvedValue(SAMPLE_MAT);
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    const visionCheckbox = screen.getByRole("checkbox");
+    expect(visionCheckbox).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
+
+    await waitFor(() => expect(importSpy).toHaveBeenCalledTimes(1));
+    expect(importSpy).toHaveBeenCalledWith(
+      { path: "C:\\docs\\Picked.pdf", courseId: "c1", enableVision: false },
+      expect.any(Function),
+    );
   });
 });

@@ -1,4 +1,5 @@
 import { useRef, useState, type KeyboardEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Bot, Eraser, Send, Square, User } from "lucide-react";
@@ -20,6 +21,7 @@ const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
 
 export function PlaygroundPage() {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const errorText = useErrorText();
   const { settings } = useSettings();
   const [role, setRole] = useState<ModelRole>("main");
@@ -57,6 +59,8 @@ export function PlaygroundPage() {
             setUsage(e.usage);
             setStreamId(null);
             busy.current = false;
+            void qc.invalidateQueries({ queryKey: ["usageSummary"] });
+            void qc.invalidateQueries({ queryKey: ["providerBalance"] });
             break;
           case "error":
             patchLast((x) => ({ ...x, error: errorText(e) }));

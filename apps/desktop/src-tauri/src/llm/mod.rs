@@ -1,4 +1,5 @@
 pub mod openai_compat;
+pub mod outline;
 pub mod sse;
 pub mod vision_bridge;
 

@@ -226,6 +226,10 @@ vi.mock("@/lib/pdf", () => ({
   loadPdfDocument: mockPdfLoad,
 }));
 
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(async () => null),
+}));
+
 export const mockInvoke = vi.fn(async (cmd: string, args: Record<string, unknown> = {}) => {
   switch (cmd) {
     case "app_info":
@@ -543,6 +547,45 @@ export const mockInvoke = vi.fn(async (cmd: string, args: Record<string, unknown
       const id = String(args.id);
       mockState.plans = mockState.plans.filter((p) => p.id !== id);
       return undefined;
+    }
+    case "usage_summary":
+      return {
+        totalRequests: 0,
+        totalPromptTokens: 0,
+        totalCompletionTokens: 0,
+        todayRequests: 0,
+        todayPromptTokens: 0,
+        todayCompletionTokens: 0,
+        todayCostCny: 0,
+        totalCostCny: 0,
+        byProvider: [],
+      };
+    case "provider_balance":
+      return {
+        isAvailable: true,
+        balanceInfos: [
+          {
+            currency: "CNY",
+            totalBalance: "0.00",
+            grantedBalance: "0.00",
+            toppedUpBalance: "0.00",
+          },
+        ],
+      };
+    case "material_reindex": {
+      const id = String(args.id);
+      const found = mockState.materials.find((m) => m.id === id);
+      if (!found) throw { code: "material_not_found", message: id };
+      found.parseStatus = "ready";
+      const onEvent = args.onEvent as MockChannel<unknown> | undefined;
+      onEvent?.onmessage?.({ type: "ready", material: structuredClone(found) });
+      return structuredClone(found);
+    }
+    case "material_generate_outline": {
+      const id = String(args.id);
+      const detail = mockState.details[id];
+      if (!detail) throw { code: "material_not_found", message: id };
+      return structuredClone(detail.sections);
     }
     default:
       throw { code: "unknown", message: `Unmocked IPC command: ${cmd}` };

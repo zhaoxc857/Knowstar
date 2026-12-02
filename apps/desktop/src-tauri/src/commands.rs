@@ -8,13 +8,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::llm::openai_compat;
+use crate::llm::openai_compat::{self, DeepSeekBalance};
+use crate::llm::outline;
 use crate::llm::{ChatEvent, ChatMessage, ModelCaps, ModelInfo};
-use crate::materials::import::import_material;
+use crate::materials::import::{import_material, reindex_material};
 use crate::materials::{
-    self, Course, ImportEvent, Material, MaterialDetail, StudyPlan, StudyPlanInput,
+    self, Course, ImportEvent, Material, MaterialDetail, SectionNode, StudyPlan, StudyPlanInput,
 };
-use crate::providers::{self, ProviderInput, ProviderView, TestResult};
+use crate::providers::{self, ProviderInput, ProviderView, TestResult, UsageSummary};
 use crate::rag::search::{self, SearchHit};
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::SidecarInfo;
@@ -352,4 +353,46 @@ pub fn plan_upsert(
 pub fn plan_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     materials::plan_delete(&mut conn, &id)
+}
+
+#[tauri::command]
+pub fn usage_summary(
+    state: State<'_, Arc<AppState>>,
+    since_ms: Option<i64>,
+) -> AppResult<UsageSummary> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    providers::get_usage_summary(&conn, since_ms)
+}
+
+#[tauri::command]
+pub async fn provider_balance(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<DeepSeekBalance> {
+    let (base_url, api_key) = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        providers::get_provider_credentials(&conn, state.secrets.as_ref(), &id)?
+    };
+    openai_compat::fetch_deepseek_balance(&state.http, &base_url, &api_key).await
+}
+
+#[tauri::command]
+pub async fn material_reindex(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    enable_vision: Option<bool>,
+    on_event: Channel<ImportEvent>,
+) -> AppResult<Material> {
+    reindex_material(state.inner(), id, enable_vision, move |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn material_generate_outline(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<Vec<SectionNode>> {
+    outline::regenerate_material_outline(state.inner(), id).await
 }

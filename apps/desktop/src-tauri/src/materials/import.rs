@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::llm::vision_bridge;
+use crate::llm::{outline, vision_bridge};
 use crate::materials::{
     ImportEvent, Material, MaterialKind, ParseStatus, SlideImage, get_course, get_material,
     row_to_material,
@@ -99,6 +99,46 @@ fn find_active_duplicate(
                  JOIN course c ON c.id = m.course_id
                  WHERE c.is_implicit = 1 AND m.sha256 = ?1
                    AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
+                 LIMIT 1",
+                [sha256],
+                row_to_material,
+            )
+            .optional()?,
+    };
+    Ok(row.map(|(m, _)| m))
+}
+
+fn find_incomplete_duplicate(
+    conn: &Connection,
+    course_id: Option<&str>,
+    sha256: &str,
+) -> AppResult<Option<Material>> {
+    let row: Option<(Material, Option<String>)> = match course_id {
+        Some(cid) => conn
+            .query_row(
+                "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
+                        m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
+                        m.text_content, m.created_at, m.updated_at
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.course_id = ?1 AND m.sha256 = ?2
+                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status != 'ready'
+                 ORDER BY m.updated_at DESC
+                 LIMIT 1",
+                params![cid, sha256],
+                row_to_material,
+            )
+            .optional()?,
+        None => conn
+            .query_row(
+                "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
+                        m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
+                        m.text_content, m.created_at, m.updated_at
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE c.is_implicit = 1 AND m.sha256 = ?1
+                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status != 'ready'
+                 ORDER BY m.updated_at DESC
                  LIMIT 1",
                 [sha256],
                 row_to_material,
@@ -616,7 +656,45 @@ where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
     let emit = Arc::new(on_event);
-    let res = import_material_inner(state, path, course_id, enable_vision, Arc::clone(&emit)).await;
+    let res =
+        import_material_inner(state, path, course_id, enable_vision, None, false, Arc::clone(&emit))
+            .await;
+    if let Err(ref err) = res {
+        emit(ImportEvent::Error {
+            code: err.code.to_string(),
+            message: err.message.clone(),
+        });
+    }
+    res
+}
+
+pub async fn reindex_material<F>(
+    state: &Arc<AppState>,
+    material_id: String,
+    enable_vision: Option<bool>,
+    on_event: F,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
+    let emit = Arc::new(on_event);
+    let existing = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (mat, _) = get_material(&conn, &material_id)?;
+        mat
+    };
+    let path = existing.file_path.clone();
+    let course_id = Some(existing.course_id.clone());
+    let res = import_material_inner(
+        state,
+        path,
+        course_id,
+        enable_vision,
+        Some(existing),
+        true,
+        Arc::clone(&emit),
+    )
+    .await;
     if let Err(ref err) = res {
         emit(ImportEvent::Error {
             code: err.code.to_string(),
@@ -631,6 +709,8 @@ async fn import_material_inner<F>(
     path: String,
     course_id: Option<String>,
     enable_vision: Option<bool>,
+    force_existing: Option<Material>,
+    bypass_cache: bool,
     emit: Arc<F>,
 ) -> AppResult<Material>
 where
@@ -648,13 +728,19 @@ where
         .to_ascii_lowercase();
     let kind = MaterialKind::from_extension(&ext)?;
 
-    let file_stem = src_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
+    let file_stem = force_existing
+        .as_ref()
+        .map(|m| m.title.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or("Untitled")
-        .to_string();
+        .unwrap_or_else(|| {
+            src_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled")
+                .to_string()
+        });
 
     let requested_course_id = course_id
         .as_deref()
@@ -673,11 +759,11 @@ where
         .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))??;
 
     let want_vision = enable_vision.unwrap_or(true);
-    let mut upgrading_existing: Option<Material> = None;
+    let mut upgrading_existing: Option<Material> = force_existing;
     let mut cache_hit_for_hydration: Option<(CachedMaterialRecord, Option<Material>)> = None;
 
-    // 1. Check active duplicate in target scope
-    {
+    // 1. Check active duplicate in target scope (skip when explicitly re-indexing an existing material)
+    if upgrading_existing.is_none() {
         let existing_opt = {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             find_active_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
@@ -712,11 +798,20 @@ where
             } else {
                 upgrading_existing = Some(existing);
             }
+        } else {
+            // Repair an incomplete/failed duplicate in-place instead of leaving a broken row behind.
+            let stale_opt = {
+                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                find_incomplete_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
+            };
+            if let Some(stale) = stale_opt {
+                upgrading_existing = Some(stale);
+            }
         }
     }
 
     // 2. Check material_cache by sha256
-    if cache_hit_for_hydration.is_none() && upgrading_existing.is_none() {
+    if !bypass_cache && cache_hit_for_hydration.is_none() && upgrading_existing.is_none() {
         let cached_opt = {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             load_material_cache(&conn, &sha256)?
@@ -887,7 +982,11 @@ where
         ocr: Some("auto".to_string()),
         render_slides: Some(matches!(kind, MaterialKind::Pptx | MaterialKind::Ppt)),
         slides_out_dir: Some(slides_out_dir.to_string_lossy().into_owned()),
-        images_out_dir: Some(images_out_dir.to_string_lossy().into_owned()),
+        images_out_dir: if want_vision {
+            Some(images_out_dir.to_string_lossy().into_owned())
+        } else {
+            None
+        },
         title_hint: Some(file_stem.clone()),
     };
 
@@ -941,6 +1040,27 @@ where
         emit(ImportEvent::Warning {
             code: code.clone(),
             message: message.clone(),
+        });
+    }
+
+    // Optional LLM-assisted outline refinement when parsed outline lacks hierarchy
+    if outline::should_auto_refine_outline(&doctree) {
+        emit(ImportEvent::Progress {
+            stage: "outline".to_string(),
+            done: 0,
+            total: 1,
+        });
+        let _ = outline::try_enrich_doctree_outline(
+            &state.http,
+            &state.db,
+            state.secrets.as_ref(),
+            &mut doctree,
+        )
+        .await;
+        emit(ImportEvent::Progress {
+            stage: "outline".to_string(),
+            done: 1,
+            total: 1,
         });
     }
 

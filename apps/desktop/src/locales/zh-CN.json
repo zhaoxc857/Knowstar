@@ -121,11 +121,13 @@
   },
   "import": {
     "title": "导入资料",
-    "dropHint": "将文件拖放到此处，或在下方输入本地文件路径",
+    "dropHint": "点击选择本地文件、将文件拖放到此处，或输入本地文件路径",
     "dropping": "松开鼠标以导入文件",
+    "browse": "选择文件",
+    "fileFilterName": "学习资料",
     "pathLabel": "文件路径",
     "pathPlaceholder": "例如 C:\\docs\\lecture1.pdf 或 /path/to/slides.pptx",
-    "enableVision": "启用图像理解（解析公式与图表）",
+    "enableVision": "启用图像理解（可选，调用视觉模型解析公式与图表，会消耗额度且导入更慢）",
     "start": "导入",
     "importing": "导入中…",
     "progress": "{{stage}} ({{done}}/{{total}})",
@@ -138,6 +140,7 @@
       "parsing": "解析文档",
       "ocr": "执行 OCR 识别",
       "vision": "图像理解",
+      "outline": "AI 提炼目录大纲",
       "chunking": "结构化分块",
       "embedding": "生成向量嵌入"
     },
@@ -163,13 +166,19 @@
     "searching": "检索中…",
     "empty": "未找到相关段落。",
     "idle": "输入检索词，快速定位原文段落并跳转到对应页码。",
+    "notReady": "该资料尚未完成索引，请等待导入完成或点击上方“重新解析索引”后再进行检索。",
     "pageBadge": "第 {{page}} 页",
     "pageRangeBadge": "第 {{start}}-{{end}} 页",
-    "score": "相关度 {{score}}"
+    "score": "相关度 {{score}}",
+    "sortPage": "按页码",
+    "sortRelevance": "按相关度"
   },
   "reader": {
     "back": "返回",
     "outline": "目录大纲",
+    "aiOutline": "AI 提炼",
+    "aiOutlineGenerating": "提炼中…",
+    "aiOutlineTitle": "使用大模型提炼核心知识点目录大纲",
     "search": "检索与引用",
     "noOutline": "暂无目录结构。",
     "pageOf": "第 {{current}} / {{total}} 页",
@@ -198,16 +207,35 @@
       "db_lock_error": "数据库暂时忙，无法读取识图配置，已降级为 OCR 与文本内容。"
     },
     "parseFailedBanner": "该资料解析失败。请查看解析警告或重新导入文件。",
+    "indexingInProgress": "该资料当前处于“{{status}}”状态，目录大纲与检索索引尚未就绪。若上次导入被中断，可点击右侧重新解析索引。",
+    "reindex": "重新解析索引",
+    "reindexing": "正在索引…",
     "warningsTitle": "解析警告",
     "warnings": {
       "converted_from_legacy_doc": "已通过 LibreOffice 从旧版 .doc 格式转换",
       "converted_from_legacy_ppt": "已通过 LibreOffice 从旧版 .ppt 格式转换",
       "ppt_rendered_via_python_fallback": "幻灯片预览已使用内置 Python 回退方案渲染",
+      "import_interrupted": "上次导入未完成已被中断，请点击“重新解析索引”重新生成目录与检索索引",
       "ocr_skipped": "部分页面已跳过 OCR 识别（{{detail}}）",
       "ocr_skipped_generic": "部分页面已跳过 OCR 识别"
     },
     "notFound": "找不到该资料",
     "activeCitation": "已跳转到引用位置（第 {{start}}–{{end}} 页）：{{title}}"
+  },
+  "quota": {
+    "title": "模型额度",
+    "deepseekBalance": "DeepSeek 余额",
+    "toppedUp": "充值",
+    "granted": "赠送",
+    "unavailable": "余额暂不可用",
+    "configureDeepseek": "配置 DeepSeek 查看余额",
+    "fetchError": "余额查询失败，可点击刷新重试",
+    "todayTokens": "今日用量",
+    "todayCost": "今日花费",
+    "costTooltip": "按 DeepSeek 官方峰谷单价估算，累计约 ¥{{total}}",
+    "totalTokens": "累计用量",
+    "requests": "{{count}} 次",
+    "refresh": "刷新额度"
   },
   "skills": { "title": "Skills", "empty": "Skills 管理器", "emptyDesc": "内置 Skills、自定义 Skills 与 SKILL.md 导入将在 M5 里程碑开放。" },
   "playground": {

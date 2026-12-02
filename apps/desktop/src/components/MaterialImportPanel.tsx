@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AlertCircle, CheckCircle2, FileUp, Info } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { AlertCircle, CheckCircle2, FileUp, FolderOpen, Info } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner } from "@/components/MaterialWarnings";
@@ -23,7 +24,7 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
   const errorText = useErrorText();
 
   const [filePath, setFilePath] = useState("");
-  const [enableVision, setEnableVision] = useState(true);
+  const [enableVision, setEnableVision] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState<{ stage: string; done: number; total: number } | null>(null);
@@ -71,6 +72,8 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["materials"] }),
         qc.invalidateQueries({ queryKey: ["courses"] }),
+        qc.invalidateQueries({ queryKey: ["usageSummary"] }),
+        qc.invalidateQueries({ queryKey: ["providerBalance"] }),
       ]);
       onImported?.(mat);
     } catch (err) {
@@ -132,6 +135,28 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
     void runImport(filePath);
   };
 
+  const handleBrowse = async () => {
+    if (importing) return;
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: t("import.fileFilterName"),
+            extensions: ["pdf", "pptx", "docx", "epub", "md", "txt", "ppt", "doc"],
+          },
+        ],
+      });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked === "string" && picked.trim()) {
+        setFilePath(picked);
+        void runImport(picked);
+      }
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    }
+  };
+
   const pct =
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.done / progress.total) * 100))
@@ -153,6 +178,17 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
         </div>
 
         <div className="flex flex-col gap-2 sm:flex-row">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={importing}
+            onClick={() => void handleBrowse()}
+            className="shrink-0"
+          >
+            <FolderOpen className="size-4" />
+            {t("import.browse")}
+          </Button>
           <Input
             value={filePath}
             onChange={(e) => setFilePath(e.target.value)}

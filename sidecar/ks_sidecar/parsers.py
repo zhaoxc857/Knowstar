@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import logging
 import os
 import re
@@ -261,28 +263,107 @@ def _build_nested_sections(
 # ---------------------------------------------------------------------------
 
 def _extract_pdf_page_markdown(doc: Any, page_idx: int) -> str:
-    try:
-        import pymupdf4llm  # noqa: PLC0415
-
-        md = pymupdf4llm.to_markdown(
-            doc,
-            pages=[page_idx],
-            use_ocr=False,
-            show_progress=False,
-        )
-        if isinstance(md, str) and md.strip():
-            return md.strip()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("pymupdf4llm.to_markdown fallback on page %d: %s", page_idx + 1, exc)
-
     page = doc[page_idx]
+    try:
+        text_dict = page.get_text("dict")
+        raw_blocks: list[tuple[float, float, list[tuple[float, str]]]] = []
+        all_sizes: list[float] = []
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            bx0, by0 = float(block["bbox"][0]), float(block["bbox"][1])
+            lines_out: list[tuple[float, str]] = []
+            for line in block.get("lines", []):
+                parts: list[str] = []
+                sizes: list[float] = []
+                for span in line.get("spans", []):
+                    t = str(span.get("text", "")).strip()
+                    if t:
+                        sz = float(span.get("size", 0.0))
+                        parts.append(t)
+                        sizes.append(sz)
+                        all_sizes.append(sz)
+                if parts and sizes:
+                    lines_out.append((max(sizes), " ".join(parts)))
+            if lines_out:
+                raw_blocks.append((by0, bx0, lines_out))
+
+        if raw_blocks and all_sizes:
+            sorted_sizes = sorted(all_sizes)
+            median_size = sorted_sizes[len(sorted_sizes) // 2]
+            raw_blocks.sort(key=lambda item: (round(item[0] / 8.0), item[1]))
+            md_parts: list[str] = []
+            for _, _, lines_out in raw_blocks:
+                block_lines: list[str] = []
+                for sz, txt in lines_out:
+                    if (
+                        median_size > 0
+                        and sz >= median_size * 1.25
+                        and 2 <= len(txt) <= 100
+                        and not txt.startswith("#")
+                    ):
+                        block_lines.append(f"## {txt}")
+                    else:
+                        block_lines.append(txt)
+                md_parts.append("\n".join(block_lines))
+            joined = "\n\n".join(md_parts).strip()
+            if joined:
+                return joined
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Fast PDF dict extraction fallback on page %d: %s", page_idx + 1, exc)
+
     return page.get_text("text").strip()
 
 
+def _page_may_have_table(page: Any) -> bool:
+    """Fast heuristic to skip expensive page.find_tables() on pages without grid lines."""
+    try:
+        pw = max(1.0, float(page.rect.width))
+        drawings = page.get_drawings()
+        if not drawings or len(drawings) > 500:
+            return False
+        h_ys: set[int] = set()
+        v_xs: set[int] = set()
+        rects: list[tuple[int, int]] = []
+        for d in drawings:
+            is_stroked = d.get("color") is not None
+            if not is_stroked:
+                continue
+            for item in d.get("items", ()):
+                op = item[0]
+                if op == "l":
+                    p1, p2 = item[1], item[2]
+                    dx = abs(float(p2.x) - float(p1.x))
+                    dy = abs(float(p2.y) - float(p1.y))
+                    if dy <= 1.5 and dx >= 40.0:
+                        h_ys.add(round(float(p1.y) / 4.0))
+                    elif dx <= 1.5 and dy >= 20.0:
+                        v_xs.add(round(float(p1.x) / 4.0))
+                elif op == "re":
+                    r = item[1]
+                    if 25.0 <= float(r.width) <= pw * 0.85 and 10.0 <= float(r.height) <= 180.0:
+                        rects.append((round(float(r.x0) / 4.0), round(float(r.y0) / 4.0)))
+        if len(h_ys) >= 3 and len(v_xs) >= 2:
+            return True
+        if len(rects) >= 4:
+            by_y: dict[int, int] = {}
+            by_x: dict[int, int] = {}
+            for x, y in rects:
+                by_y[y] = by_y.get(y, 0) + 1
+                by_x[x] = by_x.get(x, 0) + 1
+            if sum(1 for c in by_y.values() if c >= 2) >= 2 and sum(1 for c in by_x.values() if c >= 2) >= 2:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _extract_pdf_page_tables(page: Any, page_num: int) -> list[dict[str, Any]]:
+    if not _page_may_have_table(page):
+        return []
     blocks: list[dict[str, Any]] = []
     try:
-        finder = page.find_tables()
+        finder = page.find_tables(strategy="lines_strict")
         tables = getattr(finder, "tables", None) or []
         for tbl in tables:
             raw_rows = tbl.extract() or []
@@ -296,35 +377,169 @@ def _extract_pdf_page_tables(page: Any, page_num: int) -> list[dict[str, Any]]:
     return blocks
 
 
-def _infer_pdf_heading_on_page(page: Any, default_title: str) -> str:
+_HEADING_NOISE_RE = re.compile(
+    r"^(?:[\d\s./\-–—•·*]+|\(\d+\)\s*.*|（\d+）\s*.*|(?:定理|推论|证明|例|解|注|思考|回顾)\s*[:：].{20,})$"
+)
+_MEANINGFUL_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+_MATH_ITALIC_RE = re.compile(r"[\U0001D400-\U0001D7FF]")
+
+
+def _is_valid_heading_candidate(text: str) -> bool:
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) < 2 or len(cleaned) > 60:
+        return False
+    if len(_MEANINGFUL_CHAR_RE.findall(cleaned)) < 2:
+        return False
+    if _MATH_ITALIC_RE.search(cleaned):
+        return False
+    if cleaned.startswith(("•", "·", "-", "—", "*", "设 ", "若 ", "由 ", "则 ", "因为", "所以", "即 ")):
+        return False
+    if _HEADING_NOISE_RE.match(cleaned):
+        return False
+    return True
+
+
+def _infer_pdf_heading_on_page(
+    page: Any,
+    default_title: str,
+    ocr_text: str | None = None,
+) -> str:
     try:
+        page_h = max(1.0, float(page.rect.height))
         text_dict = page.get_text("dict")
-        spans: list[tuple[float, str]] = []
+        # Collect (y_center, x0, font_size, text) for each span-group line, then merge same visual row.
+        raw_lines: list[tuple[float, float, float, str]] = []
         sizes: list[float] = []
         for block in text_dict.get("blocks", []):
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):
-                line_text_parts: list[str] = []
+                bbox = line.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+                y_mid = (float(bbox[1]) + float(bbox[3])) * 0.5
+                x0 = float(bbox[0])
+                line_parts: list[str] = []
                 line_sizes: list[float] = []
                 for span in line.get("spans", []):
                     t = str(span.get("text", "")).strip()
                     if t:
                         sz = float(span.get("size", 0.0))
-                        line_text_parts.append(t)
+                        line_parts.append(t)
                         line_sizes.append(sz)
                         sizes.append(sz)
-                if line_text_parts and line_sizes:
-                    spans.append((max(line_sizes), " ".join(line_text_parts)))
-        if spans and sizes:
+                if line_parts and line_sizes:
+                    raw_lines.append((y_mid, x0, max(line_sizes), " ".join(line_parts)))
+
+        if raw_lines and sizes:
+            # Group segments sharing the same horizontal row (e.g. "1.1" + "大数定律的产生").
+            raw_lines.sort(key=lambda item: (item[0], item[1]))
+            rows: list[list[tuple[float, float, float, str]]] = []
+            for item in raw_lines:
+                y_mid, x0, sz, txt = item
+                if rows:
+                    prev_y = rows[-1][0][0]
+                    prev_sz = max(r[2] for r in rows[-1])
+                    if abs(y_mid - prev_y) <= max(sz, prev_sz) * 0.45:
+                        rows[-1].append(item)
+                        continue
+                rows.append([item])
+
+            merged_rows: list[tuple[float, float, str]] = []
+            for row in rows:
+                row.sort(key=lambda r: r[1])
+                y_rel = row[0][0] / page_h
+                max_sz = max(r[2] for r in row)
+                text = re.sub(r"\s+", " ", " ".join(r[3] for r in row)).strip()
+                merged_rows.append((y_rel, max_sz, text))
+
             sorted_sizes = sorted(sizes)
             median_size = sorted_sizes[len(sorted_sizes) // 2]
-            for sz, txt in spans:
-                if sz >= median_size * 1.18 and 2 <= len(txt) <= 120:
+
+            # 1. Prefer distinctly larger heading text in top 55% of the page (merge consecutive same-size cover lines).
+            top_large = [
+                (idx, y_rel, sz, txt)
+                for idx, (y_rel, sz, txt) in enumerate(merged_rows)
+                if y_rel <= 0.55 and sz >= median_size * 1.18 and _is_valid_heading_candidate(txt)
+            ]
+            if top_large:
+                first_idx, _, first_sz, first_txt = top_large[0]
+                parts = [first_txt]
+                for nxt_idx in range(first_idx + 1, min(len(merged_rows), first_idx + 4)):
+                    ny_rel, nsz, ntxt = merged_rows[nxt_idx]
+                    if (
+                        ny_rel <= 0.55
+                        and abs(nsz - first_sz) <= 1.5
+                        and _is_valid_heading_candidate(ntxt)
+                        and len(" ".join(parts) + " " + ntxt) <= 64
+                    ):
+                        parts.append(ntxt)
+                    else:
+                        break
+                return " ".join(parts)
+
+            # 2. Slide-style uniform font: pick topmost short clean heading in top 32% of page.
+            for y_rel, _, txt in merged_rows:
+                if y_rel > 0.32:
+                    break
+                if _is_valid_heading_candidate(txt) and len(txt) <= 45 and not txt.endswith(("。", ".", ",", "，")):
+                    return txt
+
+            # 3. Fallback: any larger heading anywhere on the page.
+            for _, sz, txt in merged_rows:
+                if sz >= median_size * 1.18 and _is_valid_heading_candidate(txt):
                     return txt
     except Exception:  # noqa: BLE001
         pass
+
+    # 4. OCR fallback for scanned pages without native text.
+    if ocr_text:
+        for raw_ln in ocr_text.splitlines():
+            ln = re.sub(r"\s+", " ", raw_ln).strip()
+            if _is_valid_heading_candidate(ln) and len(ln) <= 45:
+                return ln
+
     return default_title
+
+
+def _is_decorative_pdf_image(img_bytes: bytes, width: int, height: int) -> bool:
+    """Skip tiny icons and low-variance solid-color decorative shapes in slide PDFs."""
+    if width < 100 or height < 100:
+        return True
+    if len(img_bytes) < 2048:
+        try:
+            from PIL import Image, ImageStat  # noqa: PLC0415
+
+            with Image.open(io.BytesIO(img_bytes)) as img:
+                gray = img.convert("L")
+                stat = ImageStat.Stat(gray)
+                if stat.stddev and stat.stddev[0] < 10.0:
+                    return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
+def _maybe_downscale_image_bytes(
+    img_bytes: bytes, ext: str, max_dim: int = 1280
+) -> tuple[bytes, str]:
+    """Resize large images before sending to Vision models to cut upload latency and tokens."""
+    if len(img_bytes) < 120_000:
+        return img_bytes, ext
+    try:
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            if max(img.width, img.height) <= max_dim and len(img_bytes) < 250_000:
+                return img_bytes, ext
+            img.thumbnail((max_dim, max_dim))
+            rgb = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=84, optimize=True)
+            resized = buf.getvalue()
+            if len(resized) < len(img_bytes):
+                return resized, "jpg"
+    except Exception:  # noqa: BLE001
+        pass
+    return img_bytes, ext
 
 
 def _build_pdf_sections_from_toc(
@@ -398,6 +613,15 @@ def _parse_pdf(
         if images_out_dir is not None:
             images_out_dir.mkdir(parents=True, exist_ok=True)
 
+        # Count xref frequency across the document to skip repeated slide master/template graphics.
+        xref_page_counts: dict[int, int] = {}
+        if images_out_dir is not None and page_count >= 4:
+            for p_idx in range(page_count):
+                page_xrefs = {int(im[0]) for im in doc[p_idx].get_images(full=True)}
+                for xr in page_xrefs:
+                    xref_page_counts[xr] = xref_page_counts.get(xr, 0) + 1
+        seen_doc_img_hashes: set[str] = set()
+
         ocr_warned_missing = False
         for i in range(page_count):
             page_num = i + 1
@@ -419,15 +643,23 @@ def _parse_pdf(
                     if xref in seen_xrefs:
                         continue
                     seen_xrefs.add(xref)
+                    if page_count >= 4 and xref_page_counts.get(xref, 0) >= 3:
+                        continue
                     try:
                         extracted = doc.extract_image(xref)
                         w = int(extracted.get("width", 0))
                         h = int(extracted.get("height", 0))
-                        if w < 64 or h < 64:
+                        img_bytes = extracted["image"]
+                        if _is_decorative_pdf_image(img_bytes, w, h):
                             continue
+                        img_hash = hashlib.sha256(img_bytes).hexdigest()
+                        if img_hash in seen_doc_img_hashes:
+                            continue
+                        seen_doc_img_hashes.add(img_hash)
                         ext = str(extracted.get("ext", "png")).lower()
-                        out_file = images_out_dir / f"page_{page_num}_img_{img_idx}.{ext}"
-                        out_file.write_bytes(extracted["image"])
+                        out_bytes, out_ext = _maybe_downscale_image_bytes(img_bytes, ext)
+                        out_file = images_out_dir / f"page_{page_num}_img_{img_idx}.{out_ext}"
+                        out_file.write_bytes(out_bytes)
                         rects = page.get_image_rects(xref)
                         bbox = [float(c) for c in rects[0]] if rects else None
                         blocks.append(
@@ -442,22 +674,24 @@ def _parse_pdf(
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Failed extracting PDF image xref=%d: %s", xref, exc)
 
+            page_ocr_text: str | None = None
             should_ocr = ocr_mode == "force" or (ocr_mode == "auto" and len(native_plain) < 30)
             if should_ocr:
                 from ks_sidecar.ocr import ocr_image  # noqa: PLC0415
 
                 max_pt_dim = max(float(page.rect.width), float(page.rect.height))
                 if max_pt_dim > 0:
-                    scale = min(200.0 / 72.0, 3200.0 / max_pt_dim)
+                    scale = min(150.0 / 72.0, 1800.0 / max_pt_dim)
                     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
-                    if pix.width > 3200 or pix.height > 3200:
-                        scale *= min(3200.0 / pix.width, 3200.0 / pix.height) * 0.999
+                    if pix.width > 1800 or pix.height > 1800:
+                        scale *= min(1800.0 / pix.width, 1800.0 / pix.height) * 0.999
                         pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
                 else:
-                    pix = page.get_pixmap(dpi=200)
+                    pix = page.get_pixmap(dpi=150)
                 png_bytes = pix.tobytes("png")
                 try:
                     ocr_res = ocr_image(png_bytes)
+                    page_ocr_text = ocr_res.get("text") or None
                     scale_x = float(page.rect.width) / max(1, pix.width)
                     scale_y = float(page.rect.height) / max(1, pix.height)
                     ocr_blocks = ocr_res.get("blocks", [])
@@ -502,7 +736,9 @@ def _parse_pdf(
                         ocr_warned_missing = True
 
             page_blocks[page_num] = blocks
-            page_headings[page_num] = _infer_pdf_heading_on_page(page, f"Page {page_num}")
+            page_headings[page_num] = _infer_pdf_heading_on_page(
+                page, f"Page {page_num}", ocr_text=page_ocr_text
+            )
             if emit_progress is not None:
                 emit_progress("parse", page_num, max(1, page_count))
 
@@ -512,16 +748,19 @@ def _parse_pdf(
         if toc:
             sections = _build_pdf_sections_from_toc(toc, page_blocks, max(1, page_count), doc_title)
         else:
-            sections = [
-                _make_section(
-                    page_headings.get(p, f"Page {p}"),
-                    1,
-                    p,
-                    p,
-                    blocks=page_blocks.get(p, []),
-                )
-                for p in range(1, page_count + 1)
-            ]
+            sections = []
+            for p in range(1, page_count + 1):
+                title = page_headings.get(p, f"Page {p}")
+                p_blks = page_blocks.get(p, [])
+                if (
+                    sections
+                    and title != f"Page {p}"
+                    and sections[-1]["title"] == title
+                ):
+                    sections[-1]["page_end"] = p
+                    sections[-1]["blocks"].extend(p_blks)
+                else:
+                    sections.append(_make_section(title, 1, p, p, blocks=list(p_blks)))
             if not sections:
                 sections = [_make_section(doc_title, 1, 1, 1, blocks=[])]
 

@@ -28,6 +28,7 @@ pub fn run() {
                 .level(log::LevelFilter::Info)
                 .build(),
         )
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -41,6 +42,11 @@ pub fn run() {
 
             let db_path = data_dir.join("knowstar.db");
             let conn = db::open_db(&db_path)?;
+            if let Ok(recovered) = materials::recover_interrupted_imports(&conn)
+                && recovered > 0
+            {
+                log::warn!("Recovered {recovered} interrupted material import(s) on startup");
+            }
 
             let resource_dir = app.path().resource_dir().ok();
             let http = reqwest::Client::builder()
@@ -89,6 +95,10 @@ pub fn run() {
             commands::plan_list,
             commands::plan_upsert,
             commands::plan_delete,
+            commands::usage_summary,
+            commands::provider_balance,
+            commands::material_reindex,
+            commands::material_generate_outline,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

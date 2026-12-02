@@ -13,6 +13,7 @@ import {
 import { NavLink, Outlet, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useSettings } from "@/app/useSettings";
+import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -54,6 +55,7 @@ export function AppShell() {
             </NavLink>
           ))}
         </nav>
+        <ModelQuotaCard />
         <div className="flex items-center gap-1 border-t border-border pt-3">
           <NavLink to="/settings" className={(s) => cn(navItem(s), "flex-1")}>
             <Settings className="size-4" />
