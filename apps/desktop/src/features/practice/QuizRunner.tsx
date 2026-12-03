@@ -1,0 +1,673 @@
+import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  Flag,
+  Send,
+} from "lucide-react";
+import type { TFunction } from "i18next";
+import { useTranslation } from "react-i18next";
+import { DocRenderer } from "@/components/DocRenderer";
+import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input, Label, Textarea } from "@/components/ui/form";
+import { useErrorText } from "@/lib/errors";
+import { api, type AttemptView, type KnowledgePointView } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+
+export interface QuizRunnerProps {
+  questionIds: string[];
+  initialQuestionId?: string | null;
+  kpById: Map<string, KnowledgePointView>;
+  onBackToBank: () => void;
+}
+
+function stripRedundantOptionPrefix(raw: string, letter: string): string {
+  const trimmed = raw.trim();
+  const re = new RegExp(`^(?:[（(]?${letter}[）)]|[A-H])\\s*[.、:：)\\）]\\s*`, "i");
+  const stripped = trimmed.replace(re, "").trim();
+  return stripped.length > 0 ? stripped : trimmed;
+}
+
+function localizeObjectiveFeedback(raw: string, t: TFunction): string {
+  const trimmed = raw.trim();
+  if (trimmed === "Correct" || trimmed === "Correct.") {
+    return t("practice.runner.objectiveCorrectFeedback");
+  }
+  const incMatch = /^Incorrect\.\s*Reference answer:\s*(.+)$/is.exec(trimmed);
+  if (incMatch) {
+    return t("practice.runner.objectiveIncorrectFeedback", { answer: incMatch[1].trim() });
+  }
+  return raw;
+}
+
+export function QuizRunner({
+  questionIds,
+  initialQuestionId,
+  kpById,
+  onBackToBank,
+}: QuizRunnerProps) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const qc = useQueryClient();
+
+  const [activeQuestionId, setActiveQuestionId] = useState<string | null>(() => {
+    if (initialQuestionId && questionIds.includes(initialQuestionId)) {
+      return initialQuestionId;
+    }
+    return questionIds[0] ?? null;
+  });
+
+  const appliedInitialIdRef = useRef<string | null>(
+    initialQuestionId && questionIds.includes(initialQuestionId) ? initialQuestionId : null,
+  );
+
+  useEffect(() => {
+    if (questionIds.length === 0) {
+      appliedInitialIdRef.current = null;
+      if (activeQuestionId !== null) setActiveQuestionId(null);
+      return;
+    }
+    if (initialQuestionId !== appliedInitialIdRef.current) {
+      if (initialQuestionId) {
+        if (questionIds.includes(initialQuestionId)) {
+          appliedInitialIdRef.current = initialQuestionId;
+          setActiveQuestionId(initialQuestionId);
+          return;
+        }
+      } else {
+        appliedInitialIdRef.current = null;
+      }
+    }
+    if (!activeQuestionId || !questionIds.includes(activeQuestionId)) {
+      setActiveQuestionId(questionIds[0]);
+    }
+  }, [activeQuestionId, initialQuestionId, questionIds]);
+
+  const rawIndex = activeQuestionId ? questionIds.indexOf(activeQuestionId) : -1;
+  const index = rawIndex >= 0 ? rawIndex : 0;
+  const currentQuestionId = questionIds[index] ?? "";
+
+  const questionQuery = useQuery({
+    queryKey: ["question", currentQuestionId],
+    queryFn: () => api.questionGet(currentQuestionId),
+    enabled: Boolean(currentQuestionId),
+  });
+
+  const attemptsQuery = useQuery({
+    queryKey: ["attempts", { questionId: currentQuestionId }],
+    queryFn: () => api.attemptsList({ questionId: currentQuestionId }),
+    enabled: Boolean(currentQuestionId),
+  });
+
+  const [selectedSingle, setSelectedSingle] = useState("");
+  const [selectedMulti, setSelectedMulti] = useState<string[]>([]);
+  const [textAnswer, setTextAnswer] = useState("");
+  const [showMathPreview, setShowMathPreview] = useState(false);
+  const [latestAttempt, setLatestAttempt] = useState<AttemptView | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const [appealingAttemptId, setAppealingAttemptId] = useState<string | null>(null);
+  const [appealReason, setAppealReason] = useState("");
+  const [appealError, setAppealError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedSingle("");
+    setSelectedMulti([]);
+    setTextAnswer("");
+    setShowMathPreview(false);
+    setLatestAttempt(null);
+    setSubmitError(null);
+    setAppealingAttemptId(null);
+    setAppealReason("");
+    setAppealError(null);
+  }, [currentQuestionId]);
+
+  const submitMutation = useMutation({
+    mutationFn: ({ questionId, answerJson }: { questionId: string; answerJson: string }) =>
+      api.questionSubmitAttempt(questionId, answerJson),
+    onMutate: () => setSubmitError(null),
+    onSuccess: async (attempt) => {
+      setLatestAttempt(attempt);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["attempts", { questionId: currentQuestionId }] }),
+        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
+        qc.invalidateQueries({ queryKey: ["mistakes"] }),
+        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+      ]);
+    },
+    onError: (err) => setSubmitError(errorText(err)),
+  });
+
+  const appealMutation = useMutation({
+    mutationFn: ({ attemptId, reason }: { attemptId: string; reason: string }) =>
+      api.attemptAppeal(attemptId, reason),
+    onMutate: () => setAppealError(null),
+    onSuccess: async (updated) => {
+      setAppealingAttemptId(null);
+      setAppealReason("");
+      if (latestAttempt?.id === updated.id) {
+        setLatestAttempt(updated);
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["attempts", { questionId: currentQuestionId }] }),
+        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
+        qc.invalidateQueries({ queryKey: ["mistakes"] }),
+        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+      ]);
+    },
+    onError: (err) => setAppealError(errorText(err)),
+  });
+
+  const q = questionQuery.data;
+  const attempts = attemptsQuery.data ?? [];
+
+  if (!currentQuestionId || questionIds.length === 0) {
+    return (
+      <div className="space-y-3">
+        <Button type="button" variant="outline" size="sm" onClick={onBackToBank}>
+          <ArrowLeft className="size-4" />
+          {t("practice.runner.backToBank")}
+        </Button>
+      </div>
+    );
+  }
+
+  const isSubjective =
+    q?.kind === "short_answer" || q?.kind === "calculation" || q?.kind === "proof";
+  const isSingleChoice = q?.kind === "single_choice" || q?.kind === "mcq" || q?.kind === "tf";
+  const isMultiChoice = q?.kind === "multi_choice";
+  const choiceOptions =
+    q && q.options.length > 0
+      ? q.options
+      : q?.kind === "tf"
+        ? ["True", "False"]
+        : [];
+
+  const hasAnswer = isSingleChoice
+    ? Boolean(selectedSingle.trim())
+    : isMultiChoice
+      ? selectedMulti.length > 0
+      : Boolean(textAnswer.trim());
+
+  const handleSubmit = () => {
+    if (!q || !hasAnswer) return;
+    const answerJson = isSingleChoice
+      ? JSON.stringify({ selected: selectedSingle })
+      : isMultiChoice
+        ? JSON.stringify({ selected: [...selectedMulti].sort() })
+        : JSON.stringify({ text: textAnswer });
+    submitMutation.mutate({ questionId: q.id, answerJson });
+  };
+
+  const toggleMultiOption = (opt: string) => {
+    setSelectedMulti((prev) =>
+      prev.includes(opt) ? prev.filter((item) => item !== opt) : [...prev, opt],
+    );
+  };
+
+  return (
+    <div className="space-y-4" data-testid="practice-quiz-runner">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
+        <Button type="button" variant="ghost" size="sm" onClick={onBackToBank}>
+          <ArrowLeft className="size-4" />
+          {t("practice.runner.backToBank")}
+        </Button>
+
+        <div className="flex items-center gap-2 text-xs font-medium">
+          <span>
+            {t("practice.runner.progress", {
+              current: index + 1,
+              total: questionIds.length,
+            })}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={index <= 0}
+            onClick={() => setActiveQuestionId(questionIds[Math.max(0, index - 1)] ?? null)}
+          >
+            <ChevronLeft className="size-4" />
+            {t("practice.runner.prev")}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={index >= questionIds.length - 1}
+            onClick={() =>
+              setActiveQuestionId(questionIds[Math.min(questionIds.length - 1, index + 1)] ?? null)
+            }
+          >
+            {t("practice.runner.next")}
+            <ChevronRight className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      {questionQuery.isLoading ? (
+        <div className="py-8 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
+      ) : questionQuery.error ? (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+          {errorText(questionQuery.error)}
+        </div>
+      ) : q ? (
+        <>
+          <Card data-testid={`quiz-question-${q.id}`}>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge>{t(`practice.kinds.${q.kind}`)}</Badge>
+                <Badge className="bg-muted">
+                  {t(`practice.generate.difficulties.${q.difficulty}`)}
+                </Badge>
+                {q.kpIds.map((kid) => {
+                  const kp = kpById.get(kid);
+                  return kp ? (
+                    <Badge key={kid} className="border-primary/30 bg-primary/10 text-primary">
+                      {kp.title}
+                    </Badge>
+                  ) : null;
+                })}
+              </div>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <DocRenderer content={q.stem} autoResolveCitations={false} />
+
+              <div className="space-y-2">
+                <Label>{t("practice.runner.answerLabel")}</Label>
+
+                {isSingleChoice && (
+                  <div className="space-y-2.5">
+                    {choiceOptions.map((opt, idx) => {
+                      const letter = String.fromCharCode(65 + idx);
+                      const checked = selectedSingle === opt;
+                      const displayOpt = stripRedundantOptionPrefix(opt, letter);
+                      return (
+                        <label
+                          key={`${idx}-${opt}`}
+                          className={cn(
+                            "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3.5 py-3 text-sm transition-colors",
+                            checked ? "border-primary bg-primary/5" : "border-border hover:bg-muted/40",
+                          )}
+                        >
+                          <input
+                            type="radio"
+                            name={`q-${q.id}`}
+                            checked={checked}
+                            onChange={() => setSelectedSingle(opt)}
+                            className="mt-1 shrink-0"
+                          />
+                          <span className="mt-0.5 shrink-0 font-semibold text-muted-foreground">
+                            {letter}.
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <DocRenderer content={displayOpt} autoResolveCitations={false} inline />
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {isMultiChoice && (
+                  <div className="space-y-2.5">
+                    {choiceOptions.map((opt, idx) => {
+                      const letter = String.fromCharCode(65 + idx);
+                      const checked = selectedMulti.includes(opt);
+                      const displayOpt = stripRedundantOptionPrefix(opt, letter);
+                      return (
+                        <label
+                          key={`${idx}-${opt}`}
+                          className={cn(
+                            "flex cursor-pointer items-start gap-2.5 rounded-lg border px-3.5 py-3 text-sm transition-colors",
+                            checked ? "border-primary bg-primary/5" : "border-border hover:bg-muted/40",
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleMultiOption(opt)}
+                            className="mt-1 shrink-0"
+                          />
+                          <span className="mt-0.5 shrink-0 font-semibold text-muted-foreground">
+                            {letter}.
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <DocRenderer content={displayOpt} autoResolveCitations={false} inline />
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {q.kind === "fill_blank" && (
+                  <Input
+                    value={textAnswer}
+                    onChange={(e) => setTextAnswer(e.target.value)}
+                    placeholder={t("practice.runner.answerPlaceholder")}
+                  />
+                )}
+
+                {isSubjective && (
+                  <div className="space-y-2">
+                    <Textarea
+                      rows={5}
+                      value={textAnswer}
+                      onChange={(e) => setTextAnswer(e.target.value)}
+                      placeholder={t("practice.runner.answerPlaceholder")}
+                    />
+                    <div className="flex items-center justify-between">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setShowMathPreview((p) => !p)}
+                      >
+                        <Eye className="size-3.5" />
+                        {t("practice.runner.mathPreviewToggle")}
+                      </Button>
+                    </div>
+                    {showMathPreview && textAnswer.trim() && (
+                      <div className="rounded-lg border border-border bg-muted/30 p-3">
+                        <DocRenderer content={textAnswer} autoResolveCitations={false} />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {submitError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+                >
+                  {submitError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  type="button"
+                  data-testid="quiz-submit-btn"
+                  disabled={!hasAnswer || submitMutation.isPending}
+                  onClick={handleSubmit}
+                >
+                  <Send className="size-4" />
+                  {submitMutation.isPending
+                    ? t("practice.runner.submitting")
+                    : t("practice.runner.submit")}
+                </Button>
+                {submitMutation.isPending && isSubjective && (
+                  <span className="text-xs text-muted-foreground">
+                    {t("practice.runner.gradingInProgress")}
+                  </span>
+                )}
+              </div>
+            </CardContent>
+          </Card>
+
+          {latestAttempt && (
+            <Card data-testid="quiz-latest-result">
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {latestAttempt.isCorrect ? (
+                      <Badge className="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="mr-1 size-3.5" />
+                        {t("practice.runner.correct")}
+                      </Badge>
+                    ) : (
+                      <Badge className="border-destructive/40 bg-destructive/10 text-destructive">
+                        <AlertCircle className="mr-1 size-3.5" />
+                        {t("practice.runner.incorrect")}
+                      </Badge>
+                    )}
+                    <Badge className="bg-muted">
+                      {t("practice.runner.scoreLabel", {
+                        score: latestAttempt.score.toFixed(2).replace(/\.00$/, ""),
+                        max: latestAttempt.maxScore,
+                      })}
+                    </Badge>
+                    <Badge className="bg-muted">
+                      {t(`practice.runner.gradingModes.${latestAttempt.gradingMode}`)}
+                    </Badge>
+                    {latestAttempt.mistakeId && (
+                      <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                        {t("practice.runner.addedToMistakes")}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-3 text-sm">
+                <div>
+                  <p className="mb-1 text-xs font-medium text-muted-foreground">
+                    {t("practice.runner.feedbackLabel")}
+                  </p>
+                  <DocRenderer
+                    content={localizeObjectiveFeedback(latestAttempt.feedback, t)}
+                    autoResolveCitations={false}
+                    inline
+                  />
+                </div>
+
+                {latestAttempt.rubricBreakdown.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-medium text-muted-foreground">
+                      {t("practice.runner.rubricTitle")}
+                    </p>
+                    <div className="space-y-2 rounded-lg border border-border p-3 text-xs">
+                      {latestAttempt.rubricBreakdown.map((item, idx) => (
+                        <div key={idx} className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="font-medium leading-relaxed">{item.criterion}</div>
+                            {item.comment && (
+                              <DocRenderer
+                                content={item.comment}
+                                autoResolveCitations={false}
+                                inline
+                                className="text-xs text-muted-foreground"
+                              />
+                            )}
+                          </div>
+                          <Badge className="bg-muted">
+                            {t("practice.runner.rubricPoints", {
+                              awarded: item.awardedPoints ?? 0,
+                              max: item.maxPoints,
+                            })}
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {q.answerKey && (
+                  <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3.5 text-xs">
+                    <div className="space-y-1">
+                      <div className="font-semibold text-foreground">
+                        {t("practice.runner.referenceAnswer")}
+                      </div>
+                      <DocRenderer
+                        content={q.answerKey}
+                        autoResolveCitations={false}
+                        inline
+                        className="text-xs"
+                      />
+                    </div>
+                    {q.explanation && (
+                      <div className="space-y-1 border-t border-border/60 pt-2 text-muted-foreground">
+                        <div className="font-semibold text-foreground">
+                          {t("practice.runner.explanation")}
+                        </div>
+                        <DocRenderer
+                          content={q.explanation}
+                          autoResolveCitations={false}
+                          inline
+                          className="text-xs text-muted-foreground"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          <Card data-testid="attempt-history-card">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base">{t("practice.attempts.title")}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {attempts.length === 0 ? (
+                <p className="text-sm text-muted-foreground">{t("practice.attempts.empty")}</p>
+              ) : (
+                attempts.map((a) => {
+                  const origScore = a.originalScore ?? a.score;
+                  const origFeedback = a.originalFeedback ?? a.feedback;
+                  return (
+                    <div
+                      key={a.id}
+                      data-testid={`attempt-card-${a.id}`}
+                      className="space-y-2 rounded-lg border border-border p-3 text-sm"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge className="bg-muted">
+                            {t("practice.attempts.originalResult")}: {origScore} / {a.maxScore}
+                          </Badge>
+                          <Badge
+                            className={
+                              a.isCorrect
+                                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : "border-destructive/40 bg-destructive/10 text-destructive"
+                            }
+                          >
+                            {a.isCorrect ? t("practice.runner.correct") : t("practice.runner.incorrect")}
+                          </Badge>
+                        </div>
+
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid={`attempt-appeal-btn-${a.id}`}
+                          onClick={() => {
+                            setAppealError(null);
+                            setAppealingAttemptId((prev) => (prev === a.id ? null : a.id));
+                          }}
+                        >
+                          <Flag className="size-3.5" />
+                          {t("practice.attempts.appealAction")}
+                        </Button>
+                      </div>
+
+                      <div className="text-xs text-muted-foreground">
+                        <DocRenderer
+                          content={localizeObjectiveFeedback(origFeedback, t)}
+                          autoResolveCitations={false}
+                          inline
+                          className="text-xs text-muted-foreground"
+                        />
+                      </div>
+
+                      {a.appealed && (
+                        <div
+                          data-testid={`attempt-appeal-result-${a.id}`}
+                          className="space-y-1.5 rounded-md border border-primary/30 bg-primary/5 p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                            <span>{t("practice.attempts.appealResultTitle")}</span>
+                            <span>
+                              {t("practice.attempts.appealedScoreLabel", {
+                                score: a.appealedScore ?? a.score,
+                                max: a.maxScore,
+                              })}
+                            </span>
+                          </div>
+                          {a.appealReason && (
+                            <p className="leading-relaxed text-muted-foreground">
+                              {t("practice.attempts.appealReasonLabel")}: {a.appealReason}
+                            </p>
+                          )}
+                          <DocRenderer
+                            content={a.appealedFeedback ?? a.feedback}
+                            autoResolveCitations={false}
+                            inline
+                            className="text-xs"
+                          />
+                        </div>
+                      )}
+
+                      {appealingAttemptId === a.id && (
+                        <div className="space-y-2 border-t border-border pt-2">
+                          <Label htmlFor={`appeal-reason-${a.id}`} className="text-xs">
+                            {t("practice.attempts.appealReasonLabel")}
+                          </Label>
+                          <Textarea
+                            id={`appeal-reason-${a.id}`}
+                            rows={2}
+                            value={appealReason}
+                            onChange={(e) => setAppealReason(e.target.value)}
+                            placeholder={t("practice.attempts.appealReasonPlaceholder")}
+                          />
+                          {appealError && (
+                            <div
+                              role="alert"
+                              className="rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
+                            >
+                              {appealError}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              data-testid={`attempt-appeal-submit-${a.id}`}
+                              disabled={!appealReason.trim() || appealMutation.isPending}
+                              onClick={() =>
+                                appealMutation.mutate({
+                                  attemptId: a.id,
+                                  reason: appealReason.trim(),
+                                })
+                              }
+                            >
+                              {appealMutation.isPending
+                                ? t("practice.attempts.appealing")
+                                : t("practice.attempts.appealSubmit")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setAppealingAttemptId(null)}
+                            >
+                              {t("common.cancel")}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </CardContent>
+          </Card>
+        </>
+      ) : null}
+    </div>
+  );
+}

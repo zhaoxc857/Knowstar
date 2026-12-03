@@ -1,0 +1,49 @@
+id: ks.review.flashcards
+version: "1.0.0"
+name:
+  zh-CN: FSRS 记忆闪卡生成
+  en-US: FSRS Flashcard Generator
+description:
+  zh-CN: 基于知识点、薄弱项与高频错题生成适合间隔重复复习的问答闪卡。
+  en-US: Generate active-recall spaced-repetition flashcards prioritizing weak knowledge points and open mistakes.
+stage: review
+scope:
+  - course
+  - material
+  - plan
+  - section
+params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 36
+      include_neighbors: true
+  - id: generate
+    use: llm
+    role: main
+    prompt: "prompts/flashcards.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: flashcards_v1
+  - id: validate_fc
+    use: validate
+    with:
+      from: "{{ generate.output }}"
+      schema: flashcards_v1
+output:
+  type: flashcards
+  from: "{{ validate_fc.output }}"

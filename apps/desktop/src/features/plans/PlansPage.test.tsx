@@ -291,4 +291,70 @@ describe("PlansPage & PlanDetailPage", () => {
     expect(savedInput!.id).toBe("p_stale");
     expect(savedInput!.courseId).toBeNull();
   });
+
+  it("generates daily schedule and toggles daily task completion on PlanDetailPage", async () => {
+    const plan: StudyPlan = {
+      id: "p_sched",
+      title: "Math Sprint",
+      goal: "Finals",
+      deadline: Date.now() + 3 * 86_400_000,
+      courseId: "c1",
+      materialIds: ["m1"],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    let tasks = [
+      {
+        id: "t1",
+        planId: "p_sched",
+        planTitle: "Math Sprint",
+        courseId: "c1",
+        kpId: "kp1",
+        kpTitle: "Integrals",
+        stage: "preview" as const,
+        title: "Preview: Integrals",
+        scheduledDate: "2026-12-02",
+        ord: 0,
+        completed: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    let hasGenerated = false;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "plan_list") return [plan];
+      if (cmd === "course_list") return SAMPLE_COURSES;
+      if (cmd === "material_list") return SAMPLE_MATERIALS;
+      if (cmd === "plan_daily_tasks_list") return hasGenerated ? tasks : [];
+      if (cmd === "plan_generate_schedule") {
+        hasGenerated = true;
+        return tasks;
+      }
+      if (cmd === "plan_daily_task_update_status") {
+        const { taskId, completed } = args as { taskId: string; completed: boolean };
+        tasks = tasks.map((t) => (t.id === taskId ? { ...t, completed } : t));
+        return tasks.find((t) => t.id === taskId);
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<PlanDetailPage />, {
+      route: "/plans/p_sched?tab=schedule",
+      path: "/plans/:planId",
+      extraRoutes: [<Route key="plans" path="/plans" element={<PlansPage />} />],
+    });
+
+    await screen.findByTestId("plan-schedule-panel");
+    fireEvent.click(screen.getByTestId("plan-generate-schedule-btn"));
+    const row = await screen.findByTestId("schedule-task-t1");
+    const cb = row.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(cb.checked).toBe(false);
+    fireEvent.click(cb);
+    await waitFor(() => {
+      expect(
+        (screen.getByTestId("schedule-task-t1").querySelector('input[type="checkbox"]') as HTMLInputElement).checked,
+      ).toBe(true);
+    });
+  });
 });

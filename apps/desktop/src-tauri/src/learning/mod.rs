@@ -1,0 +1,45 @@
+pub mod grading;
+pub mod mastery;
+pub mod mistakes;
+pub mod practice;
+pub mod preview;
+pub mod review;
+pub mod scheduler;
+pub mod subject_matrix;
+
+#[cfg(test)]
+mod m3b_tests;
+#[cfg(test)]
+mod tests;
+
+pub use grading::{
+    AttemptAppealRequest, AttemptView, QuestionSubmitRequest, RubricCriterionItem, attempt_appeal,
+    question_submit_attempt,
+};
+pub use mastery::{KnowledgeGraph, KnowledgeGraphEdge, KnowledgeGraphNode, knowledge_graph_get};
+pub use mistakes::{
+    MistakeCreateFromImageRequest, MistakeCreateFromImageResult, MistakeExportRequest,
+    MistakeListFilter, MistakeUpdateStatusRequest, MistakeView, mistake_classify,
+    mistake_create_from_image, mistake_export, mistake_generate_variants, mistake_get,
+    mistake_read_image, mistake_update_status, mistake_variants_list, mistakes_list,
+};
+pub use practice::{
+    ExamImportResult, PracticeGenerateRequest, PracticeImportExamRequest, QuestionListFilter,
+    QuestionView, attempts_list, practice_generate, practice_import_exam, question_delete,
+    question_get, questions_list, questions_list_filtered,
+};
+pub use preview::{
+    PrereqCheckReport, PrereqContextSummary, PrereqItem, ScopedKpContext, build_prereq_context,
+    preview_prereq_check,
+};
+pub use review::{
+    FlashcardView, ReviewCardView, ReviewSubmitResult, flashcards_list, review_due_cards,
+    review_submit_rating,
+};
+pub use scheduler::{
+    PlanDailyTaskView, home_today_tasks, plan_daily_task_update_status, plan_daily_tasks_list,
+    plan_generate_schedule,
+};
+pub use subject_matrix::{
+    FocusWeightItem, ResolvedSubjectMatrix, SubjectWeightMatrixInput, TypeAllocationItem,
+};

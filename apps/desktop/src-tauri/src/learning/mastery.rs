@@ -1,0 +1,983 @@
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
+use serde::Serialize;
+
+use crate::db::now_millis;
+use crate::error::{AppError, AppResult};
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KpMasteryMetric {
+    pub kp_id: String,
+    pub title: String,
+    pub summary: String,
+    pub difficulty: i32,
+    pub importance: i32,
+    pub mastery_score: f64,
+    pub mastery_pct: i64,
+    pub tier: String,
+    pub attempt_count: i64,
+    pub accuracy: Option<f64>,
+    pub open_mistake_count: i64,
+    pub due_card_count: i64,
+    pub chunk_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraphNode {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub difficulty: i32,
+    pub importance: i32,
+    pub mastery_score: f64,
+    pub tier: String,
+    pub attempt_count: i64,
+    pub accuracy: Option<f64>,
+    pub open_mistake_count: i64,
+    pub due_card_count: i64,
+    pub chunk_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraphEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub strength: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraph {
+    pub course_id: String,
+    pub nodes: Vec<KnowledgeGraphNode>,
+    pub edges: Vec<KnowledgeGraphEdge>,
+}
+
+pub fn tier_for_score(score: f64) -> &'static str {
+    if score >= 0.78 {
+        "mastered"
+    } else if score >= 0.45 {
+        "learning"
+    } else {
+        "weak"
+    }
+}
+
+struct KpRawRow {
+    id: String,
+    title: String,
+    summary: String,
+    difficulty: i32,
+    importance: i32,
+}
+
+pub fn compute_kp_mastery_for_ids(
+    conn: &Connection,
+    kp_ids: &[String],
+    now_ms: i64,
+) -> AppResult<HashMap<String, KpMasteryMetric>> {
+    if kp_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let placeholders = vec!["?"; kp_ids.len()].join(", ");
+    let bind: Vec<SqlValue> = kp_ids.iter().cloned().map(SqlValue::Text).collect();
+
+    let kp_sql = format!(
+        "SELECT kp.id, kp.title, kp.summary, kp.difficulty, kp.importance
+         FROM knowledge_point kp
+         JOIN course c ON c.id = kp.course_id
+         LEFT JOIN material km ON km.id = kp.material_id
+         WHERE kp.id IN ({placeholders})
+           AND kp.deleted_at IS NULL
+           AND c.deleted_at IS NULL
+           AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+         ORDER BY kp.created_at ASC, kp.id ASC"
+    );
+    let mut kp_stmt = conn.prepare(&kp_sql)?;
+    let raw_kps: Vec<KpRawRow> = kp_stmt
+        .query_map(params_from_iter(bind.clone()), |r| {
+            Ok(KpRawRow {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                summary: r.get(2)?,
+                difficulty: r.get(3)?,
+                importance: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if raw_kps.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut attempt_stats: HashMap<String, (i64, f64)> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT qk.kp_id,
+                    COUNT(a.id),
+                    AVG(CASE
+                        WHEN a.max_score > 0.0 THEN MIN(1.0, MAX(0.0, a.score / a.max_score))
+                        ELSE MIN(1.0, MAX(0.0, a.score))
+                    END)
+             FROM question_kp qk
+             JOIN question q ON q.id = qk.question_id
+             JOIN course c ON c.id = q.course_id
+             LEFT JOIN material qm ON qm.id = q.material_id
+             JOIN attempt a ON a.question_id = q.id
+             WHERE qk.kp_id IN ({placeholders})
+               AND q.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
+               AND a.deleted_at IS NULL
+             GROUP BY qk.kp_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (kp_id, cnt, avg_opt) = row?;
+            if cnt > 0 {
+                attempt_stats.insert(kp_id, (cnt, avg_opt.unwrap_or(0.0)));
+            }
+        }
+    }
+
+    let mut card_stats: HashMap<String, (i64, f64, i64)> = HashMap::new();
+    {
+        let placeholders_shifted = (0..kp_ids.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT rc.kp_id,
+                    SUM(CASE WHEN rc.reps > 0 THEN 1 ELSE 0 END),
+                    AVG(CASE WHEN rc.reps > 0 THEN rc.stability ELSE NULL END),
+                    SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END)
+             FROM review_card rc
+             JOIN course c ON c.id = rc.course_id
+             LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
+             LEFT JOIN knowledge_point fkp ON fkp.id = fc.kp_id
+             LEFT JOIN material fkm ON fkm.id = fkp.material_id
+             WHERE rc.kp_id IN ({placeholders_shifted})
+               AND rc.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+               AND (fc.id IS NULL OR fkp.id IS NULL OR fkp.material_id IS NULL OR fkm.deleted_at IS NULL)
+             GROUP BY rc.kp_id"
+        );
+        let mut all_bind = Vec::with_capacity(kp_ids.len() + 1);
+        all_bind.push(SqlValue::Integer(now_ms));
+        all_bind.extend(bind.clone());
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(all_bind), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+            ))
+        })?;
+        for row in rows {
+            let (kp_id, reviewed_cnt, avg_stability, due_cnt) = row?;
+            card_stats.insert(kp_id, (reviewed_cnt, avg_stability, due_cnt));
+        }
+    }
+
+    let mut mistake_stats: HashMap<String, (i64, f64)> = HashMap::new();
+    {
+        let kp_placeholders = (1..=kp_ids.len())
+            .map(|idx| format!("?{idx}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT DISTINCT kp_id, id, updated_at FROM (
+                SELECT m.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at
+                FROM mistake m
+                JOIN course c ON c.id = m.course_id
+                LEFT JOIN question q_raw ON q_raw.id = m.question_id
+                LEFT JOIN material qm ON qm.id = q_raw.material_id
+                WHERE m.kp_id IN ({kp_placeholders})
+                  AND m.deleted_at IS NULL
+                  AND c.deleted_at IS NULL
+                  AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
+                  AND m.status != 'resolved'
+                UNION
+                SELECT qk.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at
+                FROM mistake m
+                JOIN course c ON c.id = m.course_id
+                JOIN question_kp qk ON qk.question_id = m.question_id
+                LEFT JOIN knowledge_point kp_raw ON kp_raw.id = m.kp_id
+                LEFT JOIN material km ON km.id = kp_raw.material_id
+                LEFT JOIN question q_raw ON q_raw.id = m.question_id
+                LEFT JOIN material qm ON qm.id = q_raw.material_id
+                WHERE qk.kp_id IN ({kp_placeholders})
+                  AND m.question_id IS NOT NULL
+                  AND m.deleted_at IS NULL
+                  AND c.deleted_at IS NULL
+                  AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
+                  AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
+                  AND m.status != 'resolved'
+            )"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (kp_id, updated_at) = row?;
+            let days_since = ((now_ms - updated_at).max(0) as f64) / 86_400_000.0;
+            let recency = (-days_since / 7.0).exp();
+            let entry = mistake_stats.entry(kp_id).or_insert((0, 0.0));
+            entry.0 += 1;
+            if recency > entry.1 {
+                entry.1 = recency;
+            }
+        }
+    }
+
+    let mut chunk_map: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT kpc.kp_id, kpc.chunk_id
+             FROM knowledge_point_chunk kpc
+             JOIN chunk c ON c.id = kpc.chunk_id
+             JOIN material cm ON cm.id = c.material_id
+             WHERE kpc.kp_id IN ({placeholders})
+               AND cm.deleted_at IS NULL
+             ORDER BY c.ord ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kp_id, chunk_id) = row?;
+            let list = chunk_map.entry(kp_id).or_default();
+            if !list.contains(&chunk_id) {
+                list.push(chunk_id);
+            }
+        }
+    }
+
+    let mut out = HashMap::with_capacity(raw_kps.len());
+    for kp in raw_kps {
+        let (attempt_count, accuracy_opt) = match attempt_stats.get(&kp.id) {
+            Some((cnt, acc)) => (*cnt, Some(*acc)),
+            None => (0, None),
+        };
+        let (reviewed_card_count, avg_stability, due_card_count) =
+            card_stats.get(&kp.id).copied().unwrap_or((0, 0.0, 0));
+        let (open_mistake_count, max_recency) =
+            mistake_stats.get(&kp.id).copied().unwrap_or((0, 0.0));
+
+        let stability_norm = if reviewed_card_count > 0 && avg_stability > 0.0 {
+            avg_stability / (avg_stability + 7.0)
+        } else {
+            0.0
+        };
+
+        let base_score = match (attempt_count > 0, reviewed_card_count > 0) {
+            (true, true) => 0.55 * accuracy_opt.unwrap_or(0.0) + 0.45 * stability_norm,
+            (true, false) => accuracy_opt.unwrap_or(0.0),
+            (false, true) => stability_norm,
+            (false, false) => 0.0,
+        };
+
+        let mistake_penalty = if open_mistake_count > 0 {
+            (0.20 * max_recency + 0.05 * (open_mistake_count as f64).min(3.0)).min(0.35)
+        } else {
+            0.0
+        };
+
+        let mastery_score = (base_score - mistake_penalty).clamp(0.0, 1.0);
+        let mastery_pct = (mastery_score * 100.0).round() as i64;
+        let tier = tier_for_score(mastery_score).to_string();
+
+        out.insert(
+            kp.id.clone(),
+            KpMasteryMetric {
+                kp_id: kp.id.clone(),
+                title: kp.title,
+                summary: kp.summary,
+                difficulty: kp.difficulty,
+                importance: kp.importance,
+                mastery_score,
+                mastery_pct,
+                tier,
+                attempt_count,
+                accuracy: accuracy_opt,
+                open_mistake_count,
+                due_card_count,
+                chunk_ids: chunk_map.remove(&kp.id).unwrap_or_default(),
+            },
+        );
+    }
+
+    Ok(out)
+}
+
+pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<KnowledgeGraph> {
+    let trimmed = course_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("courseId cannot be empty"));
+    }
+
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+            [trimmed],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)?;
+    if !exists {
+        return Err(AppError::course_not_found(trimmed));
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT kp.id
+         FROM knowledge_point kp
+         LEFT JOIN material km ON km.id = kp.material_id
+         WHERE kp.course_id = ?1
+           AND kp.deleted_at IS NULL
+           AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+         ORDER BY kp.importance DESC, kp.created_at ASC, kp.id ASC",
+    )?;
+    let kp_ids: Vec<String> = stmt
+        .query_map([trimmed], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let now = now_millis();
+    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now)?;
+    let kp_set: HashSet<String> = kp_ids.iter().cloned().collect();
+
+    let mut nodes = Vec::with_capacity(kp_ids.len());
+    for id in &kp_ids {
+        if let Some(m) = metrics.get(id) {
+            nodes.push(KnowledgeGraphNode {
+                id: m.kp_id.clone(),
+                title: m.title.clone(),
+                summary: m.summary.clone(),
+                difficulty: m.difficulty,
+                importance: m.importance,
+                mastery_score: m.mastery_score,
+                tier: m.tier.clone(),
+                attempt_count: m.attempt_count,
+                accuracy: m.accuracy,
+                open_mistake_count: m.open_mistake_count,
+                due_card_count: m.due_card_count,
+                chunk_ids: m.chunk_ids.clone(),
+            });
+        }
+    }
+
+    let mut edge_stmt = conn.prepare(
+        "SELECT kpp.prereq_kp_id, kpp.kp_id, kpp.strength
+         FROM knowledge_point_prereq kpp
+         JOIN knowledge_point kp_to ON kp_to.id = kpp.kp_id
+         LEFT JOIN material km_to ON km_to.id = kp_to.material_id
+         JOIN knowledge_point kp_from ON kp_from.id = kpp.prereq_kp_id
+         JOIN course c_from ON c_from.id = kp_from.course_id
+         LEFT JOIN material km_from ON km_from.id = kp_from.material_id
+         WHERE kp_to.course_id = ?1
+           AND kp_to.deleted_at IS NULL
+           AND (kp_to.material_id IS NULL OR km_to.deleted_at IS NULL)
+           AND kp_from.deleted_at IS NULL
+           AND c_from.deleted_at IS NULL
+           AND (kp_from.material_id IS NULL OR km_from.deleted_at IS NULL)
+         ORDER BY kpp.strength DESC, kpp.prereq_kp_id ASC, kpp.kp_id ASC",
+    )?;
+    let raw_edges = edge_stmt.query_map([trimmed], |r| {
+        Ok(KnowledgeGraphEdge {
+            from_id: r.get(0)?,
+            to_id: r.get(1)?,
+            strength: r.get(2)?,
+        })
+    })?;
+
+    let mut edges = Vec::new();
+    for edge in raw_edges {
+        let e = edge?;
+        if kp_set.contains(&e.from_id) && kp_set.contains(&e.to_id) {
+            edges.push(e);
+        }
+    }
+
+    Ok(KnowledgeGraph {
+        course_id: trimmed.to_string(),
+        nodes,
+        edges,
+    })
+}
+
+pub fn collect_scoped_kp_ids(
+    conn: &Connection,
+    course_id: Option<&str>,
+    material_id: Option<&str>,
+    plan_id: Option<&str>,
+) -> AppResult<Vec<String>> {
+    let mut kp_ids = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn.prepare(
+            "SELECT kp.id
+             FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
+             JOIN material km ON km.id = kp.material_id
+             WHERE kp.material_id = ?1
+               AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND km.deleted_at IS NULL
+             ORDER BY kp.created_at ASC, kp.id ASC",
+        )?;
+        for row in stmt.query_map([mid], |r| r.get::<_, String>(0))? {
+            let id = row?;
+            if seen.insert(id.clone()) {
+                kp_ids.push(id);
+            }
+        }
+        if kp_ids.is_empty()
+            && let Some(cid) = conn
+                .query_row(
+                    "SELECT m.course_id
+                     FROM material m
+                     JOIN course c ON c.id = m.course_id
+                     WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                    [mid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let mut cstmt = conn.prepare(
+                "SELECT kp.id
+                 FROM knowledge_point kp
+                 JOIN course c ON c.id = kp.course_id
+                 LEFT JOIN material km ON km.id = kp.material_id
+                 WHERE kp.course_id = ?1
+                   AND kp.deleted_at IS NULL
+                   AND c.deleted_at IS NULL
+                   AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                 ORDER BY kp.created_at ASC, kp.id ASC",
+            )?;
+            for row in cstmt.query_map([cid], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if seen.insert(id.clone()) {
+                    kp_ids.push(id);
+                }
+            }
+        }
+        return Ok(kp_ids);
+    }
+
+    if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT kp.id
+             FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
+             LEFT JOIN material km ON km.id = kp.material_id
+             LEFT JOIN plan_material pm ON pm.material_id = kp.material_id AND pm.plan_id = ?1
+             LEFT JOIN material pm_m ON pm_m.id = pm.material_id AND pm_m.deleted_at IS NULL
+             LEFT JOIN study_plan sp ON sp.id = ?1 AND sp.deleted_at IS NULL
+             WHERE kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+               AND (
+                 pm_m.id IS NOT NULL
+                 OR (
+                   (kp.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?1))
+                   AND (
+                     (sp.course_id IS NOT NULL AND kp.course_id = sp.course_id)
+                     OR kp.course_id IN (
+                        SELECT DISTINCT m2.course_id
+                        FROM plan_material pm2
+                        JOIN material m2 ON m2.id = pm2.material_id
+                        WHERE pm2.plan_id = ?1 AND m2.deleted_at IS NULL
+                     )
+                   )
+                 )
+               )
+             ORDER BY kp.created_at ASC, kp.id ASC",
+        )?;
+        for row in stmt.query_map(params![pid], |r| r.get::<_, String>(0))? {
+            let id = row?;
+            if seen.insert(id.clone()) {
+                kp_ids.push(id);
+            }
+        }
+        return Ok(kp_ids);
+    }
+
+    if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn.prepare(
+            "SELECT kp.id
+             FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
+             LEFT JOIN material km ON km.id = kp.material_id
+             WHERE kp.course_id = ?1
+               AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+             ORDER BY kp.created_at ASC, kp.id ASC",
+        )?;
+        for row in stmt.query_map([cid], |r| r.get::<_, String>(0))? {
+            let id = row?;
+            if seen.insert(id.clone()) {
+                kp_ids.push(id);
+            }
+        }
+    }
+
+    Ok(kp_ids)
+}
+
+pub fn build_mastery_summary_sorted(
+    conn: &Connection,
+    course_id: Option<&str>,
+    material_id: Option<&str>,
+    plan_id: Option<&str>,
+) -> AppResult<Vec<KpMasteryMetric>> {
+    let kp_ids = collect_scoped_kp_ids(conn, course_id, material_id, plan_id)?;
+    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now_millis())?;
+    let mut list: Vec<KpMasteryMetric> = metrics.into_values().collect();
+    list.sort_by(|a, b| {
+        a.mastery_score
+            .partial_cmp(&b.mastery_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.open_mistake_count.cmp(&a.open_mistake_count))
+            .then_with(|| b.importance.cmp(&a.importance))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::db::open_db;
+    use crate::learning::scheduler::plan_generate_schedule;
+    use crate::materials::{StudyPlanInput, course_create, plan_upsert};
+
+    #[test]
+    fn compute_kp_mastery_and_dependents_handle_zero_one_and_two_kps() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mastery_arity.db")).unwrap();
+        let now = now_millis();
+
+        // n = 0 KPs
+        let c0 = course_create(&conn, "Zero KP Course", None).unwrap();
+        assert!(compute_kp_mastery_for_ids(&conn, &[], now).unwrap().is_empty());
+        let g0 = knowledge_graph_get(&conn, &c0.id).unwrap();
+        assert!(g0.nodes.is_empty() && g0.edges.is_empty());
+        assert!(
+            build_mastery_summary_sorted(&conn, Some(&c0.id), None, None)
+                .unwrap()
+                .is_empty()
+        );
+        let p0 = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Zero KP Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 3 * 86_400_000),
+                course_id: Some(c0.id.clone()),
+                material_ids: vec![],
+            },
+        )
+        .unwrap();
+        let sched0 = plan_generate_schedule(&mut conn, &p0.id).unwrap();
+        assert_eq!(sched0.len(), 5);
+        assert!(sched0.iter().all(|t| t.kp_id.is_none()));
+
+        // n = 1 KP (regression check for ?1 vs ?2 placeholder corruption)
+        let c1 = course_create(&conn, "Single KP Course", None).unwrap();
+        let kp1 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES (?1, ?2, 'Single KP', 'Only one KP in scope', 2, 5, ?3, ?3)",
+            params![kp1, c1.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_card (id, course_id, kp_id, front, back, state, reps, stability, difficulty, due_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'Q1', 'A1', 'review', 1, 7.0, 5.0, ?4, ?5, ?5)",
+            params![Uuid::now_v7().to_string(), c1.id, kp1, now - 1_000, now],
+        )
+        .unwrap();
+
+        let m1 = compute_kp_mastery_for_ids(&conn, std::slice::from_ref(&kp1), now).unwrap();
+        assert_eq!(m1.len(), 1);
+        let metric1 = m1.get(&kp1).unwrap();
+        assert_eq!(metric1.due_card_count, 1);
+        assert!((metric1.mastery_score - 0.5).abs() < 1e-6);
+
+        let g1 = knowledge_graph_get(&conn, &c1.id).unwrap();
+        assert_eq!(g1.nodes.len(), 1);
+        assert_eq!(g1.nodes[0].id, kp1);
+        assert_eq!(g1.nodes[0].due_card_count, 1);
+        assert!(g1.edges.is_empty());
+
+        let summary1 = build_mastery_summary_sorted(&conn, Some(&c1.id), None, None).unwrap();
+        assert_eq!(summary1.len(), 1);
+        assert_eq!(summary1[0].kp_id, kp1);
+
+        let p1 = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Single KP Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 4 * 86_400_000),
+                course_id: Some(c1.id.clone()),
+                material_ids: vec![],
+            },
+        )
+        .unwrap();
+        let sched1 = plan_generate_schedule(&mut conn, &p1.id).unwrap();
+        assert!(!sched1.is_empty());
+        assert!(sched1.iter().any(|t| t.kp_id.as_deref() == Some(kp1.as_str())));
+
+        // n = 2 KPs
+        let c2 = course_create(&conn, "Two KP Course", None).unwrap();
+        let kp_a = Uuid::now_v7().to_string();
+        let kp_b = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES (?1, ?2, 'KP A', 'First', 2, 4, ?3, ?3)",
+            params![kp_a, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES (?1, ?2, 'KP B', 'Second', 3, 5, ?3, ?3)",
+            params![kp_b, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength) VALUES (?1, ?2, 0.9)",
+            params![kp_b, kp_a],
+        )
+        .unwrap();
+
+        let m2 = compute_kp_mastery_for_ids(&conn, &[kp_a.clone(), kp_b.clone()], now).unwrap();
+        assert_eq!(m2.len(), 2);
+        let g2 = knowledge_graph_get(&conn, &c2.id).unwrap();
+        assert_eq!(g2.nodes.len(), 2);
+        assert_eq!(g2.edges.len(), 1);
+        let summary2 = build_mastery_summary_sorted(&conn, Some(&c2.id), None, None).unwrap();
+        assert_eq!(summary2.len(), 2);
+        let p2 = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Two KP Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 4 * 86_400_000),
+                course_id: Some(c2.id.clone()),
+                material_ids: vec![],
+            },
+        )
+        .unwrap();
+        let sched2 = plan_generate_schedule(&mut conn, &p2.id).unwrap();
+        assert!(!sched2.is_empty());
+    }
+
+    #[test]
+    fn scoped_kp_ids_excludes_non_plan_course_materials_and_soft_deleted_materials() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mastery_scope.db")).unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Shared Course", None).unwrap();
+        let m1_id = Uuid::now_v7().to_string();
+        let m2_id = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pdf', 'M1 InPlan', 'm1.pdf', 'a', 'ready', ?3, ?3),
+                    (?4, ?2, 'pdf', 'M2 Excluded', 'm2.pdf', 'b', 'ready', ?3, ?3)",
+            params![m1_id, course.id, now, m2_id],
+        )
+        .unwrap();
+
+        let kp_in_plan = Uuid::now_v7().to_string();
+        let kp_excluded = Uuid::now_v7().to_string();
+        let kp_course_only = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'KP_InPlan_M1', 'Included', ?6, ?6),
+                    (?4, ?2, ?5, 'KP_Excluded_M2', 'Excluded', ?6, ?6),
+                    (?7, ?2, NULL, 'KP_CourseLevel', 'Shared course KP', ?6, ?6)",
+            params![kp_in_plan, course.id, m1_id, kp_excluded, m2_id, now, kp_course_only],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "M1 Only Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 3 * 86_400_000),
+                course_id: Some(course.id.clone()),
+                material_ids: vec![m1_id.clone()],
+            },
+        )
+        .unwrap();
+
+        let summary_before = build_mastery_summary_sorted(&conn, None, None, Some(&plan.id)).unwrap();
+        let titles_before: Vec<&str> = summary_before.iter().map(|m| m.title.as_str()).collect();
+        assert!(titles_before.contains(&"KP_InPlan_M1"));
+        assert!(titles_before.contains(&"KP_CourseLevel"));
+        assert!(!titles_before.contains(&"KP_Excluded_M2"));
+
+        let sched_before = plan_generate_schedule(&mut conn, &plan.id).unwrap();
+        assert!(sched_before.iter().any(|t| t.kp_id.as_deref() == Some(kp_in_plan.as_str())));
+        assert!(!sched_before.iter().any(|t| t.kp_id.as_deref() == Some(kp_excluded.as_str())));
+
+        // Soft-delete M1: KP_InPlan_M1 must be excluded and M2 must remain excluded
+        conn.execute(
+            "UPDATE material SET deleted_at = ?1 WHERE id = ?2",
+            params![now + 1000, m1_id],
+        )
+        .unwrap();
+
+        let summary_after = build_mastery_summary_sorted(&conn, None, None, Some(&plan.id)).unwrap();
+        let titles_after: Vec<&str> = summary_after.iter().map(|m| m.title.as_str()).collect();
+        assert!(!titles_after.contains(&"KP_InPlan_M1"));
+        assert!(!titles_after.contains(&"KP_Excluded_M2"));
+
+        let sched_after = plan_generate_schedule(&mut conn, &plan.id).unwrap();
+        assert!(!sched_after.iter().any(|t| t.kp_id.as_deref() == Some(kp_in_plan.as_str())));
+        assert!(!sched_after.iter().any(|t| t.kp_id.as_deref() == Some(kp_excluded.as_str())));
+    }
+
+    #[test]
+    fn knowledge_graph_get_excludes_soft_deleted_material_kps_and_edges() {
+        use crate::materials::material_delete;
+
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("graph_mat_del.db")).unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Graph Mat Del Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m1_del', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'a', 'ready', ?2, ?2),
+                    ('m2_act', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'b', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, importance, created_at, updated_at)
+             VALUES ('kp_m1_del', ?1, 'm1_del', 'KP_M1_DEL', 'S1', 5, ?2, ?2),
+                    ('kp_m2_act', ?1, 'm2_act', 'KP_M2_ACT', 'S2', 4, ?2, ?2),
+                    ('kp_null', ?1, NULL, 'KP_NULL', 'S3', 3, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+             VALUES ('kp_m2_act', 'kp_m1_del', 1.0),
+                    ('kp_m2_act', 'kp_null', 0.8)",
+            [],
+        )
+        .unwrap();
+
+        material_delete(&mut conn, "m1_del").unwrap();
+
+        let graph = knowledge_graph_get(&conn, &course.id).unwrap();
+        let node_titles: Vec<&str> = graph.nodes.iter().map(|n| n.title.as_str()).collect();
+        assert!(!node_titles.contains(&"KP_M1_DEL"));
+        assert!(node_titles.contains(&"KP_M2_ACT"));
+        assert!(node_titles.contains(&"KP_NULL"));
+
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.edges[0].from_id, "kp_null");
+        assert_eq!(graph.edges[0].to_id, "kp_m2_act");
+    }
+
+    #[test]
+    fn mastery_graph_and_schedule_exclude_attempts_and_mistakes_from_deleted_materials() {
+        use crate::learning::mistakes::{MistakeListFilter, mistakes_list};
+        use crate::materials::material_delete;
+
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mastery_del_mat_stats.db")).unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Mastery Del Stats Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m1_del', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'a', 'ready', ?2, ?2),
+                    ('m2_act', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'b', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, importance, created_at, updated_at)
+             VALUES ('kp_m1_del', ?1, 'm1_del', 'KP_M1_DEL', 'S1', 5, ?2, ?2),
+                    ('kp_m2_act', ?1, 'm2_act', 'KP_M2_ACT', 'S2', 4, ?2, ?2),
+                    ('kp_null', ?1, NULL, 'KP_NULL', 'S3', 3, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_del_mat', ?1, 'm1_del', 'mcq', 'basic', 'Q Del Mat', '[]', 'A', ?2, ?2),
+                    ('q_act_mat', ?1, 'm2_act', 'mcq', 'basic', 'Q Act Mat', '[]', 'A', ?2, ?2),
+                    ('q_mixed_null', ?1, NULL, 'mcq', 'basic', 'Q Mixed Null', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight)
+             VALUES ('q_del_mat', 'kp_m2_act', 1.0),
+                    ('q_del_mat', 'kp_null', 1.0),
+                    ('q_act_mat', 'kp_m2_act', 1.0),
+                    ('q_mixed_null', 'kp_m1_del', 2.0),
+                    ('q_mixed_null', 'kp_null', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, feedback, grading_mode, created_at, updated_at)
+             VALUES ('att_del_mat', 'q_del_mat', '\"B\"', 0, 0.0, 1.0, 'Wrong', 'objective', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        // Mistakes:
+        // 1) m.kp_id = kp_m1_del + m.question_id = q_act_mat (hidden by mistakes_list because kp_m1_del is in m1_del)
+        // 2) m.kp_id = kp_m2_act + m.question_id = q_del_mat (hidden by mistakes_list because q_del_mat is in m1_del)
+        // 3) m.kp_id = NULL + m.question_id = q_del_mat (hidden by mistakes_list because q_del_mat is in m1_del)
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_kp_del', ?1, 'q_act_mat', 'kp_m1_del', 'open', 'knowledge_gap', 'MIS_KP_DEL', ?2, ?2),
+                    ('mis_q_del', ?1, 'q_del_mat', 'kp_m2_act', 'open', 'knowledge_gap', 'MIS_Q_DEL', ?2, ?2),
+                    ('mis_q_del_null', ?1, 'q_del_mat', NULL, 'open', 'knowledge_gap', 'MIS_Q_DEL_NULL', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Mastery Consistency Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 4 * 86_400_000),
+                course_id: Some(course.id.clone()),
+                material_ids: vec!["m2_act".to_string()],
+            },
+        )
+        .unwrap();
+
+        material_delete(&mut conn, "m1_del").unwrap();
+
+        let visible_mistakes = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(visible_mistakes.is_empty());
+
+        let graph = knowledge_graph_get(&conn, &course.id).unwrap();
+        for kp_id in ["kp_m2_act", "kp_null"] {
+            let node = graph.nodes.iter().find(|n| n.id == kp_id).unwrap();
+            assert_eq!(node.attempt_count, 0, "kp {kp_id} leaked deleted attempt");
+            assert_eq!(node.accuracy, None, "kp {kp_id} leaked deleted accuracy");
+            assert_eq!(node.open_mistake_count, 0, "kp {kp_id} leaked deleted mistake");
+        }
+
+        let summary = build_mastery_summary_sorted(&conn, Some(&course.id), None, None).unwrap();
+        assert!(summary.iter().all(|m| m.attempt_count == 0 && m.open_mistake_count == 0));
+
+        let sched = plan_generate_schedule(&mut conn, &plan.id).unwrap();
+        assert!(!sched.iter().any(|t| t.stage == "mistakes"));
+
+        // Now add a visible mistake on q_mixed_null (material_id=NULL, linked to kp_m1_del + kp_null)
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_mixed_vis', ?1, 'q_mixed_null', NULL, 'open', 'knowledge_gap', 'MIS_MIXED_VIS', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        let graph2 = knowledge_graph_get(&conn, &course.id).unwrap();
+        let null_node = graph2.nodes.iter().find(|n| n.id == "kp_null").unwrap();
+        assert_eq!(null_node.open_mistake_count, 1);
+        let m2_node = graph2.nodes.iter().find(|n| n.id == "kp_m2_act").unwrap();
+        assert_eq!(m2_node.open_mistake_count, 0);
+    }
+
+    #[test]
+    fn collect_scoped_kp_ids_and_chunk_map_exclude_deleted_course_and_material_chunks() {
+        use crate::materials::{course_create, course_delete};
+
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mastery_course_del.db")).unwrap();
+        let c1 = course_create(&conn, "Del Course", None).unwrap();
+        let c2 = course_create(&conn, "Act Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at, deleted_at)
+             VALUES ('m_c2_del', ?2, 'pdf', 'Del.pdf', 'del.pdf', 'a', 'ready', ?3, ?3, ?3),
+                    ('m_c2_act', ?2, 'pdf', 'Act.pdf', 'act.pdf', 'b', 'ready', ?3, ?3, NULL)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s_del', 'm_c2_del', NULL, 0, 1, 'SDel', 1, 1),
+                    ('s_act', 'm_c2_act', NULL, 0, 1, 'SAct', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+             VALUES ('ch_del', 'm_c2_del', 's_del', 0, 1, 1, 'del', 1),
+                    ('ch_act', 'm_c2_act', 's_act', 0, 1, 1, 'act', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('kp_c1_null', ?1, NULL, 'KP C1 Null', 'S', ?3, ?3),
+                    ('kp_c2_null', ?2, NULL, 'KP C2 Null', 'S', ?3, ?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+             VALUES ('kp_c2_null', 'ch_del', 1.0),
+                    ('kp_c2_null', 'ch_act', 0.9)",
+            [],
+        )
+        .unwrap();
+
+        course_delete(&mut conn, &c1.id).unwrap();
+
+        assert!(collect_scoped_kp_ids(&conn, Some(&c1.id), None, None).unwrap().is_empty());
+        assert!(build_mastery_summary_sorted(&conn, Some(&c1.id), None, None).unwrap().is_empty());
+
+        let metrics = compute_kp_mastery_for_ids(&conn, &["kp_c1_null".to_string(), "kp_c2_null".to_string()], now).unwrap();
+        assert!(!metrics.contains_key("kp_c1_null"));
+        let c2_metric = metrics.get("kp_c2_null").unwrap();
+        assert_eq!(c2_metric.chunk_ids, vec!["ch_act".to_string()]);
+    }
+}

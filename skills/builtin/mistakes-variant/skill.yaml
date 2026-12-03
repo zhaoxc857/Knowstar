@@ -1,0 +1,53 @@
+id: ks.mistakes.variant
+version: "1.0.0"
+name:
+  zh-CN: 错题变式训练
+  en-US: Mistake Variant Generator
+description:
+  zh-CN: 基于错题涉及的知识点与易错点生成同考点变式练习题，强化迁移掌握。
+  en-US: Generate targeted variant practice questions on the same knowledge point and pitfalls to reinforce mastery.
+stage: mistakes
+scope:
+  - mistake
+  - course
+  - material
+  - plan
+params:
+  detail:
+    type: enum
+    values:
+      - basic
+      - intermediate
+      - challenge
+      - brief
+      - standard
+      - deep
+    default: intermediate
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 16
+      include_neighbors: true
+      query: "{% if mistake is defined and mistake.stem %}{{ mistake.stem }}{% endif %}"
+  - id: generate
+    use: llm
+    role: main
+    prompt: "prompts/variant.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: questions_v1
+  - id: validate_qs
+    use: validate
+    with:
+      from: "{{ generate.output }}"
+      schema: questions_v1
+output:
+  type: mistake_variants
+  from: "{{ validate_qs.output }}"

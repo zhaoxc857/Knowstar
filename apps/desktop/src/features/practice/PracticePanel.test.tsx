@@ -1,0 +1,539 @@
+import { QueryClientProvider } from "@tanstack/react-query";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { open } from "@tauri-apps/plugin-dialog";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  AttemptView,
+  ExamImportResult,
+  KnowledgePointView,
+  Material,
+  PracticeGenerateRequest,
+  PracticeImportExamRequest,
+  QuestionView,
+  TaskView,
+} from "@/lib/ipc";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
+import { PracticePanel } from "./PracticePanel";
+import { QuizRunner } from "./QuizRunner";
+
+const MATERIAL: Material = {
+  id: "mat-1",
+  courseId: "c1",
+  kind: "pdf",
+  title: "LinearAlgebra.pdf",
+  filePath: "/docs/la.pdf",
+  sha256: "abc",
+  pageCount: 40,
+  parseStatus: "ready",
+  lang: "en",
+  visionUsed: false,
+  visionSkippedReason: null,
+  warnings: [],
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const KPS: KnowledgePointView[] = [
+  {
+    id: "kp-1",
+    courseId: "c1",
+    materialId: "mat-1",
+    sectionId: "sec-1",
+    title: "Eigenvalues",
+    summary: "Characteristic polynomial",
+    difficulty: 3,
+    importance: 5,
+    tags: ["linalg"],
+    chunkIds: ["ck-1"],
+    prereqIds: [],
+    createdAt: 1000,
+    updatedAt: 1000,
+  },
+];
+
+const Q_OBJ: QuestionView = {
+  id: "q-obj",
+  courseId: "c1",
+  materialId: "mat-1",
+  sectionId: "sec-1",
+  kpId: "kp-1",
+  kpIds: ["kp-1"],
+  source: "ai",
+  kind: "single_choice",
+  difficulty: "basic",
+  stem: "Trace of [[4,1],[2,3]]?",
+  options: ["7", "10", "5", "2"],
+  answerKey: "7",
+  rubric: null,
+  explanation: "4 + 3 = 7",
+  tags: [],
+  sourceTaskId: null,
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const Q_SUBJ: QuestionView = {
+  id: "q-subj",
+  courseId: "c1",
+  materialId: "mat-1",
+  sectionId: "sec-1",
+  kpId: "kp-1",
+  kpIds: ["kp-1"],
+  source: "exam_import",
+  kind: "proof",
+  difficulty: "challenge",
+  stem: "Prove symmetric matrices have real eigenvalues.",
+  options: [],
+  answerKey: "Use conjugate transpose.",
+  rubric: "Conjugate inner product step (1.0)",
+  explanation: null,
+  tags: [],
+  sourceTaskId: null,
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+function makeTask(id: string): TaskView {
+  return {
+    id,
+    kind: "skill",
+    skillId: "ks.practice.generate",
+    scopeKind: "course",
+    scopeId: "c1",
+    title: "Practice Generate",
+    status: "running",
+    totalSteps: 2,
+    completedSteps: 0,
+    progressPct: 0,
+    actualPromptTokens: 0,
+    actualCompletionTokens: 0,
+    actualCostCny: 0,
+    errorCode: null,
+    errorMessage: null,
+    artifactId: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+describe("PracticePanel", () => {
+  afterEach(() => {
+    clearMocks();
+    useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+    vi.restoreAllMocks();
+  });
+
+  it("generates tiered questions, imports exams via file/material, filters bank, and deletes questions", async () => {
+    let bank = [Q_OBJ, Q_SUBJ];
+    const genReqs: PracticeGenerateRequest[] = [];
+    const importReqs: PracticeImportExamRequest[] = [];
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.mocked(open).mockResolvedValueOnce("C:\\exams\\midterm.pdf");
+
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") {
+        const f = args as { difficulty?: string | null; source?: string | null };
+        return bank.filter((q) => {
+          if (f.difficulty && q.difficulty !== f.difficulty) return false;
+          if (f.source && q.source !== f.source) return false;
+          return true;
+        });
+      }
+      if (cmd === "practice_generate") {
+        const { req } = args as { req: PracticeGenerateRequest };
+        genReqs.push(req);
+        return makeTask("t-gen-1");
+      }
+      if (cmd === "practice_import_exam") {
+        const { req } = args as { req: PracticeImportExamRequest };
+        importReqs.push(req);
+        const res: ExamImportResult = {
+          material: MATERIAL,
+          task: makeTask("t-imp-1"),
+          importedCount: 1,
+          questions: [Q_SUBJ],
+        };
+        return res;
+      }
+      if (cmd === "question_delete") {
+        const { questionId } = args as { questionId: string };
+        bank = bank.filter((q) => q.id !== questionId);
+        return undefined;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <PracticePanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={[MATERIAL]}
+      />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+
+    expect(await screen.findByText("Trace of [[4,1],[2,3]]?")).toBeInTheDocument();
+    expect(screen.getByText("Prove symmetric matrices have real eigenvalues.")).toBeInTheDocument();
+
+    // Generate challenge questions
+    fireEvent.click(screen.getByTestId("practice-difficulty-challenge"));
+    fireEvent.click(screen.getByTestId("practice-generate-btn"));
+    await waitFor(() => expect(genReqs).toHaveLength(1));
+    expect(genReqs[0].difficulty).toBe("challenge");
+    expect(useTaskDrawerStore.getState().isOpen).toBe(true);
+
+    // Import exam via file picker
+    fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("C:\\exams\\midterm.pdf")).toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("practice-import-exam-btn"));
+    await waitFor(() => expect(importReqs).toHaveLength(1));
+    expect(importReqs[0].filePath).toBe("C:\\exams\\midterm.pdf");
+    expect(await screen.findByText(/已成功解析入库 1 道题目/)).toBeInTheDocument();
+
+    // Filter bank by difficulty=challenge
+    fireEvent.change(screen.getByLabelText("全部难度"), { target: { value: "challenge" } });
+    await waitFor(() =>
+      expect(screen.queryByText("Trace of [[4,1],[2,3]]?")).not.toBeInTheDocument(),
+    );
+
+    // Delete Q_SUBJ
+    const subjCard = await screen.findByTestId("question-card-q-subj");
+    fireEvent.click(within(subjCard).getByLabelText("删除"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("question-card-q-subj")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("submits subjective answer with rubric breakdown and appeals grading preserving audit fields", async () => {
+    const attemptsByQ: Record<string, AttemptView[]> = {
+      "q-subj": [],
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") return [Q_SUBJ];
+      if (cmd === "question_get") return Q_SUBJ;
+      if (cmd === "attempts_list") {
+        const { questionId } = args as { questionId: string };
+        return attemptsByQ[questionId] ?? [];
+      }
+      if (cmd === "question_submit_attempt") {
+        const { questionId, answerJson } = args as { questionId: string; answerJson: string };
+        const att: AttemptView = {
+          id: "att-1",
+          questionId,
+          answerJson,
+          isCorrect: false,
+          score: 0.4,
+          maxScore: 1.0,
+          feedback: "Missing Hermitian step.",
+          gradingMode: "rubric",
+          rubricBreakdown: [
+            {
+              criterion: "Conjugate inner product",
+              maxPoints: 1.0,
+              awardedPoints: 0.4,
+              comment: "Incomplete",
+            },
+          ],
+          mistakeId: "m-1",
+          originalScore: null,
+          originalFeedback: null,
+          appealed: false,
+          appealReason: null,
+          appealedScore: null,
+          appealedFeedback: null,
+          appealedAt: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        };
+        attemptsByQ[questionId] = [att];
+        return att;
+      }
+      if (cmd === "attempt_appeal") {
+        const { attemptId, reason } = args as { attemptId: string; reason: string };
+        const cur = attemptsByQ["q-subj"].find((a) => a.id === attemptId)!;
+        const updated: AttemptView = {
+          ...cur,
+          originalScore: 0.4,
+          originalFeedback: "Missing Hermitian step.",
+          appealed: true,
+          appealReason: reason,
+          appealedScore: 1.0,
+          appealedFeedback: "Equivalent real matrix proof accepted.",
+          appealedAt: 2000,
+          score: 1.0,
+          feedback: "Equivalent real matrix proof accepted.",
+          isCorrect: true,
+          updatedAt: 2000,
+        };
+        attemptsByQ["q-subj"] = [updated];
+        return updated;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <PracticePanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={[MATERIAL]}
+      />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+
+    fireEvent.click(await screen.findByTestId("question-solve-q-subj"));
+    expect(await screen.findByTestId("practice-quiz-runner")).toBeInTheDocument();
+
+    const textarea = await screen.findByPlaceholderText(/请输入你的答案/);
+    fireEvent.change(textarea, { target: { value: "By inner product symmetry..." } });
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+
+    const result = await screen.findByTestId("quiz-latest-result");
+    expect(result).toHaveTextContent("已自动记入错题集");
+    expect(result).toHaveTextContent("Conjugate inner product");
+    expect(result).toHaveTextContent("Missing Hermitian step.");
+
+    // Appeal grading
+    fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-1"));
+    const appealBox = screen.getByPlaceholderText(/说明你的等价推导过程/);
+    fireEvent.change(appealBox, { target: { value: "Real symmetric matrix satisfies A^T = A." } });
+    fireEvent.click(screen.getByTestId("attempt-appeal-submit-att-1"));
+
+    const appealPanel = await screen.findByTestId("attempt-appeal-result-att-1");
+    expect(appealPanel).toHaveTextContent("复评得分：1 / 1");
+    expect(appealPanel).toHaveTextContent("Equivalent real matrix proof accepted.");
+    expect(screen.getByTestId("attempt-card-att-1")).toHaveTextContent("初始得分: 0.4 / 1");
+  });
+
+  it("navigates Next and Previous freely after clicking Solve on a middle question", async () => {
+    const Q1: QuestionView = {
+      ...Q_OBJ,
+      id: "q1",
+      stem: "Question One Stem",
+    };
+    const Q2: QuestionView = {
+      ...Q_OBJ,
+      id: "q2",
+      stem: "Question Two Stem",
+    };
+    const Q3: QuestionView = {
+      ...Q_OBJ,
+      id: "q3",
+      stem: "Question Three Stem",
+    };
+    const all = [Q1, Q2, Q3];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") return all;
+      if (cmd === "question_get") {
+        const { questionId } = args as { questionId: string };
+        return all.find((q) => q.id === questionId) ?? null;
+      }
+      if (cmd === "attempts_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(
+      <PracticePanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={[MATERIAL]}
+      />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+
+    fireEvent.click(await screen.findByTestId("question-solve-q2"));
+    expect(await screen.findByTestId("quiz-question-q2")).toBeInTheDocument();
+    expect(screen.getByText("Question Two Stem")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "下一题" }));
+    expect(await screen.findByTestId("quiz-question-q3")).toBeInTheDocument();
+    expect(screen.getByText("Question Three Stem")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "上一题" }));
+    expect(await screen.findByTestId("quiz-question-q2")).toBeInTheDocument();
+    expect(screen.getByText("Question Two Stem")).toBeInTheDocument();
+  });
+
+  it("reconciles stale activeQuizIds and initialQuestionId after Back-to-Bank and deletion", async () => {
+    const Q1: QuestionView = { ...Q_OBJ, id: "q1", stem: "Question One Stem" };
+    const Q2: QuestionView = { ...Q_OBJ, id: "q2", stem: "Question Two Stem" };
+    const Q3: QuestionView = { ...Q_OBJ, id: "q3", stem: "Question Three Stem" };
+    let bank = [Q1, Q2, Q3];
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") return bank;
+      if (cmd === "question_get") {
+        const { questionId } = args as { questionId: string };
+        const found = bank.find((q) => q.id === questionId);
+        if (!found) throw new Error(`Question not found: ${questionId}`);
+        return found;
+      }
+      if (cmd === "question_delete") {
+        const { questionId } = args as { questionId: string };
+        bank = bank.filter((q) => q.id !== questionId);
+        return undefined;
+      }
+      if (cmd === "attempts_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(
+      <PracticePanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={[MATERIAL]}
+      />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+
+    // Solve q2 -> back to bank -> delete q2 -> click practice-mode-quiz
+    fireEvent.click(await screen.findByTestId("question-solve-q2"));
+    expect(await screen.findByTestId("quiz-question-q2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回题库" }));
+    const q2Card = await screen.findByTestId("question-card-q2");
+    fireEvent.click(within(q2Card).getByLabelText("删除"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("question-card-q2")).not.toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByTestId("practice-mode-quiz"));
+    expect(await screen.findByTestId("quiz-question-q1")).toBeInTheDocument();
+    expect(screen.queryByText(/Question not found/i)).not.toBeInTheDocument();
+
+    // Return to bank and delete remaining questions -> practice-mode-quiz must disable
+    fireEvent.click(screen.getByRole("button", { name: "返回题库" }));
+    fireEvent.click(within(await screen.findByTestId("question-card-q1")).getByLabelText("删除"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("question-card-q1")).not.toBeInTheDocument(),
+    );
+    fireEvent.click(within(await screen.findByTestId("question-card-q3")).getByLabelText("删除"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("question-card-q3")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("practice-mode-quiz")).toBeDisabled();
+  });
+
+  it("keeps current question on questionIds reference update without snapping back to initialQuestionId", async () => {
+    const Q1: QuestionView = { ...Q_OBJ, id: "q1", stem: "Question One Stem" };
+    const Q2: QuestionView = { ...Q_OBJ, id: "q2", stem: "Question Two Stem" };
+    const Q3: QuestionView = { ...Q_OBJ, id: "q3", stem: "Question Three Stem" };
+    const Q4: QuestionView = { ...Q_OBJ, id: "q4", stem: "Question Four Stem" };
+    const all = [Q1, Q2, Q3, Q4];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "question_get") {
+        const { questionId } = args as { questionId: string };
+        return all.find((q) => q.id === questionId) ?? null;
+      }
+      if (cmd === "attempts_list") return [];
+      return undefined;
+    });
+
+    const kpById = new Map(KPS.map((kp) => [kp.id, kp]));
+    const qc = createTestQueryClient();
+    const { rerender } = render(
+      <QuizRunner
+        questionIds={["q1", "q2", "q3", "q4"]}
+        initialQuestionId="q2"
+        kpById={kpById}
+        onBackToBank={() => {}}
+      />,
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={qc}>
+            <MemoryRouter>{children}</MemoryRouter>
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    expect(await screen.findByTestId("quiz-question-q2")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "下一题" }));
+    expect(await screen.findByTestId("quiz-question-q3")).toBeInTheDocument();
+
+    // Rerender with a new questionIds reference dropping q4 -> must stay on q3
+    rerender(
+      <QuizRunner
+        questionIds={["q1", "q2", "q3"]}
+        initialQuestionId="q2"
+        kpById={kpById}
+        onBackToBank={() => {}}
+      />,
+    );
+
+    expect(await screen.findByTestId("quiz-question-q3")).toBeInTheDocument();
+    expect(screen.queryByTestId("quiz-question-q2")).not.toBeInTheDocument();
+    expect(screen.getByText("第 3 / 3 题")).toBeInTheDocument();
+
+    // Shrink again dropping q3 -> must clamp cleanly to q1
+    rerender(
+      <QuizRunner
+        questionIds={["q1", "q2"]}
+        initialQuestionId="q2"
+        kpById={kpById}
+        onBackToBank={() => {}}
+      />,
+    );
+
+    expect(await screen.findByTestId("quiz-question-q1")).toBeInTheDocument();
+    expect(screen.getByText("第 1 / 2 题")).toBeInTheDocument();
+  });
+
+  it("renders KaTeX formulas in choice options without duplicate A. A. prefixes and passes subjectProfile", async () => {
+    const mathQ: QuestionView = {
+      ...Q_OBJ,
+      id: "q-math-opt",
+      kind: "single_choice",
+      stem: "基2 FFT要求点数 $N$ 满足什么条件？",
+      options: ["A. $N$ 为任意正整数", "B. $N$ 为2的整数次幂"],
+      answerKey: "B",
+      explanation: "因为 $N=2^M$。",
+    };
+    const genReqs: PracticeGenerateRequest[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") return [mathQ];
+      if (cmd === "question_get") return mathQ;
+      if (cmd === "attempts_list") return [];
+      if (cmd === "practice_generate") {
+        genReqs.push((args as { req: PracticeGenerateRequest }).req);
+        return makeTask("t-subj");
+      }
+      return undefined;
+    });
+
+    const { container } = renderWithProviders(
+      <PracticePanel scopeKind="course" scopeId="c1" courseId="c1" materials={[MATERIAL]} />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+
+    fireEvent.change(await screen.findByTestId("practice-subject-profile-select"), {
+      target: { value: "humanities" },
+    });
+    fireEvent.click(screen.getByTestId("practice-generate-btn"));
+    await waitFor(() => expect(genReqs).toHaveLength(1));
+    expect(genReqs[0].subjectProfile).toBe("humanities");
+
+    fireEvent.click(await screen.findByTestId("question-solve-q-math-opt"));
+    const qCard = await screen.findByTestId("quiz-question-q-math-opt");
+    expect(qCard.textContent).not.toContain("A. A.");
+    expect(qCard.textContent).not.toContain("$N$");
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(3);
+  });
+});

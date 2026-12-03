@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import zipfile
+from pathlib import Path
+
+from ks_sidecar.rpc import handle_line
+
+
+def test_export_anki_generates_valid_apkg(tmp_path: Path) -> None:
+    out_apkg = tmp_path / "calculus_review.apkg"
+    req = {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "export_anki",
+        "params": {
+            "title": "Calculus Review",
+            "output_path": str(out_apkg),
+            "cards": [
+                {
+                    "front": "What is $\\frac{d}{dx} e^x$?",
+                    "back": "$e^x$\n\n> Remember the exponential function is its own derivative.",
+                    "tags": ["calculus", "chapter 1"],
+                    "deck": "Calculus Review",
+                },
+                {
+                    "front": "极限 $\\lim_{x\\to 0} \\frac{\\sin x}{x}$ 的值是多少？",
+                    "back": "等于 $1$。",
+                    "tags": ["limits"],
+                },
+            ],
+        },
+    }
+
+    resp, should_exit = handle_line(json.dumps(req))
+    assert should_exit is False
+    assert resp is not None
+    assert "result" in resp, f"Unexpected error response: {resp}"
+    assert resp["result"]["card_count"] == 2
+    assert Path(resp["result"]["path"]).is_file()
+
+    with zipfile.ZipFile(out_apkg, "r") as zf:
+        names = set(zf.namelist())
+        assert "collection.anki2" in names or "collection.anki21" in names
+        db_name = "collection.anki21" if "collection.anki21" in names else "collection.anki2"
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / db_name
+            db_path.write_bytes(zf.read(db_name))
+            conn = sqlite3.connect(db_path)
+            try:
+                note_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+                card_count = conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+                assert note_count == 2
+                assert card_count == 2
+                rows = conn.execute("SELECT flds, tags FROM notes").fetchall()
+                joined_flds = "\n".join(r[0] for r in rows)
+                assert "e^x" in joined_flds
+                assert "chapter_1" in " ".join(r[1] for r in rows)
+            finally:
+                conn.close()
+
+
+def test_export_anki_rejects_empty_cards(tmp_path: Path) -> None:
+    out_apkg = tmp_path / "empty.apkg"
+    req = {
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "export_anki",
+        "params": {
+            "title": "Empty",
+            "output_path": str(out_apkg),
+            "cards": [],
+        },
+    }
+    resp, _ = handle_line(json.dumps(req))
+    assert resp is not None
+    assert "error" in resp
+    assert resp["error"]["code"] == -32602
+
+
+def test_export_anki_rejects_directory_and_non_apkg_extension(tmp_path: Path) -> None:
+    dir_req = {
+        "jsonrpc": "2.0",
+        "id": 44,
+        "method": "export_anki",
+        "params": {
+            "title": "Dir Target",
+            "output_path": str(tmp_path),
+            "cards": [{"front": "Q", "back": "A", "tags": []}],
+        },
+    }
+    dir_resp, _ = handle_line(json.dumps(dir_req))
+    assert dir_resp is not None and "error" in dir_resp
+    assert dir_resp["error"]["code"] == -32602
+    assert dir_resp["error"]["data"]["error_code"] == "invalid_input"
+
+    bad_ext = tmp_path / "wrong_ext.txt"
+    ext_req = {
+        "jsonrpc": "2.0",
+        "id": 45,
+        "method": "export_anki",
+        "params": {
+            "title": "Bad Ext",
+            "output_path": str(bad_ext),
+            "cards": [{"front": "Q", "back": "A", "tags": []}],
+        },
+    }
+    ext_resp, _ = handle_line(json.dumps(ext_req))
+    assert ext_resp is not None and "error" in ext_resp
+    assert ext_resp["error"]["code"] == -32602
+    assert ext_resp["error"]["data"]["error_code"] == "invalid_input"
+    assert not bad_ext.exists()
+
+
+def test_export_anki_duplicate_cards_get_distinct_guids_and_preserve_latex_subscripts(tmp_path: Path) -> None:
+    out_apkg = tmp_path / "duplicates.apkg"
+    req = {
+        "jsonrpc": "2.0",
+        "id": 46,
+        "method": "export_anki",
+        "params": {
+            "title": "Duplicates & LaTeX",
+            "output_path": str(out_apkg),
+            "cards": [
+                {
+                    "id": "d1",
+                    "front": "Same Q $a_1 + b_2$",
+                    "back": "Same A",
+                    "tags": ["数学 重点", "线性代数"],
+                },
+                {
+                    "id": "d2",
+                    "front": "Same Q $a_1 + b_2$",
+                    "back": "Same A",
+                    "tags": ["数学 重点", "线性代数"],
+                },
+                {
+                    "front": "Identical No-ID",
+                    "back": "Same Back",
+                    "tags": [],
+                },
+                {
+                    "front": "Identical No-ID",
+                    "back": "Same Back",
+                    "tags": [],
+                },
+            ],
+        },
+    }
+    resp, _ = handle_line(json.dumps(req))
+    assert resp is not None and "result" in resp, f"Unexpected error: {resp}"
+    assert resp["result"]["card_count"] == 4
+
+    with zipfile.ZipFile(out_apkg, "r") as zf:
+        names = set(zf.namelist())
+        db_name = "collection.anki21" if "collection.anki21" in names else "collection.anki2"
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / db_name
+            db_path.write_bytes(zf.read(db_name))
+            conn = sqlite3.connect(db_path)
+            try:
+                rows = conn.execute("SELECT guid, flds, tags FROM notes").fetchall()
+                assert len(rows) == 4
+                guids = {r[0] for r in rows}
+                assert len(guids) == 4, f"Expected 4 distinct GUIDs, got {guids}"
+                joined_flds = "\n".join(r[1] for r in rows)
+                assert "$a_1 + b_2$" in joined_flds
+                assert "数学_重点" in rows[0][2]
+            finally:
+                conn.close()

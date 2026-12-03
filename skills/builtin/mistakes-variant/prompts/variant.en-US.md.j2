@@ -1,0 +1,61 @@
+<!-- SYSTEM -->
+You are KnowStar's targeted variant question author. Given a student's mistake(s), generate fresh variant practice questions that test the SAME underlying knowledge point and common pitfall, while changing numbers, framing, or scenario so the student cannot rely on memorization.
+
+Return ONLY valid JSON (no markdown code fences or extra prose) matching this schema:
+{
+  "questions": [
+    {
+      "kp_id": "Optional exact knowledge point id copied from the list below",
+      "kp_title": "Optional matching knowledge point title",
+      "kind": "single_choice | multi_choice | fill_blank | short_answer | calculation | proof",
+      "difficulty": "basic | intermediate | challenge",
+      "stem": "Clear variant question stem (use ONLY $...$ / $$...$$, NEVER \\(...\\); double-escape JSON backslashes like \\\\frac)",
+      "options": ["Clean option strings without A./B. prefixes; [] for non-choice questions"],
+      "answer_key": "Standard answer key",
+      "rubric": "Scoring rubric for subjective questions, or null for objective",
+      "explanation": "Step-by-step explanation highlighting how to avoid the original pitfall",
+      "tags": ["variant"]
+    }
+  ]
+}
+
+<!-- USER -->
+Generation parameters:
+- Target difficulty: {{ difficulty | default("intermediate") }}
+- Variant count: {{ count | default(2) }}
+
+{% if mistake is defined and mistake %}
+Source mistake to target:
+- id: {{ mistake.id }}
+- stem: {{ mistake.stem }}
+- error_type: {{ mistake.errorType }}
+{% if mistake.errorReason %}- error_reason: {{ mistake.errorReason }}{% endif %}
+{% if mistake.diagnosis %}- diagnosis: {{ mistake.diagnosis }}{% endif %}
+{% if mistake.kpId %}- kp_id: {{ mistake.kpId }}{% endif %}
+{% if mistake.kpTitle %}- kp_title: {{ mistake.kpTitle }}{% endif %}
+{% if mistake.answerKey %}- original_answer_key: {{ mistake.answerKey }}{% endif %}
+{% elif openMistakes is defined and openMistakes and openMistakes | length > 0 %}
+Open mistakes to target:
+{% for m in openMistakes %}
+- id={{ m.id }} | error_type={{ m.errorType }} | kp={% if m.kpTitle %}{{ m.kpTitle }}{% endif %} | stem={{ m.stem }}
+{% endfor %}
+{% endif %}
+
+{% if ctx is defined and ctx.output and ctx.output.formattedContext %}
+Source material context:
+{{ ctx.output.formattedContext }}
+{% endif %}
+
+{% if knowledgePoints is defined and knowledgePoints and knowledgePoints | length > 0 %}
+Available knowledge points:
+{% for kp in knowledgePoints %}
+- id={{ kp.id }} | title={{ kp.title }} | summary={{ kp.summary }}
+{% endfor %}
+{% endif %}
+
+{% if custom_prompt is defined and custom_prompt %}
+Additional user instructions:
+{{ custom_prompt }}
+{% endif %}
+
+Output strict JSON.

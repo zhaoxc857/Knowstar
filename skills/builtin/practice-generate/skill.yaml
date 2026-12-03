@@ -1,0 +1,52 @@
+id: ks.practice.generate
+version: "1.0.0"
+name:
+  zh-CN: 分层练习题生成
+  en-US: Tiered Practice Question Generator
+description:
+  zh-CN: 按基础、进阶、挑战三档难度与多种题型生成绑定知识点的课后练习题。
+  en-US: Generate practice questions across basic, intermediate, and challenge tiers and multiple question formats linked to knowledge points.
+stage: practice
+scope:
+  - section
+  - material
+  - course
+  - plan
+params:
+  detail:
+    type: enum
+    values:
+      - basic
+      - intermediate
+      - challenge
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 48
+      include_neighbors: true
+  - id: generate
+    use: llm
+    role: main
+    prompt: "prompts/generate.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: questions_v1
+  - id: validate_qs
+    use: validate
+    with:
+      from: "{{ generate.output }}"
+      schema: questions_v1
+output:
+  type: questions
+  from: "{{ validate_qs.output }}"

@@ -1,0 +1,210 @@
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { save } from "@tauri-apps/plugin-dialog";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReviewPanel } from "@/features/review/ReviewPanel";
+import type { KnowledgeGraph, Material, ReviewCardView } from "@/lib/ipc";
+import { renderWithProviders } from "@/test/testUtils";
+
+const MATERIALS: Material[] = [
+  {
+    id: "m1",
+    courseId: "c1",
+    kind: "pdf",
+    title: "Calculus.pdf",
+    filePath: "/docs/calc.pdf",
+    sha256: "h1",
+    pageCount: 10,
+    parseStatus: "ready",
+    lang: "en",
+    visionUsed: false,
+    visionSkippedReason: null,
+    warnings: [],
+    createdAt: 1000,
+    updatedAt: 1000,
+  },
+];
+
+const CARD_1: ReviewCardView = {
+  id: "rc1",
+  courseId: "c1",
+  flashcardId: "fc1",
+  kpId: "kp1",
+  kpTitle: "Limits",
+  front: "What is $\\lim_{x\\to 0} \\frac{\\sin x}{x}$?",
+  back: "$1$",
+  tags: ["limits"],
+  state: "new",
+  reps: 0,
+  lapses: 0,
+  stability: 0,
+  difficulty: 0,
+  dueAt: 1000,
+  lastReviewAt: null,
+  nextIntervalsDays: { 1: 0.01, 2: 0.5, 3: 3, 4: 7 },
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const GRAPH: KnowledgeGraph = {
+  courseId: "c1",
+  nodes: [
+    {
+      id: "kp1",
+      title: "Limits",
+      summary: "Trigonometric limits",
+      difficulty: 2,
+      importance: 5,
+      masteryScore: 0.85,
+      tier: "mastered",
+      attemptCount: 4,
+      accuracy: 1.0,
+      openMistakeCount: 0,
+      dueCardCount: 1,
+      chunkIds: ["ch1"],
+    },
+    {
+      id: "kp2",
+      title: "Derivatives",
+      summary: "Chain rule",
+      difficulty: 3,
+      importance: 5,
+      masteryScore: 0.3,
+      tier: "weak",
+      attemptCount: 2,
+      accuracy: 0.5,
+      openMistakeCount: 1,
+      dueCardCount: 0,
+      chunkIds: ["ch2"],
+    },
+  ],
+  edges: [{ fromId: "kp1", toId: "kp2", strength: 0.9 }],
+};
+
+describe("ReviewPanel & KnowledgeGraphView", () => {
+  afterEach(() => {
+    clearMocks();
+    vi.restoreAllMocks();
+  });
+
+  it("reviews FSRS flashcards, exports Anki, renders mastery knowledge graph, exports mindmap, and views cram sheet", async () => {
+    let dueCards: ReviewCardView[] = [CARD_1];
+    const cmds: string[] = [];
+
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\export.out");
+
+    mockIPC((cmd, args) => {
+      cmds.push(cmd);
+      if (cmd === "review_due_cards") return dueCards;
+      if (cmd === "flashcards_list") {
+        return [{ id: "fc1", courseId: "c1", front: CARD_1.front, back: CARD_1.back, tags: ["limits"], createdAt: 1000, updatedAt: 1000 }];
+      }
+      if (cmd === "review_submit_rating") {
+        const { cardId, rating } = args as { cardId: string; rating: 1 | 2 | 3 | 4 };
+        dueCards = dueCards.filter((c) => c.id !== cardId);
+        return {
+          card: { ...CARD_1, reps: 1, state: "review" },
+          logId: "log1",
+          rating,
+          elapsedDays: 0,
+          scheduledDays: 3,
+          nextDueAt: 99999999,
+          stateBefore: "new",
+          stateAfter: "review",
+        };
+      }
+      if (cmd === "export_anki") {
+        return {
+          outputPath: "C:\\tmp\\export.out",
+          format: "apkg",
+          cardCount: 1,
+          bytesWritten: 1024,
+        };
+      }
+      if (cmd === "knowledge_graph_get") return GRAPH;
+      if (cmd === "export_mindmap") {
+        return {
+          outputPath: "C:\\tmp\\export.out",
+          format: "markmap_html",
+          nodeCount: 3,
+          bytesWritten: 2048,
+        };
+      }
+      if (cmd === "artifacts_list") {
+        return [
+          {
+            id: "art_cram",
+            courseId: "c1",
+            skillId: "ks.review.cram-sheet",
+            stage: "review",
+            outputType: "document",
+            title: "Finals Cram Sheet",
+            outLang: "en-US",
+            detailTier: "standard",
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "artifact_get") {
+        return {
+          summary: {
+            id: "art_cram",
+            courseId: "c1",
+            skillId: "ks.review.cram-sheet",
+            stage: "review",
+            outputType: "document",
+            title: "Finals Cram Sheet",
+            outLang: "en-US",
+            detailTier: "standard",
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+          contentMd: "# Cram Sheet\n\nKey limit: $\\lim_{x\\to 0} \\frac{\\sin x}{x} = 1$.",
+          sections: [],
+          citations: {},
+        };
+      }
+      return undefined;
+    });
+
+    const onOpenPractice = vi.fn();
+    renderWithProviders(
+      <ReviewPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+        onOpenPractice={onOpenPractice}
+      />,
+    );
+
+    // 1. Flashcard review & FSRS rating
+    await screen.findByTestId("review-card-rc1");
+    fireEvent.click(screen.getByTestId("review-show-answer-btn"));
+    await screen.findByTestId("review-card-back");
+    fireEvent.click(screen.getByTestId("review-rate-3"));
+    await waitFor(() => expect(cmds).toContain("review_submit_rating"));
+
+    // 2. Anki Export
+    fireEvent.click(screen.getByTestId("review-export-anki-btn"));
+    await screen.findByTestId("review-anki-export-success");
+
+    // 3. Knowledge Graph & Mindmap Export
+    fireEvent.click(screen.getByTestId("review-subtab-graph"));
+    const weakNode = await screen.findByTestId("kg-node-kp2");
+    expect(weakNode.getAttribute("data-tier")).toBe("weak");
+    fireEvent.click(weakNode);
+    await screen.findByTestId("kg-node-detail");
+    fireEvent.click(screen.getByTestId("kg-practice-kp-btn"));
+    expect(onOpenPractice).toHaveBeenCalledWith({ kpId: "kp2" });
+
+    fireEvent.click(screen.getByTestId("kg-mindmap-export-btn"));
+    await screen.findByTestId("kg-mindmap-export-success");
+
+    // 4. Cram Sheet view
+    fireEvent.click(screen.getByTestId("review-subtab-cram"));
+    await screen.findByTestId("review-cram-section");
+    await waitFor(() => expect(cmds).toContain("artifact_get"));
+  });
+});

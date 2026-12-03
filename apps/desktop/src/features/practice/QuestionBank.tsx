@@ -1,0 +1,203 @@
+import { FileQuestion, Play, Trash2 } from "lucide-react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
+import { DocRenderer } from "@/components/DocRenderer";
+import { EmptyState } from "@/components/common";
+import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/form";
+import {
+  api,
+  type KnowledgePointView,
+  type QuestionDifficulty,
+  type QuestionKind,
+  type QuestionSource,
+  type QuestionView,
+} from "@/lib/ipc";
+
+export interface QuestionBankProps {
+  questions: QuestionView[];
+  isLoading: boolean;
+  kpById: Map<string, KnowledgePointView>;
+  knowledgePoints: KnowledgePointView[];
+  difficultyFilter: QuestionDifficulty | "";
+  onDifficultyFilterChange: (val: QuestionDifficulty | "") => void;
+  kindFilter: QuestionKind | "";
+  onKindFilterChange: (val: QuestionKind | "") => void;
+  sourceFilter: QuestionSource | "";
+  onSourceFilterChange: (val: QuestionSource | "") => void;
+  kpFilter: string;
+  onKpFilterChange: (val: string) => void;
+  onStartQuiz: (questionIds: string[]) => void;
+  onSolveOne: (questionId: string) => void;
+}
+
+export function QuestionBank({
+  questions,
+  isLoading,
+  kpById,
+  knowledgePoints,
+  difficultyFilter,
+  onDifficultyFilterChange,
+  kindFilter,
+  onKindFilterChange,
+  sourceFilter,
+  onSourceFilterChange,
+  kpFilter,
+  onKpFilterChange,
+  onStartQuiz,
+  onSolveOne,
+}: QuestionBankProps) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => api.questionDelete(id),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["questions"] });
+    },
+  });
+
+  return (
+    <div className="space-y-4" data-testid="practice-question-bank">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label={t("practice.bank.filterDifficulty")}
+            value={difficultyFilter}
+            onChange={(e) => onDifficultyFilterChange(e.target.value as QuestionDifficulty | "")}
+            className="h-8 w-36 text-xs"
+          >
+            <option value="">{t("practice.bank.filterDifficulty")}</option>
+            <option value="basic">{t("practice.generate.difficulties.basic")}</option>
+            <option value="intermediate">{t("practice.generate.difficulties.intermediate")}</option>
+            <option value="challenge">{t("practice.generate.difficulties.challenge")}</option>
+          </Select>
+
+          <Select
+            aria-label={t("practice.bank.filterKind")}
+            value={kindFilter}
+            onChange={(e) => onKindFilterChange(e.target.value as QuestionKind | "")}
+            className="h-8 w-36 text-xs"
+          >
+            <option value="">{t("practice.bank.filterKind")}</option>
+            <option value="single_choice">{t("practice.kinds.single_choice")}</option>
+            <option value="multi_choice">{t("practice.kinds.multi_choice")}</option>
+            <option value="fill_blank">{t("practice.kinds.fill_blank")}</option>
+            <option value="short_answer">{t("practice.kinds.short_answer")}</option>
+            <option value="calculation">{t("practice.kinds.calculation")}</option>
+            <option value="proof">{t("practice.kinds.proof")}</option>
+            <option value="mcq">{t("practice.kinds.mcq")}</option>
+            <option value="tf">{t("practice.kinds.tf")}</option>
+          </Select>
+
+          <Select
+            aria-label={t("practice.bank.filterSource")}
+            value={sourceFilter}
+            onChange={(e) => onSourceFilterChange(e.target.value as QuestionSource | "")}
+            className="h-8 w-36 text-xs"
+          >
+            <option value="">{t("practice.bank.filterSource")}</option>
+            <option value="ai">{t("practice.bank.sources.ai")}</option>
+            <option value="diagnostic">{t("practice.bank.sources.diagnostic")}</option>
+            <option value="exam_import">{t("practice.bank.sources.exam_import")}</option>
+            <option value="variant">{t("practice.bank.sources.variant")}</option>
+            <option value="manual">{t("practice.bank.sources.manual")}</option>
+          </Select>
+
+          {knowledgePoints.length > 0 && (
+            <Select
+              aria-label={t("practice.bank.filterKp")}
+              value={kpFilter}
+              onChange={(e) => onKpFilterChange(e.target.value)}
+              className="h-8 max-w-xs text-xs"
+            >
+              <option value="">{t("practice.bank.filterKp")}</option>
+              {knowledgePoints.map((kp) => (
+                <option key={kp.id} value={kp.id}>
+                  {kp.title}
+                </option>
+              ))}
+            </Select>
+          )}
+        </div>
+
+        <Button
+          type="button"
+          size="sm"
+          data-testid="practice-start-quiz-btn"
+          disabled={questions.length === 0}
+          onClick={() => onStartQuiz(questions.map((q) => q.id))}
+        >
+          <Play className="size-3.5" />
+          {t("practice.bank.startQuiz", { count: questions.length })}
+        </Button>
+      </div>
+
+      {isLoading ? (
+        <div className="py-8 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
+      ) : questions.length === 0 ? (
+        <EmptyState
+          icon={FileQuestion}
+          title={t("practice.bank.empty")}
+          description={t("practice.bank.emptyDesc")}
+        />
+      ) : (
+        <div className="space-y-3">
+          {questions.map((q) => (
+            <Card key={q.id} data-testid={`question-card-${q.id}`}>
+              <CardHeader className="pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge>{t(`practice.kinds.${q.kind}`)}</Badge>
+                    <Badge className="bg-muted">
+                      {t(`practice.generate.difficulties.${q.difficulty}`)}
+                    </Badge>
+                    <Badge className="bg-muted">{t(`practice.bank.sources.${q.source}`)}</Badge>
+                    {q.kpIds.map((kid) => {
+                      const kp = kpById.get(kid);
+                      return kp ? (
+                        <Badge key={kid} className="border-primary/30 bg-primary/10 text-primary">
+                          {kp.title}
+                        </Badge>
+                      ) : null;
+                    })}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid={`question-solve-${q.id}`}
+                      onClick={() => onSolveOne(q.id)}
+                    >
+                      <Play className="size-3.5" />
+                      {t("practice.bank.solve")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label={t("common.delete")}
+                      disabled={deleteMutation.isPending}
+                      onClick={() => {
+                        if (window.confirm(t("practice.bank.deleteConfirm"))) {
+                          deleteMutation.mutate(q.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="size-4 text-destructive" />
+                    </Button>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <DocRenderer content={q.stem} autoResolveCitations={false} />
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,21 @@
+# 前置知识检查与补救报告
+
+{% if analyze.output.summary %}
+> [!NOTE]
+> {{ analyze.output.summary }}
+{% endif %}
+
+{% set items = analyze.output.prerequisites or analyze.output.items or analyze.output.gaps or [] %}
+{% if items | length == 0 %}
+当前范围未发现缺失的前置知识依赖，可直接进入正式学习。
+{% else %}
+## 前置知识清单
+
+{% for item in items %}
+### {{ loop.index }}. {{ item.topic or item.kpTitle or item.title or "前置概念" }}
+- **状态**：`{{ item.status or "untested" }}`
+{% if item.reason %}- **说明与补救建议**：{{ item.reason }}{% endif %}
+{% if item.chunk_id %}- **参考出处**：[[cite:{{ item.chunk_id }}|原文位置]]{% endif %}
+
+{% endfor %}
+{% endif %}

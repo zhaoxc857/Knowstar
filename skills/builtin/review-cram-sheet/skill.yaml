@@ -1,0 +1,43 @@
+id: ks.review.cram-sheet
+version: "1.0.0"
+name:
+  zh-CN: 考前速记一页纸
+  en-US: Exam Cram Sheet
+description:
+  zh-CN: 结合掌握度薄弱点与高频错题提炼高密度核心公式、概念对比、易错清单与原文引用。
+  en-US: Synthesize high-yield formulas, concept comparisons, common pitfalls, and source citations prioritized by mastery gaps and open mistakes.
+stage: review
+scope:
+  - course
+  - material
+  - plan
+  - section
+params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 40
+      include_neighbors: true
+  - id: draft
+    use: llm
+    role: main
+    prompt: "prompts/cram.{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ draft.output }}"

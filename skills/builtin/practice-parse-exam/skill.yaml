@@ -1,0 +1,41 @@
+id: ks.practice.parse-exam
+version: "1.0.0"
+name:
+  zh-CN: 真题卷解析入库
+  en-US: Exam Paper Parser
+description:
+  zh-CN: 从已导入的往年真题或试卷资料中解析题目、选项、参考答案与评分标准并入库练习题库。
+  en-US: Parse imported exam papers or worksheets into structured questions, options, answer keys, and rubrics.
+stage: practice
+scope:
+  - material
+  - course
+  - plan
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 80
+      include_neighbors: false
+  - id: parse
+    use: llm
+    role: main
+    prompt: "prompts/parse.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: questions_v1
+  - id: validate_exam
+    use: validate
+    with:
+      from: "{{ parse.output }}"
+      schema: questions_v1
+output:
+  type: questions
+  from: "{{ validate_exam.output }}"

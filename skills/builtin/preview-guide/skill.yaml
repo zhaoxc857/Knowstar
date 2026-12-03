@@ -1,0 +1,36 @@
+id: ks.preview.guide
+version: "1.0.0"
+name:
+  zh-CN: 预习导读
+  en-US: Preview Study Guide
+description:
+  zh-CN: 在正式学习前生成章节导读、核心问题与前置知识串联，附原文页码引用。
+  en-US: Generate a structured preview study guide with key questions, roadmap, and source citations before deep study.
+stage: preview
+scope:
+  - section
+  - material
+  - course
+  - plan
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 40
+      include_neighbors: true
+  - id: guide
+    use: llm
+    role: main
+    prompt: "prompts/guide.{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ guide.output }}"

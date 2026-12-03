@@ -1,0 +1,2100 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::db::now_millis;
+use crate::error::{AppError, AppResult};
+use crate::export::{ExportFormat, ExportResult, docx, markdown, pdf};
+use crate::learning::practice::{QuestionView, question_get};
+use crate::llm::vision_bridge::analyze_mistake_image;
+use crate::settings::get_settings;
+use crate::sidecar::{OcrImageInput, OcrParams};
+use crate::state::AppState;
+use crate::tasks::chunks_resolve;
+use crate::tasks::runner::start_skill_task_bg_with_params;
+use crate::tasks::types::{RunSkillRequest, TaskEmitter, TaskView};
+
+pub const VALID_MISTAKE_ERROR_TYPES: [&str; 5] = [
+    "concept_unclear",
+    "misread_question",
+    "calculation_error",
+    "method_unknown",
+    "knowledge_gap",
+];
+
+pub fn normalize_error_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "concept_unclear" | "concept" => Some("concept_unclear"),
+        "misread_question" | "misread" | "careless" => Some("misread_question"),
+        "calculation_error" | "calculation" => Some("calculation_error"),
+        "method_unknown" | "method_missing" | "reasoning" => Some("method_unknown"),
+        "knowledge_gap" | "other" => Some("knowledge_gap"),
+        _ => None,
+    }
+}
+
+pub fn normalize_mistake_status(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "open" => Some("open"),
+        "reviewed" => Some("reviewed"),
+        "resolved" => Some("resolved"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MistakeView {
+    pub id: String,
+    pub course_id: String,
+    pub question_id: Option<String>,
+    pub attempt_id: Option<String>,
+    pub kp_id: Option<String>,
+    pub kp_ids: Vec<String>,
+    pub kp_title: Option<String>,
+    pub status: String,
+    pub error_type: String,
+    pub error_reason: Option<String>,
+    pub diagnosis: Option<String>,
+    pub source_image_path: Option<String>,
+    pub stem: String,
+    pub notes: Option<String>,
+    pub answer_key: Option<String>,
+    pub explanation: Option<String>,
+    pub variant_question_ids: Vec<String>,
+    pub variant_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MistakeCreateFromImageRequest {
+    pub course_id: String,
+    pub image_path: String,
+    #[serde(default)]
+    pub kp_id: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MistakeCreateFromImageResult {
+    pub mistake: MistakeView,
+    pub ocr_text: String,
+    pub vision_used: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MistakeUpdateStatusRequest {
+    pub mistake_id: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub error_type: Option<String>,
+    #[serde(default)]
+    pub error_reason: Option<String>,
+    #[serde(default)]
+    pub diagnosis: Option<String>,
+    #[serde(default)]
+    pub kp_id: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MistakeExportRequest {
+    #[serde(default)]
+    pub course_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub error_type: Option<String>,
+    #[serde(default)]
+    pub mistake_ids: Option<Vec<String>>,
+    pub format: ExportFormat,
+    pub output_path: String,
+    #[serde(default = "default_true_bool")]
+    pub include_citations: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MistakeListFilter {
+    pub course_id: Option<String>,
+    pub material_id: Option<String>,
+    pub plan_id: Option<String>,
+    pub kp_id: Option<String>,
+    pub status: Option<String>,
+    pub error_type: Option<String>,
+}
+
+fn load_variant_question_ids(
+    conn: &Connection,
+    mistake_ids: &[String],
+) -> AppResult<HashMap<String, Vec<String>>> {
+    if mistake_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; mistake_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT mv.mistake_id, mv.question_id
+         FROM mistake_variant mv
+         JOIN question q ON q.id = mv.question_id
+         LEFT JOIN material qm ON qm.id = q.material_id
+         WHERE mv.mistake_id IN ({placeholders})
+           AND q.deleted_at IS NULL
+           AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
+         ORDER BY mv.created_at DESC, q.created_at DESC"
+    );
+    let bind: Vec<SqlValue> = mistake_ids.iter().cloned().map(SqlValue::Text).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for row in rows {
+        let (mid, qid) = row?;
+        out.entry(mid).or_default().push(qid);
+    }
+    Ok(out)
+}
+
+struct RawMistakeRow {
+    id: String,
+    course_id: String,
+    question_id: Option<String>,
+    attempt_id: Option<String>,
+    kp_id: Option<String>,
+    kp_title: Option<String>,
+    status: String,
+    error_type: String,
+    error_reason: Option<String>,
+    diagnosis: Option<String>,
+    source_image_path: Option<String>,
+    stem: String,
+    notes: Option<String>,
+    answer_key: Option<String>,
+    explanation: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn load_mistake_kp_ids(
+    conn: &Connection,
+    raw: &[RawMistakeRow],
+) -> AppResult<HashMap<String, Vec<String>>> {
+    let mut question_ids: Vec<String> = Vec::new();
+    let mut seen_q = HashSet::new();
+    for r in raw {
+        if let Some(ref qid) = r.question_id
+            && seen_q.insert(qid.clone())
+        {
+            question_ids.push(qid.clone());
+        }
+    }
+
+    let mut by_question: HashMap<String, Vec<String>> = HashMap::new();
+    if !question_ids.is_empty() {
+        let placeholders = vec!["?"; question_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT qk.question_id, qk.kp_id
+             FROM question_kp qk
+             JOIN knowledge_point kp ON kp.id = qk.kp_id
+             LEFT JOIN material km ON km.id = kp.material_id
+             WHERE qk.question_id IN ({placeholders})
+               AND kp.deleted_at IS NULL
+               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+             ORDER BY qk.weight DESC, kp.created_at ASC"
+        );
+        let bind: Vec<SqlValue> = question_ids.into_iter().map(SqlValue::Text).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (qid, kid) = row?;
+            let list = by_question.entry(qid).or_default();
+            if !list.contains(&kid) {
+                list.push(kid);
+            }
+        }
+    }
+
+    let mut direct_kp_ids: Vec<String> = Vec::new();
+    let mut seen_direct = HashSet::new();
+    for r in raw {
+        if let Some(ref kid) = r.kp_id
+            && seen_direct.insert(kid.clone())
+        {
+            direct_kp_ids.push(kid.clone());
+        }
+    }
+
+    let mut active_direct_kps: HashSet<String> = HashSet::new();
+    if !direct_kp_ids.is_empty() {
+        let placeholders = vec!["?"; direct_kp_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT kp.id
+             FROM knowledge_point kp
+             LEFT JOIN material km ON km.id = kp.material_id
+             WHERE kp.id IN ({placeholders})
+               AND kp.deleted_at IS NULL
+               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
+        );
+        let bind: Vec<SqlValue> = direct_kp_ids.into_iter().map(SqlValue::Text).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            active_direct_kps.insert(row?);
+        }
+    }
+
+    let mut out = HashMap::with_capacity(raw.len());
+    for r in raw {
+        let mut kids = Vec::new();
+        if let Some(ref kid) = r.kp_id
+            && active_direct_kps.contains(kid)
+        {
+            kids.push(kid.clone());
+        }
+        if let Some(ref qid) = r.question_id
+            && let Some(q_kids) = by_question.get(qid)
+        {
+            for kid in q_kids {
+                if !kids.contains(kid) {
+                    kids.push(kid.clone());
+                }
+            }
+        }
+        out.insert(r.id.clone(), kids);
+    }
+    Ok(out)
+}
+
+fn hydrate_mistake_views(conn: &Connection, raw: Vec<RawMistakeRow>) -> AppResult<Vec<MistakeView>> {
+    let ids: Vec<String> = raw.iter().map(|r| r.id.clone()).collect();
+    let mut variants_map = load_variant_question_ids(conn, &ids)?;
+    let mut kps_map = load_mistake_kp_ids(conn, &raw)?;
+
+    let mut out = Vec::with_capacity(raw.len());
+    for row in raw {
+        let variant_question_ids = variants_map.remove(&row.id).unwrap_or_default();
+        let kp_ids = kps_map.remove(&row.id).unwrap_or_default();
+        let variant_count = variant_question_ids.len() as i64;
+        let normalized_type = normalize_error_type(&row.error_type)
+            .unwrap_or("knowledge_gap")
+            .to_string();
+        out.push(MistakeView {
+            id: row.id,
+            course_id: row.course_id,
+            question_id: row.question_id,
+            attempt_id: row.attempt_id,
+            kp_id: row.kp_id,
+            kp_ids,
+            kp_title: row.kp_title,
+            status: row.status,
+            error_type: normalized_type,
+            error_reason: row.error_reason,
+            diagnosis: row.diagnosis,
+            source_image_path: row.source_image_path,
+            stem: row.stem,
+            notes: row.notes,
+            answer_key: row.answer_key,
+            explanation: row.explanation,
+            variant_question_ids,
+            variant_count,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        });
+    }
+    Ok(out)
+}
+
+pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult<Vec<MistakeView>> {
+    let mut clauses = vec![
+        "m.deleted_at IS NULL".to_string(),
+        "c.deleted_at IS NULL".to_string(),
+        "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
+        "(q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)".to_string(),
+        "(kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))".to_string(),
+    ];
+    let mut bind: Vec<SqlValue> = Vec::new();
+    let mut idx = 1usize;
+
+    if let Some(cid) = filter
+        .course_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        clauses.push(format!("m.course_id = ?{idx}"));
+        bind.push(SqlValue::Text(cid.to_string()));
+        idx += 1;
+    }
+
+    if let Some(mid) = filter
+        .material_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        clauses.push(format!(
+            "(
+                (q.id IS NOT NULL AND q.material_id = ?{idx} AND qm.deleted_at IS NULL)
+                OR (kp.id IS NOT NULL AND kp.material_id = ?{idx} AND km.deleted_at IS NULL)
+                OR (
+                    m.question_id IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM question_kp qk_m
+                        JOIN knowledge_point kp_m ON kp_m.id = qk_m.kp_id AND kp_m.deleted_at IS NULL
+                        JOIN material m_m ON m_m.id = kp_m.material_id
+                        WHERE qk_m.question_id = m.question_id
+                          AND kp_m.material_id = ?{idx}
+                          AND m_m.deleted_at IS NULL
+                    )
+                )
+            )"
+        ));
+        bind.push(SqlValue::Text(mid.to_string()));
+        idx += 1;
+    }
+
+    if let Some(pid) = filter
+        .plan_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        clauses.push(format!(
+            "(
+                q_raw.material_id IN (
+                    SELECT pm0.material_id
+                    FROM plan_material pm0
+                    JOIN material m0 ON m0.id = pm0.material_id
+                    WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
+                )
+                OR kp_raw.material_id IN (
+                    SELECT pm0.material_id
+                    FROM plan_material pm0
+                    JOIN material m0 ON m0.id = pm0.material_id
+                    WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
+                )
+                OR (
+                    m.question_id IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM question_kp qk_p
+                        JOIN knowledge_point kp_p ON kp_p.id = qk_p.kp_id AND kp_p.deleted_at IS NULL
+                        JOIN material m_p ON m_p.id = kp_p.material_id
+                        WHERE qk_p.question_id = m.question_id
+                          AND m_p.deleted_at IS NULL
+                          AND kp_p.material_id IN (
+                              SELECT pm0.material_id
+                              FROM plan_material pm0
+                              JOIN material m0 ON m0.id = pm0.material_id
+                              WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
+                          )
+                    )
+                )
+                OR (
+                    (kp_raw.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx}))
+                    AND (q_raw.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx}))
+                    AND (
+                        m.question_id IS NULL
+                        OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx})
+                        OR NOT EXISTS (
+                            SELECT 1
+                            FROM question_kp qk_p2
+                            JOIN knowledge_point kp_p2 ON kp_p2.id = qk_p2.kp_id AND kp_p2.deleted_at IS NULL
+                            LEFT JOIN material m_p2 ON m_p2.id = kp_p2.material_id
+                            WHERE qk_p2.question_id = m.question_id
+                              AND kp_p2.material_id IS NOT NULL
+                              AND (m_p2.id IS NULL OR m_p2.deleted_at IS NULL)
+                        )
+                    )
+                    AND (
+                        m.course_id = (SELECT course_id FROM study_plan WHERE id = ?{idx} AND deleted_at IS NULL)
+                        OR m.course_id IN (
+                            SELECT DISTINCT m2.course_id
+                            FROM plan_material pm2
+                            JOIN material m2 ON m2.id = pm2.material_id
+                            WHERE pm2.plan_id = ?{idx} AND m2.deleted_at IS NULL
+                        )
+                    )
+                )
+            )"
+        ));
+        bind.push(SqlValue::Text(pid.to_string()));
+        idx += 1;
+    }
+
+    if let Some(kid) = filter
+        .kp_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        clauses.push(format!(
+            "(
+                (kp.id IS NOT NULL AND m.kp_id = ?{idx})
+                OR (
+                    m.question_id IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1
+                        FROM question_kp qk_f
+                        JOIN knowledge_point kp_f ON kp_f.id = qk_f.kp_id AND kp_f.deleted_at IS NULL
+                        LEFT JOIN material km_f ON km_f.id = kp_f.material_id
+                        WHERE qk_f.question_id = m.question_id
+                          AND qk_f.kp_id = ?{idx}
+                          AND (kp_f.material_id IS NULL OR km_f.deleted_at IS NULL)
+                    )
+                )
+            )"
+        ));
+        bind.push(SqlValue::Text(kid.to_string()));
+        idx += 1;
+    }
+
+    if let Some(st) = filter
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_mistake_status(st)
+            .ok_or_else(|| AppError::invalid_input(format!("Invalid mistake status: {st}")))?;
+        clauses.push(format!("m.status = ?{idx}"));
+        bind.push(SqlValue::Text(norm.to_string()));
+        idx += 1;
+    }
+
+    if let Some(et) = filter
+        .error_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let norm = normalize_error_type(et)
+            .ok_or_else(|| AppError::invalid_input(format!("Invalid errorType: {et}")))?;
+        clauses.push(format!("m.error_type = ?{idx}"));
+        bind.push(SqlValue::Text(norm.to_string()));
+    }
+
+    let sql = format!(
+        "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
+                m.status, m.error_type, m.error_reason, m.diagnosis,
+                m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
+                m.created_at, m.updated_at
+         FROM mistake m
+         JOIN course c ON c.id = m.course_id
+         LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
+         LEFT JOIN knowledge_point kp_raw ON kp_raw.id = m.kp_id
+         LEFT JOIN material km ON km.id = kp_raw.material_id
+         LEFT JOIN question q_raw ON q_raw.id = m.question_id
+         LEFT JOIN material qm ON qm.id = q_raw.material_id
+         LEFT JOIN question q ON q.id = m.question_id AND q.deleted_at IS NULL
+         WHERE {}
+         ORDER BY m.updated_at DESC, m.created_at DESC, m.id DESC",
+        clauses.join(" AND ")
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let raw = stmt
+        .query_map(params_from_iter(bind), |r| {
+            Ok(RawMistakeRow {
+                id: r.get(0)?,
+                course_id: r.get(1)?,
+                question_id: r.get(2)?,
+                attempt_id: r.get(3)?,
+                kp_id: r.get(4)?,
+                kp_title: r.get(5)?,
+                status: r.get(6)?,
+                error_type: r.get(7)?,
+                error_reason: r.get(8)?,
+                diagnosis: r.get(9)?,
+                source_image_path: r.get(10)?,
+                stem: r.get(11)?,
+                notes: r.get(12)?,
+                answer_key: r.get(13)?,
+                explanation: r.get(14)?,
+                created_at: r.get(15)?,
+                updated_at: r.get(16)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    hydrate_mistake_views(conn, raw)
+}
+
+pub fn mistake_get(conn: &Connection, mistake_id: &str) -> AppResult<MistakeView> {
+    let trimmed = mistake_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("mistakeId cannot be empty"));
+    }
+
+    let row: Option<RawMistakeRow> = conn
+        .query_row(
+            "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
+                    m.status, m.error_type, m.error_reason, m.diagnosis,
+                    m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
+                    m.created_at, m.updated_at
+             FROM mistake m
+             JOIN course c ON c.id = m.course_id
+             LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
+             LEFT JOIN knowledge_point kp_raw ON kp_raw.id = m.kp_id
+             LEFT JOIN material km ON km.id = kp_raw.material_id
+             LEFT JOIN question q_raw ON q_raw.id = m.question_id
+             LEFT JOIN material qm ON qm.id = q_raw.material_id
+             LEFT JOIN question q ON q.id = m.question_id AND q.deleted_at IS NULL
+             WHERE m.id = ?1
+               AND m.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
+               AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
+               AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))",
+            [trimmed],
+            |r| {
+                Ok(RawMistakeRow {
+                    id: r.get(0)?,
+                    course_id: r.get(1)?,
+                    question_id: r.get(2)?,
+                    attempt_id: r.get(3)?,
+                    kp_id: r.get(4)?,
+                    kp_title: r.get(5)?,
+                    status: r.get(6)?,
+                    error_type: r.get(7)?,
+                    error_reason: r.get(8)?,
+                    diagnosis: r.get(9)?,
+                    source_image_path: r.get(10)?,
+                    stem: r.get(11)?,
+                    notes: r.get(12)?,
+                    answer_key: r.get(13)?,
+                    explanation: r.get(14)?,
+                    created_at: r.get(15)?,
+                    updated_at: r.get(16)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let raw = row.ok_or_else(|| AppError::mistake_not_found(trimmed))?;
+    let mut views = hydrate_mistake_views(conn, vec![raw])?;
+    views
+        .pop()
+        .ok_or_else(|| AppError::mistake_not_found(trimmed))
+}
+
+fn is_allowed_image_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tiff" | "tif"
+    )
+}
+
+pub async fn mistake_create_from_image(
+    state: &Arc<AppState>,
+    req: MistakeCreateFromImageRequest,
+) -> AppResult<MistakeCreateFromImageResult> {
+    let course_id = req.course_id.trim().to_string();
+    if course_id.is_empty() {
+        return Err(AppError::invalid_input("courseId cannot be empty"));
+    }
+    let image_input = req.image_path.trim().to_string();
+    if image_input.is_empty() {
+        return Err(AppError::invalid_input("imagePath cannot be empty"));
+    }
+
+    let explicit_kp = req
+        .kp_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let user_notes = req
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let course_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+                [&course_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)?;
+        if !course_exists {
+            return Err(AppError::course_not_found(&course_id));
+        }
+
+        if let Some(ref kp_id) = explicit_kp {
+            let kp_exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM knowledge_point kp
+                        LEFT JOIN material km ON km.id = kp.material_id
+                        WHERE kp.id = ?1
+                          AND kp.course_id = ?2
+                          AND kp.deleted_at IS NULL
+                          AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                    )",
+                    params![kp_id, &course_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)?;
+            if !kp_exists {
+                return Err(AppError::invalid_input(format!(
+                    "Knowledge point '{kp_id}' does not belong to course '{course_id}'"
+                )));
+            }
+        }
+    }
+
+    let src_path = PathBuf::from(&image_input);
+    if !src_path.is_file() {
+        return Err(AppError::file_not_found(&image_input));
+    }
+
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_allowed_image_ext(&ext) {
+        return Err(AppError::unsupported_format(format!(
+            "Unsupported mistake image format: .{ext}"
+        )));
+    }
+
+    let mistake_id = Uuid::now_v7().to_string();
+    let mistakes_root = state.data_dir.join("mistakes");
+    std::fs::create_dir_all(&mistakes_root)?;
+
+    let dest_path = mistakes_root.join(format!("{mistake_id}.{ext}"));
+    std::fs::copy(&src_path, &dest_path)?;
+
+    let canonical_root = std::fs::canonicalize(&mistakes_root)?;
+    let canonical_dest = std::fs::canonicalize(&dest_path)?;
+    if !canonical_dest.starts_with(&canonical_root) {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(AppError::invalid_input(
+            "Mistake image destination escaped confined directory",
+        ));
+    }
+
+    let dest_str = canonical_dest.to_string_lossy().into_owned();
+    let mut warnings: Vec<String> = Vec::new();
+
+    let ocr_text = match state
+        .sidecar
+        .ocr(OcrParams {
+            images: vec![OcrImageInput {
+                path: dest_str.clone(),
+                page: Some(1),
+            }],
+        })
+        .await
+    {
+        Ok(resp) => resp
+            .results
+            .first()
+            .map(|r| r.text.trim().to_string())
+            .unwrap_or_default(),
+        Err(err) => {
+            log::warn!("Sidecar OCR failed for mistake image: {}", err.message);
+            warnings.push("ocr_failed_fallback".to_string());
+            String::new()
+        }
+    };
+
+    let vision_outcome = analyze_mistake_image(
+        &state.llm,
+        &state.db,
+        state.secrets.as_ref(),
+        &canonical_dest,
+        &ocr_text,
+    )
+    .await;
+    warnings.extend(vision_outcome.warnings);
+
+    let (stem, answer_key, explanation, diagnosis, suggested_kp_title, error_type) =
+        if let Some(ref analysis) = vision_outcome.analysis {
+            let resolved_stem = if !analysis.stem.trim().is_empty() {
+                analysis.stem.trim().to_string()
+            } else if !ocr_text.is_empty() {
+                ocr_text.clone()
+            } else if let Some(ref n) = user_notes {
+                n.clone()
+            } else {
+                String::new()
+            };
+            let resolved_type = analysis
+                .error_type
+                .as_deref()
+                .and_then(normalize_error_type)
+                .unwrap_or("knowledge_gap")
+                .to_string();
+            (
+                resolved_stem,
+                analysis
+                    .answer_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                analysis
+                    .explanation
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                analysis
+                    .diagnosis
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                analysis
+                    .suggested_kp_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                resolved_type,
+            )
+        } else {
+            let resolved_stem = if !ocr_text.is_empty() {
+                ocr_text.clone()
+            } else if let Some(ref n) = user_notes {
+                n.clone()
+            } else {
+                String::new()
+            };
+            (
+                resolved_stem,
+                None,
+                None,
+                None,
+                None,
+                "knowledge_gap".to_string(),
+            )
+        };
+
+    if stem.trim().is_empty() {
+        let _ = std::fs::remove_file(&canonical_dest);
+        return Err(AppError::ocr_failed(
+            "No text could be recognized from the mistake image",
+        ));
+    }
+
+    let now = now_millis();
+    let question_id = Uuid::now_v7().to_string();
+
+    {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let tx = conn.transaction()?;
+
+        let resolved_kp_id = if explicit_kp.is_some() {
+            explicit_kp
+        } else if let Some(ref title) = suggested_kp_title {
+            tx.query_row(
+                "SELECT kp.id
+                 FROM knowledge_point kp
+                 LEFT JOIN material km ON km.id = kp.material_id
+                 WHERE kp.course_id = ?1
+                   AND kp.deleted_at IS NULL
+                   AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                   AND LOWER(TRIM(kp.title)) = LOWER(TRIM(?2))
+                 LIMIT 1",
+                params![&course_id, title],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+        tx.execute(
+            "INSERT INTO question (
+                id, course_id, material_id, section_id, source, kind, difficulty,
+                stem, options_json, answer_key, rubric, explanation, tags_json,
+                source_task_id, created_at, updated_at
+             ) VALUES (?1, ?2, NULL, NULL, 'manual', 'short_answer', 'intermediate', ?3, '[]', ?4, NULL, ?5, '[\"photo_ocr\"]', NULL, ?6, ?6)",
+            params![
+                &question_id,
+                &course_id,
+                &stem,
+                answer_key.as_deref().unwrap_or(""),
+                &explanation,
+                now,
+            ],
+        )?;
+
+        if let Some(ref kp_id) = resolved_kp_id {
+            tx.execute(
+                "INSERT INTO question_kp (question_id, kp_id, weight)
+                 VALUES (?1, ?2, 1.0)
+                 ON CONFLICT(question_id, kp_id) DO NOTHING",
+                params![&question_id, kp_id],
+            )?;
+        }
+
+        let is_zh = get_settings(&tx)
+            .ok()
+            .and_then(|s| s.output_lang.or(Some(s.ui_lang)))
+            .unwrap_or_else(|| "zh-CN".to_string())
+            .to_ascii_lowercase()
+            .starts_with("zh");
+        let photo_reason = if is_zh {
+            "拍照 OCR 录入（待 AI 归因分析）".to_string()
+        } else {
+            "photo_ocr".to_string()
+        };
+
+        tx.execute(
+            "INSERT INTO mistake (
+                id, course_id, question_id, attempt_id, kp_id, status,
+                error_type, error_reason, diagnosis, source_image_path,
+                stem, notes, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, NULL, ?4, 'open', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                &mistake_id,
+                &course_id,
+                &question_id,
+                &resolved_kp_id,
+                &error_type,
+                Some(photo_reason),
+                &diagnosis,
+                &dest_str,
+                &stem,
+                &user_notes,
+                now,
+            ],
+        )?;
+
+        tx.commit()?;
+    }
+
+    let mistake = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        mistake_get(&conn, &mistake_id)?
+    };
+
+    Ok(MistakeCreateFromImageResult {
+        mistake,
+        ocr_text,
+        vision_used: vision_outcome.vision_used,
+        warnings,
+    })
+}
+
+pub fn mistake_update_status(
+    conn: &Connection,
+    req: MistakeUpdateStatusRequest,
+) -> AppResult<MistakeView> {
+    let mistake_id = req.mistake_id.trim();
+    if mistake_id.is_empty() {
+        return Err(AppError::invalid_input("mistakeId cannot be empty"));
+    }
+
+    let current = mistake_get(conn, mistake_id)?;
+
+    let next_status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => normalize_mistake_status(raw)
+            .ok_or_else(|| AppError::invalid_input(format!("Invalid mistake status: {raw}")))?
+            .to_string(),
+        None => current.status.clone(),
+    };
+
+    let next_error_type = match req
+        .error_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => normalize_error_type(raw)
+            .ok_or_else(|| AppError::invalid_input(format!("Invalid errorType: {raw}")))?
+            .to_string(),
+        None => current.error_type.clone(),
+    };
+
+    let next_notes = match req.notes {
+        Some(n) => {
+            let t = n.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }
+        None => current.notes.clone(),
+    };
+
+    let next_reason = match req.error_reason {
+        Some(r) => {
+            let t = r.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }
+        None => current.error_reason.clone(),
+    };
+
+    let next_diagnosis = match req.diagnosis {
+        Some(d) => {
+            let t = d.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }
+        None => current.diagnosis.clone(),
+    };
+
+    let next_kp_id = match req.kp_id {
+        Some(raw) => {
+            let t = raw.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1
+                            FROM knowledge_point kp
+                            LEFT JOIN material km ON km.id = kp.material_id
+                            WHERE kp.id = ?1
+                              AND kp.course_id = ?2
+                              AND kp.deleted_at IS NULL
+                              AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                        )",
+                        params![&t, &current.course_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)?;
+                if !exists {
+                    return Err(AppError::invalid_input(format!(
+                        "Knowledge point '{t}' not found in course"
+                    )));
+                }
+                Some(t)
+            }
+        }
+        None => current.kp_id.clone(),
+    };
+
+    let now = now_millis();
+    conn.execute(
+        "UPDATE mistake
+         SET status = ?1,
+             error_type = ?2,
+             error_reason = ?3,
+             diagnosis = ?4,
+             notes = ?5,
+             kp_id = ?6,
+             updated_at = ?7
+         WHERE id = ?8 AND deleted_at IS NULL",
+        params![
+            &next_status,
+            &next_error_type,
+            &next_reason,
+            &next_diagnosis,
+            &next_notes,
+            &next_kp_id,
+            now,
+            mistake_id,
+        ],
+    )?;
+
+    mistake_get(conn, mistake_id)
+}
+
+pub fn mistake_read_image(
+    conn: &Connection,
+    data_dir: &Path,
+    mistake_id: &str,
+) -> AppResult<String> {
+    let view = mistake_get(conn, mistake_id)?;
+    let raw_path = view
+        .source_image_path
+        .ok_or_else(|| AppError::file_not_found("Mistake has no attached image"))?;
+
+    let root = data_dir.join("mistakes");
+    let canonical_root = std::fs::canonicalize(&root)
+        .map_err(|_| AppError::file_not_found("Mistakes image directory not found"))?;
+    let canonical_file = std::fs::canonicalize(&raw_path)
+        .map_err(|_| AppError::file_not_found("Mistake image file not found"))?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(AppError::invalid_input(
+            "Mistake image path is outside allowed storage root",
+        ));
+    }
+
+    let bytes = std::fs::read(&canonical_file)?;
+    let ext = canonical_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        _ => "image/png",
+    };
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+pub fn mistake_variants_list(conn: &Connection, mistake_id: &str) -> AppResult<Vec<QuestionView>> {
+    let view = mistake_get(conn, mistake_id)?;
+    let mut out = Vec::with_capacity(view.variant_question_ids.len());
+    for qid in &view.variant_question_ids {
+        if let Ok(q) = question_get(conn, qid) {
+            out.push(q);
+        }
+    }
+    Ok(out)
+}
+
+pub async fn mistake_classify(
+    state: Arc<AppState>,
+    mistake_id: String,
+    out_lang: Option<String>,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let trimmed = mistake_id.trim().to_string();
+    {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let _ = mistake_get(&conn, &trimmed)?;
+    }
+    let req = RunSkillRequest {
+        skill_id: "ks.mistakes.classify".to_string(),
+        scope_kind: "mistake".to_string(),
+        scope_id: trimmed.clone(),
+        section_ids: None,
+        detail: None,
+        out_lang,
+        custom_prompt: None,
+        title: None,
+    };
+    start_skill_task_bg_with_params(
+        state,
+        req,
+        serde_json::json!({ "mistakeId": trimmed }),
+        emit,
+    )
+    .await
+}
+
+pub async fn mistake_generate_variants(
+    state: Arc<AppState>,
+    mistake_id: String,
+    count: Option<u32>,
+    difficulty: Option<String>,
+    out_lang: Option<String>,
+    custom_prompt: Option<String>,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let trimmed = mistake_id.trim().to_string();
+    {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let _ = mistake_get(&conn, &trimmed)?;
+    }
+    let count_val = count.unwrap_or(2).clamp(1, 10);
+    let diff_val = difficulty
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "basic" | "intermediate" | "challenge"))
+        .unwrap_or("intermediate")
+        .to_string();
+
+    let req = RunSkillRequest {
+        skill_id: "ks.mistakes.variant".to_string(),
+        scope_kind: "mistake".to_string(),
+        scope_id: trimmed.clone(),
+        section_ids: None,
+        detail: Some(diff_val.clone()),
+        out_lang,
+        custom_prompt,
+        title: None,
+    };
+    start_skill_task_bg_with_params(
+        state,
+        req,
+        serde_json::json!({
+            "mistakeId": trimmed,
+            "count": count_val,
+            "difficulty": diff_val,
+        }),
+        emit,
+    )
+    .await
+}
+
+pub async fn mistake_export(
+    state: &AppState,
+    req: MistakeExportRequest,
+) -> AppResult<ExportResult> {
+    let out_trimmed = req.output_path.trim();
+    if out_trimmed.is_empty() {
+        return Err(AppError::invalid_input("outputPath must not be empty"));
+    }
+    let keep_ids: Option<HashSet<String>> = match req.mistake_ids.as_ref() {
+        None => None,
+        Some(ids) => {
+            let set: HashSet<String> = ids
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if set.is_empty() {
+                return Err(AppError::invalid_input("No mistakes selected to export"));
+            }
+            Some(set)
+        }
+    };
+    let output_path = PathBuf::from(out_trimmed);
+    if output_path.is_dir() {
+        return Err(AppError::invalid_input(format!(
+            "outputPath must be a file path, got directory: {}",
+            output_path.display()
+        )));
+    }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to create export directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let (settings, mistakes, citation_map, doc_title, out_lang) = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let settings = get_settings(&conn)?;
+        let out_lang = settings
+            .output_lang
+            .clone()
+            .unwrap_or_else(|| settings.ui_lang.clone());
+
+        let mut list = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: req.course_id.clone(),
+                material_id: None,
+                plan_id: req.plan_id.clone(),
+                kp_id: None,
+                status: req.status.clone(),
+                error_type: req.error_type.clone(),
+            },
+        )?;
+
+        if let Some(ref keep) = keep_ids {
+            list.retain(|m| keep.contains(m.id.as_str()));
+        }
+
+        if list.is_empty() {
+            return Err(AppError::invalid_input(
+                "No mistakes matched the export filter",
+            ));
+        }
+
+        let mut kp_chunk_map: HashMap<String, Vec<(String, i32)>> = HashMap::new();
+        let mut all_chunk_ids: Vec<String> = Vec::new();
+        let mut seen_chunks: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT kpc.kp_id, c.id, c.page_start
+                 FROM knowledge_point_chunk kpc
+                 JOIN knowledge_point kp ON kp.id = kpc.kp_id AND kp.deleted_at IS NULL
+                 LEFT JOIN material km ON km.id = kp.material_id
+                 JOIN chunk c ON c.id = kpc.chunk_id
+                 JOIN material cm ON cm.id = c.material_id
+                 WHERE kpc.kp_id = ?1
+                   AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                   AND cm.deleted_at IS NULL
+                 ORDER BY c.ord ASC
+                 LIMIT 3",
+            )?;
+            for m in &list {
+                if let Some(ref kp_id) = m.kp_id
+                    && !kp_chunk_map.contains_key(kp_id)
+                {
+                    let rows = stmt.query_map([kp_id], |r| {
+                        Ok((r.get::<_, String>(1)?, r.get::<_, i32>(2)?))
+                    })?;
+                    let mut pairs = Vec::new();
+                    for row in rows {
+                        let (cid, pg) = row?;
+                        if seen_chunks.insert(cid.clone()) {
+                            all_chunk_ids.push(cid.clone());
+                        }
+                        pairs.push((cid, pg.max(1)));
+                    }
+                    kp_chunk_map.insert(kp_id.clone(), pairs);
+                }
+            }
+        }
+
+        let resolved = if req.include_citations && !all_chunk_ids.is_empty() {
+            chunks_resolve(&conn, &all_chunk_ids)?
+        } else {
+            Vec::new()
+        };
+        let mut cit_map = HashMap::new();
+        for rc in resolved {
+            cit_map.insert(rc.chunk_id.clone(), rc);
+        }
+
+        let is_zh = out_lang.to_ascii_lowercase().starts_with("zh");
+        let default_title = if is_zh {
+            "KnowStar 错题本".to_string()
+        } else {
+            "KnowStar Mistake Notebook".to_string()
+        };
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(default_title);
+
+        let mut md = format!("# {title}\n\n");
+        let canonical_data_dir = std::fs::canonicalize(&state.data_dir).ok();
+
+        for (idx, m) in list.iter().enumerate() {
+            md.push_str(&format!(
+                "## {}. {}\n\n",
+                idx + 1,
+                m.kp_title
+                    .as_deref()
+                    .unwrap_or(if is_zh { "错题记录" } else { "Mistake Entry" })
+            ));
+            let status_display = if is_zh {
+                match m.status.as_str() {
+                    "open" => "待复盘",
+                    "reviewed" => "已复盘",
+                    "resolved" => "已攻克",
+                    other => other,
+                }
+            } else {
+                m.status.as_str()
+            };
+            let error_type_display = if is_zh {
+                match m.error_type.as_str() {
+                    "concept_unclear" => "概念不清",
+                    "misread_question" => "审题错误",
+                    "calculation_error" => "计算失误",
+                    "method_unknown" => "方法不会",
+                    "knowledge_gap" => "知识遗漏",
+                    other => other,
+                }
+            } else {
+                m.error_type.as_str()
+            };
+            md.push_str(&format!(
+                "- **{}**: `{}` | **{}**: `{}`\n\n",
+                if is_zh { "状态" } else { "Status" },
+                status_display,
+                if is_zh { "错因类型" } else { "Error Type" },
+                error_type_display
+            ));
+            md.push_str(&m.stem);
+            md.push_str("\n\n");
+
+            if let Some(ref img_path) = m.source_image_path
+                && let (Some(data_root), Ok(canon_img)) =
+                    (&canonical_data_dir, std::fs::canonicalize(img_path))
+                && canon_img.starts_with(data_root)
+            {
+                let clean_path = crate::export::preprocess::strip_windows_verbatim_prefix(&canon_img);
+                md.push_str(&format!(
+                    "![{}](<{}>)\n\n",
+                    if is_zh { "错题原图" } else { "Mistake Photo" },
+                    clean_path
+                ));
+            }
+
+            if m.error_reason.is_some() || m.diagnosis.is_some() {
+                md.push_str("> [!WARNING]\n");
+                if let Some(ref r) = m.error_reason {
+                    let localized_r = if is_zh {
+                        match r.trim().to_ascii_lowercase().as_str() {
+                            "wrong_attempt" => "作答错误（待 AI 归因分析）",
+                            "photo_ocr" => "拍照 OCR 录入（待 AI 归因分析）",
+                            "manual_entry" => "手动录入",
+                            _ => r.as_str(),
+                        }
+                    } else {
+                        r.as_str()
+                    };
+                    md.push_str(&format!(
+                        "> **{}**: {localized_r}\n",
+                        if is_zh { "错误原因" } else { "Error Reason" }
+                    ));
+                }
+                if let Some(ref d) = m.diagnosis {
+                    for line in d.lines() {
+                        md.push_str(&format!("> {line}\n"));
+                    }
+                }
+                md.push('\n');
+            }
+
+            if m.answer_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || m.explanation.as_deref().is_some_and(|s| !s.trim().is_empty())
+            {
+                md.push_str("> [!TIP]\n");
+                if let Some(ref ak) = m.answer_key
+                    && !ak.trim().is_empty()
+                {
+                    md.push_str(&format!(
+                        "> **{}**: {ak}\n",
+                        if is_zh { "参考答案" } else { "Reference Answer" }
+                    ));
+                }
+                if let Some(ref exp) = m.explanation
+                    && !exp.trim().is_empty()
+                {
+                    md.push_str(&format!(
+                        "> **{}**: {exp}\n",
+                        if is_zh { "解析" } else { "Explanation" }
+                    ));
+                }
+                md.push('\n');
+            }
+
+            if let Some(ref notes) = m.notes
+                && !notes.trim().is_empty()
+            {
+                md.push_str(&format!(
+                    "**{}**: {}\n\n",
+                    if is_zh { "个人笔记" } else { "Personal Notes" },
+                    notes.trim()
+                ));
+            }
+
+            if req.include_citations
+                && let Some(ref kp_id) = m.kp_id
+                && let Some(chunks) = kp_chunk_map.get(kp_id)
+                && !chunks.is_empty()
+            {
+                let cits: Vec<String> = chunks
+                    .iter()
+                    .map(|(cid, pg)| format!("[[cite:{cid}|p.{pg}]]"))
+                    .collect();
+                md.push_str(&format!(
+                    "{}: {}\n\n",
+                    if is_zh { "原文依据" } else { "Sources" },
+                    cits.join(" ")
+                ));
+            }
+        }
+
+        (settings, md, cit_map, title, out_lang)
+    };
+
+    let doc_stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&doc_title);
+
+    match req.format {
+        ExportFormat::Markdown => markdown::export_markdown(
+            &mistakes,
+            &citation_map,
+            req.include_citations,
+            &out_lang,
+            &output_path,
+            1,
+            Some(&state.data_dir),
+        ),
+        ExportFormat::MarkdownZip => markdown::export_markdown_zip(
+            doc_stem,
+            &mistakes,
+            &citation_map,
+            req.include_citations,
+            &out_lang,
+            &output_path,
+            1,
+            Some(&state.data_dir),
+        ),
+        ExportFormat::Docx => {
+            docx::export_docx(
+                &mistakes,
+                &citation_map,
+                req.include_citations,
+                &out_lang,
+                &output_path,
+                1,
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )
+            .await
+        }
+        ExportFormat::Pdf => {
+            pdf::export_pdf(
+                &doc_title,
+                &mistakes,
+                &citation_map,
+                req.include_citations,
+                &out_lang,
+                &output_path,
+                1,
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::params;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::db::{now_millis, open_db};
+    use crate::llm::gateway::LlmGateway;
+    use crate::materials::course_create;
+    use crate::secrets::MemoryStore;
+    use crate::sidecar::SidecarManager;
+
+    #[tokio::test]
+    async fn mistake_export_rejects_empty_selection_and_trims_ids() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("mistakes.db")).unwrap();
+        let course = course_create(&conn, "Mistake Selection Course", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_1', ?1, 'open', 'knowledge_gap', 'StemOne', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_2', ?1, 'open', 'knowledge_gap', 'StemTwo', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        let empty_dir = dir.path().join("should_not_exist_empty");
+        let empty_out = empty_dir.join("empty.md");
+        let empty_err = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: Some(vec![]),
+                format: ExportFormat::Markdown,
+                output_path: empty_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty_err.code, "invalid_input");
+        assert!(!empty_dir.exists());
+
+        let blank_out = dir.path().join("blank.md");
+        let blank_err = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: Some(vec!["  ".to_string()]),
+                format: ExportFormat::Markdown,
+                output_path: blank_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blank_err.code, "invalid_input");
+        assert!(!blank_out.exists());
+
+        let trimmed_out = dir.path().join("trimmed.md");
+        let trimmed_res = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: Some(vec!["  mis_1  ".to_string()]),
+                format: ExportFormat::Markdown,
+                output_path: trimmed_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(trimmed_res.bytes_written > 0);
+        let trimmed_md = std::fs::read_to_string(&trimmed_out).unwrap();
+        assert!(trimmed_md.contains("StemOne"));
+        assert!(!trimmed_md.contains("StemTwo"));
+
+        let missing_out = dir.path().join("nonexistent.md");
+        let missing_err = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: Some(vec!["nonexistent".to_string()]),
+                format: ExportFormat::Markdown,
+                output_path: missing_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.code, "invalid_input");
+
+        let all_out = dir.path().join("all.md");
+        let all_res = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: all_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(all_res.bytes_written > 0);
+        let all_md = std::fs::read_to_string(&all_out).unwrap();
+        assert!(all_md.contains("StemOne") && all_md.contains("StemTwo"));
+    }
+
+    #[tokio::test]
+    async fn mistake_export_rejects_directory_output_path() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("dir_err.db")).unwrap();
+        let course = course_create(&conn, "Dir Error Course", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_dir', ?1, 'open', 'knowledge_gap', 'DirStem', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        let out_dir = dir.path().join("existing_dir");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let err = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: out_dir.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn mistakes_list_and_export_exclude_soft_deleted_material_across_course_and_plan() {
+        use crate::materials::{StudyPlanInput, material_delete, plan_upsert};
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut conn = open_db(&data_dir.join("mistakes_mat_del.db")).unwrap();
+        let course = course_create(&conn, "Mistakes Mat Del Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_1', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'a', 'ready', ?2, ?2),
+                    ('mat_2', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'b', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('kp_m1', ?1, 'mat_1', 'KP M1', 'S1', ?2, ?2),
+                    ('kp_m2', ?1, 'mat_2', 'KP M2', 'S2', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_m1', ?1, 'mat_1', 'mcq', 'basic', 'Q M1', '[]', 'A', ?2, ?2),
+                    ('q_qk_m1', ?1, NULL, 'mcq', 'basic', 'Q QK M1', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight) VALUES ('q_qk_m1', 'kp_m1', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_kp_m1', ?1, NULL, 'kp_m1', 'open', 'knowledge_gap', 'Mistake KP M1', ?2, ?2),
+                    ('mis_q_m1', ?1, 'q_m1', NULL, 'open', 'knowledge_gap', 'Mistake Q M1', ?2, ?2),
+                    ('mis_qk_m1', ?1, 'q_qk_m1', NULL, 'open', 'knowledge_gap', 'Mistake QK M1', ?2, ?2),
+                    ('mis_m2', ?1, NULL, 'kp_m2', 'open', 'knowledge_gap', 'Mistake Active M2', ?2, ?2),
+                    ('mis_standalone', ?1, NULL, NULL, 'open', 'knowledge_gap', 'Mistake Standalone', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Single Material Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(course.id.clone()),
+                material_ids: vec!["mat_1".to_string()],
+            },
+        )
+        .unwrap();
+
+        material_delete(&mut conn, "mat_1").unwrap();
+
+        let by_course = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let course_stems: Vec<&str> = by_course.iter().map(|m| m.stem.as_str()).collect();
+        assert!(!course_stems.contains(&"Mistake KP M1"));
+        assert!(!course_stems.contains(&"Mistake Q M1"));
+        assert!(!course_stems.contains(&"Mistake QK M1"));
+        assert!(course_stems.contains(&"Mistake Active M2"));
+        assert!(course_stems.contains(&"Mistake Standalone"));
+
+        let by_kp = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                kp_id: Some("kp_m1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(by_kp.is_empty());
+
+        let by_plan = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                plan_id: Some(plan.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan_stems: Vec<&str> = by_plan.iter().map(|m| m.stem.as_str()).collect();
+        assert!(!plan_stems.contains(&"Mistake KP M1"));
+        assert!(!plan_stems.contains(&"Mistake Q M1"));
+        assert!(!plan_stems.contains(&"Mistake QK M1"));
+        assert!(plan_stems.contains(&"Mistake Standalone"));
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+        let export_out = dir.path().join("plan_mistakes.md");
+        mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: None,
+                plan_id: Some(plan.id),
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: export_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&export_out).unwrap();
+        assert!(!md.contains("Mistake KP M1"));
+        assert!(!md.contains("Mistake Q M1"));
+        assert!(!md.contains("Mistake QK M1"));
+        assert!(md.contains("Mistake Standalone"));
+    }
+
+    #[test]
+    fn mistakes_list_mixed_question_kp_and_soft_deleted_kp_in_excluded_material() {
+        use crate::materials::{StudyPlanInput, material_delete, plan_upsert};
+
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mistakes_mixed_kp.db")).unwrap();
+        let course = course_create(&conn, "Mistakes Mixed Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mm1_del', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'a', 'ready', ?2, ?2),
+                    ('mm2_act_ex', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'b', 'ready', ?2, ?2),
+                    ('mm3_act_in', ?1, 'pdf', 'M3.pdf', 'm3.pdf', 'c', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at, deleted_at)
+             VALUES ('kp_mm1_del', ?1, 'mm1_del', 'KP MM1 Del', 'S1', ?2, ?2, NULL),
+                    ('kp_mm2_act', ?1, 'mm2_act_ex', 'KP MM2 Act', 'S2', ?2, ?2, NULL),
+                    ('kp_mm2_ex_del', ?1, 'mm2_act_ex', 'KP MM2 SoftDel', 'S3', ?2, ?2, ?2),
+                    ('kp_mm_null', ?1, NULL, 'KP MM Null', 'S4', ?2, ?2, NULL)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_mm_del_null', ?1, NULL, 'mcq', 'basic', 'Q_MM_DEL_NULL', '[]', 'A', ?2, ?2),
+                    ('q_mm_kp2_del', ?1, NULL, 'mcq', 'basic', 'Q_MM_KP2_DEL', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight)
+             VALUES ('q_mm_del_null', 'kp_mm1_del', 2.0),
+                    ('q_mm_del_null', 'kp_mm_null', 1.0),
+                    ('q_mm_kp2_del', 'kp_mm2_act', 2.0),
+                    ('q_mm_kp2_del', 'kp_mm1_del', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_mixed_del_null', ?1, 'q_mm_del_null', NULL, 'open', 'knowledge_gap', 'MIS_MIXED_DEL_NULL', ?2, ?2),
+                    ('mis_mixed_kp2', ?1, 'q_mm_kp2_del', 'kp_mm2_act', 'open', 'knowledge_gap', 'MIS_MIXED_KP2', ?2, ?2),
+                    ('mis_ex_del_kp', ?1, NULL, 'kp_mm2_ex_del', 'open', 'knowledge_gap', 'MIS_FROM_EXCLUDED_MAT_DEL_KP', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Mixed Mistakes Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(course.id.clone()),
+                material_ids: vec!["mm1_del".to_string(), "mm3_act_in".to_string()],
+            },
+        )
+        .unwrap();
+
+        material_delete(&mut conn, "mm1_del").unwrap();
+
+        let by_course = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mis_del_null = by_course
+            .iter()
+            .find(|m| m.id == "mis_mixed_del_null")
+            .unwrap();
+        assert_eq!(mis_del_null.kp_ids, vec!["kp_mm_null".to_string()]);
+
+        let mis_kp2 = by_course.iter().find(|m| m.id == "mis_mixed_kp2").unwrap();
+        assert_eq!(mis_kp2.kp_ids, vec!["kp_mm2_act".to_string()]);
+
+        let by_plan = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                plan_id: Some(plan.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plan_ids: Vec<&str> = by_plan.iter().map(|m| m.id.as_str()).collect();
+        assert!(plan_ids.contains(&"mis_mixed_del_null"));
+        assert!(!plan_ids.contains(&"mis_mixed_kp2"));
+        assert!(!plan_ids.contains(&"mis_ex_del_kp"));
+    }
+
+    #[test]
+    fn mistakes_list_by_kp_id_load_kp_ids_and_mistake_get_enforce_soft_delete_parity() {
+        use crate::materials::material_delete;
+
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mistakes_soft_kp_get.db")).unwrap();
+        let course = course_create(&conn, "Mistakes Soft KP Get Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m1_del', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'a', 'ready', ?2, ?2),
+                    ('m2_act', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'b', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at, deleted_at)
+             VALUES ('kp_m1_del', ?1, 'm1_del', 'KP M1 Del', 'S1', ?2, ?2, NULL),
+                    ('kp_m2_act', ?1, 'm2_act', 'KP M2 Act', 'S2', ?2, ?2, NULL),
+                    ('kp_soft_del', ?1, 'm2_act', 'KP Soft Del', 'S3', ?2, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_del_mat', ?1, 'm1_del', 'mcq', 'basic', 'Q Del Mat', '[]', 'A', ?2, ?2),
+                    ('q_del_qk', ?1, NULL, 'mcq', 'basic', 'Q Del QK', '[]', 'A', ?2, ?2),
+                    ('q_act', ?1, 'm2_act', 'mcq', 'basic', 'Q Act', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight)
+             VALUES ('q_del_qk', 'kp_m1_del', 1.0),
+                    ('q_act', 'kp_m2_act', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_soft_kp', ?1, NULL, 'kp_soft_del', 'open', 'knowledge_gap', 'MIS_SOFT_KP', ?2, ?2),
+                    ('mis_soft_kp_qact', ?1, 'q_act', 'kp_soft_del', 'open', 'knowledge_gap', 'MIS_SOFT_KP_QACT', ?2, ?2),
+                    ('mis_m1_del_kp', ?1, NULL, 'kp_m1_del', 'open', 'knowledge_gap', 'MIS_M1_DEL_KP', ?2, ?2),
+                    ('mis_m1_del_q', ?1, 'q_del_mat', NULL, 'open', 'knowledge_gap', 'MIS_M1_DEL_Q', ?2, ?2),
+                    ('mis_m1_del_qk', ?1, 'q_del_qk', NULL, 'open', 'knowledge_gap', 'MIS_M1_DEL_QK', ?2, ?2),
+                    ('mis_act', ?1, 'q_act', 'kp_m2_act', 'open', 'knowledge_gap', 'MIS_ACT', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        material_delete(&mut conn, "m1_del").unwrap();
+
+        // 1. mistakes_list(kp_id = "kp_soft_del") must return 0 rows
+        let by_soft_kp = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                kp_id: Some("kp_soft_del".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(by_soft_kp.is_empty());
+
+        // 2. load_mistake_kp_ids must NOT expose kp_soft_del in MistakeView.kp_ids or kp_id
+        let by_course = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m_soft = by_course.iter().find(|m| m.id == "mis_soft_kp").unwrap();
+        assert_eq!(m_soft.kp_id, None);
+        assert_eq!(m_soft.kp_title, None);
+        assert!(m_soft.kp_ids.is_empty());
+
+        let m_soft_qact = by_course
+            .iter()
+            .find(|m| m.id == "mis_soft_kp_qact")
+            .unwrap();
+        assert_eq!(m_soft_qact.kp_id, None);
+        assert_eq!(m_soft_qact.kp_ids, vec!["kp_m2_act".to_string()]);
+
+        // 3. mistake_get must reject all mistakes belonging to soft-deleted materials
+        for hidden_id in ["mis_m1_del_kp", "mis_m1_del_q", "mis_m1_del_qk"] {
+            let err = mistake_get(&conn, hidden_id).unwrap_err();
+            assert_eq!(err.code, "mistake_not_found", "expected not_found for {hidden_id}");
+        }
+
+        // Active mistake still resolves cleanly
+        let active = mistake_get(&conn, "mis_act").unwrap();
+        assert_eq!(active.kp_id.as_deref(), Some("kp_m2_act"));
+        assert_eq!(active.kp_ids, vec!["kp_m2_act".to_string()]);
+    }
+
+    #[test]
+    fn mistakes_list_material_id_filter_and_deleted_kp_null_material_question_edge_case() {
+        use crate::materials::material_delete;
+        use crate::skills::executor::resolve_scope_context_with_options;
+
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("mistakes_mat_filter.db")).unwrap();
+        let course = course_create(&conn, "Mistakes Mat Filter", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m1_act', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'a', 'ready', ?2, ?2),
+                    ('m2_act', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'b', 'ready', ?2, ?2),
+                    ('m3_del', ?1, 'pdf', 'M3.pdf', 'm3.pdf', 'c', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at, deleted_at)
+             VALUES ('kp_m1', ?1, 'm1_act', 'KP M1', 'S1', ?2, ?2, NULL),
+                    ('kp_m2', ?1, 'm2_act', 'KP M2', 'S2', ?2, ?2, NULL),
+                    ('kp_m3_del', ?1, 'm3_del', 'KP M3 Del', 'S3', ?2, ?2, NULL),
+                    ('kp_soft_on_m2', ?1, 'm2_act', 'KP Soft M2', 'S4', ?2, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_m1', ?1, 'm1_act', 'mcq', 'basic', 'Q M1', '[]', 'A', ?2, ?2),
+                    ('q_m2', ?1, 'm2_act', 'mcq', 'basic', 'Q M2', '[]', 'A', ?2, ?2),
+                    ('q_null_m1_qk', ?1, NULL, 'mcq', 'basic', 'Q Null M1 QK', '[]', 'A', ?2, ?2),
+                    ('q_null_m3_only', ?1, NULL, 'mcq', 'basic', 'Q Null M3 Only', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight)
+             VALUES ('q_null_m1_qk', 'kp_m1', 1.0),
+                    ('q_null_m3_only', 'kp_m3_del', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_q_m1', ?1, 'q_m1', NULL, 'open', 'knowledge_gap', 'MIS_Q_M1', ?2, ?2),
+                    ('mis_kp_m1', ?1, NULL, 'kp_m1', 'open', 'knowledge_gap', 'MIS_KP_M1', ?2, ?2),
+                    ('mis_qk_m1', ?1, 'q_null_m1_qk', NULL, 'open', 'knowledge_gap', 'MIS_QK_M1', ?2, ?2),
+                    ('mis_m2', ?1, 'q_m2', 'kp_m2', 'open', 'knowledge_gap', 'MIS_M2', ?2, ?2),
+                    ('mis_standalone', ?1, NULL, NULL, 'open', 'knowledge_gap', 'MIS_STANDALONE', ?2, ?2),
+                    ('mis_softkp_q_m3del', ?1, 'q_null_m3_only', 'kp_soft_on_m2', 'open', 'knowledge_gap', 'MIS_SOFTKP_M3DEL', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        material_delete(&mut conn, "m3_del").unwrap();
+
+        let m1_list = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id.clone()),
+                material_id: Some("m1_act".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let m1_ids: Vec<&str> = m1_list.iter().map(|m| m.id.as_str()).collect();
+        assert!(m1_ids.contains(&"mis_q_m1"));
+        assert!(m1_ids.contains(&"mis_kp_m1"));
+        assert!(m1_ids.contains(&"mis_qk_m1"));
+        assert!(!m1_ids.contains(&"mis_m2"));
+        assert!(!m1_ids.contains(&"mis_standalone"));
+
+        // Minor note #3: deleted-KP on active material + NULL-material question whose only question_kp is on deleted m3_del must be hidden
+        let all_course = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!all_course.iter().any(|m| m.id == "mis_softkp_q_m3del"));
+        assert_eq!(mistake_get(&conn, "mis_softkp_q_m3del").unwrap_err().code, "mistake_not_found");
+        assert_eq!(
+            resolve_scope_context_with_options(&conn, "mistake", "mis_softkp_q_m3del", None, true)
+                .unwrap_err()
+                .code,
+            "mistake_not_found"
+        );
+    }
+}

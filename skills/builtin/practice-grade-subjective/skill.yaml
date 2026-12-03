@@ -1,0 +1,28 @@
+id: ks.practice.grade-subjective
+version: "1.0.0"
+name:
+  zh-CN: 主观题智能批改与申诉复评
+  en-US: Subjective Rubric Grader & Appeal Reviewer
+description:
+  zh-CN: 依据题目评分细则与参考答案，对简答、计算、证明等主观题作答进行分步批改与申诉复评。
+  en-US: Grade subjective responses (short answer, calculation, proof) and re-evaluate grading appeals against rubrics.
+stage: practice
+scope:
+  - course
+  - material
+  - plan
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+steps:
+  - id: grade
+    use: llm
+    role: reasoner
+    prompt: "prompts/grade.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: grade_result_v1
+output:
+  type: grade_result
+  from: "{{ grade.output }}"

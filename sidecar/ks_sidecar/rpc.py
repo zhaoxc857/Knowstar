@@ -71,12 +71,22 @@ def _handle_embed(
     return handle_embed(params, emit_progress)
 
 
+def _handle_export_anki(
+    params: dict[str, Any],
+    emit_progress: ProgressFn | None = None,
+) -> dict[str, Any]:
+    from ks_sidecar.anki import handle_export_anki  # noqa: PLC0415
+
+    return handle_export_anki(params, emit_progress)
+
+
 METHODS: dict[str, RpcHandler] = {
     "ping": _handle_ping,
     "shutdown": _handle_shutdown,
     "parse": _handle_parse,
     "ocr": _handle_ocr,
     "embed": _handle_embed,
+    "export_anki": _handle_export_anki,
 }
 
 

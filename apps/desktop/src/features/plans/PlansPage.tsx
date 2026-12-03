@@ -63,7 +63,11 @@ export function PlansPage() {
     onSuccess: async () => {
       setEditing(null);
       setFormError(null);
-      await qc.invalidateQueries({ queryKey: ["plans"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["plans"] }),
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
+      ]);
     },
     onError: (err) => setFormError(errorText(err)),
   });
@@ -73,7 +77,11 @@ export function PlansPage() {
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setActionError(null);
-      await qc.invalidateQueries({ queryKey: ["plans"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["plans"] }),
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
+      ]);
     },
     onError: (err) => setActionError(errorText(err)),
   });

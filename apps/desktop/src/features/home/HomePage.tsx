@@ -1,7 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpenCheck,
   Brain,
+  CalendarCheck,
   CheckCircle2,
   ClipboardList,
   ExternalLink,
@@ -17,7 +18,8 @@ import { useSettings } from "@/app/useSettings";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { api } from "@/lib/ipc";
+import { api, type LearningStage } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
 
 const STAGES = [
   { key: "preview", icon: BookOpenCheck, color: "text-sky-500" },
@@ -27,8 +29,13 @@ const STAGES = [
   { key: "review", icon: Repeat, color: "text-amber-500" },
 ] as const;
 
+function stageToTab(stage: LearningStage): string {
+  return stage === "learn" ? "generate" : stage;
+}
+
 export function HomePage() {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const { settings } = useSettings();
   const main = settings?.roles.main;
 
@@ -37,7 +44,25 @@ export function HomePage() {
     queryFn: () => api.materialList({ onlyImplicit: true }),
   });
 
+  const todayTasksQuery = useQuery({
+    queryKey: ["todayTasks"],
+    queryFn: async () => (await api.homeTodayTasks()) ?? [],
+  });
+
+  const toggleTaskMutation = useMutation({
+    mutationFn: ({ taskId, completed }: { taskId: string; completed: boolean }) =>
+      api.planDailyTaskUpdateStatus(taskId, completed),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
+      ]);
+    },
+  });
+
   const recentFiles = (standaloneQuery.data ?? []).slice(0, 4);
+  const todayTasks = todayTasksQuery.data ?? [];
+  const completedCount = todayTasks.filter((item) => item.completed).length;
 
   return (
     <div className="flex flex-col gap-8">
@@ -115,6 +140,91 @@ export function HomePage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Today's Tasks Checklist Widget */}
+      <Card data-testid="home-today-tasks-card">
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarCheck className="size-5 text-primary" />
+              <CardTitle>{t("home.todayTasks.title")}</CardTitle>
+              {todayTasks.length > 0 && (
+                <Badge className="bg-primary/10 text-primary">
+                  {t("home.todayTasks.progress", {
+                    done: completedCount,
+                    total: todayTasks.length,
+                  })}
+                </Badge>
+              )}
+            </div>
+            <Link to="/plans" className={buttonVariants({ variant: "ghost", size: "sm" })}>
+              {t("home.todayTasks.managePlans")}
+            </Link>
+          </div>
+          <CardDescription>{t("home.todayTasks.desc")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {todayTasksQuery.isLoading ? (
+            <div className="py-4 text-xs text-muted-foreground">{t("common.loading")}</div>
+          ) : todayTasks.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground">
+              <span>{t("home.todayTasks.empty")}</span>
+              <Link to="/plans" className={buttonVariants({ variant: "outline", size: "sm" })}>
+                {t("home.todayTasks.emptyAction")}
+              </Link>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {todayTasks.map((task) => (
+                <div
+                  key={task.id}
+                  data-testid={`today-task-${task.id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs"
+                >
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={task.completed}
+                      disabled={toggleTaskMutation.isPending}
+                      onChange={(e) =>
+                        toggleTaskMutation.mutate({
+                          taskId: task.id,
+                          completed: e.target.checked,
+                        })
+                      }
+                      className="size-4 accent-primary"
+                    />
+                    <Badge className="bg-muted">{t(`home.stages.${task.stage}.title`)}</Badge>
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={cn(
+                          "truncate font-medium",
+                          task.completed && "line-through text-muted-foreground",
+                        )}
+                      >
+                        {task.title}
+                      </div>
+                      {(task.planTitle || task.kpTitle) && (
+                        <div className="truncate text-[11px] text-muted-foreground">
+                          {[task.planTitle, task.kpTitle].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
+                    </div>
+                  </label>
+
+                  <Link
+                    to={`/plans/${task.planId}?tab=${stageToTab(task.stage)}`}
+                    className={buttonVariants({ variant: "ghost", size: "sm" })}
+                  >
+                    <ExternalLink className="size-3.5" />
+                    {t("home.todayTasks.openStage")}
+                  </Link>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       <section>
         <h2 className="mb-3 text-lg font-semibold">{t("home.flowTitle")}</h2>

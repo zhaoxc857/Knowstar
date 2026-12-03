@@ -1,0 +1,21 @@
+# Prerequisite Readiness & Remediation Report
+
+{% if analyze.output.summary %}
+> [!NOTE]
+> {{ analyze.output.summary }}
+{% endif %}
+
+{% set items = analyze.output.prerequisites or analyze.output.items or analyze.output.gaps or [] %}
+{% if items | length == 0 %}
+No prerequisite gaps detected for this scope. You are ready to begin studying.
+{% else %}
+## Prerequisite Checklist
+
+{% for item in items %}
+### {{ loop.index }}. {{ item.topic or item.kpTitle or item.title or "Prerequisite Concept" }}
+- **Status**: `{{ item.status or "untested" }}`
+{% if item.reason %}- **Why & Remediation**: {{ item.reason }}{% endif %}
+{% if item.chunk_id %}- **Source Reference**: [[cite:{{ item.chunk_id }}|Source]]{% endif %}
+
+{% endfor %}
+{% endif %}

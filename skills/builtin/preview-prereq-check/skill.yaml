@@ -1,0 +1,40 @@
+id: ks.preview.prereq-check
+version: "1.0.0"
+name:
+  zh-CN: 前置知识检查与补救
+  en-US: Prerequisite Readiness Check
+description:
+  zh-CN: 诊断目标内容的前置知识依赖与薄弱环节，生成可跳转原文的补救指南。
+  en-US: Diagnose prerequisite dependencies and weak concepts, and render a remediation guide with source citations.
+stage: preview
+scope:
+  - section
+  - material
+  - course
+  - plan
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 30
+      include_neighbors: false
+  - id: analyze
+    use: llm
+    role: main
+    prompt: "prompts/analyze.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: prereq_check_v1
+  - id: render_report
+    use: render
+    prompt: "prompts/render.{{ out_lang }}.md.j2"
+output:
+  type: document
+  from: "{{ render_report.output }}"

@@ -1,0 +1,43 @@
+id: ks.mistakes.classify
+version: "1.0.0"
+name:
+  zh-CN: 错因归因分析
+  en-US: Mistake Root-Cause Classification
+description:
+  zh-CN: 分析错题的错误类型、根本原因、诊断建议并关联核心知识点。
+  en-US: Analyze mistakes to classify error type, root cause, diagnostic guidance, and link relevant knowledge points.
+stage: mistakes
+scope:
+  - mistake
+  - course
+  - material
+  - plan
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 12
+      include_neighbors: false
+      query: "{% if mistake is defined and mistake.stem %}{{ mistake.stem }}{% endif %}"
+  - id: classify
+    use: llm
+    role: main
+    prompt: "prompts/classify.{{ out_lang }}.md.j2"
+    output:
+      format: json
+      schema: mistake_classification_v1
+  - id: validate_cls
+    use: validate
+    with:
+      from: "{{ classify.output }}"
+      schema: mistake_classification_v1
+output:
+  type: mistake_classification
+  from: "{{ validate_cls.output }}"
