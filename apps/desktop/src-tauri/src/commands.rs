@@ -28,7 +28,7 @@ use crate::providers::{self, ProviderInput, ProviderKind, ProviderView, TestResu
 use crate::rag::search::{self, SearchHit};
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::SidecarInfo;
-use crate::skills::{self, SkillView};
+use crate::skills::{self, SaveCustomSkillInput, SkillDetail, SkillView};
 use crate::state::AppState;
 use crate::tasks::{
     self, ArtifactDetail, ArtifactSummary, CostEstimate, KnowledgePointView, ResolvedChunk,
@@ -481,6 +481,47 @@ fn make_task_emitter(
 pub fn skill_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SkillView>> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     skills::skill_list(&conn)
+}
+
+#[tauri::command]
+pub fn skill_get(state: State<'_, Arc<AppState>>, slug: String) -> AppResult<SkillDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::skill_get(&conn, &slug)
+}
+
+#[tauri::command]
+pub fn skill_toggle(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    enabled: bool,
+) -> AppResult<SkillView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::skill_toggle(&conn, &slug, enabled)
+}
+
+#[tauri::command]
+pub fn skill_save_custom(
+    state: State<'_, Arc<AppState>>,
+    input: SaveCustomSkillInput,
+) -> AppResult<SkillDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::skill_save_custom(&conn, input)
+}
+
+#[tauri::command]
+pub fn skill_import_md(
+    state: State<'_, Arc<AppState>>,
+    markdown: String,
+    filename: Option<String>,
+) -> AppResult<SkillDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::skill_import_md(&conn, &markdown, filename.as_deref())
+}
+
+#[tauri::command]
+pub fn skill_delete_custom(state: State<'_, Arc<AppState>>, slug: String) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::skill_delete_custom(&conn, &slug)
 }
 
 #[tauri::command]

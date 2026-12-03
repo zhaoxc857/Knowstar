@@ -752,10 +752,19 @@ fn map_retrieved_chunk_row(
     })
 }
 
-fn select_balanced_chunks(mut chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<RetrievedChunk> {
-    if top_k == 0 || chunks.len() <= top_k {
+fn interleave_balanced_chunks(
+    mut chunks: Vec<RetrievedChunk>,
+    limit: Option<usize>,
+) -> Vec<RetrievedChunk> {
+    if chunks.len() <= 1 {
         return chunks;
     }
+    let target_len = match limit {
+        Some(0) => return chunks,
+        Some(n) if chunks.len() <= n => return chunks,
+        Some(n) => n,
+        None => chunks.len(),
+    };
 
     chunks.sort_by(|a, b| {
         a.material_ord
@@ -787,12 +796,12 @@ fn select_balanced_chunks(mut chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<
 
     let mut mat_sec_cursor: HashMap<String, usize> =
         mat_order.iter().map(|m| (m.clone(), 0usize)).collect();
-    let mut selected = Vec::with_capacity(top_k);
+    let mut selected = Vec::with_capacity(target_len);
 
-    while selected.len() < top_k {
+    while selected.len() < target_len {
         let mut progressed = false;
         for mid in &mat_order {
-            if selected.len() >= top_k {
+            if selected.len() >= target_len {
                 break;
             }
             let Some(secs) = mat_sec_order.get(mid) else {
@@ -820,6 +829,15 @@ fn select_balanced_chunks(mut chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<
         }
     }
 
+    selected
+}
+
+fn select_balanced_chunks(chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<RetrievedChunk> {
+    if top_k == 0 || chunks.len() <= top_k {
+        return chunks;
+    }
+
+    let mut selected = interleave_balanced_chunks(chunks, Some(top_k));
     selected.sort_by(|a, b| {
         a.material_ord
             .cmp(&b.material_ord)
@@ -1330,6 +1348,10 @@ pub async fn execute_retrieve_step(
         .or_else(|| model_cw.map(|w| ((w as f64) * 0.55) as usize))
         .map(|b| b.clamp(1_500, 48_000));
 
+    if item.is_none() && !has_kp_priority && chunks.len() > 1 {
+        chunks = interleave_balanced_chunks(chunks, None);
+    }
+
     let mut kept_chunks: Vec<RetrievedChunk> = Vec::with_capacity(chunks.len());
     let mut acc_tokens = 0usize;
 
@@ -1346,14 +1368,12 @@ pub async fn execute_retrieve_step(
         kept_chunks.push(chunk);
     }
 
-    if has_kp_priority {
-        kept_chunks.sort_by(|a, b| {
-            a.material_ord
-                .cmp(&b.material_ord)
-                .then_with(|| a.ord.cmp(&b.ord))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
+    kept_chunks.sort_by(|a, b| {
+        a.material_ord
+            .cmp(&b.material_ord)
+            .then_with(|| a.ord.cmp(&b.ord))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let formatted_context = kept_chunks
         .iter()
@@ -3206,6 +3226,100 @@ mod tests {
         let returned = out_kp["chunks"].as_array().unwrap();
         assert!(!returned.is_empty() && returned.len() < 8, "len={}", returned.len());
         assert!(returned.iter().any(|c| c["id"] == "chk_7"));
+    }
+
+    #[tokio::test]
+    async fn execute_retrieve_step_interleaves_multi_material_under_small_context_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "MultiMat Scope", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m1', ?1, 'pdf', 'Mat 1', '/tmp/m1.pdf', 'sha1', 4, 'ready', ?2, ?2),
+                    ('m2', ?1, 'pdf', 'Mat 2', '/tmp/m2.pdf', 'sha2', 4, 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s1', 'm1', NULL, 0, 1, 'Sec 1', 1, 2),
+                    ('s2', 'm2', NULL, 0, 1, 'Sec 2', 1, 2)",
+            [],
+        )
+        .unwrap();
+
+        let big_body = "Matrix decomposition and eigenvalue theory explanation. ".repeat(35);
+        for i in 0..4 {
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, 's1', 'm1', ?2, ?3, 1, 1, NULL, 500)",
+                params![format!("m1_chk_{i}"), i, format!("M1 chunk {i}: {big_body}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, 's2', 'm2', ?2, ?3, 1, 1, NULL, 500)",
+                params![format!("m2_chk_{i}"), i, format!("M2 chunk {i}: {big_body}")],
+            )
+            .unwrap();
+        }
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: std::sync::Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let scope = {
+            let conn = state.db.lock().unwrap();
+            resolve_scope_context(&conn, "course", &course.id, None).unwrap()
+        };
+        let step = SkillStepDef {
+            id: "ctx".to_string(),
+            step_use: crate::skills::loader::StepKind::Retrieve,
+            over: None,
+            role: None,
+            prompt: None,
+            when: None,
+            with: serde_yaml_ng::from_str("top_k: 8\ninclude_neighbors: false\nmax_context_tokens: 1500\n").unwrap(),
+            output: None,
+            steps: Vec::new(),
+        };
+        let env = minijinja::Environment::new();
+        let out = execute_retrieve_step(
+            &state,
+            &scope,
+            &step,
+            None,
+            &env,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+
+        let chunks = out["chunks"].as_array().unwrap();
+        assert!(chunks.len() >= 2 && chunks.len() < 8, "len={}", chunks.len());
+        assert!(chunks.iter().any(|c| c["materialId"] == "m1"));
+        assert!(chunks.iter().any(|c| c["materialId"] == "m2"));
+
+        // Verify canonical (material_ord, ord, id) order after truncation
+        let mats: Vec<&str> = chunks
+            .iter()
+            .map(|c| c["materialId"].as_str().unwrap())
+            .collect();
+        let first_m2 = mats.iter().position(|m| *m == "m2").unwrap();
+        assert!(mats[..first_m2].iter().all(|m| *m == "m1"));
+        assert!(mats[first_m2..].iter().all(|m| *m == "m2"));
     }
 
     #[test]

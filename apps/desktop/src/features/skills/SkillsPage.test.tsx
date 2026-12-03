@@ -1,0 +1,309 @@
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SkillsPage } from "@/features/skills/SkillsPage";
+import type { SaveCustomSkillInput, SkillDetail, SkillView } from "@/lib/ipc";
+import { renderWithProviders } from "@/test/testUtils";
+
+const BUILTIN_DETAIL: SkillDetail = {
+  id: "ks.learn.lecture-notes",
+  version: "1.0.0",
+  source: "builtin",
+  stage: "learn",
+  scope: ["section", "material", "course", "plan"],
+  name: { "zh-CN": "章节讲义", "en-US": "Chapter Lecture Notes" },
+  description: { "zh-CN": "生成讲义", "en-US": "Generate lecture notes" },
+  params: { detail: { type: "enum", values: ["brief", "standard", "deep"] } },
+  enabled: true,
+  outputType: "document",
+  definitionYaml: "id: ks.learn.lecture-notes\nversion: '1.0.0'\n",
+  steps: [
+    { id: "ctx", use: "retrieve", with: { top_k: 40 } },
+    { id: "draft", use: "llm", role: "main", prompt: "prompts/lecture.{{ out_lang }}.md.j2" },
+  ],
+  output: { type: "document", from: "{{ draft.output }}" },
+  promptTemplates: {
+    "prompts/lecture.zh-CN.md.j2": "<!-- SYSTEM -->\n中文讲义\n<!-- USER -->\n{{ ctx.output.formattedContext }}",
+    "prompts/lecture.en-US.md.j2": "<!-- SYSTEM -->\nEnglish notes\n<!-- USER -->\n{{ ctx.output.formattedContext }}",
+  },
+  skillMd: "---\nid: ks.learn.lecture-notes\n---\n\nLecture notes prompt",
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const CUSTOM_DETAIL: SkillDetail = {
+  id: "custom.formula-sheet",
+  version: "1.0.0",
+  source: "custom",
+  stage: "any",
+  scope: ["course", "material"],
+  name: { "zh-CN": "公式速查", "en-US": "Formula Sheet" },
+  description: { "zh-CN": "汇总核心公式", "en-US": "Summarize core formulas" },
+  params: {},
+  enabled: true,
+  outputType: "document",
+  definitionYaml: "id: custom.formula-sheet\nversion: '1.0.0'\n",
+  steps: [
+    { id: "ctx", use: "retrieve", with: { top_k: 24 } },
+    { id: "run", use: "llm", role: "main", prompt: "prompts/main.{{ out_lang }}.md.j2" },
+  ],
+  output: { type: "document", from: "{{ run.output }}" },
+  promptTemplates: {
+    "prompts/main.zh-CN.md.j2": "<!-- SYSTEM -->\n公式\n<!-- USER -->\n{{ ctx.output.formattedContext }}",
+    "prompts/main.en-US.md.j2": "<!-- SYSTEM -->\nFormulas\n<!-- USER -->\n{{ ctx.output.formattedContext }}",
+  },
+  skillMd: "---\nid: custom.formula-sheet\n---\n\nFormula Sheet",
+  createdAt: 2000,
+  updatedAt: 2000,
+};
+
+function toSummary(detail: SkillDetail): SkillView {
+  return {
+    id: detail.id,
+    version: detail.version,
+    source: detail.source,
+    stage: detail.stage,
+    scope: detail.scope,
+    name: detail.name,
+    description: detail.description,
+    params: detail.params,
+    enabled: detail.enabled,
+    outputType: detail.outputType,
+  };
+}
+
+describe("SkillsPage", () => {
+  let store: Map<string, SkillDetail>;
+
+  beforeEach(() => {
+    store = new Map([
+      [BUILTIN_DETAIL.id, { ...BUILTIN_DETAIL }],
+      [CUSTOM_DETAIL.id, { ...CUSTOM_DETAIL }],
+    ]);
+  });
+
+  afterEach(() => {
+    clearMocks();
+    vi.restoreAllMocks();
+  });
+
+  it("lists, filters, inspects, and toggles skills", async () => {
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        const d = store.get(String(a.slug));
+        if (!d) throw { code: "skill_not_found", message: "missing" };
+        return d;
+      }
+      if (cmd === "skill_toggle") {
+        const d = store.get(String(a.slug))!;
+        const updated = { ...d, enabled: Boolean(a.enabled) };
+        store.set(d.id, updated);
+        return toSummary(updated);
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+
+    await screen.findByTestId("skill-card-ks.learn.lecture-notes");
+    expect(screen.getByTestId("skill-card-custom.formula-sheet")).toBeInTheDocument();
+
+    // Builtin cannot be deleted or edited directly
+    await screen.findByTestId("skill-duplicate-btn");
+    expect(screen.queryByTestId("skill-edit-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("skill-delete-ks.learn.lecture-notes")).not.toBeInTheDocument();
+
+    // Switch inspector tabs
+    fireEvent.click(screen.getByTestId("skill-tab-prompts"));
+    expect(screen.getByText("prompts/lecture.zh-CN.md.j2")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("skill-tab-yaml"));
+    expect(screen.getAllByText(/id: ks\.learn\.lecture-notes/).length).toBeGreaterThanOrEqual(1);
+
+    // Toggle builtin enabled -> false
+    fireEvent.click(screen.getByTestId("skill-toggle-ks.learn.lecture-notes"));
+    await waitFor(() => {
+      expect(screen.getByTestId("skill-toggle-ks.learn.lecture-notes")).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+    });
+
+    // Filter by source = custom
+    fireEvent.change(screen.getByTestId("skills-source-filter"), {
+      target: { value: "custom" },
+    });
+    expect(screen.queryByTestId("skill-card-ks.learn.lecture-notes")).not.toBeInTheDocument();
+    expect(screen.getByTestId("skill-card-custom.formula-sheet")).toBeInTheDocument();
+
+    // Search filter
+    fireEvent.change(screen.getByTestId("skills-source-filter"), {
+      target: { value: "all" },
+    });
+    fireEvent.change(screen.getByTestId("skills-search-input"), {
+      target: { value: "公式" },
+    });
+    expect(screen.getByTestId("skill-card-custom.formula-sheet")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-card-ks.learn.lecture-notes")).not.toBeInTheDocument();
+  });
+
+  it("creates custom skill and displays backend validation errors inline", async () => {
+    const savedInputs: SaveCustomSkillInput[] = [];
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        return store.get(String(a.slug))!;
+      }
+      if (cmd === "skill_save_custom") {
+        const input = a.input as SaveCustomSkillInput;
+        savedInputs.push(input);
+        if (input.id === "ks.learn.lecture-notes") {
+          throw { code: "skill_invalid", message: "Cannot overwrite builtin skill" };
+        }
+        const created: SkillDetail = {
+          ...CUSTOM_DETAIL,
+          id: input.id ?? "custom.new-skill",
+          name: input.name ?? { "zh-CN": "新技能", "en-US": "New Skill" },
+          description: input.description ?? { "zh-CN": "描述", "en-US": "Desc" },
+        };
+        store.set(created.id, created);
+        return created;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    await screen.findByTestId("skills-create-btn");
+
+    fireEvent.click(screen.getByTestId("skills-create-btn"));
+    await screen.findByTestId("skill-editor-modal");
+
+    // Attempt invalid overwrite -> role="alert"
+    fireEvent.change(screen.getByTestId("skill-editor-slug"), {
+      target: { value: "ks.learn.lecture-notes" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-zh"), {
+      target: { value: "冲突" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-en"), {
+      target: { value: "Conflict" },
+    });
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+
+    const alert = await screen.findByTestId("skill-editor-error");
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(alert.textContent).toContain("Cannot overwrite builtin skill");
+
+    // Fix slug & save
+    fireEvent.change(screen.getByTestId("skill-editor-slug"), {
+      target: { value: "custom.derivation-map" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-zh"), {
+      target: { value: "推导梳理" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-en"), {
+      target: { value: "Derivation Map" },
+    });
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-editor-modal")).not.toBeInTheDocument();
+    });
+    expect(savedInputs).toHaveLength(2);
+    expect(savedInputs[1].id).toBe("custom.derivation-map");
+    await screen.findByTestId("skill-card-custom.derivation-map");
+  });
+
+  it("imports SKILL.md via file picker or paste, exports SKILL.md, and deletes custom skill via ConfirmModal", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const createObjectUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:mock-skill");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        return store.get(String(a.slug))!;
+      }
+      if (cmd === "skill_import_md") {
+        const md = String(a.markdown ?? "");
+        if (!md.startsWith("---")) {
+          throw { code: "skill_invalid", message: "Missing frontmatter" };
+        }
+        const imported: SkillDetail = {
+          ...CUSTOM_DETAIL,
+          id: "custom.proof-coach",
+          source: "skill_md",
+          name: { "zh-CN": "Proof Coach", "en-US": "Proof Coach" },
+          skillMd: md,
+        };
+        store.set(imported.id, imported);
+        return imported;
+      }
+      if (cmd === "skill_delete_custom") {
+        store.delete(String(a.slug));
+        return null;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    await screen.findByTestId("skills-import-btn");
+
+    // Open import modal & test invalid input alert
+    fireEvent.click(screen.getByTestId("skills-import-btn"));
+    await screen.findByTestId("skill-import-modal");
+    fireEvent.change(screen.getByTestId("skill-import-textarea"), {
+      target: { value: "invalid markdown" },
+    });
+    fireEvent.click(screen.getByTestId("skill-import-submit"));
+    const importErr = await screen.findByTestId("skill-import-error");
+    expect(importErr).toHaveAttribute("role", "alert");
+
+    // Upload valid .md file via file input
+    const mdContent = "---\nname: Proof Coach\n---\n\nGuide proofs step by step.\n";
+    const file = new File([mdContent], "proof-coach.md", { type: "text/markdown" });
+    fireEvent.change(screen.getByTestId("skill-import-file-input"), {
+      target: { files: [file] },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("skill-import-textarea")).toHaveValue(mdContent);
+    });
+    fireEvent.click(screen.getByTestId("skill-import-submit"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-import-modal")).not.toBeInTheDocument();
+    });
+    await screen.findByTestId("skill-card-custom.proof-coach");
+
+    // Export SKILL.md
+    fireEvent.click(await screen.findByTestId("skill-export-md-btn"));
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:mock-skill");
+
+    // Delete via ConfirmModal (NOT window.confirm)
+    fireEvent.click(screen.getByTestId("skill-delete-custom.proof-coach"));
+    await screen.findByTestId("confirm-modal");
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-card-custom.proof-coach")).not.toBeInTheDocument();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+  });
+});

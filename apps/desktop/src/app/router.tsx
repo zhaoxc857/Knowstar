@@ -4,7 +4,7 @@ import { ArtifactDetailPage } from "@/features/artifacts/ArtifactDetailPage";
 import { CourseDetailPage } from "@/features/courses/CourseDetailPage";
 import { CoursesPage } from "@/features/courses/CoursesPage";
 import { HomePage } from "@/features/home/HomePage";
-import { SkillsPage } from "@/features/placeholders";
+import { SkillsPage } from "@/features/skills/SkillsPage";
 import { PlanDetailPage } from "@/features/plans/PlanDetailPage";
 import { PlansPage } from "@/features/plans/PlansPage";
 import { PlaygroundPage } from "@/features/playground/PlaygroundPage";

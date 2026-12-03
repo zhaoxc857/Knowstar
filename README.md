@@ -8,17 +8,20 @@
 
 </div>
 
-> [!WARNING]
-> 项目处于早期开发阶段（M0 工程骨架），尚未发布可用版本。
+## ✨ 核心特性
 
-## ✨ 特性（规划中）
-
-- 📚 **多格式导入**：PDF / PPTX / DOCX / EPUB / Markdown，支持扫描件 OCR 与图像理解
-- 🧭 **五阶段学习流**：预习 → 正式学习 → 课后练习 → 错题集 → 复习（FSRS 间隔重复）
-- 🧩 **Skills 体系**：内置学习 Skills，支持自定义并兼容导入 `SKILL.md`
-- 🤖 **多模型**：默认 DeepSeek，兼容任意 OpenAI 兼容接口（通义、智谱、Kimi、Ollama…）
-- 📄 **多格式导出**：Markdown / PDF / DOCX / 交互式 HTML / 思维导图 / Anki
-- 🔒 **本地优先**：数据存本地，API Key 存系统钥匙串
+- 📚 **多格式导入与阅读**：支持 PDF / PPTX / DOCX / EPUB / Markdown / TXT，集成 RapidOCR 扫描件识别、可选视觉模型理解、`bge-m3` + FTS5 混合检索及内置双栏原文阅读器与页码跳转
+- 🗂️ **灵活组织模式**：支持课程（Courses）、独立单文件（Single-File）与跨课程学习计划（Study Plans + 每日学习排程）
+- 🧭 **五阶段学习流**：
+  - **预习**：课程导读、前置知识自检与诊断小测
+  - **正式学习**：三档详细度讲义（含公式/图表/原文引用）、知识点抽取与断点续跑 TaskRunner
+  - **课后练习**：学科加权出题、客观题自动判分、主观题 Rubric AI 批改与申诉、真题导入
+  - **错题集**：拍照录入、错因分类与针对性变式题训练
+  - **复习**：FSRS 间隔重复记忆卡、知识掌握度图谱与考前速记单
+- 💬 **上下文 AI 助教**：基于 RAG 检索与当前学习上下文（课程 / 计划 / 资料 / 知识点 / 错题 / 产物）流式问答，支持持久化会话与可点击的原文页码引用
+- 🧩 **Skills 管理器**：12 个内置学习 Skills（支持启用/禁用切换与复制定制）、可视化/YAML 自定义 Skill 编辑器，以及 `SKILL.md` 导入与导出
+- 🤖 **多模型与多格式导出**：默认 DeepSeek，兼容 OpenAI-compatible / Anthropic / Gemini；支持导出 Markdown、ZIP、Pandoc DOCX、Typst PDF、Anki（`.apkg` / `.csv`）与思维导图（HTML / XMind / OPML）
+- 🔒 **本地优先**：数据与向量索引存储于本地 SQLite，API Key 加密存放于系统钥匙串
 
 ## 🏗️ 技术栈
 

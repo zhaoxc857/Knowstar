@@ -97,7 +97,10 @@ export function GenerationPanel({
   const availableSkills = useMemo(
     () =>
       (skillsQuery.data ?? []).filter(
-        (s) => s.enabled && s.stage === "learn" && s.scope.includes(scopeKind),
+        (s) =>
+          s.enabled &&
+          (s.stage === "learn" || s.stage === "any") &&
+          s.scope.includes(scopeKind),
       ),
     [scopeKind, skillsQuery.data],
   );
@@ -310,9 +313,22 @@ export function GenerationPanel({
           )}
 
           <div className="space-y-2">
-            <Label>{t("generate.skillLabel")}</Label>
+            <div className="flex items-center justify-between gap-2">
+              <Label>{t("generate.skillLabel")}</Label>
+              <Link to="/skills" className="text-xs text-primary hover:underline">
+                {t("skills.manageLink")}
+              </Link>
+            </div>
             {skillsQuery.isLoading ? (
               <div className="text-xs text-muted-foreground">{t("common.loading")}</div>
+            ) : skillsQuery.error ? (
+              <div
+                role="alert"
+                data-testid="generate-skills-error"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                {errorText(skillsQuery.error)}
+              </div>
             ) : availableSkills.length === 0 ? (
               <div className="text-xs text-muted-foreground">{t("generate.noSkills")}</div>
             ) : (
@@ -333,8 +349,20 @@ export function GenerationPanel({
                           : "border-border bg-card hover:bg-accent/50",
                       )}
                     >
-                      <div className="text-sm font-medium text-foreground">
-                        {getLocalizedSkillText(skill.name, i18n.language, skill.id)}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium text-foreground">
+                          {getLocalizedSkillText(skill.name, i18n.language, skill.id)}
+                        </span>
+                        {skill.source !== "builtin" && (
+                          <Badge
+                            data-testid={`skill-custom-badge-${skill.id}`}
+                            className="shrink-0 border-primary/40 bg-primary/10 text-[10px] text-primary"
+                          >
+                            {skill.source === "skill_md"
+                              ? t("skills.importedBadge")
+                              : t("skills.customBadge")}
+                          </Badge>
+                        )}
                       </div>
                       <div className="mt-1 text-xs text-muted-foreground">
                         {getLocalizedSkillText(skill.description, i18n.language, "")}

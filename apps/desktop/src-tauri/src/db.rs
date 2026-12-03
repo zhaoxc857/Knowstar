@@ -12,6 +12,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (3, include_str!("../migrations/0003_m2.sql")),
     (4, include_str!("../migrations/0004_m3.sql")),
     (5, include_str!("../migrations/0005_m4_tutor.sql")),
+    (6, include_str!("../migrations/0006_m5_skills.sql")),
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -85,7 +86,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -147,7 +148,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 5);
+        assert_eq!(version_after, 6);
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {
@@ -159,6 +160,18 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(has_col, 1, "missing llm_usage.{col}");
+        }
+
+        // Verify skill M5 columns exist
+        for col in ["prompt_templates_json", "skill_md"] {
+            let has_col: i32 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('skill') WHERE name = ?1",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_col, 1, "missing skill.{col}");
         }
     }
 

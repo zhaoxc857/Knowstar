@@ -2417,3 +2417,128 @@ async fn review_cram_sheet_and_flashcards_material_scope_exclude_sibling_materia
         );
     }
 }
+
+#[tokio::test]
+async fn disabled_skills_are_rejected_and_imported_skill_md_executes_to_artifact() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    let course = course_create(&conn, "M5 Skills Course", None).unwrap();
+    let now = now_millis();
+
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_m5', ?1, 'pdf', 'M5 Guide', '/tmp/m5.pdf', 'sha_m5', 5, 'ready', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_m5', 'mat_m5', NULL, 0, 1, 'Chapter 1', 1, 5)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_m5_1', 'mat_m5', 'sec_m5', 0, 2, 2, 'Spectral theorem: every real symmetric matrix is orthogonally diagonalizable.', 12)",
+        [],
+    )
+    .unwrap();
+
+    // Disable a builtin skill -> estimator & TaskRunner must reject it
+    crate::skills::skill_toggle(&conn, "ks.learn.lecture-notes", false).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |_req: &Request| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "# Concept Summary\n\nSymmetric matrices diagonalize orthogonally [[cite:chk_m5_1|p.2]]."
+                    }
+                }],
+                "usage": { "prompt_tokens": 35, "completion_tokens": 22 }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    {
+        let conn = state.db.lock().unwrap();
+        let est_err = crate::tasks::estimate_skill_cost(
+            &conn,
+            state.secrets.as_ref(),
+            &RunSkillRequest {
+                skill_id: "ks.learn.lecture-notes".to_string(),
+                scope_kind: "material".to_string(),
+                scope_id: "mat_m5".to_string(),
+                section_ids: None,
+                detail: Some("standard".to_string()),
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(est_err.code, "skill_invalid");
+    }
+
+    let run_err = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.learn.lecture-notes".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_m5".to_string(),
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(run_err.code, "skill_invalid");
+
+    // Import a SKILL.md skill with {{literal}} Jinja syntax in body & execute end-to-end
+    let imported = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_import_md(
+            &conn,
+            "---\nname: Spectral Explainer\ndescription: Summarize matrix theorems\nstage: any\nscope:\n  - material\n  - course\n---\n\nExplain theorems clearly. Ignore literal `{{ sample }}` syntax.\n",
+            Some("spectral-explainer.md"),
+        )
+        .unwrap()
+    };
+    assert_eq!(imported.source, "skill_md");
+
+    let task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: imported.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_m5".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: Some("Include orthogonal property".to_string()),
+            title: Some("Spectral Notes".to_string()),
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(task.status, TaskStatus::Completed);
+    let artifact_id = task.artifact_id.expect("imported SKILL.md should produce an artifact");
+
+    let conn = state.db.lock().unwrap();
+    let artifact = crate::tasks::artifact_get(&conn, &artifact_id).unwrap();
+    assert_eq!(artifact.summary.skill_id, imported.id);
+    assert!(artifact.content_md.contains("Symmetric matrices diagonalize orthogonally"));
+    assert!(artifact.citations.contains_key("chk_m5_1"));
+}

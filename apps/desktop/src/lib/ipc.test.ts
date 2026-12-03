@@ -194,4 +194,74 @@ describe("M1 IPC contract & PDF/error helpers", () => {
       "找不到文件：/missing.pdf",
     );
   });
+
+  it("invokes M5 skill IPC commands with expected camelCase wire payloads", async () => {
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === "skill_get" || cmd === "skill_save_custom" || cmd === "skill_import_md") {
+        return {
+          id: "custom.demo",
+          version: "1.0.0",
+          source: "custom",
+          stage: "learn",
+          scope: ["material"],
+          name: { "zh-CN": "示例", "en-US": "Demo" },
+          description: { "zh-CN": "描述", "en-US": "Desc" },
+          params: {},
+          enabled: true,
+          outputType: "document",
+          definitionYaml: "id: custom.demo",
+          steps: [],
+          output: { type: "document", from: "{{ run.output }}" },
+          promptTemplates: {},
+          skillMd: "---\nname: Demo\n---\nBody",
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      }
+      if (cmd === "skill_toggle") {
+        return {
+          id: "custom.demo",
+          version: "1.0.0",
+          source: "custom",
+          stage: "learn",
+          scope: ["material"],
+          name: { "zh-CN": "示例", "en-US": "Demo" },
+          description: { "zh-CN": "描述", "en-US": "Desc" },
+          params: {},
+          enabled: false,
+          outputType: "document",
+        };
+      }
+      if (cmd === "skill_delete_custom") {
+        return null;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    await api.skillGet("custom.demo");
+    await api.skillToggle("custom.demo", false);
+    await api.skillSaveCustom({
+      slug: null,
+      id: "custom.demo",
+      stage: "learn",
+      scope: ["material"],
+      name: { "zh-CN": "示例", "en-US": "Demo" },
+      description: { "zh-CN": "描述", "en-US": "Desc" },
+      promptTemplates: { "prompts/main.zh-CN.md.j2": "zh", "prompts/main.en-US.md.j2": "en" },
+    });
+    await api.skillImportMd("---\nname: Demo\n---\nBody", "demo.md");
+    await api.skillDeleteCustom("custom.demo");
+
+    expect(calls[0]).toEqual({ cmd: "skill_get", args: { slug: "custom.demo" } });
+    expect(calls[1]).toEqual({ cmd: "skill_toggle", args: { slug: "custom.demo", enabled: false } });
+    expect(calls[2].cmd).toBe("skill_save_custom");
+    expect((calls[2].args as { input: { id: string } }).input.id).toBe("custom.demo");
+    expect(calls[3]).toEqual({
+      cmd: "skill_import_md",
+      args: { markdown: "---\nname: Demo\n---\nBody", filename: "demo.md" },
+    });
+    expect(calls[4]).toEqual({ cmd: "skill_delete_custom", args: { slug: "custom.demo" } });
+  });
 });

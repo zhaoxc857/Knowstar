@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::skills::registry::{BUILTIN_SKILLS, builtin_templates_map};
+use crate::skills::template::{build_jinja_env, render_inline_template};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +114,59 @@ pub struct SkillView {
     pub params: serde_json::Value,
     pub enabled: bool,
     pub output_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDetail {
+    pub id: String,
+    pub version: String,
+    pub source: String,
+    pub stage: String,
+    pub scope: Vec<String>,
+    pub name: HashMap<String, String>,
+    pub description: HashMap<String, String>,
+    pub params: serde_json::Value,
+    pub enabled: bool,
+    pub output_type: String,
+    pub definition_yaml: String,
+    pub steps: Vec<SkillStepDef>,
+    pub output: SkillOutputDef,
+    pub prompt_templates: HashMap<String, String>,
+    pub skill_md: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveCustomSkillInput {
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub scope: Option<Vec<String>>,
+    #[serde(default)]
+    pub name: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub description: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub detail_enabled: Option<bool>,
+    #[serde(default)]
+    pub output_type: Option<String>,
+    #[serde(default)]
+    pub definition_yaml: Option<String>,
+    #[serde(default)]
+    pub prompt_templates: HashMap<String, String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub skill_md: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,7 +301,8 @@ pub fn seed_builtin_skills(conn: &Connection) -> AppResult<()> {
                     "UPDATE skill
                      SET version = ?1, source = 'builtin', stage = ?2, scope_json = ?3,
                          name_json = ?4, description_json = ?5, definition_yaml = ?6,
-                         enabled = 1, deleted_at = NULL, updated_at = ?7
+                         enabled = CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE enabled END,
+                         deleted_at = NULL, updated_at = ?7
                      WHERE id = ?8",
                     params![
                         def.version,
@@ -325,9 +380,9 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
 }
 
 pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<LoadedSkill> {
-    let row: Option<(String, String, String, String, bool)> = conn
+    let row: Option<(String, String, String, String, bool, String)> = conn
         .query_row(
-            "SELECT id, slug, source, definition_yaml, enabled
+            "SELECT id, slug, source, definition_yaml, enabled, COALESCE(prompt_templates_json, '{}')
              FROM skill
              WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
             [skill_id_or_slug],
@@ -338,12 +393,13 @@ pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<
                     r.get(2)?,
                     r.get(3)?,
                     r.get::<_, i64>(4)? != 0,
+                    r.get(5)?,
                 ))
             },
         )
         .optional()?;
 
-    let (row_id, slug, source, yaml, enabled) =
+    let (row_id, slug, source, yaml, enabled, templates_json) =
         row.ok_or_else(|| AppError::skill_not_found(skill_id_or_slug))?;
     if !enabled {
         return Err(AppError::skill_invalid(format!(
@@ -354,7 +410,7 @@ pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<
     let templates = if source == "builtin" {
         builtin_templates_map(&slug)
     } else {
-        HashMap::new()
+        parse_templates_json(&templates_json)?
     };
 
     Ok(LoadedSkill {
@@ -363,4 +419,1340 @@ pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<
         source,
         templates,
     })
+}
+
+fn validate_slug(slug: &str) -> AppResult<&str> {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(AppError::skill_invalid(
+            "Skill id/slug must be between 1 and 128 characters",
+        ));
+    }
+    if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
+        return Err(AppError::skill_invalid(format!(
+            "Invalid skill id/slug '{trimmed}'"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(AppError::skill_invalid(format!(
+            "Skill id/slug '{trimmed}' may only contain ASCII letters, digits, '.', '_', or '-'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn parse_templates_json(raw: &str) -> AppResult<HashMap<String, String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    serde_json::from_str::<HashMap<String, String>>(trimmed).map_err(|e| {
+        AppError::skill_invalid(format!("Invalid prompt_templates_json: {e}"))
+    })
+}
+
+fn validate_steps_templates(
+    steps: &[SkillStepDef],
+    templates: &HashMap<String, String>,
+    env: &minijinja::Environment<'static>,
+    check_env: &mut minijinja::Environment<'static>,
+    inline_idx: &mut usize,
+) -> AppResult<()> {
+    for step in steps {
+        if let Some(ref when_expr) = step.when {
+            let trimmed = when_expr.trim();
+            if !trimmed.is_empty() {
+                let expr_src = trimmed
+                    .strip_prefix("{{")
+                    .and_then(|s| s.strip_suffix("}}"))
+                    .map(str::trim)
+                    .unwrap_or(trimmed);
+                env.compile_expression(expr_src).map_err(|e| {
+                    AppError::skill_invalid(format!(
+                        "Invalid 'when' expression '{}' in step '{}': {e}",
+                        when_expr, step.id
+                    ))
+                })?;
+            }
+        }
+
+        if step.step_use == StepKind::Llm || step.prompt.is_some() {
+            let prompt_raw = step.prompt.as_deref().map(str::trim).unwrap_or("");
+            if !prompt_raw.is_empty() {
+                for lang in ["zh-CN", "en-US"] {
+                    let resolved = render_inline_template(
+                        env,
+                        prompt_raw,
+                        &serde_json::json!({ "out_lang": lang }),
+                    )?;
+                    let key = resolved.trim();
+                    if key.is_empty() {
+                        return Err(AppError::skill_invalid(format!(
+                            "Step '{}' resolved to an empty prompt template name for '{}'",
+                            step.id, lang
+                        )));
+                    }
+                    let tmpl_src = templates.get(key).ok_or_else(|| {
+                        AppError::skill_invalid(format!(
+                            "Step '{}' references missing prompt template '{key}'",
+                            step.id
+                        ))
+                    })?;
+                    if tmpl_src.trim().is_empty() {
+                        return Err(AppError::skill_invalid(format!(
+                            "Prompt template '{key}' in step '{}' cannot be empty",
+                            step.id
+                        )));
+                    }
+                }
+            }
+        }
+
+        if step.step_use == StepKind::Render
+            && let Some(inline_tmpl) = step.with.get("template").and_then(|v| v.as_str())
+        {
+            *inline_idx += 1;
+            let name = format!("__inline_render_{inline_idx}__");
+            check_env
+                .add_template_owned(name, inline_tmpl.to_string())
+                .map_err(|e| {
+                    AppError::skill_invalid(format!(
+                        "Invalid inline render template in step '{}': {e}",
+                        step.id
+                    ))
+                })?;
+        }
+
+        if step.step_use == StepKind::Map {
+            validate_steps_templates(&step.steps, templates, env, check_env, inline_idx)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_skill_templates(
+    def: &SkillDefinition,
+    templates: &HashMap<String, String>,
+) -> AppResult<()> {
+    let env = build_jinja_env(templates)?;
+    let mut check_env = build_jinja_env(templates)?;
+    let mut inline_idx = 0usize;
+    validate_steps_templates(&def.steps, templates, &env, &mut check_env, &mut inline_idx)?;
+
+    check_env
+        .add_template_owned("__output_from__".to_string(), def.output.from.clone())
+        .map_err(|e| AppError::skill_invalid(format!("Invalid output.from template: {e}")))?;
+
+    Ok(())
+}
+
+fn synthesize_skill_md(def: &SkillDefinition, templates: &HashMap<String, String>) -> String {
+    #[derive(Serialize)]
+    struct Frontmatter<'a> {
+        id: &'a str,
+        version: &'a str,
+        name: BTreeMap<&'a str, &'a str>,
+        description: BTreeMap<&'a str, &'a str>,
+        stage: &'a str,
+        scope: &'a [String],
+        output_type: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<bool>,
+    }
+
+    let name_map: BTreeMap<&str, &str> = def
+        .name
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let desc_map: BTreeMap<&str, &str> = def
+        .description
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let fm = Frontmatter {
+        id: &def.id,
+        version: &def.version,
+        name: name_map,
+        description: desc_map,
+        stage: &def.stage,
+        scope: &def.scope,
+        output_type: &def.output.output_type,
+        detail: if def.params.contains_key("detail") {
+            Some(true)
+        } else {
+            None
+        },
+    };
+    let fm_yaml = serde_yaml_ng::to_string(&fm).unwrap_or_default();
+
+    let mut keys: Vec<&String> = templates.keys().collect();
+    keys.sort();
+    let chosen_body = templates
+        .get("prompts/skill.md.j2")
+        .or_else(|| {
+            keys.iter()
+                .find(|k| k.contains("en-US"))
+                .and_then(|k| templates.get(*k))
+        })
+        .or_else(|| {
+            keys.iter()
+                .find(|k| k.contains("zh-CN"))
+                .and_then(|k| templates.get(*k))
+        })
+        .or_else(|| keys.first().and_then(|k| templates.get(*k)))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            def.description
+                .get("en-US")
+                .or_else(|| def.description.get("zh-CN"))
+                .cloned()
+                .unwrap_or_else(|| def.id.clone())
+        });
+
+    format!("---\n{}---\n\n{}\n", fm_yaml, chosen_body)
+}
+
+struct SkillRow {
+    slug: String,
+    source: String,
+    definition_yaml: String,
+    enabled: bool,
+    templates_json: String,
+    skill_md: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
+    let row: Option<SkillRow> = conn
+        .query_row(
+            "SELECT slug, source, definition_yaml, enabled,
+                    COALESCE(prompt_templates_json, '{}'), skill_md, created_at, updated_at
+             FROM skill
+             WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+            [slug],
+            |r| {
+                Ok(SkillRow {
+                    slug: r.get(0)?,
+                    source: r.get(1)?,
+                    definition_yaml: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    templates_json: r.get(4)?,
+                    skill_md: r.get(5)?,
+                    created_at: r.get(6)?,
+                    updated_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+
+    let SkillRow {
+        slug: row_slug,
+        source,
+        definition_yaml,
+        enabled,
+        templates_json,
+        skill_md: stored_skill_md,
+        created_at,
+        updated_at,
+    } = row.ok_or_else(|| AppError::skill_not_found(slug))?;
+    let def = parse_and_validate_skill_yaml(&definition_yaml)?;
+    let prompt_templates = if source == "builtin" {
+        builtin_templates_map(&row_slug)
+    } else {
+        parse_templates_json(&templates_json)?
+    };
+    let skill_md = stored_skill_md
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| synthesize_skill_md(&def, &prompt_templates));
+    let params_val = serde_json::to_value(&def.params)?;
+
+    Ok(SkillDetail {
+        id: def.id,
+        version: def.version,
+        source,
+        stage: def.stage,
+        scope: def.scope,
+        name: def.name,
+        description: def.description,
+        params: params_val,
+        enabled,
+        output_type: def.output.output_type.clone(),
+        definition_yaml,
+        steps: def.steps,
+        output: def.output,
+        prompt_templates,
+        skill_md,
+        created_at,
+        updated_at,
+    })
+}
+
+pub fn skill_toggle(conn: &Connection, slug: &str, enabled: bool) -> AppResult<SkillView> {
+    let now = now_millis();
+    let changed = conn.execute(
+        "UPDATE skill
+         SET enabled = ?1, updated_at = ?2
+         WHERE (slug = ?3 OR id = ?3) AND deleted_at IS NULL",
+        params![if enabled { 1 } else { 0 }, now, slug],
+    )?;
+    if changed == 0 {
+        return Err(AppError::skill_not_found(slug));
+    }
+
+    let (source, yaml, is_enabled): (String, String, bool) = conn.query_row(
+        "SELECT source, definition_yaml, enabled
+         FROM skill
+         WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+        [slug],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+    )?;
+    let def = parse_and_validate_skill_yaml(&yaml)?;
+    let params_val = serde_json::to_value(&def.params)?;
+    Ok(SkillView {
+        id: def.id,
+        version: def.version,
+        source,
+        stage: def.stage,
+        scope: def.scope,
+        name: def.name,
+        description: def.description,
+        params: params_val,
+        enabled: is_enabled,
+        output_type: def.output.output_type,
+    })
+}
+
+fn fill_bilingual_map(
+    input: Option<HashMap<String, String>>,
+    label: &str,
+) -> AppResult<HashMap<String, String>> {
+    let mut map = input.unwrap_or_default();
+    let zh = map
+        .get("zh-CN")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let en = map
+        .get("en-US")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (zh, en) {
+        (Some(z), Some(e)) => {
+            map.insert("zh-CN".to_string(), z);
+            map.insert("en-US".to_string(), e);
+            Ok(map)
+        }
+        (Some(z), None) => {
+            map.insert("zh-CN".to_string(), z.clone());
+            map.insert("en-US".to_string(), z);
+            Ok(map)
+        }
+        (None, Some(e)) => {
+            map.insert("zh-CN".to_string(), e.clone());
+            map.insert("en-US".to_string(), e);
+            Ok(map)
+        }
+        (None, None) => Err(AppError::skill_invalid(format!(
+            "Skill {label} must provide zh-CN or en-US text"
+        ))),
+    }
+}
+
+struct PersistCustomSkillArgs<'a> {
+    orig_slug: Option<&'a str>,
+    def: &'a SkillDefinition,
+    definition_yaml: &'a str,
+    templates: &'a HashMap<String, String>,
+    source_label: &'a str,
+    enabled: Option<bool>,
+    skill_md: Option<&'a str>,
+}
+
+fn persist_custom_skill_internal(
+    conn: &Connection,
+    args: PersistCustomSkillArgs<'_>,
+) -> AppResult<SkillDetail> {
+    let PersistCustomSkillArgs {
+        orig_slug,
+        def,
+        definition_yaml,
+        templates,
+        source_label,
+        enabled,
+        skill_md,
+    } = args;
+    validate_slug(&def.id)?;
+    validate_skill_templates(def, templates)?;
+
+    if let Some(orig) = orig_slug {
+        let orig_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, source FROM skill WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+                [orig],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((_, src)) = &orig_row
+            && src == "builtin"
+        {
+            return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+        }
+    }
+
+    let existing_target: Option<(String, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT id, source, deleted_at FROM skill WHERE slug = ?1",
+            [&def.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    if let Some((_, ref src, _)) = existing_target
+        && src == "builtin"
+    {
+        return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+    }
+
+    let orig_row_id = if let Some(orig) = orig_slug
+        && orig != def.id
+    {
+        let found: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, source FROM skill WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+                [orig],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((oid, src)) = found {
+            if src == "builtin" {
+                return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+            }
+            if let Some((ref tid, _, deleted_at)) = existing_target
+                && tid != &oid
+            {
+                if deleted_at.is_none() {
+                    return Err(AppError::skill_invalid(format!(
+                        "Skill '{}' already exists",
+                        def.id
+                    )));
+                }
+                conn.execute("DELETE FROM skill WHERE id = ?1", [tid])?;
+            }
+            Some(oid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let now = now_millis();
+    let scope_json = serde_json::to_string(&def.scope)?;
+    let name_json = serde_json::to_string(&def.name)?;
+    let description_json = serde_json::to_string(&def.description)?;
+    let templates_json = serde_json::to_string(templates)?;
+    let clean_skill_md = skill_md
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(oid) = orig_row_id {
+        conn.execute(
+            "UPDATE skill
+             SET slug = ?1, version = ?2, source = ?3, stage = ?4, scope_json = ?5,
+                 name_json = ?6, description_json = ?7, definition_yaml = ?8,
+                 prompt_templates_json = ?9, skill_md = COALESCE(?10, skill_md),
+                 enabled = COALESCE(?11, enabled), deleted_at = NULL, updated_at = ?12
+             WHERE id = ?13",
+            params![
+                def.id,
+                def.version,
+                source_label,
+                def.stage,
+                scope_json,
+                name_json,
+                description_json,
+                definition_yaml,
+                templates_json,
+                clean_skill_md,
+                enabled.map(|b| if b { 1_i64 } else { 0_i64 }),
+                now,
+                oid
+            ],
+        )?;
+    } else if let Some((existing_id, _, _)) = existing_target {
+        conn.execute(
+            "UPDATE skill
+             SET version = ?1, source = ?2, stage = ?3, scope_json = ?4,
+                 name_json = ?5, description_json = ?6, definition_yaml = ?7,
+                 prompt_templates_json = ?8, skill_md = COALESCE(?9, skill_md),
+                 enabled = COALESCE(?10, enabled), deleted_at = NULL, updated_at = ?11
+             WHERE id = ?12",
+            params![
+                def.version,
+                source_label,
+                def.stage,
+                scope_json,
+                name_json,
+                description_json,
+                definition_yaml,
+                templates_json,
+                clean_skill_md,
+                enabled.map(|b| if b { 1_i64 } else { 0_i64 }),
+                now,
+                existing_id
+            ],
+        )?;
+    } else {
+        let row_id = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO skill (
+                id, slug, version, source, stage, scope_json,
+                name_json, description_json, definition_yaml,
+                prompt_templates_json, skill_md, enabled,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            params![
+                row_id,
+                def.id,
+                def.version,
+                source_label,
+                def.stage,
+                scope_json,
+                name_json,
+                description_json,
+                definition_yaml,
+                templates_json,
+                clean_skill_md,
+                if enabled.unwrap_or(true) { 1_i64 } else { 0_i64 },
+                now
+            ],
+        )?;
+    }
+
+    skill_get(conn, &def.id)
+}
+
+pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppResult<SkillDetail> {
+    let orig_slug = input
+        .slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (def, definition_yaml) = if let Some(raw_yaml) = input
+        .definition_yaml
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed = parse_and_validate_skill_yaml(raw_yaml)?;
+        (parsed, raw_yaml.to_string())
+    } else {
+        let raw_id = input
+            .id
+            .as_deref()
+            .or(orig_slug)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::skill_invalid("Skill id is required"))?;
+        validate_slug(raw_id)?;
+
+        let version = input
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1.0.0")
+            .to_string();
+        let stage = input
+            .stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("learn")
+            .to_string();
+        let scope = input
+            .scope
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "section".to_string(),
+                    "material".to_string(),
+                    "course".to_string(),
+                    "plan".to_string(),
+                ]
+            });
+        let name = fill_bilingual_map(input.name.clone(), "name")?;
+        let description = match input.description.as_ref() {
+            Some(map)
+                if map.values().any(|v| !v.trim().is_empty()) =>
+            {
+                fill_bilingual_map(Some(map.clone()), "description")?
+            }
+            _ => name.clone(),
+        };
+        let output_type = input
+            .output_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("document")
+            .to_string();
+
+        if input.prompt_templates.is_empty() {
+            return Err(AppError::skill_invalid(
+                "At least one prompt template is required",
+            ));
+        }
+        let prompt_ref = if input.prompt_templates.contains_key("prompts/main.zh-CN.md.j2")
+            || input.prompt_templates.contains_key("prompts/main.en-US.md.j2")
+        {
+            "prompts/main.{{ out_lang }}.md.j2".to_string()
+        } else if input.prompt_templates.contains_key("prompts/skill.md.j2") {
+            "prompts/skill.md.j2".to_string()
+        } else if input.prompt_templates.len() == 1 {
+            input
+                .prompt_templates
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            return Err(AppError::skill_invalid(
+                "Visual mode requires 'prompts/main.zh-CN.md.j2' & 'prompts/main.en-US.md.j2' (or supply definitionYaml)",
+            ));
+        };
+
+        let mut params = HashMap::new();
+        params.insert(
+            "out_lang".to_string(),
+            SkillParamDef {
+                param_type: "lang".to_string(),
+                values: Vec::new(),
+                default: Some(serde_json::Value::String("@ui".to_string())),
+                optional: false,
+            },
+        );
+        params.insert(
+            "custom_prompt".to_string(),
+            SkillParamDef {
+                param_type: "text".to_string(),
+                values: Vec::new(),
+                default: None,
+                optional: true,
+            },
+        );
+        if input.detail_enabled.unwrap_or(false) {
+            params.insert(
+                "detail".to_string(),
+                SkillParamDef {
+                    param_type: "enum".to_string(),
+                    values: vec![
+                        "brief".to_string(),
+                        "standard".to_string(),
+                        "deep".to_string(),
+                    ],
+                    default: Some(serde_json::Value::String("standard".to_string())),
+                    optional: false,
+                },
+            );
+        }
+
+        let built = SkillDefinition {
+            id: raw_id.to_string(),
+            version,
+            name,
+            description,
+            stage,
+            scope,
+            params,
+            steps: vec![
+                SkillStepDef {
+                    id: "ctx".to_string(),
+                    step_use: StepKind::Retrieve,
+                    role: None,
+                    prompt: None,
+                    when: None,
+                    with: serde_json::json!({
+                        "top_k": 24,
+                        "include_neighbors": true
+                    }),
+                    output: None,
+                    over: None,
+                    steps: Vec::new(),
+                },
+                SkillStepDef {
+                    id: "run".to_string(),
+                    step_use: StepKind::Llm,
+                    role: Some("main".to_string()),
+                    prompt: Some(prompt_ref),
+                    when: None,
+                    with: serde_json::Value::Null,
+                    output: Some(SkillStepOutput {
+                        format: "ks-markdown".to_string(),
+                        schema: None,
+                    }),
+                    over: None,
+                    steps: Vec::new(),
+                },
+            ],
+            output: SkillOutputDef {
+                output_type,
+                from: "{{ run.output }}".to_string(),
+            },
+        };
+        let yaml = serde_yaml_ng::to_string(&built).map_err(|e| {
+            AppError::skill_invalid(format!("Failed to serialize skill definition: {e}"))
+        })?;
+        let parsed = parse_and_validate_skill_yaml(&yaml)?;
+        (parsed, yaml)
+    };
+
+    persist_custom_skill_internal(
+        conn,
+        PersistCustomSkillArgs {
+            orig_slug,
+            def: &def,
+            definition_yaml: &definition_yaml,
+            templates: &input.prompt_templates,
+            source_label: "custom",
+            enabled: input.enabled,
+            skill_md: input.skill_md.as_deref(),
+        },
+    )
+}
+
+pub fn skill_delete_custom(conn: &Connection, slug: &str) -> AppResult<()> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, source FROM skill WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+            [slug],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let (row_id, source) = row.ok_or_else(|| AppError::skill_not_found(slug))?;
+    if source == "builtin" {
+        return Err(AppError::skill_invalid("Cannot delete builtin skill"));
+    }
+
+    conn.execute("DELETE FROM skill WHERE id = ?1", [row_id])?;
+    Ok(())
+}
+
+fn extract_yaml_str_or_bilingual(
+    val: Option<&serde_yaml_ng::Value>,
+) -> Option<HashMap<String, String>> {
+    let v = val?;
+    match v {
+        serde_yaml_ng::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(HashMap::from([
+                    ("zh-CN".to_string(), t.to_string()),
+                    ("en-US".to_string(), t.to_string()),
+                ]))
+            }
+        }
+        serde_yaml_ng::Value::Mapping(m) => {
+            let mut out = HashMap::new();
+            for (k, mv) in m {
+                if let (Some(ks), Some(vs)) = (k.as_str(), mv.as_str()) {
+                    let vt = vs.trim();
+                    if !vt.is_empty() {
+                        out.insert(ks.to_string(), vt.to_string());
+                    }
+                }
+            }
+            fill_bilingual_map(Some(out), "field").ok()
+        }
+        _ => None,
+    }
+}
+
+fn slugify_ascii(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn short_fnv_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", (hash & 0xffff_ffff) as u32)
+}
+
+fn is_builtin_slug(slug: &str) -> bool {
+    BUILTIN_SKILLS.iter().any(|b| b.slug == slug)
+}
+
+fn parse_skill_md_frontmatter(markdown: &str) -> AppResult<(serde_yaml_ng::Value, String)> {
+    let normalized = markdown.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    if normalized.trim().is_empty() {
+        return Err(AppError::skill_invalid("SKILL.md content cannot be empty"));
+    }
+
+    let mut lines = normalized.lines();
+    let first = loop {
+        match lines.next() {
+            Some(l) if l.trim().is_empty() => continue,
+            Some(l) => break l,
+            None => {
+                return Err(AppError::skill_invalid("SKILL.md content cannot be empty"));
+            }
+        }
+    };
+
+    if first.trim() != "---" {
+        return Err(AppError::skill_invalid(
+            "SKILL.md must begin with YAML frontmatter delimited by '---'",
+        ));
+    }
+
+    let mut fm_lines = Vec::new();
+    let mut found_end = false;
+    for line in &mut lines {
+        let t = line.trim();
+        if t == "---" || t == "..." {
+            found_end = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !found_end {
+        return Err(AppError::skill_invalid(
+            "SKILL.md YAML frontmatter is missing closing '---'",
+        ));
+    }
+
+    let fm_str = fm_lines.join("\n");
+    let fm_val: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fm_str).map_err(|e| {
+        AppError::skill_invalid(format!("Invalid SKILL.md YAML frontmatter: {e}"))
+    })?;
+    if !fm_val.is_mapping() {
+        return Err(AppError::skill_invalid(
+            "SKILL.md frontmatter must be a YAML mapping",
+        ));
+    }
+
+    let body: String = lines.collect::<Vec<_>>().join("\n");
+    if body.trim().is_empty() {
+        return Err(AppError::skill_invalid(
+            "SKILL.md instruction body cannot be empty",
+        ));
+    }
+
+    Ok((fm_val, body))
+}
+
+pub fn skill_import_md(
+    conn: &Connection,
+    markdown: &str,
+    filename: Option<&str>,
+) -> AppResult<SkillDetail> {
+    let (fm, body) = parse_skill_md_frontmatter(markdown)?;
+    let metadata = fm.get("metadata");
+
+    let file_stem = filename
+        .and_then(|f| std::path::Path::new(f).file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let heading_fallback = body
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('#'))
+        .map(|l| l.trim_start_matches('#').trim())
+        .filter(|s| !s.is_empty());
+
+    let name = extract_yaml_str_or_bilingual(fm.get("name"))
+        .or_else(|| {
+            heading_fallback
+                .or(file_stem)
+                .map(|s| {
+                    HashMap::from([
+                        ("zh-CN".to_string(), s.to_string()),
+                        ("en-US".to_string(), s.to_string()),
+                    ])
+                })
+        })
+        .ok_or_else(|| AppError::skill_invalid("SKILL.md must specify a skill name"))?;
+
+    let description =
+        extract_yaml_str_or_bilingual(fm.get("description")).unwrap_or_else(|| name.clone());
+
+    let explicit_id = fm
+        .get("id")
+        .and_then(|v| v.as_str())
+        .or_else(|| fm.get("slug").and_then(|v| v.as_str()))
+        .or_else(|| metadata.and_then(|m| m.get("id")).and_then(|v| v.as_str()))
+        .or_else(|| metadata.and_then(|m| m.get("slug")).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let skill_id = if let Some(raw_id) = explicit_id {
+        validate_slug(raw_id)?;
+        if is_builtin_slug(raw_id) {
+            return Err(AppError::skill_invalid(format!(
+                "Cannot overwrite builtin skill '{raw_id}'"
+            )));
+        }
+        raw_id.to_string()
+    } else {
+        let name_seed = name
+            .get("en-US")
+            .or_else(|| name.get("zh-CN"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let derived = file_stem
+            .map(slugify_ascii)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = slugify_ascii(name_seed);
+                if s.is_empty() { None } else { Some(s) }
+            })
+            .unwrap_or_else(|| format!("skill-{}", short_fnv_hex(name_seed)));
+        let candidate = if derived.starts_with("custom.") {
+            derived
+        } else {
+            format!("custom.{derived}")
+        };
+        if is_builtin_slug(&candidate) {
+            format!("custom.{candidate}")
+        } else {
+            candidate
+        }
+    };
+
+    let version = fm
+        .get("version")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("version"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1.0.0")
+        .to_string();
+
+    let stage = fm
+        .get("stage")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("stage"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("learn")
+        .to_string();
+
+    let scope_val = fm
+        .get("scope")
+        .or_else(|| metadata.and_then(|m| m.get("scope")));
+    let scope: Vec<String> = match scope_val {
+        Some(serde_yaml_ng::Value::Sequence(seq)) => seq
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(serde_yaml_ng::Value::String(s)) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let scope = if scope.is_empty() {
+        vec![
+            "section".to_string(),
+            "material".to_string(),
+            "course".to_string(),
+            "plan".to_string(),
+        ]
+    } else {
+        scope
+    };
+
+    let role = fm
+        .get("role")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+
+    let top_k = fm
+        .get("top_k")
+        .or_else(|| fm.get("topK"))
+        .or_else(|| metadata.and_then(|m| m.get("top_k")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(24)
+        .clamp(1, 64);
+
+    let output_type = fm
+        .get("output_type")
+        .or_else(|| fm.get("outputType"))
+        .or_else(|| metadata.and_then(|m| m.get("output_type")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("document")
+        .to_string();
+
+    let detail_enabled = fm
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            fm.get("params")
+                .and_then(|p| p.get("detail"))
+                .is_some_and(|d| d.is_mapping())
+        });
+
+    let mut params = HashMap::new();
+    params.insert(
+        "out_lang".to_string(),
+        SkillParamDef {
+            param_type: "lang".to_string(),
+            values: Vec::new(),
+            default: Some(serde_json::Value::String("@ui".to_string())),
+            optional: false,
+        },
+    );
+    params.insert(
+        "custom_prompt".to_string(),
+        SkillParamDef {
+            param_type: "text".to_string(),
+            values: Vec::new(),
+            default: None,
+            optional: true,
+        },
+    );
+    if detail_enabled {
+        params.insert(
+            "detail".to_string(),
+            SkillParamDef {
+                param_type: "enum".to_string(),
+                values: vec![
+                    "brief".to_string(),
+                    "standard".to_string(),
+                    "deep".to_string(),
+                ],
+                default: Some(serde_json::Value::String("standard".to_string())),
+                optional: false,
+            },
+        );
+    }
+
+    let safe_body = body
+        .trim()
+        .replace("{% endraw %}", "{% endraw %}{{ '{% endraw %}' }}{% raw %}");
+    let template_content = format!(
+        "<!-- SYSTEM -->\n\
+         {{% raw %}}{safe_body}{{% endraw %}}\n\n\
+         KnowStar Output Rules:\n\
+         - Write the response in {{{{ out_lang }}}} ({{% if out_lang == 'zh-CN' %}}简体中文{{% else %}}English{{% endif %}}).\n\
+         - Ground factual claims in the provided source context and attach inline citations `[[cite:<chunkId>|p.<page>]]` outside math delimiters, copied verbatim from `[chunk:<chunkId>|p.<page>]`.\n\
+         - Format inline math with `$...$` and display math with blank-line-separated `$$...$$` (never `\\(...\\)` or `\\[...\\]`).\n\n\
+         <!-- USER -->\n\
+         Source context:\n\
+         {{{{ ctx.output.formattedContext }}}}\n\n\
+         {{% if custom_prompt %}}\n\
+         Additional user instructions:\n\
+         {{{{ custom_prompt }}}}\n\
+         {{% endif %}}\n"
+    );
+
+    let mut templates = HashMap::new();
+    templates.insert("prompts/skill.md.j2".to_string(), template_content);
+
+    let def = SkillDefinition {
+        id: skill_id,
+        version,
+        name,
+        description,
+        stage,
+        scope,
+        params,
+        steps: vec![
+            SkillStepDef {
+                id: "ctx".to_string(),
+                step_use: StepKind::Retrieve,
+                role: None,
+                prompt: None,
+                when: None,
+                with: serde_json::json!({
+                    "top_k": top_k,
+                    "include_neighbors": true
+                }),
+                output: None,
+                over: None,
+                steps: Vec::new(),
+            },
+            SkillStepDef {
+                id: "run".to_string(),
+                step_use: StepKind::Llm,
+                role: Some(role),
+                prompt: Some("prompts/skill.md.j2".to_string()),
+                when: None,
+                with: serde_json::Value::Null,
+                output: Some(SkillStepOutput {
+                    format: "ks-markdown".to_string(),
+                    schema: None,
+                }),
+                over: None,
+                steps: Vec::new(),
+            },
+        ],
+        output: SkillOutputDef {
+            output_type,
+            from: "{{ run.output }}".to_string(),
+        },
+    };
+
+    let definition_yaml = serde_yaml_ng::to_string(&def).map_err(|e| {
+        AppError::skill_invalid(format!("Failed to serialize imported SKILL.md definition: {e}"))
+    })?;
+    let validated = parse_and_validate_skill_yaml(&definition_yaml)?;
+
+    persist_custom_skill_internal(
+        conn,
+        PersistCustomSkillArgs {
+            orig_slug: None,
+            def: &validated,
+            definition_yaml: &definition_yaml,
+            templates: &templates,
+            source_label: "skill_md",
+            enabled: Some(true),
+            skill_md: Some(markdown),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_memory;
+    use crate::skills::template::split_system_user_messages;
+
+    #[test]
+    fn skill_toggle_persists_across_seed_builtin_skills() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        let toggled = skill_toggle(&conn, "ks.learn.lecture-notes", false).unwrap();
+        assert!(!toggled.enabled);
+
+        // Re-running startup seeding must preserve user disable state
+        seed_builtin_skills(&conn).unwrap();
+        let detail = skill_get(&conn, "ks.learn.lecture-notes").unwrap();
+        assert!(!detail.enabled);
+        assert_eq!(detail.source, "builtin");
+        assert!(!detail.prompt_templates.is_empty());
+
+        // Disabled skill must still be rejected by get_skill_bundle
+        let err = get_skill_bundle(&conn, "ks.learn.lecture-notes").unwrap_err();
+        assert_eq!(err.code, "skill_invalid");
+
+        // Re-enable works
+        let enabled = skill_toggle(&conn, "ks.learn.lecture-notes", true).unwrap();
+        assert!(enabled.enabled);
+        assert!(get_skill_bundle(&conn, "ks.learn.lecture-notes").is_ok());
+    }
+
+    #[test]
+    fn custom_skill_save_get_bundle_and_delete_protects_builtin() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        // Reject deleting builtin
+        let del_builtin = skill_delete_custom(&conn, "ks.learn.lecture-notes").unwrap_err();
+        assert_eq!(del_builtin.code, "skill_invalid");
+
+        // Reject overwriting builtin via save_custom
+        let overwrite_builtin = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("ks.learn.lecture-notes".to_string()),
+                version: None,
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Hacked".to_string())])),
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    ("prompts/main.zh-CN.md.j2".to_string(), "hi".to_string()),
+                    ("prompts/main.en-US.md.j2".to_string(), "hi".to_string()),
+                ]),
+                enabled: None,
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(overwrite_builtin.code, "skill_invalid");
+
+        // Reject missing template
+        let bad_tmpl = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.bad-tmpl".to_string()),
+                version: None,
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Bad".to_string())])),
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: HashMap::from([(
+                    "prompts/main.en-US.md.j2".to_string(),
+                    "Only en-US".to_string(),
+                )]),
+                enabled: None,
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_tmpl.code, "skill_invalid");
+
+        // Save valid custom skill in visual mode and verify bundle loads templates
+        let saved = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.formula-sheet".to_string()),
+                version: Some("1.2.0".to_string()),
+                stage: Some("any".to_string()),
+                scope: Some(vec!["course".to_string(), "material".to_string()]),
+                name: Some(HashMap::from([
+                    ("zh-CN".to_string(), "公式速查".to_string()),
+                    ("en-US".to_string(), "Formula Sheet".to_string()),
+                ])),
+                description: Some(HashMap::from([
+                    ("zh-CN".to_string(), "提取核心公式".to_string()),
+                    ("en-US".to_string(), "Extract key formulas".to_string()),
+                ])),
+                detail_enabled: Some(true),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    (
+                        "prompts/main.zh-CN.md.j2".to_string(),
+                        "<!-- SYSTEM -->\n只列公式\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                    (
+                        "prompts/main.en-US.md.j2".to_string(),
+                        "<!-- SYSTEM -->\nList formulas\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                ]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.id, "custom.formula-sheet");
+        assert_eq!(saved.source, "custom");
+        assert_eq!(saved.stage, "any");
+        assert!(saved.params.get("detail").is_some());
+
+        let bundle = get_skill_bundle(&conn, "custom.formula-sheet").unwrap();
+        assert_eq!(bundle.templates.len(), 2);
+        assert!(bundle.templates.contains_key("prompts/main.zh-CN.md.j2"));
+
+        // Delete custom skill works cleanly
+        skill_delete_custom(&conn, "custom.formula-sheet").unwrap();
+        let missing = skill_get(&conn, "custom.formula-sheet").unwrap_err();
+        assert_eq!(missing.code, "skill_not_found");
+    }
+
+    #[test]
+    fn skill_import_md_validates_and_escapes_jinja_literals() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        for bad in [
+            "",
+            "   \n  ",
+            "# No frontmatter here",
+            "---\nname: Unclosed\n",
+            "---\n- list\n- not mapping\n---\nBody",
+            "---\nname: Empty Body\n---\n   \n",
+        ] {
+            let err = skill_import_md(&conn, bad, Some("bad.md")).unwrap_err();
+            assert_eq!(err.code, "skill_invalid", "expected skill_invalid for {bad:?}");
+        }
+
+        // Reject explicit collision with builtin slug
+        let builtin_collide = skill_import_md(
+            &conn,
+            "---\nid: ks.learn.lecture-notes\nname: Collision\n---\nInstructions",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(builtin_collide.code, "skill_invalid");
+
+        // Valid SKILL.md containing Jinja-like {{literal}} and {% raw %} tokens
+        let md = "---\nname: Concept Contrast\ndescription: Compare key concepts side-by-side\nstage: learn\nscope:\n  - material\n  - course\n---\n\n# Concept Contrast\n\nExplain concepts clearly. Example syntax: `{{ x + y }}` and `{% endraw %}`.\n";
+        let imported = skill_import_md(&conn, md, Some("concept-contrast.md")).unwrap();
+        assert_eq!(imported.source, "skill_md");
+        assert_eq!(imported.id, "custom.concept-contrast");
+        assert_eq!(imported.skill_md.trim(), md.trim());
+
+        let bundle = get_skill_bundle(&conn, &imported.id).unwrap();
+        let env = build_jinja_env(&bundle.templates).unwrap();
+        let rendered = crate::skills::template::render_named_template(
+            &env,
+            "prompts/skill.md.j2",
+            &serde_json::json!({
+                "out_lang": "en-US",
+                "ctx": { "output": { "formattedContext": "[chunk:c1|p.2] Matrix norm." } },
+                "custom_prompt": "Focus on Frobenius norm"
+            }),
+        )
+        .unwrap();
+        assert!(rendered.contains("{{ x + y }}"));
+        assert!(rendered.contains("{% endraw %}"));
+        let msgs = split_system_user_messages(&rendered);
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[1].content.contains("[chunk:c1|p.2] Matrix norm."));
+        assert!(msgs[1].content.contains("Focus on Frobenius norm"));
+    }
 }

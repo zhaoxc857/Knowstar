@@ -203,6 +203,18 @@ export const api = {
 
   // M2-B: Skills, Persistent Tasks, Knowledge Points, Artifacts & Citations
   skillList: () => invoke<SkillView[]>("skill_list"),
+  skillGet: (slug: string) => invoke<SkillDetail>("skill_get", { slug }),
+  skillToggle: (slug: string, enabled: boolean) =>
+    invoke<SkillView>("skill_toggle", { slug, enabled }),
+  skillSaveCustom: (input: SaveCustomSkillInput) =>
+    invoke<SkillDetail>("skill_save_custom", { input }),
+  skillImportMd: (markdown: string, filename?: string | null) =>
+    invoke<SkillDetail>("skill_import_md", {
+      markdown,
+      filename: filename ?? null,
+    }),
+  skillDeleteCustom: (slug: string) =>
+    invoke<void>("skill_delete_custom", { slug }),
   skillEstimateCost: (req: RunSkillRequest) =>
     invoke<CostEstimate>("skill_estimate_cost", { req }),
   taskStartSkill: (req: RunSkillRequest, onEvent: (e: TaskEvent) => void) => {
@@ -627,6 +639,9 @@ export type TaskStepStatus =
   | "skipped"
   | "paused";
 
+export type SkillStage = LearningStage | "any";
+export type SkillScope = "section" | "material" | "course" | "plan" | "mistake";
+
 export interface SkillView {
   id: string;
   version: string;
@@ -638,6 +653,51 @@ export interface SkillView {
   params: Record<string, unknown>;
   enabled: boolean;
   outputType: string;
+}
+
+export type SkillSummary = SkillView;
+
+export interface SkillStepDef {
+  id: string;
+  use: "retrieve" | "llm" | "map" | "reduce" | "validate" | "render" | "vision";
+  role?: ModelRole | string | null;
+  prompt?: string | null;
+  when?: string | null;
+  with?: Record<string, unknown>;
+  output?: { format: string; schema?: string | null } | null;
+  over?: string | null;
+  steps?: SkillStepDef[];
+}
+
+export interface SkillOutputDef {
+  type: string;
+  from: string;
+}
+
+export interface SkillDetail extends SkillView {
+  definitionYaml: string;
+  steps: SkillStepDef[];
+  output: SkillOutputDef;
+  promptTemplates: Record<string, string>;
+  skillMd: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SaveCustomSkillInput {
+  slug?: string | null;
+  id?: string | null;
+  version?: string | null;
+  stage?: SkillStage | string | null;
+  scope?: SkillScope[] | string[] | null;
+  name?: Record<string, string> | null;
+  description?: Record<string, string> | null;
+  detailEnabled?: boolean | null;
+  outputType?: string | null;
+  definitionYaml?: string | null;
+  promptTemplates: Record<string, string>;
+  enabled?: boolean | null;
+  skillMd?: string | null;
 }
 
 export interface RunSkillRequest {

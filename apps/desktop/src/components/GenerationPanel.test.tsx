@@ -459,4 +459,110 @@ describe("GenerationPanel", () => {
     expect(screen.queryByTestId("skill-option-ks.preview.guide")).not.toBeInTheDocument();
     expect(screen.queryByTestId("skill-option-ks.practice.generate")).not.toBeInTheDocument();
   });
+
+  it("includes enabled custom skills with stage learn or any and executes them, while excluding disabled ones", async () => {
+    const startedReqs: RunSkillRequest[] = [];
+    const customSkills: SkillView[] = [
+      ...SKILLS,
+      {
+        id: "custom.any-stage-summary",
+        version: "1.0.0",
+        source: "skill_md",
+        stage: "any",
+        scope: ["course", "material"],
+        name: { "zh-CN": "自定义跨阶段总结", "en-US": "Custom Any Summary" },
+        description: { "zh-CN": "来自 SKILL.md", "en-US": "From SKILL.md" },
+        params: {},
+        enabled: true,
+        outputType: "document",
+      },
+      {
+        id: "custom.disabled-skill",
+        version: "1.0.0",
+        source: "custom",
+        stage: "learn",
+        scope: ["course", "material"],
+        name: { "zh-CN": "已禁用自定义", "en-US": "Disabled Custom" },
+        description: { "zh-CN": "不应出现", "en-US": "Should not appear" },
+        params: {},
+        enabled: false,
+        outputType: "document",
+      },
+    ];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "skill_list") return customSkills;
+      if (cmd === "material_get") return DETAIL_M1;
+      if (cmd === "skill_estimate_cost") {
+        return {
+          promptTokens: 300,
+          completionTokens: 400,
+          estimatedCostCny: 0.002,
+          currency: "CNY",
+          stepCount: 2,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        };
+      }
+      if (cmd === "task_start_skill") {
+        const req = (args as { req: RunSkillRequest }).req;
+        startedReqs.push(req);
+        return {
+          id: "t_custom_1",
+          kind: "skill",
+          skillId: req.skillId,
+          scopeKind: req.scopeKind,
+          scopeId: req.scopeId,
+          title: req.title ?? "Custom Artifact",
+          status: "queued",
+          totalSteps: 2,
+          completedSteps: 0,
+          progressPct: 0,
+          actualPromptTokens: 0,
+          actualCompletionTokens: 0,
+          actualCostCny: 0,
+          errorCode: null,
+          errorMessage: null,
+          artifactId: null,
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS} />,
+      { route: "/courses/c1", path: "/courses/:courseId" },
+    );
+
+    const customOption = await screen.findByTestId("skill-option-custom.any-stage-summary");
+    expect(screen.getByTestId("skill-custom-badge-custom.any-stage-summary")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-option-custom.disabled-skill")).not.toBeInTheDocument();
+
+    fireEvent.click(customOption);
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+
+    await waitFor(() => expect(startedReqs).toHaveLength(1));
+    expect(startedReqs[0].skillId).toBe("custom.any-stage-summary");
+  });
+
+  it("renders role=alert when skill_list fails", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "skill_list") {
+        throw { code: "db", message: "sqlite failure" };
+      }
+      if (cmd === "material_get") return DETAIL_M1;
+      return undefined;
+    });
+
+    renderWithProviders(
+      <GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS} />,
+      { route: "/courses/c1", path: "/courses/:courseId" },
+    );
+
+    const alert = await screen.findByTestId("generate-skills-error");
+    expect(alert).toHaveAttribute("role", "alert");
+  });
 });
