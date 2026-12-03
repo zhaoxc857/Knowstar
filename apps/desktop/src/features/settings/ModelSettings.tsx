@@ -363,13 +363,16 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
                     id={`role-${role}`}
                     value={value}
                     onChange={(e) => {
-                      const roles = { ...settings.roles };
-                      if (!e.target.value) delete roles[role];
-                      else {
-                        const [providerId, ...rest] = e.target.value.split("::");
-                        roles[role] = { providerId, model: rest.join("::") };
-                      }
-                      update({ roles });
+                      const nextVal = e.target.value;
+                      update((prev) => {
+                        const roles = { ...prev.roles };
+                        if (!nextVal) delete roles[role];
+                        else {
+                          const [providerId, ...rest] = nextVal.split("::");
+                          roles[role] = { providerId, model: rest.join("::") };
+                        }
+                        return { ...prev, roles };
+                      });
                     }}
                   >
                     <option value="">{t("common.none")}</option>

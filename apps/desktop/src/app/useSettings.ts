@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import i18n from "@/i18n";
 import { api, type AppSettings } from "@/lib/ipc";
@@ -22,13 +22,21 @@ export function useSettings() {
   const qc = useQueryClient();
   const query = useQuery({ queryKey: SETTINGS_KEY, queryFn: api.settingsGet });
   const systemDark = useSystemDark();
+  const pendingMutationsRef = useRef(0);
 
   const mutation = useMutation({
     mutationFn: (next: AppSettings) => api.settingsSet(next).then(() => next),
-    onMutate: (next) => qc.setQueryData(SETTINGS_KEY, next),
+    onMutate: async (next) => {
+      pendingMutationsRef.current += 1;
+      await qc.cancelQueries({ queryKey: SETTINGS_KEY });
+      qc.setQueryData(SETTINGS_KEY, next);
+    },
     onSettled: () => {
-      qc.invalidateQueries({ queryKey: SETTINGS_KEY });
-      qc.invalidateQueries({ queryKey: ["exportTools"] });
+      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
+      if (pendingMutationsRef.current === 0) {
+        void qc.invalidateQueries({ queryKey: SETTINGS_KEY });
+        void qc.invalidateQueries({ queryKey: ["exportTools"] });
+      }
     },
   });
 
@@ -46,8 +54,12 @@ export function useSettings() {
     }
   }, [settings]);
 
-  const update = (patch: Partial<AppSettings>) => {
-    if (settings) mutation.mutate({ ...settings, ...patch });
+  const update = (patch: Partial<AppSettings> | ((prev: AppSettings) => AppSettings)) => {
+    const base = qc.getQueryData<AppSettings>(SETTINGS_KEY) ?? settings;
+    if (!base) return;
+    const next = typeof patch === "function" ? patch(base) : { ...base, ...patch };
+    qc.setQueryData(SETTINGS_KEY, next);
+    mutation.mutate(next);
   };
 
   return { settings, isLoading: query.isLoading, error: query.error, update, resolvedTheme } as const;

@@ -58,6 +58,69 @@ function replaceYamlIdLine(yaml: string, newId: string): string {
   return next.join("\n");
 }
 
+function replaceYamlNameBlock(yaml: string, nameZh: string, nameEn: string): string {
+  const lines = yaml.split(/\r?\n/);
+  const nameIdx = lines.findIndex((line) => /^name:\s*(?:#.*)?$/.test(line) || /^name:\s+\S/.test(line));
+  if (nameIdx === -1) {
+    return yaml;
+  }
+
+  const nameLine = lines[nameIdx];
+  const isInlineScalar = /^name:\s+\S/.test(nameLine) && !/^name:\s*#/.test(nameLine);
+  if (isInlineScalar) {
+    lines.splice(
+      nameIdx,
+      1,
+      "name:",
+      `  zh-CN: ${JSON.stringify(nameZh)}`,
+      `  en-US: ${JSON.stringify(nameEn)}`,
+    );
+    return lines.join("\n");
+  }
+
+  let blockEnd = nameIdx + 1;
+  let indent = "  ";
+  let zhIdx = -1;
+  let enIdx = -1;
+  while (blockEnd < lines.length) {
+    const line = lines[blockEnd];
+    if (line.trim() === "" || /^\s*#/.test(line)) {
+      if (line.trim() !== "" && !/^\s+/.test(line)) {
+        break;
+      }
+      blockEnd += 1;
+      continue;
+    }
+    const indentMatch = line.match(/^(\s+)/);
+    if (!indentMatch) {
+      break;
+    }
+    indent = indentMatch[1];
+    if (/^\s+['"]?zh-CN['"]?\s*:/.test(line)) {
+      zhIdx = blockEnd;
+    } else if (/^\s+['"]?en-US['"]?\s*:/.test(line)) {
+      enIdx = blockEnd;
+    }
+    blockEnd += 1;
+  }
+
+  if (zhIdx !== -1) {
+    lines[zhIdx] = `${indent}zh-CN: ${JSON.stringify(nameZh)}`;
+  }
+  if (enIdx !== -1) {
+    lines[enIdx] = `${indent}en-US: ${JSON.stringify(nameEn)}`;
+  }
+
+  const missing: string[] = [];
+  if (zhIdx === -1) missing.push(`${indent}zh-CN: ${JSON.stringify(nameZh)}`);
+  if (enIdx === -1) missing.push(`${indent}en-US: ${JSON.stringify(nameEn)}`);
+  if (missing.length > 0) {
+    lines.splice(nameIdx + 1, 0, ...missing);
+  }
+
+  return lines.join("\n");
+}
+
 function isSimpleTwoStepVisualSkill(detail: SkillDetail): boolean {
   const keys = Object.keys(detail.promptTemplates);
   return (
@@ -158,26 +221,25 @@ export function SkillEditorModal({
     initialSkill && !isSimpleTwoStepVisualSkill(initialSkill),
   );
 
+  const initialNameZh = initialSkill
+    ? mode === "duplicate"
+      ? `${initialSkill.name["zh-CN"] ?? initialSkill.id}（自定义）`
+      : (initialSkill.name["zh-CN"] ?? "")
+    : "";
+  const initialNameEn = initialSkill
+    ? mode === "duplicate"
+      ? `${initialSkill.name["en-US"] ?? initialSkill.id} (Custom)`
+      : (initialSkill.name["en-US"] ?? "")
+    : "";
+
   const [id, setId] = useState(initialSuggestedId);
   const [version, setVersion] = useState(initialSkill?.version ?? "1.0.0");
   const [stage, setStage] = useState<string>(initialSkill?.stage ?? "learn");
   const [scopes, setScopes] = useState<string[]>(
     initialSkill?.scope ?? ["course", "plan", "material", "section"],
   );
-  const [nameZh, setNameZh] = useState(
-    initialSkill
-      ? mode === "duplicate"
-        ? `${initialSkill.name["zh-CN"] ?? initialSkill.id}（自定义）`
-        : (initialSkill.name["zh-CN"] ?? "")
-      : "",
-  );
-  const [nameEn, setNameEn] = useState(
-    initialSkill
-      ? mode === "duplicate"
-        ? `${initialSkill.name["en-US"] ?? initialSkill.id} (Custom)`
-        : (initialSkill.name["en-US"] ?? "")
-      : "",
-  );
+  const [nameZh, setNameZh] = useState(initialNameZh);
+  const [nameEn, setNameEn] = useState(initialNameEn);
   const [descZh, setDescZh] = useState(initialSkill?.description["zh-CN"] ?? "");
   const [descEn, setDescEn] = useState(initialSkill?.description["en-US"] ?? "");
   const [detailEnabled, setDetailEnabled] = useState(
@@ -188,9 +250,12 @@ export function SkillEditorModal({
   const [visualDirty, setVisualDirty] = useState(false);
   const [definitionYaml, setDefinitionYaml] = useState(() => {
     if (!initialSkill) return "";
-    return mode === "duplicate"
-      ? replaceYamlIdLine(initialSkill.definitionYaml, initialSuggestedId)
-      : initialSkill.definitionYaml;
+    if (mode !== "duplicate") return initialSkill.definitionYaml;
+    return replaceYamlNameBlock(
+      replaceYamlIdLine(initialSkill.definitionYaml, initialSuggestedId),
+      initialNameZh,
+      initialNameEn,
+    );
   });
   const [promptTemplates, setPromptTemplates] = useState<Record<string, string>>(() => {
     if (initialSkill && Object.keys(initialSkill.promptTemplates).length > 0) {

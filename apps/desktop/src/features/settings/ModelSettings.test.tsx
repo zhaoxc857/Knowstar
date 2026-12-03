@@ -183,4 +183,43 @@ describe("ModelSettings", () => {
     await waitFor(() => expect(settingsGetSpy.mock.calls.length).toBeGreaterThan(callsBeforeDelete));
     expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("preserves both role assignments when main and reasoner roles are changed back-to-back", async () => {
+    const providers: ProviderView[] = [
+      {
+        id: "p-mock",
+        name: "MockOpenAI",
+        kind: "openai_compatible",
+        baseUrl: "http://127.0.0.1:9999/v1",
+        hasKey: true,
+        models: [
+          { id: "mock-main", caps: { vision: false, json: true, tools: false, reasoning: false } },
+          { id: "mock-reasoner", caps: { vision: false, json: true, tools: false, reasoning: true } },
+        ],
+      },
+    ];
+    let currentSettings: AppSettings = { ...DEFAULT_SETTINGS, roles: {} };
+    vi.spyOn(api, "providersList").mockResolvedValue(providers);
+    vi.spyOn(api, "settingsGet").mockImplementation(async () => currentSettings);
+    const settingsSetSpy = vi.spyOn(api, "settingsSet").mockImplementation(async (next) => {
+      await new Promise((r) => setTimeout(r, 15));
+      currentSettings = next;
+    });
+
+    renderWithProviders(<ModelSettings />);
+
+    const mainSel = (await screen.findByLabelText("主模型")) as HTMLSelectElement;
+    const reasonerSel = screen.getByLabelText("推理模型") as HTMLSelectElement;
+
+    fireEvent.change(mainSel, { target: { value: "p-mock::mock-main" } });
+    fireEvent.change(reasonerSel, { target: { value: "p-mock::mock-reasoner" } });
+
+    await waitFor(() =>
+      expect(currentSettings.roles).toEqual({
+        main: { providerId: "p-mock", model: "mock-main" },
+        reasoner: { providerId: "p-mock", model: "mock-reasoner" },
+      }),
+    );
+    expect(settingsSetSpy).toHaveBeenCalledTimes(2);
+  });
 });

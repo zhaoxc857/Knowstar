@@ -16,7 +16,8 @@ const BUILTIN_DETAIL: SkillDetail = {
   params: { detail: { type: "enum", values: ["brief", "standard", "deep"] } },
   enabled: true,
   outputType: "document",
-  definitionYaml: "id: ks.learn.lecture-notes\nversion: '1.0.0'\n",
+  definitionYaml:
+    "id: ks.learn.lecture-notes\nversion: '1.0.0'\nname:\n  zh-CN: 章节讲义\n  en-US: Chapter Lecture Notes\n",
   steps: [
     { id: "ctx", use: "retrieve", with: { top_k: 40 } },
     { id: "draft", use: "llm", role: "main", prompt: "prompts/lecture.{{ out_lang }}.md.j2" },
@@ -352,5 +353,53 @@ describe("SkillsPage", () => {
     });
     expect(savedInputs).toHaveLength(1);
     expect(savedInputs[0].definitionYaml).toContain('"Formula: Updated Sheet"');
+  });
+
+  it("duplicates an advanced-YAML skill with updated id and custom name suffixes in definitionYaml", async () => {
+    const savedInputs: SaveCustomSkillInput[] = [];
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        return store.get(String(a.slug))!;
+      }
+      if (cmd === "skill_save_custom") {
+        const input = a.input as SaveCustomSkillInput;
+        savedInputs.push(input);
+        const created: SkillDetail = {
+          ...BUILTIN_DETAIL,
+          id: "custom.learn.lecture-notes-custom",
+          source: "custom",
+          definitionYaml: input.definitionYaml ?? "",
+          name: {
+            "zh-CN": "章节讲义（自定义）",
+            "en-US": "Chapter Lecture Notes (Custom)",
+          },
+        };
+        store.set(created.id, created);
+        return created;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+
+    fireEvent.click(await screen.findByTestId("skill-duplicate-btn"));
+    const yamlBox = await screen.findByTestId("skill-editor-yaml-textarea");
+    const yamlVal = (yamlBox as HTMLTextAreaElement).value;
+    expect(yamlVal).toContain("id: custom.learn.lecture-notes-custom");
+    expect(yamlVal).toContain('zh-CN: "章节讲义（自定义）"');
+    expect(yamlVal).toContain('en-US: "Chapter Lecture Notes (Custom)"');
+
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-editor-modal")).not.toBeInTheDocument();
+    });
+    expect(savedInputs).toHaveLength(1);
+    expect(savedInputs[0].definitionYaml).toContain('zh-CN: "章节讲义（自定义）"');
+    expect(savedInputs[0].definitionYaml).toContain('en-US: "Chapter Lecture Notes (Custom)"');
   });
 });

@@ -642,7 +642,7 @@ fn extract_clean_skill_md_body(raw: &str) -> String {
         .replace("<!-- SYSTEM -->", "");
 
     let before_output_rules = without_sys_marker
-        .split_once("\nKnowStar Output Rules:")
+        .rsplit_once("\nKnowStar Output Rules:")
         .map(|(head, _)| head)
         .unwrap_or_else(|| {
             if without_sys_marker.trim_start().starts_with("KnowStar Output Rules:") {
@@ -2025,5 +2025,17 @@ mod tests {
         assert!(edited.skill_md.contains("Updated Body Instructions"));
         assert!(!edited.skill_md.contains("Original Title"));
         assert!(!edited.skill_md.contains("Original Body Instructions"));
+    }
+
+    #[test]
+    fn skill_import_md_preserves_literal_knowstar_output_rules_in_body() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        let md = "---\nname: Rules Heading Test\ndescription: Preserves literal heading\n---\n\n# Guide\n\nKnowStar Output Rules:\n- Custom body bullet that must survive round-trip.\n";
+        let imported = skill_import_md(&conn, md, Some("rules-heading.md")).unwrap();
+        assert!(imported.skill_md.contains("KnowStar Output Rules:"));
+        assert!(imported.skill_md.contains("Custom body bullet that must survive round-trip."));
+        assert!(!imported.skill_md.contains("<!-- KS_USER -->"));
     }
 }
