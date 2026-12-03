@@ -267,14 +267,52 @@
   "skills": { "title": "Skills", "empty": "Skills manager", "emptyDesc": "Built-in skills, custom skills and SKILL.md import arrive in milestone M5." },
   "playground": {
     "title": "Model playground",
-    "desc": "Verify your model configuration and streaming output.",
+    "desc": "Verify your model configuration, grounded RAG citations, and persisted sessions.",
     "placeholder": "Ask something. Enter to send, Shift+Enter for a new line",
     "noModel": "No model is assigned to this role yet.",
     "goSettings": "Open settings",
     "clear": "Clear chat",
     "reasoning": "Reasoning",
     "role": "Role",
-    "usage": "{{prompt}} prompt / {{completion}} completion tokens"
+    "usage": "{{prompt}} prompt / {{completion}} completion tokens",
+    "newSession": "New chat",
+    "sessionsTitle": "Sessions",
+    "noSessions": "No saved sessions yet. Send a message to start.",
+    "deleteSessionConfirm": "Delete session \"{{title}}\"?",
+    "scopeLabel": "Scope",
+    "scopeTargetPlaceholder": "Select target…",
+    "scopes": {
+      "global": "Global",
+      "course": "Course",
+      "plan": "Study plan",
+      "material": "Material",
+      "kp": "Knowledge point",
+      "mistake": "Mistake",
+      "artifact": "Artifact"
+    }
+  },
+  "tutor": {
+    "askAction": "Ask AI Tutor",
+    "drawerTitle": "AI Tutor",
+    "openInPlayground": "Open in Playground",
+    "newSession": "New chat",
+    "sessionSelect": "Switch session",
+    "deleteSession": "Delete session",
+    "deleteSessionConfirm": "Delete tutor session \"{{title}}\"?",
+    "placeholder": "Ask the AI tutor about this context (Enter to send, Shift+Enter for newline)…",
+    "emptyTitle": "Context-aware AI Tutor",
+    "emptyDesc": "Answers are grounded in your indexed materials with clickable page citations.",
+    "citationsTitle": "Cited sources ({{count}})",
+    "contextLabel": "Context",
+    "selectionLabel": "Selected excerpt",
+    "clearSelection": "Remove excerpt",
+    "pageBadge": "p. {{page}}",
+    "quickPrompts": {
+      "summarizePage": "Summarize the key ideas on this page simply",
+      "explainSelection": "Explain this selected passage and its derivation in detail",
+      "diagnoseMistake": "Explain why I missed this problem and how to solve similar ones",
+      "explainArtifact": "Walk me through the hardest points and pitfalls in this document"
+    }
   },
   "settings": {
     "title": "Settings",
@@ -373,6 +411,8 @@
     "mistake_not_found": "Mistake entry not found",
     "review_card_not_found": "Review card not found",
     "plan_task_not_found": "Daily plan task not found",
+    "tutor_session_not_found": "Tutor session not found",
+    "stream_not_found": "Active stream not found",
     "unknown": "Unknown error"
   },
   "doc": {

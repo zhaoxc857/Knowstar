@@ -1,0 +1,358 @@
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Bot, Quote, Send, Square, User } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
+import { DocRenderer } from "@/components/DocRenderer";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/form";
+import type { ResolvedChunk, TutorMessage, Usage } from "@/lib/ipc";
+import { CitationList } from "./CitationList";
+import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
+import type { PendingTutorTurn } from "./useTutorStream";
+
+export interface DisplayTutorTurn {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  contextSnippet?: string | null;
+  reasoning?: string | null;
+  citations: ResolvedChunk[];
+  error?: string | null;
+  isStreaming?: boolean;
+}
+
+export interface QuickPromptItem {
+  label: string;
+  prompt: string;
+}
+
+export interface TutorChatPaneProps {
+  sessionId: string | null;
+  messages: TutorMessage[];
+  pendingTurn: PendingTutorTurn | null;
+  isStreaming: boolean;
+  lastUsage: Usage | null;
+  hasModel: boolean;
+  modelLabel?: string | null;
+  placeholder?: string;
+  emptyTitle?: string;
+  emptyDesc?: string;
+  quickPrompts?: QuickPromptItem[];
+  onSend: (text: string) => Promise<void>;
+  onCancel: () => void | Promise<void>;
+  onNavigateCitation?: (resolved: ResolvedChunk) => void;
+  onBeforeNavigateSettings?: () => void;
+  headerExtra?: ReactNode;
+  className?: string;
+}
+
+function mergeDisplayTurns(
+  messages: TutorMessage[],
+  pendingTurn: PendingTutorTurn | null,
+  sessionId: string | null,
+): DisplayTutorTurn[] {
+  const activePending =
+    pendingTurn && (!sessionId || pendingTurn.sessionId === sessionId) ? pendingTurn : null;
+
+  const base: DisplayTutorTurn[] = [];
+  let matchedPendingUser = false;
+  let matchedPendingAst = false;
+
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    const msgCitations =
+      m.citations && m.citations.length > 0 ? m.citations : parseCitationsJson(m.citationsJson);
+
+    if (activePending && m.id === activePending.userMessageId) {
+      matchedPendingUser = true;
+    }
+
+    if (activePending && m.id === activePending.assistantMessageId) {
+      matchedPendingAst = true;
+      const usePendingContent =
+        !activePending.done ||
+        (!m.content && (Boolean(activePending.assistantContent) || Boolean(activePending.error)));
+      const content = usePendingContent ? activePending.assistantContent : m.content;
+      const citations =
+        usePendingContent && activePending.citations.length > 0
+          ? activePending.citations
+          : msgCitations;
+      base.push({
+        id: m.id,
+        role: m.role,
+        content,
+        contextSnippet: m.contextSnippet,
+        reasoning: activePending.reasoning || null,
+        citations,
+        error: activePending.error,
+        isStreaming: !activePending.done,
+      });
+      continue;
+    }
+
+    // Skip empty leftover assistant placeholders when not actively streaming
+    if (m.role === "assistant" && !m.content.trim()) {
+      continue;
+    }
+
+    base.push({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      contextSnippet: m.contextSnippet,
+      citations: msgCitations,
+    });
+  }
+
+  if (activePending && !matchedPendingUser) {
+    base.push({
+      id: activePending.userMessageId,
+      role: "user",
+      content: activePending.userContent,
+      contextSnippet: activePending.contextSnippet,
+      citations: [],
+    });
+  }
+  if (
+    activePending &&
+    !matchedPendingAst &&
+    (!activePending.done || Boolean(activePending.assistantContent) || Boolean(activePending.error))
+  ) {
+    base.push({
+      id: activePending.assistantMessageId,
+      role: "assistant",
+      content: activePending.assistantContent,
+      reasoning: activePending.reasoning || null,
+      citations: activePending.citations,
+      error: activePending.error,
+      isStreaming: !activePending.done,
+    });
+  }
+
+  return base;
+}
+
+const TutorTurnRow = memo(function TutorTurnRow({
+  turn,
+  onNavigateCitation,
+}: {
+  turn: DisplayTutorTurn;
+  onNavigateCitation?: (resolved: ResolvedChunk) => void;
+}) {
+  const { t } = useTranslation();
+  const normalizedContent = useMemo(
+    () => (turn.role === "assistant" ? normalizeTutorCitations(turn.content) : turn.content),
+    [turn.content, turn.role],
+  );
+  const citationMap = useMemo(() => toCitationMap(turn.citations), [turn.citations]);
+
+  return (
+    <div className="flex gap-3" data-testid={`tutor-turn-${turn.role}`}>
+      <div className="mt-1 shrink-0 self-start rounded-full bg-muted p-1.5">
+        {turn.role === "user" ? (
+          <User className="size-4" />
+        ) : (
+          <Bot className="size-4 text-primary" />
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        {turn.role === "user" && turn.contextSnippet && (
+          <div className="mb-1.5 flex items-start gap-1.5 rounded-md border border-border/70 bg-muted/50 px-2.5 py-1.5 text-xs text-muted-foreground">
+            <Quote className="mt-0.5 size-3 shrink-0 text-primary" />
+            <span className="line-clamp-2">{turn.contextSnippet}</span>
+          </div>
+        )}
+        {turn.reasoning && (
+          <details
+            className="mb-2 rounded-md bg-muted/60 p-2 text-xs text-muted-foreground"
+            open={!turn.content}
+          >
+            <summary className="cursor-pointer">{t("playground.reasoning")}</summary>
+            <div className="mt-1 whitespace-pre-wrap">{turn.reasoning}</div>
+          </details>
+        )}
+        {turn.role === "user" ? (
+          <div className="whitespace-pre-wrap text-sm">{turn.content}</div>
+        ) : (
+          <>
+            <DocRenderer
+              content={normalizedContent || (turn.error ? "" : "…")}
+              citations={citationMap}
+              autoResolveCitations={!turn.isStreaming}
+              onNavigateCitation={onNavigateCitation}
+            />
+            {!turn.isStreaming && (
+              <CitationList citations={turn.citations} onNavigate={onNavigateCitation} />
+            )}
+          </>
+        )}
+        {turn.error && <div className="mt-1 text-sm text-destructive">{turn.error}</div>}
+      </div>
+    </div>
+  );
+});
+
+export function TutorChatPane({
+  sessionId,
+  messages,
+  pendingTurn,
+  isStreaming,
+  lastUsage,
+  hasModel,
+  modelLabel,
+  placeholder,
+  emptyTitle,
+  emptyDesc,
+  quickPrompts,
+  onSend,
+  onCancel,
+  onNavigateCitation,
+  onBeforeNavigateSettings,
+  headerExtra,
+  className,
+}: TutorChatPaneProps) {
+  const { t } = useTranslation();
+  const [input, setInput] = useState("");
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
+
+  const turns = useMemo(
+    () => mergeDisplayTurns(messages, pendingTurn, sessionId),
+    [messages, pendingTurn, sessionId],
+  );
+
+  useEffect(() => {
+    if (turns.length === 0 || !shouldAutoScrollRef.current) return;
+    bottomAnchorRef.current?.scrollIntoView?.({ block: "end" });
+  }, [turns]);
+
+  function handleScroll() {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distance < 64;
+  }
+
+  async function submitText(raw: string) {
+    const trimmed = raw.trim();
+    if (!trimmed || isStreaming || !hasModel) return;
+    shouldAutoScrollRef.current = true;
+    setInput("");
+    await onSend(trimmed);
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void submitText(input);
+    }
+  }
+
+  return (
+    <div className={`flex min-h-0 flex-1 flex-col ${className ?? ""}`}>
+      {headerExtra}
+
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        className="min-h-0 flex-1 overflow-y-auto p-4"
+      >
+        {!hasModel ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground">
+            <p>{t("playground.noModel")}</p>
+            <Link
+              to="/settings?tab=models"
+              onClick={onBeforeNavigateSettings}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              {t("playground.goSettings")}
+            </Link>
+          </div>
+        ) : turns.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-4 px-4 text-center">
+            <div className="rounded-full bg-primary/10 p-3 text-primary">
+              <Bot className="size-6" />
+            </div>
+            <div className="max-w-md space-y-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                {emptyTitle ?? t("tutor.emptyTitle")}
+              </h3>
+              <p className="text-xs text-muted-foreground">{emptyDesc ?? t("tutor.emptyDesc")}</p>
+            </div>
+            {quickPrompts && quickPrompts.length > 0 && (
+              <div className="flex max-w-lg flex-wrap justify-center gap-2">
+                {quickPrompts.map((qp) => (
+                  <button
+                    key={qp.label}
+                    type="button"
+                    onClick={() => void submitText(qp.prompt)}
+                    className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
+                  >
+                    {qp.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {turns.map((turn) => (
+              <TutorTurnRow
+                key={turn.id}
+                turn={turn}
+                onNavigateCitation={onNavigateCitation}
+              />
+            ))}
+            <div ref={bottomAnchorRef} />
+          </div>
+        )}
+      </div>
+
+      <div className="border-t border-border bg-card/60 p-3">
+        <div className="flex items-end gap-2">
+          <Textarea
+            rows={2}
+            value={input}
+            disabled={!hasModel}
+            placeholder={placeholder ?? t("tutor.placeholder")}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+          {isStreaming ? (
+            <Button
+              type="button"
+              variant="destructive"
+              data-testid="tutor-stop-btn"
+              onClick={() => void onCancel()}
+            >
+              <Square className="size-4" />
+              {t("common.stop")}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              data-testid="tutor-send-btn"
+              disabled={!hasModel || !input.trim()}
+              onClick={() => void submitText(input)}
+            >
+              <Send className="size-4" />
+              {t("common.send")}
+            </Button>
+          )}
+        </div>
+        <div className="mt-1.5 flex min-h-4 items-center justify-between text-xs text-muted-foreground">
+          <span className="truncate">{modelLabel ?? ""}</span>
+          {lastUsage && (
+            <span>
+              {t("playground.usage", {
+                prompt: lastUsage.promptTokens,
+                completion: lastUsage.completionTokens,
+              })}
+            </span>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

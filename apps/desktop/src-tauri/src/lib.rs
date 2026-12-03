@@ -13,6 +13,7 @@ pub mod sidecar;
 pub mod skills;
 pub mod state;
 pub mod tasks;
+pub mod tutor;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -172,6 +173,12 @@ pub fn run() {
             commands::home_today_tasks,
             commands::export_anki,
             commands::export_mindmap,
+            commands::tutor_session_list,
+            commands::tutor_session_create,
+            commands::tutor_session_get,
+            commands::tutor_session_delete,
+            commands::tutor_send,
+            commands::tutor_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

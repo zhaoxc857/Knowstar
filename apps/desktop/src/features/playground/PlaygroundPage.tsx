@@ -1,222 +1,227 @@
-import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router";
+import { useEffect, useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { MessageSquarePlus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Bot, Eraser, Send, Square, User } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router";
+import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { PageHeader } from "@/components/common";
-import { Markdown } from "@/components/Markdown";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
-import { Select, Textarea } from "@/components/ui/form";
+import { ConfirmModal } from "@/components/ConfirmModal";
+import { Button } from "@/components/ui/button";
+import { Badge, Card } from "@/components/ui/card";
+import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
+import { TutorChatPane } from "@/features/tutor/TutorChatPane";
+import { useTutorStream } from "@/features/tutor/useTutorStream";
 import { useErrorText } from "@/lib/errors";
-import { api, type ChatMessage, type ModelRole, type Usage } from "@/lib/ipc";
-
-interface Turn extends ChatMessage {
-  id: string;
-  reasoning?: string;
-  error?: string;
-}
+import {
+  api,
+  type ModelRole,
+  type ResolvedChunk,
+  type TutorScopeType,
+  type TutorSession,
+} from "@/lib/ipc";
+import { cn } from "@/lib/utils";
 
 const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
-const DELTA_FLUSH_MS = 50;
-
-const TurnRow = memo(function TurnRow({ turn }: { turn: Turn }) {
-  const { t } = useTranslation();
-  return (
-    <div className="flex gap-3">
-      <div className="mt-1 shrink-0 self-start rounded-full bg-muted p-1.5">
-        {turn.role === "user" ? <User className="size-4" /> : <Bot className="size-4 text-primary" />}
-      </div>
-      <div className="min-w-0 flex-1">
-        {turn.reasoning && (
-          <details className="mb-2 rounded-md bg-muted/60 p-2 text-xs text-muted-foreground" open={!turn.content}>
-            <summary className="cursor-pointer">{t("playground.reasoning")}</summary>
-            <div className="mt-1 whitespace-pre-wrap">{turn.reasoning}</div>
-          </details>
-        )}
-        {turn.role === "user" ? (
-          <div className="whitespace-pre-wrap text-sm">{turn.content}</div>
-        ) : (
-          <Markdown>{turn.content || (turn.error ? "" : "…")}</Markdown>
-        )}
-        {turn.error && <div className="mt-1 text-sm text-destructive">{turn.error}</div>}
-      </div>
-    </div>
-  );
-});
+const PLAYGROUND_SCOPES: readonly ("global" | "course" | "plan" | "material")[] = [
+  "global",
+  "course",
+  "plan",
+  "material",
+] as const;
 
 export function PlaygroundPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const errorText = useErrorText();
   const { settings } = useSettings();
-  const [role, setRole] = useState<ModelRole>("main");
-  const [turns, setTurns] = useState<Turn[]>([]);
-  const [input, setInput] = useState("");
-  const [usage, setUsage] = useState<Usage | null>(null);
-  const [streamId, setStreamId] = useState<string | null>(null);
-  const busy = useRef(false);
-  const turnSeqRef = useRef(0);
-  const streamEpochRef = useRef(0);
-  const activeStreamIdRef = useRef<string | null>(null);
-  const pendingContentRef = useRef("");
-  const pendingReasoningRef = useRef("");
-  const flushTimerRef = useRef<number | null>(null);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
-  const shouldAutoScrollRef = useRef(true);
 
+  const sessionIdParam = searchParams.get("sessionId")?.trim() || null;
+
+  const [role, setRole] = useState<ModelRole>("main");
+  const [draftScopeType, setDraftScopeType] = useState<
+    "global" | "course" | "plan" | "material"
+  >("global");
+  const [draftScopeTargetId, setDraftScopeTargetId] = useState<string>("");
+  const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
+  const [pageError, setPageError] = useState<string | null>(null);
+
+  const stream = useTutorStream();
   const modelRef = settings?.roles[role];
 
-  const patchLast = useCallback((fn: (turn: Turn) => Turn) => {
-    setTurns((prev) => (prev.length === 0 ? prev : [...prev.slice(0, -1), fn(prev[prev.length - 1])]));
-  }, []);
+  const sessionsQuery = useQuery({
+    queryKey: ["tutorSessions"],
+    queryFn: async () => (await api.tutorSessionList()) ?? [],
+  });
 
-  const clearPendingDeltas = useCallback(() => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-    pendingContentRef.current = "";
-    pendingReasoningRef.current = "";
-  }, []);
+  const sessionDetailQuery = useQuery({
+    queryKey: ["tutorSession", sessionIdParam],
+    queryFn: () => api.tutorSessionGet(sessionIdParam!),
+    enabled: Boolean(sessionIdParam),
+  });
 
-  const flushPendingDeltas = useCallback(() => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-    const contentDelta = pendingContentRef.current;
-    const reasoningDelta = pendingReasoningRef.current;
-    if (!contentDelta && !reasoningDelta) return;
-    pendingContentRef.current = "";
-    pendingReasoningRef.current = "";
-    patchLast((last) => ({
-      ...last,
-      content: contentDelta ? last.content + contentDelta : last.content,
-      reasoning: reasoningDelta ? (last.reasoning ?? "") + reasoningDelta : last.reasoning,
-    }));
-  }, [patchLast]);
+  const coursesQuery = useQuery({
+    queryKey: ["courses", { includeImplicit: false }],
+    queryFn: async () => (await api.courseList(false)) ?? [],
+    enabled: draftScopeType === "course",
+  });
 
-  const scheduleFlush = useCallback(() => {
-    if (flushTimerRef.current !== null) return;
-    flushTimerRef.current = window.setTimeout(() => {
-      flushTimerRef.current = null;
-      flushPendingDeltas();
-    }, DELTA_FLUSH_MS);
-  }, [flushPendingDeltas]);
+  const plansQuery = useQuery({
+    queryKey: ["plans"],
+    queryFn: async () => (await api.planList()) ?? [],
+    enabled: draftScopeType === "plan",
+  });
 
-  useEffect(() => {
-    return () => {
-      streamEpochRef.current += 1;
-      clearPendingDeltas();
-      const activeId = activeStreamIdRef.current;
-      activeStreamIdRef.current = null;
-      if (activeId) {
-        void api.chatCancel(activeId).catch(() => {});
+  const materialsQuery = useQuery({
+    queryKey: ["materials", { scope: "playground" }],
+    queryFn: async () => (await api.materialList({})) ?? [],
+    enabled: draftScopeType === "material",
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (sessionId: string) => api.tutorSessionDelete(sessionId),
+    onMutate: () => setPageError(null),
+    onSuccess: async (_void, deletedId) => {
+      if (sessionIdParam === deletedId) {
+        stream.resetStream();
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.delete("sessionId");
+            return next;
+          },
+          { replace: true },
+        );
       }
-    };
-  }, [clearPendingDeltas]);
+      await qc.invalidateQueries({ queryKey: ["tutorSessions"] });
+      qc.removeQueries({ queryKey: ["tutorSession", deletedId] });
+      setConfirmDeleteSession(null);
+    },
+    onError: (err) => setPageError(errorText(err)),
+  });
 
+  const sessions = sessionsQuery.data ?? [];
+  const activeSession =
+    sessionDetailQuery.data?.session ??
+    sessions.find((s) => s.id === sessionIdParam) ??
+    null;
+
+  // Sync draft scope controls when selecting an existing session
   useEffect(() => {
-    if (turns.length === 0 || !shouldAutoScrollRef.current) return;
-    bottomAnchorRef.current?.scrollIntoView?.({ block: "end" });
-  }, [turns]);
+    if (!activeSession) return;
+    if (
+      activeSession.scopeType === "global" ||
+      activeSession.scopeType === "course" ||
+      activeSession.scopeType === "plan" ||
+      activeSession.scopeType === "material"
+    ) {
+      setDraftScopeType(activeSession.scopeType);
+      setDraftScopeTargetId(activeSession.scopeId ?? "");
+    }
+  }, [activeSession]);
 
-  function handleScroll() {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    shouldAutoScrollRef.current = distance < 64;
+  const targetOptions = useMemo(() => {
+    if (draftScopeType === "course") {
+      return (coursesQuery.data ?? []).map((c) => ({ id: c.id, label: c.title }));
+    }
+    if (draftScopeType === "plan") {
+      return (plansQuery.data ?? []).map((p) => ({ id: p.id, label: p.title }));
+    }
+    if (draftScopeType === "material") {
+      return (materialsQuery.data ?? []).map((m) => ({ id: m.id, label: m.title }));
+    }
+    return [];
+  }, [coursesQuery.data, draftScopeType, materialsQuery.data, plansQuery.data]);
+
+  const effectiveTargetId = useMemo(() => {
+    if (draftScopeType === "global") return null;
+    if (draftScopeTargetId && targetOptions.some((o) => o.id === draftScopeTargetId)) {
+      return draftScopeTargetId;
+    }
+    return targetOptions[0]?.id ?? null;
+  }, [draftScopeTargetId, draftScopeType, targetOptions]);
+
+  function selectSession(sessionId: string | null) {
+    stream.resetStream();
+    setPageError(null);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (sessionId) {
+          next.set("sessionId", sessionId);
+        } else {
+          next.delete("sessionId");
+        }
+        return next;
+      },
+      { replace: true },
+    );
   }
 
-  function handleClear() {
-    streamEpochRef.current += 1;
-    clearPendingDeltas();
-    const activeId = activeStreamIdRef.current ?? streamId;
-    activeStreamIdRef.current = null;
-    setStreamId(null);
-    busy.current = false;
-    setUsage(null);
-    setTurns([]);
-    if (activeId) {
-      void api.chatCancel(activeId).catch(() => {});
+  function handleScopeTypeChange(nextScope: "global" | "course" | "plan" | "material") {
+    setDraftScopeType(nextScope);
+    setDraftScopeTargetId("");
+    if (sessionIdParam) {
+      selectSession(null);
     }
   }
 
-  async function send() {
-    const text = input.trim();
-    if (!text || busy.current || !modelRef) return;
-    busy.current = true;
-    shouldAutoScrollRef.current = true;
-    clearPendingDeltas();
-    const epoch = streamEpochRef.current;
-    const history: ChatMessage[] = [...turns.filter((x) => !x.error), { role: "user" as const, content: text }].map(
-      ({ role, content }) => ({ role, content }),
-    );
-    const userTurnId = `turn-${++turnSeqRef.current}`;
-    const assistantTurnId = `turn-${++turnSeqRef.current}`;
-    setTurns((prev) => [
-      ...prev,
-      { id: userTurnId, role: "user", content: text },
-      { id: assistantTurnId, role: "assistant", content: "" },
-    ]);
-    setInput("");
-    setUsage(null);
-    try {
-      const id = await api.chatStart(role, history, (e) => {
-        if (epoch !== streamEpochRef.current) return;
-        switch (e.type) {
-          case "delta":
-            pendingContentRef.current += e.content;
-            scheduleFlush();
-            break;
-          case "reasoning":
-            pendingReasoningRef.current += e.content;
-            scheduleFlush();
-            break;
-          case "done":
-            flushPendingDeltas();
-            setUsage(e.usage);
-            activeStreamIdRef.current = null;
-            setStreamId(null);
-            busy.current = false;
-            void qc.invalidateQueries({ queryKey: ["usageSummary"] });
-            void qc.invalidateQueries({ queryKey: ["providerBalance"] });
-            break;
-          case "error":
-            flushPendingDeltas();
-            patchLast((x) => ({ ...x, error: errorText(e) }));
-            activeStreamIdRef.current = null;
-            setStreamId(null);
-            busy.current = false;
-            break;
-        }
-      });
-      if (epoch !== streamEpochRef.current) {
-        void api.chatCancel(id).catch(() => {});
+  function handleScopeTargetChange(nextTargetId: string) {
+    setDraftScopeTargetId(nextTargetId);
+    if (sessionIdParam) {
+      selectSession(null);
+    }
+  }
+
+  async function handleSend(text: string) {
+    if (!modelRef) return;
+    setPageError(null);
+
+    let targetSessionId = sessionIdParam;
+    if (!targetSessionId) {
+      const scopeType: TutorScopeType = draftScopeType;
+      const scopeId = scopeType === "global" ? null : effectiveTargetId;
+      if (scopeType !== "global" && !scopeId) {
+        setPageError(t("playground.scopeTargetPlaceholder"));
         return;
       }
-      if (busy.current) {
-        activeStreamIdRef.current = id;
-        setStreamId(id);
+      try {
+        const created = await api.tutorSessionCreate({
+          scopeType,
+          scopeId,
+          materialId: scopeType === "material" ? scopeId : null,
+          providerId: modelRef.providerId,
+          modelId: modelRef.model,
+        });
+        targetSessionId = created.id;
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.set("sessionId", created.id);
+            return next;
+          },
+          { replace: true },
+        );
+        void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
+      } catch (err) {
+        setPageError(errorText(err));
+        return;
       }
-    } catch (err) {
-      if (epoch !== streamEpochRef.current) return;
-      clearPendingDeltas();
-      patchLast((x) => ({ ...x, error: errorText(err) }));
-      activeStreamIdRef.current = null;
-      setStreamId(null);
-      busy.current = false;
     }
+
+    await stream.sendMessage({
+      sessionId: targetSessionId,
+      content: text,
+      role,
+      providerId: modelRef.providerId,
+      modelId: modelRef.model,
+    });
   }
 
-  function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      void send();
-    }
+  function handleNavigateCitation(resolved: ResolvedChunk) {
+    navigate(buildCitationReaderUrl(resolved));
   }
 
   return (
@@ -226,64 +231,171 @@ export function PlaygroundPage() {
         description={t("playground.desc")}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-muted-foreground">{t("playground.scopeLabel")}</span>
+            <Select
+              aria-label={t("playground.scopeLabel")}
+              data-testid="playground-scope-type"
+              className="w-36"
+              value={draftScopeType}
+              onChange={(e) =>
+                handleScopeTypeChange(
+                  e.target.value as "global" | "course" | "plan" | "material",
+                )
+              }
+            >
+              {PLAYGROUND_SCOPES.map((sc) => (
+                <option key={sc} value={sc}>
+                  {t(`playground.scopes.${sc}`)}
+                </option>
+              ))}
+            </Select>
+
+            {draftScopeType !== "global" && (
+              <Select
+                aria-label={t("playground.scopeTargetPlaceholder")}
+                data-testid="playground-scope-target"
+                className="w-48"
+                value={effectiveTargetId ?? ""}
+                onChange={(e) => handleScopeTargetChange(e.target.value)}
+              >
+                {targetOptions.length === 0 ? (
+                  <option value="">{t("playground.scopeTargetPlaceholder")}</option>
+                ) : (
+                  targetOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))
+                )}
+              </Select>
+            )}
+
             <span className="text-sm text-muted-foreground">{t("playground.role")}</span>
-            <Select className="w-40" value={role} onChange={(e) => setRole(e.target.value as ModelRole)}>
+            <Select
+              aria-label={t("playground.role")}
+              className="w-36"
+              value={role}
+              onChange={(e) => setRole(e.target.value as ModelRole)}
+            >
               {ROLES.map((r) => (
                 <option key={r} value={r}>
                   {t(`settings.models.role.${r}`)}
                 </option>
               ))}
             </Select>
-            <Button variant="outline" size="icon" title={t("playground.clear")} onClick={handleClear}>
-              <Eraser />
-            </Button>
           </div>
         }
       />
 
-      <Card className="flex-1 overflow-hidden">
-        <div ref={scrollContainerRef} onScroll={handleScroll} className="h-full overflow-y-auto p-4">
-          {!modelRef ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
-              {t("playground.noModel")}
-              <Link to="/settings?tab=models" className={buttonVariants({ variant: "outline", size: "sm" })}>
-                {t("playground.goSettings")}
-              </Link>
-            </div>
-          ) : (
-            <div className="flex flex-col gap-4">
-              {turns.map((turn) => (
-                <TurnRow key={turn.id} turn={turn} />
-              ))}
-              <div ref={bottomAnchorRef} />
-            </div>
-          )}
+      {pageError && (
+        <div
+          role="alert"
+          className="mb-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {pageError}
         </div>
-      </Card>
+      )}
 
-      <div className="mt-3 flex items-end gap-2">
-        <Textarea
-          rows={3}
-          value={input}
-          disabled={!modelRef}
-          placeholder={t("playground.placeholder")}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={onKeyDown}
-        />
-        {streamId ? (
-          <Button variant="destructive" onClick={() => void api.chatCancel(streamId).catch(() => {})}>
-            <Square /> {t("common.stop")}
-          </Button>
-        ) : (
-          <Button disabled={!modelRef || !input.trim()} onClick={() => void send()}>
-            <Send /> {t("common.send")}
-          </Button>
-        )}
+      <div className="flex min-h-0 flex-1 gap-4">
+        <Card className="flex w-64 shrink-0 flex-col overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+            <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              {t("playground.sessionsTitle")}
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="playground-new-session-btn"
+              onClick={() => selectSession(null)}
+            >
+              <MessageSquarePlus className="size-3.5" />
+              {t("playground.newSession")}
+            </Button>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto p-2">
+            {sessions.length === 0 ? (
+              <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                {t("playground.noSessions")}
+              </p>
+            ) : (
+              <div className="space-y-1">
+                {sessions.map((s) => {
+                  const isActive = s.id === sessionIdParam;
+                  return (
+                    <div
+                      key={s.id}
+                      data-testid={`playground-session-item-${s.id}`}
+                      className={cn(
+                        "group flex items-center justify-between gap-1 rounded-md px-2.5 py-2 text-xs transition-colors",
+                        isActive
+                          ? "bg-primary/10 font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-accent hover:text-foreground",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        className="min-w-0 flex-1 text-left"
+                        onClick={() => selectSession(s.id)}
+                      >
+                        <div className="truncate text-foreground">{s.title}</div>
+                        <div className="mt-1 flex items-center gap-1">
+                          <Badge className="bg-muted px-1.5 py-0 text-[10px]">
+                            {t(`playground.scopes.${s.scopeType}`)}
+                          </Badge>
+                        </div>
+                      </button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        aria-label={t("common.delete")}
+                        title={t("common.delete")}
+                        data-testid={`playground-delete-session-${s.id}`}
+                        onClick={() => setConfirmDeleteSession(s)}
+                      >
+                        <Trash2 className="size-3.5 text-destructive" />
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Card>
+
+        <Card className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <TutorChatPane
+            sessionId={sessionIdParam}
+            messages={sessionDetailQuery.data?.messages ?? []}
+            pendingTurn={stream.pendingTurn}
+            isStreaming={stream.isStreaming}
+            lastUsage={stream.lastUsage}
+            hasModel={Boolean(modelRef)}
+            modelLabel={modelRef?.model ?? null}
+            placeholder={t("playground.placeholder")}
+            onSend={handleSend}
+            onCancel={stream.cancelStream}
+            onNavigateCitation={handleNavigateCitation}
+          />
+        </Card>
       </div>
-      <div className="mt-1 h-4 text-xs text-muted-foreground">
-        {modelRef && `${modelRef.model}`}
-        {usage && ` · ${t("playground.usage", { prompt: usage.promptTokens, completion: usage.completionTokens })}`}
-      </div>
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteSession)}
+        title={t("common.delete")}
+        description={t("playground.deleteSessionConfirm", {
+          title: confirmDeleteSession?.title ?? "",
+        })}
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeleteSession(null)}
+        onConfirm={() => {
+          if (confirmDeleteSession) {
+            deleteMutation.mutate(confirmDeleteSession.id);
+          }
+        }}
+      />
     </div>
   );
 }

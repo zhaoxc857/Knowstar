@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, PanelLeft, RefreshCw, Search, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, PanelLeft, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
@@ -9,7 +9,8 @@ import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
 import { api, type ImportEvent, type SearchHit, type SectionNode } from "@/lib/ipc";
-import { OutlineSidebar } from "./OutlineSidebar";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
 import { TextReader } from "./TextReader";
@@ -120,6 +121,7 @@ function ReaderBody({
   const qc = useQueryClient();
   const { t } = useTranslation();
   const errorText = useErrorText();
+  const openTutor = useTutorDrawerStore((s) => s.openTutor);
 
   const canGoBack =
     location.key !== "default" ||
@@ -518,6 +520,31 @@ function ReaderBody({
         </div>
 
         <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="reader-ask-tutor-btn"
+            onClick={() => {
+              const selectedText =
+                (typeof window !== "undefined"
+                  ? window.getSelection()?.toString().trim()
+                  : "") || null;
+              const deepest = findDeepestSection(sections, currentPage);
+              openTutor({
+                scopeType: "material",
+                scopeId: material.id,
+                materialId: material.id,
+                page: currentPage,
+                sectionTitle: deepest?.title ?? null,
+                selectionText: selectedText || activeCitation?.snippet || null,
+                label: material.title,
+              });
+            }}
+          >
+            <Sparkles className="size-4 text-primary" />
+            {t("tutor.askAction")}
+          </Button>
           <Button
             type="button"
             variant={showOutline ? "secondary" : "outline"}

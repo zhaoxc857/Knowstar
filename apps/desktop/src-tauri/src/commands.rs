@@ -34,6 +34,10 @@ use crate::tasks::{
     self, ArtifactDetail, ArtifactSummary, CostEstimate, KnowledgePointView, ResolvedChunk,
     RunSkillRequest, TaskDetailView, TaskEmitter, TaskEvent, TaskView,
 };
+use crate::tutor::{
+    self, CreateTutorSessionInput, TutorEmitter, TutorSendAck, TutorSendInput, TutorSession,
+    TutorSessionDetail, TutorStreamEvent,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -954,4 +958,73 @@ pub fn export_mindmap(
     locale: Option<String>,
 ) -> AppResult<ExportMindmapResult> {
     crate::export::mindmap::export_mindmap_with_locale(state.inner(), req, locale.as_deref())
+}
+
+// M4: Contextual AI Tutor
+
+#[tauri::command]
+pub fn tutor_session_list(
+    state: State<'_, Arc<AppState>>,
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+) -> AppResult<Vec<TutorSession>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tutor::tutor_session_list(&conn, scope_type.as_deref(), scope_id.as_deref())
+}
+
+#[tauri::command]
+pub fn tutor_session_create(
+    state: State<'_, Arc<AppState>>,
+    input: CreateTutorSessionInput,
+) -> AppResult<TutorSession> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tutor::tutor_session_create(&conn, input)
+}
+
+#[tauri::command]
+pub fn tutor_session_get(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<TutorSessionDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tutor::tutor_session_get(&conn, &session_id)
+}
+
+#[tauri::command]
+pub fn tutor_session_delete(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tutor::tutor_session_delete(&conn, &session_id)
+}
+
+fn make_tutor_emitter(app: tauri::AppHandle) -> TutorEmitter {
+    Arc::new(move |ev: TutorStreamEvent| match ev {
+        TutorStreamEvent::Delta(payload) => {
+            let _ = app.emit("llm:delta", &payload);
+        }
+        TutorStreamEvent::Done(payload) => {
+            let _ = app.emit("llm:done", &payload);
+        }
+        TutorStreamEvent::Error(payload) => {
+            let _ = app.emit("llm:error", &payload);
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn tutor_send(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: TutorSendInput,
+) -> AppResult<TutorSendAck> {
+    let state_arc = Arc::clone(state.inner());
+    let emitter = make_tutor_emitter(app);
+    tutor::tutor_send_with_emitter(state_arc, input, emitter).await
+}
+
+#[tauri::command]
+pub fn tutor_cancel(state: State<'_, Arc<AppState>>, stream_id: String) -> AppResult<()> {
+    tutor::tutor_cancel(state.inner(), &stream_id)
 }

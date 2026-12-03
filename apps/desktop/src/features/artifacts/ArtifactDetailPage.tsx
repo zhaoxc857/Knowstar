@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Download, Trash2 } from "lucide-react";
+import { ArrowLeft, Download, Sparkles, Trash2 } from "lucide-react";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
 import { api } from "@/lib/ipc";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 export function ArtifactDetailPage() {
   const { artifactId } = useParams<{ artifactId: string }>();
@@ -18,6 +19,7 @@ export function ArtifactDetailPage() {
   const qc = useQueryClient();
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
+  const openTutor = useTutorDrawerStore((s) => s.openTutor);
   const [actionError, setActionError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
@@ -103,6 +105,31 @@ export function ArtifactDetailPage() {
           {t("common.back")}
         </Button>
         <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="artifact-ask-tutor-btn"
+            onClick={() =>
+              openTutor({
+                scopeType: summary.planId
+                  ? "plan"
+                  : summary.courseId
+                    ? "course"
+                    : summary.materialId
+                      ? "material"
+                      : "global",
+                scopeId:
+                  summary.planId ?? summary.courseId ?? summary.materialId ?? null,
+                materialId: summary.materialId,
+                artifactId: summary.id,
+                label: summary.title,
+              })
+            }
+          >
+            <Sparkles className="size-3.5 text-primary" />
+            {t("tutor.askAction")}
+          </Button>
           <Button
             type="button"
             variant="outline"

@@ -267,14 +267,52 @@
   "skills": { "title": "Skills", "empty": "Skills 管理器", "emptyDesc": "内置 Skills、自定义 Skills 与 SKILL.md 导入将在 M5 里程碑开放。" },
   "playground": {
     "title": "模型试运行",
-    "desc": "验证模型配置与流式输出。",
+    "desc": "验证模型配置、RAG 原文引用与持久化会话。",
     "placeholder": "输入问题，Enter 发送，Shift+Enter 换行",
     "noModel": "尚未为该角色配置模型。",
     "goSettings": "前往设置",
     "clear": "清空对话",
     "reasoning": "思考过程",
     "role": "使用角色",
-    "usage": "输入 {{prompt}} / 输出 {{completion}} tokens"
+    "usage": "输入 {{prompt}} / 输出 {{completion}} tokens",
+    "newSession": "新建对话",
+    "sessionsTitle": "历史会话",
+    "noSessions": "暂无历史会话，发送第一条消息即可自动保存。",
+    "deleteSessionConfirm": "确定删除会话“{{title}}”？",
+    "scopeLabel": "知识范围",
+    "scopeTargetPlaceholder": "选择关联对象…",
+    "scopes": {
+      "global": "全局自由问答",
+      "course": "课程",
+      "plan": "学习计划",
+      "material": "单份资料",
+      "kp": "知识点",
+      "mistake": "错题",
+      "artifact": "学习文档"
+    }
+  },
+  "tutor": {
+    "askAction": "问 AI 助教",
+    "drawerTitle": "AI 助教",
+    "openInPlayground": "在试运行页全屏打开",
+    "newSession": "新对话",
+    "sessionSelect": "切换会话",
+    "deleteSession": "删除会话",
+    "deleteSessionConfirm": "确定删除助教会话“{{title}}”？",
+    "placeholder": "结合当前学习内容向助教提问（Enter 发送，Shift+Enter 换行）…",
+    "emptyTitle": "基于当前上下文的专属答疑",
+    "emptyDesc": "回答会自动检索相关原文段落并附上可点击的页码引用。",
+    "citationsTitle": "参考原文（{{count}}）",
+    "contextLabel": "当前上下文",
+    "selectionLabel": "已引用选中片段",
+    "clearSelection": "移除引用片段",
+    "pageBadge": "第 {{page}} 页",
+    "quickPrompts": {
+      "summarizePage": "用通俗语言总结这一页的核心要点",
+      "explainSelection": "详细解释我选中的这段内容和公式推导",
+      "diagnoseMistake": "帮我分析这道错题为什么会做错，并给出同类题解题思路",
+      "explainArtifact": "结合原文帮我梳理这份文档的重难点与易错点"
+    }
   },
   "settings": {
     "title": "设置",
@@ -373,6 +411,8 @@
     "mistake_not_found": "找不到该错题记录",
     "review_card_not_found": "找不到该复习卡片",
     "plan_task_not_found": "找不到该每日计划任务",
+    "tutor_session_not_found": "找不到该助教会话",
+    "stream_not_found": "找不到该流式响应任务",
     "unknown": "未知错误"
   },
   "doc": {

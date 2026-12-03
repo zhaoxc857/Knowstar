@@ -11,6 +11,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (2, include_str!("../migrations/0002_m1.sql")),
     (3, include_str!("../migrations/0003_m2.sql")),
     (4, include_str!("../migrations/0004_m3.sql")),
+    (5, include_str!("../migrations/0005_m4_tutor.sql")),
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -84,7 +85,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -123,6 +124,8 @@ mod tests {
             "review_card",
             "review_log",
             "plan_daily_task",
+            "tutor_session",
+            "tutor_message",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -144,7 +147,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 4);
+        assert_eq!(version_after, 5);
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {

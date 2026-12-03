@@ -1,0 +1,126 @@
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::llm::Usage;
+use crate::settings::ModelRole;
+use crate::tasks::ResolvedChunk;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TutorSession {
+    pub id: String,
+    pub title: String,
+    pub scope_type: String,
+    pub scope_id: Option<String>,
+    pub material_id: Option<String>,
+    pub kp_id: Option<String>,
+    pub mistake_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTutorSessionInput {
+    pub title: Option<String>,
+    pub scope_type: Option<String>,
+    pub scope_id: Option<String>,
+    pub material_id: Option<String>,
+    pub kp_id: Option<String>,
+    pub mistake_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TutorMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub citations: Vec<ResolvedChunk>,
+    pub citations_json: Option<String>,
+    pub context_snippet: Option<String>,
+    pub token_in: u64,
+    pub token_out: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TutorSessionDetail {
+    pub session: TutorSession,
+    pub messages: Vec<TutorMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TutorSendInput {
+    pub session_id: String,
+    pub content: String,
+    pub context_snippet: Option<String>,
+    pub out_lang: Option<String>,
+    pub role: Option<ModelRole>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub material_id: Option<String>,
+    pub kp_id: Option<String>,
+    pub mistake_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub top_k: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TutorSendAck {
+    pub stream_id: String,
+    pub user_message_id: String,
+    pub assistant_message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmDeltaPayload {
+    pub stream_id: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub delta: String,
+    pub reasoning_delta: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmDonePayload {
+    pub stream_id: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub content: String,
+    pub citations: Vec<ResolvedChunk>,
+    pub usage: Option<Usage>,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmErrorPayload {
+    pub stream_id: String,
+    pub session_id: String,
+    pub message_id: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TutorStreamEvent {
+    Delta(LlmDeltaPayload),
+    Done(LlmDonePayload),
+    Error(LlmErrorPayload),
+}
+
+pub type TutorEmitter = Arc<dyn Fn(TutorStreamEvent) + Send + Sync>;

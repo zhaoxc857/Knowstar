@@ -1,0 +1,433 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::llm::{ChatEvent, ChatStreamRequest, Usage};
+use crate::providers;
+use crate::settings::{self, ModelRole};
+use crate::skills::executor::resolve_role_target;
+use crate::state::AppState;
+use crate::tutor::citations::{normalize_tutor_citations, resolve_and_serialize_citations};
+use crate::tutor::context::{BuildTutorContextParams, build_tutor_context};
+use crate::tutor::repo::{
+    InsertTutorMessageParams, delete_message, get_session, insert_message,
+    maybe_auto_title_session, normalize_opt, now_iso, touch_session_updated,
+    update_assistant_message, validate_focus_overrides,
+};
+use crate::tutor::types::{
+    LlmDeltaPayload, LlmDonePayload, LlmErrorPayload, TutorEmitter, TutorSendAck, TutorSendInput,
+    TutorStreamEvent,
+};
+
+struct StreamCleanupGuard {
+    streams: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    stream_id: String,
+}
+
+impl Drop for StreamCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.remove(&self.stream_id);
+        }
+    }
+}
+
+pub fn tutor_cancel(state: &AppState, stream_id: &str) -> AppResult<()> {
+    let trimmed = stream_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("streamId cannot be empty"));
+    }
+    let token = {
+        let mut streams = state
+            .streams
+            .lock()
+            .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
+        streams.remove(trimmed)
+    };
+    if let Some(cancel) = token {
+        cancel.cancel();
+    }
+    Ok(())
+}
+
+pub async fn tutor_send_with_emitter(
+    state: Arc<AppState>,
+    input: TutorSendInput,
+    emitter: TutorEmitter,
+) -> AppResult<TutorSendAck> {
+    let trimmed_content = input.content.trim();
+    if trimmed_content.is_empty() {
+        return Err(AppError::invalid_input("Message content cannot be empty"));
+    }
+
+    let role = input.role.unwrap_or(ModelRole::Main);
+    let focus_material_id = normalize_opt(input.material_id.as_deref());
+    let focus_kp_id = normalize_opt(input.kp_id.as_deref());
+    let focus_mistake_id = normalize_opt(input.mistake_id.as_deref());
+    let focus_artifact_id = normalize_opt(input.artifact_id.as_deref());
+    let clean_snippet = normalize_opt(input.context_snippet.as_deref());
+    let top_k = input.top_k.unwrap_or(6).clamp(1, 20);
+
+    let user_msg_id = Uuid::now_v7().to_string();
+    let assistant_msg_id = Uuid::now_v7().to_string();
+    let stream_id = Uuid::now_v7().to_string();
+
+    // Synchronous validation, provider resolution, and message persistence before spawning
+    let (session, provider_id, model, provider, out_lang, context_window) = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let session = get_session(&conn, &input.session_id)?;
+        validate_focus_overrides(
+            &conn,
+            focus_material_id.as_deref(),
+            focus_kp_id.as_deref(),
+            focus_mistake_id.as_deref(),
+            focus_artifact_id.as_deref(),
+        )?;
+
+        let explicit_provider =
+            normalize_opt(input.provider_id.as_deref()).or_else(|| session.provider_id.clone());
+        let explicit_model =
+            normalize_opt(input.model_id.as_deref()).or_else(|| session.model_id.clone());
+
+        let (provider_id, model, cfg, caps) = match (explicit_provider, explicit_model) {
+            (Some(pid), Some(mid)) => {
+                let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &pid)?;
+                let caps = providers::load_model_caps_map(&conn, &pid)?;
+                (pid, mid, cfg, caps)
+            }
+            _ => {
+                let target = resolve_role_target(&conn, state.secrets.as_ref(), role)?;
+                (
+                    target.config.id.clone(),
+                    target.model,
+                    target.config,
+                    target.model_caps,
+                )
+            }
+        };
+
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = normalize_opt(input.out_lang.as_deref())
+            .filter(|l| matches!(l.as_str(), "zh-CN" | "en-US"))
+            .or(app_settings.output_lang)
+            .unwrap_or(app_settings.ui_lang);
+
+        let provider = state.llm.provider_for(&cfg, caps);
+        let context_window = provider.capabilities(&model).context_window;
+
+        let now_user = now_iso();
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: &user_msg_id,
+                session_id: &session.id,
+                role: "user",
+                content: trimmed_content,
+                citations_json: None,
+                context_snippet: clean_snippet.as_deref(),
+                created_at: &now_user,
+            },
+        )?;
+        let now_assistant = now_iso();
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: &assistant_msg_id,
+                session_id: &session.id,
+                role: "assistant",
+                content: "",
+                citations_json: None,
+                context_snippet: None,
+                created_at: &now_assistant,
+            },
+        )?;
+        maybe_auto_title_session(&conn, &session, trimmed_content, &now_assistant)?;
+
+        (session, provider_id, model, provider, out_lang, context_window)
+    };
+
+    let cancel = CancellationToken::new();
+    {
+        let mut streams = state
+            .streams
+            .lock()
+            .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
+        streams.insert(stream_id.clone(), cancel.clone());
+    }
+
+    let ack = TutorSendAck {
+        stream_id: stream_id.clone(),
+        user_message_id: user_msg_id.clone(),
+        assistant_message_id: assistant_msg_id.clone(),
+    };
+
+    let user_query = trimmed_content.to_string();
+    tokio::spawn(async move {
+        let _guard = StreamCleanupGuard {
+            streams: Arc::clone(&state.streams),
+            stream_id: stream_id.clone(),
+        };
+
+        let exclude_ids = [user_msg_id.as_str(), assistant_msg_id.as_str()];
+        let assembled = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                if let Ok(conn) = state.db.lock() {
+                    let _ = delete_message(&conn, &assistant_msg_id);
+                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                }
+                emitter(TutorStreamEvent::Done(LlmDonePayload {
+                    stream_id: stream_id.clone(),
+                    session_id: session.id.clone(),
+                    message_id: assistant_msg_id.clone(),
+                    content: String::new(),
+                    citations: Vec::new(),
+                    usage: None,
+                    cancelled: true,
+                }));
+                return;
+            }
+            res = build_tutor_context(
+                &state,
+                BuildTutorContextParams {
+                    session: &session,
+                    user_query: &user_query,
+                    context_snippet: clean_snippet.as_deref(),
+                    focus_material_id: focus_material_id.as_deref(),
+                    focus_kp_id: focus_kp_id.as_deref(),
+                    focus_mistake_id: focus_mistake_id.as_deref(),
+                    focus_artifact_id: focus_artifact_id.as_deref(),
+                    top_k,
+                    context_window,
+                    out_lang: &out_lang,
+                    exclude_msg_ids: &exclude_ids,
+                },
+            ) => res,
+        };
+
+        let prompt = match assembled {
+            Ok(p) => p,
+            Err(err) => {
+                if let Ok(conn) = state.db.lock() {
+                    let _ = delete_message(&conn, &assistant_msg_id);
+                }
+                emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                    stream_id: stream_id.clone(),
+                    session_id: session.id.clone(),
+                    message_id: assistant_msg_id.clone(),
+                    code: err.code.to_string(),
+                    message: err.message,
+                }));
+                return;
+            }
+        };
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emitter_fwd = Arc::clone(&emitter);
+        let sid_fwd = stream_id.clone();
+        let sess_fwd = session.id.clone();
+        let mid_fwd = assistant_msg_id.clone();
+
+        let forward_handle = tokio::spawn(async move {
+            let mut acc_content = String::new();
+            let mut done_usage: Option<Usage> = None;
+            let mut stream_err: Option<(String, String)> = None;
+
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    ChatEvent::Delta { content } => {
+                        acc_content.push_str(&content);
+                        emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
+                            stream_id: sid_fwd.clone(),
+                            session_id: sess_fwd.clone(),
+                            message_id: mid_fwd.clone(),
+                            delta: content,
+                            reasoning_delta: None,
+                        }));
+                    }
+                    ChatEvent::Reasoning { content } => {
+                        emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
+                            stream_id: sid_fwd.clone(),
+                            session_id: sess_fwd.clone(),
+                            message_id: mid_fwd.clone(),
+                            delta: String::new(),
+                            reasoning_delta: Some(content),
+                        }));
+                    }
+                    ChatEvent::Done { usage } => {
+                        done_usage = usage;
+                    }
+                    ChatEvent::Error { code, message } => {
+                        stream_err = Some((code, message));
+                    }
+                }
+            }
+
+            (acc_content, done_usage, stream_err)
+        });
+
+        let stream_res = provider
+            .chat_stream(
+                ChatStreamRequest {
+                    model: model.clone(),
+                    messages: prompt.messages,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                cancel.clone(),
+                tx,
+            )
+            .await;
+
+        let (acc_content, forward_usage, forward_err) =
+            forward_handle.await.unwrap_or_else(|_| (String::new(), None, None));
+        let was_cancelled = cancel.is_cancelled();
+
+        if was_cancelled {
+            let normalized = if acc_content.is_empty() {
+                String::new()
+            } else {
+                normalize_tutor_citations(&acc_content)
+            };
+            let usage = stream_res.ok().flatten().or(forward_usage);
+            let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+            let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+            let mut resolved_citations = Vec::new();
+
+            if let Ok(conn) = state.db.lock() {
+                if normalized.trim().is_empty() {
+                    let _ = delete_message(&conn, &assistant_msg_id);
+                } else {
+                    let (resolved, cjson) = resolve_and_serialize_citations(&conn, &normalized)
+                        .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+                    resolved_citations = resolved;
+                    let _ = update_assistant_message(
+                        &conn,
+                        &assistant_msg_id,
+                        &normalized,
+                        Some(&cjson),
+                        token_in,
+                        token_out,
+                    );
+                }
+                if let Some(ref u) = usage {
+                    let _ = providers::record_usage(&conn, &provider_id, &model, role, u);
+                }
+                let _ = touch_session_updated(&conn, &session.id, &now_iso());
+            }
+
+            emitter(TutorStreamEvent::Done(LlmDonePayload {
+                stream_id: stream_id.clone(),
+                session_id: session.id.clone(),
+                message_id: assistant_msg_id.clone(),
+                content: normalized,
+                citations: resolved_citations,
+                usage,
+                cancelled: true,
+            }));
+            return;
+        }
+
+        match stream_res {
+            Ok(ret_usage) => {
+                if let Some((code, msg)) = forward_err {
+                    if let Ok(conn) = state.db.lock() {
+                        if acc_content.trim().is_empty() {
+                            let _ = delete_message(&conn, &assistant_msg_id);
+                        } else {
+                            let normalized = normalize_tutor_citations(&acc_content);
+                            let (_, cjson) = resolve_and_serialize_citations(&conn, &normalized)
+                                .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+                            let _ = update_assistant_message(
+                                &conn,
+                                &assistant_msg_id,
+                                &normalized,
+                                Some(&cjson),
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                    emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                        stream_id,
+                        session_id: session.id,
+                        message_id: assistant_msg_id,
+                        code,
+                        message: msg,
+                    }));
+                    return;
+                }
+
+                let usage = ret_usage.or(forward_usage);
+                let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+                let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+                let normalized = normalize_tutor_citations(&acc_content);
+
+                let resolved_citations = if let Ok(conn) = state.db.lock() {
+                    let (resolved, cjson) = resolve_and_serialize_citations(&conn, &normalized)
+                        .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+                    let _ = update_assistant_message(
+                        &conn,
+                        &assistant_msg_id,
+                        &normalized,
+                        Some(&cjson),
+                        token_in,
+                        token_out,
+                    );
+                    if let Some(ref u) = usage
+                        && let Err(err) =
+                            providers::record_usage(&conn, &provider_id, &model, role, u)
+                    {
+                        log::warn!("Failed to record tutor LLM usage: {err}");
+                    }
+                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                    resolved
+                } else {
+                    Vec::new()
+                };
+
+                emitter(TutorStreamEvent::Done(LlmDonePayload {
+                    stream_id,
+                    session_id: session.id,
+                    message_id: assistant_msg_id,
+                    content: normalized,
+                    citations: resolved_citations,
+                    usage,
+                    cancelled: false,
+                }));
+            }
+            Err(err) => {
+                if let Ok(conn) = state.db.lock() {
+                    if acc_content.trim().is_empty() {
+                        let _ = delete_message(&conn, &assistant_msg_id);
+                    } else {
+                        let normalized = normalize_tutor_citations(&acc_content);
+                        let (_, cjson) = resolve_and_serialize_citations(&conn, &normalized)
+                            .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+                        let _ = update_assistant_message(
+                            &conn,
+                            &assistant_msg_id,
+                            &normalized,
+                            Some(&cjson),
+                            0,
+                            0,
+                        );
+                    }
+                }
+                emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                    stream_id,
+                    session_id: session.id,
+                    message_id: assistant_msg_id,
+                    code: err.code.to_string(),
+                    message: err.message,
+                }));
+            }
+        }
+    });
+
+    Ok(ack)
+}

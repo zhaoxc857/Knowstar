@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, BookOpen, ExternalLink, FileText, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, BookOpen, ExternalLink, FileText, Sparkles, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
@@ -20,6 +20,7 @@ import { Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type Material, type QuestionSource } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const COURSE_TABS = [
   "materials",
@@ -40,6 +41,7 @@ export function CourseDetailPage() {
   const qc = useQueryClient();
   const { t } = useTranslation();
   const errorText = useErrorText();
+  const openTutor = useTutorDrawerStore((s) => s.openTutor);
 
   const rawTab = searchParams.get("tab") ?? "";
   const activeTab: CourseTab = (COURSE_TABS as readonly string[]).includes(rawTab)
@@ -126,7 +128,28 @@ export function CourseDetailPage() {
         </Link>
       </div>
 
-      <PageHeader title={course.title} description={course.description ?? undefined} />
+      <PageHeader
+        title={course.title}
+        description={course.description ?? undefined}
+        actions={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="course-ask-tutor-btn"
+            onClick={() =>
+              openTutor({
+                scopeType: "course",
+                scopeId: course.id,
+                label: course.title,
+              })
+            }
+          >
+            <Sparkles className="size-3.5 text-primary" />
+            {t("tutor.askAction")}
+          </Button>
+        }
+      />
 
       <div
         className="flex gap-1 overflow-x-auto border-b border-border"

@@ -2,6 +2,7 @@
  * Typed wrappers around Tauri commands. Keep in sync with `src-tauri/src/commands`.
  */
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type RawBinaryBytes = ArrayBuffer | Uint8Array | number[];
 
@@ -416,7 +417,72 @@ export const api = {
   exportAnki: (req: ExportAnkiRequest) => invoke<ExportAnkiResult>("export_anki", { req }),
   exportMindmap: (req: ExportMindmapRequest, locale?: string | null) =>
     invoke<ExportMindmapResult>("export_mindmap", locale ? { req, locale } : { req }),
+
+  // M4: Contextual AI Tutor
+  tutorSessionList: (params?: { scopeType?: TutorScopeType | null; scopeId?: string | null }) =>
+    invoke<TutorSession[]>("tutor_session_list", {
+      scopeType: params?.scopeType ?? null,
+      scopeId: params?.scopeId ?? null,
+    }),
+  tutorSessionCreate: (input: CreateTutorSessionInput) =>
+    invoke<TutorSession>("tutor_session_create", { input }),
+  tutorSessionGet: (sessionId: string) =>
+    invoke<TutorSessionDetail>("tutor_session_get", { sessionId }),
+  tutorSessionDelete: (sessionId: string) =>
+    invoke<void>("tutor_session_delete", { sessionId }),
+  tutorSend: (input: TutorSendInput) => invoke<TutorSendResult>("tutor_send", { input }),
+  tutorCancel: (streamId: string) => invoke<void>("tutor_cancel", { streamId }),
 };
+
+export async function listenLlmEvents(handlers: {
+  onDelta?: (payload: LlmDeltaPayload) => void;
+  onDone?: (payload: LlmDonePayload) => void;
+  onError?: (payload: LlmErrorPayload) => void;
+}): Promise<() => void> {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  const unlisteners: UnlistenFn[] = [];
+  let disposed = false;
+
+  try {
+    const fns = await Promise.all([
+      listen<LlmDeltaPayload>("llm:delta", (ev) => {
+        if (ev.payload) handlers.onDelta?.(ev.payload);
+      }),
+      listen<LlmDonePayload>("llm:done", (ev) => {
+        if (ev.payload) handlers.onDone?.(ev.payload);
+      }),
+      listen<LlmErrorPayload>("llm:error", (ev) => {
+        if (ev.payload) handlers.onError?.(ev.payload);
+      }),
+    ]);
+    if (disposed) {
+      for (const fn of fns) {
+        try {
+          void Promise.resolve(fn()).catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
+      return () => {};
+    }
+    unlisteners.push(...fns);
+  } catch {
+    // Event internals unavailable in non-Tauri test environments
+  }
+
+  return () => {
+    disposed = true;
+    for (const fn of unlisteners) {
+      try {
+        void Promise.resolve(fn()).catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
 
 export type MaterialKind = "pdf" | "pptx" | "docx" | "epub" | "md" | "txt" | "ppt" | "doc";
 export type ParseStatus = "pending" | "parsing" | "ocr" | "embedding" | "ready" | "failed";
@@ -1080,4 +1146,105 @@ export interface ExportMindmapResult {
   format: MindmapExportFormat;
   nodeCount: number;
   bytesWritten: number;
+}
+
+export type TutorScopeType =
+  | "global"
+  | "course"
+  | "plan"
+  | "material"
+  | "kp"
+  | "mistake"
+  | "artifact";
+
+export interface TutorSession {
+  id: string;
+  title: string;
+  scopeType: TutorScopeType;
+  scopeId: string | null;
+  materialId: string | null;
+  kpId: string | null;
+  mistakeId: string | null;
+  artifactId: string | null;
+  providerId: string | null;
+  modelId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TutorMessage {
+  id: string;
+  sessionId: string;
+  role: "system" | "user" | "assistant";
+  content: string;
+  citations: ResolvedChunk[];
+  citationsJson: string | null;
+  contextSnippet: string | null;
+  tokenIn: number;
+  tokenOut: number;
+  createdAt: string;
+}
+
+export interface CreateTutorSessionInput {
+  title?: string | null;
+  scopeType?: TutorScopeType | null;
+  scopeId?: string | null;
+  materialId?: string | null;
+  kpId?: string | null;
+  mistakeId?: string | null;
+  artifactId?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+}
+
+export interface TutorSessionDetail {
+  session: TutorSession;
+  messages: TutorMessage[];
+}
+
+export interface TutorSendInput {
+  sessionId: string;
+  content: string;
+  contextSnippet?: string | null;
+  outLang?: string | null;
+  role?: ModelRole | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  materialId?: string | null;
+  kpId?: string | null;
+  mistakeId?: string | null;
+  artifactId?: string | null;
+  topK?: number | null;
+}
+
+export interface TutorSendResult {
+  streamId: string;
+  userMessageId: string;
+  assistantMessageId: string;
+}
+
+export interface LlmDeltaPayload {
+  streamId: string;
+  sessionId: string;
+  messageId: string;
+  delta: string;
+  reasoningDelta: string | null;
+}
+
+export interface LlmDonePayload {
+  streamId: string;
+  sessionId: string;
+  messageId: string;
+  content: string;
+  citations: ResolvedChunk[];
+  usage: Usage | null;
+  cancelled: boolean;
+}
+
+export interface LlmErrorPayload {
+  streamId: string;
+  sessionId: string;
+  messageId: string;
+  code: string;
+  message: string;
 }

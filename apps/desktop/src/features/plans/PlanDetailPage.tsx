@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, CalendarCheck, ExternalLink, FileText } from "lucide-react";
+import { ArrowLeft, CalendarCheck, ExternalLink, FileText, Sparkles } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
@@ -12,11 +12,12 @@ import { PlanSchedulePanel } from "@/features/plans/PlanSchedulePanel";
 import { PracticePanel } from "@/features/practice/PracticePanel";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { ReviewPanel } from "@/features/review/ReviewPanel";
-import { buttonVariants } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
 import { api, type QuestionSource } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const PLAN_TABS = [
   "materials",
@@ -37,6 +38,7 @@ export function PlanDetailPage() {
   const navigate = useNavigate();
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
+  const openTutor = useTutorDrawerStore((s) => s.openTutor);
 
   const rawTab = searchParams.get("tab") ?? "";
   const activeTab: PlanTab = (PLAN_TABS as readonly string[]).includes(rawTab)
@@ -101,7 +103,29 @@ export function PlanDetailPage() {
         </Link>
       </div>
 
-      <PageHeader title={plan.title} description={plan.goal ?? undefined} />
+      <PageHeader
+        title={plan.title}
+        description={plan.goal ?? undefined}
+        actions={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="plan-ask-tutor-btn"
+            onClick={() =>
+              openTutor({
+                scopeType: "plan",
+                scopeId: plan.id,
+                materialId: null,
+                label: plan.title,
+              })
+            }
+          >
+            <Sparkles className="size-3.5 text-primary" />
+            {t("tutor.askAction")}
+          </Button>
+        }
+      />
 
       <div className="flex flex-wrap gap-2">
         {plan.deadline && (

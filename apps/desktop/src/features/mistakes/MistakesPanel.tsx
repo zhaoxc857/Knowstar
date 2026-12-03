@@ -30,6 +30,7 @@ import {
   type QuestionSource,
 } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 export interface MistakesPanelProps {
   scopeKind: "course" | "plan" | "material";
@@ -86,6 +87,7 @@ export function MistakesPanel({
   const qc = useQueryClient();
   const errorText = useErrorText();
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
+  const openTutor = useTutorDrawerStore((s) => s.openTutor);
 
   const effectiveCourseId = courseId ?? materials[0]?.courseId ?? null;
   const effectiveOutLang = i18n.language.startsWith("zh") ? "zh-CN" : "en-US";
@@ -528,6 +530,33 @@ export function MistakesPanel({
                         {variantMutation.isPending
                           ? t("mistakes.card.generatingVariant")
                           : t("mistakes.card.generateVariant")}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid={`mistake-ask-tutor-${m.id}`}
+                        onClick={() =>
+                          openTutor({
+                            scopeType: planId
+                              ? "plan"
+                              : effectiveCourseId
+                                ? "course"
+                                : materialId
+                                  ? "material"
+                                  : "global",
+                            scopeId:
+                              planId ?? effectiveCourseId ?? materialId ?? null,
+                            materialId: materialId ?? null,
+                            kpId: m.kpId,
+                            mistakeId: m.id,
+                            label: m.kpTitle ?? m.stem.slice(0, 48),
+                          })
+                        }
+                      >
+                        <Sparkles className="size-3.5 text-primary" />
+                        {t("tutor.askAction")}
                       </Button>
                     </div>
                   </div>

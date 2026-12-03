@@ -168,6 +168,13 @@ impl AppError {
             format!("Plan daily task not found: {id}"),
         )
     }
+
+    pub fn tutor_session_not_found(id: &str) -> Self {
+        Self::new(
+            "tutor_session_not_found",
+            format!("Tutor session not found: {id}"),
+        )
+    }
 }
 
 impl fmt::Display for AppError {

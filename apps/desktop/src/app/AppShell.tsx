@@ -17,6 +17,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useSettings } from "@/app/useSettings";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { TaskDrawer } from "@/components/TaskDrawer";
+import { TutorDrawer } from "@/features/tutor/TutorDrawer";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -128,6 +129,7 @@ export function AppShell() {
         )}
       </main>
       <TaskDrawer />
+      <TutorDrawer />
     </div>
   );
 }

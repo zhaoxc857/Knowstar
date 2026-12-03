@@ -1,8 +1,37 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, type AppSettings, type ChatEvent } from "@/lib/ipc";
+import {
+  api,
+  type AppSettings,
+  type Course,
+  type ResolvedChunk,
+  type TutorMessage,
+  type TutorSession,
+} from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { PlaygroundPage } from "./PlaygroundPage";
+
+const eventHandlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, cb: (event: { payload: unknown }) => void) => {
+    let set = eventHandlers.get(name);
+    if (!set) {
+      set = new Set();
+      eventHandlers.set(name, set);
+    }
+    set.add(cb);
+    return () => {
+      set?.delete(cb);
+    };
+  }),
+}));
+
+function emitTauriEvent(name: string, payload: unknown) {
+  for (const cb of eventHandlers.get(name) ?? []) {
+    cb({ payload });
+  }
+}
 
 const SETTINGS_WITH_MAIN: AppSettings = {
   uiLang: "en-US",
@@ -13,95 +42,228 @@ const SETTINGS_WITH_MAIN: AppSettings = {
   },
 };
 
+const SAMPLE_CHUNK: ResolvedChunk = {
+  chunkId: "ck_1",
+  materialId: "m_1",
+  materialTitle: "Linear Algebra",
+  sectionId: "sec_1",
+  sectionTitle: "Eigenvalues",
+  pageStart: 7,
+  pageEnd: 7,
+  bboxJson: null,
+  snippet: "Av = lambda v",
+};
+
+function makeSession(id: string, title: string, scopeType: TutorSession["scopeType"] = "global", scopeId: string | null = null): TutorSession {
+  return {
+    id,
+    title,
+    scopeType,
+    scopeId,
+    materialId: null,
+    kpId: null,
+    mistakeId: null,
+    artifactId: null,
+    providerId: "p1",
+    modelId: "deepseek-chat",
+    createdAt: "2026-12-03T10:00:00.000Z",
+    updatedAt: "2026-12-03T10:00:00.000Z",
+  };
+}
+
+function makeMessage(id: string, sessionId: string, role: "user" | "assistant", content: string): TutorMessage {
+  return {
+    id,
+    sessionId,
+    role,
+    content,
+    citations: [],
+    citationsJson: null,
+    contextSnippet: null,
+    tokenIn: 0,
+    tokenOut: 0,
+    createdAt: "2026-12-03T10:00:01.000Z",
+  };
+}
+
 describe("PlaygroundPage", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    eventHandlers.clear();
   });
 
-  it("aligns avatar with self-start, batches 50ms stream deltas, scrolls into view, and cancels active stream on Clear", async () => {
+  it("lists persisted sessions, switches between them, and deletes via ConfirmModal", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const s1 = makeSession("s1", "First Session");
+    const s2 = makeSession("s2", "Second Session");
+    let currentSessions = [s1, s2];
+
+    vi.spyOn(api, "tutorSessionList").mockImplementation(async () => currentSessions);
+    vi.spyOn(api, "tutorSessionGet").mockImplementation(async (id) => {
+      if (id === "s1") {
+        return {
+          session: s1,
+          messages: [makeMessage("m1", "s1", "user", "Question from session 1")],
+        };
+      }
+      return {
+        session: s2,
+        messages: [makeMessage("m2", "s2", "user", "Question from session 2")],
+      };
+    });
+    const deleteSpy = vi.spyOn(api, "tutorSessionDelete").mockImplementation(async (id) => {
+      currentSessions = currentSessions.filter((s) => s.id !== id);
+    });
+
+    const confirmSpy = vi.spyOn(window, "confirm");
+
+    renderWithProviders(<PlaygroundPage />, {
+      route: "/playground?sessionId=s1",
+      path: "/playground",
+    });
+
+    expect(await screen.findByText("Question from session 1")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Second Session"));
+    expect(await screen.findByText("Question from session 2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("playground-delete-session-s2"));
+    expect(await screen.findByTestId("confirm-modal")).toBeInTheDocument();
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith("s2"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("playground-session-item-s2")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("scopes new session to selected course, batches 50ms deltas with self-start avatar, cancels zombies on New chat, and flushes citations on done", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
     const scrollIntoViewMock = vi.fn();
     Element.prototype.scrollIntoView = scrollIntoViewMock;
 
-    let streamCallback: ((e: ChatEvent) => void) | null = null;
-    vi.spyOn(api, "chatStart").mockImplementation(async (_role, _messages, onEvent) => {
-      streamCallback = onEvent;
-      return "stream-pg-1";
-    });
-    const cancelSpy = vi.spyOn(api, "chatCancel").mockResolvedValue();
+    const courses: Course[] = [
+      {
+        id: "c1",
+        title: "Linear Algebra",
+        description: null,
+        isImplicit: false,
+        materialCount: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    vi.spyOn(api, "courseList").mockResolvedValue(courses);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+
+    const created = makeSession("s_course", "Linear Algebra", "course", "c1");
+    const createSpy = vi.spyOn(api, "tutorSessionCreate").mockResolvedValue(created);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: created, messages: [] });
+    vi.spyOn(api, "tutorSend")
+      .mockResolvedValueOnce({
+        streamId: "stream-pg-1",
+        userMessageId: "u1",
+        assistantMessageId: "a1",
+      })
+      .mockResolvedValueOnce({
+        streamId: "stream-pg-2",
+        userMessageId: "u2",
+        assistantMessageId: "a2",
+      });
+    const cancelSpy = vi.spyOn(api, "tutorCancel").mockResolvedValue();
+    vi.spyOn(api, "chunksResolve").mockResolvedValue([SAMPLE_CHUNK]);
 
     renderWithProviders(<PlaygroundPage />, {
       route: "/playground",
       path: "/playground",
     });
 
+    const scopeSelect = await screen.findByTestId("playground-scope-type");
+    fireEvent.change(scopeSelect, { target: { value: "course" } });
+
+    const targetSelect = await screen.findByTestId("playground-scope-target");
+    await waitFor(() => expect(targetSelect).toHaveValue("c1"));
+
     const input = await screen.findByPlaceholderText(/Ask something|输入问题/);
     fireEvent.change(input, { target: { value: "Explain eigenvalues" } });
-    fireEvent.click(screen.getByRole("button", { name: /Send|发送/ }));
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() =>
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ scopeType: "course", scopeId: "c1" }),
+      ),
+    );
 
     const userBubble = await screen.findByText("Explain eigenvalues");
     const row = userBubble.closest("div.flex.gap-3");
     expect(row?.firstElementChild).toHaveClass("self-start");
 
-    await waitFor(() => expect(streamCallback).not.toBeNull());
+    await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
 
-    // Emit several deltas synchronously; they batch within 50ms and flush together
     act(() => {
-      streamCallback?.({ type: "delta", content: "Hello " });
-      streamCallback?.({ type: "delta", content: "batched " });
-      streamCallback?.({ type: "delta", content: "world" });
+      emitTauriEvent("llm:delta", {
+        streamId: "stream-pg-1",
+        sessionId: "s_course",
+        messageId: "a1",
+        delta: "Hello ",
+        reasoningDelta: null,
+      });
+      emitTauriEvent("llm:delta", {
+        streamId: "stream-pg-1",
+        sessionId: "s_course",
+        messageId: "a1",
+        delta: "batched world",
+        reasoningDelta: null,
+      });
     });
 
     await waitFor(() => expect(screen.getByText("Hello batched world")).toBeInTheDocument());
     expect(scrollIntoViewMock).toHaveBeenCalled();
 
-    // Clear mid-stream cancels active stream, ignores late deltas, and restores Send
-    const clearBtn = screen.getByTitle(/Clear chat|清空对话/);
-    fireEvent.click(clearBtn);
-
+    // New chat mid-stream cancels active stream and rejects late zombie deltas
+    fireEvent.click(screen.getByTestId("playground-new-session-btn"));
     await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith("stream-pg-1"));
-    expect(screen.queryByText("Hello batched world")).toBeNull();
-    expect(screen.getByRole("button", { name: /Send|发送/ })).toBeInTheDocument();
 
-    // Late delta from cleared stream must be ignored
     act(() => {
-      streamCallback?.({ type: "delta", content: "Zombie token" });
+      emitTauriEvent("llm:delta", {
+        streamId: "stream-pg-1",
+        sessionId: "s_course",
+        messageId: "a1",
+        delta: "Zombie token",
+        reasoningDelta: null,
+      });
     });
     await new Promise((r) => setTimeout(r, 70));
     expect(screen.queryByText(/Zombie token/)).toBeNull();
-  });
 
-  it("flushes pending deltas immediately upon done event", async () => {
-    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
-    Element.prototype.scrollIntoView = vi.fn();
-
-    let streamCallback: ((e: ChatEvent) => void) | null = null;
-    vi.spyOn(api, "chatStart").mockImplementation(async (_role, _messages, onEvent) => {
-      streamCallback = onEvent;
-      return "stream-pg-2";
-    });
-
-    renderWithProviders(<PlaygroundPage />, {
-      route: "/playground",
-      path: "/playground",
-    });
-
-    const input = await screen.findByPlaceholderText(/Ask something|输入问题/);
+    // Second turn flushes immediately on llm:done and renders clickable citation
     fireEvent.change(input, { target: { value: "Quick flush" } });
-    fireEvent.click(screen.getByRole("button", { name: /Send|发送/ }));
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
 
-    await waitFor(() => expect(streamCallback).not.toBeNull());
+    await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
 
     act(() => {
-      streamCallback?.({ type: "delta", content: "Immediate " });
-      streamCallback?.({ type: "delta", content: "final" });
-      streamCallback?.({
-        type: "done",
+      emitTauriEvent("llm:delta", {
+        streamId: "stream-pg-2",
+        sessionId: "s_course",
+        messageId: "a2",
+        delta: "Immediate ",
+        reasoningDelta: null,
+      });
+      emitTauriEvent("llm:done", {
+        streamId: "stream-pg-2",
+        sessionId: "s_course",
+        messageId: "a2",
+        content: "Immediate final [[cite:ck_1|p.7]].",
+        citations: [SAMPLE_CHUNK],
         usage: { promptTokens: 10, completionTokens: 5 },
+        cancelled: false,
       });
     });
 
-    expect(screen.getByText("Immediate final")).toBeInTheDocument();
+    expect(screen.getByText(/Immediate final/)).toBeInTheDocument();
     expect(screen.getByText(/10/)).toBeInTheDocument();
+    expect(screen.getByTestId("tutor-citation-list")).toHaveTextContent("Linear Algebra");
   });
 });
