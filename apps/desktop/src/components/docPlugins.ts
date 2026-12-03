@@ -44,7 +44,11 @@ function getVFileText(file?: VFileLike): string | null {
   return null;
 }
 
-function splitCitationsInText(value: string): MdastNode[] | null {
+export interface RemarkCitationsOptions {
+  onExtractIds?: (ids: string[]) => void;
+}
+
+function splitCitationsInText(value: string, ids?: Set<string>): MdastNode[] | null {
   CITATION_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null = CITATION_REGEX.exec(value);
   if (!match) return null;
@@ -62,6 +66,7 @@ function splitCitationsInText(value: string): MdastNode[] | null {
     }
 
     if (rawId.length > 0) {
+      ids?.add(rawId);
       out.push({
         type: "ksCitation",
         data: {
@@ -88,7 +93,7 @@ function splitCitationsInText(value: string): MdastNode[] | null {
   return out;
 }
 
-function walkCitations(node: MdastNode): void {
+function walkCitations(node: MdastNode, ids?: Set<string>): void {
   if (SKIP_CITATION_NODES.has(node.type) || !Array.isArray(node.children)) {
     return;
   }
@@ -96,13 +101,13 @@ function walkCitations(node: MdastNode): void {
   const nextChildren: MdastNode[] = [];
   for (const child of node.children) {
     if (child.type === "text" && typeof child.value === "string") {
-      const replacement = splitCitationsInText(child.value);
+      const replacement = splitCitationsInText(child.value, ids);
       if (replacement) {
         nextChildren.push(...replacement);
         continue;
       }
     } else {
-      walkCitations(child);
+      walkCitations(child, ids);
     }
     nextChildren.push(child);
   }
@@ -114,9 +119,13 @@ function walkCitations(node: MdastNode): void {
  * `code`, `inlineCode`, `math`, `inlineMath`, and `html` nodes.
  * Must run AFTER `remarkMath`.
  */
-export function remarkKnowStarCitations() {
+export function remarkKnowStarCitations(options?: RemarkCitationsOptions) {
   return (tree: MdastNode) => {
-    walkCitations(tree);
+    const ids = options?.onExtractIds ? new Set<string>() : undefined;
+    walkCitations(tree, ids);
+    if (ids && options?.onExtractIds) {
+      options.onExtractIds(Array.from(ids));
+    }
   };
 }
 
@@ -349,20 +358,6 @@ const citationExtractorProcessor = unified()
   .use(remarkGfm)
   .use(remarkMath);
 
-function collectExtractedCitations(node: MdastNode, ids: Set<string>): void {
-  if (node.type === "ksCitation") {
-    const chunkId = node.data?.hProperties?.["data-chunk-id"];
-    if (typeof chunkId === "string" && chunkId.length > 0) {
-      ids.add(chunkId);
-    }
-    return;
-  }
-  if (!Array.isArray(node.children)) return;
-  for (const child of node.children) {
-    collectExtractedCitations(child, ids);
-  }
-}
-
 const MERMAID_FIRST_LINE_RE =
   /^(?:flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|mindmap|gantt|pie|gitGraph|timeline|journey|quadrantChart|sankey-beta|xychart-beta)\b/;
 
@@ -401,6 +396,119 @@ function splitInlineCodeSegments(line: string): Array<{ text: string; isCode: bo
   return segments;
 }
 
+const R_LATEX_CMDS = ["ight", "ho", "angle", "ceil", "floor", "m{", "ef", "eq", "em"];
+const T_LATEX_CMDS = [
+  "imes",
+  "ext",
+  "heta",
+  "au",
+  "ilde",
+  "riangle",
+  "op",
+  "frac",
+  "o ",
+  "o$",
+  "o\\",
+  "an",
+  "anh",
+];
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  return ch !== undefined && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"));
+}
+
+/**
+ * Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
+ * (`\frac` -> `\x0crac`, `\beta` -> `\x08eta`, `\times` -> `\times`, `\right` -> `\x0dight`).
+ * Intentionally never rewrites `\n` (`\x0a`) so `\not` / `\nothing` and prose newlines stay safe.
+ */
+export function repairJsonLatexControlChars(input: string): string {
+  if (
+    !input.includes("\x0c") &&
+    !input.includes("\x08") &&
+    !input.includes("\t") &&
+    !input.includes("\r")
+  ) {
+    return input;
+  }
+  let out = "";
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    const rest = input.slice(i + 1);
+    if (ch === "\x0c" && isAsciiLetter(rest[0])) {
+      out += "\\f";
+    } else if (ch === "\x08" && isAsciiLetter(rest[0])) {
+      out += "\\b";
+    } else if (ch === "\r" && !rest.startsWith("\n")) {
+      out += R_LATEX_CMDS.some((p) => rest.startsWith(p)) ? "\\r" : ch;
+    } else if (ch === "\t") {
+      out += T_LATEX_CMDS.some((p) => rest.startsWith(p)) ? "\\t" : ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function formatNormalizedCitation(body: string): string | null {
+  if (body.includes("]") || body.includes("\n") || body.includes("\r")) {
+    return null;
+  }
+  const pipeIdx = body.indexOf("|");
+  const id = (pipeIdx === -1 ? body : body.slice(0, pipeIdx)).trim();
+  if (id.length === 0) return null;
+  if (pipeIdx === -1) {
+    return `[[cite:${id}]]`;
+  }
+  const label = body.slice(pipeIdx + 1).trim();
+  return `[[cite:${id}|${label}]]`;
+}
+
+function rescueStandaloneMathCitations(segment: string): string {
+  if (!segment.includes("[[cite:") || !segment.includes("$")) {
+    return segment;
+  }
+  let out = "";
+  let rest = segment;
+  while (rest.length > 0) {
+    const dollarIdx = rest.indexOf("$");
+    if (dollarIdx === -1) {
+      out += rest;
+      break;
+    }
+    out += rest.slice(0, dollarIdx);
+    const afterOpen = rest.slice(dollarIdx + 1);
+    if (afterOpen.startsWith("$")) {
+      out += "$$";
+      rest = afterOpen.slice(1);
+      continue;
+    }
+    const closeRel = afterOpen.indexOf("$");
+    if (closeRel !== -1) {
+      const inner = afterOpen.slice(0, closeRel).trim();
+      let rescued: string | null = null;
+      if (inner.startsWith("\\left[") && inner.endsWith("\\right]")) {
+        const citeInner = inner.slice("\\left[".length, inner.length - "\\right]".length).trim();
+        if (citeInner.startsWith("[[cite:") && citeInner.endsWith("]]")) {
+          rescued = formatNormalizedCitation(citeInner.slice("[[cite:".length, -2));
+        } else if (citeInner.startsWith("[cite:") && citeInner.endsWith("]")) {
+          rescued = formatNormalizedCitation(citeInner.slice("[cite:".length, -1));
+        }
+      } else if (inner.startsWith("[[cite:") && inner.endsWith("]]")) {
+        rescued = formatNormalizedCitation(inner.slice("[[cite:".length, -2));
+      }
+      if (rescued !== null) {
+        out += rescued;
+        rest = afterOpen.slice(closeRel + 1);
+        continue;
+      }
+    }
+    out += "$";
+    rest = afterOpen;
+  }
+  return out;
+}
+
 function normalizeInlineMathLine(line: string): string {
   if (!line.includes("\\(") && !line.includes("\\[") && !line.includes("[[cite:")) {
     return line;
@@ -408,13 +516,7 @@ function normalizeInlineMathLine(line: string): string {
   return splitInlineCodeSegments(line)
     .map((seg) => {
       if (seg.isCode) return seg.text;
-      let s = seg.text;
-      // Rescue standalone math-wrapped citations like `$\left[[cite:id|p.4]\right]$`
-      s = s.replace(
-        /\$\s*\\left\[\s*\[cite:([^\]|\r\n]+?)(?:\|([^\]]*))?\]\s*\\right\]\s*\$/g,
-        (_m, id: string, label?: string) =>
-          label !== undefined ? `[[cite:${id.trim()}|${label.trim()}]]` : `[[cite:${id.trim()}]]`,
-      );
+      let s = rescueStandaloneMathCitations(seg.text);
       // Convert inline `\[ ... \]` on a single line into `$$...$$`
       s = s.replace(/\\\[([^\r\n]+?)\\\]/g, (_m, inner: string) => `$$${inner.trim()}$$`);
       // Convert inline `\( ... \)` into `$...$`
@@ -424,25 +526,68 @@ function normalizeInlineMathLine(line: string): string {
     .join("");
 }
 
+function splitMathLinePrefix(line: string): {
+  openPrefix: string;
+  contPrefix: string;
+  rest: string;
+} {
+  let pos = 0;
+  let openPrefix = "";
+  let contPrefix = "";
+
+  while (pos < line.length) {
+    const wsMatch = /^[ \t]+/.exec(line.slice(pos));
+    if (wsMatch) {
+      openPrefix += wsMatch[0];
+      contPrefix += wsMatch[0];
+      pos += wsMatch[0].length;
+    }
+
+    const tail = line.slice(pos);
+    const bqMatch = /^>[ \t]?/.exec(tail);
+    if (bqMatch) {
+      openPrefix += bqMatch[0];
+      contPrefix += bqMatch[0];
+      pos += bqMatch[0].length;
+      continue;
+    }
+
+    const listMatch = /^(?:[-*+]|\d{1,9}[.)])[ \t]+/.exec(tail);
+    if (listMatch) {
+      openPrefix += listMatch[0];
+      contPrefix += " ".repeat(listMatch[0].length);
+      pos += listMatch[0].length;
+      continue;
+    }
+
+    break;
+  }
+
+  return { openPrefix, contPrefix, rest: line.slice(pos) };
+}
+
 /**
- * Deterministically normalizes LLM-generated KnowStar Doc markdown before remark parsing:
- * - Converts LaTeX `\(...\)` and `\[...\]` (including inside blockquotes) to `$...$` / `$$...$$`
- * - Rescues standalone `$\left[[cite:id|label]\right]$` wrappers back to `[[cite:id|label]]`
+ * Deterministically normalizes LLM-generated KnowStar Doc Markdown before remark parsing:
+ * - Repairs single-escaped JSON LaTeX control chars (`\x0c`, `\x08`, `\r`, `\t`)
+ * - Converts LaTeX `\(...\)` and `\[...\]` (including inside blockquotes and lists) to `$...$` / `$$...$$`
+ * - Rescues standalone `$\left[[cite:id|label]\right]$` and `$[[cite:id|label]]$` wrappers back to `[[cite:id|label]]`
  * - Tags unlabeled Mermaid fences as ```` ```mermaid ````
  * Preserves fenced code blocks, 4-space indented code blocks, and inline code spans verbatim.
  */
 export function normalizeKnowStarMarkdown(markdown: string): string {
+  const repaired = repairJsonLatexControlChars(markdown);
+  const normalized = repaired.replace(/\r\n/g, "\n");
   if (
-    !markdown.includes("\\(") &&
-    !markdown.includes("\\[") &&
-    !markdown.includes("\\]") &&
-    !markdown.includes("[[cite:") &&
-    !markdown.includes("```")
+    !normalized.includes("\\(") &&
+    !normalized.includes("\\[") &&
+    !normalized.includes("\\]") &&
+    !normalized.includes("[[cite:") &&
+    !normalized.includes("```")
   ) {
-    return markdown;
+    return normalized;
   }
 
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  const lines = normalized.split("\n");
   const out: string[] = [];
   let i = 0;
   let prevBlank = true;
@@ -507,16 +652,15 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       continue;
     }
 
-    // 3. Multi-line `\[ ... \]` display math block (supporting optional blockquote prefix `> `)
-    const bqPrefixMatch = /^([ \t]*(?:>[ \t]?)*)\\\[(.*)$/.exec(line);
-    if (bqPrefixMatch) {
-      const prefix = bqPrefixMatch[1];
-      const afterOpen = bqPrefixMatch[2];
+    // 3. Multi-line `\[ ... \]` display math block (supporting blockquote `> ` and list prefixes)
+    const { openPrefix, contPrefix, rest: afterPrefix } = splitMathLinePrefix(line);
+    if (afterPrefix.startsWith("\\[")) {
+      const afterOpen = afterPrefix.slice(2);
       const sameLineClose = afterOpen.indexOf("\\]");
       if (sameLineClose !== -1) {
         const inner = afterOpen.slice(0, sameLineClose).trim();
         const rest = afterOpen.slice(sameLineClose + 2);
-        out.push(`${prefix}$$${inner}$$${normalizeInlineMathLine(rest)}`);
+        out.push(`${openPrefix}$$${inner}$$${normalizeInlineMathLine(rest)}`);
         i += 1;
         prevBlank = false;
         continue;
@@ -535,9 +679,9 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       }
 
       if (closeIdx !== -1) {
-        out.push(`${prefix}$$`);
+        out.push(`${openPrefix}$$`);
         if (afterOpen.trim().length > 0) {
-          out.push(`${prefix}${afterOpen.trim()}`);
+          out.push(`${contPrefix}${afterOpen.trim()}`);
         }
         for (let k = i + 1; k < closeIdx; k += 1) {
           out.push(lines[k]);
@@ -547,9 +691,9 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
         const afterClose = closeLine.slice(closePos + 2);
         const strippedBefore = beforeClose.replace(/^[ \t]*(?:>[ \t]?)*/, "").trim();
         if (strippedBefore.length > 0) {
-          out.push(`${prefix}${strippedBefore}`);
+          out.push(`${contPrefix}${strippedBefore}`);
         }
-        out.push(`${prefix}$$${normalizeInlineMathLine(afterClose)}`);
+        out.push(`${contPrefix}$$${normalizeInlineMathLine(afterClose)}`);
         i = closeIdx + 1;
         prevBlank = false;
         continue;
@@ -581,8 +725,11 @@ export function extractDocCitationIds(markdown: string): string[] {
   const mdast = tree as unknown as MdastNode;
   remarkQuestionDirectives()(mdast, file);
   remarkGitHubCallouts()(mdast);
-  remarkKnowStarCitations()(mdast);
-  const ids = new Set<string>();
-  collectExtractedCitations(mdast, ids);
-  return Array.from(ids);
+  let extracted: string[] = [];
+  remarkKnowStarCitations({
+    onExtractIds: (ids) => {
+      extracted = ids;
+    },
+  })(mdast);
+  return extracted;
 }

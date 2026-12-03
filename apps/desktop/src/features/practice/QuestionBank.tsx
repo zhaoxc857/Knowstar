@@ -1,11 +1,14 @@
+import { useState } from "react";
 import { FileQuestion, Play, Trash2 } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { DocRenderer } from "@/components/DocRenderer";
 import { EmptyState } from "@/components/common";
 import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/form";
+import { useErrorText } from "@/lib/errors";
 import {
   api,
   type KnowledgePointView,
@@ -18,6 +21,7 @@ import {
 export interface QuestionBankProps {
   questions: QuestionView[];
   isLoading: boolean;
+  questionsError?: unknown;
   kpById: Map<string, KnowledgePointView>;
   knowledgePoints: KnowledgePointView[];
   difficultyFilter: QuestionDifficulty | "";
@@ -35,6 +39,7 @@ export interface QuestionBankProps {
 export function QuestionBank({
   questions,
   isLoading,
+  questionsError,
   kpById,
   knowledgePoints,
   difficultyFilter,
@@ -50,12 +55,18 @@ export function QuestionBank({
 }: QuestionBankProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
+  const errorText = useErrorText();
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.questionDelete(id),
+    onMutate: () => setDeleteError(null),
     onSuccess: async () => {
+      setDeleteError(null);
       await qc.invalidateQueries({ queryKey: ["questions"] });
     },
+    onError: (err) => setDeleteError(errorText(err)),
   });
 
   return (
@@ -134,8 +145,25 @@ export function QuestionBank({
         </Button>
       </div>
 
+      {deleteError && (
+        <div
+          role="alert"
+          data-testid="question-bank-error"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+        >
+          {deleteError}
+        </div>
+      )}
+
       {isLoading ? (
         <div className="py-8 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
+      ) : questionsError ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          {errorText(questionsError)}
+        </div>
       ) : questions.length === 0 ? (
         <EmptyState
           icon={FileQuestion}
@@ -180,11 +208,7 @@ export function QuestionBank({
                       variant="ghost"
                       aria-label={t("common.delete")}
                       disabled={deleteMutation.isPending}
-                      onClick={() => {
-                        if (window.confirm(t("practice.bank.deleteConfirm"))) {
-                          deleteMutation.mutate(q.id);
-                        }
-                      }}
+                      onClick={() => setConfirmDeleteId(q.id)}
                     >
                       <Trash2 className="size-4 text-destructive" />
                     </Button>
@@ -198,6 +222,20 @@ export function QuestionBank({
           ))}
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteId)}
+        title={t("common.delete")}
+        description={t("practice.bank.deleteConfirm")}
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeleteId(null)}
+        onConfirm={() => {
+          if (!confirmDeleteId) return;
+          deleteMutation.mutate(confirmDeleteId, {
+            onSettled: () => setConfirmDeleteId(null),
+          });
+        }}
+      />
     </div>
   );
 }

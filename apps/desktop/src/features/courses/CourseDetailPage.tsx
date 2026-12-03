@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { GenerationPanel } from "@/components/GenerationPanel";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
@@ -47,6 +48,7 @@ export function CourseDetailPage() {
 
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<Material | null>(null);
 
   const coursesQuery = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
@@ -137,7 +139,7 @@ export function CourseDetailPage() {
             data-testid={`course-tab-${key}`}
             onClick={() => setSearchParams({ tab: key }, { replace: true })}
             className={cn(
-              "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
+              "-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm transition-colors",
               activeTab === key
                 ? "border-primary font-medium text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground",
@@ -212,15 +214,8 @@ export function CourseDetailPage() {
                                 variant="ghost"
                                 size="icon"
                                 aria-label={t("common.delete")}
-                                onClick={() => {
-                                  if (
-                                    window.confirm(
-                                      t("courses.deleteMaterialConfirm", { title: m.title }),
-                                    )
-                                  ) {
-                                    deleteMutation.mutate(m.id);
-                                  }
-                                }}
+                                disabled={deleteMutation.isPending}
+                                onClick={() => setConfirmDeleteMaterial(m)}
                               >
                                 <Trash2 className="size-4 text-destructive" />
                               </Button>
@@ -343,6 +338,24 @@ export function CourseDetailPage() {
           }}
         />
       )}
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteMaterial)}
+        title={t("common.delete")}
+        description={
+          confirmDeleteMaterial
+            ? t("courses.deleteMaterialConfirm", { title: confirmDeleteMaterial.title })
+            : ""
+        }
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeleteMaterial(null)}
+        onConfirm={() => {
+          if (!confirmDeleteMaterial) return;
+          deleteMutation.mutate(confirmDeleteMaterial.id, {
+            onSettled: () => setConfirmDeleteMaterial(null),
+          });
+        }}
+      />
     </div>
   );
 }

@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Download, Trash2 } from "lucide-react";
-import { useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { DocRenderer } from "@/components/DocRenderer";
 import { ExportModal } from "@/components/ExportModal";
 import { Button } from "@/components/ui/button";
@@ -12,12 +13,28 @@ import { api } from "@/lib/ipc";
 
 export function ArtifactDetailPage() {
   const { artifactId } = useParams<{ artifactId: string }>();
+  const location = useLocation();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const [actionError, setActionError] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+
+  const canGoBack =
+    location.key !== "default" ||
+    (typeof window !== "undefined" &&
+      typeof window.history.state?.idx === "number" &&
+      window.history.state.idx > 0);
+
+  const handleBack = (fallback = "/") => {
+    if (canGoBack) {
+      navigate(-1);
+    } else {
+      navigate(fallback, { replace: true });
+    }
+  };
 
   const artifactQuery = useQuery({
     queryKey: ["artifact", artifactId],
@@ -30,7 +47,13 @@ export function ArtifactDetailPage() {
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["artifacts"] });
-      navigate(-1);
+      const s = artifactQuery.data?.summary;
+      const fallback = s?.planId
+        ? `/plans/${s.planId}?tab=artifacts`
+        : s?.courseId
+          ? `/courses/${s.courseId}?tab=artifacts`
+          : "/";
+      handleBack(fallback);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -46,11 +69,14 @@ export function ArtifactDetailPage() {
   if (artifactQuery.error || !artifactQuery.data) {
     return (
       <div className="space-y-4">
-        <Button type="button" variant="ghost" size="sm" onClick={() => navigate(-1)}>
+        <Button type="button" variant="ghost" size="sm" onClick={() => handleBack("/")}>
           <ArrowLeft className="size-4" />
           {t("common.back")}
         </Button>
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
           {artifactQuery.error ? errorText(artifactQuery.error) : t("artifacts.notFound")}
         </div>
       </div>
@@ -58,6 +84,11 @@ export function ArtifactDetailPage() {
   }
 
   const { summary, contentMd, citations } = artifactQuery.data;
+  const fallbackRoute = summary.planId
+    ? `/plans/${summary.planId}?tab=artifacts`
+    : summary.courseId
+      ? `/courses/${summary.courseId}?tab=artifacts`
+      : "/";
   const citationCount = Object.keys(citations ?? {}).length;
   const dateFmt = new Intl.DateTimeFormat(i18n.language, {
     dateStyle: "medium",
@@ -67,7 +98,7 @@ export function ArtifactDetailPage() {
   return (
     <div className="space-y-5" data-testid="artifact-detail-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Button type="button" variant="ghost" size="sm" onClick={() => navigate(-1)}>
+        <Button type="button" variant="ghost" size="sm" onClick={() => handleBack(fallbackRoute)}>
           <ArrowLeft className="size-4" />
           {t("common.back")}
         </Button>
@@ -87,11 +118,7 @@ export function ArtifactDetailPage() {
             variant="outline"
             size="sm"
             disabled={deleteMutation.isPending}
-            onClick={() => {
-              if (window.confirm(t("artifacts.deleteConfirm", { title: summary.title }))) {
-                deleteMutation.mutate();
-              }
-            }}
+            onClick={() => setConfirmDeleteOpen(true)}
           >
             <Trash2 className="size-3.5 text-destructive" />
             {t("common.delete")}
@@ -139,6 +166,19 @@ export function ArtifactDetailPage() {
         isOpen={exportOpen}
         onClose={() => setExportOpen(false)}
         artifacts={[summary]}
+      />
+
+      <ConfirmModal
+        isOpen={confirmDeleteOpen}
+        title={t("common.delete")}
+        description={t("artifacts.deleteConfirm", { title: summary.title })}
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={() =>
+          deleteMutation.mutate(undefined, {
+            onSettled: () => setConfirmDeleteOpen(false),
+          })
+        }
       />
     </div>
   );

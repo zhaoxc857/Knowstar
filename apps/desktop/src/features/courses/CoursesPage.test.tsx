@@ -27,8 +27,6 @@ describe("CoursesPage & CourseDetailPage", () => {
       },
     ];
 
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-
     mockIPC((cmd, args) => {
       if (cmd === "course_list") return [...courses];
       if (cmd === "course_create") {
@@ -85,6 +83,7 @@ describe("CoursesPage & CourseDetailPage", () => {
     // Delete first course
     const deleteButtons = screen.getAllByLabelText("删除");
     fireEvent.click(deleteButtons[0]);
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() => expect(screen.queryByText("Algorithms II")).not.toBeInTheDocument());
   });
 
@@ -214,8 +213,6 @@ describe("CoursesPage & CourseDetailPage", () => {
   });
 
   it("displays actionError alerts when course_delete, material_move_to_course, or material_delete fails", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-
     mockIPC((cmd) => {
       if (cmd === "course_list") {
         return [
@@ -278,6 +275,7 @@ describe("CoursesPage & CourseDetailPage", () => {
 
     await screen.findByText("Physics");
     fireEvent.click(screen.getAllByLabelText("删除")[0]);
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     const coursesErr = await screen.findByTestId("courses-action-error");
     expect(coursesErr).toHaveTextContent("cannot delete course");
     unmount();
@@ -293,13 +291,13 @@ describe("CoursesPage & CourseDetailPage", () => {
     expect(moveErr).toHaveTextContent("missing target");
 
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.getByTestId("course-detail-action-error")).toHaveTextContent("missing material"),
     );
   });
 
   it("invalidates ['plans'] query when deleting a course or a material", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
 
     mockIPC((cmd) => {
@@ -346,6 +344,7 @@ describe("CoursesPage & CourseDetailPage", () => {
     });
     await screen.findByText("Physics");
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
     );
@@ -358,6 +357,7 @@ describe("CoursesPage & CourseDetailPage", () => {
     });
     await screen.findByText("Mechanics.pdf");
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
     );

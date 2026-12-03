@@ -131,8 +131,35 @@ fn is_mermaid_first_line(trimmed: &str) -> bool {
     })
 }
 
+fn push_normalized_citation(out: &mut String, body: &str) -> bool {
+    if body.contains(']') || body.contains('\n') || body.contains('\r') {
+        return false;
+    }
+    if let Some((raw_id, raw_label)) = body.split_once('|') {
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        out.push_str("[[cite:");
+        out.push_str(id);
+        out.push('|');
+        out.push_str(raw_label.trim());
+        out.push_str("]]");
+        true
+    } else {
+        let id = body.trim();
+        if id.is_empty() {
+            return false;
+        }
+        out.push_str("[[cite:");
+        out.push_str(id);
+        out.push_str("]]");
+        true
+    }
+}
+
 fn rescue_standalone_math_citations(segment: &str) -> String {
-    if !segment.contains("[[cite:") || !segment.contains("\\left[") {
+    if !segment.contains("[[cite:") || !segment.contains('$') {
         return segment.to_string();
     }
     let mut out = String::with_capacity(segment.len());
@@ -151,16 +178,27 @@ fn rescue_standalone_math_citations(segment: &str) -> String {
                 && let Some(before_right) = after_left.strip_suffix("\\right]")
             {
                 let cite_inner = before_right.trim();
-                if cite_inner.starts_with("[cite:")
-                    && cite_inner.ends_with(']')
-                    && !cite_inner.contains('\n')
+                let body = cite_inner
+                    .strip_prefix("[[cite:")
+                    .and_then(|s| s.strip_suffix("]]"))
+                    .or_else(|| {
+                        cite_inner
+                            .strip_prefix("[cite:")
+                            .and_then(|s| s.strip_suffix(']'))
+                    });
+                if let Some(b) = body
+                    && push_normalized_citation(&mut out, b)
                 {
-                    out.push('[');
-                    out.push_str(cite_inner);
-                    out.push(']');
                     rest = &after_open[close_rel + 1..];
                     continue;
                 }
+            } else if let Some(body) = inner
+                .strip_prefix("[[cite:")
+                .and_then(|s| s.strip_suffix("]]"))
+                && push_normalized_citation(&mut out, body)
+            {
+                rest = &after_open[close_rel + 1..];
+                continue;
             }
         }
         out.push('$');
@@ -238,23 +276,70 @@ fn normalize_inline_math_line(line: &str) -> String {
     out
 }
 
-fn split_blockquote_prefix(line: &str) -> (&str, &str) {
+fn split_math_line_prefix(line: &str) -> (&str, String, &str) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-    }
+    let mut cont_prefix = String::new();
+
     loop {
+        let ws_start = i;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i > ws_start {
+            cont_prefix.push_str(&line[ws_start..i]);
+        }
+
         if i < bytes.len() && bytes[i] == b'>' {
+            let bq_start = i;
             i += 1;
             if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 i += 1;
             }
-        } else {
-            break;
+            cont_prefix.push_str(&line[bq_start..i]);
+            continue;
         }
+
+        if i < bytes.len() && matches!(bytes[i], b'-' | b'*' | b'+') {
+            let marker_start = i;
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t') {
+                i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                for _ in marker_start..i {
+                    cont_prefix.push(' ');
+                }
+                continue;
+            }
+        }
+
+        if i < bytes.len() && bytes[i].is_ascii_digit() {
+            let marker_start = i;
+            let mut d_end = i;
+            while d_end < bytes.len() && bytes[d_end].is_ascii_digit() && d_end - marker_start < 9 {
+                d_end += 1;
+            }
+            if d_end < bytes.len()
+                && matches!(bytes[d_end], b'.' | b')')
+                && d_end + 1 < bytes.len()
+                && matches!(bytes[d_end + 1], b' ' | b'\t')
+            {
+                i = d_end + 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                for _ in marker_start..i {
+                    cont_prefix.push(' ');
+                }
+                continue;
+            }
+        }
+
+        break;
     }
-    (&line[..i], &line[i..])
+
+    (&line[..i], cont_prefix, &line[i..])
 }
 
 /// Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
@@ -382,14 +467,14 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
             continue;
         }
 
-        // 3. Multi-line `\[ ... \]` display math (including blockquote-prefixed `> \[`)
-        let (bq_prefix, after_bq) = split_blockquote_prefix(line);
-        if let Some(after_open) = after_bq.strip_prefix("\\[") {
+        // 3. Multi-line `\[ ... \]` display math (including blockquote `> ` and list prefixes)
+        let (open_prefix, cont_prefix, after_prefix) = split_math_line_prefix(line);
+        if let Some(after_open) = after_prefix.strip_prefix("\\[") {
             if let Some(close_pos) = after_open.find("\\]") {
                 let inner = after_open[..close_pos].trim();
                 let rest = &after_open[close_pos + 2..];
                 out.push(format!(
-                    "{bq_prefix}$${inner}$${}",
+                    "{open_prefix}$${inner}$${}",
                     normalize_inline_math_line(rest)
                 ));
                 i += 1;
@@ -404,21 +489,21 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
                 }
             }
             if let Some((close_idx, close_pos)) = close_line_idx {
-                out.push(format!("{bq_prefix}$$"));
+                out.push(format!("{open_prefix}$$"));
                 if !after_open.trim().is_empty() {
-                    out.push(format!("{bq_prefix}{}", after_open.trim()));
+                    out.push(format!("{cont_prefix}{}", after_open.trim()));
                 }
                 for mid in &lines[i + 1..close_idx] {
                     out.push((*mid).to_string());
                 }
                 let close_line = lines[close_idx];
-                let (_, before_close_stripped) = split_blockquote_prefix(&close_line[..close_pos]);
+                let (_, _, before_close_stripped) = split_math_line_prefix(&close_line[..close_pos]);
                 if !before_close_stripped.trim().is_empty() {
-                    out.push(format!("{bq_prefix}{}", before_close_stripped.trim()));
+                    out.push(format!("{cont_prefix}{}", before_close_stripped.trim()));
                 }
                 let after_close = &close_line[close_pos + 2..];
                 out.push(format!(
-                    "{bq_prefix}$${}",
+                    "{cont_prefix}$${}",
                     normalize_inline_math_line(after_close)
                 ));
                 i = close_idx + 1;
@@ -1520,7 +1605,7 @@ mod tests {
         let md = concat!(
             "# Vectors\n\n",
             "Key definition [[cite:ck_11111111-2222-3333-4444-555555555555|p.4]] and missing [[cite:ck_missing|p.9]].\n\n",
-            "Inline `[[cite:ck_11111111-2222-3333-4444-555555555555|code]]` and math $[[cite:ck_11111111-2222-3333-4444-555555555555|m]]$ untouched.\n\n",
+            "Inline `[[cite:ck_11111111-2222-3333-4444-555555555555|code]]` and math $x + [[cite:ck_11111111-2222-3333-4444-555555555555|m]]$ untouched.\n\n",
             "```rust\nlet x = \"[[cite:ck_11111111-2222-3333-4444-555555555555|fenced]]\";\n```\n",
         );
 
@@ -1539,7 +1624,7 @@ mod tests {
         assert!(with_cites.markdown.contains("Chapter 1 \\| Vectors"));
         // Protected spans remain untouched
         assert!(with_cites.markdown.contains("Inline `[[cite:ck_11111111-2222-3333-4444-555555555555|code]]`"));
-        assert!(with_cites.markdown.contains("$[[cite:ck_11111111-2222-3333-4444-555555555555|m]]$"));
+        assert!(with_cites.markdown.contains("$x + [[cite:ck_11111111-2222-3333-4444-555555555555|m]]$"));
 
         // Without protected spans, zero UUID leakage when citations included or stripped
         let clean_md = "Prose [[cite:ck_11111111-2222-3333-4444-555555555555|p.4]]. Next [[cite:ck_11111111-2222-3333-4444-555555555555|p.5]] word.";
@@ -1920,5 +2005,27 @@ mod tests {
         assert!(norm.contains("$\\frac{N}{2}$"));
         assert!(norm.contains("$\\beta$"));
         assert!(norm.contains("$a\\times b$"));
+    }
+
+    #[test]
+    fn normalize_knowstar_markdown_rescues_standalone_citations_and_list_indented_display_math() {
+        let raw = concat!(
+            "Standalone $[[cite:ck1|p.4]]$ and bare $[[cite:ck2]]$ but keep $x + [[cite:fake|p.2]]$ and $[[cite:a|1]] + [[cite:b|2]]$ and $[[cite:]]$.\n\n",
+            "- \\[\n  a^2 + b^2 = c^2\n  \\]\n\n",
+            "1. \\[\n   E = mc^2\n   \\]\n\n",
+            "> - \\[\n>   y = mx + b\n>   \\]\n\n",
+            "- \\[ z = 1 \\]\n",
+            "Keep \\not and \\nothing untouched."
+        );
+        let norm = normalize_knowstar_markdown(raw);
+        assert!(norm.contains("Standalone [[cite:ck1|p.4]] and bare [[cite:ck2]]"));
+        assert!(norm.contains("$x + [[cite:fake|p.2]]$"));
+        assert!(norm.contains("$[[cite:a|1]] + [[cite:b|2]]$"));
+        assert!(norm.contains("$[[cite:]]$"));
+        assert!(norm.contains("- $$\n  a^2 + b^2 = c^2\n  $$"));
+        assert!(norm.contains("1. $$\n   E = mc^2\n   $$"));
+        assert!(norm.contains("> - $$\n>   y = mx + b\n>   $$"));
+        assert!(norm.contains("- $$z = 1$$"));
+        assert!(norm.contains("Keep \\not and \\nothing untouched."));
     }
 }

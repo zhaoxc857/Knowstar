@@ -40,7 +40,8 @@ export function CitationLink({
 
   const isMissing = !isLoading && !resolved;
   const displayLabel =
-    label?.trim() || (resolved ? `p.${Math.max(1, resolved.pageStart)}` : "?");
+    label?.trim() ||
+    (resolved ? t("doc.citation.page", { page: Math.max(1, resolved.pageStart) }) : "?");
 
   const handleKeyDown = (e: KeyboardEvent<HTMLSpanElement>) => {
     if (e.key === "Escape") {

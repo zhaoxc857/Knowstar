@@ -5,6 +5,7 @@ import { Link, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { GenerationPanel } from "@/components/GenerationPanel";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
@@ -42,13 +43,26 @@ export function SingleFilePage() {
   const activeTab: SingleFileTab = (SINGLE_FILE_TABS as readonly string[]).includes(rawTab)
     ? (rawTab as SingleFileTab)
     : "files";
-  const [selectedMaterialId, setSelectedMaterialId] = useState<string>("");
+  const selectedMaterialId = searchParams.get("materialId") ?? "";
+
+  const updateWorkspaceParams = (updates: Record<string, string | null | undefined>) => {
+    const next = new URLSearchParams(searchParams);
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === null || v === undefined || v === "") {
+        next.delete(k);
+      } else {
+        next.set(k, v);
+      }
+    }
+    setSearchParams(next, { replace: true });
+  };
 
   const [promoting, setPromoting] = useState<Material | null>(null);
   const [promoteTitle, setPromoteTitle] = useState("");
   const [promoteDesc, setPromoteDesc] = useState("");
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<Material | null>(null);
 
   const materialsQuery = useQuery({
     queryKey: ["materials", { onlyImplicit: true }],
@@ -139,9 +153,16 @@ export function SingleFilePage() {
             key={key}
             type="button"
             data-testid={`single-file-tab-${key}`}
-            onClick={() => setSearchParams({ tab: key }, { replace: true })}
+            onClick={() =>
+              updateWorkspaceParams({
+                tab: key,
+                source: null,
+                questionId: null,
+                kpId: null,
+              })
+            }
             className={cn(
-              "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
+              "-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm transition-colors",
               activeTab === key
                 ? "border-primary font-medium text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground",
@@ -157,7 +178,11 @@ export function SingleFilePage() {
           <MaterialImportPanel courseId={null} />
 
           {actionError && (
-            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+            <div
+              role="alert"
+              data-testid="single-file-action-error"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+            >
               {actionError}
             </div>
           )}
@@ -248,10 +273,15 @@ export function SingleFilePage() {
                             type="button"
                             variant="outline"
                             size="sm"
-                            onClick={() => {
-                              setSelectedMaterialId(m.id);
-                              setSearchParams({ tab: "generate" }, { replace: true });
-                            }}
+                            onClick={() =>
+                              updateWorkspaceParams({
+                                tab: "generate",
+                                materialId: m.id,
+                                source: null,
+                                questionId: null,
+                                kpId: null,
+                              })
+                            }
                           >
                             <Sparkles className="size-3.5" />
                             {t("workspace.tabs.generate")}
@@ -270,11 +300,8 @@ export function SingleFilePage() {
                             variant="ghost"
                             size="icon"
                             aria-label={t("common.delete")}
-                            onClick={() => {
-                              if (window.confirm(t("courses.deleteMaterialConfirm", { title: m.title }))) {
-                                deleteMutation.mutate(m.id);
-                              }
-                            }}
+                            disabled={deleteMutation.isPending}
+                            onClick={() => setConfirmDeleteMaterial(m)}
                           >
                             <Trash2 className="size-4 text-destructive" />
                           </Button>
@@ -337,7 +364,7 @@ export function SingleFilePage() {
                 <Select
                   id="standalone-material-select"
                   value={activeMaterial?.id ?? ""}
-                  onChange={(e) => setSelectedMaterialId(e.target.value)}
+                  onChange={(e) => updateWorkspaceParams({ materialId: e.target.value })}
                   className="max-w-sm"
                 >
                   {materials.map((m) => (
@@ -357,10 +384,13 @@ export function SingleFilePage() {
                   courseId={activeMaterial.courseId}
                   materials={[activeMaterial]}
                   onOpenPractice={(source) =>
-                    setSearchParams(
-                      source ? { tab: "practice", source } : { tab: "practice" },
-                      { replace: true },
-                    )
+                    updateWorkspaceParams({
+                      tab: "practice",
+                      materialId: activeMaterial.id,
+                      source: source ?? null,
+                      questionId: null,
+                      kpId: null,
+                    })
                   }
                 />
               )}
@@ -399,12 +429,15 @@ export function SingleFilePage() {
                   materialId={activeMaterial.id}
                   courseId={activeMaterial.courseId}
                   materials={[activeMaterial]}
-                  onOpenPractice={(opts) => {
-                    const next: Record<string, string> = { tab: "practice" };
-                    if (opts?.source) next.source = opts.source;
-                    if (opts?.questionId) next.questionId = opts.questionId;
-                    setSearchParams(next, { replace: true });
-                  }}
+                  onOpenPractice={(opts) =>
+                    updateWorkspaceParams({
+                      tab: "practice",
+                      materialId: activeMaterial.id,
+                      source: opts?.source ?? null,
+                      questionId: opts?.questionId ?? null,
+                      kpId: null,
+                    })
+                  }
                 />
               )}
               {activeMaterial && activeTab === "review" && (
@@ -415,17 +448,39 @@ export function SingleFilePage() {
                   materialId={activeMaterial.id}
                   courseId={activeMaterial.courseId}
                   materials={[activeMaterial]}
-                  onOpenPractice={(opts) => {
-                    const next: Record<string, string> = { tab: "practice" };
-                    if (opts?.kpId) next.kpId = opts.kpId;
-                    setSearchParams(next, { replace: true });
-                  }}
+                  onOpenPractice={(opts) =>
+                    updateWorkspaceParams({
+                      tab: "practice",
+                      materialId: activeMaterial.id,
+                      kpId: opts?.kpId ?? null,
+                      source: null,
+                      questionId: null,
+                    })
+                  }
                 />
               )}
             </>
           )}
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteMaterial)}
+        title={t("common.delete")}
+        description={
+          confirmDeleteMaterial
+            ? t("courses.deleteMaterialConfirm", { title: confirmDeleteMaterial.title })
+            : ""
+        }
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeleteMaterial(null)}
+        onConfirm={() => {
+          if (!confirmDeleteMaterial) return;
+          deleteMutation.mutate(confirmDeleteMaterial.id, {
+            onSettled: () => setConfirmDeleteMaterial(null),
+          });
+        }}
+      />
     </div>
   );
 }

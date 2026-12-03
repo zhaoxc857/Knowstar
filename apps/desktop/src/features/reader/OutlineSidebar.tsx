@@ -112,8 +112,11 @@ export function OutlineSidebar({
                 <span className="truncate">{section.title}</span>
                 <span className="shrink-0 text-[11px] opacity-70">
                   {section.pageStart === section.pageEnd || section.pageEnd <= 0
-                    ? `p.${section.pageStart}`
-                    : `p.${section.pageStart}-${section.pageEnd}`}
+                    ? t("doc.citation.page", { page: section.pageStart })
+                    : t("doc.citation.pageRange", {
+                        start: section.pageStart,
+                        end: section.pageEnd,
+                      })}
                 </span>
               </button>
             );

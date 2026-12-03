@@ -2,11 +2,15 @@ import {
   Children,
   createContext,
   isValidElement,
+  memo,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
+  type ComponentProps,
   type ComponentPropsWithoutRef,
   type ReactElement,
   type ReactNode,
@@ -27,10 +31,10 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { useTranslation } from "react-i18next";
 import { api, type ResolvedChunk } from "@/lib/ipc";
+import { useDocumentDark } from "@/lib/useDocumentDark";
 import { cn } from "@/lib/utils";
 import { CitationLink } from "./CitationLink";
 import {
-  extractDocCitationIds,
   normalizeKnowStarMarkdown,
   remarkGitHubCallouts,
   remarkKnowStarCitations,
@@ -48,26 +52,29 @@ export interface DocRendererProps {
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
 }
 
-function useDocumentDark(themeOverride?: "light" | "dark"): boolean {
-  const [docDark, setDocDark] = useState<boolean>(() => {
-    if (typeof document === "undefined") return false;
-    return document.documentElement.classList.contains("dark");
-  });
+const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+  [rehypeKatex, { strict: false, throwOnError: false }],
+];
 
-  useEffect(() => {
-    if (themeOverride || typeof document === "undefined") return;
-    const el = document.documentElement;
-    const sync = () => setDocDark(el.classList.contains("dark"));
-    sync();
-
-    const observer = new MutationObserver(sync);
-    observer.observe(el, { attributes: true, attributeFilter: ["class"] });
-    return () => observer.disconnect();
-  }, [themeOverride]);
-
-  if (themeOverride) return themeOverride === "dark";
-  return docDark;
-}
+const MemoizedMarkdown = memo(function MemoizedMarkdown({
+  content,
+  remarkPlugins,
+  components,
+}: {
+  content: string;
+  remarkPlugins: ComponentProps<typeof ReactMarkdown>["remarkPlugins"];
+  components: Components;
+}) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={REHYPE_PLUGINS}
+      components={components}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
 
 let mermaidSeq = 0;
 let mermaidQueue: Promise<void> = Promise.resolve();
@@ -720,21 +727,38 @@ export function DocRenderer({
 
   const [fetchedMap, setFetchedMap] = useState<Record<string, ResolvedChunk | null>>({});
   const [resolving, setResolving] = useState(false);
+  const extractedIdsRef = useRef<string[]>([]);
 
-  const docCitationIds = useMemo(
-    () => extractDocCitationIds(normalizedContent),
-    [normalizedContent],
+  const handleExtractedCitations = useCallback((ids: string[]) => {
+    extractedIdsRef.current = ids;
+  }, []);
+
+  const remarkPlugins = useMemo<ComponentProps<typeof ReactMarkdown>["remarkPlugins"]>(
+    () => [
+      remarkGfm,
+      remarkMath,
+      remarkQuestionDirectives,
+      remarkGitHubCallouts,
+      [remarkKnowStarCitations, { onExtractIds: handleExtractedCitations }],
+    ],
+    [handleExtractedCitations],
   );
 
-  const missingIds = useMemo(() => {
-    if (!autoResolveCitations || docCitationIds.length === 0) return [];
-    return docCitationIds.filter(
-      (id) => citations?.[id] === undefined && !(id in fetchedMap),
-    );
-  }, [autoResolveCitations, citations, docCitationIds, fetchedMap]);
-
   useEffect(() => {
-    if (!autoResolveCitations || missingIds.length === 0) {
+    if (!autoResolveCitations) {
+      setResolving(false);
+      return;
+    }
+
+    const docCitationIds = extractedIdsRef.current;
+    const missingIds =
+      docCitationIds.length === 0
+        ? []
+        : docCitationIds.filter(
+            (id) => citations?.[id] === undefined && !(id in fetchedMap),
+          );
+
+    if (missingIds.length === 0) {
       setResolving(false);
       return;
     }
@@ -773,7 +797,7 @@ export function DocRenderer({
     return () => {
       cancelled = true;
     };
-  }, [autoResolveCitations, missingIds]);
+  }, [autoResolveCitations, citations, fetchedMap, normalizedContent]);
 
   const effectiveCitations = useMemo(() => {
     const merged: Record<string, ResolvedChunk | null> = {};
@@ -855,19 +879,11 @@ export function DocRenderer({
         className={cn("ks-prose", inline && "ks-prose-inline", className)}
         data-testid="doc-renderer"
       >
-        <ReactMarkdown
-          remarkPlugins={[
-            remarkGfm,
-            remarkMath,
-            remarkQuestionDirectives,
-            remarkGitHubCallouts,
-            remarkKnowStarCitations,
-          ]}
-          rehypePlugins={[[rehypeKatex, { strict: false, throwOnError: false }]]}
+        <MemoizedMarkdown
+          content={normalizedContent}
+          remarkPlugins={remarkPlugins}
           components={components}
-        >
-          {normalizedContent}
-        </ReactMarkdown>
+        />
       </div>
     </DocCitationContext.Provider>
   );

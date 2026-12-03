@@ -148,7 +148,6 @@ describe("ModelSettings", () => {
     });
     const setCapsSpy = vi.spyOn(api, "providerSetModelCaps").mockResolvedValue();
     const deleteSpy = vi.spyOn(api, "providerDelete").mockResolvedValue();
-    vi.spyOn(window, "confirm").mockReturnValue(true);
 
     renderWithProviders(<ModelSettings />);
 
@@ -179,6 +178,7 @@ describe("ModelSettings", () => {
 
     const callsBeforeDelete = settingsGetSpy.mock.calls.length;
     fireEvent.click(screen.getByTitle("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith("p-ant"));
     await waitFor(() => expect(settingsGetSpy.mock.calls.length).toBeGreaterThan(callsBeforeDelete));
     expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(2);

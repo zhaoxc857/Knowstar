@@ -44,10 +44,22 @@ export interface ReviewPanelProps {
 
 type ReviewSubTab = "flashcards" | "graph" | "cram";
 
-function formatIntervalLabel(days: number | undefined): string | null {
+function formatIntervalLabel(
+  days: number | undefined,
+  t: ReturnType<typeof useTranslation>["t"],
+): string | null {
   if (days === undefined || Number.isNaN(days)) return null;
-  if (days < 1) return "<1d";
-  return `${Math.round(days)}d`;
+  if (days < 1 / 24) {
+    return t("review.flashcards.intervalMinutes", {
+      count: Math.max(1, Math.round(days * 24 * 60)),
+    });
+  }
+  if (days < 1) {
+    return t("review.flashcards.intervalHours", {
+      count: Math.max(1, Math.round(days * 24)),
+    });
+  }
+  return t("review.flashcards.intervalDays", { count: Math.round(days) });
 }
 
 export function ReviewPanel({
@@ -65,6 +77,7 @@ export function ReviewPanel({
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
   const effectiveCourseId = courseId ?? materials[0]?.courseId ?? null;
+  const graphCourseId = planId ? (courseId ?? null) : effectiveCourseId;
   const effectiveOutLang = i18n.language.startsWith("zh") ? "zh-CN" : "en-US";
 
   const [subTab, setSubTab] = useState<ReviewSubTab>("flashcards");
@@ -331,19 +344,28 @@ export function ReviewPanel({
           {ankiResult && (
             <div
               data-testid="review-anki-export-success"
-              className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+              className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
             >
-              <CheckCircle2 className="size-4 shrink-0" />
-              <span>
-                {t("review.anki.success", { count: ankiResult.cardCount })} —{" "}
+              <div className="flex items-center gap-1.5 font-medium">
+                <CheckCircle2 className="size-4 shrink-0" />
+                <span>{t("review.anki.success", { count: ankiResult.cardCount })}</span>
+              </div>
+              <code className="block break-all rounded bg-background/70 px-2 py-1 text-[11px] text-foreground">
                 {ankiResult.outputPath}
-              </span>
+              </code>
             </div>
           )}
 
           {dueCardsQuery.isLoading ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
               {t("common.loading")}
+            </div>
+          ) : dueCardsQuery.error ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+            >
+              {errorText(dueCardsQuery.error)}
             </div>
           ) : !activeCard ? (
             <EmptyState
@@ -403,6 +425,7 @@ export function ReviewPanel({
                       {([1, 2, 3, 4] as const).map((rating) => {
                         const interval = formatIntervalLabel(
                           activeCard.nextIntervalsDays?.[rating],
+                          t,
                         );
                         return (
                           <Button
@@ -438,7 +461,7 @@ export function ReviewPanel({
       {/* Sub-tab 2: Knowledge Graph & Mindmap Export */}
       {subTab === "graph" && (
         <KnowledgeGraphView
-          courseId={effectiveCourseId}
+          courseId={graphCourseId}
           materialId={materialId}
           planId={planId}
           onPracticeKp={(kpId) => onOpenPractice?.({ kpId })}
@@ -521,6 +544,13 @@ export function ReviewPanel({
                 {cramDetailQuery.isLoading ? (
                   <div className="py-8 text-center text-xs text-muted-foreground">
                     {t("common.loading")}
+                  </div>
+                ) : cramDetailQuery.error ? (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+                  >
+                    {errorText(cramDetailQuery.error)}
                   </div>
                 ) : cramDetailQuery.data ? (
                   <DocRenderer

@@ -380,8 +380,28 @@ export const api = {
       courseId: params?.courseId ?? null,
       planId: params?.planId ?? null,
     }),
-  knowledgeGraphGet: (courseId: string) =>
-    invoke<KnowledgeGraph>("knowledge_graph_get", { courseId }),
+  knowledgeGraphGet: (
+    params:
+      | string
+      | {
+          courseId?: string | null;
+          planId?: string | null;
+          materialId?: string | null;
+        },
+  ) => {
+    if (typeof params === "string") {
+      return invoke<KnowledgeGraph>("knowledge_graph_get", { courseId: params });
+    }
+    const payload: Record<string, string> = {};
+    if (params.planId) {
+      payload.planId = params.planId;
+    } else if (params.materialId) {
+      payload.materialId = params.materialId;
+    } else if (params.courseId) {
+      payload.courseId = params.courseId;
+    }
+    return invoke<KnowledgeGraph>("knowledge_graph_get", payload);
+  },
   planGenerateSchedule: (planId: string, locale?: string | null) =>
     invoke<PlanDailyTaskView[]>(
       "plan_generate_schedule",

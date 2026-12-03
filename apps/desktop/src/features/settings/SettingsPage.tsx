@@ -17,13 +17,13 @@ export function SettingsPage() {
   return (
     <>
       <PageHeader title={t("settings.title")} />
-      <div className="mb-6 flex gap-1 border-b border-border">
+      <div className="mb-6 flex gap-1 overflow-x-auto border-b border-border">
         {TABS.map((key) => (
           <button
             key={key}
             onClick={() => setParams({ tab: key })}
             className={cn(
-              "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
+              "-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm transition-colors",
               tab === key ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >

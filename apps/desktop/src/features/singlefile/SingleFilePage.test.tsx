@@ -1,8 +1,8 @@
 import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Route } from "react-router";
+import { Route, useLocation } from "react-router";
 import type { Course, Material } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { HomePage } from "@/features/home/HomePage";
@@ -159,7 +159,6 @@ describe("SingleFilePage & HomePage Quick Import", () => {
   });
 
   it("invalidates ['plans'] query when deleting a standalone material", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
 
     mockIPC((cmd) => {
@@ -192,13 +191,13 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     await screen.findByText("Notes.txt");
 
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
     );
   });
 
   it("clears stale actionError when a subsequent deleteMutation runs and succeeds", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     let standaloneFiles: Material[] = [
       {
         id: "m_err_clear",
@@ -250,9 +249,86 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     await screen.findByText(/找不到课程|Course not found/);
 
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByText("RetryFile.txt")).not.toBeInTheDocument(),
     );
     expect(screen.queryByText(/找不到课程|Course not found/)).not.toBeInTheDocument();
+  });
+
+  it("persists selected materialId in URL search params and restores workspace selection", async () => {
+    const files: Material[] = [
+      {
+        id: "m_sf_1",
+        courseId: "c_imp",
+        kind: "md",
+        title: "First.md",
+        filePath: "/docs/First.md",
+        sha256: "sf1",
+        pageCount: 1,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "m_sf_2",
+        courseId: "c_imp",
+        kind: "md",
+        title: "Second.md",
+        filePath: "/docs/Second.md",
+        sha256: "sf2",
+        pageCount: 1,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 2000,
+        updatedAt: 2000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "material_list") return files;
+      if (cmd === "course_list") return [];
+      if (cmd === "skill_list") return [];
+      return undefined;
+    });
+
+    function LocSearchSpy() {
+      const loc = useLocation();
+      return <div data-testid="sf-loc-search">{loc.search}</div>;
+    }
+
+    const { unmount } = renderWithProviders(
+      <>
+        <LocSearchSpy />
+        <SingleFilePage />
+      </>,
+      { route: "/files", path: "/files" },
+    );
+
+    await screen.findByText("Second.md");
+    fireEvent.click(
+      within(screen.getByTestId("standalone-file-m_sf_2")).getByRole("button", { name: "AI 生成" }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByTestId("sf-loc-search")).toHaveTextContent("materialId=m_sf_2"),
+    );
+    expect((screen.getByLabelText("当前操作的资料") as HTMLSelectElement).value).toBe("m_sf_2");
+    unmount();
+
+    renderWithProviders(<SingleFilePage />, {
+      route: "/files?tab=generate&materialId=m_sf_2",
+      path: "/files",
+    });
+    await waitFor(() =>
+      expect((screen.getByLabelText("当前操作的资料") as HTMLSelectElement).value).toBe("m_sf_2"),
+    );
   });
 });

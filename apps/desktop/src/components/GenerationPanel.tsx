@@ -380,7 +380,7 @@ export function GenerationPanel({
                 onChange={(e) => setOutLang(e.target.value)}
               >
                 <option value="@ui">{t("generate.outLangFollowUi")}</option>
-                <option value="zh-CN">简体中文 (zh-CN)</option>
+                <option value="zh-CN">中文 (zh-CN)</option>
                 <option value="en-US">English (en-US)</option>
               </Select>
             </div>
@@ -506,8 +506,12 @@ export function GenerationPanel({
                                       <span className="truncate">{sec.title}</span>
                                     </span>
                                     <span className="shrink-0 text-[11px] text-muted-foreground">
-                                      p.{sec.pageStart}
-                                      {sec.pageEnd > sec.pageStart ? `–${sec.pageEnd}` : ""}
+                                      {sec.pageEnd > sec.pageStart
+                                        ? t("doc.citation.pageRange", {
+                                            start: sec.pageStart,
+                                            end: sec.pageEnd,
+                                          })
+                                        : t("doc.citation.page", { page: sec.pageStart })}
                                     </span>
                                   </label>
                                 );

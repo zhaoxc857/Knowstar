@@ -1,9 +1,10 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open } from "@tauri-apps/plugin-dialog";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import type {
   AttemptView,
   ExamImportResult,
@@ -120,17 +121,19 @@ function makeTask(id: string): TaskView {
 }
 
 describe("PracticePanel", () => {
-  afterEach(() => {
+  afterEach(async () => {
     clearMocks();
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     vi.restoreAllMocks();
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
   });
 
   it("generates tiered questions, imports exams via file/material, filters bank, and deletes questions", async () => {
     let bank = [Q_OBJ, Q_SUBJ];
     const genReqs: PracticeGenerateRequest[] = [];
     const importReqs: PracticeImportExamRequest[] = [];
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     vi.mocked(open).mockResolvedValueOnce("C:\\exams\\midterm.pdf");
 
     mockIPC((cmd, args) => {
@@ -206,6 +209,7 @@ describe("PracticePanel", () => {
     // Delete Q_SUBJ
     const subjCard = await screen.findByTestId("question-card-q-subj");
     fireEvent.click(within(subjCard).getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByTestId("question-card-q-subj")).not.toBeInTheDocument(),
     );
@@ -371,7 +375,6 @@ describe("PracticePanel", () => {
     const Q2: QuestionView = { ...Q_OBJ, id: "q2", stem: "Question Two Stem" };
     const Q3: QuestionView = { ...Q_OBJ, id: "q3", stem: "Question Three Stem" };
     let bank = [Q1, Q2, Q3];
-    vi.spyOn(window, "confirm").mockReturnValue(true);
 
     mockIPC((cmd, args) => {
       if (cmd === "knowledge_points_list") return KPS;
@@ -408,6 +411,7 @@ describe("PracticePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "返回题库" }));
     const q2Card = await screen.findByTestId("question-card-q2");
     fireEvent.click(within(q2Card).getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByTestId("question-card-q2")).not.toBeInTheDocument(),
     );
@@ -419,10 +423,12 @@ describe("PracticePanel", () => {
     // Return to bank and delete remaining questions -> practice-mode-quiz must disable
     fireEvent.click(screen.getByRole("button", { name: "返回题库" }));
     fireEvent.click(within(await screen.findByTestId("question-card-q1")).getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByTestId("question-card-q1")).not.toBeInTheDocument(),
     );
     fireEvent.click(within(await screen.findByTestId("question-card-q3")).getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByTestId("question-card-q3")).not.toBeInTheDocument(),
     );
@@ -535,5 +541,74 @@ describe("PracticePanel", () => {
     expect(qCard.textContent).not.toContain("A. A.");
     expect(qCard.textContent).not.toContain("$N$");
     expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("localizes True/False options while submitting canonical values and displays QuestionBank delete errors", async () => {
+    const tfQuestion: QuestionView = {
+      ...Q_OBJ,
+      id: "q-tf",
+      kind: "tf",
+      stem: "Is every orthogonal matrix invertible?",
+      options: [],
+      answerKey: "True",
+    };
+    const submittedAnswers: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") return [tfQuestion];
+      if (cmd === "question_get") return tfQuestion;
+      if (cmd === "attempts_list") return [];
+      if (cmd === "question_submit_attempt") {
+        const { answerJson } = args as { answerJson: string };
+        submittedAnswers.push(answerJson);
+        return {
+          id: "att-tf",
+          questionId: "q-tf",
+          answerJson,
+          isCorrect: true,
+          score: 1,
+          maxScore: 1,
+          feedback: "Correct",
+          gradingMode: "objective",
+          rubricBreakdown: [],
+          mistakeId: null,
+          originalScore: null,
+          originalFeedback: null,
+          appealed: false,
+          appealReason: null,
+          appealedScore: null,
+          appealedFeedback: null,
+          appealedAt: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        };
+      }
+      if (cmd === "question_delete") {
+        throw { code: "db", message: "cannot delete question" };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <PracticePanel scopeKind="course" scopeId="c1" courseId="c1" materials={[MATERIAL]} />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+
+    const card = await screen.findByTestId("question-card-q-tf");
+    fireEvent.click(within(card).getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot delete question");
+
+    fireEvent.click(screen.getByTestId("question-solve-q-tf"));
+    const runner = await screen.findByTestId("practice-quiz-runner");
+    expect(await within(runner).findByText("正确")).toBeInTheDocument();
+    expect(within(runner).getByText("错误")).toBeInTheDocument();
+    expect(within(runner).queryByText("True")).toBeNull();
+
+    fireEvent.click(within(runner).getByText("正确"));
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+    await waitFor(() => expect(submittedAnswers).toHaveLength(1));
+    expect(JSON.parse(submittedAnswers[0])).toEqual({ selected: "True" });
   });
 });

@@ -121,6 +121,13 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
 
       {scheduleQuery.isLoading ? (
         <div className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
+      ) : scheduleQuery.error ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          {errorText(scheduleQuery.error)}
+        </div>
       ) : groupedByDate.length === 0 ? (
         <EmptyState
           icon={CalendarDays}

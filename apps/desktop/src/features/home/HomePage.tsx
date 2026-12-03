@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpenCheck,
@@ -18,6 +19,7 @@ import { useSettings } from "@/app/useSettings";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { useErrorText } from "@/lib/errors";
 import { api, type LearningStage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
@@ -36,8 +38,10 @@ function stageToTab(stage: LearningStage): string {
 export function HomePage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
+  const errorText = useErrorText();
   const { settings } = useSettings();
   const main = settings?.roles.main;
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   const standaloneQuery = useQuery({
     queryKey: ["materials", { onlyImplicit: true }],
@@ -52,12 +56,15 @@ export function HomePage() {
   const toggleTaskMutation = useMutation({
     mutationFn: ({ taskId, completed }: { taskId: string; completed: boolean }) =>
       api.planDailyTaskUpdateStatus(taskId, completed),
+    onMutate: () => setTaskError(null),
     onSuccess: async () => {
+      setTaskError(null);
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["todayTasks"] }),
         qc.invalidateQueries({ queryKey: ["planSchedule"] }),
       ]);
     },
+    onError: (err) => setTaskError(errorText(err)),
   });
 
   const recentFiles = (standaloneQuery.data ?? []).slice(0, 4);
@@ -66,11 +73,11 @@ export function HomePage() {
 
   return (
     <div className="flex flex-col gap-8">
-      <section className="rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 p-8 text-white">
+      <section className="rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 p-6 text-white sm:p-8">
         <div className="flex items-center gap-2 text-sm opacity-90">
           <Sparkles className="size-4" /> KnowStar
         </div>
-        <h1 className="mt-2 text-3xl font-semibold">{t("home.welcome")}</h1>
+        <h1 className="mt-2 text-2xl font-semibold sm:text-3xl">{t("home.welcome")}</h1>
         <p className="mt-2 max-w-2xl opacity-90">{t("home.subtitle")}</p>
       </section>
 
@@ -82,11 +89,12 @@ export function HomePage() {
             </CardTitle>
             <CardDescription>{t("home.setupDesc")}</CardDescription>
           </CardHeader>
-          <CardContent className="flex items-center justify-between gap-3">
+          <CardContent className="flex flex-wrap items-center justify-between gap-3">
             {main ? (
               <>
-                <span className="flex items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="size-4" /> {t("home.setupDone", { model: main.model })}
+                <span className="flex min-w-0 items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400">
+                  <CheckCircle2 className="size-4 shrink-0" />
+                  <span className="truncate">{t("home.setupDone", { model: main.model })}</span>
                 </span>
                 <Link to="/playground" className={buttonVariants({ variant: "outline", size: "sm" })}>
                   {t("home.tryPlayground")}
@@ -117,7 +125,14 @@ export function HomePage() {
 
             <div className="space-y-1.5">
               <div className="text-xs font-medium text-muted-foreground">{t("home.recentFiles")}</div>
-              {recentFiles.length === 0 ? (
+              {standaloneQuery.error ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
+                >
+                  {errorText(standaloneQuery.error)}
+                </div>
+              ) : recentFiles.length === 0 ? (
                 <p className="text-xs text-muted-foreground">{t("home.noRecentFiles")}</p>
               ) : (
                 <div className="space-y-1">
@@ -163,9 +178,25 @@ export function HomePage() {
           </div>
           <CardDescription>{t("home.todayTasks.desc")}</CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-3">
+          {taskError && (
+            <div
+              role="alert"
+              data-testid="home-today-tasks-error"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {taskError}
+            </div>
+          )}
           {todayTasksQuery.isLoading ? (
             <div className="py-4 text-xs text-muted-foreground">{t("common.loading")}</div>
+          ) : todayTasksQuery.error ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {errorText(todayTasksQuery.error)}
+            </div>
           ) : todayTasks.length === 0 ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground">
               <span>{t("home.todayTasks.empty")}</span>

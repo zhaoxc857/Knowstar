@@ -87,7 +87,6 @@ describe("PlansPage & PlanDetailPage", () => {
 
   it("creates, edits, and deletes study plans with cross-course M:N materials", async () => {
     let plans: StudyPlan[] = [];
-    vi.spyOn(window, "confirm").mockReturnValue(true);
 
     mockIPC((cmd, args) => {
       if (cmd === "plan_list") return [...plans];
@@ -146,6 +145,7 @@ describe("PlansPage & PlanDetailPage", () => {
 
     // Delete plan
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() => expect(screen.queryByText("Finals Prep v2")).not.toBeInTheDocument());
   });
 
@@ -203,8 +203,6 @@ describe("PlansPage & PlanDetailPage", () => {
   });
 
   it("displays actionError alert when plan_delete fails", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-
     mockIPC((cmd) => {
       if (cmd === "plan_list") {
         return [
@@ -232,6 +230,7 @@ describe("PlansPage & PlanDetailPage", () => {
     await screen.findByText("Finals Prep");
 
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     const errEl = await screen.findByTestId("plans-action-error");
     expect(errEl).toHaveTextContent("delete blocked");
   });

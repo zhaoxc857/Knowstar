@@ -326,35 +326,75 @@ pub fn compute_kp_mastery_for_ids(
     Ok(out)
 }
 
-pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<KnowledgeGraph> {
-    let trimmed = course_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("courseId cannot be empty"));
+pub fn knowledge_graph_get_scoped(
+    conn: &Connection,
+    course_id: Option<&str>,
+    material_id: Option<&str>,
+    plan_id: Option<&str>,
+) -> AppResult<KnowledgeGraph> {
+    let c_opt = course_id.map(str::trim).filter(|s| !s.is_empty());
+    let m_opt = material_id.map(str::trim).filter(|s| !s.is_empty());
+    let p_opt = plan_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if c_opt.is_none() && m_opt.is_none() && p_opt.is_none() {
+        return Err(AppError::invalid_input(
+            "courseId, planId, or materialId cannot all be empty",
+        ));
     }
 
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
-            [trimmed],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|v| v != 0)?;
-    if !exists {
-        return Err(AppError::course_not_found(trimmed));
-    }
+    let resolved_course_id = if let Some(mid) = m_opt {
+        let mat_course: Option<String> = conn
+            .query_row(
+                "SELECT m.course_id
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                [mid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match mat_course {
+            Some(cid) => cid,
+            None => return Err(AppError::material_not_found(mid)),
+        }
+    } else if let Some(pid) = p_opt {
+        let plan_course: Option<Option<String>> = conn
+            .query_row(
+                "SELECT sp.course_id
+                 FROM study_plan sp
+                 WHERE sp.id = ?1 AND sp.deleted_at IS NULL",
+                [pid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        match plan_course {
+            Some(cid_opt) => cid_opt.unwrap_or_else(|| c_opt.unwrap_or("").to_string()),
+            None => return Err(AppError::plan_not_found(pid)),
+        }
+    } else if let Some(cid) = c_opt {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+                [cid],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)?;
+        if !exists {
+            return Err(AppError::course_not_found(cid));
+        }
+        cid.to_string()
+    } else {
+        String::new()
+    };
 
-    let mut stmt = conn.prepare(
-        "SELECT kp.id
-         FROM knowledge_point kp
-         LEFT JOIN material km ON km.id = kp.material_id
-         WHERE kp.course_id = ?1
-           AND kp.deleted_at IS NULL
-           AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
-         ORDER BY kp.importance DESC, kp.created_at ASC, kp.id ASC",
-    )?;
-    let kp_ids: Vec<String> = stmt
-        .query_map([trimmed], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+    let kp_ids = collect_scoped_kp_ids(conn, c_opt, m_opt, p_opt)?;
+    if kp_ids.is_empty() {
+        return Ok(KnowledgeGraph {
+            course_id: resolved_course_id,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        });
+    }
 
     let now = now_millis();
     let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now)?;
@@ -379,24 +419,21 @@ pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<Know
             });
         }
     }
+    nodes.sort_by_key(|b| std::cmp::Reverse(b.importance));
 
-    let mut edge_stmt = conn.prepare(
+    let placeholders = (0..kp_ids.len())
+        .map(|idx| format!("?{}", idx + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bind: Vec<SqlValue> = kp_ids.iter().cloned().map(SqlValue::Text).collect();
+    let edge_sql = format!(
         "SELECT kpp.prereq_kp_id, kpp.kp_id, kpp.strength
          FROM knowledge_point_prereq kpp
-         JOIN knowledge_point kp_to ON kp_to.id = kpp.kp_id
-         LEFT JOIN material km_to ON km_to.id = kp_to.material_id
-         JOIN knowledge_point kp_from ON kp_from.id = kpp.prereq_kp_id
-         JOIN course c_from ON c_from.id = kp_from.course_id
-         LEFT JOIN material km_from ON km_from.id = kp_from.material_id
-         WHERE kp_to.course_id = ?1
-           AND kp_to.deleted_at IS NULL
-           AND (kp_to.material_id IS NULL OR km_to.deleted_at IS NULL)
-           AND kp_from.deleted_at IS NULL
-           AND c_from.deleted_at IS NULL
-           AND (kp_from.material_id IS NULL OR km_from.deleted_at IS NULL)
-         ORDER BY kpp.strength DESC, kpp.prereq_kp_id ASC, kpp.kp_id ASC",
-    )?;
-    let raw_edges = edge_stmt.query_map([trimmed], |r| {
+         WHERE kpp.kp_id IN ({placeholders})
+         ORDER BY kpp.strength DESC, kpp.prereq_kp_id ASC, kpp.kp_id ASC"
+    );
+    let mut edge_stmt = conn.prepare(&edge_sql)?;
+    let raw_edges = edge_stmt.query_map(params_from_iter(bind), |r| {
         Ok(KnowledgeGraphEdge {
             from_id: r.get(0)?,
             to_id: r.get(1)?,
@@ -405,18 +442,30 @@ pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<Know
     })?;
 
     let mut edges = Vec::new();
+    let mut seen_edges: HashSet<(String, String)> = HashSet::new();
     for edge in raw_edges {
         let e = edge?;
-        if kp_set.contains(&e.from_id) && kp_set.contains(&e.to_id) {
+        if kp_set.contains(&e.from_id)
+            && kp_set.contains(&e.to_id)
+            && seen_edges.insert((e.from_id.clone(), e.to_id.clone()))
+        {
             edges.push(e);
         }
     }
 
     Ok(KnowledgeGraph {
-        course_id: trimmed.to_string(),
+        course_id: resolved_course_id,
         nodes,
         edges,
     })
+}
+
+pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<KnowledgeGraph> {
+    let trimmed = course_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("courseId cannot be empty"));
+    }
+    knowledge_graph_get_scoped(conn, Some(trimmed), None, None)
 }
 
 pub fn collect_scoped_kp_ids(
@@ -979,5 +1028,71 @@ mod tests {
         assert!(!metrics.contains_key("kp_c1_null"));
         let c2_metric = metrics.get("kp_c2_null").unwrap();
         assert_eq!(c2_metric.chunk_ids, vec!["ch_act".to_string()]);
+    }
+
+    #[test]
+    fn knowledge_graph_get_scoped_supports_cross_course_plan_and_material_scopes() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("graph_cross_plan.db")).unwrap();
+        let now = now_millis();
+
+        let c1 = course_create(&conn, "Calculus", None).unwrap();
+        let c2 = course_create(&conn, "Linear Algebra", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m_c1_in', ?1, 'pdf', 'Calc1.pdf', 'calc1.pdf', 'a', 'ready', ?3, ?3),
+                    ('m_c1_out', ?1, 'pdf', 'Calc2.pdf', 'calc2.pdf', 'b', 'ready', ?3, ?3),
+                    ('m_c2_in', ?2, 'pdf', 'LA1.pdf', 'la1.pdf', 'c', 'ready', ?3, ?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, importance, created_at, updated_at)
+             VALUES ('kp_calc_in', ?1, 'm_c1_in', 'Limits', 'S1', 5, ?3, ?3),
+                    ('kp_calc_out', ?1, 'm_c1_out', 'Integrals', 'S2', 4, ?3, ?3),
+                    ('kp_la_in', ?2, 'm_c2_in', 'Eigenvalues', 'S3', 5, ?3, ?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+             VALUES ('kp_la_in', 'kp_calc_in', 0.9),
+                    ('kp_la_in', 'kp_calc_out', 0.5)",
+            [],
+        )
+        .unwrap();
+
+        let cross_plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Cross Course Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 5 * 86_400_000),
+                course_id: None,
+                material_ids: vec!["m_c1_in".to_string(), "m_c2_in".to_string()],
+            },
+        )
+        .unwrap();
+
+        let plan_graph =
+            knowledge_graph_get_scoped(&conn, None, None, Some(&cross_plan.id)).unwrap();
+        let plan_ids: Vec<&str> = plan_graph.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert!(plan_ids.contains(&"kp_calc_in"));
+        assert!(plan_ids.contains(&"kp_la_in"));
+        assert!(!plan_ids.contains(&"kp_calc_out"));
+        assert_eq!(plan_graph.edges.len(), 1);
+        assert_eq!(plan_graph.edges[0].from_id, "kp_calc_in");
+        assert_eq!(plan_graph.edges[0].to_id, "kp_la_in");
+
+        let mat_graph =
+            knowledge_graph_get_scoped(&conn, None, Some("m_c1_in"), None).unwrap();
+        assert_eq!(mat_graph.course_id, c1.id);
+        assert_eq!(mat_graph.nodes.len(), 1);
+        assert_eq!(mat_graph.nodes[0].id, "kp_calc_in");
+        assert!(mat_graph.edges.is_empty());
+
+        let err = knowledge_graph_get_scoped(&conn, None, None, None).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
     }
 }

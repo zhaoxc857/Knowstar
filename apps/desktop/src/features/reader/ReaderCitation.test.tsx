@@ -1,7 +1,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useLocation } from "react-router";
+import { Route, useLocation } from "react-router";
 import type { Material, MaterialDetail, ResolvedChunk, SearchHit } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { MaterialReaderPage } from "./MaterialReaderPage";
@@ -360,5 +360,51 @@ describe("Reader Citation Jump & Highlighting", () => {
     expect(search).toContain("page=2");
     expect(search).toContain("chunkId=ck_new_hit");
     expect(search).not.toContain("ck_old");
+  });
+
+  it("navigates back safely to course/files/home fallback when history stack is empty", async () => {
+    const detail: MaterialDetail = {
+      material: makeMaterial({ id: "m_standalone", courseId: "c_imp", kind: "txt" }),
+      sections: [],
+      slideImages: [],
+      textContent: "Standalone content",
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "material_get") return detail;
+      if (cmd === "course_list") return [{ id: "c_other", title: "Other", description: null, isImplicit: false, materialCount: 0, createdAt: 1, updatedAt: 1 }];
+      return undefined;
+    });
+
+    const { unmount } = renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_standalone",
+      path: "/reader/:materialId",
+      extraRoutes: [
+        <Route key="files" path="/files" element={<div data-testid="fallback-files">Files</div>} />,
+      ],
+    });
+
+    await screen.findByTestId("text-reader");
+    await waitFor(() => expect(screen.getByRole("button", { name: "返回" })).toBeInTheDocument());
+    // Wait a tick for coursesQuery to settle before clicking Back
+    await new Promise((r) => setTimeout(r, 20));
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(await screen.findByTestId("fallback-files")).toBeInTheDocument();
+    unmount();
+
+    // Error view also provides a safe back button falling back to /
+    mockIPC((cmd) => {
+      if (cmd === "material_get") throw { code: "material_not_found", message: "missing" };
+      return undefined;
+    });
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/missing",
+      path: "/reader/:materialId",
+      extraRoutes: [
+        <Route key="home" path="/" element={<div data-testid="fallback-home">Home</div>} />,
+      ],
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "返回" }));
+    expect(await screen.findByTestId("fallback-home")).toBeInTheDocument();
   });
 });

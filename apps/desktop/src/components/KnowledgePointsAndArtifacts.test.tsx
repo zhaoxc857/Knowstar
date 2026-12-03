@@ -109,7 +109,7 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     // Load source chunks and click to navigate
     const card2 = screen.getByTestId("kp-card-kp_2");
     fireEvent.click(card2.querySelector("button")!);
-    const sourceBtn = await screen.findByText("Eigenvalues.pdf · Eigenvalue Definition · p.9");
+    const sourceBtn = await screen.findByText("Eigenvalues.pdf · Eigenvalue Definition · 第 9 页");
     fireEvent.click(sourceBtn);
 
     const spy = await screen.findByTestId("kp-reader-spy");
@@ -117,8 +117,6 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
   });
 
   it("lists and deletes artifacts in ArtifactsPanel, and renders DocRenderer in ArtifactDetailPage", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-
     let list: ArtifactSummary[] = [
       {
         id: "art_1",
@@ -174,6 +172,7 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
 
     await screen.findByText("Chapter 1 Lecture Notes");
     fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByText("Chapter 1 Lecture Notes")).not.toBeInTheDocument(),
     );
@@ -419,5 +418,51 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     fireEvent.click(screen.getByTestId("export-submit-btn"));
     await screen.findByTestId("export-success");
     expect(exportCalls[2].artifactIds).toEqual(["art_1"]);
+  });
+
+  it("falls back safely in ArtifactDetailPage when history stack is empty", async () => {
+    const planArtifact: ArtifactDetail = {
+      summary: {
+        id: "art_plan",
+        courseId: null,
+        materialId: null,
+        planId: "plan_9",
+        taskId: "t1",
+        skillId: "ks.learn.lecture-notes",
+        stage: "learn",
+        outputType: "document",
+        title: "Plan Notes",
+        outLang: "zh-CN",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "# Plan Notes",
+      sectionIds: [],
+      citations: {},
+      metadataJson: "{}",
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "artifact_get") return planArtifact;
+      return undefined;
+    });
+
+    function PlanSpy() {
+      const loc = useLocation();
+      return <div data-testid="plan-fallback">{loc.pathname}{loc.search}</div>;
+    }
+
+    renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_plan",
+      path: "/artifacts/:artifactId",
+      extraRoutes: [
+        <Route key="plan" path="/plans/:planId" element={<PlanSpy />} />,
+      ],
+    });
+
+    await screen.findByTestId("artifact-detail-page");
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(await screen.findByTestId("plan-fallback")).toHaveTextContent("/plans/plan_9?tab=artifacts");
   });
 });

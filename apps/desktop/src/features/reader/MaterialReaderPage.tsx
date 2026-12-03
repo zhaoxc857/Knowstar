@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, PanelLeft, RefreshCw, Search, X } from "lucide-react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
 import { SearchPanel } from "@/components/SearchPanel";
@@ -115,10 +115,17 @@ function ReaderBody({
   onToggleSearch,
 }: ReaderBodyProps) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const location = useLocation();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { t } = useTranslation();
   const errorText = useErrorText();
+
+  const canGoBack =
+    location.key !== "default" ||
+    (typeof window !== "undefined" &&
+      typeof window.history.state?.idx === "number" &&
+      window.history.state.idx > 0);
 
   const initialParsed = parsePageParam(searchParams.get("page"));
   const chunkIdParam = searchParams.get("chunkId")?.trim() || null;
@@ -154,6 +161,31 @@ function ReaderBody({
       return false;
     },
   });
+
+  const coursesQuery = useQuery({
+    queryKey: ["courses", { includeImplicit: false }],
+    queryFn: async () => (await api.courseList(false)) ?? [],
+    enabled: Boolean(detailQuery.data?.material.courseId),
+  });
+
+  const handleBack = () => {
+    if (canGoBack) {
+      navigate(-1);
+      return;
+    }
+    const courseId = detailQuery.data?.material.courseId;
+    if (!courseId) {
+      navigate("/", { replace: true });
+      return;
+    }
+    const explicitCourses = coursesQuery.data;
+    if (Array.isArray(explicitCourses)) {
+      const isExplicit = explicitCourses.some((c) => c.id === courseId);
+      navigate(isExplicit ? `/courses/${courseId}` : "/files", { replace: true });
+      return;
+    }
+    navigate(`/courses/${courseId}`, { replace: true });
+  };
 
   const chunkQuery = useQuery({
     queryKey: ["chunk-resolve", chunkIdParam],
@@ -417,8 +449,15 @@ function ReaderBody({
 
   if (detailQuery.error || !detailQuery.data) {
     return (
-      <div className="p-8">
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+      <div className="space-y-4 p-8">
+        <Button type="button" variant="ghost" size="sm" onClick={handleBack} aria-label={t("reader.back")}>
+          <ArrowLeft className="size-4" />
+          {t("reader.back")}
+        </Button>
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
           {detailQuery.error ? errorText(detailQuery.error) : t("reader.notFound")}
         </div>
       </div>
@@ -467,7 +506,7 @@ function ReaderBody({
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => navigate(-1)}
+            onClick={handleBack}
             aria-label={t("reader.back")}
           >
             <ArrowLeft className="size-4" />
@@ -635,7 +674,7 @@ function ReaderBody({
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {showOutline && (
-          <div className="w-64 shrink-0 overflow-hidden">
+          <div className="w-56 shrink-0 overflow-hidden xl:w-64">
             <OutlineSidebar
               sections={sections}
               currentPage={currentPage}
@@ -703,7 +742,7 @@ function ReaderBody({
         </div>
 
         {showSearch && (
-          <aside className="w-80 shrink-0 overflow-hidden border-l border-border bg-card/50 p-3">
+          <aside className="w-64 shrink-0 overflow-hidden border-l border-border bg-card/50 p-3 xl:w-80">
             <SearchPanel
               materialId={material.id}
               disabledReason={searchDisabledReason}

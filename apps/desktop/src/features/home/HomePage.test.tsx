@@ -51,4 +51,36 @@ describe("HomePage Today's Tasks widget", () => {
       expect((screen.getByTestId("today-task-dt1").querySelector('input[type="checkbox"]') as HTMLInputElement).checked).toBe(true);
     });
   });
+
+  it("displays an accessible alert when toggling today's task fails", async () => {
+    const task: PlanDailyTaskView = {
+      id: "dt_err",
+      planId: "p1",
+      planTitle: "Finals Prep",
+      courseId: "c1",
+      kpId: "kp1",
+      kpTitle: "Limits",
+      stage: "practice",
+      title: "Practice: Limits",
+      scheduledDate: "2026-12-02",
+      ord: 0,
+      completed: false,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "material_list") return [];
+      if (cmd === "home_today_tasks") return [task];
+      if (cmd === "plan_daily_task_update_status") {
+        throw { code: "db", message: "task update failed" };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<HomePage />);
+    const row = await screen.findByTestId("today-task-dt_err");
+    fireEvent.click(row.querySelector('input[type="checkbox"]')!);
+    expect(await screen.findByRole("alert")).toHaveTextContent("task update failed");
+  });
 });

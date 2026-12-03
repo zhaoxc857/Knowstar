@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type { ResolvedChunk } from "@/lib/ipc";
 import { DocRenderer } from "./DocRenderer";
-import { extractDocCitationIds } from "./docPlugins";
+import {
+  extractDocCitationIds,
+  normalizeKnowStarMarkdown,
+  remarkKnowStarCitations,
+  repairJsonLatexControlChars,
+} from "./docPlugins";
 
 const mockMermaidInitialize = vi.fn();
 const mockMermaidRender = vi.fn(async (_id: string, code: string) => ({
@@ -305,7 +310,7 @@ describe("DocRenderer", () => {
     const triggers = screen.getAllByTestId("citation-link-trigger");
     expect(triggers).toHaveLength(2);
     expect(triggers[0]).toHaveTextContent("[p.4]");
-    expect(triggers[1]).toHaveTextContent("[p.12]");
+    expect(triggers[1]).toHaveTextContent("[第 12 页]");
 
     const tip = screen.getByTestId("doc-callout-tip");
     expect(tip).toHaveTextContent("Pro Tip");
@@ -432,5 +437,96 @@ describe("DocRenderer", () => {
     expect(container.querySelector(".katex-display")).not.toBeNull();
     expect(screen.getByTestId("citation-link-trigger")).toHaveTextContent("[p.4]");
     expect(await screen.findByTestId("mermaid-diagram")).toBeInTheDocument();
+  });
+
+  it("repairs JSON LaTeX control chars while keeping \\not, \\nothing, and \\r\\n safe", () => {
+    const raw =
+      "Line 1\r\n" +
+      "Fraction $\x0crac{1}{2}$, beta $\x08eta$, product $a\times b$, right $\righ\tt$ -> $\right$, " +
+      "rho $\rho$, text $\text{ok}$, and literal \\not \\nothing \\\\nothing.";
+    const repaired = repairJsonLatexControlChars(raw);
+    expect(repaired).toContain("Line 1\r\n");
+    expect(repaired).toContain("$\\frac{1}{2}$");
+    expect(repaired).toContain("$\\beta$");
+    expect(repaired).toContain("$a\\times b$");
+    expect(repaired).toContain("$\\rho$");
+    expect(repaired).toContain("$\\text{ok}$");
+    expect(repaired).toContain("\\not \\nothing \\\\nothing");
+
+    // normalizeKnowStarMarkdown runs repair BEFORE delimiter fast-path check
+    const normNoDelims = normalizeKnowStarMarkdown("Simple $\x0crac{3}{4}$ and \\not x");
+    expect(normNoDelims).toBe("Simple $\\frac{3}{4}$ and \\not x");
+  });
+
+  it("normalizes list-indented \\[...\\] and rescues standalone $[[cite:...]]$ without touching mixed math", () => {
+    const md = [
+      "- \\[",
+      "  a^2 + b^2 = c^2",
+      "  \\]",
+      "",
+      "1. \\[",
+      "   E = mc^2",
+      "   \\]",
+      "",
+      "> - \\[",
+      ">   y = mx + b",
+      ">   \\]",
+      "",
+      "- \\[ z = 1 \\]",
+      "",
+      "Standalone $[[cite:ck_1|p.4]]$ and bare $[[cite:ck_1]]$ rescued;",
+      "keep $x + [[cite:fake_math|p.2]]$, $[[cite:a|1]] + [[cite:b|2]]$, and $[[cite:]]$.",
+    ].join("\n");
+
+    const norm = normalizeKnowStarMarkdown(md);
+    expect(norm).toContain("- $$\n  a^2 + b^2 = c^2\n  $$");
+    expect(norm).toContain("1. $$\n   E = mc^2\n   $$");
+    expect(norm).toContain("> - $$\n>   y = mx + b\n>   $$");
+    expect(norm).toContain("- $$z = 1$$");
+    expect(norm).toContain("Standalone [[cite:ck_1|p.4]] and bare [[cite:ck_1]] rescued;");
+    expect(norm).toContain("$x + [[cite:fake_math|p.2]]$");
+    expect(norm).toContain("$[[cite:a|1]] + [[cite:b|2]]$");
+    expect(norm).toContain("$[[cite:]]$");
+
+    expect(extractDocCitationIds(md)).toEqual(["ck_1"]);
+    const { container } = render(
+      <DocRenderer content={md} autoResolveCitations={false} citations={CHUNK_MAP} />,
+    );
+    expect(container.querySelectorAll(".katex-display").length).toBeGreaterThanOrEqual(3);
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(4);
+    expect(screen.getAllByTestId("citation-link-trigger")).toHaveLength(2);
+  });
+
+  it("extracts citation IDs via remarkKnowStarCitations onExtractIds callback during single-pass render", async () => {
+    const seenIds: string[][] = [];
+    const plugin = remarkKnowStarCitations({
+      onExtractIds: (ids) => seenIds.push(ids),
+    });
+    plugin({
+      type: "root",
+      children: [
+        {
+          type: "paragraph",
+          children: [{ type: "text", value: "Ref [[cite:ck_1|p.4]] and [[cite:ck_1|p.4]] and [[cite:ck_2|p.8]]" }],
+        },
+      ],
+    });
+    expect(seenIds).toEqual([["ck_1", "ck_2"]]);
+
+    let resolveCalls = 0;
+    mockIPC((cmd) => {
+      if (cmd === "chunks_resolve") {
+        resolveCalls += 1;
+        return [CHUNK_MAP.ck_1];
+      }
+      return undefined;
+    });
+
+    render(<DocRenderer content="Single pass [[cite:ck_1|p.4]]" />);
+    const trigger = await screen.findByTestId("citation-link-trigger");
+    await waitFor(() => expect(trigger).not.toHaveAttribute("aria-disabled", "true"));
+    expect(resolveCalls).toBe(1);
+    fireEvent.mouseEnter(trigger);
+    expect(screen.getByTestId("citation-link-tooltip")).toHaveTextContent("Linear Algebra");
   });
 });

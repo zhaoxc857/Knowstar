@@ -191,6 +191,18 @@ export function QuizRunner({
         ? ["True", "False"]
         : [];
 
+  const formatChoiceDisplay = (opt: string, letter: string): string => {
+    const stripped = stripRedundantOptionPrefix(opt, letter);
+    if (q?.kind !== "tf") return stripped;
+    const normalized = stripped.trim().toLowerCase();
+    if (/^(true|t|正确|对|是)$/.test(normalized)) {
+      return t("practice.runner.tfTrue");
+    }
+    if (/^(false|f|错误|错|否)$/.test(normalized)) {
+      return t("practice.runner.tfFalse");
+    }
+    return stripped;
+  };
   const hasAnswer = isSingleChoice
     ? Boolean(selectedSingle.trim())
     : isMultiChoice
@@ -293,7 +305,7 @@ export function QuizRunner({
                     {choiceOptions.map((opt, idx) => {
                       const letter = String.fromCharCode(65 + idx);
                       const checked = selectedSingle === opt;
-                      const displayOpt = stripRedundantOptionPrefix(opt, letter);
+                      const displayOpt = formatChoiceDisplay(opt, letter);
                       return (
                         <label
                           key={`${idx}-${opt}`}

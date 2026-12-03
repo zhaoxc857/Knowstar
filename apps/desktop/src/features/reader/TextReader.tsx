@@ -1,13 +1,23 @@
-import { Fragment, useEffect, useMemo, useRef } from "react";
+import { Fragment, useEffect, useMemo, useRef, type ComponentProps } from "react";
 import { BookmarkCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { normalizeKnowStarMarkdown } from "@/components/docPlugins";
 import type { MaterialKind, SectionNode } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { findDeepestSection } from "./OutlineSidebar";
+
+const TEXT_READER_REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  remarkGfm,
+  remarkMath,
+];
+
+const TEXT_READER_REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
+  [rehypeKatex, { strict: false, throwOnError: false }],
+];
 
 export interface TextCitationHighlight {
   chunkId: string;
@@ -114,6 +124,11 @@ export function TextReader({
     return map;
   }, [sections]);
 
+  const normalizedText = useMemo(
+    () => (kind !== "txt" && textContent ? normalizeKnowStarMarkdown(textContent) : ""),
+    [kind, textContent],
+  );
+
   if (!textContent?.trim() && sections.length === 0) {
     return (
       <div
@@ -158,8 +173,8 @@ export function TextReader({
               <BookmarkCheck className="size-3.5 shrink-0" />
               <span>
                 {t("reader.citationHighlight")}
-                {activeCitation.sectionTitle ? ` · ${activeCitation.sectionTitle}` : ""} · p.
-                {activeCitation.pageStart}
+                {activeCitation.sectionTitle ? ` · ${activeCitation.sectionTitle}` : ""} ·{" "}
+                {t("doc.citation.page", { page: activeCitation.pageStart })}
               </span>
             </div>
             <p className="leading-relaxed text-foreground">{activeCitation.snippet}</p>
@@ -185,7 +200,7 @@ export function TextReader({
                       : "border-border bg-background text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {sec.title} · p.{sec.pageStart}
+                  {sec.title} · {t("doc.citation.page", { page: sec.pageStart })}
                 </button>
               );
             })}
@@ -200,8 +215,8 @@ export function TextReader({
           ) : (
             <div className="ks-prose rounded-xl border border-border bg-card p-6">
               <ReactMarkdown
-                remarkPlugins={[remarkGfm, remarkMath]}
-                rehypePlugins={[rehypeKatex]}
+                remarkPlugins={TEXT_READER_REMARK_PLUGINS}
+                rehypePlugins={TEXT_READER_REHYPE_PLUGINS}
                 components={{
                   h1: makeHeading("h1"),
                   h2: makeHeading("h2"),
@@ -209,7 +224,7 @@ export function TextReader({
                   h4: makeHeading("h4"),
                 }}
               >
-                {textContent}
+                {normalizedText}
               </ReactMarkdown>
             </div>
           )

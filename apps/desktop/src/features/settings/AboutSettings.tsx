@@ -40,7 +40,7 @@ export function AboutSettings() {
         </div>
 
         <span className="text-muted-foreground">{t("settings.about.license")}</span>
-        <span>© KnowStar contributors</span>
+        <span>{t("settings.about.copyright")}</span>
       </CardContent>
     </Card>
   );

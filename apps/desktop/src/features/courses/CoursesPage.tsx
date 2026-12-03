@@ -4,6 +4,7 @@ import { BookOpen, FileText, FolderPlus, Pencil, Plus, Trash2 } from "lucide-rea
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader } from "@/components/common";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/form";
@@ -20,6 +21,7 @@ export function CoursesPage() {
   const [description, setDescription] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmDeleteCourse, setConfirmDeleteCourse] = useState<Course | null>(null);
 
   const coursesQuery = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
@@ -214,11 +216,7 @@ export function CoursesPage() {
                     size="icon"
                     aria-label={t("common.delete")}
                     disabled={deleteMutation.isPending}
-                    onClick={() => {
-                      if (window.confirm(t("courses.deleteConfirm", { title: course.title }))) {
-                        deleteMutation.mutate(course.id);
-                      }
-                    }}
+                    onClick={() => setConfirmDeleteCourse(course)}
                   >
                     <Trash2 className="size-4 text-destructive" />
                   </Button>
@@ -228,6 +226,24 @@ export function CoursesPage() {
           ))}
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteCourse)}
+        title={t("common.delete")}
+        description={
+          confirmDeleteCourse
+            ? t("courses.deleteConfirm", { title: confirmDeleteCourse.title })
+            : ""
+        }
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeleteCourse(null)}
+        onConfirm={() => {
+          if (!confirmDeleteCourse) return;
+          deleteMutation.mutate(confirmDeleteCourse.id, {
+            onSettled: () => setConfirmDeleteCourse(null),
+          });
+        }}
+      />
     </div>
   );
 }

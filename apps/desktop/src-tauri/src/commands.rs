@@ -888,10 +888,17 @@ pub fn flashcards_list(
 #[tauri::command]
 pub fn knowledge_graph_get(
     state: State<'_, Arc<AppState>>,
-    course_id: String,
+    course_id: Option<String>,
+    plan_id: Option<String>,
+    material_id: Option<String>,
 ) -> AppResult<KnowledgeGraph> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    learning::knowledge_graph_get(&conn, &course_id)
+    learning::mastery::knowledge_graph_get_scoped(
+        &conn,
+        course_id.as_deref(),
+        material_id.as_deref(),
+        plan_id.as_deref(),
+    )
 }
 
 #[tauri::command]

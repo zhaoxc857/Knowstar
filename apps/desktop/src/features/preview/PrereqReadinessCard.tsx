@@ -69,7 +69,7 @@ export function PrereqReadinessCard({
           scopeId,
           outLang,
           customPrompt: item
-            ? `Focus prerequisite remediation on: ${item.kpTitle}`
+            ? t("preview.prereq.remediatePrompt", { title: item.kpTitle })
             : null,
           title: item ? `${t("preview.prereq.title")} — ${item.kpTitle}` : null,
         },

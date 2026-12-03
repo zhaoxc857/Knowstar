@@ -11,6 +11,7 @@
   },
   "common": {
     "save": "Save",
+    "confirm": "Confirm",
     "cancel": "Cancel",
     "delete": "Delete",
     "edit": "Edit",
@@ -241,6 +242,7 @@
       "ocr_skipped_generic": "OCR skipped for one or more pages"
     },
     "notFound": "Material not found",
+    "totalPagesSlash": "/ {{total}}",
     "activeCitation": "Jumped to citation (p. {{start}}–{{end}}): {{title}}",
     "citationMissing": "The referenced citation source is unavailable or has been deleted.",
     "citationHighlight": "Cited passage"
@@ -321,6 +323,7 @@
         "vision": "Slide images, formulas, photographed mistakes (optional)"
       },
       "selectModel": "Select a model",
+      "modelId": "Model ID",
       "testOk": "Connected: {{latency}} ms, {{count}} models",
       "deleteConfirm": "Delete provider \"{{name}}\" and its API key?"
     },
@@ -330,7 +333,8 @@
       "sidecar": "Parsing engine (sidecar)",
       "sidecarCheck": "Check",
       "sidecarOk": "Running: v{{version}} (Python {{python}})",
-      "license": "License: AGPL-3.0"
+      "license": "License: AGPL-3.0",
+      "copyright": "© KnowStar contributors"
     }
   },
   "errors": {
@@ -570,6 +574,7 @@
       "generateReport": "Generate Remediation Report",
       "remediating": "Starting…",
       "remediate": "Remediate",
+      "remediatePrompt": "Focus prerequisite remediation on: {{title}}",
       "empty": "No knowledge points or prerequisite data yet. Extract knowledge points in the Generate tab first.",
       "accuracy": "{{pct}}% ({{count}} attempts)",
       "noAttempts": "Untested",
@@ -697,6 +702,8 @@
       "prev": "Previous",
       "next": "Next",
       "answerLabel": "Your answer",
+      "tfTrue": "True",
+      "tfFalse": "False",
       "answerPlaceholder": "Type your answer here (KaTeX $...$ supported)…",
       "mathPreviewToggle": "Toggle math preview",
       "submit": "Submit Answer",
@@ -824,6 +831,9 @@
         "relearning": "Relearning"
       },
       "stats": "Reps: {{reps}} · Lapses: {{lapses}}",
+      "intervalMinutes": "{{count}}m",
+      "intervalHours": "{{count}}h",
+      "intervalDays": "{{count}}d",
       "ratings": {
         "1": "Again",
         "2": "Hard",

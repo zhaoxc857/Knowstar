@@ -4,6 +4,7 @@ import { CalendarCheck, Pencil, Plus, Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader } from "@/components/common";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
@@ -34,6 +35,7 @@ export function PlansPage() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmDeletePlan, setConfirmDeletePlan] = useState<StudyPlan | null>(null);
 
   const plansQuery = useQuery({
     queryKey: ["plans"],
@@ -348,11 +350,8 @@ export function PlansPage() {
                       variant="ghost"
                       size="icon"
                       aria-label={t("common.delete")}
-                      onClick={() => {
-                        if (window.confirm(t("plans.deleteConfirm", { title: plan.title }))) {
-                          deleteMutation.mutate(plan.id);
-                        }
-                      }}
+                      disabled={deleteMutation.isPending}
+                      onClick={() => setConfirmDeletePlan(plan)}
                     >
                       <Trash2 className="size-4 text-destructive" />
                     </Button>
@@ -363,6 +362,24 @@ export function PlansPage() {
           })}
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeletePlan)}
+        title={t("common.delete")}
+        description={
+          confirmDeletePlan
+            ? t("plans.deleteConfirm", { title: confirmDeletePlan.title })
+            : ""
+        }
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDeletePlan(null)}
+        onConfirm={() => {
+          if (!confirmDeletePlan) return;
+          deleteMutation.mutate(confirmDeletePlan.id, {
+            onSettled: () => setConfirmDeletePlan(null),
+          });
+        }}
+      />
     </div>
   );
 }

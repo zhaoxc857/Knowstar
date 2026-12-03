@@ -1,7 +1,8 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import { ReviewPanel } from "@/features/review/ReviewPanel";
 import type { KnowledgeGraph, Material, ReviewCardView } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
@@ -82,9 +83,13 @@ const GRAPH: KnowledgeGraph = {
 };
 
 describe("ReviewPanel & KnowledgeGraphView", () => {
-  afterEach(() => {
+  afterEach(async () => {
     clearMocks();
     vi.restoreAllMocks();
+    document.documentElement.classList.remove("dark");
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
   });
 
   it("reviews FSRS flashcards, exports Anki, renders mastery knowledge graph, exports mindmap, and views cram sheet", async () => {
@@ -206,5 +211,49 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
     fireEvent.click(screen.getByTestId("review-subtab-cram"));
     await screen.findByTestId("review-cram-section");
     await waitFor(() => expect(cmds).toContain("artifact_get"));
+  });
+
+  it("localizes FSRS intervals and supports dark-mode SVG palette and cross-course planId", async () => {
+    const graphPayloads: unknown[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "review_due_cards") return [CARD_1];
+      if (cmd === "flashcards_list") return [];
+      if (cmd === "knowledge_graph_get") {
+        graphPayloads.push(args);
+        return GRAPH;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ReviewPanel
+        scopeKind="plan"
+        scopeId="plan-cross"
+        planId="plan-cross"
+        courseId={null}
+        materials={MATERIALS}
+      />,
+    );
+
+    await screen.findByTestId("review-card-rc1");
+    fireEvent.click(screen.getByTestId("review-show-answer-btn"));
+    expect(await screen.findByTestId("review-rate-1")).toHaveTextContent("14 分钟");
+    expect(screen.getByTestId("review-rate-2")).toHaveTextContent("12 小时");
+    expect(screen.getByTestId("review-rate-3")).toHaveTextContent("3 天");
+
+    fireEvent.click(screen.getByTestId("review-subtab-graph"));
+    const node = await screen.findByTestId("kg-node-kp2");
+    expect(graphPayloads[0]).toEqual({ planId: "plan-cross" });
+
+    const rectLight = node.querySelector("rect");
+    expect(rectLight).toHaveAttribute("fill", "#fef2f2");
+
+    await act(async () => {
+      document.documentElement.classList.add("dark");
+    });
+    await waitFor(() => {
+      expect(node.querySelector("rect")).not.toHaveAttribute("fill", "#fef2f2");
+      expect(node.querySelector("text")).not.toHaveAttribute("fill", "#0f172a");
+    });
   });
 });

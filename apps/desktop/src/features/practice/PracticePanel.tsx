@@ -221,6 +221,7 @@ export function PracticePanel({
           <QuestionBank
             questions={questions}
             isLoading={questionsQuery.isLoading}
+            questionsError={questionsQuery.error}
             kpById={kpById}
             knowledgePoints={knowledgePoints}
             difficultyFilter={difficultyFilter}

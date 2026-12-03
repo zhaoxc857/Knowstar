@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -19,11 +19,45 @@ import { useErrorText } from "@/lib/errors";
 import {
   api,
   type ArtifactSummary,
-  type ExportArtifactRequest,
   type ExportFormat,
   type ExportResult,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+
+export interface ExportDialogTestIds {
+  backdrop?: string;
+  modal?: string;
+  formatPrefix?: string;
+  toolsStatus?: string;
+  recheckTools?: string;
+  toolsError?: string;
+  includeCitations?: string;
+  outputPath?: string;
+  browseBtn?: string;
+  toolMissingBanner?: string;
+  fontsWarning?: string;
+  error?: string;
+  success?: string;
+  cancelBtn?: string;
+  submitBtn?: string;
+}
+
+export interface ExportDialogProps {
+  isOpen: boolean;
+  onClose: () => void;
+  title: string;
+  subtitle: string;
+  defaultFileNameBase: string;
+  submitLabel?: string;
+  disabledSubmit?: boolean;
+  sessionKey?: string;
+  testIds?: ExportDialogTestIds;
+  onExport: (params: {
+    format: ExportFormat;
+    outputPath: string;
+    includeCitations: boolean;
+  }) => Promise<ExportResult>;
+}
 
 export interface ExportModalProps {
   isOpen: boolean;
@@ -72,33 +106,87 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function ExportModal({ isOpen, onClose, artifacts }: ExportModalProps) {
+export function ExportDialog({
+  isOpen,
+  onClose,
+  sessionKey,
+  ...rest
+}: ExportDialogProps) {
   if (!isOpen) return null;
-  const sessionKey = artifacts.map((a) => a.id).join(",");
+  return <ExportDialogInner key={sessionKey ?? "default"} onClose={onClose} {...rest} />;
+}
+
+export function ExportModal({ isOpen, onClose, artifacts }: ExportModalProps) {
+  const { t } = useTranslation();
+  const baseName =
+    artifacts.length === 1
+      ? sanitizeFilename(artifacts[0].title)
+      : sanitizeFilename(t("export.bundleDefaultName"));
+  const subtitle =
+    artifacts.length === 1
+      ? artifacts[0].title
+      : t("export.selectedCount", { count: artifacts.length });
+
   return (
-    <ExportModalInner
-      key={sessionKey}
+    <ExportDialog
+      isOpen={isOpen}
       onClose={onClose}
-      artifacts={artifacts}
+      sessionKey={artifacts.map((a) => a.id).join(",")}
+      title={t("export.title")}
+      subtitle={subtitle}
+      defaultFileNameBase={baseName}
+      disabledSubmit={artifacts.length === 0}
+      onExport={({ format, outputPath, includeCitations }) =>
+        api.exportArtifact({
+          format,
+          artifactIds: artifacts.map((a) => a.id),
+          outputPath,
+          includeCitations,
+        })
+      }
     />
   );
 }
 
-function ExportModalInner({
+function ExportDialogInner({
   onClose,
-  artifacts,
-}: {
-  onClose: () => void;
-  artifacts: ArtifactSummary[];
-}) {
+  title,
+  subtitle,
+  defaultFileNameBase,
+  submitLabel,
+  disabledSubmit = false,
+  testIds,
+  onExport,
+}: Omit<ExportDialogProps, "isOpen" | "sessionKey">) {
   const { t } = useTranslation();
   const errorText = useErrorText();
+  const titleId = useId();
+  const pathInputId = useId();
+  const citationsInputId = useId();
 
   const [format, setFormat] = useState<ExportFormat>("markdown");
   const [includeCitations, setIncludeCitations] = useState(true);
   const [outputPath, setOutputPath] = useState("");
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const ids = {
+    backdrop: testIds?.backdrop ?? "export-modal-backdrop",
+    modal: testIds?.modal ?? "export-modal",
+    formatPrefix: testIds?.formatPrefix ?? "export-format",
+    toolsStatus: testIds?.toolsStatus ?? "export-tools-status",
+    recheckTools: testIds?.recheckTools ?? "export-recheck-tools",
+    toolsError: testIds?.toolsError ?? "export-tools-error",
+    includeCitations: testIds?.includeCitations ?? "export-include-citations",
+    outputPath: testIds?.outputPath ?? "export-output-path",
+    browseBtn: testIds?.browseBtn ?? "export-browse-btn",
+    toolMissingBanner: testIds?.toolMissingBanner ?? "export-tool-missing-banner",
+    fontsWarning: testIds?.fontsWarning ?? "export-fonts-warning",
+    error: testIds?.error ?? "export-error",
+    success: testIds?.success ?? "export-success",
+    cancelBtn: testIds?.cancelBtn ?? "export-cancel-btn",
+    submitBtn: testIds?.submitBtn ?? "export-submit-btn",
+  };
 
   const toolsQuery = useQuery({
     queryKey: ["exportTools"],
@@ -107,7 +195,11 @@ function ExportModalInner({
   });
 
   const exportMutation = useMutation({
-    mutationFn: (req: ExportArtifactRequest) => api.exportArtifact(req),
+    mutationFn: (params: {
+      format: ExportFormat;
+      outputPath: string;
+      includeCitations: boolean;
+    }) => onExport(params),
     onMutate: () => {
       setErrorMsg(null);
       setExportResult(null);
@@ -127,10 +219,7 @@ function ExportModalInner({
   }, [exportMutation.isPending, onClose]);
 
   const ext = FORMAT_EXTENSIONS[format];
-  const baseName =
-    artifacts.length === 1
-      ? sanitizeFilename(artifacts[0].title)
-      : sanitizeFilename(t("export.bundleDefaultName"));
+  const baseName = sanitizeFilename(defaultFileNameBase);
   const defaultFileName = `${baseName}.${ext}`;
 
   const getDialogFilter = (fmt: ExportFormat) => {
@@ -187,7 +276,7 @@ function ExportModalInner({
   };
 
   const handleExport = async () => {
-    if (artifacts.length === 0 || exportMutation.isPending) return;
+    if (disabledSubmit || exportMutation.isPending) return;
     let targetPath = outputPath.trim();
     if (!targetPath) {
       try {
@@ -208,7 +297,6 @@ function ExportModalInner({
     await exportMutation
       .mutateAsync({
         format,
-        artifactIds: artifacts.map((a) => a.id),
         outputPath: targetPath,
         includeCitations,
       })
@@ -219,7 +307,7 @@ function ExportModalInner({
 
   return (
     <div
-      data-testid="export-modal-backdrop"
+      data-testid={ids.backdrop}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !exportMutation.isPending) {
@@ -230,19 +318,17 @@ function ExportModalInner({
       <div
         role="dialog"
         aria-modal="true"
-        aria-labelledby="export-modal-title"
-        data-testid="export-modal"
+        aria-labelledby={titleId}
+        data-testid={ids.modal}
         className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
-            <h2 id="export-modal-title" className="text-base font-semibold">
-              {t("export.title")}
+            <h2 id={titleId} className="text-base font-semibold">
+              {title}
             </h2>
             <p className="mt-0.5 truncate text-xs text-muted-foreground">
-              {artifacts.length === 1
-                ? artifacts[0].title
-                : t("export.selectedCount", { count: artifacts.length })}
+              {subtitle}
             </p>
           </div>
           <Button
@@ -268,7 +354,7 @@ function ExportModalInner({
                   <button
                     key={fmt}
                     type="button"
-                    data-testid={`export-format-${fmt}`}
+                    data-testid={`${ids.formatPrefix}-${fmt}`}
                     aria-pressed={selected}
                     disabled={exportMutation.isPending}
                     onClick={() => handleSelectFormat(fmt)}
@@ -295,7 +381,7 @@ function ExportModalInner({
           </div>
 
           <div
-            data-testid="export-tools-status"
+            data-testid={ids.toolsStatus}
             className="rounded-lg border border-border bg-muted/30 p-3 text-xs"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -316,7 +402,7 @@ function ExportModalInner({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  data-testid="export-recheck-tools"
+                  data-testid={ids.recheckTools}
                   disabled={toolsQuery.isFetching}
                   onClick={() => void toolsQuery.refetch()}
                   className="h-7 px-2 text-xs"
@@ -339,7 +425,7 @@ function ExportModalInner({
             ) : toolsQuery.isError ? (
               <p
                 role="alert"
-                data-testid="export-tools-error"
+                data-testid={ids.toolsError}
                 className="mt-2 flex items-center gap-1.5 text-destructive"
               >
                 <XCircle className="size-3.5 shrink-0" />
@@ -388,12 +474,12 @@ function ExportModalInner({
           </div>
 
           <label
-            htmlFor="export-include-citations"
+            htmlFor={citationsInputId}
             className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border p-3"
           >
             <input
-              id="export-include-citations"
-              data-testid="export-include-citations"
+              id={citationsInputId}
+              data-testid={ids.includeCitations}
               type="checkbox"
               checked={includeCitations}
               disabled={exportMutation.isPending}
@@ -411,13 +497,11 @@ function ExportModalInner({
           </label>
 
           <div className="space-y-1.5">
-            <Label htmlFor="export-output-path">
-              {t("export.outputPathLabel")}
-            </Label>
+            <Label htmlFor={pathInputId}>{t("export.outputPathLabel")}</Label>
             <div className="flex gap-2">
               <Input
-                id="export-output-path"
-                data-testid="export-output-path"
+                id={pathInputId}
+                data-testid={ids.outputPath}
                 value={outputPath}
                 disabled={exportMutation.isPending}
                 onChange={(e) => setOutputPath(e.target.value)}
@@ -426,7 +510,7 @@ function ExportModalInner({
               <Button
                 type="button"
                 variant="outline"
-                data-testid="export-browse-btn"
+                data-testid={ids.browseBtn}
                 disabled={exportMutation.isPending}
                 onClick={() => void handleBrowse()}
               >
@@ -438,7 +522,7 @@ function ExportModalInner({
 
           {toolsMissingForSelectedFormat && (
             <div
-              data-testid="export-tool-missing-banner"
+              data-testid={ids.toolMissingBanner}
               className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
               <XCircle className="mt-0.5 size-4 shrink-0" />
@@ -448,7 +532,7 @@ function ExportModalInner({
 
           {cjkFontWarning && (
             <div
-              data-testid="export-fonts-warning"
+              data-testid={ids.fontsWarning}
               className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"
             >
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -459,7 +543,7 @@ function ExportModalInner({
           {errorMsg && (
             <div
               role="alert"
-              data-testid="export-error"
+              data-testid={ids.error}
               className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
               {errorMsg}
@@ -469,7 +553,7 @@ function ExportModalInner({
           {exportResult && (
             <div
               role="status"
-              data-testid="export-success"
+              data-testid={ids.success}
               className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
             >
               <div className="flex items-center gap-1.5 font-medium">
@@ -492,7 +576,7 @@ function ExportModalInner({
           <Button
             type="button"
             variant="outline"
-            data-testid="export-cancel-btn"
+            data-testid={ids.cancelBtn}
             disabled={exportMutation.isPending}
             onClick={onClose}
           >
@@ -500,9 +584,9 @@ function ExportModalInner({
           </Button>
           <Button
             type="button"
-            data-testid="export-submit-btn"
+            data-testid={ids.submitBtn}
             disabled={
-              artifacts.length === 0 ||
+              disabledSubmit ||
               exportMutation.isPending ||
               toolsMissingForSelectedFormat
             }
@@ -511,7 +595,7 @@ function ExportModalInner({
             <Download className="size-4" />
             {exportMutation.isPending
               ? t("export.exporting")
-              : t("export.submit")}
+              : (submitLabel ?? t("export.submit"))}
           </Button>
         </div>
       </div>

@@ -197,7 +197,9 @@ export function PdfViewer({
               aria-label={t("reader.pageInputLabel")}
               className="h-8 w-16 text-center text-xs"
             />
-            <span className="text-xs text-muted-foreground">/ {effectiveTotal}</span>
+            <span className="text-xs text-muted-foreground">
+              {t("reader.totalPagesSlash", { total: effectiveTotal })}
+            </span>
           </form>
           <Button
             type="button"

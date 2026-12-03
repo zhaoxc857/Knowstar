@@ -244,8 +244,8 @@ export function KnowledgePointsPanel({
                                 className="block w-full rounded-md border border-border bg-muted/30 p-2 text-left text-xs transition-colors hover:border-primary/50 hover:bg-accent/50"
                               >
                                 <div className="font-medium text-primary">
-                                  {chunk.materialTitle} · {chunk.sectionTitle} · p.
-                                  {chunk.pageStart}
+                                  {chunk.materialTitle} · {chunk.sectionTitle} ·{" "}
+                                  {t("doc.citation.page", { page: chunk.pageStart })}
                                 </div>
                                 <div className="mt-0.5 line-clamp-2 text-muted-foreground">
                                   {chunk.snippet}

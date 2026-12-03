@@ -1,21 +1,20 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   Camera,
-  CheckCircle2,
   Download,
   Eye,
   FolderOpen,
   Play,
   Sparkles,
   Wand2,
-  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { DocRenderer } from "@/components/DocRenderer";
+import { ExportDialog } from "@/components/ExportModal";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -23,8 +22,6 @@ import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
-  type ExportFormat,
-  type ExportResult,
   type KnowledgePointView,
   type Material,
   type MistakeErrorType,
@@ -32,7 +29,6 @@ import {
   type MistakeView,
   type QuestionSource,
 } from "@/lib/ipc";
-import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
 export interface MistakesPanelProps {
@@ -53,14 +49,6 @@ const MISTAKE_ERROR_TYPES: readonly MistakeErrorType[] = [
   "method_unknown",
   "knowledge_gap",
 ] as const;
-
-const EXPORT_FORMATS: readonly ExportFormat[] = ["markdown", "markdown_zip", "docx", "pdf"] as const;
-const EXPORT_EXT: Record<ExportFormat, string> = {
-  markdown: "md",
-  markdown_zip: "zip",
-  docx: "docx",
-  pdf: "pdf",
-};
 
 function statusBadgeClass(status: MistakeStatus): string {
   switch (status) {
@@ -119,10 +107,6 @@ export function MistakesPanel({
 
   // Export modal state
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportFormat, setExportFormat] = useState<ExportFormat>("markdown");
-  const [exportPath, setExportPath] = useState("mistakes-notebook.md");
-  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
-  const [exportError, setExportError] = useState<string | null>(null);
 
   const mistakesQuery = useQuery({
     queryKey: [
@@ -152,12 +136,6 @@ export function MistakesPanel({
         materialId: materialId ?? null,
       })) ?? [],
     enabled: Boolean(effectiveCourseId || materialId),
-  });
-
-  const toolsQuery = useQuery({
-    queryKey: ["exportToolsStatus"],
-    queryFn: api.exportCheckTools,
-    enabled: exportOpen,
   });
 
   const photoMutation = useMutation({
@@ -260,28 +238,6 @@ export function MistakesPanel({
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const exportMutation = useMutation({
-    mutationFn: () =>
-      api.mistakeExport({
-        courseId: planId ? null : effectiveCourseId,
-        planId: planId ?? null,
-        status: statusFilter || null,
-        errorType: errorTypeFilter || null,
-        format: exportFormat,
-        outputPath: exportPath.trim(),
-        includeCitations: true,
-        title: null,
-      }),
-    onMutate: () => {
-      setExportError(null);
-      setExportResult(null);
-    },
-    onSuccess: (res) => {
-      setExportResult(res);
-    },
-    onError: (err) => setExportError(errorText(err)),
-  });
-
   const handleBrowsePhoto = async () => {
     setPhotoError(null);
     const selected = await open({
@@ -315,24 +271,8 @@ export function MistakesPanel({
     }
   };
 
-  const handlePickExportPath = async () => {
-    const ext = EXPORT_EXT[exportFormat];
-    const picked = await save({
-      defaultPath: exportPath || `mistakes-notebook.${ext}`,
-      filters: [{ name: exportFormat.toUpperCase(), extensions: [ext] }],
-    });
-    if (typeof picked === "string" && picked) {
-      setExportPath(picked);
-    }
-  };
-
   const mistakes = useMemo(() => mistakesQuery.data ?? [], [mistakesQuery.data]);
   const knowledgePoints: KnowledgePointView[] = useMemo(() => kpQuery.data ?? [], [kpQuery.data]);
-
-  const tools = toolsQuery.data;
-  const formatUnavailable =
-    (exportFormat === "docx" && tools && !tools.pandocAvailable) ||
-    (exportFormat === "pdf" && tools && (!tools.pandocAvailable || !tools.typstAvailable));
 
   return (
     <div className="space-y-6" data-testid="mistakes-panel">
@@ -361,11 +301,7 @@ export function MistakesPanel({
             size="sm"
             data-testid="mistakes-export-btn"
             disabled={mistakes.length === 0}
-            onClick={() => {
-              setExportError(null);
-              setExportResult(null);
-              setExportOpen(true);
-            }}
+            onClick={() => setExportOpen(true)}
           >
             <Download className="size-4" />
             {t("mistakes.export.action")}
@@ -735,116 +671,45 @@ export function MistakesPanel({
         </div>
       )}
 
-      {/* Export Mistake Notebook Modal */}
-      {exportOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-          data-testid="mistake-export-modal"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setExportOpen(false);
-          }}
-        >
-          <div className="w-full max-w-md rounded-xl border border-border bg-background p-5 shadow-2xl space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold">{t("mistakes.export.title")}</h3>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                aria-label={t("common.close")}
-                onClick={() => setExportOpen(false)}
-              >
-                <X className="size-4" />
-              </Button>
-            </div>
-            <p className="text-xs text-muted-foreground">{t("mistakes.export.desc")}</p>
-
-            <div className="grid grid-cols-2 gap-2">
-              {EXPORT_FORMATS.map((fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  onClick={() => {
-                    setExportFormat(fmt);
-                    setExportPath((prev) =>
-                      prev.replace(/\.(md|zip|docx|pdf)$/i, `.${EXPORT_EXT[fmt]}`),
-                    );
-                  }}
-                  className={cn(
-                    "rounded-lg border px-3 py-2 text-left text-xs font-medium transition-colors",
-                    exportFormat === fmt
-                      ? "border-primary bg-primary/10 text-foreground"
-                      : "border-border hover:bg-accent/50",
-                  )}
-                >
-                  {fmt.toUpperCase()}
-                </button>
-              ))}
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="mistake-export-path">{t("export.outputPath")}</Label>
-              <div className="flex gap-2">
-                <Input
-                  id="mistake-export-path"
-                  data-testid="mistake-export-path-input"
-                  value={exportPath}
-                  onChange={(e) => setExportPath(e.target.value)}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handlePickExportPath()}
-                >
-                  <FolderOpen className="size-4" />
-                </Button>
-              </div>
-            </div>
-
-            {formatUnavailable && (
-              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300">
-                {t("errors.export_tool_missing")}
-              </div>
-            )}
-
-            {exportError && (
-              <div
-                role="alert"
-                className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
-              >
-                {exportError}
-              </div>
-            )}
-
-            {exportResult && (
-              <div
-                data-testid="mistake-export-success"
-                className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
-              >
-                <CheckCircle2 className="size-4 shrink-0" />
-                <span className="truncate">{exportResult.outputPath}</span>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2">
-              <Button type="button" variant="ghost" size="sm" onClick={() => setExportOpen(false)}>
-                {t("common.close")}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                data-testid="mistake-export-submit-btn"
-                disabled={!exportPath.trim() || exportMutation.isPending || Boolean(formatUnavailable)}
-                onClick={() => exportMutation.mutate()}
-              >
-                <Download className="size-4" />
-                {exportMutation.isPending ? t("export.exporting") : t("mistakes.export.submit")}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ExportDialog
+        isOpen={exportOpen}
+        onClose={() => setExportOpen(false)}
+        sessionKey={`mistakes:${scopeKind}:${scopeId}:${statusFilter}:${errorTypeFilter}`}
+        title={t("mistakes.export.title")}
+        subtitle={t("mistakes.export.desc")}
+        defaultFileNameBase="mistakes-notebook"
+        submitLabel={t("mistakes.export.submit")}
+        disabledSubmit={mistakes.length === 0}
+        testIds={{
+          backdrop: "mistake-export-modal-backdrop",
+          modal: "mistake-export-modal",
+          formatPrefix: "mistake-export-format",
+          toolsStatus: "mistake-export-tools-status",
+          recheckTools: "mistake-export-recheck-tools",
+          toolsError: "mistake-export-tools-error",
+          includeCitations: "mistake-export-include-citations",
+          outputPath: "mistake-export-path-input",
+          browseBtn: "mistake-export-browse-btn",
+          toolMissingBanner: "mistake-export-tool-missing-banner",
+          fontsWarning: "mistake-export-fonts-warning",
+          error: "mistake-export-error",
+          success: "mistake-export-success",
+          cancelBtn: "mistake-export-cancel-btn",
+          submitBtn: "mistake-export-submit-btn",
+        }}
+        onExport={({ format, outputPath, includeCitations }) =>
+          api.mistakeExport({
+            courseId: planId ? null : effectiveCourseId,
+            planId: planId ?? null,
+            status: statusFilter || null,
+            errorType: errorTypeFilter || null,
+            format,
+            outputPath,
+            includeCitations,
+            title: null,
+          })
+        }
+      />
     </div>
   );
 }

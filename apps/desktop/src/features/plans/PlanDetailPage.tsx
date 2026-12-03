@@ -126,7 +126,7 @@ export function PlanDetailPage() {
             data-testid={`plan-tab-${key}`}
             onClick={() => setSearchParams({ tab: key }, { replace: true })}
             className={cn(
-              "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
+              "-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm transition-colors",
               activeTab === key
                 ? "border-primary font-medium text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground",

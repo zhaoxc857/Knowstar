@@ -14,13 +14,15 @@ import {
 import { Input, Label, Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
+import { useErrorText } from "@/lib/errors";
 import { api, type Theme } from "@/lib/ipc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
 export function GeneralSettings() {
   const { t } = useTranslation();
-  const { settings, update } = useSettings();
+  const errorText = useErrorText();
+  const { settings, error, update } = useSettings();
   const [pandocDraft, setPandocDraft] = useState<string | null>(null);
   const [typstDraft, setTypstDraft] = useState<string | null>(null);
 
@@ -29,6 +31,17 @@ export function GeneralSettings() {
     queryFn: api.exportCheckTools,
     staleTime: 30_000,
   });
+
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+      >
+        {errorText(error)}
+      </div>
+    );
+  }
 
   if (!settings) return null;
 

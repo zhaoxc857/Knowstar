@@ -1,15 +1,20 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import type { AppSettings, ExportToolsStatus } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
+import { AboutSettings } from "./AboutSettings";
 import { GeneralSettings } from "./GeneralSettings";
 
 describe("GeneralSettings", () => {
-  afterEach(() => {
+  afterEach(async () => {
     clearMocks();
     vi.clearAllMocks();
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
   });
 
   it("persists pandocPath and typstPath overrides and re-checks export tools", async () => {
@@ -81,5 +86,22 @@ describe("GeneralSettings", () => {
 
     fireEvent.click(screen.getByTestId("settings-pandoc-clear"));
     await waitFor(() => expect(settings.pandocPath).toBeNull());
+  });
+
+  it("localizes AboutSettings license and copyright strings in zh-CN and en-US", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "app_info") return { version: "0.1.0", dataDir: "C:\\knowstar-data" };
+      return undefined;
+    });
+
+    renderWithProviders(<AboutSettings />);
+    expect(await screen.findByText("开源许可：AGPL-3.0")).toBeInTheDocument();
+    expect(screen.getByText("© KnowStar 贡献者")).toBeInTheDocument();
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    expect(screen.getByText("License: AGPL-3.0")).toBeInTheDocument();
+    expect(screen.getByText("© KnowStar contributors")).toBeInTheDocument();
   });
 });

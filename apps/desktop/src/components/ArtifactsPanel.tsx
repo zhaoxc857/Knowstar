@@ -4,6 +4,7 @@ import { Download, ExternalLink, FileCode2, Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { ExportModal } from "@/components/ExportModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
@@ -27,6 +28,7 @@ export function ArtifactsPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [exportTargets, setExportTargets] = useState<ArtifactSummary[] | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<ArtifactSummary | null>(null);
 
   const artifactsQuery = useQuery({
     queryKey: [
@@ -199,15 +201,7 @@ export function ArtifactsPanel({
                       size="icon"
                       aria-label={t("common.delete")}
                       disabled={deleteMutation.isPending}
-                      onClick={() => {
-                        if (
-                          window.confirm(
-                            t("artifacts.deleteConfirm", { title: art.title }),
-                          )
-                        ) {
-                          deleteMutation.mutate(art.id);
-                        }
-                      }}
+                      onClick={() => setConfirmDelete(art)}
                     >
                       <Trash2 className="size-4 text-destructive" />
                     </Button>
@@ -223,6 +217,24 @@ export function ArtifactsPanel({
         isOpen={Boolean(exportTargets && exportTargets.length > 0)}
         onClose={() => setExportTargets(null)}
         artifacts={exportTargets ?? []}
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDelete)}
+        title={t("common.delete")}
+        description={
+          confirmDelete
+            ? t("artifacts.deleteConfirm", { title: confirmDelete.title })
+            : ""
+        }
+        isPending={deleteMutation.isPending}
+        onCancel={() => setConfirmDelete(null)}
+        onConfirm={() => {
+          if (!confirmDelete) return;
+          deleteMutation.mutate(confirmDelete.id, {
+            onSettled: () => setConfirmDelete(null),
+          });
+        }}
       />
     </div>
   );

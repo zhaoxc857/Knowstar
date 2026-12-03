@@ -11,6 +11,7 @@
   },
   "common": {
     "save": "保存",
+    "confirm": "确认",
     "cancel": "取消",
     "delete": "删除",
     "edit": "编辑",
@@ -241,6 +242,7 @@
       "ocr_skipped_generic": "部分页面已跳过 OCR 识别"
     },
     "notFound": "找不到该资料",
+    "totalPagesSlash": "/ {{total}} 页",
     "activeCitation": "已跳转到引用位置（第 {{start}}–{{end}} 页）：{{title}}",
     "citationMissing": "该引用对应的原文片段已不存在或资料已删除。",
     "citationHighlight": "引用片段"
@@ -321,6 +323,7 @@
         "vision": "课件图片、公式、拍照错题识别（可选）"
       },
       "selectModel": "选择模型",
+      "modelId": "模型 ID",
       "testOk": "连接成功：{{latency}} ms，{{count}} 个模型",
       "deleteConfirm": "确定删除服务商“{{name}}”及其 API Key？"
     },
@@ -330,7 +333,8 @@
       "sidecar": "解析引擎（sidecar）",
       "sidecarCheck": "检测",
       "sidecarOk": "运行正常：v{{version}}（Python {{python}}）",
-      "license": "开源许可：AGPL-3.0"
+      "license": "开源许可：AGPL-3.0",
+      "copyright": "© KnowStar 贡献者"
     }
   },
   "errors": {
@@ -570,6 +574,7 @@
       "generateReport": "生成前置补救报告",
       "remediating": "正在启动…",
       "remediate": "专项补救",
+      "remediatePrompt": "请针对前置知识点“{{title}}”进行专项补救讲解，并给出对应基础例题。",
       "empty": "暂无知识点或前置关系数据，请先在“AI 生成”标签页抽取知识点。",
       "accuracy": "{{pct}}%（{{count}} 次作答）",
       "noAttempts": "未作答",
@@ -697,6 +702,8 @@
       "prev": "上一题",
       "next": "下一题",
       "answerLabel": "作答区",
+      "tfTrue": "正确",
+      "tfFalse": "错误",
       "answerPlaceholder": "请输入你的答案（支持 KaTeX 公式 $...$）…",
       "mathPreviewToggle": "切换公式预览",
       "submit": "提交作答",
@@ -824,6 +831,9 @@
         "relearning": "重学中"
       },
       "stats": "复习 {{reps}} 次 · 遗忘 {{lapses}} 次",
+      "intervalMinutes": "{{count}} 分钟",
+      "intervalHours": "{{count}} 小时",
+      "intervalDays": "{{count}} 天",
       "ratings": {
         "1": "重来",
         "2": "困难",

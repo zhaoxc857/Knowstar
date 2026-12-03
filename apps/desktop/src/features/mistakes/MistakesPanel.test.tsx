@@ -1,7 +1,8 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
 import type { Material, MistakeView, TaskView } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
@@ -47,29 +48,43 @@ const BASE_MISTAKE: MistakeView = {
   updatedAt: 1000,
 };
 
+function makeTask(id = "task_m3b"): TaskView {
+  return {
+    id,
+    kind: "skill",
+    skillId: "ks.mistakes.variant",
+    scopeKind: "mistake",
+    scopeId: "mis1",
+    title: "Variant task",
+    status: "running",
+    progressPct: 10,
+    completedSteps: 0,
+    totalSteps: 3,
+    actualPromptTokens: 0,
+    actualCompletionTokens: 0,
+    actualCostCny: 0,
+    errorCode: null,
+    errorMessage: null,
+    artifactId: null,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
 describe("MistakesPanel", () => {
-  afterEach(() => {
+  afterEach(async () => {
     clearMocks();
     vi.restoreAllMocks();
+    await i18n.changeLanguage("zh-CN");
   });
 
-  it("filters mistakes, updates notes & status, creates from photo/OCR, triggers AI actions, and exports notebook", async () => {
+  it("updates notes & status and jumps to practice variant", async () => {
     let mistakes: MistakeView[] = [BASE_MISTAKE];
     const recordedCmds: Array<{ cmd: string; args: unknown }> = [];
 
-    vi.mocked(open).mockResolvedValue("C:\\tmp\\photo_mistake.png");
-    vi.mocked(save).mockResolvedValue("C:\\tmp\\mistakes.md");
-
     mockIPC((cmd, args) => {
       recordedCmds.push({ cmd, args });
-      if (cmd === "mistakes_list") {
-        const p = (args ?? {}) as { status?: string | null; errorType?: string | null };
-        return mistakes.filter(
-          (m) =>
-            (!p.status || m.status === p.status) &&
-            (!p.errorType || m.errorType === p.errorType),
-        );
-      }
+      if (cmd === "mistakes_list") return [...mistakes];
       if (cmd === "knowledge_points_list") {
         return [{ id: "kp1", title: "Chain Rule", summary: "d/dx f(g(x))" }];
       }
@@ -85,6 +100,55 @@ describe("MistakesPanel", () => {
             : m,
         );
         return mistakes.find((m) => m.id === req.mistakeId);
+      }
+      return undefined;
+    });
+
+    const onOpenPractice = vi.fn();
+    renderWithProviders(
+      <MistakesPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+        onOpenPractice={onOpenPractice}
+      />,
+    );
+
+    await screen.findByTestId("mistake-card-mis1");
+
+    fireEvent.change(screen.getByTestId("mistake-notes-input-mis1"), {
+      target: { value: "Review chain rule daily" },
+    });
+    fireEvent.click(screen.getByTestId("mistake-notes-save-mis1"));
+    await waitFor(() =>
+      expect(recordedCmds.some((c) => c.cmd === "mistake_update_status")).toBe(true),
+    );
+
+    fireEvent.change(screen.getByTestId("mistake-status-select-mis1"), {
+      target: { value: "resolved" },
+    });
+    await waitFor(() =>
+      expect(
+        recordedCmds.filter((c) => c.cmd === "mistake_update_status").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+
+    fireEvent.click(screen.getByTestId("mistake-practice-variant-vq1"));
+    expect(onOpenPractice).toHaveBeenCalledWith({ source: "variant", questionId: "vq1" });
+  });
+
+  it("creates mistake from photo/OCR and triggers AI classify and variant actions", async () => {
+    let mistakes: MistakeView[] = [BASE_MISTAKE];
+    const recordedCmds: Array<{ cmd: string; args: unknown }> = [];
+
+    vi.mocked(open).mockResolvedValue("C:\\tmp\\photo_mistake.png");
+
+    mockIPC((cmd, args) => {
+      recordedCmds.push({ cmd, args });
+      if (cmd === "mistakes_list") return [...mistakes];
+      if (cmd === "knowledge_points_list") {
+        return [{ id: "kp1", title: "Chain Rule", summary: "d/dx f(g(x))" }];
       }
       if (cmd === "mistake_create_from_image") {
         const created: MistakeView = {
@@ -103,55 +167,11 @@ describe("MistakesPanel", () => {
           warnings: ["vision_skipped_ocr_only"],
         };
       }
-      if (cmd === "mistake_classify" || cmd === "mistake_generate_variants" || cmd === "task_start_skill") {
-        const t: TaskView = {
-          id: "task_m3b",
-          kind: "skill",
-          skillId: "ks.mistakes.variant",
-          scopeKind: "mistake",
-          scopeId: "mis1",
-          title: "Variant task",
-          status: "running",
-          progressPct: 10,
-          completedSteps: 0,
-          totalSteps: 3,
-          actualPromptTokens: 0,
-          actualCompletionTokens: 0,
-          actualCostCny: 0,
-          errorCode: null,
-          errorMessage: null,
-          artifactId: null,
-          createdAt: 1000,
-          updatedAt: 1000,
-        };
-        return t;
-      }
-      if (cmd === "export_check_tools") {
-        return {
-          pandocAvailable: true,
-          pandocPath: "pandoc",
-          pandocVersion: "3.1",
-          typstAvailable: true,
-          typstPath: "typst",
-          typstVersion: "0.15",
-          fontsAvailable: true,
-          cjkFonts: [],
-        };
-      }
-      if (cmd === "mistake_export") {
-        return {
-          outputPath: "C:\\tmp\\mistakes.md",
-          format: "markdown",
-          bytesWritten: 256,
-          artifactCount: 1,
-          missingCitations: 0,
-          warnings: [],
-        };
+      if (cmd === "mistake_classify" || cmd === "mistake_generate_variants") {
+        return makeTask();
       }
       return undefined;
     });
-
-    const onOpenPractice = vi.fn();
 
     renderWithProviders(
       <MistakesPanel
@@ -159,35 +179,11 @@ describe("MistakesPanel", () => {
         scopeId="c1"
         courseId="c1"
         materials={MATERIALS}
-        onOpenPractice={onOpenPractice}
       />,
     );
 
     await screen.findByTestId("mistake-card-mis1");
 
-    // Save notes & update status
-    fireEvent.change(screen.getByTestId("mistake-notes-input-mis1"), {
-      target: { value: "Review chain rule daily" },
-    });
-    fireEvent.click(screen.getByTestId("mistake-notes-save-mis1"));
-    await waitFor(() =>
-      expect(recordedCmds.some((c) => c.cmd === "mistake_update_status")).toBe(true),
-    );
-
-    fireEvent.change(screen.getByTestId("mistake-status-select-mis1"), {
-      target: { value: "resolved" },
-    });
-    await waitFor(() =>
-      expect(
-        recordedCmds.filter((c) => c.cmd === "mistake_update_status").length,
-      ).toBeGreaterThanOrEqual(2),
-    );
-
-    // Practice variant jump
-    fireEvent.click(screen.getByTestId("mistake-practice-variant-vq1"));
-    expect(onOpenPractice).toHaveBeenCalledWith({ source: "variant", questionId: "vq1" });
-
-    // Photo / OCR capture
     fireEvent.click(screen.getByTestId("mistake-photo-browse-btn"));
     await waitFor(() =>
       expect((screen.getByTestId("mistake-photo-path-input") as HTMLInputElement).value).toBe(
@@ -197,29 +193,98 @@ describe("MistakesPanel", () => {
     fireEvent.click(screen.getByTestId("mistake-photo-submit-btn"));
     await screen.findByTestId("mistake-card-mis_photo");
 
-    // Generate variants & classify
     fireEvent.click(screen.getByTestId("mistake-classify-mis1"));
     fireEvent.click(screen.getByTestId("mistake-variant-mis1"));
     await waitFor(() => {
       expect(recordedCmds.some((c) => c.cmd === "mistake_classify")).toBe(true);
       expect(recordedCmds.some((c) => c.cmd === "mistake_generate_variants")).toBe(true);
     });
+  });
 
-    // Export Mistake Notebook honoring active errorTypeFilter
+  it("exports notebook via unified ExportDialog honoring filters, includeCitations toggle, localized labels, and tool gating", async () => {
+    const recordedCmds: Array<{ cmd: string; args: unknown }> = [];
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\mistakes.md");
+
+    mockIPC((cmd, args) => {
+      recordedCmds.push({ cmd, args });
+      if (cmd === "mistakes_list") {
+        const p = (args ?? {}) as { status?: string | null; errorType?: string | null };
+        return [BASE_MISTAKE].filter(
+          (m) =>
+            (!p.status || m.status === p.status) &&
+            (!p.errorType || m.errorType === p.errorType),
+        );
+      }
+      if (cmd === "knowledge_points_list") return [];
+      if (cmd === "export_check_tools") {
+        return {
+          pandocAvailable: true,
+          pandocPath: "pandoc",
+          pandocVersion: "3.1",
+          typstAvailable: false,
+          typstPath: null,
+          typstVersion: null,
+          fontsAvailable: true,
+          cjkFonts: [],
+        };
+      }
+      if (cmd === "mistake_export") {
+        const { req } = args as { req: { outputPath: string; format: string } };
+        return {
+          outputPath: req.outputPath,
+          format: req.format,
+          bytesWritten: 256,
+          artifactCount: 1,
+          missingCitations: 0,
+          warnings: [],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <MistakesPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+      />,
+    );
+
+    await screen.findByTestId("mistake-card-mis1");
     fireEvent.change(screen.getByTestId("mistakes-filter-error-type"), {
       target: { value: "knowledge_gap" },
     });
     await screen.findByTestId("mistake-card-mis1");
+
     fireEvent.click(screen.getByTestId("mistakes-export-btn"));
-    await screen.findByTestId("mistake-export-modal");
+    const modal = await screen.findByTestId("mistake-export-modal");
+    expect(modal).toHaveAttribute("role", "dialog");
+    expect(within(modal).queryByText("export.outputPath")).toBeNull();
+    expect(within(modal).getByText("保存路径")).toBeInTheDocument();
+
+    // Verify tool gating when Typst is missing for PDF
+    fireEvent.click(screen.getByTestId("mistake-export-format-pdf"));
+    expect(screen.getByTestId("mistake-export-tool-missing-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("mistake-export-submit-btn")).toBeDisabled();
+
+    // Switch back to markdown and toggle includeCitations off
+    fireEvent.click(screen.getByTestId("mistake-export-format-markdown"));
+    fireEvent.click(screen.getByTestId("mistake-export-include-citations"));
     fireEvent.click(screen.getByTestId("mistake-export-submit-btn"));
     await screen.findByTestId("mistake-export-success");
 
     const exportCmd = recordedCmds.find((c) => c.cmd === "mistake_export");
     expect(exportCmd).toBeDefined();
-    expect((exportCmd?.args as { req?: { errorType?: string | null } })?.req?.errorType).toBe(
-      "knowledge_gap",
-    );
+    expect(
+      (exportCmd?.args as { req?: { errorType?: string | null; includeCitations?: boolean } })
+        ?.req,
+    ).toMatchObject({
+      errorType: "knowledge_gap",
+      includeCitations: false,
+      format: "markdown",
+      outputPath: "C:\\tmp\\mistakes.md",
+    });
   });
 
   it("localizes legacy raw mistake reasons (wrong_attempt / photo_ocr) into Chinese", async () => {

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Download, KeyRound, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
@@ -203,6 +204,7 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
   const { t } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const refresh = () => qc.invalidateQueries({ queryKey: PROVIDERS_KEY });
 
   const test = useMutation({ mutationFn: () => api.providerTest(provider.id) });
@@ -225,7 +227,7 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
 
   return (
     <Card>
-      <CardHeader className="flex-row items-start justify-between gap-4">
+      <CardHeader className="flex-row flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <CardTitle className="flex items-center gap-2">
             {provider.name}
@@ -248,7 +250,8 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
             size="icon"
             variant="ghost"
             title={t("common.delete")}
-            onClick={() => window.confirm(t("settings.models.deleteConfirm", { name: provider.name })) && remove.mutate()}
+            disabled={remove.isPending}
+            onClick={() => setConfirmDeleteOpen(true)}
           >
             <Trash2 />
           </Button>
@@ -271,47 +274,61 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
           {provider.models.length === 0 ? (
             <p className="text-sm text-muted-foreground">{t("settings.models.noModels")}</p>
           ) : (
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-xs text-muted-foreground">
-                  <th className="py-1 font-normal">ID</th>
-                  {CAP_KEYS.map((k) => (
-                    <th key={k} className="w-16 py-1 text-center font-normal">
-                      {t(`settings.models.caps.${k}`)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {provider.models.map((m) => {
-                  const ctxLabel = formatContextWindow(m.caps.contextWindow);
-                  return (
-                    <tr key={m.id} className="border-t border-border">
-                      <td className="py-1.5 font-mono text-xs">
-                        <span>{m.id}</span>
-                        {ctxLabel && (
-                          <Badge className="ml-2 font-sans text-[10px] text-muted-foreground">{ctxLabel}</Badge>
-                        )}
-                      </td>
-                      {CAP_KEYS.map((k) => (
-                        <td key={k} className="text-center">
-                          <input
-                            type="checkbox"
-                            aria-label={`${m.id} ${k}`}
-                            className="accent-primary"
-                            checked={m.caps[k]}
-                            onChange={(e) => setCaps.mutate({ model: m.id, caps: { ...m.caps, [k]: e.target.checked } })}
-                          />
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-xs text-muted-foreground">
+                    <th className="py-1 font-normal">{t("settings.models.modelId")}</th>
+                    {CAP_KEYS.map((k) => (
+                      <th key={k} className="w-16 py-1 text-center font-normal">
+                        {t(`settings.models.caps.${k}`)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {provider.models.map((m) => {
+                    const ctxLabel = formatContextWindow(m.caps.contextWindow);
+                    return (
+                      <tr key={m.id} className="border-t border-border">
+                        <td className="py-1.5 font-mono text-xs">
+                          <span>{m.id}</span>
+                          {ctxLabel && (
+                            <Badge className="ml-2 font-sans text-[10px] text-muted-foreground">{ctxLabel}</Badge>
+                          )}
                         </td>
-                      ))}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        {CAP_KEYS.map((k) => (
+                          <td key={k} className="text-center">
+                            <input
+                              type="checkbox"
+                              aria-label={`${m.id} ${k}`}
+                              className="accent-primary"
+                              checked={m.caps[k]}
+                              onChange={(e) => setCaps.mutate({ model: m.id, caps: { ...m.caps, [k]: e.target.checked } })}
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       </CardContent>
+      <ConfirmModal
+        isOpen={confirmDeleteOpen}
+        title={t("common.delete")}
+        description={t("settings.models.deleteConfirm", { name: provider.name })}
+        isPending={remove.isPending}
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={() =>
+          remove.mutate(undefined, {
+            onSettled: () => setConfirmDeleteOpen(false),
+          })
+        }
+      />
     </Card>
   );
 }

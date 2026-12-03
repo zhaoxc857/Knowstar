@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
+import { useDocumentDark } from "@/lib/useDocumentDark";
 import {
   api,
   type ExportMindmapResult,
@@ -24,7 +25,7 @@ export interface KnowledgeGraphViewProps {
   onPracticeKp?: (kpId: string) => void;
 }
 
-const TIER_COLORS: Record<
+const LIGHT_TIER_COLORS: Record<
   MasteryTier,
   { fill: string; stroke: string; badgeClass: string }
 > = {
@@ -42,6 +43,27 @@ const TIER_COLORS: Record<
     fill: "#ecfdf5",
     stroke: "#10b981",
     badgeClass: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+};
+
+const DARK_TIER_COLORS: Record<
+  MasteryTier,
+  { fill: string; stroke: string; badgeClass: string }
+> = {
+  weak: {
+    fill: "#3b151a",
+    stroke: "#f87171",
+    badgeClass: LIGHT_TIER_COLORS.weak.badgeClass,
+  },
+  learning: {
+    fill: "#3b2810",
+    stroke: "#fbbf24",
+    badgeClass: LIGHT_TIER_COLORS.learning.badgeClass,
+  },
+  mastered: {
+    fill: "#0f3328",
+    stroke: "#34d399",
+    badgeClass: LIGHT_TIER_COLORS.mastered.badgeClass,
   },
 };
 
@@ -64,8 +86,14 @@ export function KnowledgeGraphView({
   planId,
   onPracticeKp,
 }: KnowledgeGraphViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const errorText = useErrorText();
+  const isDark = useDocumentDark();
+  const tierColors = isDark ? DARK_TIER_COLORS : LIGHT_TIER_COLORS;
+  const edgeStroke = isDark ? "#64748b" : "#94a3b8";
+  const edgeHighlight = isDark ? "#818cf8" : "#4f46e5";
+  const textPrimary = isDark ? "#f1f5f9" : "#0f172a";
+  const textSecondary = isDark ? "#cbd5e1" : "#475569";
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
@@ -74,9 +102,21 @@ export function KnowledgeGraphView({
   const [exportError, setExportError] = useState<string | null>(null);
 
   const graphQuery = useQuery({
-    queryKey: ["knowledgeGraph", { courseId: courseId ?? null }],
-    queryFn: () => api.knowledgeGraphGet(courseId!),
-    enabled: Boolean(courseId),
+    queryKey: [
+      "knowledgeGraph",
+      {
+        courseId: courseId ?? null,
+        planId: planId ?? null,
+        materialId: materialId ?? null,
+      },
+    ],
+    queryFn: () =>
+      planId
+        ? api.knowledgeGraphGet({ planId })
+        : materialId
+          ? api.knowledgeGraphGet({ materialId })
+          : api.knowledgeGraphGet(courseId!),
+    enabled: Boolean(courseId || planId || materialId),
   });
 
   const mindmapMutation = useMutation({
@@ -89,13 +129,16 @@ export function KnowledgeGraphView({
       if (!selected || typeof selected !== "string") {
         return null;
       }
-      return api.exportMindmap({
-        courseId: courseId ?? null,
-        materialId: materialId ?? null,
-        planId: planId ?? null,
-        format: fmt,
-        outputPath: selected,
-      });
+      return api.exportMindmap(
+        {
+          courseId: courseId ?? null,
+          materialId: materialId ?? null,
+          planId: planId ?? null,
+          format: fmt,
+          outputPath: selected,
+        },
+        i18n.language,
+      );
     },
     onMutate: () => {
       setExportError(null);
@@ -251,13 +294,15 @@ export function KnowledgeGraphView({
       {exportResult && (
         <div
           data-testid="kg-mindmap-export-success"
-          className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+          className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
         >
-          <CheckCircle2 className="size-4 shrink-0" />
-          <span>
-            {t("review.graph.mindmapSuccess", { count: exportResult.nodeCount })} —{" "}
+          <div className="flex items-center gap-1.5 font-medium">
+            <CheckCircle2 className="size-4 shrink-0" />
+            <span>{t("review.graph.mindmapSuccess", { count: exportResult.nodeCount })}</span>
+          </div>
+          <code className="block break-all rounded bg-background/70 px-2 py-1 text-[11px] text-foreground">
             {exportResult.outputPath}
-          </span>
+          </code>
         </div>
       )}
 
@@ -265,7 +310,7 @@ export function KnowledgeGraphView({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {(["weak", "learning", "mastered"] as const).map((tier) => (
-            <Badge key={tier} className={TIER_COLORS[tier].badgeClass}>
+            <Badge key={tier} className={tierColors[tier].badgeClass}>
               {t(`review.graph.tiers.${tier}`)}
             </Badge>
           ))}
@@ -301,7 +346,7 @@ export function KnowledgeGraphView({
         </div>
       </div>
 
-      {!courseId ? (
+      {!courseId && !planId && !materialId ? (
         <EmptyState
           icon={Network}
           title={t("review.graph.empty")}
@@ -310,7 +355,10 @@ export function KnowledgeGraphView({
       ) : graphQuery.isLoading ? (
         <div className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
       ) : graphQuery.error ? (
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
           {errorText(graphQuery.error)}
         </div>
       ) : nodes.length === 0 ? (
@@ -337,7 +385,7 @@ export function KnowledgeGraphView({
                   refY="4"
                   orient="auto"
                 >
-                  <path d="M 0 1 L 7 4 L 0 7 z" fill="#94a3b8" />
+                  <path d="M 0 1 L 7 4 L 0 7 z" fill={edgeStroke} />
                 </marker>
               </defs>
 
@@ -357,7 +405,7 @@ export function KnowledgeGraphView({
                     key={`${edge.fromId}-${edge.toId}`}
                     d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
                     fill="none"
-                    stroke={highlighted ? "#4f46e5" : "#94a3b8"}
+                    stroke={highlighted ? edgeHighlight : edgeStroke}
                     strokeWidth={highlighted ? 2.2 : 1.5}
                     markerEnd="url(#ks-kg-arrow)"
                   />
@@ -365,7 +413,7 @@ export function KnowledgeGraphView({
               })}
 
               {layout.positions.map(({ node, x, y }) => {
-                const palette = TIER_COLORS[node.tier] ?? TIER_COLORS.weak;
+                const palette = tierColors[node.tier] ?? tierColors.weak;
                 const isSelected = selectedNode?.id === node.id;
                 const pct = Math.round(node.masteryScore * 100);
                 const label =
@@ -396,10 +444,10 @@ export function KnowledgeGraphView({
                       stroke={palette.stroke}
                       strokeWidth={isSelected ? 3 : 1.5}
                     />
-                    <text x={x + 12} y={y + 24} fontSize={13} fontWeight={600} fill="#0f172a">
+                    <text x={x + 12} y={y + 24} fontSize={13} fontWeight={600} fill={textPrimary}>
                       {label}
                     </text>
-                    <text x={x + 12} y={y + 44} fontSize={11} fill="#475569">
+                    <text x={x + 12} y={y + 44} fontSize={11} fill={textSecondary}>
                       {t("review.graph.masteryPct", { pct })}
                     </text>
                   </g>
@@ -413,7 +461,7 @@ export function KnowledgeGraphView({
               <CardHeader className="pb-3">
                 <div className="flex items-start justify-between gap-2">
                   <CardTitle className="text-base">{selectedNode.title}</CardTitle>
-                  <Badge className={TIER_COLORS[selectedNode.tier].badgeClass}>
+                  <Badge className={tierColors[selectedNode.tier].badgeClass}>
                     {t(`review.graph.tiers.${selectedNode.tier}`)}
                   </Badge>
                 </div>
