@@ -477,82 +477,13 @@ impl ChatProvider for AnthropicProvider {
         cancel: CancellationToken,
         tx: mpsc::UnboundedSender<ChatEvent>,
     ) -> AppResult<Option<Usage>> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-        let (system, messages) = split_text_messages(&req.messages)?;
-
-        let mut payload = json!({
-            "model": req.model,
-            "messages": messages,
-            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-            "stream": true
-        });
-        if let Some(sys) = system {
-            payload["system"] = json!(sys);
-        }
-        if let Some(temp) = req.temperature {
-            payload["temperature"] = json!(temp);
-        }
-
-        let url = anthropic_endpoint(&self.base_url, "messages");
-        let mut stream = send_stream_with_retry(
-            self.transport.as_ref(),
-            TransportRequest {
-                method: TransportMethod::Post,
-                url,
-                headers: anthropic_headers(&self.api_key),
-                body: Some(payload),
-                timeout: None,
-            },
-            &self.retry,
-            &cancel,
+        self.chat_stream_with_idle_timeout(
+            req,
+            cancel,
+            tx,
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
         )
-        .await?;
-
-        let mut parser = SseParser::new();
-        let mut last_usage: Option<Usage> = None;
-        let mut done_seen = false;
-        let mut emit = |ev: ChatEvent| {
-            let _ = tx.send(ev);
-        };
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    emit(ChatEvent::Done { usage: last_usage.clone() });
-                    return Ok(last_usage);
-                }
-                next = stream.next() => {
-                    match next {
-                        Some(Ok(bytes)) => {
-                            for ev in parser.push_events(&bytes) {
-                                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
-                                    done_seen = true;
-                                    break;
-                                }
-                            }
-                            if done_seen {
-                                break;
-                            }
-                        }
-                        Some(Err(err)) => return Err(err),
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        if !done_seen {
-            for ev in parser.finish_events() {
-                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
-                    break;
-                }
-            }
-        }
-
-        emit(ChatEvent::Done {
-            usage: last_usage.clone(),
-        });
-        Ok(last_usage)
+        .await
     }
 
     async fn complete_text(
@@ -658,6 +589,99 @@ impl ChatProvider for AnthropicProvider {
             completion_tokens: u.output_tokens.unwrap_or(0),
         });
         Ok(CompletionResponse { content, usage })
+    }
+}
+
+impl AnthropicProvider {
+    async fn chat_stream_with_idle_timeout(
+        &self,
+        req: ChatStreamRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ChatEvent>,
+        idle_timeout: Duration,
+    ) -> AppResult<Option<Usage>> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let (system, messages) = split_text_messages(&req.messages)?;
+
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": true
+        });
+        if let Some(sys) = system {
+            payload["system"] = json!(sys);
+        }
+        if let Some(temp) = req.temperature {
+            payload["temperature"] = json!(temp);
+        }
+
+        let url = anthropic_endpoint(&self.base_url, "messages");
+        let mut stream = send_stream_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: Some(payload),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut parser = SseParser::new();
+        let mut last_usage: Option<Usage> = None;
+        let mut done_seen = false;
+        let mut emit = |ev: ChatEvent| {
+            let _ = tx.send(ev);
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    emit(ChatEvent::Done { usage: last_usage.clone() });
+                    return Ok(last_usage);
+                }
+                next = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            for ev in parser.push_events(&bytes) {
+                                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
+                                    done_seen = true;
+                                    break;
+                                }
+                            }
+                            if done_seen {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(AppError::network(format!(
+                                "Anthropic SSE stream stalled without chunks for {}s",
+                                idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !done_seen {
+            for ev in parser.finish_events() {
+                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
+                    break;
+                }
+            }
+        }
+
+        emit(ChatEvent::Done {
+            usage: last_usage.clone(),
+        });
+        Ok(last_usage)
     }
 }
 
@@ -865,5 +889,60 @@ mod tests {
 
         let err = provider.list_models().await.unwrap_err();
         assert_eq!(err.code, "auth");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_errors_on_stalled_sse_chunk_idle_timeout() {
+        use async_trait::async_trait;
+        use tokio::sync::Semaphore;
+
+        use crate::llm::gateway::RetryConfig;
+        use crate::llm::transport::{ByteStream, Transport, TransportResponse};
+
+        struct StalledStreamTransport;
+
+        #[async_trait]
+        impl Transport for StalledStreamTransport {
+            async fn send(&self, _req: TransportRequest) -> AppResult<TransportResponse> {
+                unreachable!()
+            }
+            async fn send_stream(
+                &self,
+                _req: TransportRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<ByteStream> {
+                Ok(Box::pin(futures_util::stream::pending()))
+            }
+        }
+
+        let provider = AnthropicProvider::new(
+            "ant1".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            "sk-ant".to_string(),
+            HashMap::new(),
+            Arc::new(StalledStreamTransport),
+            Arc::new(Semaphore::new(2)),
+            RetryConfig::no_retry(),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = provider
+            .chat_stream_with_idle_timeout(
+                ChatStreamRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "hi".to_string(),
+                    }],
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+                tx,
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "network");
+        assert!(err.message.contains("stalled"));
     }
 }

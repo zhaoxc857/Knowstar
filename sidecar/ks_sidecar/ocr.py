@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
-from ks_sidecar.paths import find_rapidocr_files, get_rapidocr_dir
+import numpy as np
+
+from ks_sidecar.paths import find_rapidocr_files, format_searched_paths, get_rapidocr_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 _engine_lock = threading.Lock()
+_ocr_infer_lock = threading.Lock()
 _engine: Any = None
 _engine_key: tuple[str, ...] | None = None
 
@@ -27,9 +31,10 @@ def _get_engine() -> Any:
     model_files = find_rapidocr_files()
     if model_files is None:
         rapidocr_dir = get_rapidocr_dir()
+        searched = format_searched_paths("rapidocr")
         raise RpcException(
             -32012,
-            f"RapidOCR models not found in {rapidocr_dir}. Run scripts/download_models.py.",
+            f"RapidOCR models not found in {rapidocr_dir} (searched: {searched}; set KNOWSTAR_MODELS_DIR or run scripts/download_models.py).",
             {"error_code": "ocr_failed"},
         )
 
@@ -42,11 +47,15 @@ def _get_engine() -> Any:
             from rapidocr import RapidOCR  # noqa: PLC0415
 
             _ensure_rapidocr_stderr_logging()
+            cpu_count = os.cpu_count() or 4
+            intra_threads = max(1, min(8, cpu_count // 2 if cpu_count >= 8 else cpu_count))
             params: dict[str, Any] = {
                 "Global.use_det": True,
                 "Global.use_rec": True,
                 "Global.use_cls": "cls" in model_files,
                 "Global.log_level": "warning",
+                "EngineConfig.onnxruntime.intra_op_num_threads": intra_threads,
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                 "Det.model_path": str(model_files["det"]),
                 "Rec.model_path": str(model_files["rec"]),
             }
@@ -80,12 +89,30 @@ def _quad_to_bbox(box: Any) -> list[float]:
     return [min(xs), min(ys), max(xs), max(ys)]
 
 
-def ocr_image(image_input: str | Path | bytes | Any) -> dict[str, Any]:
+def ocr_image(
+    image_input: str | Path | bytes | np.ndarray | Any,
+    *,
+    color_format: str = "rgb",
+) -> dict[str, Any]:
     engine = _get_engine()
-    arg = str(image_input) if isinstance(image_input, Path) else image_input
+    if isinstance(image_input, Path):
+        arg: Any = str(image_input)
+    elif isinstance(image_input, np.ndarray):
+        if image_input.ndim == 3 and image_input.shape[2] == 3 and color_format == "rgb":
+            arg = np.ascontiguousarray(image_input[:, :, ::-1])
+        elif image_input.ndim == 3 and image_input.shape[2] == 4:
+            if color_format == "rgb":
+                arg = np.ascontiguousarray(image_input[:, :, 2::-1])
+            else:
+                arg = np.ascontiguousarray(image_input[:, :, :3])
+        else:
+            arg = np.ascontiguousarray(image_input)
+    else:
+        arg = image_input
 
     try:
-        output = engine(arg)
+        with _ocr_infer_lock:
+            output = engine(arg)
     except Exception as exc:  # noqa: BLE001
         raise RpcException(
             -32012,

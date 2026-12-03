@@ -48,7 +48,15 @@ pub fn estimate_skill_cost(conn: &Connection, secrets: &dyn crate::secrets::Secr
     };
 
     let (step_count, prompt_tokens, completion_tokens) = if skill.definition.id == "ks.learn.extract-kp" {
-        let batches = plan_section_batches(&scope.sections, 20_000);
+        let max_batch_tokens = skill
+            .definition
+            .steps
+            .iter()
+            .find(|s| s.step_use == StepKind::Map && s.over.as_deref() == Some("batches"))
+            .and_then(|s| s.with.get("max_batch_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(20_000) as usize;
+        let batches = plan_section_batches(&scope.sections, max_batch_tokens);
         let batch_count = batches.len().max(1);
         let reduce_calls = usize::from(batch_count > 1);
         let llm_calls = batch_count + reduce_calls;
@@ -136,4 +144,108 @@ pub fn estimate_skill_cost(conn: &Connection, secrets: &dyn crate::secrets::Secr
         model_used,
         is_deepseek_pricing: is_deepseek,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::db::open_memory;
+    use crate::llm::ModelCaps;
+    use crate::materials::course_create;
+    use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+    use crate::secrets::MemoryStore;
+    use crate::settings::{AppSettings, ModelRef, set_settings};
+    use crate::skills::seed_builtin_skills;
+
+    #[test]
+    fn extract_kp_cost_estimate_matches_skill_yaml_4500_batch_limit() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "DeepSeek".to_string(),
+                kind: ProviderKind::Deepseek,
+                base_url: "http://127.0.0.1:9".to_string(),
+                api_key: Some("sk-test".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "deepseek-chat",
+            &ModelCaps {
+                vision: false,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: Some(64_000),
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id,
+                model: "deepseek-chat".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let course = course_create(&conn, "Estimator Course", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_est', ?1, 'pdf', 'Book', '/tmp/b.pdf', 'sha-est', 20, 'ready', ?2, ?2)",
+            rusqlite::params![course.id, now],
+        )
+        .unwrap();
+        for i in 0..4 {
+            let sid = format!("sec_est_{i}");
+            conn.execute(
+                "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+                 VALUES (?1, 'm_est', NULL, ?2, 1, ?3, 1, 5)",
+                rusqlite::params![sid, i, format!("Chapter {i}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, 'm_est', ?3, 'content', 1, 1, NULL, 4000)",
+                rusqlite::params![format!("chk_est_{i}"), sid, i],
+            )
+            .unwrap();
+        }
+
+        // 4 sections * 4000 tokens = 16000 tokens -> 4 batches at 4500 limit -> 4*2 + 2 = 10 steps (not 1 batch / 4 steps at 20000!)
+        let est = estimate_skill_cost(
+            &conn,
+            &secrets,
+            &RunSkillRequest {
+                skill_id: "ks.learn.extract-kp".to_string(),
+                scope_kind: "material".to_string(),
+                scope_id: "m_est".to_string(),
+                section_ids: None,
+                detail: None,
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(est.step_count, 10);
+    }
 }

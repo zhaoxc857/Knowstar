@@ -36,7 +36,7 @@ steps:
         with:
           scope: section
           section_id: "{{ item.id }}"
-          top_k: 60
+          top_k: 40
           include_neighbors: true
       - id: draft
         use: llm

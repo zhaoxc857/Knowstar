@@ -17,11 +17,31 @@ use crate::error::{AppError, AppResult};
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LONG_RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarInfo {
     pub version: String,
     pub python: String,
+    #[serde(default, alias = "models_dir", skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<String>,
+    #[serde(default, alias = "bge_m3_ready", skip_serializing_if = "Option::is_none")]
+    pub bge_m3_ready: Option<bool>,
+    #[serde(default, alias = "rapidocr_ready", skip_serializing_if = "Option::is_none")]
+    pub rapidocr_ready: Option<bool>,
+    #[serde(default, alias = "searched_model_paths", skip_serializing_if = "Option::is_none")]
+    pub searched_model_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedVisionImage {
+    pub data_base64: String,
+    pub mime: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub downscaled: bool,
 }
 
 fn deserialize_rpc_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -207,8 +227,93 @@ pub trait SidecarClient: Send + Sync {
 
     fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>>;
 
+    fn embed_cache_epoch(&self) -> u64 {
+        0
+    }
+
+    fn prepare_vision_image(
+        &self,
+        _path: String,
+        _max_dim: u32,
+    ) -> BoxFuture<'_, AppResult<Option<PreparedVisionImage>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::os::windows::io::RawHandle;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    pub struct WinJobHandle(HANDLE);
+
+    // Job object kernel handle is safe to move and close from any thread.
+    unsafe impl Send for WinJobHandle {}
+    unsafe impl Sync for WinJobHandle {}
+
+    impl WinJobHandle {
+        pub fn attach_child(raw_handle: RawHandle) -> Result<Self, String> {
+            // SAFETY: null security attributes and null name create an anonymous job object.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(format!(
+                    "CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct where zeroed is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if set_ok == 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: job is a valid handle returned by CreateJobObjectW.
+                unsafe {
+                    CloseHandle(job);
+                }
+                return Err(format!("SetInformationJobObject failed: {err}"));
+            }
+            // SAFETY: job and raw_handle are valid Windows kernel handles.
+            let assign_ok = unsafe { AssignProcessToJobObject(job, raw_handle as HANDLE) };
+            if assign_ok == 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: job is a valid handle returned by CreateJobObjectW.
+                unsafe {
+                    CloseHandle(job);
+                }
+                return Err(format!("AssignProcessToJobObject failed: {err}"));
+            }
+            Ok(Self(job))
+        }
+    }
+
+    impl Drop for WinJobHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 is an owned Windows Job Object handle.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
     }
 }
 
@@ -216,6 +321,8 @@ struct SidecarProcess {
     generation: u64,
     stdin: ChildStdin,
     child: Child,
+    #[cfg(windows)]
+    _job: Option<win_job::WinJobHandle>,
 }
 
 struct PendingEntry {
@@ -249,12 +356,15 @@ type CommandBuilder = Box<dyn Fn() -> AppResult<Command> + Send + Sync>;
 pub struct SidecarManager {
     #[cfg_attr(debug_assertions, allow(dead_code))]
     resource_dir: Option<PathBuf>,
+    #[cfg_attr(debug_assertions, allow(dead_code))]
+    data_dir: Option<PathBuf>,
     #[cfg(test)]
     command_builder: Option<CommandBuilder>,
     active: Arc<Mutex<Option<SidecarProcess>>>,
     pending: Arc<Mutex<HashMap<u64, PendingEntry>>>,
     next_id: AtomicU64,
     next_gen: AtomicU64,
+    embed_epoch: AtomicU64,
 }
 
 fn map_rpc_error(method: &str, err: RpcError) -> AppError {
@@ -292,14 +402,20 @@ fn map_rpc_error(method: &str, err: RpcError) -> AppError {
 
 impl SidecarManager {
     pub fn new(resource_dir: Option<PathBuf>) -> Self {
+        Self::with_dirs(resource_dir, None)
+    }
+
+    pub fn with_dirs(resource_dir: Option<PathBuf>, data_dir: Option<PathBuf>) -> Self {
         Self {
             resource_dir,
+            data_dir,
             #[cfg(test)]
             command_builder: None,
             active: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             next_gen: AtomicU64::new(1),
+            embed_epoch: AtomicU64::new(0),
         }
     }
 
@@ -307,11 +423,13 @@ impl SidecarManager {
     pub fn with_command_builder(builder: CommandBuilder) -> Self {
         Self {
             resource_dir: None,
+            data_dir: None,
             command_builder: Some(builder),
             active: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             next_gen: AtomicU64::new(1),
+            embed_epoch: AtomicU64::new(0),
         }
     }
 
@@ -393,9 +511,20 @@ impl SidecarManager {
         loop {
             let elapsed = start.elapsed();
             if elapsed >= max_total {
-                self.pending.lock().await.remove(&id);
+                let has_other_active = {
+                    let mut pending_guard = self.pending.lock().await;
+                    pending_guard.remove(&id);
+                    method == "ping"
+                        && pending_guard
+                            .values()
+                            .any(|e| e.generation == proc_generation && e.method != "ping")
+                };
                 let msg = format!("Sidecar RPC '{method}' exceeded maximum duration");
-                self.reset_process(proc_generation, &msg).await;
+                if !has_other_active {
+                    self.reset_process(proc_generation, &msg).await;
+                } else {
+                    log::warn!("{msg}; keeping sidecar alive because non-ping RPCs are active");
+                }
                 return Err(AppError::sidecar_unavailable(msg));
             }
             let step = idle_timeout.min(max_total - elapsed);
@@ -420,9 +549,20 @@ impl SidecarManager {
                     continue;
                 }
                 _ = &mut timer => {
-                    self.pending.lock().await.remove(&id);
+                    let has_other_active = {
+                        let mut pending_guard = self.pending.lock().await;
+                        pending_guard.remove(&id);
+                        method == "ping"
+                            && pending_guard
+                                .values()
+                                .any(|e| e.generation == proc_generation && e.method != "ping")
+                    };
                     let msg = format!("Sidecar RPC '{method}' timed out");
-                    self.reset_process(proc_generation, &msg).await;
+                    if !has_other_active {
+                        self.reset_process(proc_generation, &msg).await;
+                    } else {
+                        log::warn!("{msg}; keeping sidecar alive because non-ping RPCs are active");
+                    }
                     return Err(AppError::sidecar_unavailable(msg));
                 }
             }
@@ -450,6 +590,7 @@ impl SidecarManager {
     }
 
     async fn reset_process(&self, expected_generation: u64, reason: &str) {
+        self.embed_epoch.fetch_add(1, Ordering::Relaxed);
         let removed = {
             let mut guard = self.active.lock().await;
             if guard
@@ -476,7 +617,12 @@ impl SidecarManager {
         }
         if let Some(mut proc) = removed {
             drop(proc.stdin);
-            let _ = proc.child.kill().await;
+            if tokio::time::timeout(Duration::from_millis(300), proc.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = proc.child.kill().await;
+            }
         }
     }
 
@@ -497,6 +643,18 @@ impl SidecarManager {
             AppError::sidecar_unavailable(format!("Failed to spawn sidecar: {e}"))
         })?;
 
+        #[cfg(windows)]
+        let job = match child.raw_handle() {
+            Some(raw_handle) => match win_job::WinJobHandle::attach_child(raw_handle) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    log::warn!("Failed to attach sidecar child to Windows Job Object: {err}");
+                    None
+                }
+            },
+            None => None,
+        };
+
         let stdin = child.stdin.take().ok_or_else(|| {
             AppError::sidecar_unavailable("Failed to open sidecar stdin")
         })?;
@@ -508,6 +666,7 @@ impl SidecarManager {
         })?;
 
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        self.embed_epoch.fetch_add(1, Ordering::Relaxed);
         let active = Arc::clone(&self.active);
         let pending = Arc::clone(&self.pending);
 
@@ -611,6 +770,8 @@ impl SidecarManager {
             generation,
             stdin,
             child,
+            #[cfg(windows)]
+            _job: job,
         })
     }
 
@@ -633,6 +794,14 @@ impl SidecarManager {
                 .arg("-m")
                 .arg("ks_sidecar")
                 .current_dir(&sidecar_dir);
+            if std::env::var_os("KNOWSTAR_MODELS_DIR").is_none()
+                && let Some(ref data_dir) = self.data_dir
+            {
+                let data_models = data_dir.join("models");
+                if data_models.is_dir() && !sidecar_dir.join("models").is_dir() {
+                    cmd.env("KNOWSTAR_MODELS_DIR", &data_models);
+                }
+            }
             Ok(cmd)
         }
 
@@ -661,6 +830,31 @@ impl SidecarManager {
             let mut cmd = Command::new(&exe);
             if let Some(parent) = exe.parent() {
                 cmd.current_dir(parent);
+            }
+            let has_override = std::env::var_os("KNOWSTAR_MODELS_DIR").is_some();
+            let exe_models = exe.parent().map(|p| p.join("models"));
+            let parent_models = exe.parent().and_then(|p| p.parent()).map(|p| p.join("models"));
+            let data_models = self.data_dir.as_ref().map(|d| d.join("models"));
+            let exe_models_ok = exe_models.as_ref().is_some_and(|p| p.is_dir());
+            let parent_models_ok = parent_models.as_ref().is_some_and(|p| p.is_dir());
+            let data_models_ok = data_models.as_ref().is_some_and(|p| p.is_dir());
+
+            if !has_override && !exe_models_ok && !parent_models_ok {
+                if let Some(ref dm) = data_models
+                    && data_models_ok
+                {
+                    cmd.env("KNOWSTAR_MODELS_DIR", dm);
+                } else {
+                    let searched: Vec<String> = [exe_models, parent_models, data_models]
+                        .into_iter()
+                        .flatten()
+                        .map(|p| p.display().to_string())
+                        .collect();
+                    log::warn!(
+                        "Sidecar models directory not found in release paths ({}); set KNOWSTAR_MODELS_DIR if OCR/embeddings fail",
+                        searched.join(", ")
+                    );
+                }
             }
             Ok(cmd)
         }
@@ -734,6 +928,28 @@ impl SidecarClient for SidecarManager {
             serde_json::from_value(res).map_err(|e| {
                 AppError::export_failed(format!("Invalid sidecar export_anki response: {e}"))
             })
+        })
+    }
+
+    fn embed_cache_epoch(&self) -> u64 {
+        self.embed_epoch.load(Ordering::Relaxed)
+    }
+
+    fn prepare_vision_image(
+        &self,
+        path: String,
+        max_dim: u32,
+    ) -> BoxFuture<'_, AppResult<Option<PreparedVisionImage>>> {
+        Box::pin(async move {
+            let val = serde_json::json!({
+                "path": path,
+                "max_dim": max_dim,
+            });
+            let res = self.call("prepare_image", val).await?;
+            let parsed: PreparedVisionImage = serde_json::from_value(res).map_err(|e| {
+                AppError::sidecar_unavailable(format!("Invalid sidecar prepare_image response: {e}"))
+            })?;
+            Ok(Some(parsed))
         })
     }
 }
@@ -927,5 +1143,107 @@ for line in sys.stdin:
         mgr.shutdown().await.unwrap();
         mgr.ping().await.unwrap();
         assert_eq!(spawn_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn ping_timeout_does_not_kill_active_long_rpc() {
+        use std::sync::atomic::AtomicUsize;
+
+        let script = r#"
+import sys, json, time, threading
+lock = threading.Lock()
+def handle(req):
+    rid = req["id"]
+    m = req["method"]
+    time.sleep(0.30)
+    if m == "ping":
+        res = {"version":"0.1.0","python":"3.12"}
+    else:
+        res = {"doctree":{"title":"LongDoc","kind":"pdf","lang":"en","page_count":1,"sections":[],"warnings":[]}}
+    with lock:
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}), flush=True)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    threading.Thread(target=handle, args=(req,), daemon=True).start()
+"#;
+        let script_owned = script.to_string();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_cb = Arc::clone(&spawn_count);
+        let mgr = Arc::new(SidecarManager::with_command_builder(Box::new(move || {
+            spawn_count_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(python_script_command(&script_owned))
+        })));
+
+        let mgr_parse = Arc::clone(&mgr);
+        let parse_fut = tokio::spawn(async move {
+            mgr_parse
+                .call_with_options(
+                    "parse",
+                    serde_json::json!({"path": "slow.pdf"}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let ping_err = mgr
+            .call_with_options("ping", serde_json::json!({}), Duration::from_millis(40), None)
+            .await
+            .unwrap_err();
+        assert_eq!(ping_err.code, "sidecar_unavailable");
+        assert!(ping_err.message.contains("timed out"));
+
+        let parse_val = parse_fut.await.unwrap().expect("active parse should survive ping timeout");
+        let parsed: ParseResponse = serde_json::from_value(parse_val).unwrap();
+        assert_eq!(parsed.doctree.title, "LongDoc");
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_job_object_kills_grandchild_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let pid_file_str = pid_file.to_string_lossy().replace('\\', "\\\\");
+        let script = format!(
+            r#"
+import subprocess, sys, json, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+with open(r"{pid_file_str}", "w", encoding="utf-8") as f:
+    f.write(str(child.pid))
+for line in sys.stdin:
+    req = json.loads(line)
+    print(json.dumps({{"jsonrpc":"2.0","id":req["id"],"result":{{"version":"0.1.0","python":"3.12"}}}}), flush=True)
+"#
+        );
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            Ok(python_script_command(&script))
+        }));
+        mgr.ping().await.unwrap();
+
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(mgr);
+
+        // Give Windows a brief moment to reap the job object's processes.
+        let mut alive = true;
+        for _ in 0..20 {
+            let out = std::process::Command::new("tasklist")
+                .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {grandchild_pid}")])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if !stdout.contains(&format!("\"{grandchild_pid}\"")) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive, "Grandchild PID {grandchild_pid} survived Job Object close");
     }
 }

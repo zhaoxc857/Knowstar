@@ -32,6 +32,10 @@ Reference answer:
 Scoring rubric:
 {{ question.rubric }}
 {% endif %}
+{% if source_context %}
+Relevant source material excerpts:
+{{ source_context }}
+{% endif %}
 
 Student response:
 {{ user_answer }}

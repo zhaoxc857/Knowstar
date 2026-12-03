@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -11,7 +11,16 @@ use crate::error::{AppError, AppResult};
 use crate::learning::practice::{QuestionView, question_get};
 use crate::llm::repair::complete_json_with_repair;
 use crate::providers;
+use crate::rag::chunker::estimate_tokens;
 use crate::settings::{self, ModelRole};
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 use crate::skills::executor::{resolve_role_target, validate_json_against_schema};
 use crate::skills::loader::get_skill_bundle;
 use crate::skills::template::{
@@ -305,7 +314,56 @@ fn extract_answer_strings(answer_json: &str) -> Vec<String> {
     extract_answer_with_origin(answer_json).items
 }
 
-fn split_multi_items(raw: &str) -> Vec<String> {
+fn normalize_fill_blank(raw: &str) -> String {
+    let mut folded = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        let mapped = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32((ch as u32) - 0xFEE0).unwrap_or(ch),
+            '【' => '[',
+            '】' => ']',
+            '。' => '.',
+            '−' | '–' => '-',
+            _ => ch,
+        };
+        folded.push(mapped);
+    }
+
+    let stripped = folded
+        .replace("$$", " ")
+        .replace('$', " ")
+        .replace("\\(", " ")
+        .replace("\\)", " ")
+        .replace("\\[", " ")
+        .replace("\\]", " ");
+
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let is_math_op = |c: char| {
+        matches!(
+            c,
+            '=' | '+' | '-' | '*' | '/' | '^' | '_' | '(' | ')' | '[' | ']' | '{' | '}' | ','
+                | ';' | ':' | '<' | '>'
+        )
+    };
+
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == ' ' {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next = chars.get(i + 1).copied();
+            if prev.is_some_and(is_math_op) || next.is_some_and(is_math_op) {
+                continue;
+            }
+        }
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out.trim().to_string()
+}
+
+pub(crate) fn split_multi_items_for_options(raw: &str, options: &[String]) -> Vec<String> {
     if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw.trim())
     {
         return arr
@@ -320,11 +378,57 @@ fn split_multi_items(raw: &str) -> Vec<String> {
             .filter(|s| !s.is_empty())
             .collect();
     }
-    raw.split([',', ';', '|', '、'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+
+    let mut out = Vec::new();
+    let max_opts = options.len().min(26);
+    let is_valid_letter = |c: char| -> bool {
+        if !c.is_ascii_alphabetic() {
+            return false;
+        }
+        if options.is_empty() {
+            true
+        } else {
+            let idx = (c.to_ascii_uppercase() as u8 - b'A') as usize;
+            idx < max_opts
+        }
+    };
+
+    for segment in raw.split([',', ';', '|', '、', '，', '；']) {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if !options.is_empty() && matches_single_option(seg, options) {
+            out.push(seg.to_string());
+            continue;
+        }
+        let ws_parts: Vec<&str> = seg.split_whitespace().collect();
+        if ws_parts.len() >= 2
+            && ws_parts.iter().all(|p| {
+                let mut cs = p.chars();
+                matches!((cs.next(), cs.next()), (Some(ch), None) if is_valid_letter(ch))
+            })
+        {
+            for p in ws_parts {
+                out.push(p.to_ascii_uppercase());
+            }
+            continue;
+        }
+        let char_count = seg.chars().count();
+        if (2..=26).contains(&char_count) && seg.chars().all(is_valid_letter) {
+            for ch in seg.chars() {
+                out.push(ch.to_ascii_uppercase().to_string());
+            }
+            continue;
+        }
+        out.push(seg.to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+fn split_multi_items(raw: &str) -> Vec<String> {
+    split_multi_items_for_options(raw, &[])
 }
 
 fn grade_objective(q: &QuestionView, answer_json: &str) -> AppResult<(bool, f64, String)> {
@@ -341,12 +445,12 @@ fn grade_objective(q: &QuestionView, answer_json: &str) -> AppResult<(bool, f64,
             } else if matches_single_option(&user_parts[0], &q.options) {
                 vec![user_parts[0].clone()]
             } else {
-                split_multi_items(&user_parts[0])
+                split_multi_items_for_options(&user_parts[0], &q.options)
             };
             let expected_items: Vec<String> = if matches_single_option(&q.answer_key, &q.options) {
                 vec![q.answer_key.trim().to_string()]
             } else {
-                split_multi_items(&q.answer_key)
+                split_multi_items_for_options(&q.answer_key, &q.options)
             };
             if user_items.is_empty() || expected_items.is_empty() {
                 false
@@ -374,13 +478,13 @@ fn grade_objective(q: &QuestionView, answer_json: &str) -> AppResult<(bool, f64,
         "fill_blank" => {
             let user_joined = user_parts
                 .iter()
-                .map(|s| collapse_ws_lower(s))
+                .map(|s| normalize_fill_blank(s))
                 .collect::<Vec<_>>()
                 .join(" | ");
             let alternatives: Vec<String> = q
                 .answer_key
                 .split("||")
-                .map(collapse_ws_lower)
+                .map(normalize_fill_blank)
                 .filter(|s| !s.is_empty())
                 .collect();
             alternatives.iter().any(|alt| alt == &user_joined)
@@ -421,19 +525,96 @@ fn grade_objective_with_lang(
     Ok((is_correct, score, feedback))
 }
 
+fn load_question_source_context(conn: &Connection, q: &QuestionView) -> String {
+    const MAX_SOURCE_TOKENS: usize = 1_200;
+    const MAX_CHUNKS: usize = 3;
+
+    let mut rows_out: Vec<(String, i32, String)> = Vec::new();
+    let mut kp_ids: Vec<String> = q.kp_ids.clone();
+    if let Some(ref primary) = q.kp_id
+        && !primary.trim().is_empty()
+        && !kp_ids.iter().any(|k| k == primary)
+    {
+        kp_ids.push(primary.clone());
+    }
+
+    if !kp_ids.is_empty() {
+        let placeholders = vec!["?"; kp_ids.len()].join(", ");
+        let sql = format!(
+            "SELECT c.id, c.page_start, c.text
+             FROM knowledge_point_chunk kpc
+             JOIN chunk c ON c.id = kpc.chunk_id
+             JOIN material m ON m.id = c.material_id
+             WHERE kpc.kp_id IN ({placeholders}) AND m.deleted_at IS NULL
+             ORDER BY kpc.relevance DESC, c.ord ASC
+             LIMIT 6"
+        );
+        let bind: Vec<SqlValue> = kp_ids.into_iter().map(SqlValue::Text).collect();
+        if let Ok(mut stmt) = conn.prepare(&sql)
+            && let Ok(mapped) = stmt.query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?))
+            })
+        {
+            let mut seen = HashSet::new();
+            for row in mapped.flatten() {
+                if seen.insert(row.0.clone()) {
+                    rows_out.push(row);
+                    if rows_out.len() >= MAX_CHUNKS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if rows_out.is_empty()
+        && let Some(ref sec_id) = q.section_id
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT c.id, c.page_start, c.text
+             FROM chunk c
+             JOIN material m ON m.id = c.material_id
+             WHERE c.section_id = ?1 AND m.deleted_at IS NULL
+             ORDER BY c.ord ASC
+             LIMIT 3",
+        )
+        && let Ok(mapped) = stmt.query_map([sec_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?))
+        })
+    {
+        for row in mapped.flatten() {
+            rows_out.push(row);
+        }
+    }
+
+    let mut parts = Vec::new();
+    let mut acc_tokens = 0usize;
+    for (cid, page, text) in rows_out {
+        let line = format!("[chunk:{cid}|p.{page}] {}", text.trim());
+        let t = estimate_tokens(&line);
+        if !parts.is_empty() && acc_tokens + t > MAX_SOURCE_TOKENS {
+            break;
+        }
+        acc_tokens += t;
+        parts.push(line);
+    }
+    parts.join("\n\n")
+}
+
 async fn run_subjective_llm_grade(
     state: &Arc<AppState>,
     q: &QuestionView,
     user_answer: &str,
     appeal_ctx: Option<(f64, &str, &str)>,
+    cancel: &CancellationToken,
 ) -> AppResult<LlmGradeResult> {
-    let (bundle, out_lang, target) = {
+    let (bundle, out_lang, target, source_context) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let bundle = get_skill_bundle(&conn, "ks.practice.grade-subjective")?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(None, &app_settings)?;
         let target = resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Reasoner)?;
-        (bundle, out_lang, target)
+        let source_context = load_question_source_context(&conn, q);
+        (bundle, out_lang, target, source_context)
     };
 
     let env = build_jinja_env(&bundle.templates)?;
@@ -446,6 +627,7 @@ async fn run_subjective_llm_grade(
             "rubric": q.rubric,
         },
         "user_answer": user_answer,
+        "source_context": source_context,
     });
     if let Some((orig_score, orig_fb, reason)) = appeal_ctx
         && let Some(obj) = ctx.as_object_mut()
@@ -463,14 +645,13 @@ async fn run_subjective_llm_grade(
         .llm
         .provider_for(&target.config, target.model_caps.clone());
     let caps = provider.capabilities(&target.model);
-    let cancel = CancellationToken::new();
 
     let (parsed_val, usage) = complete_json_with_repair(
         provider.as_ref(),
         &target.model,
         &messages,
         caps.json,
-        &cancel,
+        cancel,
         |raw| validate_json_against_schema(Some("grade_result_v1"), raw),
     )
     .await?;
@@ -569,6 +750,15 @@ pub async fn question_submit_attempt(
     state: &Arc<AppState>,
     req: QuestionSubmitRequest,
 ) -> AppResult<AttemptView> {
+    let guard = CancelOnDrop(CancellationToken::new());
+    question_submit_attempt_cancellable(state, req, guard.0.clone()).await
+}
+
+pub async fn question_submit_attempt_cancellable(
+    state: &Arc<AppState>,
+    req: QuestionSubmitRequest,
+    cancel: CancellationToken,
+) -> AppResult<AttemptView> {
     if req.answer_json.trim().is_empty() {
         return Err(AppError::invalid_input("answerJson cannot be empty"));
     }
@@ -595,7 +785,7 @@ pub async fn question_submit_attempt(
                 return Err(AppError::invalid_input("Answer cannot be empty"));
             }
             let user_text = user_parts.join("\n");
-            let res = run_subjective_llm_grade(state, &q, &user_text, None).await?;
+            let res = run_subjective_llm_grade(state, &q, &user_text, None, &cancel).await?;
             (
                 res.is_correct,
                 res.score,
@@ -668,6 +858,15 @@ pub async fn attempt_appeal(
     state: &Arc<AppState>,
     req: AttemptAppealRequest,
 ) -> AppResult<AttemptView> {
+    let guard = CancelOnDrop(CancellationToken::new());
+    attempt_appeal_cancellable(state, req, guard.0.clone()).await
+}
+
+pub async fn attempt_appeal_cancellable(
+    state: &Arc<AppState>,
+    req: AttemptAppealRequest,
+    cancel: CancellationToken,
+) -> AppResult<AttemptView> {
     let reason = req.reason.trim().to_string();
     if reason.is_empty() {
         return Err(AppError::invalid_input("Appeal reason cannot be empty"));
@@ -693,9 +892,14 @@ pub async fn attempt_appeal(
         .clone()
         .unwrap_or_else(|| attempt.feedback.clone());
 
-    let res =
-        run_subjective_llm_grade(state, &q, &user_text, Some((orig_score, &orig_feedback, &reason)))
-            .await?;
+    let res = run_subjective_llm_grade(
+        state,
+        &q,
+        &user_text,
+        Some((orig_score, &orig_feedback, &reason)),
+        &cancel,
+    )
+    .await?;
 
     let now = now_millis();
     let rubric_json = if res.rubric_breakdown.is_empty() {
@@ -1079,5 +1283,197 @@ mod tests {
         let node = graph.nodes.iter().find(|n| n.id == kp_id).unwrap();
         assert_eq!(node.open_mistake_count, 0);
         assert!((node.mastery_score - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_choice_compact_spaced_cjk_and_fill_blank_math_normalization() {
+        let mc = sample_question(
+            "multi_choice",
+            vec!["A. Alpha", "B. Beta", "C. Gamma", "D. Delta"],
+            "A, C",
+        );
+        assert!(grade_objective(&mc, "\"AC\"").unwrap().0);
+        assert!(grade_objective(&mc, "\"A B\"").is_ok_and(|r| !r.0));
+        assert!(grade_objective(&mc, "\"A C\"").unwrap().0);
+        assert!(grade_objective(&mc, "\"A，C\"").unwrap().0);
+
+        let fb_math = sample_question("fill_blank", vec![], "$x = 1$");
+        assert!(grade_objective(&fb_math, "\"x=1\"").unwrap().0);
+        assert!(grade_objective(&fb_math, "\"\\\\(x = 1\\\\)\"").unwrap().0);
+        assert!(grade_objective(&fb_math, "\"ｘ＝１\"").unwrap().0);
+
+        let fb_neg = sample_question("fill_blank", vec![], "x − y");
+        assert!(grade_objective(&fb_neg, "\"x-y\"").unwrap().0);
+
+        assert_eq!(split_multi_items("AC"), vec!["A", "C"]);
+    }
+
+    #[tokio::test]
+    async fn subjective_grading_respects_cancel_and_injects_source_context() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::llm::ModelCaps;
+        use crate::providers::{
+            ProviderInput, ProviderKind, save_fetched_models, set_model_caps, upsert_provider,
+        };
+        use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
+        use crate::skills::seed_builtin_skills;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("grade_ctx.db")).unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        let server = MockServer::start().await;
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let q_id = {
+            let mut conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "GradeMock".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server.uri(),
+                    api_key: Some("sk-grade".to_string()),
+                },
+            )
+            .unwrap();
+            save_fetched_models(&mut conn, &prov.id, &["mock-main".to_string()]).unwrap();
+            set_model_caps(
+                &conn,
+                &prov.id,
+                "mock-main",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: Some(32_000),
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "mock-main".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    ui_lang: "en-US".to_string(),
+                    output_lang: Some("en-US".to_string()),
+                    theme: Theme::Light,
+                    roles,
+                    pandoc_path: None,
+                    typst_path: None,
+                },
+            )
+            .unwrap();
+
+            let course = course_create(&conn, "Grade Context", None).unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+                 VALUES ('m_g', ?1, 'pdf', 'M', '/tmp/m.pdf', 'sha-g', 1, 'ready', ?2, ?2)",
+                params![course.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+                 VALUES ('sec_g', 'm_g', NULL, 0, 1, 'Sec', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES ('chk_g', 'sec_g', 'm_g', 0, 'GROUND_TRUTH_EIGEN_EXPLANATION', 1, 1, NULL, 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+                 VALUES ('kp_g', ?1, 'm_g', 'sec_g', 'Eigen', 'Eigen summary', ?2, ?2)",
+                params![course.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES ('kp_g', 'chk_g', 1.0)",
+                [],
+            )
+            .unwrap();
+            let q_id = Uuid::now_v7().to_string();
+            conn.execute(
+                "INSERT INTO question (id, course_id, material_id, section_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES (?1, ?2, 'm_g', 'sec_g', 'short_answer', 'basic', 'Define eigen.', '[]', 'Ax = lambda x', ?3, ?3)",
+                params![q_id, course.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO question_kp (question_id, kp_id) VALUES (?1, 'kp_g')",
+                params![q_id],
+            )
+            .unwrap();
+            q_id
+        };
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"is_correct\":true,\"score\":1.0,\"feedback\":\"Good\"}" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_err = question_submit_attempt_cancellable(
+            &state,
+            QuestionSubmitRequest {
+                question_id: q_id.clone(),
+                answer_json: "\"Ax = lambda x\"".to_string(),
+            },
+            cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cancel_err.code, "cancelled");
+
+        let ok = question_submit_attempt_cancellable(
+            &state,
+            QuestionSubmitRequest {
+                question_id: q_id,
+                answer_json: "\"Ax = lambda x\"".to_string(),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(ok.is_correct);
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body = String::from_utf8_lossy(&reqs[0].body);
+        assert!(body.contains("GROUND_TRUTH_EIGEN_EXPLANATION"), "body={body}");
     }
 }

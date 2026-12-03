@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from ks_sidecar.paths import find_bge_m3_files, get_bge_m3_dir
+from ks_sidecar.paths import find_bge_m3_files, format_searched_paths, get_bge_m3_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 EMBEDDING_DIM = 1024
@@ -27,9 +27,10 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
     files = find_bge_m3_files()
     if files is None:
         model_dir = get_bge_m3_dir()
+        searched = format_searched_paths("bge-m3")
         raise RpcException(
             -32013,
-            f"bge-m3 INT8 weights not found in {model_dir}. Run scripts/download_models.py.",
+            f"bge-m3 INT8 weights not found in {model_dir} (searched: {searched}; set KNOWSTAR_MODELS_DIR or run scripts/download_models.py).",
             {"error_code": "embed_failed"},
         )
 
@@ -91,10 +92,10 @@ def embed_texts(
     if total == 0:
         return {"embeddings": [], "dim": EMBEDDING_DIM}
 
-    session, tokenizer, input_names, output_names = _get_model()
-
     if emit_progress is not None:
         emit_progress("embed", 0, total)
+
+    session, tokenizer, input_names, output_names = _get_model()
 
     # Sort by text length to minimize transformer padding waste, then restore original order.
     order = sorted(range(total), key=lambda idx: len(texts[idx]))

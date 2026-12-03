@@ -41,11 +41,65 @@ struct BboxEntry {
     bbox: [f64; 4],
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CharCounts {
+    cjk: usize,
+    non_cjk: usize,
+}
+
+impl CharCounts {
+    fn from_str(text: &str) -> Self {
+        let mut cjk = 0usize;
+        let mut non_cjk = 0usize;
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if is_cjk_char(ch) {
+                cjk += 1;
+            } else {
+                non_cjk += 1;
+            }
+        }
+        Self { cjk, non_cjk }
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            cjk: self.cjk + other.cjk,
+            non_cjk: self.non_cjk + other.non_cjk,
+        }
+    }
+
+    fn tokens(self) -> usize {
+        if self.cjk == 0 && self.non_cjk == 0 {
+            0
+        } else {
+            ((self.cjk * 5).div_ceil(4) + self.non_cjk.div_ceil(4)).max(1)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TextSegment {
     text: String,
     page: i32,
     bbox: Option<[f64; 4]>,
+    counts: CharCounts,
+    is_atomic: bool,
+}
+
+impl TextSegment {
+    fn new(text: String, page: i32, bbox: Option<[f64; 4]>, is_atomic: bool) -> Self {
+        let counts = CharCounts::from_str(&text);
+        Self {
+            text,
+            page,
+            bbox,
+            counts,
+            is_atomic,
+        }
+    }
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -62,27 +116,7 @@ fn is_cjk_char(ch: char) -> bool {
 }
 
 pub fn estimate_tokens(text: &str) -> usize {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return 0;
-    }
-
-    let mut cjk_chars = 0usize;
-    let mut non_cjk_chars = 0usize;
-
-    for ch in trimmed.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if is_cjk_char(ch) {
-            cjk_chars += 1;
-        } else {
-            non_cjk_chars += 1;
-        }
-    }
-
-    let est = (cjk_chars * 5).div_ceil(4) + non_cjk_chars.div_ceil(4);
-    est.max(1)
+    CharCounts::from_str(text).tokens()
 }
 
 pub fn chunk_doctree_default(material_id: &str, doctree: &DocTree) -> (Vec<SectionRow>, Vec<ChunkRow>) {
@@ -175,16 +209,18 @@ fn flatten_and_chunk_section(
             continue;
         }
         let page = block.page.max(page_start);
-        split_segment_if_oversized(
-            TextSegment {
-                text: trimmed.to_string(),
-                page,
-                bbox: block.bbox,
-            },
-            target_tokens,
-            overlap_tokens,
-            &mut segments,
-        );
+        let units = split_into_atomic_units(trimmed);
+        if units.is_empty() {
+            continue;
+        }
+        for (unit_text, is_atomic) in units {
+            split_segment_if_oversized(
+                TextSegment::new(unit_text, page, block.bbox, is_atomic),
+                target_tokens,
+                overlap_tokens,
+                &mut segments,
+            );
+        }
     }
 
     pack_segments_into_chunks(
@@ -210,32 +246,203 @@ fn flatten_and_chunk_section(
     }
 }
 
+fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, count))
+}
+
+fn is_fence_close(line: &str, fence_ch: char, open_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= open_len && trimmed[count..].trim().is_empty()
+}
+
+fn count_unescaped_double_dollars(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            count += 1;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn is_markdown_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('-') || !trimmed.contains('|') {
+        return false;
+    }
+    let mut has_dash = false;
+    for ch in trimmed.chars() {
+        if ch == '-' {
+            has_dash = true;
+        } else if !matches!(ch, '|' | ':' | ' ' | '\t') {
+            return false;
+        }
+    }
+    has_dash
+}
+
+fn is_single_atomic_block(text: &str) -> bool {
+    let units = split_into_atomic_units(text);
+    units.len() == 1 && units[0].1
+}
+
+fn split_into_atomic_units(text: &str) -> Vec<(String, bool)> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut units: Vec<(String, bool)> = Vec::new();
+    let mut prose_buf: Vec<&str> = Vec::new();
+    let flush_prose = |buf: &mut Vec<&str>, out: &mut Vec<(String, bool)>| {
+        let joined = buf.join("\n").trim().to_string();
+        if !joined.is_empty() {
+            out.push((joined, false));
+        }
+        buf.clear();
+    };
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+
+        if let Some((fence_ch, open_len)) = parse_fence_open(line) {
+            flush_prose(&mut prose_buf, &mut units);
+            let mut end = i + 1;
+            while end < lines.len() {
+                if is_fence_close(lines[end], fence_ch, open_len) {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            let block = lines[i..end].join("\n").trim().to_string();
+            if !block.is_empty() {
+                units.push((block, true));
+            }
+            i = end;
+            continue;
+        }
+
+        let dollar_count = count_unescaped_double_dollars(line);
+        if dollar_count % 2 == 1 {
+            flush_prose(&mut prose_buf, &mut units);
+            let mut end = i + 1;
+            let mut parity = dollar_count % 2;
+            while end < lines.len() && parity != 0 {
+                parity = (parity + count_unescaped_double_dollars(lines[end])) % 2;
+                end += 1;
+            }
+            let block = lines[i..end].join("\n").trim().to_string();
+            if !block.is_empty() {
+                units.push((block, true));
+            }
+            i = end;
+            continue;
+        }
+        if line.trim_start().starts_with("$$") && dollar_count >= 2 {
+            flush_prose(&mut prose_buf, &mut units);
+            let block = line.trim().to_string();
+            if !block.is_empty() {
+                units.push((block, true));
+            }
+            i += 1;
+            continue;
+        }
+
+        if line.contains('|')
+            && i + 1 < lines.len()
+            && is_markdown_table_separator(lines[i + 1])
+        {
+            flush_prose(&mut prose_buf, &mut units);
+            let mut end = i + 2;
+            while end < lines.len() {
+                let row = lines[end].trim();
+                if row.is_empty() || !row.contains('|') {
+                    break;
+                }
+                end += 1;
+            }
+            let block = lines[i..end].join("\n").trim().to_string();
+            if !block.is_empty() {
+                units.push((block, true));
+            }
+            i = end;
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            flush_prose(&mut prose_buf, &mut units);
+        } else {
+            prose_buf.push(line);
+        }
+        i += 1;
+    }
+
+    flush_prose(&mut prose_buf, &mut units);
+    units
+}
+
 fn split_segment_if_oversized(
     seg: TextSegment,
     target_tokens: usize,
     overlap_tokens: usize,
     out: &mut Vec<TextSegment>,
 ) {
-    if estimate_tokens(&seg.text) <= target_tokens {
+    if seg.counts.tokens() <= target_tokens {
         out.push(seg);
         return;
     }
 
     let segment_budget = target_tokens.saturating_sub(overlap_tokens).max(1);
-    let pieces = split_text_to_fit(&seg.text, segment_budget);
+    let pieces = if seg.is_atomic {
+        if let Some(lines) = split_by_separator(&seg.text, "\n", false)
+            && lines.len() > 1
+        {
+            pack_or_recurse(lines, "\n", segment_budget)
+        } else {
+            split_prose_to_fit(&seg.text, segment_budget)
+        }
+    } else {
+        split_text_to_fit(&seg.text, segment_budget)
+    };
     for piece in pieces {
         let trimmed = piece.trim();
         if !trimmed.is_empty() {
-            out.push(TextSegment {
-                text: trimmed.to_string(),
-                page: seg.page,
-                bbox: seg.bbox,
-            });
+            out.push(TextSegment::new(
+                trimmed.to_string(),
+                seg.page,
+                seg.bbox,
+                is_single_atomic_block(trimmed),
+            ));
         }
     }
 }
 
-fn split_text_to_fit(text: &str, target_tokens: usize) -> Vec<String> {
+fn split_prose_to_fit(text: &str, target_tokens: usize) -> Vec<String> {
     if estimate_tokens(text) <= target_tokens {
         return vec![text.to_string()];
     }
@@ -262,6 +469,59 @@ fn split_text_to_fit(text: &str, target_tokens: usize) -> Vec<String> {
     }
 
     hard_split_chars(text, target_tokens)
+}
+
+fn split_text_to_fit(text: &str, target_tokens: usize) -> Vec<String> {
+    if estimate_tokens(text) <= target_tokens {
+        return vec![text.to_string()];
+    }
+
+    let units = split_into_atomic_units(text);
+    if units.len() > 1 {
+        let mut out: Vec<String> = Vec::new();
+        let mut buf: Vec<String> = Vec::new();
+        let mut buf_counts = CharCounts::default();
+
+        for (unit_text, is_atomic) in units {
+            let unit_counts = CharCounts::from_str(&unit_text);
+            if unit_counts.tokens() > target_tokens {
+                if !buf.is_empty() {
+                    out.push(buf.join("\n\n"));
+                    buf.clear();
+                    buf_counts = CharCounts::default();
+                }
+                if is_atomic {
+                    if let Some(lines) = split_by_separator(&unit_text, "\n", false)
+                        && lines.len() > 1
+                    {
+                        out.extend(pack_or_recurse(lines, "\n", target_tokens));
+                    } else {
+                        out.extend(split_prose_to_fit(&unit_text, target_tokens));
+                    }
+                } else {
+                    out.extend(split_prose_to_fit(&unit_text, target_tokens));
+                }
+                continue;
+            }
+
+            if !buf.is_empty() && buf_counts.add(unit_counts).tokens() > target_tokens {
+                out.push(buf.join("\n\n"));
+                buf.clear();
+                buf_counts = CharCounts::default();
+            }
+            buf.push(unit_text);
+            buf_counts = buf_counts.add(unit_counts);
+        }
+
+        if !buf.is_empty() {
+            out.push(buf.join("\n\n"));
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    split_prose_to_fit(text, target_tokens)
 }
 
 fn split_by_separator(text: &str, sep: &str, keep_sep: bool) -> Option<Vec<String>> {
@@ -315,34 +575,34 @@ fn split_sentences(text: &str) -> Vec<String> {
 
 fn pack_or_recurse(parts: Vec<String>, joiner: &str, target_tokens: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let mut buf = String::new();
+    let mut buf: Vec<String> = Vec::new();
+    let mut buf_counts = CharCounts::default();
 
     for part in parts {
-        if estimate_tokens(&part) > target_tokens {
+        let part_counts = CharCounts::from_str(&part);
+        if part_counts.tokens() > target_tokens {
             if !buf.is_empty() {
-                out.push(std::mem::take(&mut buf));
+                out.push(buf.join(joiner));
+                buf.clear();
+                buf_counts = CharCounts::default();
             }
-            out.extend(split_text_to_fit(&part, target_tokens));
+            out.extend(split_prose_to_fit(&part, target_tokens));
             continue;
         }
 
-        let candidate = if buf.is_empty() {
-            part.clone()
+        if buf.is_empty() || buf_counts.add(part_counts).tokens() <= target_tokens {
+            buf.push(part);
+            buf_counts = buf_counts.add(part_counts);
         } else {
-            format!("{buf}{joiner}{part}")
-        };
-        if estimate_tokens(&candidate) <= target_tokens {
-            buf = candidate;
-        } else {
-            if !buf.is_empty() {
-                out.push(buf);
-            }
-            buf = part;
+            out.push(buf.join(joiner));
+            buf.clear();
+            buf.push(part);
+            buf_counts = part_counts;
         }
     }
 
     if !buf.is_empty() {
-        out.push(buf);
+        out.push(buf.join(joiner));
     }
     out
 }
@@ -351,13 +611,24 @@ fn hard_split_chars(text: &str, target_tokens: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut last_end = 0usize;
+    let mut cur = CharCounts::default();
 
     for (idx, ch) in text.char_indices() {
         let end = idx + ch.len_utf8();
-        let slice = &text[start..end];
-        if estimate_tokens(slice) > target_tokens && last_end > start {
+        let ch_counts = if ch.is_whitespace() {
+            CharCounts::default()
+        } else if is_cjk_char(ch) {
+            CharCounts { cjk: 1, non_cjk: 0 }
+        } else {
+            CharCounts { cjk: 0, non_cjk: 1 }
+        };
+        let next_counts = cur.add(ch_counts);
+        if next_counts.tokens() > target_tokens && last_end > start {
             out.push(text[start..last_end].to_string());
             start = last_end;
+            cur = ch_counts;
+        } else {
+            cur = next_counts;
         }
         last_end = end;
     }
@@ -386,49 +657,35 @@ fn pack_segments_into_chunks(
 
     while !queue.is_empty() {
         let mut current = std::mem::take(&mut carry);
+        let mut cur_counts = current
+            .iter()
+            .fold(CharCounts::default(), |acc, s| acc.add(s.counts));
         let mut consumed_any = false;
 
         while let Some(next_seg) = queue.front() {
-            let next_text = if current.is_empty() {
-                next_seg.text.clone()
-            } else {
-                let mut combined = current
-                    .iter()
-                    .map(|s| s.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                combined.push_str("\n\n");
-                combined.push_str(&next_seg.text);
-                combined
-            };
-
-            if !current.is_empty() && estimate_tokens(&next_text) > target_tokens {
+            if !current.is_empty() && cur_counts.add(next_seg.counts).tokens() > target_tokens {
                 if !consumed_any {
-                    let carry_text = current
-                        .iter()
-                        .map(|s| s.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    let carry_tokens = estimate_tokens(&carry_text);
+                    let carry_tokens = cur_counts.tokens();
                     let remaining_budget = target_tokens.saturating_sub(carry_tokens);
 
-                    if remaining_budget > 0 {
+                    if remaining_budget > 0 && !next_seg.is_atomic {
                         let pieces: Vec<String> = split_text_to_fit(&next_seg.text, remaining_budget)
                             .into_iter()
                             .map(|p| p.trim().to_string())
                             .filter(|p| !p.is_empty())
                             .collect();
                         if pieces.len() > 1
-                            && estimate_tokens(&format!("{carry_text}\n\n{}", pieces[0]))
-                                <= target_tokens
+                            && cur_counts.add(CharCounts::from_str(&pieces[0])).tokens() <= target_tokens
                         {
                             let orig = queue.pop_front().unwrap();
                             for piece in pieces.into_iter().rev() {
-                                queue.push_front(TextSegment {
-                                    text: piece,
-                                    page: orig.page,
-                                    bbox: orig.bbox,
-                                });
+                                let atomic = is_single_atomic_block(&piece);
+                                queue.push_front(TextSegment::new(
+                                    piece,
+                                    orig.page,
+                                    orig.bbox,
+                                    atomic,
+                                ));
                             }
                             continue;
                         }
@@ -436,12 +693,14 @@ fn pack_segments_into_chunks(
 
                     // Fallback when even a minimal split piece cannot share a chunk with carry
                     current.clear();
+                    cur_counts = CharCounts::default();
                     continue;
                 }
                 break;
             }
 
             let seg = queue.pop_front().unwrap();
+            cur_counts = cur_counts.add(seg.counts);
             current.push(seg);
             consumed_any = true;
         }
@@ -455,7 +714,7 @@ fn pack_segments_into_chunks(
             .map(|s| s.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let chunk_tokens = estimate_tokens(&chunk_text);
+        let chunk_tokens = cur_counts.tokens();
         let page_start = current
             .iter()
             .map(|s| s.page)
@@ -507,23 +766,20 @@ fn build_overlap_segments(segments: &[TextSegment], max_tokens: usize) -> Vec<Te
     }
 
     let mut chosen = Vec::new();
-    let mut acc_tokens = 0usize;
+    let mut acc_counts = CharCounts::default();
 
     for seg in segments.iter().rev() {
-        let seg_tokens = estimate_tokens(&seg.text);
-        if acc_tokens + seg_tokens <= max_tokens {
+        if acc_counts.add(seg.counts).tokens() <= max_tokens {
+            acc_counts = acc_counts.add(seg.counts);
             chosen.push(seg.clone());
-            acc_tokens += seg_tokens;
         } else {
-            let remaining = max_tokens.saturating_sub(acc_tokens);
-            if remaining > 0 {
-                let tail = trailing_text_slice(&seg.text, remaining);
-                if !tail.is_empty() {
-                    chosen.push(TextSegment {
-                        text: tail,
-                        page: seg.page,
-                        bbox: seg.bbox,
-                    });
+            if !seg.is_atomic {
+                let remaining = max_tokens.saturating_sub(acc_counts.tokens());
+                if remaining > 0 {
+                    let tail = trailing_text_slice(&seg.text, remaining);
+                    if !tail.is_empty() {
+                        chosen.push(TextSegment::new(tail, seg.page, seg.bbox, false));
+                    }
                 }
             }
             break;
@@ -536,11 +792,20 @@ fn build_overlap_segments(segments: &[TextSegment], max_tokens: usize) -> Vec<Te
 
 fn trailing_text_slice(text: &str, max_tokens: usize) -> String {
     let mut start_byte = text.len();
-    for (idx, _) in text.char_indices().rev() {
-        let candidate = text[idx..].trim();
-        if estimate_tokens(candidate) > max_tokens {
+    let mut cur = CharCounts::default();
+    for (idx, ch) in text.char_indices().rev() {
+        let ch_counts = if ch.is_whitespace() {
+            CharCounts::default()
+        } else if is_cjk_char(ch) {
+            CharCounts { cjk: 1, non_cjk: 0 }
+        } else {
+            CharCounts { cjk: 0, non_cjk: 1 }
+        };
+        let next = cur.add(ch_counts);
+        if next.tokens() > max_tokens {
             break;
         }
+        cur = next;
         start_byte = idx;
     }
     let slice = text[start_byte..].trim();
@@ -953,5 +1218,136 @@ mod tests {
             ov_long_tokens >= 20,
             "Long prefix + short suffix overlap collapsed: ov={ov_long:?}, tokens={ov_long_tokens}"
         );
+    }
+
+    #[test]
+    fn preserves_display_math_code_fences_and_tables_as_atomic_blocks() {
+        let math_block = "$$\n\\begin{aligned}\nA x &= \\lambda x \\\\\n\\det(A - \\lambda I) &= 0\n\\end{aligned}\n$$";
+        let code_block = "```rust\nfn eigenvalue_step(x: f64) -> f64 {\n    x * 0.5 + 1.0\n}\n```";
+        let table_block = "| Symbol | Meaning | Unit |\n| --- | --- | --- |\n| E | Energy | J |\n| p | Momentum | kg*m/s |";
+        let prose_pad = "Introductory explanation of linear operators and spectral decomposition. ".repeat(6);
+        let full_text = format!("{prose_pad}\n\n{math_block}\n\n{code_block}\n\n{table_block}\n\n{prose_pad}");
+
+        let doctree = DocTree {
+            title: "AtomicBlocks".to_string(),
+            kind: "md".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 1,
+                children: vec![],
+                blocks: vec![DocBlock {
+                    block_type: "text".to_string(),
+                    text: Some(full_text),
+                    page: 1,
+                    bbox: None,
+                    source: None,
+                    image_path: None,
+                    slide_image_path: None,
+                }],
+            }],
+        };
+
+        let (_secs, chunks) = chunk_doctree("m-atomic", &doctree, 140, 35);
+        assert!(chunks.len() >= 3);
+        for c in &chunks {
+            assert!(c.token_count > 0 && c.token_count <= 140, "tok={}", c.token_count);
+        }
+        assert!(
+            chunks.iter().any(|c| c.text.contains(math_block)),
+            "Expected display math block to remain atomic in one chunk"
+        );
+        assert!(
+            chunks.iter().any(|c| c.text.contains(code_block)),
+            "Expected fenced code block to remain atomic in one chunk"
+        );
+        assert!(
+            chunks.iter().any(|c| c.text.contains(table_block)),
+            "Expected Markdown table to remain atomic in one chunk"
+        );
+
+        // Verify overlap never splits inside $$...$$
+        for c in &chunks {
+            let dd_count = count_unescaped_double_dollars(&c.text);
+            assert_eq!(dd_count % 2, 0, "Unbalanced $$ in chunk: {:?}", c.text);
+        }
+    }
+
+    #[test]
+    fn oversized_atomic_block_falls_back_within_target_tokens() {
+        let huge_math = format!(
+            "$$\n{}\n$$",
+            (0..30)
+                .map(|i| format!("x_{i} + y_{i} = z_{i} \\\\"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let doctree = DocTree {
+            title: "HugeMath".to_string(),
+            kind: "md".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 1,
+                children: vec![],
+                blocks: vec![DocBlock {
+                    block_type: "text".to_string(),
+                    text: Some(huge_math),
+                    page: 1,
+                    bbox: None,
+                    source: None,
+                    image_path: None,
+                    slide_image_path: None,
+                }],
+            }],
+        };
+        let (_secs, chunks) = chunk_doctree("m-huge-math", &doctree, 80, 15);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(c.token_count > 0 && c.token_count <= 80, "tok={}", c.token_count);
+        }
+    }
+
+    #[test]
+    fn linear_time_packing_5000_segments_stress() {
+        let blocks: Vec<DocBlock> = (0..5000)
+            .map(|i| DocBlock {
+                block_type: "text".to_string(),
+                text: Some(format!("Segment {i} brief note.")),
+                page: 1,
+                bbox: None,
+                source: None,
+                image_path: None,
+                slide_image_path: None,
+            })
+            .collect();
+        let doctree = DocTree {
+            title: "Stress".to_string(),
+            kind: "txt".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 1,
+                children: vec![],
+                blocks,
+            }],
+        };
+
+        let start = std::time::Instant::now();
+        let (_secs, chunks) = chunk_doctree("m-stress", &doctree, 200, 30);
+        assert!(!chunks.is_empty());
+        assert!(start.elapsed().as_secs_f64() < 2.0, "took {:?}", start.elapsed());
     }
 }

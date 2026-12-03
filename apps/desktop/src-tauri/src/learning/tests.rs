@@ -673,7 +673,8 @@ async fn cross_course_plan_practice_generate_and_import_exam_questions_are_visib
                 "difficulty": "intermediate",
                 "stem": "Cross-course synthesis question without KP",
                 "options": [],
-                "answer_key": "Combine Alpha and Beta"
+                "answer_key": "Combine Alpha and Beta",
+                "rubric": "Explain how Alpha and Beta combine cleanly (1.0)."
             }
         ]
     })
@@ -764,7 +765,8 @@ async fn cross_course_plan_practice_generate_and_import_exam_questions_are_visib
                 "difficulty": "challenge",
                 "stem": "Imported exam question for cross-course plan",
                 "options": [],
-                "answer_key": "Key relation"
+                "answer_key": "Key relation",
+                "rubric": "State the key relation between Alpha and Beta accurately (1.0)."
             }
         ]
     })

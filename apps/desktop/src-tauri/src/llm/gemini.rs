@@ -448,62 +448,13 @@ impl ChatProvider for GeminiProvider {
         cancel: CancellationToken,
         tx: mpsc::UnboundedSender<ChatEvent>,
     ) -> AppResult<Option<Usage>> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-        let body = build_text_payload(&req.messages, false, req.temperature, req.max_tokens)?;
-        let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
-        let url = format!(
-            "{}/models/{model_id}:streamGenerateContent?alt=sse",
-            gemini_base_url(&self.base_url)
-        );
-
-        let mut stream = send_stream_with_retry(
-            self.transport.as_ref(),
-            TransportRequest {
-                method: TransportMethod::Post,
-                url,
-                headers: gemini_headers(&self.api_key),
-                body: Some(body),
-                timeout: None,
-            },
-            &self.retry,
-            &cancel,
+        self.chat_stream_with_idle_timeout(
+            req,
+            cancel,
+            tx,
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
         )
-        .await?;
-
-        let mut parser = SseParser::new();
-        let mut last_usage: Option<Usage> = None;
-        let mut emit = |ev: ChatEvent| {
-            let _ = tx.send(ev);
-        };
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    emit(ChatEvent::Done { usage: last_usage.clone() });
-                    return Ok(last_usage);
-                }
-                next = stream.next() => {
-                    match next {
-                        Some(Ok(bytes)) => {
-                            for payload in parser.push(&bytes) {
-                                Self::handle_sse_payload(&payload, &mut last_usage, &mut emit)?;
-                            }
-                        }
-                        Some(Err(err)) => return Err(err),
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        for payload in parser.finish() {
-            Self::handle_sse_payload(&payload, &mut last_usage, &mut emit)?;
-        }
-
-        emit(ChatEvent::Done {
-            usage: last_usage.clone(),
-        });
-        Ok(last_usage)
+        .await
     }
 
     async fn complete_text(
@@ -591,6 +542,79 @@ impl ChatProvider for GeminiProvider {
         .await?;
 
         self.parse_non_stream_response(&resp.body, "multimodal")
+    }
+}
+
+impl GeminiProvider {
+    async fn chat_stream_with_idle_timeout(
+        &self,
+        req: ChatStreamRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ChatEvent>,
+        idle_timeout: Duration,
+    ) -> AppResult<Option<Usage>> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let body = build_text_payload(&req.messages, false, req.temperature, req.max_tokens)?;
+        let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
+        let url = format!(
+            "{}/models/{model_id}:streamGenerateContent?alt=sse",
+            gemini_base_url(&self.base_url)
+        );
+
+        let mut stream = send_stream_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: gemini_headers(&self.api_key),
+                body: Some(body),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut parser = SseParser::new();
+        let mut last_usage: Option<Usage> = None;
+        let mut emit = |ev: ChatEvent| {
+            let _ = tx.send(ev);
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    emit(ChatEvent::Done { usage: last_usage.clone() });
+                    return Ok(last_usage);
+                }
+                next = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            for payload in parser.push(&bytes) {
+                                Self::handle_sse_payload(&payload, &mut last_usage, &mut emit)?;
+                            }
+                        }
+                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(AppError::network(format!(
+                                "Gemini SSE stream stalled without chunks for {}s",
+                                idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        for payload in parser.finish() {
+            Self::handle_sse_payload(&payload, &mut last_usage, &mut emit)?;
+        }
+
+        emit(ChatEvent::Done {
+            usage: last_usage.clone(),
+        });
+        Ok(last_usage)
     }
 }
 
@@ -870,5 +894,60 @@ mod tests {
                 content: "Partial".to_string()
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_errors_on_stalled_sse_chunk_idle_timeout() {
+        use async_trait::async_trait;
+        use tokio::sync::Semaphore;
+
+        use crate::llm::gateway::RetryConfig;
+        use crate::llm::transport::{ByteStream, Transport, TransportResponse};
+
+        struct StalledStreamTransport;
+
+        #[async_trait]
+        impl Transport for StalledStreamTransport {
+            async fn send(&self, _req: TransportRequest) -> AppResult<TransportResponse> {
+                unreachable!()
+            }
+            async fn send_stream(
+                &self,
+                _req: TransportRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<ByteStream> {
+                Ok(Box::pin(futures_util::stream::pending()))
+            }
+        }
+
+        let provider = GeminiProvider::new(
+            "gem1".to_string(),
+            "http://127.0.0.1:1".to_string(),
+            "sk-gem".to_string(),
+            HashMap::new(),
+            Arc::new(StalledStreamTransport),
+            Arc::new(Semaphore::new(2)),
+            RetryConfig::no_retry(),
+        );
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let err = provider
+            .chat_stream_with_idle_timeout(
+                ChatStreamRequest {
+                    model: "gemini-2.5-flash".to_string(),
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "hi".to_string(),
+                    }],
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+                tx,
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "network");
+        assert!(err.message.contains("stalled"));
     }
 }

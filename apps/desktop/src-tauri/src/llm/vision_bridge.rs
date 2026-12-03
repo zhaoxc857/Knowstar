@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
@@ -9,6 +10,17 @@ use rusqlite::Connection;
 use tokio_util::sync::CancellationToken;
 
 const VISION_CONCURRENCY: usize = 5;
+const MAX_VISION_IMAGES: usize = 32;
+const MAX_CONSECUTIVE_TRANSIENT_FAILURES: usize = 3;
+const MAX_VISION_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 use crate::llm::gateway::LlmGateway;
 use crate::llm::{
@@ -18,7 +30,7 @@ use crate::llm::{
 use crate::providers::{self, ProviderConfig};
 use crate::secrets::SecretStore;
 use crate::settings::{self, ModelRole};
-use crate::sidecar::{DocSection, DocTree};
+use crate::sidecar::{DocSection, DocTree, SidecarClient};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisionOutcome {
@@ -163,12 +175,37 @@ pub async fn enrich_doctree_with_vision<F>(
     secrets: &dyn SecretStore,
     doctree: &mut DocTree,
     enable_vision: bool,
+    on_progress: F,
+) -> VisionOutcome
+where
+    F: FnMut(u64, u64),
+{
+    let guard = CancelOnDrop(CancellationToken::new());
+    enrich_doctree_with_vision_cancellable(
+        llm,
+        db,
+        secrets,
+        doctree,
+        enable_vision,
+        guard.0.clone(),
+        on_progress,
+    )
+    .await
+}
+
+pub async fn enrich_doctree_with_vision_cancellable<F>(
+    llm: &LlmGateway,
+    db: &Mutex<Connection>,
+    secrets: &dyn SecretStore,
+    doctree: &mut DocTree,
+    enable_vision: bool,
+    cancel: CancellationToken,
     mut on_progress: F,
 ) -> VisionOutcome
 where
     F: FnMut(u64, u64),
 {
-    let targets = collect_image_targets(doctree);
+    let mut targets = collect_image_targets(doctree);
     if targets.is_empty() {
         return VisionOutcome {
             vision_used: false,
@@ -183,6 +220,21 @@ where
             vision_skipped_reason: Some("disabled".to_string()),
             warnings: Vec::new(),
         };
+    }
+
+    let mut batch_warnings: Vec<(String, String)> = Vec::new();
+    if targets.len() > MAX_VISION_IMAGES {
+        let orig_len = targets.len();
+        let mut sampled = Vec::with_capacity(MAX_VISION_IMAGES);
+        for i in 0..MAX_VISION_IMAGES {
+            let pick = (i * orig_len) / MAX_VISION_IMAGES;
+            sampled.push(targets[pick].clone());
+        }
+        targets = sampled;
+        batch_warnings.push((
+            "vision_truncated".to_string(),
+            format!("Sampled {MAX_VISION_IMAGES} of {orig_len} images for vision enrichment"),
+        ));
     }
 
     let target = {
@@ -213,6 +265,9 @@ where
     let mut completed = 0u64;
     let mut indexed_warnings: Vec<(usize, String, String)> = Vec::new();
     let provider = llm.provider_for(&target.config, target.model_caps.clone());
+    let trip_token = cancel.child_token();
+    let consecutive_transient_failures = Arc::new(AtomicUsize::new(0));
+    let circuit_tripped = Arc::new(AtomicBool::new(false));
 
     on_progress(0, total);
 
@@ -220,7 +275,14 @@ where
         .map(|(idx, (coord, image_path))| {
             let provider = Arc::clone(&provider);
             let model = target.model.clone();
+            let trip_token = trip_token.clone();
+            let consecutive_transient_failures = Arc::clone(&consecutive_transient_failures);
+            let circuit_tripped = Arc::clone(&circuit_tripped);
             async move {
+                if trip_token.is_cancelled() {
+                    return (idx, coord, None);
+                }
+
                 let bytes = match tokio::fs::read(&image_path).await {
                     Ok(b) => b,
                     Err(e) => {
@@ -228,13 +290,28 @@ where
                         return (
                             idx,
                             coord,
-                            Err((
+                            Some(Err((
                                 "vision_failed".to_string(),
                                 format!("Vision enrichment failed to read image: {e}"),
-                            )),
+                            ))),
                         );
                     }
                 };
+                if bytes.len() > MAX_VISION_IMAGE_BYTES {
+                    log::warn!("Skipping oversized vision image ({} bytes)", bytes.len());
+                    return (
+                        idx,
+                        coord,
+                        Some(Err((
+                            "vision_failed".to_string(),
+                            format!(
+                                "Vision enrichment skipped oversized image ({} bytes > {} limit)",
+                                bytes.len(),
+                                MAX_VISION_IMAGE_BYTES
+                            ),
+                        ))),
+                    );
+                }
 
                 let mime = mime_for_image_path(&image_path);
                 let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
@@ -269,20 +346,39 @@ where
                             temperature: None,
                             max_tokens: None,
                         },
-                        CancellationToken::new(),
+                        trip_token.child_token(),
                     )
                     .await
                 {
-                    Ok(ok) => (idx, coord, Ok((ok.content, ok.usage))),
+                    Ok(ok) => {
+                        consecutive_transient_failures.store(0, Ordering::SeqCst);
+                        (idx, coord, Some(Ok((ok.content, ok.usage))))
+                    }
                     Err(err) => {
+                        if err.code == "cancelled" || trip_token.is_cancelled() {
+                            return (idx, coord, None);
+                        }
+                        if err.code == "auth" {
+                            circuit_tripped.store(true, Ordering::SeqCst);
+                            trip_token.cancel();
+                        } else if matches!(
+                            err.code,
+                            "rate_limited" | "network" | "http" | "provider_error"
+                        ) {
+                            let prev = consecutive_transient_failures.fetch_add(1, Ordering::SeqCst);
+                            if prev + 1 >= MAX_CONSECUTIVE_TRANSIENT_FAILURES {
+                                circuit_tripped.store(true, Ordering::SeqCst);
+                                trip_token.cancel();
+                            }
+                        }
                         log::warn!("Vision call failed for {image_path}: {err}");
                         (
                             idx,
                             coord,
-                            Err((
+                            Some(Err((
                                 "vision_failed".to_string(),
                                 format!("Vision enrichment failed for image: {}", err.message),
-                            )),
+                            ))),
                         )
                     }
                 }
@@ -290,9 +386,13 @@ where
         })
         .buffer_unordered(VISION_CONCURRENCY);
 
-    while let Some((idx, coord, result)) = pending.next().await {
+    while let Some((idx, coord, maybe_result)) = pending.next().await {
         completed += 1;
         on_progress(completed, total);
+
+        let Some(result) = maybe_result else {
+            continue;
+        };
 
         match result {
             Ok((desc, usage)) => {
@@ -332,14 +432,25 @@ where
     }
 
     indexed_warnings.sort_by_key(|(idx, _, _)| *idx);
-    let warnings: Vec<(String, String)> = indexed_warnings
-        .into_iter()
-        .map(|(_, code, msg)| (code, msg))
-        .collect();
+    let mut warnings = batch_warnings;
+    warnings.extend(
+        indexed_warnings
+            .into_iter()
+            .map(|(_, code, msg)| (code, msg)),
+    );
+    if circuit_tripped.load(Ordering::SeqCst) {
+        warnings.push((
+            "vision_circuit_open".to_string(),
+            "Vision enrichment halted early after authentication or repeated upstream failures"
+                .to_string(),
+        ));
+    }
 
     let vision_used = succeeded > 0;
     let vision_skipped_reason = if vision_used {
         None
+    } else if cancel.is_cancelled() && !circuit_tripped.load(Ordering::SeqCst) {
+        Some("cancelled".to_string())
     } else {
         Some("vision_failed".to_string())
     };
@@ -382,6 +493,28 @@ pub async fn analyze_mistake_image(
     image_path: &Path,
     ocr_text: &str,
 ) -> MistakeVisionOutcome {
+    let guard = CancelOnDrop(CancellationToken::new());
+    analyze_mistake_image_with_sidecar(
+        llm,
+        db,
+        secrets,
+        None,
+        image_path,
+        ocr_text,
+        guard.0.clone(),
+    )
+    .await
+}
+
+pub async fn analyze_mistake_image_with_sidecar(
+    llm: &LlmGateway,
+    db: &Mutex<Connection>,
+    secrets: &dyn SecretStore,
+    sidecar: Option<&dyn SidecarClient>,
+    image_path: &Path,
+    ocr_text: &str,
+    cancel: CancellationToken,
+) -> MistakeVisionOutcome {
     let target = {
         let Ok(conn) = db.lock() else {
             return MistakeVisionOutcome {
@@ -402,20 +535,49 @@ pub async fn analyze_mistake_image(
         }
     };
 
-    let bytes = match tokio::fs::read(image_path).await {
-        Ok(b) => b,
-        Err(err) => {
-            log::warn!("Failed reading mistake image for vision analysis: {err}");
+    let prepared = if let Some(sc) = sidecar {
+        let should_prepare = tokio::fs::metadata(image_path)
+            .await
+            .map(|m| m.len() > 250_000)
+            .unwrap_or(false);
+        if should_prepare {
+            sc.prepare_vision_image(image_path.to_string_lossy().into_owned(), 1280)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let data_uri = if let Some(prep) = prepared {
+        format!("data:{};base64,{}", prep.mime, prep.data_base64)
+    } else {
+        let bytes = match tokio::fs::read(image_path).await {
+            Ok(b) => b,
+            Err(err) => {
+                log::warn!("Failed reading mistake image for vision analysis: {err}");
+                return MistakeVisionOutcome {
+                    analysis: None,
+                    vision_used: false,
+                    warnings: vec!["vision_failed_ocr_only".to_string()],
+                };
+            }
+        };
+        if bytes.len() > MAX_VISION_IMAGE_BYTES {
+            log::warn!("Skipping oversized mistake vision image ({} bytes)", bytes.len());
             return MistakeVisionOutcome {
                 analysis: None,
                 vision_used: false,
                 warnings: vec!["vision_failed_ocr_only".to_string()],
             };
         }
+        let mime = mime_for_image_path(&image_path.to_string_lossy());
+        format!("data:{mime};base64,{}", STANDARD.encode(&bytes))
     };
 
-    let mime = mime_for_image_path(&image_path.to_string_lossy());
-    let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
     let provider = llm.provider_for(&target.config, target.model_caps.clone());
 
     let user_prompt = if ocr_text.trim().is_empty() {
@@ -454,7 +616,7 @@ pub async fn analyze_mistake_image(
                 temperature: Some(0.1),
                 max_tokens: None,
             },
-            CancellationToken::new(),
+            cancel,
         )
         .await
     {
@@ -1117,5 +1279,227 @@ mod tests {
                 .unwrap()
                 .contains("Anthropic vision summary")
         );
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_trips_on_401_and_consecutive_5xx() {
+        let dir = tempdir().unwrap();
+        let mut blocks = Vec::new();
+        for idx in 0..10 {
+            let p = dir.path().join(format!("img_{idx}.png"));
+            std::fs::write(&p, b"\x89PNG\r\n\x1a\nfake").unwrap();
+            blocks.push(DocBlock {
+                block_type: "image".to_string(),
+                text: Some("OCR fallback".to_string()),
+                page: idx + 1,
+                bbox: None,
+                source: Some("ocr".to_string()),
+                image_path: Some(p.to_string_lossy().into_owned()),
+                slide_image_path: None,
+            });
+        }
+        let make_tree = || DocTree {
+            title: "CB Test".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 10,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 10,
+                children: vec![],
+                blocks: blocks.clone(),
+            }],
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server.uri(),
+                api_key: Some("sk-bad".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "vl-model",
+            &ModelCaps {
+                vision: true,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "vl-model".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let llm = test_gateway();
+
+        let mut dt_401 = make_tree();
+        let out_401 = enrich_doctree_with_vision(&llm, &db, &secrets, &mut dt_401, true, |_, _| {}).await;
+        assert!(!out_401.vision_used);
+        assert!(out_401.warnings.iter().any(|(c, _)| c == "vision_circuit_open"));
+        let reqs_401 = server.received_requests().await.unwrap();
+        assert!(reqs_401.len() <= VISION_CONCURRENCY, "got {} reqs", reqs_401.len());
+
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("server err"))
+            .mount(&server)
+            .await;
+        let mut dt_500 = make_tree();
+        let out_500 = enrich_doctree_with_vision(&llm, &db, &secrets, &mut dt_500, true, |_, _| {}).await;
+        assert!(!out_500.vision_used);
+        assert!(out_500.warnings.iter().any(|(c, _)| c == "vision_circuit_open"));
+        let reqs_500 = server.received_requests().await.unwrap();
+        assert!(reqs_500.len() < 10, "expected <10 reqs on 500 circuit open, got {}", reqs_500.len());
+
+        // Pre-cancelled token exits immediately without issuing API requests.
+        server.reset().await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut dt_cancel = make_tree();
+        let out_cancel = enrich_doctree_with_vision_cancellable(
+            &llm,
+            &db,
+            &secrets,
+            &mut dt_cancel,
+            true,
+            cancel,
+            |_, _| {},
+        )
+        .await;
+        assert!(!out_cancel.vision_used);
+        assert_eq!(out_cancel.vision_skipped_reason.as_deref(), Some("cancelled"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn caps_targets_above_max_vision_images() {
+        let dir = tempdir().unwrap();
+        let mut blocks = Vec::new();
+        for idx in 0..40 {
+            let p = dir.path().join(format!("cap_{idx}.png"));
+            std::fs::write(&p, b"\x89PNG\r\n\x1a\nfake").unwrap();
+            blocks.push(DocBlock {
+                block_type: "image".to_string(),
+                text: None,
+                page: idx + 1,
+                bbox: None,
+                source: Some("native".to_string()),
+                image_path: Some(p.to_string_lossy().into_owned()),
+                slide_image_path: None,
+            });
+        }
+        let mut doctree = DocTree {
+            title: "Many Images".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 40,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 40,
+                children: vec![],
+                blocks,
+            }],
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "OK" } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+            })))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server.uri(),
+                api_key: Some("sk-ok".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "vl-model",
+            &ModelCaps {
+                vision: true,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: None,
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "vl-model".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let llm = test_gateway();
+        let outcome = enrich_doctree_with_vision(&llm, &db, &secrets, &mut doctree, true, |_, _| {}).await;
+        assert!(outcome.vision_used);
+        assert!(outcome.warnings.iter().any(|(c, _)| c == "vision_truncated"));
+        assert_eq!(server.received_requests().await.unwrap().len(), MAX_VISION_IMAGES);
     }
 }

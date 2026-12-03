@@ -106,14 +106,92 @@ fn stage_order_weight(stage: &str) -> usize {
     }
 }
 
+fn resolve_schedule_is_zh(conn: &Connection, locale: Option<&str>) -> AppResult<bool> {
+    if let Some(raw) = locale.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            return Ok(true);
+        }
+        if lower.starts_with("en") {
+            return Ok(false);
+        }
+        return Err(AppError::invalid_input(format!(
+            "Unsupported locale for schedule generation: {raw}"
+        )));
+    }
+    let app_settings = crate::settings::get_settings(conn)?;
+    Ok(app_settings.ui_lang.to_ascii_lowercase().starts_with("zh"))
+}
+
+fn localized_stage_prefix(stage: &str, is_zh: bool) -> &'static str {
+    if is_zh {
+        match stage {
+            "preview" => "预习：",
+            "learn" => "正式学习：",
+            "practice" => "课后练习：",
+            "mistakes" => "错题集：",
+            "review" => "复习：",
+            _ => "学习：",
+        }
+    } else {
+        match stage {
+            "preview" => "Preview: ",
+            "learn" => "Learn: ",
+            "practice" => "Practice: ",
+            "mistakes" => "Mistakes: ",
+            "review" => "Review: ",
+            _ => "Study: ",
+        }
+    }
+}
+
+fn strip_known_stage_prefix(title: &str) -> &str {
+    const PREFIXES: &[&str] = &[
+        "Preview: ",
+        "Learn: ",
+        "Practice: ",
+        "Mistakes: ",
+        "Review: ",
+        "Study: ",
+        "预习：",
+        "正式学习：",
+        "课后练习：",
+        "错题集：",
+        "复习：",
+        "学习：",
+        "预习:",
+        "正式学习:",
+        "课后练习:",
+        "错题集:",
+        "复习:",
+        "学习:",
+    ];
+    let trimmed = title.trim();
+    for prefix in PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
 pub fn plan_generate_schedule(
     conn: &mut Connection,
     plan_id: &str,
+) -> AppResult<Vec<PlanDailyTaskView>> {
+    plan_generate_schedule_with_locale(conn, plan_id, None)
+}
+
+pub fn plan_generate_schedule_with_locale(
+    conn: &mut Connection,
+    plan_id: &str,
+    locale: Option<&str>,
 ) -> AppResult<Vec<PlanDailyTaskView>> {
     let trimmed = plan_id.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("planId cannot be empty"));
     }
+    let is_zh = resolve_schedule_is_zh(conn, locale)?;
 
     let plan_row: Option<(String, Option<i64>, Option<String>)> = conn
         .query_row(
@@ -196,19 +274,12 @@ pub fn plan_generate_schedule(
             };
 
             for stage in stages {
-                let stage_label = match stage {
-                    "preview" => "Preview",
-                    "learn" => "Learn",
-                    "practice" => "Practice",
-                    "mistakes" => "Mistakes",
-                    "review" => "Review",
-                    _ => "Study",
-                };
+                let stage_prefix = localized_stage_prefix(stage, is_zh);
                 drafts.push(DraftDailyItem {
                     course_id: cid.clone(),
                     kp_id: Some(kp.kp_id.clone()),
                     stage,
-                    title: format!("{stage_label}: {}", kp.title),
+                    title: format!("{stage_prefix}{}", kp.title),
                     stage_weight: stage_order_weight(stage),
                 });
             }
@@ -245,18 +316,13 @@ pub fn plan_generate_schedule(
         };
 
         for (cid, label) in targets {
-            for (stage, prefix) in [
-                ("preview", "Preview"),
-                ("learn", "Learn"),
-                ("practice", "Practice"),
-                ("mistakes", "Mistakes"),
-                ("review", "Review"),
-            ] {
+            for stage in ["preview", "learn", "practice", "mistakes", "review"] {
+                let stage_prefix = localized_stage_prefix(stage, is_zh);
                 drafts.push(DraftDailyItem {
                     course_id: cid.clone(),
                     kp_id: None,
                     stage,
-                    title: format!("{prefix}: {label}"),
+                    title: format!("{stage_prefix}{label}"),
                     stage_weight: stage_order_weight(stage),
                 });
             }
@@ -299,7 +365,8 @@ pub fn plan_generate_schedule(
             if let Some(kid) = kp_id_opt {
                 completed_kp_stages.insert((kid, stage));
             } else {
-                completed_title_stages.insert((title, stage));
+                completed_title_stages
+                    .insert((strip_known_stage_prefix(&title).to_string(), stage));
             }
         }
     }
@@ -311,7 +378,10 @@ pub fn plan_generate_schedule(
             if let Some(ref kid) = item.kp_id {
                 !completed_kp_stages.contains(&(kid.clone(), item.stage.to_string()))
             } else {
-                !completed_title_stages.contains(&(item.title.clone(), item.stage.to_string()))
+                !completed_title_stages.contains(&(
+                    strip_known_stage_prefix(&item.title).to_string(),
+                    item.stage.to_string(),
+                ))
             }
         })
         .collect();
@@ -644,5 +714,55 @@ mod tests {
 
         let ok_task = plan_daily_task_update_status(&conn, "t_act", true).unwrap();
         assert!(ok_task.completed);
+    }
+
+    #[test]
+    fn plan_generate_schedule_localizes_prefixes_and_dedups_fallback_across_locale_switch() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("sched_i18n.db")).unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Linear Algebra", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m_i18n', ?1, 'pdf', 'Matrices.pdf', 'mat.pdf', 'sha-i18n', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Week 1".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(course.id),
+                material_ids: vec!["m_i18n".to_string()],
+            },
+        )
+        .unwrap();
+
+        let zh_tasks =
+            plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("zh-CN")).unwrap();
+        assert_eq!(zh_tasks.len(), 5);
+        assert!(zh_tasks.iter().any(|t| t.title == "预习：Matrices.pdf"));
+        assert!(zh_tasks.iter().any(|t| t.title == "正式学习：Matrices.pdf"));
+
+        let preview_id = zh_tasks
+            .iter()
+            .find(|t| t.stage == "preview")
+            .unwrap()
+            .id
+            .clone();
+        plan_daily_task_update_status(&conn, &preview_id, true).unwrap();
+
+        // Regenerating in en-US preserves completed fallback task without duplicating preview!
+        let en_tasks =
+            plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("en-US")).unwrap();
+        assert_eq!(en_tasks.iter().filter(|t| t.stage == "preview").count(), 1);
+        assert!(en_tasks.iter().any(|t| t.title == "Learn: Matrices.pdf"));
+
+        let bad = plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("fr-FR")).unwrap_err();
+        assert_eq!(bad.code, "invalid_input");
     }
 }

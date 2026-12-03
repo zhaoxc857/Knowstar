@@ -472,6 +472,31 @@ pub fn extract_json_str(raw: &str) -> &str {
         .unwrap_or(cleaned)
 }
 
+const MAX_REPAIR_EXCERPT_CHARS: usize = 3_000;
+
+fn truncate_repair_excerpt(raw: &str) -> String {
+    let char_count = raw.chars().count();
+    if char_count <= MAX_REPAIR_EXCERPT_CHARS {
+        return raw.to_string();
+    }
+    let head_end = raw
+        .char_indices()
+        .nth(1_800)
+        .map(|(i, _)| i)
+        .unwrap_or(raw.len());
+    let tail_start = raw
+        .char_indices()
+        .nth(char_count.saturating_sub(1_000))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    format!(
+        "{}\n...[truncated {} chars]...\n{}",
+        &raw[..head_end],
+        char_count - 2_800,
+        &raw[tail_start..]
+    )
+}
+
 fn push_repair_turn(
     conversation: &mut Vec<ChatMessage>,
     previous_content: String,
@@ -480,7 +505,7 @@ fn push_repair_turn(
     let assistant_content = if previous_content.trim().is_empty() {
         "[empty response]".to_string()
     } else {
-        previous_content
+        truncate_repair_excerpt(&previous_content)
     };
     conversation.push(ChatMessage {
         role: ChatRole::Assistant,
@@ -516,17 +541,17 @@ pub fn repair_unescaped_latex_in_json(raw: &str) -> String {
 
         if ch == '\\' {
             match chars.peek().copied() {
-                Some('"' | '\\' | '/' | 'n') => {
+                Some('"' | '\\' | '/') => {
                     out.push('\\');
                     if let Some(next) = chars.next() {
                         out.push(next);
                     }
                 }
-                Some('b' | 'f' | 'r' | 't') => {
-                    // Check whether this is actually a LaTeX command like `\frac`, `\beta`, `\times`, `\right`
+                Some('b' | 'f' | 'n' | 'r' | 't') => {
+                    // Check whether this is actually a LaTeX command like `\frac`, `\beta`, `\nu`, `\times`, `\right`
                     let mut clone = chars.clone();
                     let esc_ch = clone.next().unwrap();
-                    let next_word: String = clone.take(6).collect();
+                    let next_word: String = clone.take(8).collect();
                     let looks_like_latex = match esc_ch {
                         'f' => next_word.starts_with("rac") || next_word.starts_with("orall"),
                         'b' => {
@@ -538,6 +563,21 @@ pub fn repair_unescaped_latex_in_json(raw: &str) -> String {
                                 || next_word.starts_with("inom")
                                 || next_word.starts_with("old")
                                 || next_word.starts_with("mod")
+                        }
+                        'n' => {
+                            next_word.starts_with("abla")
+                                || next_word.starts_with("eq")
+                                || next_word.starts_with("ot")
+                                || next_word.starts_with("orm")
+                                || next_word.starts_with("atural")
+                                || next_word.starts_with("eg")
+                                || next_word.starts_with("earrow")
+                                || next_word.starts_with("warrow")
+                                || (next_word.starts_with("u")
+                                    && next_word
+                                        .chars()
+                                        .nth(1)
+                                        .is_none_or(|c| !c.is_ascii_alphabetic()))
                         }
                         't' => {
                             next_word.starts_with("imes")
@@ -660,6 +700,7 @@ where
                             "JSON failed schema validation after {MAX_REPAIR_RETRIES} repair retries: {schema_err}"
                         )));
                     }
+                    conversation = messages.to_vec();
                     push_repair_turn(
                         &mut conversation,
                         resp.content,
@@ -675,6 +716,7 @@ where
                         "Malformed JSON after {MAX_REPAIR_RETRIES} repair retries: {parse_err}"
                     )));
                 }
+                conversation = messages.to_vec();
                 push_repair_turn(
                     &mut conversation,
                     resp.content,
@@ -1467,5 +1509,64 @@ Trailing {extra} note."#;
             }
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_json_with_repair_keeps_only_latest_bounded_failure_turn_and_repairs_latex_n() {
+        let repaired = repair_unescaped_latex_in_json(r#"{"eq": "\nabla \cdot E + \nu \neq 0\nline2"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(parsed["eq"], "\\nabla \\cdot E + \\nu \\neq 0\nline2");
+
+        let server = MockServer::start().await;
+        let big_bad = "x".repeat(6000);
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceResponder {
+                calls: Arc::clone(&calls),
+                bodies: vec![
+                    serde_json::json!({
+                        "choices": [{"message": {"content": format!("BAD_ZERO_{big_bad}")}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }),
+                    serde_json::json!({
+                        "choices": [{"message": {"content": format!("BAD_ONE_{big_bad}")}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }),
+                    serde_json::json!({
+                        "choices": [{"message": {"content": "{\"title\":\"ok\",\"count\":3}"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    }),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let provider = make_provider(&server.uri());
+        let msgs = vec![ChatMessage {
+            role: ChatRole::User,
+            content: "Return JSON".to_string(),
+        }];
+        let (out, _usage) = complete_json_with_repair(
+            provider.as_ref(),
+            "gpt-4o",
+            &msgs,
+            false,
+            &CancellationToken::new(),
+            |s| serde_json::from_str::<SampleOut>(s).map_err(|e| e.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.count, 3);
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        let req2: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        let req2_msgs = req2["messages"].as_array().unwrap();
+        assert_eq!(req2_msgs.len(), 3);
+        let body_str = String::from_utf8_lossy(&reqs[2].body);
+        assert!(!body_str.contains("BAD_ZERO_"));
+        assert!(body_str.contains("BAD_ONE_"));
+        assert!(body_str.contains("[truncated"));
     }
 }

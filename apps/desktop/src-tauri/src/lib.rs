@@ -27,22 +27,34 @@ use crate::state::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let disable_single_instance = std::env::var("KNOWSTAR_DISABLE_SINGLE_INSTANCE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    let mut builder = tauri::Builder::default()
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        .plugin(tauri_plugin_opener::init());
+
+    if !disable_single_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+
+    builder
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            let data_dir = match std::env::var("KNOWSTAR_DATA_DIR") {
+                Ok(raw) if !raw.trim().is_empty() => std::path::PathBuf::from(raw.trim()),
+                _ => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&data_dir)?;
 
             let db_path = data_dir.join("knowstar.db");
@@ -72,7 +84,10 @@ pub fn run() {
                 llm,
                 streams: Arc::new(Mutex::new(HashMap::new())),
                 tasks: Arc::new(Mutex::new(HashMap::new())),
-                sidecar: Arc::new(SidecarManager::new(resource_dir.clone())),
+                sidecar: Arc::new(SidecarManager::with_dirs(
+                    resource_dir.clone(),
+                    Some(data_dir.clone()),
+                )),
                 data_dir,
                 resource_dir,
                 app_version: app.package_info().version.to_string(),
@@ -166,12 +181,17 @@ pub fn run() {
             {
                 let sidecar = Arc::clone(&state.sidecar);
                 if tokio::runtime::Handle::try_current().is_ok() {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = sidecar.shutdown().await;
+                    let handle = std::thread::spawn(move || {
+                        tauri::async_runtime::block_on(async move {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), sidecar.shutdown())
+                                .await;
+                        });
                     });
+                    let _ = handle.join();
                 } else {
                     tauri::async_runtime::block_on(async move {
-                        let _ = sidecar.shutdown().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(3), sidecar.shutdown())
+                            .await;
                     });
                 }
             }

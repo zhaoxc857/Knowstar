@@ -116,7 +116,8 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     await api.materialDelete("m1");
     await api.materialMoveToCourse("m1", "c2");
     const bytes = await api.materialReadBytes("m1");
-    expect(bytes).toEqual([37, 80, 68, 70]);
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(bytes)).toEqual([37, 80, 68, 70]);
     expect(await api.materialReadSlideImage("m1", 1)).toBe("data:image/png;base64,AAAA");
     await api.ragSearch({ query: "eigenvalues", courseId: "c1", limit: 5 });
     expect(await api.planList()).toHaveLength(1);
@@ -155,6 +156,16 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     expect(task.opts.data).toBeInstanceOf(Uint8Array);
     expect(task.opts.data).not.toBe(source);
     expect(Array.from(task.opts.data)).toEqual([10, 20, 30]);
+
+    mockIPC((cmd) => {
+      if (cmd === "material_read_bytes") {
+        return new Uint8Array([37, 80, 68, 70]).buffer;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const binaryBytes = await api.materialReadBytes("m_bin");
+    expect(binaryBytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(binaryBytes)).toEqual([37, 80, 68, 70]);
   });
 
   it("detects legacy_format_needs_libreoffice AppError", () => {

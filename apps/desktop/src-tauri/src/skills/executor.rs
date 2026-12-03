@@ -733,6 +733,264 @@ pub fn plan_section_batches(
     batches
 }
 
+fn map_retrieved_chunk_row(
+    r: &rusqlite::Row<'_>,
+    mat_ord_map: &HashMap<String, i64>,
+) -> rusqlite::Result<RetrievedChunk> {
+    let mid: String = r.get(1)?;
+    Ok(RetrievedChunk {
+        id: r.get(0)?,
+        material_ord: *mat_ord_map.get(&mid).unwrap_or(&0),
+        material_id: mid,
+        material_title: r.get(2)?,
+        section_id: r.get(3)?,
+        section_title: r.get(4)?,
+        page_start: r.get(5)?,
+        page_end: r.get(6)?,
+        ord: r.get(7)?,
+        text: r.get(8)?,
+    })
+}
+
+fn select_balanced_chunks(mut chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<RetrievedChunk> {
+    if top_k == 0 || chunks.len() <= top_k {
+        return chunks;
+    }
+
+    chunks.sort_by(|a, b| {
+        a.material_ord
+            .cmp(&b.material_ord)
+            .then_with(|| a.ord.cmp(&b.ord))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Group by material -> section (preserving first-seen order).
+    let mut mat_order: Vec<String> = Vec::new();
+    let mut mat_sec_order: HashMap<String, Vec<String>> = HashMap::new();
+    let mut buckets: HashMap<(String, String), std::collections::VecDeque<RetrievedChunk>> =
+        HashMap::new();
+
+    for c in chunks {
+        if !mat_sec_order.contains_key(&c.material_id) {
+            mat_order.push(c.material_id.clone());
+            mat_sec_order.insert(c.material_id.clone(), Vec::new());
+        }
+        let sec_list = mat_sec_order.get_mut(&c.material_id).unwrap();
+        if !buckets.contains_key(&(c.material_id.clone(), c.section_id.clone())) {
+            sec_list.push(c.section_id.clone());
+        }
+        buckets
+            .entry((c.material_id.clone(), c.section_id.clone()))
+            .or_default()
+            .push_back(c);
+    }
+
+    let mut mat_sec_cursor: HashMap<String, usize> =
+        mat_order.iter().map(|m| (m.clone(), 0usize)).collect();
+    let mut selected = Vec::with_capacity(top_k);
+
+    while selected.len() < top_k {
+        let mut progressed = false;
+        for mid in &mat_order {
+            if selected.len() >= top_k {
+                break;
+            }
+            let Some(secs) = mat_sec_order.get(mid) else {
+                continue;
+            };
+            if secs.is_empty() {
+                continue;
+            }
+            let start_idx = *mat_sec_cursor.get(mid).unwrap_or(&0);
+            for offset in 0..secs.len() {
+                let idx = (start_idx + offset) % secs.len();
+                let key = (mid.clone(), secs[idx].clone());
+                if let Some(q) = buckets.get_mut(&key)
+                    && let Some(chunk) = q.pop_front()
+                {
+                    selected.push(chunk);
+                    mat_sec_cursor.insert(mid.clone(), (idx + 1) % secs.len());
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    selected.sort_by(|a, b| {
+        a.material_ord
+            .cmp(&b.material_ord)
+            .then_with(|| a.ord.cmp(&b.ord))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    selected
+}
+
+fn expand_neighbors_batched(
+    conn: &Connection,
+    chunks: &mut Vec<RetrievedChunk>,
+    mat_ord_map: &HashMap<String, i64>,
+) -> AppResult<()> {
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashSet<String> = chunks.iter().map(|c| c.id.clone()).collect();
+    let mut ords_by_mat: HashMap<String, HashSet<i64>> = HashMap::new();
+    for c in chunks.iter() {
+        let entry = ords_by_mat.entry(c.material_id.clone()).or_default();
+        if c.ord > 0 {
+            entry.insert(c.ord - 1);
+        }
+        entry.insert(c.ord + 1);
+    }
+
+    for (mid, ords_set) in ords_by_mat {
+        if ords_set.is_empty() {
+            continue;
+        }
+        let ords: Vec<i64> = ords_set.into_iter().collect();
+        for batch in ords.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
+                "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
+                        c.page_start, c.page_end, c.ord, c.text
+                 FROM chunk c
+                 JOIN section s ON s.id = c.section_id
+                 JOIN material m ON m.id = c.material_id
+                 WHERE c.material_id = ? AND c.ord IN ({placeholders}) AND m.deleted_at IS NULL"
+            );
+            let mut bind: Vec<SqlValue> = Vec::with_capacity(1 + batch.len());
+            bind.push(SqlValue::Text(mid.clone()));
+            for &ord in batch {
+                bind.push(SqlValue::Integer(ord));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
+                map_retrieved_chunk_row(r, mat_ord_map)
+            })?;
+            for r in rows {
+                let nc = r?;
+                if seen.insert(nc.id.clone()) {
+                    chunks.push(nc);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retrieve_kp_scoped_chunks(
+    conn: &Connection,
+    scope: &ScopeContext,
+    kp_ids: &[String],
+    top_k: usize,
+    include_neighbors: bool,
+) -> AppResult<Vec<RetrievedChunk>> {
+    if kp_ids.is_empty() || scope.materials.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mat_ord_map: HashMap<String, i64> = scope
+        .materials
+        .iter()
+        .map(|(mid, _, _, _, ord)| (mid.clone(), *ord))
+        .collect();
+    let mat_ids: Vec<String> = scope.materials.iter().map(|m| m.0.clone()).collect();
+    let kp_placeholders = vec!["?"; kp_ids.len()].join(", ");
+    let mat_placeholders = vec!["?"; mat_ids.len()].join(", ");
+
+    let sql = format!(
+        "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
+                c.page_start, c.page_end, c.ord, c.text, kpc.kp_id
+         FROM knowledge_point_chunk kpc
+         JOIN chunk c ON c.id = kpc.chunk_id
+         JOIN section s ON s.id = c.section_id
+         JOIN material m ON m.id = c.material_id
+         WHERE kpc.kp_id IN ({kp_placeholders})
+           AND c.material_id IN ({mat_placeholders})
+           AND m.deleted_at IS NULL
+         ORDER BY kpc.relevance DESC, c.ord ASC"
+    );
+    let mut bind: Vec<SqlValue> = Vec::with_capacity(kp_ids.len() + mat_ids.len());
+    for kid in kp_ids {
+        bind.push(SqlValue::Text(kid.clone()));
+    }
+    for mid in &mat_ids {
+        bind.push(SqlValue::Text(mid.clone()));
+    }
+
+    let mut chunks: Vec<RetrievedChunk> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut covered_kps: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let chunk = map_retrieved_chunk_row(r, &mat_ord_map)?;
+            let kp_id: String = r.get(9)?;
+            Ok((chunk, kp_id))
+        })?;
+        for r in rows {
+            let (chunk, kp_id) = r?;
+            covered_kps.insert(kp_id);
+            if seen_ids.insert(chunk.id.clone()) {
+                chunks.push(chunk);
+            }
+        }
+    }
+
+    // Fallback to knowledge_point.section_id chunks for KPs without knowledge_point_chunk rows.
+    let missing_kps: Vec<String> = kp_ids
+        .iter()
+        .filter(|id| !covered_kps.contains(id.as_str()))
+        .cloned()
+        .collect();
+    if !missing_kps.is_empty() {
+        let m_kp_ph = vec!["?"; missing_kps.len()].join(", ");
+        let sec_sql = format!(
+            "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
+                    c.page_start, c.page_end, c.ord, c.text
+             FROM knowledge_point kp
+             JOIN chunk c ON c.section_id = kp.section_id
+             JOIN section s ON s.id = c.section_id
+             JOIN material m ON m.id = c.material_id
+             WHERE kp.id IN ({m_kp_ph})
+               AND kp.deleted_at IS NULL
+               AND c.material_id IN ({mat_placeholders})
+               AND m.deleted_at IS NULL
+             ORDER BY c.ord ASC"
+        );
+        let mut sec_bind: Vec<SqlValue> = Vec::with_capacity(missing_kps.len() + mat_ids.len());
+        for kid in &missing_kps {
+            sec_bind.push(SqlValue::Text(kid.clone()));
+        }
+        for mid in &mat_ids {
+            sec_bind.push(SqlValue::Text(mid.clone()));
+        }
+        let mut stmt = conn.prepare(&sec_sql)?;
+        let rows = stmt.query_map(params_from_iter(sec_bind), |r| {
+            map_retrieved_chunk_row(r, &mat_ord_map)
+        })?;
+        for r in rows {
+            let chunk = r?;
+            if seen_ids.insert(chunk.id.clone()) {
+                chunks.push(chunk);
+            }
+        }
+    }
+
+    if include_neighbors && !chunks.is_empty() && (top_k == 0 || chunks.len() < top_k) {
+        expand_neighbors_batched(conn, &mut chunks, &mat_ord_map)?;
+    }
+
+    if top_k > 0 && chunks.len() > top_k {
+        chunks = select_balanced_chunks(chunks, top_k);
+    }
+
+    Ok(chunks)
+}
+
 pub fn retrieve_chunks_sync(
     conn: &Connection,
     scope: &ScopeContext,
@@ -766,19 +1024,7 @@ pub fn retrieve_chunks_sync(
                 let bind: Vec<SqlValue> = sub_ids.into_iter().map(SqlValue::Text).collect();
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(bind), |r| {
-                    let mid: String = r.get(1)?;
-                    Ok(RetrievedChunk {
-                        id: r.get(0)?,
-                        material_ord: *mat_ord_map.get(&mid).unwrap_or(&0),
-                        material_id: mid,
-                        material_title: r.get(2)?,
-                        section_id: r.get(3)?,
-                        section_title: r.get(4)?,
-                        page_start: r.get(5)?,
-                        page_end: r.get(6)?,
-                        ord: r.get(7)?,
-                        text: r.get(8)?,
-                    })
+                    map_retrieved_chunk_row(r, &mat_ord_map)
                 })?;
                 for r in rows {
                     chunks.push(r?);
@@ -801,30 +1047,76 @@ pub fn retrieve_chunks_sync(
             )?;
             let rows = stmt.query_map(
                 params![sec_item.material_id, sec_item.page_start, sec_item.page_end],
-                |r| {
-                    let mid: String = r.get(1)?;
-                    Ok(RetrievedChunk {
-                        id: r.get(0)?,
-                        material_ord: *mat_ord_map.get(&mid).unwrap_or(&0),
-                        material_id: mid,
-                        material_title: r.get(2)?,
-                        section_id: r.get(3)?,
-                        section_title: r.get(4)?,
-                        page_start: r.get(5)?,
-                        page_end: r.get(6)?,
-                        ord: r.get(7)?,
-                        text: r.get(8)?,
-                    })
-                },
+                |r| map_retrieved_chunk_row(r, &mat_ord_map),
             )?;
             for r in rows {
                 chunks.push(r?);
             }
         }
-    } else {
-        if scope.materials.is_empty() {
-            return Ok(Vec::new());
+
+        if include_neighbors && !chunks.is_empty() {
+            expand_neighbors_batched(conn, &mut chunks, &mat_ord_map)?;
         }
+
+        chunks.sort_by(|a, b| {
+            a.material_ord
+                .cmp(&b.material_ord)
+                .then_with(|| a.ord.cmp(&b.ord))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if top_k > 0 && chunks.len() > top_k {
+            chunks.truncate(top_k);
+        }
+        return Ok(chunks);
+    }
+
+    if scope.materials.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Honor scope.sections (e.g., scope_kind = "section" or explicit sectionIds).
+    let explicit_sec_ids: Vec<String> = scope
+        .sections
+        .iter()
+        .filter(|s| !s.is_virtual)
+        .flat_map(|s| s.section_ids.iter().cloned())
+        .collect();
+
+    if !explicit_sec_ids.is_empty() {
+        let sub_ids = expand_section_subtree(conn, &explicit_sec_ids)?;
+        if !sub_ids.is_empty() {
+            let mat_ids: Vec<String> = scope.materials.iter().map(|m| m.0.clone()).collect();
+            let sec_ph = vec!["?"; sub_ids.len()].join(", ");
+            let mat_ph = vec!["?"; mat_ids.len()].join(", ");
+            let sql = format!(
+                "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
+                        c.page_start, c.page_end, c.ord, c.text
+                 FROM chunk c
+                 JOIN section s ON s.id = c.section_id
+                 JOIN material m ON m.id = c.material_id
+                 WHERE c.section_id IN ({sec_ph})
+                   AND c.material_id IN ({mat_ph})
+                   AND m.deleted_at IS NULL
+                 ORDER BY c.ord ASC"
+            );
+            let mut bind: Vec<SqlValue> = Vec::with_capacity(sub_ids.len() + mat_ids.len());
+            for sid in sub_ids {
+                bind.push(SqlValue::Text(sid));
+            }
+            for mid in mat_ids {
+                bind.push(SqlValue::Text(mid));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
+                map_retrieved_chunk_row(r, &mat_ord_map)
+            })?;
+            for r in rows {
+                chunks.push(r?);
+            }
+        }
+    }
+
+    if chunks.is_empty() {
         let mat_ids: Vec<String> = scope.materials.iter().map(|m| m.0.clone()).collect();
         let placeholders = vec!["?"; mat_ids.len()].join(", ");
         let sql = format!(
@@ -840,74 +1132,26 @@ pub fn retrieve_chunks_sync(
         let bind: Vec<SqlValue> = mat_ids.into_iter().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
-            let mid: String = r.get(1)?;
-            Ok(RetrievedChunk {
-                id: r.get(0)?,
-                material_ord: *mat_ord_map.get(&mid).unwrap_or(&0),
-                material_id: mid,
-                material_title: r.get(2)?,
-                section_id: r.get(3)?,
-                section_title: r.get(4)?,
-                page_start: r.get(5)?,
-                page_end: r.get(6)?,
-                ord: r.get(7)?,
-                text: r.get(8)?,
-            })
+            map_retrieved_chunk_row(r, &mat_ord_map)
         })?;
         for r in rows {
             chunks.push(r?);
         }
     }
 
-    if include_neighbors && !chunks.is_empty() {
-        let mut seen: HashSet<String> = chunks.iter().map(|c| c.id.clone()).collect();
-        let mut neighbor_stmt = conn.prepare(
-            "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
-                    c.page_start, c.page_end, c.ord, c.text
-             FROM chunk c
-             JOIN section s ON s.id = c.section_id
-             JOIN material m ON m.id = c.material_id
-             WHERE c.material_id = ?1 AND c.ord IN (?2, ?3) AND m.deleted_at IS NULL",
-        )?;
-        let base_coords: Vec<(String, i64)> = chunks
-            .iter()
-            .map(|c| (c.material_id.clone(), c.ord))
-            .collect();
-        for (mid, ord) in base_coords {
-            let prev = ord.saturating_sub(1);
-            let next = ord.saturating_add(1);
-            let rows = neighbor_stmt.query_map(params![mid, prev, next], |r| {
-                let m_id: String = r.get(1)?;
-                Ok(RetrievedChunk {
-                    id: r.get(0)?,
-                    material_ord: *mat_ord_map.get(&m_id).unwrap_or(&0),
-                    material_id: m_id,
-                    material_title: r.get(2)?,
-                    section_id: r.get(3)?,
-                    section_title: r.get(4)?,
-                    page_start: r.get(5)?,
-                    page_end: r.get(6)?,
-                    ord: r.get(7)?,
-                    text: r.get(8)?,
-                })
-            })?;
-            for r in rows {
-                let nc = r?;
-                if seen.insert(nc.id.clone()) {
-                    chunks.push(nc);
-                }
-            }
-        }
+    if include_neighbors && !chunks.is_empty() && (top_k == 0 || chunks.len() < top_k) {
+        expand_neighbors_batched(conn, &mut chunks, &mat_ord_map)?;
     }
 
-    chunks.sort_by(|a, b| {
-        a.material_ord
-            .cmp(&b.material_ord)
-            .then_with(|| a.ord.cmp(&b.ord))
-            .then_with(|| a.id.cmp(&b.id))
-    });
     if top_k > 0 && chunks.len() > top_k {
-        chunks.truncate(top_k);
+        chunks = select_balanced_chunks(chunks, top_k);
+    } else {
+        chunks.sort_by(|a, b| {
+            a.material_ord
+                .cmp(&b.material_ord)
+                .then_with(|| a.ord.cmp(&b.ord))
+                .then_with(|| a.id.cmp(&b.id))
+        });
     }
     Ok(chunks)
 }
@@ -944,9 +1188,41 @@ pub async fn execute_retrieve_step(
         None => None,
     };
 
+    let kp_ids: Vec<String> = ctx_val
+        .get("kpIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_kp_priority = item.is_none() && query_opt.is_none() && !kp_ids.is_empty();
     let mut chunks = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        retrieve_chunks_sync(&conn, scope, item, top_k, include_neighbors)?
+        if has_kp_priority {
+            let mut kp_chunks =
+                retrieve_kp_scoped_chunks(&conn, scope, &kp_ids, top_k, include_neighbors)?;
+            if top_k == 0 || kp_chunks.len() < top_k {
+                let backfill =
+                    retrieve_chunks_sync(&conn, scope, None, top_k, include_neighbors)?;
+                let mut seen: HashSet<String> = kp_chunks.iter().map(|c| c.id.clone()).collect();
+                for c in backfill {
+                    if seen.insert(c.id.clone()) {
+                        kp_chunks.push(c);
+                        if top_k > 0 && kp_chunks.len() >= top_k {
+                            break;
+                        }
+                    }
+                }
+            }
+            kp_chunks
+        } else {
+            retrieve_chunks_sync(&conn, scope, item, top_k, include_neighbors)?
+        }
     };
 
     if let Some(query) = query_opt {
@@ -1030,11 +1306,61 @@ pub async fn execute_retrieve_step(
         }
     }
 
-    let formatted_context = chunks
+    // Apply model context-window token budgeting when configured (always keep >= 1 chunk).
+    let role_str = step
+        .with
+        .get("role")
+        .and_then(|v| v.as_str())
+        .or_else(|| ctx_val.get("role").and_then(|v| v.as_str()));
+    let role_req = parse_model_role(role_str).unwrap_or(ModelRole::Main);
+    let model_cw = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        resolve_role_target(&conn, state.secrets.as_ref(), role_req)
+            .ok()
+            .and_then(|t| {
+                let provider = state.llm.provider_for(&t.config, t.model_caps.clone());
+                provider.capabilities(&t.model).context_window
+            })
+    };
+    let token_budget = step
+        .with
+        .get("max_context_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .or_else(|| model_cw.map(|w| ((w as f64) * 0.55) as usize))
+        .map(|b| b.clamp(1_500, 48_000));
+
+    let mut kept_chunks: Vec<RetrievedChunk> = Vec::with_capacity(chunks.len());
+    let mut acc_tokens = 0usize;
+
+    for chunk in chunks {
+        let line = format!("[chunk:{}|p.{}] {}", chunk.id, chunk.page_start, chunk.text.trim());
+        let line_tokens = estimate_tokens(&line);
+        if let Some(budget) = token_budget
+            && !kept_chunks.is_empty()
+            && acc_tokens + line_tokens > budget
+        {
+            break;
+        }
+        acc_tokens += line_tokens;
+        kept_chunks.push(chunk);
+    }
+
+    if has_kp_priority {
+        kept_chunks.sort_by(|a, b| {
+            a.material_ord
+                .cmp(&b.material_ord)
+                .then_with(|| a.ord.cmp(&b.ord))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let formatted_context = kept_chunks
         .iter()
-        .map(|c| format!("[chunk:{}|p.{}] {}", c.id, c.page_start, c.text.trim()))
+        .map(|chunk| format!("[chunk:{}|p.{}] {}", chunk.id, chunk.page_start, chunk.text.trim()))
         .collect::<Vec<_>>()
         .join("\n\n");
+    let chunks = kept_chunks;
 
     let section_ids: Vec<String> = {
         let mut seen = HashSet::new();
@@ -1160,14 +1486,84 @@ pub fn validate_json_against_schema(
                 if q.stem.trim().is_empty() {
                     return Err(format!("questions[{i}].stem cannot be empty"));
                 }
-                if normalize_question_kind(&q.kind).is_none() {
-                    return Err(format!("questions[{i}].kind '{}' is invalid", q.kind));
-                }
+                let norm_kind = normalize_question_kind(&q.kind)
+                    .ok_or_else(|| format!("questions[{i}].kind '{}' is invalid", q.kind))?;
                 if normalize_question_difficulty(&q.difficulty).is_none() {
                     return Err(format!(
                         "questions[{i}].difficulty '{}' is invalid",
                         q.difficulty
                     ));
+                }
+                if q.answer_key.trim().is_empty() {
+                    return Err(format!("questions[{i}].answer_key cannot be empty"));
+                }
+
+                match norm_kind {
+                    "mcq" | "single_choice" => {
+                        let valid_opts = q.options.iter().filter(|o| !o.trim().is_empty()).count();
+                        if valid_opts < 2 {
+                            return Err(format!(
+                                "questions[{i}].options must contain at least 2 non-empty choices"
+                            ));
+                        }
+                        if !answer_item_matches_options(&q.answer_key, &q.options) {
+                            return Err(format!(
+                                "questions[{i}].answer_key '{}' does not match any option",
+                                q.answer_key
+                            ));
+                        }
+                    }
+                    "multi_choice" => {
+                        let valid_opts = q.options.iter().filter(|o| !o.trim().is_empty()).count();
+                        if valid_opts < 2 {
+                            return Err(format!(
+                                "questions[{i}].options must contain at least 2 non-empty choices"
+                            ));
+                        }
+                        let items =
+                            crate::learning::grading::split_multi_items_for_options(&q.answer_key, &q.options);
+                        if items.is_empty()
+                            || items
+                                .iter()
+                                .any(|item| !answer_item_matches_options(item, &q.options))
+                        {
+                            return Err(format!(
+                                "questions[{i}].answer_key '{}' contains invalid multi_choice selection",
+                                q.answer_key
+                            ));
+                        }
+                    }
+                    "tf" => {
+                        if !q.options.is_empty() {
+                            let valid_opts = q.options.iter().filter(|o| !o.trim().is_empty()).count();
+                            if valid_opts < 2 {
+                                return Err(format!(
+                                    "questions[{i}].options must contain at least 2 non-empty choices"
+                                ));
+                            }
+                            if !answer_item_matches_options(&q.answer_key, &q.options)
+                                && !is_tf_alias_str(&q.answer_key)
+                            {
+                                return Err(format!(
+                                    "questions[{i}].answer_key '{}' does not match tf options",
+                                    q.answer_key
+                                ));
+                            }
+                        } else if !is_tf_alias_str(&q.answer_key) {
+                            return Err(format!(
+                                "questions[{i}].answer_key '{}' is not a valid true/false value",
+                                q.answer_key
+                            ));
+                        }
+                    }
+                    "short_answer" | "calculation" | "proof"
+                        if q.rubric.as_deref().is_none_or(|r| r.trim().is_empty()) =>
+                    {
+                        return Err(format!(
+                            "questions[{i}].rubric is required for subjective kind '{norm_kind}'"
+                        ));
+                    }
+                    _ => {}
                 }
             }
             Ok(val)
@@ -2543,4 +2939,350 @@ pub fn persist_flashcards_from_skill(
 
     tx.commit()?;
     Ok(inserted)
+}
+
+fn answer_item_matches_options(raw_item: &str, options: &[String]) -> bool {
+    let trimmed = raw_item.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = trimmed.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    if norm.len() == 1 {
+        let ch = norm.chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            let idx = (ch.to_ascii_uppercase() as u8 - b'A') as usize;
+            return options.get(idx).is_some_and(|o| !o.trim().is_empty());
+        }
+    }
+    if let Some((letter, rest)) = strip_opt_prefix_for_val(trimmed) {
+        let idx = (letter.to_ascii_uppercase() as u8 - b'A') as usize;
+        if options.get(idx).is_some_and(|o| !o.trim().is_empty()) {
+            return true;
+        }
+        if !rest.is_empty()
+            && options.iter().any(|opt| {
+                let o_norm = opt.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                let o_rest = strip_opt_prefix_for_val(opt)
+                    .map(|(_, r)| r.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+                    .unwrap_or_default();
+                let r_norm = rest.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+                o_norm == r_norm || (!o_rest.is_empty() && o_rest == r_norm)
+            })
+        {
+            return true;
+        }
+    }
+    options.iter().any(|opt| {
+        let o_norm = opt.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+        let o_rest = strip_opt_prefix_for_val(opt)
+            .map(|(_, r)| r.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase())
+            .unwrap_or_default();
+        !o_norm.is_empty() && (o_norm == norm || (!o_rest.is_empty() && o_rest == norm))
+    })
+}
+
+fn strip_opt_prefix_for_val(raw: &str) -> Option<(char, String)> {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    let sep = chars.next()?;
+    if first.is_ascii_alphabetic() && matches!(sep, '.' | ')' | ':' | '、') {
+        return Some((first.to_ascii_uppercase(), chars.as_str().trim().to_string()));
+    }
+    None
+}
+
+fn is_tf_alias_str(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "true" | "t" | "yes" | "y" | "1" | "是" | "对" | "正确"
+            | "false" | "f" | "no" | "n" | "0" | "否" | "错" | "错误"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{now_millis, open_memory};
+    use crate::llm::ModelCaps;
+    use crate::llm::gateway::LlmGateway;
+    use crate::materials::course_create;
+    use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+    use crate::secrets::MemoryStore;
+    use crate::settings::{AppSettings, ModelRef, set_settings};
+    use crate::sidecar::SidecarManager;
+
+    fn make_chunk(id: &str, mid: &str, m_ord: i64, sid: &str, ord: i64, text: &str) -> RetrievedChunk {
+        RetrievedChunk {
+            id: id.to_string(),
+            material_id: mid.to_string(),
+            material_title: format!("Mat {mid}"),
+            section_id: sid.to_string(),
+            section_title: format!("Sec {sid}"),
+            page_start: 1,
+            page_end: 1,
+            ord,
+            material_ord: m_ord,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn select_balanced_chunks_distributes_across_materials_and_sections() {
+        let mut all = Vec::new();
+        for i in 0..30 {
+            let sec = if i < 15 { "s1_a" } else { "s1_b" };
+            all.push(make_chunk(&format!("c1_{i}"), "m1", 0, sec, i, "m1 text"));
+        }
+        for i in 0..30 {
+            let sec = if i < 15 { "s2_a" } else { "s2_b" };
+            all.push(make_chunk(&format!("c2_{i}"), "m2", 1, sec, i, "m2 text"));
+        }
+
+        let picked = select_balanced_chunks(all, 12);
+        assert_eq!(picked.len(), 12);
+        assert_eq!(picked.iter().filter(|c| c.material_id == "m1").count(), 6);
+        assert_eq!(picked.iter().filter(|c| c.material_id == "m2").count(), 6);
+        assert_eq!(picked.iter().filter(|c| c.section_id == "s1_a").count(), 3);
+        assert_eq!(picked.iter().filter(|c| c.section_id == "s1_b").count(), 3);
+        assert_eq!(picked.iter().filter(|c| c.section_id == "s2_a").count(), 3);
+        assert_eq!(picked.iter().filter(|c| c.section_id == "s2_b").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn execute_retrieve_step_prioritizes_kp_ids_honors_sections_and_caps_context_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Practice Scope", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m1', ?1, 'pdf', 'M1', '/tmp/m1.pdf', 'sha1', 4, 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec1', 'm1', NULL, 0, 1, 'Sec 1', 1, 2),
+                    ('sec2', 'm1', NULL, 1, 1, 'Sec 2', 3, 4)",
+            [],
+        )
+        .unwrap();
+        let big_body = "Detailed explanation of theorem and proof. ".repeat(120);
+        for i in 0..8 {
+            let sid = if i < 4 { "sec1" } else { "sec2" };
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, 'm1', ?3, ?4, 1, 1, NULL, 500)",
+                params![format!("chk_{i}"), sid, i, format!("Chunk {i}: {big_body}")],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+             VALUES ('kp_sec2', ?1, 'm1', 'sec2', 'Sec 2 KP', 'Summary', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES ('kp_sec2', 'chk_7', 0.99)",
+            [],
+        )
+        .unwrap();
+
+        // Configure small context_window (4000 -> 55% = 2200 token budget)
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Test".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "http://127.0.0.1:9".to_string(),
+                api_key: Some("sk-test".to_string()),
+            },
+        )
+        .unwrap();
+        set_model_caps(
+            &conn,
+            &prov.id,
+            "small-cw",
+            &ModelCaps {
+                vision: false,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: Some(4000),
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id,
+                model: "small-cw".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: std::sync::Mutex::new(conn),
+            secrets: Arc::new(secrets),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        // 1. Scope restricted to sec2 -> only sec2 chunks
+        let scope_sec2 = {
+            let conn = state.db.lock().unwrap();
+            resolve_scope_context(&conn, "section", "sec2", None).unwrap()
+        };
+        let step = SkillStepDef {
+            id: "ctx".to_string(),
+            step_use: crate::skills::loader::StepKind::Retrieve,
+            over: None,
+            role: None,
+            prompt: None,
+            when: None,
+            with: serde_yaml_ng::from_str("top_k: 8\ninclude_neighbors: false\n").unwrap(),
+            output: None,
+            steps: Vec::new(),
+        };
+        let env = minijinja::Environment::new();
+        let out_sec2 = execute_retrieve_step(
+            &state,
+            &scope_sec2,
+            &step,
+            None,
+            &env,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let sec2_ids: Vec<String> = out_sec2["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["sectionId"].as_str().unwrap().to_string())
+            .collect();
+        assert!(!sec2_ids.is_empty());
+        assert!(sec2_ids.iter().all(|s| s == "sec2"));
+
+        // 2. kpIds scoping + context_window capping (< 8 chunks, includes chk_7)
+        let scope_mat = {
+            let conn = state.db.lock().unwrap();
+            resolve_scope_context(&conn, "material", "m1", None).unwrap()
+        };
+        let mut step_small = step.clone();
+        step_small.with = serde_yaml_ng::from_str("top_k: 8\nmax_context_tokens: 1500\n").unwrap();
+        let out_kp = execute_retrieve_step(
+            &state,
+            &scope_mat,
+            &step_small,
+            None,
+            &env,
+            &serde_json::json!({ "kpIds": ["kp_sec2"] }),
+        )
+        .await
+        .unwrap();
+        let returned = out_kp["chunks"].as_array().unwrap();
+        assert!(!returned.is_empty() && returned.len() < 8, "len={}", returned.len());
+        assert!(returned.iter().any(|c| c["id"] == "chk_7"));
+    }
+
+    #[test]
+    fn validate_questions_v1_rejects_invalid_options_answer_keys_and_missing_rubric() {
+        // Valid questions pass
+        let valid = serde_json::json!({
+            "questions": [
+                {
+                    "kind": "multi_choice",
+                    "difficulty": "basic",
+                    "stem": "Pick A and C",
+                    "options": ["Option 1", "Option 2", "Option 3"],
+                    "answer_key": "AC"
+                },
+                {
+                    "kind": "short_answer",
+                    "difficulty": "intermediate",
+                    "stem": "Explain why",
+                    "options": [],
+                    "answer_key": "Because...",
+                    "rubric": "1. State core reason (1.0)"
+                }
+            ]
+        })
+        .to_string();
+        assert!(validate_json_against_schema(Some("questions_v1"), &valid).is_ok());
+
+        // Missing answer_key rejected
+        let empty_key = serde_json::json!({
+            "questions": [{
+                "kind": "fill_blank",
+                "difficulty": "basic",
+                "stem": "x = ___",
+                "options": [],
+                "answer_key": "   "
+            }]
+        })
+        .to_string();
+        assert!(validate_json_against_schema(Some("questions_v1"), &empty_key).is_err());
+
+        // Choice question with <2 options rejected
+        let one_opt = serde_json::json!({
+            "questions": [{
+                "kind": "mcq",
+                "difficulty": "basic",
+                "stem": "Pick one",
+                "options": ["Only one"],
+                "answer_key": "A"
+            }]
+        })
+        .to_string();
+        assert!(validate_json_against_schema(Some("questions_v1"), &one_opt).is_err());
+
+        // Choice question with out-of-range answer_key rejected
+        let bad_key = serde_json::json!({
+            "questions": [{
+                "kind": "single_choice",
+                "difficulty": "basic",
+                "stem": "Pick one",
+                "options": ["Opt A", "Opt B"],
+                "answer_key": "D"
+            }]
+        })
+        .to_string();
+        assert!(validate_json_against_schema(Some("questions_v1"), &bad_key).is_err());
+
+        // Subjective question without rubric rejected
+        let no_rubric = serde_json::json!({
+            "questions": [{
+                "kind": "proof",
+                "difficulty": "challenge",
+                "stem": "Prove theorem",
+                "options": [],
+                "answer_key": "QED"
+            }]
+        })
+        .to_string();
+        assert!(validate_json_against_schema(Some("questions_v1"), &no_rubric).is_err());
+    }
 }

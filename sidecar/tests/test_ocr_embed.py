@@ -185,3 +185,96 @@ def test_missing_weights_raise_structured_errors(
         ocr_image(FIXTURES_DIR / "ocr_sample.png")
     assert ocr_exc.value.code == -32012
     assert ocr_exc.value.data == {"error_code": "ocr_failed"}
+    assert "KNOWSTAR_MODELS_DIR" in ocr_exc.value.message
+
+
+def test_embed_emits_zero_progress_before_model_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, Any]] = []
+
+    class FakeEncoding:
+        ids = [1, 2, 3]
+        attention_mask = [1, 1, 1]
+
+    class FakeTokenizer:
+        def encode_batch(self, batch: list[str]) -> list[FakeEncoding]:
+            return [FakeEncoding() for _ in batch]
+
+    class FakeSession:
+        def run(self, _output_names: list[str], feed_dict: dict[str, Any]) -> list[Any]:
+            import numpy as np  # noqa: PLC0415
+
+            bsz = feed_dict["input_ids"].shape[0]
+            vecs = np.ones((bsz, 1024), dtype=np.float32)
+            return [vecs]
+
+    def fake_get_model() -> tuple[Any, Any, list[str], list[str]]:
+        events.append(("get_model", None))
+        return FakeSession(), FakeTokenizer(), ["input_ids", "attention_mask"], ["dense_vecs"]
+
+    monkeypatch.setattr("ks_sidecar.embed._get_model", fake_get_model)
+    res = embed_texts(
+        ["alpha", "beta"],
+        batch_size=2,
+        emit_progress=lambda stage, done, total: events.append(("progress", (stage, done, total))),
+    )
+    assert res["dim"] == 1024
+    assert len(res["embeddings"]) == 2
+    assert events[0] == ("progress", ("embed", 0, 2))
+    assert events[1] == ("get_model", None)
+    assert events[-1] == ("progress", ("embed", 2, 2))
+
+
+def test_ocr_image_converts_rgb_ndarray_to_bgr(monkeypatch: pytest.MonkeyPatch) -> None:
+    import numpy as np  # noqa: PLC0415
+
+    captured: list[np.ndarray] = []
+
+    def fake_engine(arr: np.ndarray) -> tuple[list[Any], float]:
+        captured.append(arr.copy())
+        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "hello", 0.99]], 0.01)
+
+    monkeypatch.setattr("ks_sidecar.ocr._get_engine", lambda: fake_engine)
+    rgb = np.array([[[10, 20, 30], [40, 50, 60]]], dtype=np.uint8)
+    out = ocr_image(rgb, color_format="rgb")
+    assert out["text"] == "hello"
+    assert len(captured) == 1
+    assert captured[0][0, 0].tolist() == [30, 20, 10]
+    assert captured[0][0, 1].tolist() == [60, 50, 40]
+
+
+def test_ocr_image_accepts_rgb_ndarray_and_matches_bytes() -> None:
+    _ensure_weights_or_skip(has_rapidocr_weights(), "RapidOCR")
+    import numpy as np  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    sample_path = FIXTURES_DIR / "ocr_sample.png"
+    res_bytes = ocr_image(sample_path.read_bytes())
+    with Image.open(sample_path) as img:
+        rgb = np.asarray(img.convert("RGB"))
+    res_ndarray = ocr_image(rgb)
+    assert res_bytes["text"]
+    assert res_ndarray["text"] == res_bytes["text"]
+    assert len(res_ndarray["blocks"]) == len(res_bytes["blocks"])
+
+
+def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from ks_sidecar.paths import get_model_diagnostics, get_models_search_paths  # noqa: PLC0415
+
+    monkeypatch.delenv("KNOWSTAR_MODELS_DIR", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "dist" / "ks-sidecar.exe"))
+    if sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+        monkeypatch.setenv("APPDATA", str(tmp_path / "AppData"))
+
+    paths = get_models_search_paths()
+    assert paths[0] == (tmp_path / "dist" / "models")
+    if sys.platform == "win32":
+        assert (tmp_path / "LocalAppData" / "KnowStar" / "models") in paths
+        assert (tmp_path / "AppData" / "dev.knowstar.app" / "models") in paths
+    diag = get_model_diagnostics()
+    assert isinstance(diag["searched_paths"], list)
+    assert len(diag["searched_paths"]) >= 2

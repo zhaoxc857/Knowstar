@@ -485,12 +485,17 @@ def test_pdf_ocr_rasterization_caps_max_dimension_to_3200px(
 
     captured_dims: list[tuple[int, int]] = []
 
-    def fake_ocr(png_bytes: bytes) -> dict[str, Any]:
+    def fake_ocr(img_input: Any) -> dict[str, Any]:
         import io  # noqa: PLC0415
+        import numpy as np  # noqa: PLC0415
         from PIL import Image  # noqa: PLC0415
 
-        with Image.open(io.BytesIO(png_bytes)) as img:
-            captured_dims.append(img.size)
+        if isinstance(img_input, np.ndarray):
+            h, w = img_input.shape[:2]
+            captured_dims.append((w, h))
+        else:
+            with Image.open(io.BytesIO(img_input)) as img:
+                captured_dims.append(img.size)
         return {"text": "Blueprint OCR", "blocks": [{"text": "Blueprint OCR", "bbox": [0, 0, 100, 50]}]}
 
     monkeypatch.setattr("ks_sidecar.ocr.ocr_image", fake_ocr)
@@ -586,3 +591,97 @@ def test_ks_disable_soffice_env_overrides_discovery(
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("KS_DISABLE_SOFFICE", "1")
     assert find_soffice() is None
+
+
+def test_hybrid_scanned_pdf_with_header_triggers_auto_ocr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+    import pymupdf  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    hybrid_pdf = tmp_path / "hybrid_scan.pdf"
+    img = Image.new("RGB", (800, 1000), color=(255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=800)
+    # Add >30 chars of native header/footer text so old len(native_plain) < 30 missed it
+    page.insert_text((40, 30), "University Lecture Notes Chapter 1 - Header Watermark")
+    page.insert_image(pymupdf.Rect(20, 60, 580, 760), stream=buf.getvalue())
+    doc.save(str(hybrid_pdf))
+    doc.close()
+
+    ocr_calls: list[tuple[int, int, int]] = []
+
+    def fake_ocr(img_input: Any) -> dict[str, Any]:
+        assert isinstance(img_input, np.ndarray)
+        ocr_calls.append(img_input.shape)
+        return {
+            "text": "Scanned Body Formula E=mc^2",
+            "blocks": [{"text": "Scanned Body Formula E=mc^2", "bbox": [10, 10, 200, 40]}],
+        }
+
+    monkeypatch.setattr("ks_sidecar.ocr.ocr_image", fake_ocr)
+    doctree = parse_document(hybrid_pdf, ocr="auto")
+    _assert_doctree_schema(doctree, "pdf")
+    assert len(ocr_calls) == 1
+    ocr_texts = [
+        blk["text"]
+        for sec in doctree["sections"]
+        for blk in sec["blocks"]
+        if blk.get("source") == "ocr" and blk.get("text")
+    ]
+    assert any("Scanned Body Formula" in t for t in ocr_texts)
+
+
+def test_single_pass_pdf_markdown_and_heading_parity(tmp_path: Path) -> None:
+    import pymupdf  # noqa: PLC0415
+    from ks_sidecar.parsers import (  # noqa: PLC0415
+        _extract_pdf_page_markdown,
+        _extract_pdf_page_markdown_from_dict,
+        _pdf_dict_flags,
+    )
+
+    sample = Path(__file__).resolve().parent / "fixtures" / "sample.pdf"
+    if sample.is_file():
+        doctree = parse_document(sample, ocr="off")
+        _assert_doctree_schema(doctree, "pdf")
+        assert len(doctree["sections"]) >= 1
+
+    pdf_path = tmp_path / "heading_parity.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Chapter 1 Overview", fontsize=22)
+    page.insert_text((72, 120), "This is normal body text in the paragraph.", fontsize=11)
+    page.insert_text((72, 145), "Second normal body line to establish 11pt median.", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with pymupdf.open(str(pdf_path)) as reopened:
+        md_wrapper = _extract_pdf_page_markdown(reopened, 0)
+        td = reopened[0].get_text("dict", flags=_pdf_dict_flags(pymupdf))
+        md_single, plain_single = _extract_pdf_page_markdown_from_dict(td)
+        assert md_wrapper == md_single
+        assert "## Chapter 1 Overview" in md_single
+        assert "This is normal body text" in plain_single
+
+
+def test_prepare_vision_image_downscales_large_photo(tmp_path: Path) -> None:
+    import base64  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+    from ks_sidecar.parsers import prepare_vision_image  # noqa: PLC0415
+
+    large_path = tmp_path / "large.png"
+    Image.new("RGB", (2800, 2100), color=(40, 120, 200)).save(large_path, format="PNG")
+    prepared = prepare_vision_image(large_path, max_dim=1280)
+    assert prepared["downscaled"] is True
+    assert prepared["mime"] == "image/jpeg"
+    assert max(prepared["width"], prepared["height"]) <= 1280
+    decoded = base64.b64decode(prepared["data_base64"])
+    with Image.open(io.BytesIO(decoded)) as out_img:
+        assert max(out_img.size) <= 1280

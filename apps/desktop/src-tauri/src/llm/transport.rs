@@ -10,6 +10,9 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{AppError, AppResult};
 use crate::llm::gateway::map_http_status_error;
 
+pub const SSE_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SSE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportMethod {
     Get,
@@ -131,9 +134,31 @@ impl Transport for DirectHttpTransport {
         }
 
         let builder = self.build_request(req);
+        self.send_stream_with_header_timeout(builder, cancel, SSE_HEADER_TIMEOUT)
+            .await
+    }
+}
+
+impl DirectHttpTransport {
+    async fn send_stream_with_header_timeout(
+        &self,
+        builder: reqwest::RequestBuilder,
+        cancel: CancellationToken,
+        header_timeout: Duration,
+    ) -> AppResult<ByteStream> {
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::cancelled("Cancelled")),
-            res = builder.send() => res.map_err(|e| AppError::network(e.to_string()))?,
+            res = tokio::time::timeout(header_timeout, builder.send()) => {
+                match res {
+                    Ok(inner) => inner.map_err(|e| AppError::network(e.to_string()))?,
+                    Err(_) => {
+                        return Err(AppError::network(format!(
+                            "Timed out after {}s waiting for LLM stream headers",
+                            header_timeout.as_secs()
+                        )));
+                    }
+                }
+            }
         };
 
         let status = resp.status().as_u16();
@@ -245,5 +270,41 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.code, "auth");
+    }
+
+    #[tokio::test]
+    async fn direct_http_transport_send_stream_times_out_on_stalled_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/slow-headers"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_string("late"),
+            )
+            .mount(&server)
+            .await;
+
+        let transport = DirectHttpTransport::new(Client::new());
+        let builder = transport.build_request(TransportRequest {
+            method: TransportMethod::Get,
+            url: format!("{}/slow-headers", server.uri()),
+            headers: vec![],
+            body: None,
+            timeout: None,
+        });
+        let err = match transport
+            .send_stream_with_header_timeout(
+                builder,
+                CancellationToken::new(),
+                Duration::from_millis(80),
+            )
+            .await
+        {
+            Ok(_) => panic!("expected header timeout error"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "network");
+        assert!(err.message.contains("Timed out"));
     }
 }

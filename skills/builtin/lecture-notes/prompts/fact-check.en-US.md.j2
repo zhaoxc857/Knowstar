@@ -5,8 +5,7 @@ Audit Rules:
 1. Verify every definition, theorem, formula, and claim against the source chunks; fix any unsupported statements, sign errors, or logical gaps.
 2. Preserve all valid `[[cite:<chunkId>|p.<page>]]` inline citations and add missing citations for key claims using verbatim `<chunkId>` values from the context; move any citation accidentally placed inside `$...$` or `\left[...\right]` outside the math delimiters.
 3. **Strictly repair math and syntax**: Convert any `\(...\)` to `$...$` and any `\[...\]` to blank-line-separated `$$...$$`; add explicit braces to `\frac{a}{b}` and multi-character scripts; ensure every Mermaid fence starts with ```` ```mermaid ```` and preserve GitHub Callouts (`> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION]`).
-
-{% include "_shared/detail/" ~ detail ~ "." ~ out_lang ~ ".md" %}
+4. **Concise high-signal polish**: Correct factual, sign, or citation errors directly without inflating section length unnecessarily.
 
 <!-- USER -->
 Source material chunks (ordered canonically by material and page):

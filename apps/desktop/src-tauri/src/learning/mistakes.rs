@@ -12,7 +12,7 @@ use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::export::{ExportFormat, ExportResult, docx, markdown, pdf};
 use crate::learning::practice::{QuestionView, question_get};
-use crate::llm::vision_bridge::analyze_mistake_image;
+use crate::llm::vision_bridge::analyze_mistake_image_with_sidecar;
 use crate::settings::get_settings;
 use crate::sidecar::{OcrImageInput, OcrParams};
 use crate::state::AppState;
@@ -730,12 +730,14 @@ pub async fn mistake_create_from_image(
         }
     };
 
-    let vision_outcome = analyze_mistake_image(
+    let vision_outcome = analyze_mistake_image_with_sidecar(
         &state.llm,
         &state.db,
         state.secrets.as_ref(),
+        Some(state.sidecar.as_ref()),
         &canonical_dest,
         &ocr_text,
+        tokio_util::sync::CancellationToken::new(),
     )
     .await;
     warnings.extend(vision_outcome.warnings);

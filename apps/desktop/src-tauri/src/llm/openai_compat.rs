@@ -294,79 +294,13 @@ impl ChatProvider for OpenAICompatibleProvider {
         cancel: CancellationToken,
         tx: mpsc::UnboundedSender<ChatEvent>,
     ) -> AppResult<Option<Usage>> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-
-        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
-        let body = serde_json::to_value(ChatCompletionRequest {
-            model: &req.model,
-            messages: &req.messages,
-            stream: true,
-            stream_options: StreamOptions {
-                include_usage: true,
-            },
-            temperature: req.temperature,
-            max_tokens: req.max_tokens,
-        })?;
-
-        let mut stream = send_stream_with_retry(
-            self.transport.as_ref(),
-            TransportRequest {
-                method: TransportMethod::Post,
-                url,
-                headers: auth_headers(&self.api_key),
-                body: Some(body),
-                timeout: None,
-            },
-            &self.retry,
-            &cancel,
+        self.chat_stream_with_idle_timeout(
+            req,
+            cancel,
+            tx,
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
         )
-        .await?;
-
-        let mut parser = SseParser::new();
-        let mut last_usage: Option<Usage> = None;
-        let mut done_seen = false;
-        let mut emit = |ev: ChatEvent| {
-            let _ = tx.send(ev);
-        };
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    emit(ChatEvent::Done { usage: last_usage.clone() });
-                    return Ok(last_usage);
-                }
-                next = stream.next() => {
-                    match next {
-                        Some(Ok(bytes)) => {
-                            for payload in parser.push(&bytes) {
-                                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
-                                    done_seen = true;
-                                    break;
-                                }
-                            }
-                            if done_seen {
-                                break;
-                            }
-                        }
-                        Some(Err(err)) => return Err(err),
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        if !done_seen {
-            for payload in parser.finish() {
-                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
-                    break;
-                }
-            }
-        }
-
-        emit(ChatEvent::Done {
-            usage: last_usage.clone(),
-        });
-        Ok(last_usage)
+        .await
     }
 
     async fn complete_text(
@@ -664,6 +598,96 @@ pub async fn fetch_deepseek_balance(
         .await
 }
 
+impl OpenAICompatibleProvider {
+    async fn chat_stream_with_idle_timeout(
+        &self,
+        req: ChatStreamRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ChatEvent>,
+        idle_timeout: Duration,
+    ) -> AppResult<Option<Usage>> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+
+        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let body = serde_json::to_value(ChatCompletionRequest {
+            model: &req.model,
+            messages: &req.messages,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            temperature: req.temperature,
+            max_tokens: req.max_tokens,
+        })?;
+
+        let mut stream = send_stream_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: auth_headers(&self.api_key),
+                body: Some(body),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut parser = SseParser::new();
+        let mut last_usage: Option<Usage> = None;
+        let mut done_seen = false;
+        let mut emit = |ev: ChatEvent| {
+            let _ = tx.send(ev);
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    emit(ChatEvent::Done { usage: last_usage.clone() });
+                    return Ok(last_usage);
+                }
+                next = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            for payload in parser.push(&bytes) {
+                                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
+                                    done_seen = true;
+                                    break;
+                                }
+                            }
+                            if done_seen {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(AppError::network(format!(
+                                "SSE stream stalled without chunks for {}s",
+                                idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !done_seen {
+            for payload in parser.finish() {
+                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
+                    break;
+                }
+            }
+        }
+
+        emit(ChatEvent::Done {
+            usage: last_usage.clone(),
+        });
+        Ok(last_usage)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -921,5 +945,74 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "auth");
+    }
+
+    #[tokio::test]
+    async fn chat_stream_errors_on_stalled_sse_chunk_idle_timeout() {
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use tokio::sync::Semaphore;
+
+        use crate::llm::gateway::RetryConfig;
+        use crate::llm::transport::{ByteStream, Transport, TransportResponse};
+
+        struct StalledStreamTransport;
+
+        #[async_trait]
+        impl Transport for StalledStreamTransport {
+            async fn send(&self, _req: TransportRequest) -> AppResult<TransportResponse> {
+                unreachable!()
+            }
+            async fn send_stream(
+                &self,
+                _req: TransportRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<ByteStream> {
+                let s = futures_util::stream::once(async {
+                    Ok(Bytes::from_static(
+                        b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                    ))
+                })
+                .chain(futures_util::stream::pending());
+                Ok(Box::pin(s))
+            }
+        }
+
+        let provider = OpenAICompatibleProvider::new(
+            "p1".to_string(),
+            ProviderKind::OpenaiCompatible,
+            "http://127.0.0.1:1".to_string(),
+            "sk".to_string(),
+            HashMap::new(),
+            Arc::new(StalledStreamTransport),
+            Arc::new(Semaphore::new(2)),
+            RetryConfig::no_retry(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = provider
+            .chat_stream_with_idle_timeout(
+                ChatStreamRequest {
+                    model: "gpt-4o".to_string(),
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "hi".to_string(),
+                    }],
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+                tx,
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "network");
+        assert!(err.message.contains("stalled"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ChatEvent::Delta {
+                content: "Hi".to_string()
+            }
+        );
     }
 }

@@ -340,9 +340,15 @@ pub fn material_move_to_course(
 }
 
 #[tauri::command]
-pub fn material_read_bytes(state: State<'_, Arc<AppState>>, id: String) -> AppResult<Vec<u8>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    materials::material_read_bytes(&conn, &state.data_dir, &id)
+pub fn material_read_bytes(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<tauri::ipc::Response> {
+    let bytes = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        materials::material_read_bytes(&conn, &state.data_dir, &id)?
+    };
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -892,9 +898,10 @@ pub fn knowledge_graph_get(
 pub fn plan_generate_schedule(
     state: State<'_, Arc<AppState>>,
     plan_id: String,
+    locale: Option<String>,
 ) -> AppResult<Vec<PlanDailyTaskView>> {
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    learning::plan_generate_schedule(&mut conn, &plan_id)
+    learning::plan_generate_schedule_with_locale(&mut conn, &plan_id, locale.as_deref())
 }
 
 #[tauri::command]
@@ -937,6 +944,7 @@ pub async fn export_anki(
 pub fn export_mindmap(
     state: State<'_, Arc<AppState>>,
     req: ExportMindmapRequest,
+    locale: Option<String>,
 ) -> AppResult<ExportMindmapResult> {
-    crate::export::mindmap::export_mindmap(state.inner(), req)
+    crate::export::mindmap::export_mindmap_with_locale(state.inner(), req, locale.as_deref())
 }

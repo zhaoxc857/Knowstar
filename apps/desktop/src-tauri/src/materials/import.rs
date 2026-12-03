@@ -1395,6 +1395,7 @@ mod tests {
                 Ok(SidecarInfo {
                     version: "0.1.0".to_string(),
                     python: "3.12.0".to_string(),
+                    ..Default::default()
                 })
             })
         }
@@ -1676,6 +1677,7 @@ mod tests {
                 Ok(SidecarInfo {
                     version: "0.1.0".to_string(),
                     python: "3.12.0".to_string(),
+                    ..Default::default()
                 })
             })
         }

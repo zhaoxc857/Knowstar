@@ -281,53 +281,73 @@ def _clean_pdf_span_text(raw: str) -> str:
     return cleaned.strip()
 
 
+def _pdf_dict_flags(pymupdf_mod: Any) -> int:
+    base = int(getattr(pymupdf_mod, "TEXTFLAGS_DICT", 0))
+    preserve_images = int(getattr(pymupdf_mod, "TEXT_PRESERVE_IMAGES", 0))
+    return base & ~preserve_images
+
+
+def _extract_pdf_page_markdown_from_dict(text_dict: dict[str, Any]) -> tuple[str, str]:
+    raw_blocks: list[tuple[float, float, list[tuple[float, str]]]] = []
+    all_sizes: list[float] = []
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        bx0, by0 = float(block["bbox"][0]), float(block["bbox"][1])
+        lines_out: list[tuple[float, str]] = []
+        for line in block.get("lines", []):
+            parts: list[str] = []
+            sizes: list[float] = []
+            for span in line.get("spans", []):
+                t = _clean_pdf_span_text(str(span.get("text", "")))
+                if t:
+                    sz = float(span.get("size", 0.0))
+                    parts.append(t)
+                    sizes.append(sz)
+                    all_sizes.append(sz)
+            if parts and sizes:
+                lines_out.append((max(sizes), " ".join(parts)))
+        if lines_out:
+            raw_blocks.append((by0, bx0, lines_out))
+
+    if raw_blocks and all_sizes:
+        sorted_sizes = sorted(all_sizes)
+        median_size = sorted_sizes[len(sorted_sizes) // 2]
+        raw_blocks.sort(key=lambda item: (round(item[0] / 8.0), item[1]))
+        md_parts: list[str] = []
+        plain_parts: list[str] = []
+        for _, _, lines_out in raw_blocks:
+            block_lines: list[str] = []
+            plain_lines: list[str] = []
+            for sz, txt in lines_out:
+                plain_lines.append(txt)
+                if (
+                    median_size > 0
+                    and sz >= median_size * 1.25
+                    and 2 <= len(txt) <= 100
+                    and not txt.startswith("#")
+                ):
+                    block_lines.append(f"## {txt}")
+                else:
+                    block_lines.append(txt)
+            md_parts.append("\n".join(block_lines))
+            plain_parts.append("\n".join(plain_lines))
+        joined_md = "\n\n".join(md_parts).strip()
+        joined_plain = "\n\n".join(plain_parts).strip()
+        if joined_md:
+            return joined_md, joined_plain
+    return "", ""
+
+
 def _extract_pdf_page_markdown(doc: Any, page_idx: int) -> str:
+    import pymupdf  # noqa: PLC0415
+
     page = doc[page_idx]
     try:
-        text_dict = page.get_text("dict")
-        raw_blocks: list[tuple[float, float, list[tuple[float, str]]]] = []
-        all_sizes: list[float] = []
-        for block in text_dict.get("blocks", []):
-            if block.get("type") != 0:
-                continue
-            bx0, by0 = float(block["bbox"][0]), float(block["bbox"][1])
-            lines_out: list[tuple[float, str]] = []
-            for line in block.get("lines", []):
-                parts: list[str] = []
-                sizes: list[float] = []
-                for span in line.get("spans", []):
-                    t = _clean_pdf_span_text(str(span.get("text", "")))
-                    if t:
-                        sz = float(span.get("size", 0.0))
-                        parts.append(t)
-                        sizes.append(sz)
-                        all_sizes.append(sz)
-                if parts and sizes:
-                    lines_out.append((max(sizes), " ".join(parts)))
-            if lines_out:
-                raw_blocks.append((by0, bx0, lines_out))
-
-        if raw_blocks and all_sizes:
-            sorted_sizes = sorted(all_sizes)
-            median_size = sorted_sizes[len(sorted_sizes) // 2]
-            raw_blocks.sort(key=lambda item: (round(item[0] / 8.0), item[1]))
-            md_parts: list[str] = []
-            for _, _, lines_out in raw_blocks:
-                block_lines: list[str] = []
-                for sz, txt in lines_out:
-                    if (
-                        median_size > 0
-                        and sz >= median_size * 1.25
-                        and 2 <= len(txt) <= 100
-                        and not txt.startswith("#")
-                    ):
-                        block_lines.append(f"## {txt}")
-                    else:
-                        block_lines.append(txt)
-                md_parts.append("\n".join(block_lines))
-            joined = "\n\n".join(md_parts).strip()
-            if joined:
-                return joined
+        text_dict = page.get_text("dict", flags=_pdf_dict_flags(pymupdf))
+        joined_md, _ = _extract_pdf_page_markdown_from_dict(text_dict)
+        if joined_md:
+            return joined_md
     except Exception as exc:  # noqa: BLE001
         logger.debug("Fast PDF dict extraction fallback on page %d: %s", page_idx + 1, exc)
 
@@ -422,10 +442,15 @@ def _infer_pdf_heading_on_page(
     page: Any,
     default_title: str,
     ocr_text: str | None = None,
+    *,
+    text_dict: dict[str, Any] | None = None,
 ) -> str:
     try:
         page_h = max(1.0, float(page.rect.height))
-        text_dict = page.get_text("dict")
+        if text_dict is None:
+            import pymupdf  # noqa: PLC0415
+
+            text_dict = page.get_text("dict", flags=_pdf_dict_flags(pymupdf))
         # Collect (y_center, x0, font_size, text) for each span-group line, then merge same visual row.
         raw_lines: list[tuple[float, float, float, str]] = []
         sizes: list[float] = []
@@ -634,21 +659,36 @@ def _parse_pdf(
 
         # Count xref frequency across the document to skip repeated slide master/template graphics.
         xref_page_counts: dict[int, int] = {}
+        cached_page_images: dict[int, list[Any]] = {}
         if images_out_dir is not None and page_count >= 4:
             for p_idx in range(page_count):
-                page_xrefs = {int(im[0]) for im in doc[p_idx].get_images(full=True)}
+                p_imgs = list(doc[p_idx].get_images(full=True))
+                cached_page_images[p_idx] = p_imgs
+                page_xrefs = {int(im[0]) for im in p_imgs}
                 for xr in page_xrefs:
                     xref_page_counts[xr] = xref_page_counts.get(xr, 0) + 1
         seen_doc_img_hashes: set[str] = set()
 
+        dict_flags = _pdf_dict_flags(pymupdf)
         ocr_warned_missing = False
         for i in range(page_count):
             page_num = i + 1
             page = doc[i]
             blocks: list[dict[str, Any]] = []
 
-            native_plain = page.get_text("text").strip()
-            native_md = _extract_pdf_page_markdown(doc, i)
+            text_dict: dict[str, Any] | None = None
+            native_md = ""
+            native_plain = ""
+            try:
+                text_dict = page.get_text("dict", flags=dict_flags)
+                native_md, native_plain = _extract_pdf_page_markdown_from_dict(text_dict)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Single-pass PDF dict extraction failed on page %d: %s", page_num, exc)
+
+            if not native_md:
+                native_plain = page.get_text("text").strip()
+                native_md = native_plain
+
             if native_md:
                 blocks.append(_make_block("text", page_num, text=native_md, source="native"))
 
@@ -657,7 +697,10 @@ def _parse_pdf(
 
             if images_out_dir is not None:
                 seen_xrefs: set[int] = set()
-                for img_idx, img_info in enumerate(page.get_images(full=True), start=1):
+                page_images = cached_page_images.get(i)
+                if page_images is None:
+                    page_images = list(page.get_images(full=True))
+                for img_idx, img_info in enumerate(page_images, start=1):
                     xref = int(img_info[0])
                     if xref in seen_xrefs:
                         continue
@@ -694,22 +737,66 @@ def _parse_pdf(
                         logger.debug("Failed extracting PDF image xref=%d: %s", xref, exc)
 
             page_ocr_text: str | None = None
-            should_ocr = ocr_mode == "force" or (ocr_mode == "auto" and len(native_plain) < 30)
+            should_ocr = False
+            if ocr_mode == "force":
+                should_ocr = True
+            elif ocr_mode == "auto":
+                if len(native_plain) < 30:
+                    should_ocr = True
+                else:
+                    meaningful_chars = len(re.sub(r"\s+", "", native_plain))
+                    if meaningful_chars < 150:
+                        try:
+                            img_infos = page.get_image_info()
+                        except Exception:  # noqa: BLE001
+                            img_infos = []
+                        if img_infos:
+                            page_area = max(1.0, float(page.rect.width) * float(page.rect.height))
+                            max_img_coverage = max(
+                                (
+                                    max(0.0, float(info["bbox"][2]) - float(info["bbox"][0]))
+                                    * max(0.0, float(info["bbox"][3]) - float(info["bbox"][1]))
+                                    / page_area
+                                    for info in img_infos
+                                    if info.get("bbox") and len(info["bbox"]) >= 4
+                                ),
+                                default=0.0,
+                            )
+                            if max_img_coverage >= 0.45 or meaningful_chars < 60:
+                                should_ocr = True
+
             if should_ocr:
+                import numpy as np  # noqa: PLC0415
                 from ks_sidecar.ocr import ocr_image  # noqa: PLC0415
 
                 max_pt_dim = max(float(page.rect.width), float(page.rect.height))
                 if max_pt_dim > 0:
                     scale = min(150.0 / 72.0, 1800.0 / max_pt_dim)
-                    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
+                    pix = page.get_pixmap(
+                        matrix=pymupdf.Matrix(scale, scale),
+                        colorspace=pymupdf.csRGB,
+                        alpha=False,
+                    )
                     if pix.width > 1800 or pix.height > 1800:
                         scale *= min(1800.0 / pix.width, 1800.0 / pix.height) * 0.999
-                        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
+                        pix = page.get_pixmap(
+                            matrix=pymupdf.Matrix(scale, scale),
+                            colorspace=pymupdf.csRGB,
+                            alpha=False,
+                        )
                 else:
-                    pix = page.get_pixmap(dpi=150)
-                png_bytes = pix.tobytes("png")
+                    pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
+
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                if pix.n == 4:
+                    rgb = np.ascontiguousarray(arr[:, :, :3])
+                elif pix.n == 1:
+                    rgb = np.repeat(arr, 3, axis=2)
+                else:
+                    rgb = arr
+
                 try:
-                    ocr_res = ocr_image(png_bytes)
+                    ocr_res = ocr_image(rgb)
                     page_ocr_text = ocr_res.get("text") or None
                     scale_x = float(page.rect.width) / max(1, pix.width)
                     scale_y = float(page.rect.height) / max(1, pix.height)
@@ -756,7 +843,7 @@ def _parse_pdf(
 
             page_blocks[page_num] = blocks
             page_headings[page_num] = _infer_pdf_heading_on_page(
-                page, f"Page {page_num}", ocr_text=page_ocr_text
+                page, f"Page {page_num}", ocr_text=page_ocr_text, text_dict=text_dict
             )
             if emit_progress is not None:
                 emit_progress("parse", page_num, max(1, page_count))
@@ -1009,8 +1096,9 @@ def _parse_pptx(
                     target_dir = images_out_dir or (slides_dir / "_embedded" if slides_dir else None)
                     if target_dir is not None:
                         target_dir.mkdir(parents=True, exist_ok=True)
-                        img_out = target_dir / f"slide_{idx}_img_{img_counter}.{ext}"
-                        img_out.write_bytes(image.blob)
+                        out_bytes, out_ext = _maybe_downscale_image_bytes(image.blob, ext)
+                        img_out = target_dir / f"slide_{idx}_img_{img_counter}.{out_ext}"
+                        img_out.write_bytes(out_bytes)
                         slide_img_files.append(img_out)
                         if images_out_dir is not None:
                             blocks.append(
@@ -1731,3 +1819,86 @@ def handle_parse(
         emit_progress=emit_progress,
     )
     return {"doctree": doctree}
+
+
+def prepare_vision_image(path: str | Path, max_dim: int = 1280) -> dict[str, Any]:
+    import base64  # noqa: PLC0415
+    from PIL import Image, ImageOps  # noqa: PLC0415
+
+    img_path = Path(path).expanduser()
+    if not img_path.is_file():
+        raise RpcException(
+            -32011,
+            f"Image file not found: {img_path}",
+            {"error_code": "file_not_found"},
+        )
+
+    raw_bytes = img_path.read_bytes()
+    ext = img_path.suffix.lstrip(".").lower() or "png"
+    mime_map = {
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "webp": "image/webp",
+        "gif": "image/gif",
+        "png": "image/png",
+    }
+    orig_mime = mime_map.get(ext, "image/png")
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            img = ImageOps.exif_transpose(opened)
+            w, h = img.size
+            if max(w, h) <= max_dim and len(raw_bytes) <= 250_000:
+                return {
+                    "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+                    "mime": orig_mime,
+                    "width": w,
+                    "height": h,
+                    "downscaled": False,
+                }
+            img.thumbnail((max_dim, max_dim))
+            new_w, new_h = img.size
+            rgb = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=84, optimize=True)
+            resized = buf.getvalue()
+            if len(resized) < len(raw_bytes) or max(w, h) > max_dim:
+                return {
+                    "data_base64": base64.b64encode(resized).decode("ascii"),
+                    "mime": "image/jpeg",
+                    "width": new_w,
+                    "height": new_h,
+                    "downscaled": True,
+                }
+            return {
+                "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+                "mime": orig_mime,
+                "width": w,
+                "height": h,
+                "downscaled": False,
+            }
+    except Exception:  # noqa: BLE001
+        return {
+            "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "mime": orig_mime,
+            "width": 0,
+            "height": 0,
+            "downscaled": False,
+        }
+
+
+def handle_prepare_image(params: dict[str, Any]) -> dict[str, Any]:
+    raw_path = params.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise RpcException(-32602, "Invalid params: 'path' must be a non-empty string")
+
+    max_dim_raw = params.get("max_dim", 1280)
+    if (
+        max_dim_raw is None
+        or isinstance(max_dim_raw, bool)
+        or not isinstance(max_dim_raw, int)
+        or max_dim_raw < 64
+    ):
+        raise RpcException(-32602, "Invalid params: 'max_dim' must be an integer >= 64")
+
+    return prepare_vision_image(raw_path, max_dim=max_dim_raw)

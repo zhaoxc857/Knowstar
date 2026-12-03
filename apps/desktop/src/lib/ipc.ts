@@ -2,6 +2,14 @@
  * Typed wrappers around Tauri commands. Keep in sync with `src-tauri/src/commands`.
  */
 import { Channel, invoke } from "@tauri-apps/api/core";
+
+export type RawBinaryBytes = ArrayBuffer | Uint8Array | number[];
+
+function toBinaryUint8Array(raw: RawBinaryBytes): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  return new Uint8Array(raw);
+}
 import type { Lang } from "@/i18n";
 
 export type Theme = "light" | "dark" | "system";
@@ -68,6 +76,10 @@ export interface AppInfo {
 export interface SidecarInfo {
   version: string;
   python: string;
+  modelsDir?: string;
+  bgeM3Ready?: boolean;
+  rapidocrReady?: boolean;
+  searchedModelPaths?: string[];
 }
 
 export interface ChatMessage {
@@ -149,7 +161,8 @@ export const api = {
   materialDelete: (id: string) => invoke<void>("material_delete", { id }),
   materialMoveToCourse: (materialId: string, targetCourseId: string) =>
     invoke<Material>("material_move_to_course", { materialId, targetCourseId }),
-  materialReadBytes: (id: string) => invoke<number[]>("material_read_bytes", { id }),
+  materialReadBytes: (id: string): Promise<Uint8Array> =>
+    invoke<RawBinaryBytes>("material_read_bytes", { id }).then(toBinaryUint8Array),
   materialReadSlideImage: (materialId: string, page: number) =>
     invoke<string>("material_read_slide_image", { materialId, page }),
   ragSearch: (params: {
@@ -369,8 +382,11 @@ export const api = {
     }),
   knowledgeGraphGet: (courseId: string) =>
     invoke<KnowledgeGraph>("knowledge_graph_get", { courseId }),
-  planGenerateSchedule: (planId: string) =>
-    invoke<PlanDailyTaskView[]>("plan_generate_schedule", { planId }),
+  planGenerateSchedule: (planId: string, locale?: string | null) =>
+    invoke<PlanDailyTaskView[]>(
+      "plan_generate_schedule",
+      locale ? { planId, locale } : { planId },
+    ),
   planDailyTasksList: (planId: string) =>
     invoke<PlanDailyTaskView[]>("plan_daily_tasks_list", { planId }),
   planDailyTaskUpdateStatus: (taskId: string, completed: boolean) =>
@@ -378,8 +394,8 @@ export const api = {
   homeTodayTasks: (date?: string | null) =>
     invoke<PlanDailyTaskView[]>("home_today_tasks", { date: date ?? null }),
   exportAnki: (req: ExportAnkiRequest) => invoke<ExportAnkiResult>("export_anki", { req }),
-  exportMindmap: (req: ExportMindmapRequest) =>
-    invoke<ExportMindmapResult>("export_mindmap", { req }),
+  exportMindmap: (req: ExportMindmapRequest, locale?: string | null) =>
+    invoke<ExportMindmapResult>("export_mindmap", locale ? { req, locale } : { req }),
 };
 
 export type MaterialKind = "pdf" | "pptx" | "docx" | "epub" | "md" | "txt" | "ppt" | "doc";

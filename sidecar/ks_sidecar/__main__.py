@@ -1,11 +1,23 @@
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 import json
 import logging
+import os
 import sys
+import threading
 from typing import Any
 
-from ks_sidecar.rpc import handle_line
+from ks_sidecar.rpc import execute_parsed_request, is_inline_method, parse_rpc_line
+
+
+def _prewarm_sidecar_modules() -> None:
+    # Import numpy-backed modules on the main thread before entering the stdin
+    # read loop to avoid Windows import/stdio deadlocks inside worker threads.
+    import ks_sidecar.anki  # noqa: F401, PLC0415
+    import ks_sidecar.embed  # noqa: F401, PLC0415
+    import ks_sidecar.ocr  # noqa: F401, PLC0415
+    import ks_sidecar.parsers  # noqa: F401, PLC0415
 
 
 def main() -> int:
@@ -20,18 +32,84 @@ def main() -> int:
         format="[ks-sidecar] %(levelname)s %(message)s",
     )
 
+    _prewarm_sidecar_modules()
+
     rpc_stdout = sys.stdout
+    emit_lock = threading.Lock()
+    futures_lock = threading.Lock()
+    active_futures: set[Future[None]] = set()
+    executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ks-rpc")
+    explicit_shutdown = False
 
     def emit(payload: dict[str, Any]) -> None:
-        rpc_stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        rpc_stdout.flush()
+        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        with emit_lock:
+            try:
+                rpc_stdout.write(line)
+                rpc_stdout.flush()
+            except BrokenPipeError:
+                pass
 
-    for raw_line in sys.stdin:
-        response, should_exit = handle_line(raw_line, notify=emit)
+    def run_worker(req: Any) -> None:
+        response, _ = execute_parsed_request(req, notify=emit)
         if response is not None:
             emit(response)
-        if should_exit:
-            break
+
+    try:
+        while True:
+            raw_line = sys.stdin.readline()
+            if not raw_line:
+                break
+            parsed, error_resp = parse_rpc_line(raw_line)
+            if parsed is None:
+                if error_resp is not None:
+                    emit(error_resp)
+                continue
+
+            if parsed.method == "shutdown":
+                explicit_shutdown = True
+                with futures_lock:
+                    pending = set(active_futures)
+                if pending:
+                    wait(pending, timeout=1.5)
+                response, _ = execute_parsed_request(parsed, notify=emit)
+                if response is not None:
+                    emit(response)
+                break
+
+            if is_inline_method(parsed.method):
+                response, _ = execute_parsed_request(parsed, notify=emit)
+                if response is not None:
+                    emit(response)
+                continue
+
+            future = executor.submit(run_worker, parsed)
+            with futures_lock:
+                active_futures.add(future)
+
+            def _cleanup(done_future: Future[None]) -> None:
+                with futures_lock:
+                    active_futures.discard(done_future)
+
+            future.add_done_callback(_cleanup)
+    finally:
+        with futures_lock:
+            remaining = set(active_futures)
+        if remaining:
+            _, not_done = wait(remaining, timeout=1.5)
+        else:
+            not_done = set()
+
+        if explicit_shutdown and not_done:
+            executor.shutdown(wait=False, cancel_futures=True)
+            try:
+                rpc_stdout.flush()
+                sys.stderr.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            os._exit(0)
+
+        executor.shutdown(wait=True)
 
     return 0
 

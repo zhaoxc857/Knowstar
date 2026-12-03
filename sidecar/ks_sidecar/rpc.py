@@ -1,17 +1,31 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 import platform
 from typing import Any, Callable
 
 from ks_sidecar import __version__
+from ks_sidecar.paths import get_model_diagnostics
 
 logger = logging.getLogger(__name__)
 
 ProgressFn = Callable[[str, int, int], None]
 NotifyFn = Callable[[dict[str, Any]], None]
 RpcHandler = Callable[[dict[str, Any], ProgressFn | None], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class ParsedRequest:
+    req_id: Any
+    has_id: bool
+    method: str
+    params: dict[str, Any]
+
+
+def is_inline_method(method: str) -> bool:
+    return method == "ping"
 
 
 class RpcException(Exception):
@@ -31,9 +45,14 @@ def _handle_ping(
     _params: dict[str, Any],
     _emit_progress: ProgressFn | None = None,
 ) -> dict[str, Any]:
+    diag = get_model_diagnostics()
     return {
         "version": __version__,
         "python": platform.python_version(),
+        "models_dir": diag["models_dir"],
+        "bge_m3_ready": diag["bge_m3_ready"],
+        "rapidocr_ready": diag["rapidocr_ready"],
+        "searched_model_paths": diag["searched_paths"],
     }
 
 
@@ -80,6 +99,15 @@ def _handle_export_anki(
     return handle_export_anki(params, emit_progress)
 
 
+def _handle_prepare_image(
+    params: dict[str, Any],
+    _emit_progress: ProgressFn | None = None,
+) -> dict[str, Any]:
+    from ks_sidecar.parsers import handle_prepare_image  # noqa: PLC0415
+
+    return handle_prepare_image(params)
+
+
 METHODS: dict[str, RpcHandler] = {
     "ping": _handle_ping,
     "shutdown": _handle_shutdown,
@@ -87,6 +115,7 @@ METHODS: dict[str, RpcHandler] = {
     "ocr": _handle_ocr,
     "embed": _handle_embed,
     "export_anki": _handle_export_anki,
+    "prepare_image": _handle_prepare_image,
 }
 
 
@@ -106,53 +135,59 @@ def _error_response(
     }
 
 
-def handle_line(
-    raw: str,
-    notify: NotifyFn | None = None,
-) -> tuple[dict[str, Any] | None, bool]:
+def parse_rpc_line(raw: str) -> tuple[ParsedRequest | None, dict[str, Any] | None]:
     stripped = raw.strip()
     if not stripped:
-        return None, False
+        return None, None
 
     try:
         req = json.loads(stripped)
     except json.JSONDecodeError as exc:
-        return _error_response(None, -32700, f"Parse error: {exc}"), False
+        return None, _error_response(None, -32700, f"Parse error: {exc}")
 
     if not isinstance(req, dict):
-        return _error_response(None, -32600, "Invalid Request"), False
+        return None, _error_response(None, -32600, "Invalid Request")
 
     req_id = req.get("id")
     has_id = "id" in req
     jsonrpc_ver = req.get("jsonrpc")
     if jsonrpc_ver is not None and jsonrpc_ver != "2.0":
-        return _error_response(req_id, -32600, "Invalid Request: unsupported jsonrpc version"), False
+        return None, _error_response(req_id, -32600, "Invalid Request: unsupported jsonrpc version")
 
     method = req.get("method")
     if not isinstance(method, str) or not method:
-        return _error_response(req_id, -32600, "Invalid Request: missing method"), False
+        return None, _error_response(req_id, -32600, "Invalid Request: missing method")
 
     params = req.get("params")
     if params is None:
         params = {}
     elif not isinstance(params, dict):
-        return _error_response(req_id, -32600, "Invalid Request: params must be an object"), False
+        return None, _error_response(req_id, -32600, "Invalid Request: params must be an object")
 
     handler = METHODS.get(method)
     if handler is None:
         if not has_id:
-            return None, False
-        return _error_response(req_id, -32601, f"Method not found: {method}"), False
+            return None, None
+        return None, _error_response(req_id, -32601, f"Method not found: {method}")
+
+    return ParsedRequest(req_id=req_id, has_id=has_id, method=method, params=params), None
+
+
+def execute_parsed_request(
+    req: ParsedRequest,
+    notify: NotifyFn | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    handler = METHODS[req.method]
 
     def emit_progress(stage: str, done: int, total: int) -> None:
-        if notify is None or not has_id or req_id is None:
+        if notify is None or not req.has_id or req.req_id is None:
             return
         notify(
             {
                 "jsonrpc": "2.0",
                 "method": "progress",
                 "params": {
-                    "id": str(req_id),
+                    "id": str(req.req_id),
                     "stage": stage,
                     "done": int(done),
                     "total": int(total),
@@ -160,24 +195,34 @@ def handle_line(
             }
         )
 
-    should_exit = method == "shutdown"
+    should_exit = req.method == "shutdown"
     try:
-        result = handler(params, emit_progress)
+        result = handler(req.params, emit_progress)
     except RpcException as exc:
-        if not has_id:
+        if not req.has_id:
             return None, should_exit
-        return _error_response(req_id, exc.code, exc.message, exc.data), should_exit
+        return _error_response(req.req_id, exc.code, exc.message, exc.data), should_exit
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Unhandled error in RPC method %s", method)
-        if not has_id:
+        logger.exception("Unhandled error in RPC method %s", req.method)
+        if not req.has_id:
             return None, should_exit
-        return _error_response(req_id, -32603, f"Internal error: {exc}"), should_exit
+        return _error_response(req.req_id, -32603, f"Internal error: {exc}"), should_exit
 
-    if not has_id:
+    if not req.has_id:
         return None, should_exit
 
     return {
         "jsonrpc": "2.0",
-        "id": req_id,
+        "id": req.req_id,
         "result": result,
     }, should_exit
+
+
+def handle_line(
+    raw: str,
+    notify: NotifyFn | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    parsed, error_resp = parse_rpc_line(raw)
+    if parsed is None:
+        return error_resp, False
+    return execute_parsed_request(parsed, notify=notify)

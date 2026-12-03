@@ -14,7 +14,7 @@ mod tests;
 
 pub use grading::{
     AttemptAppealRequest, AttemptView, QuestionSubmitRequest, RubricCriterionItem, attempt_appeal,
-    question_submit_attempt,
+    attempt_appeal_cancellable, question_submit_attempt, question_submit_attempt_cancellable,
 };
 pub use mastery::{KnowledgeGraph, KnowledgeGraphEdge, KnowledgeGraphNode, knowledge_graph_get};
 pub use mistakes::{
@@ -38,7 +38,7 @@ pub use review::{
 };
 pub use scheduler::{
     PlanDailyTaskView, home_today_tasks, plan_daily_task_update_status, plan_daily_tasks_list,
-    plan_generate_schedule,
+    plan_generate_schedule, plan_generate_schedule_with_locale,
 };
 pub use subject_matrix::{
     FocusWeightItem, ResolvedSubjectMatrix, SubjectWeightMatrixInput, TypeAllocationItem,

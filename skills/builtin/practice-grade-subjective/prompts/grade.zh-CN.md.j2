@@ -32,6 +32,10 @@
 评分细则：
 {{ question.rubric }}
 {% endif %}
+{% if source_context %}
+相关教材原文依据：
+{{ source_context }}
+{% endif %}
 
 学生作答：
 {{ user_answer }}

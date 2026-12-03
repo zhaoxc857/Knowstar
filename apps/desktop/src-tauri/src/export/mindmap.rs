@@ -86,7 +86,74 @@ struct SectionRow {
     title: String,
 }
 
-fn build_kp_note(kp: &KpRow, prereq_map: &HashMap<String, Vec<String>>) -> Option<String> {
+#[derive(Debug, Clone, Copy)]
+struct MindmapLabels {
+    is_zh: bool,
+    prereq_prefix: &'static str,
+    section_fallback: &'static str,
+    material_fallback: &'static str,
+    default_title: &'static str,
+    html_lang: &'static str,
+    title_suffix: &'static str,
+    note_hint: &'static str,
+}
+
+impl MindmapLabels {
+    fn from_is_zh(is_zh: bool) -> Self {
+        if is_zh {
+            Self {
+                is_zh: true,
+                prereq_prefix: "前置知识：",
+                section_fallback: "章节",
+                material_fallback: "资料",
+                default_title: "KnowStar 知识导图",
+                html_lang: "zh-CN",
+                title_suffix: "KnowStar 知识导图",
+                note_hint: "点击节点可折叠/展开或查看摘要。",
+            }
+        } else {
+            Self {
+                is_zh: false,
+                prereq_prefix: "Prerequisites: ",
+                section_fallback: "Section",
+                material_fallback: "Material",
+                default_title: "KnowStar Mindmap",
+                html_lang: "en",
+                title_suffix: "KnowStar Mindmap",
+                note_hint: "Click a node to collapse/expand or inspect summary.",
+            }
+        }
+    }
+}
+
+fn resolve_mindmap_labels(conn: &Connection, locale: Option<&str>) -> AppResult<MindmapLabels> {
+    if let Some(raw) = locale.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            return Ok(MindmapLabels::from_is_zh(true));
+        }
+        if lower.starts_with("en") {
+            return Ok(MindmapLabels::from_is_zh(false));
+        }
+        return Err(AppError::invalid_input(format!(
+            "Unsupported locale for mindmap export: {raw}"
+        )));
+    }
+    let app_settings = crate::settings::get_settings(conn)?;
+    let lang = app_settings
+        .output_lang
+        .as_deref()
+        .unwrap_or(&app_settings.ui_lang);
+    Ok(MindmapLabels::from_is_zh(
+        lang.to_ascii_lowercase().starts_with("zh"),
+    ))
+}
+
+fn build_kp_note(
+    kp: &KpRow,
+    prereq_map: &HashMap<String, Vec<String>>,
+    labels: MindmapLabels,
+) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     let trimmed_summary = kp.summary.trim();
     if !trimmed_summary.is_empty() {
@@ -95,7 +162,7 @@ fn build_kp_note(kp: &KpRow, prereq_map: &HashMap<String, Vec<String>>) -> Optio
     if let Some(prereqs) = prereq_map.get(&kp.id)
         && !prereqs.is_empty()
     {
-        parts.push(format!("Prerequisites: {}", prereqs.join(", ")));
+        parts.push(format!("{}{}", labels.prereq_prefix, prereqs.join(", ")));
     }
     if parts.is_empty() {
         None
@@ -104,11 +171,15 @@ fn build_kp_note(kp: &KpRow, prereq_map: &HashMap<String, Vec<String>>) -> Optio
     }
 }
 
-fn kp_to_mindmap_node(kp: &KpRow, prereq_map: &HashMap<String, Vec<String>>) -> MindmapNode {
+fn kp_to_mindmap_node(
+    kp: &KpRow,
+    prereq_map: &HashMap<String, Vec<String>>,
+    labels: MindmapLabels,
+) -> MindmapNode {
     MindmapNode {
         id: kp.id.clone(),
         label: kp.title.clone(),
-        note: build_kp_note(kp, prereq_map),
+        note: build_kp_note(kp, prereq_map, labels),
         children: Vec::new(),
     }
 }
@@ -118,6 +189,7 @@ fn build_section_subtree_for_kps(
     sec_map: &HashMap<String, SectionRow>,
     sec_ordered_ids: &[String],
     prereq_map: &HashMap<String, Vec<String>>,
+    labels: MindmapLabels,
 ) -> Vec<MindmapNode> {
     let mut by_sec: HashMap<Option<String>, Vec<&KpRow>> = HashMap::new();
     let mut unknown_sec_order: Vec<String> = Vec::new();
@@ -172,6 +244,7 @@ fn build_section_subtree_for_kps(
         children_by_parent: &HashMap<Option<String>, Vec<String>>,
         by_sec: &mut HashMap<Option<String>, Vec<&KpRow>>,
         prereq_map: &HashMap<String, Vec<String>>,
+        labels: MindmapLabels,
         visited: &mut HashSet<String>,
     ) -> Option<MindmapNode> {
         if !visited.insert(sid.to_string()) {
@@ -181,14 +254,20 @@ fn build_section_subtree_for_kps(
             .remove(&Some(sid.to_string()))
             .unwrap_or_default()
             .into_iter()
-            .map(|kp| kp_to_mindmap_node(kp, prereq_map))
+            .map(|kp| kp_to_mindmap_node(kp, prereq_map, labels))
             .collect();
 
         if let Some(sub_ids) = children_by_parent.get(&Some(sid.to_string())) {
             for sub_id in sub_ids {
-                if let Some(sub_node) =
-                    emit_section_node(sub_id, sec_map, children_by_parent, by_sec, prereq_map, visited)
-                {
+                if let Some(sub_node) = emit_section_node(
+                    sub_id,
+                    sec_map,
+                    children_by_parent,
+                    by_sec,
+                    prereq_map,
+                    labels,
+                    visited,
+                ) {
                     children.push(sub_node);
                 }
             }
@@ -197,7 +276,7 @@ fn build_section_subtree_for_kps(
         let sec_label = sec_map
             .get(sid)
             .map(|s| s.title.clone())
-            .unwrap_or_else(|| "Section".to_string());
+            .unwrap_or_else(|| labels.section_fallback.to_string());
         Some(MindmapNode {
             id: sid.to_string(),
             label: sec_label,
@@ -210,9 +289,15 @@ fn build_section_subtree_for_kps(
     let mut visited = HashSet::new();
     if let Some(top_ids) = children_by_parent.get(&None) {
         for sid in top_ids {
-            if let Some(node) =
-                emit_section_node(sid, sec_map, &children_by_parent, &mut by_sec, prereq_map, &mut visited)
-            {
+            if let Some(node) = emit_section_node(
+                sid,
+                sec_map,
+                &children_by_parent,
+                &mut by_sec,
+                prereq_map,
+                labels,
+                &mut visited,
+            ) {
                 out.push(node);
             }
         }
@@ -222,8 +307,15 @@ fn build_section_subtree_for_kps(
     for sid in sec_ordered_ids {
         if needed_secs.contains(sid)
             && !visited.contains(sid)
-            && let Some(node) =
-                emit_section_node(sid, sec_map, &children_by_parent, &mut by_sec, prereq_map, &mut visited)
+            && let Some(node) = emit_section_node(
+                sid,
+                sec_map,
+                &children_by_parent,
+                &mut by_sec,
+                prereq_map,
+                labels,
+                &mut visited,
+            )
         {
             out.push(node);
         }
@@ -234,12 +326,12 @@ fn build_section_subtree_for_kps(
             .remove(&Some(sid.clone()))
             .unwrap_or_default()
             .into_iter()
-            .map(|kp| kp_to_mindmap_node(kp, prereq_map))
+            .map(|kp| kp_to_mindmap_node(kp, prereq_map, labels))
             .collect();
         if !kp_nodes.is_empty() {
             out.push(MindmapNode {
                 id: sid,
-                label: "Section".to_string(),
+                label: labels.section_fallback.to_string(),
                 note: None,
                 children: kp_nodes,
             });
@@ -250,14 +342,18 @@ fn build_section_subtree_for_kps(
         out.extend(
             unsectioned
                 .into_iter()
-                .map(|kp| kp_to_mindmap_node(kp, prereq_map)),
+                .map(|kp| kp_to_mindmap_node(kp, prereq_map, labels)),
         );
     }
 
     out
 }
 
-fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResult<MindmapNode> {
+fn build_mindmap_tree(
+    conn: &Connection,
+    req: &ExportMindmapRequest,
+    labels: MindmapLabels,
+) -> AppResult<MindmapNode> {
     let course_id = req
         .course_id
         .as_deref()
@@ -308,7 +404,7 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
         .optional()?
         .ok_or_else(|| AppError::course_not_found(cid))?
     } else {
-        "KnowStar Mindmap".to_string()
+        labels.default_title.to_string()
     };
 
     let root_title = req
@@ -460,6 +556,7 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
                     &sec_map,
                     &sec_ordered_ids,
                     &prereq_map,
+                    labels,
                 );
             } else {
                 for mid_opt in mat_order {
@@ -469,12 +566,13 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
                         &sec_map,
                         &sec_ordered_ids,
                         &prereq_map,
+                        labels,
                     );
                     if let Some(mid) = mid_opt {
                         let mat_label = mat_titles
                             .get(&mid)
                             .cloned()
-                            .unwrap_or_else(|| "Material".to_string());
+                            .unwrap_or_else(|| labels.material_fallback.to_string());
                         root_children.push(MindmapNode {
                             id: mid,
                             label: mat_label,
@@ -507,6 +605,7 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
                 kp_map: &HashMap<String, &KpRow>,
                 children_map: &HashMap<String, Vec<String>>,
                 prereq_map: &HashMap<String, Vec<String>>,
+                labels: MindmapLabels,
                 visited: &mut HashSet<String>,
             ) -> Option<MindmapNode> {
                 if !visited.insert(id.to_string()) {
@@ -518,7 +617,14 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
                     .map(|ids| {
                         ids.iter()
                             .filter_map(|cid| {
-                                build_kp_subtree(cid, kp_map, children_map, prereq_map, visited)
+                                build_kp_subtree(
+                                    cid,
+                                    kp_map,
+                                    children_map,
+                                    prereq_map,
+                                    labels,
+                                    visited,
+                                )
                             })
                             .collect()
                     })
@@ -526,7 +632,7 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
                 Some(MindmapNode {
                     id: kp.id.clone(),
                     label: kp.title.clone(),
-                    note: build_kp_note(kp, prereq_map),
+                    note: build_kp_note(kp, prereq_map, labels),
                     children,
                 })
             }
@@ -534,16 +640,28 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
             let mut visited = HashSet::new();
             for kp in &kps {
                 if !has_parent.contains(&kp.id)
-                    && let Some(node) =
-                        build_kp_subtree(&kp.id, &kp_map, &children_map, &prereq_map, &mut visited)
+                    && let Some(node) = build_kp_subtree(
+                        &kp.id,
+                        &kp_map,
+                        &children_map,
+                        &prereq_map,
+                        labels,
+                        &mut visited,
+                    )
                 {
                     root_children.push(node);
                 }
             }
             for kp in &kps {
                 if !visited.contains(&kp.id)
-                    && let Some(node) =
-                        build_kp_subtree(&kp.id, &kp_map, &children_map, &prereq_map, &mut visited)
+                    && let Some(node) = build_kp_subtree(
+                        &kp.id,
+                        &kp_map,
+                        &children_map,
+                        &prereq_map,
+                        labels,
+                        &mut visited,
+                    )
                 {
                     root_children.push(node);
                 }
@@ -670,16 +788,20 @@ fn build_mindmap_tree(conn: &Connection, req: &ExportMindmapRequest) -> AppResul
     })
 }
 
-fn render_markmap_html(root: &MindmapNode) -> AppResult<String> {
+fn render_markmap_html(root: &MindmapNode, labels: MindmapLabels) -> AppResult<String> {
     let data_json = serde_json::to_string(root)?.replace("</", "<\\/");
     let title_esc = html_escape(&root.label);
+    let html_lang = labels.html_lang;
+    let title_suffix = labels.title_suffix;
+    let note_hint = labels.note_hint;
+    let _ = labels.is_zh;
     Ok(format!(
         r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="{html_lang}">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{title_esc} — KnowStar Mindmap</title>
+  <title>{title_esc} — {title_suffix}</title>
   <style>
     :root {{
       --bg: #f8fafc;
@@ -774,7 +896,7 @@ fn render_markmap_html(root: &MindmapNode) -> AppResult<String> {
   <main>
     <svg id="ks-mindmap" xmlns="http://www.w3.org/2000/svg"></svg>
   </main>
-  <div id="note-bar">Click a node to collapse/expand or inspect summary.</div>
+  <div id="note-bar">{note_hint}</div>
   <script type="application/json" id="ks-mindmap-data">{data_json}</script>
   <script>
     (function () {{
@@ -982,6 +1104,14 @@ fn render_opml(root: &MindmapNode) -> String {
 }
 
 pub fn export_mindmap(state: &AppState, req: ExportMindmapRequest) -> AppResult<ExportMindmapResult> {
+    export_mindmap_with_locale(state, req, None)
+}
+
+pub fn export_mindmap_with_locale(
+    state: &AppState,
+    req: ExportMindmapRequest,
+    locale: Option<&str>,
+) -> AppResult<ExportMindmapResult> {
     let out_trimmed = req.output_path.trim();
     if out_trimmed.is_empty() {
         return Err(AppError::invalid_input("outputPath must not be empty"));
@@ -1004,15 +1134,17 @@ pub fn export_mindmap(state: &AppState, req: ExportMindmapRequest) -> AppResult<
         })?;
     }
 
-    let root = {
+    let (root, labels) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        build_mindmap_tree(&conn, &req)?
+        let labels = resolve_mindmap_labels(&conn, locale)?;
+        let root = build_mindmap_tree(&conn, &req, labels)?;
+        (root, labels)
     };
     let node_count = count_nodes(&root);
 
     let bytes_written = match req.format {
         MindmapFormat::MarkmapHtml => {
-            let html = render_markmap_html(&root)?;
+            let html = render_markmap_html(&root, labels)?;
             std::fs::write(&output_path, html.as_bytes()).map_err(|e| {
                 AppError::export_failed(format!(
                     "Failed to write Markmap HTML {}: {e}",
@@ -1066,6 +1198,15 @@ mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let mut conn = open_db(&data_dir.join("ks.db")).unwrap();
+        crate::settings::set_settings(
+            &conn,
+            &crate::settings::AppSettings {
+                ui_lang: "en-US".to_string(),
+                output_lang: Some("en-US".to_string()),
+                ..crate::settings::AppSettings::default()
+            },
+        )
+        .unwrap();
         let now = now_millis();
 
         let course = course_create(&conn, "Shared Course", None).unwrap();
@@ -1244,6 +1385,34 @@ mod tests {
         assert!(!after_xml.contains("KP_InPlan_Ch1"));
         assert!(!after_xml.contains("KP_InPlan_Sub1_1"));
         assert!(!after_xml.contains("KP_Excluded_Mat2"));
+
+        // 5. Explicit zh-CN locale or zh-CN settings localizes prereqs and HTML shell
+        let zh_html_path = dir.path().join("zh.html");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "UPDATE material SET deleted_at = NULL WHERE id = ?1",
+                params![m1_id],
+            )
+            .unwrap();
+        }
+        export_mindmap_with_locale(
+            &state,
+            ExportMindmapRequest {
+                course_id: Some(course.id),
+                material_id: None,
+                plan_id: None,
+                format: MindmapFormat::MarkmapHtml,
+                output_path: zh_html_path.to_string_lossy().into_owned(),
+                title: None,
+            },
+            Some("zh-CN"),
+        )
+        .unwrap();
+        let zh_html = std::fs::read_to_string(&zh_html_path).unwrap();
+        assert!(zh_html.contains("前置知识：KP_InPlan_Ch1"));
+        assert!(zh_html.contains("<html lang=\"zh-CN\">"));
+        assert!(zh_html.contains("KnowStar 知识导图"));
     }
 
     #[test]
