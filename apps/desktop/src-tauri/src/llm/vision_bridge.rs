@@ -1375,21 +1375,58 @@ mod tests {
         let reqs_401 = server.received_requests().await.unwrap();
         assert!(reqs_401.len() <= VISION_CONCURRENCY, "got {} reqs", reqs_401.len());
 
-        server.reset().await;
+        let server_500 = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(500).set_body_string("server err"))
-            .mount(&server)
+            .mount(&server_500)
             .await;
+        {
+            let conn = db.lock().unwrap();
+            upsert_provider(
+                &conn,
+                &secrets,
+                ProviderInput {
+                    id: Some(prov.id.clone()),
+                    name: "OpenAI".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server_500.uri(),
+                    api_key: None,
+                },
+            )
+            .unwrap();
+        }
         let mut dt_500 = make_tree();
         let out_500 = enrich_doctree_with_vision(&llm, &db, &secrets, &mut dt_500, true, |_, _| {}).await;
         assert!(!out_500.vision_used);
         assert!(out_500.warnings.iter().any(|(c, _)| c == "vision_circuit_open"));
-        let reqs_500 = server.received_requests().await.unwrap();
+        let reqs_500 = server_500.received_requests().await.unwrap();
         assert!(reqs_500.len() < 10, "expected <10 reqs on 500 circuit open, got {}", reqs_500.len());
 
         // Pre-cancelled token exits immediately without issuing API requests.
-        server.reset().await;
+        let cancel_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "should not be called" } }]
+            })))
+            .mount(&cancel_server)
+            .await;
+        {
+            let conn = db.lock().unwrap();
+            upsert_provider(
+                &conn,
+                &secrets,
+                ProviderInput {
+                    id: Some(prov.id.clone()),
+                    name: "OpenAI".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: cancel_server.uri(),
+                    api_key: None,
+                },
+            )
+            .unwrap();
+        }
         let cancel = CancellationToken::new();
         cancel.cancel();
         let mut dt_cancel = make_tree();
@@ -1405,7 +1442,7 @@ mod tests {
         .await;
         assert!(!out_cancel.vision_used);
         assert_eq!(out_cancel.vision_skipped_reason.as_deref(), Some("cancelled"));
-        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(cancel_server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

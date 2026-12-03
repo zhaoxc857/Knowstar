@@ -66,6 +66,7 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
     if os.name == "nt":
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
             check=False,
@@ -110,6 +111,7 @@ def _run_soffice_subprocess(
 
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

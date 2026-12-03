@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -685,3 +687,114 @@ def test_prepare_vision_image_downscales_large_photo(tmp_path: Path) -> None:
     decoded = base64.b64decode(prepared["data_base64"])
     with Image.open(io.BytesIO(decoded)) as out_img:
         assert max(out_img.size) <= 1280
+
+
+def test_run_soffice_subprocess_passes_stdin_devnull(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_popen = subprocess.Popen
+    real_run = subprocess.run
+    popen_stdins: list[Any] = []
+    run_stdins: list[Any] = []
+
+    def spy_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        popen_stdins.append(kwargs.get("stdin"))
+        return real_popen(*args, **kwargs)
+
+    def spy_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        run_stdins.append(kwargs.get("stdin"))
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy_popen)
+    monkeypatch.setattr(subprocess, "run", spy_run)
+
+    ok_res = _run_soffice_subprocess(
+        [sys.executable, "-c", "print('ok')"],
+        timeout=5.0,
+    )
+    assert ok_res.returncode == 0
+    assert ok_res.stdout.strip() == "ok"
+    assert popen_stdins == [subprocess.DEVNULL]
+
+    with pytest.raises(RpcException) as exc_info:
+        _run_soffice_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            timeout=0.2,
+        )
+    assert exc_info.value.code == -32015
+    assert len(popen_stdins) >= 2
+    assert all(val == subprocess.DEVNULL for val in popen_stdins)
+    if os.name == "nt":
+        assert run_stdins == [subprocess.DEVNULL]
+
+
+def test_run_soffice_subprocess_no_stdin_pipe_deadlock_in_thread_pool() -> None:
+    sidecar_dir = Path(__file__).resolve().parents[1]
+    driver = "\n".join(
+        [
+            "import concurrent.futures, sys, threading, time",
+            "from ks_sidecar.parsers import _run_soffice_subprocess",
+            "ready = threading.Event()",
+            "def worker() -> None:",
+            "    ready.wait(timeout=5.0)",
+            "    time.sleep(0.1)",
+            "    res = _run_soffice_subprocess([sys.executable, '-c', \"print('soffice-ok')\"], timeout=5.0)",
+            "    sys.stdout.write(f'worker_done:{res.returncode}:{res.stdout.strip()}\\n')",
+            "    sys.stdout.flush()",
+            "with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:",
+            "    fut = pool.submit(worker)",
+            "    sys.stdout.write('ready\\n')",
+            "    sys.stdout.flush()",
+            "    ready.set()",
+            "    line = sys.stdin.readline()",
+            "    sys.stdout.write(f'stdin_read:{line.strip()}\\n')",
+            "    sys.stdout.flush()",
+            "    fut.result(timeout=5.0)",
+        ]
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", driver],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(sidecar_dir),
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    lines: queue.Queue[str] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.put(line.rstrip("\r\n"))
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+
+    try:
+        first = lines.get(timeout=5.0)
+        assert first == "ready"
+
+        worker_line = lines.get(timeout=5.0)
+        assert worker_line == "worker_done:0:soffice-ok"
+
+        proc.stdin.write("unblock\n")
+        proc.stdin.flush()
+
+        ack = lines.get(timeout=5.0)
+        assert ack == "stdin_read:unblock"
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        reader.join(timeout=2.0)
