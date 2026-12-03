@@ -186,12 +186,7 @@ fn format_anki_card_field(
         filtered_lines.pop();
     }
 
-    let formatted = filtered_lines.join("\n").trim().to_string();
-    if formatted.is_empty() {
-        raw.trim().to_string()
-    } else {
-        formatted
-    }
+    filtered_lines.join("\n").trim().to_string()
 }
 
 pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<ExportAnkiResult> {
@@ -380,13 +375,25 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
 
     let cards: Vec<ExportAnkiCard> = cards
         .into_iter()
-        .map(|card| ExportAnkiCard {
-            front: format_anki_card_field(&card.front, &citations, &out_lang),
-            back: format_anki_card_field(&card.back, &citations, &out_lang),
-            tags: card.tags,
-            deck: card.deck,
+        .filter_map(|card| {
+            let front = format_anki_card_field(&card.front, &citations, &out_lang);
+            let back = format_anki_card_field(&card.back, &citations, &out_lang);
+            if front.is_empty() || back.is_empty() {
+                None
+            } else {
+                Some(ExportAnkiCard {
+                    front,
+                    back,
+                    tags: card.tags,
+                    deck: card.deck,
+                })
+            }
         })
         .collect();
+
+    if cards.is_empty() {
+        return Err(AppError::invalid_input("No flashcards found to export"));
+    }
 
     match req.format {
         AnkiExportFormat::Apkg => {
@@ -1051,5 +1058,183 @@ mod tests {
         assert!(sent.cards[2].front.contains("[p.4][1]"));
         assert!(sent.cards[2].back.contains("## References"));
         assert!(sent.cards[2].back.contains("LA Textbook"));
+    }
+
+    #[tokio::test]
+    async fn export_anki_skips_cite_only_and_sources_only_cards_without_leaking_tokens() {
+        use futures_util::future::BoxFuture;
+
+        use crate::settings::{AppSettings, Theme, set_settings};
+        use crate::sidecar::{
+            DocTree, EmbedParams, EmbedResponse, ExportAnkiResponse, OcrParams, OcrResponse,
+            ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+        };
+
+        struct CaptureAnkiSidecar {
+            captured: Arc<Mutex<Option<ExportAnkiParams>>>,
+        }
+
+        impl SidecarClient for CaptureAnkiSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async { Ok(SidecarInfo::default()) })
+            }
+            fn parse(
+                &self,
+                _params: ParseParams,
+                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                unreachable!()
+            }
+            fn export_anki(
+                &self,
+                params: ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
+                let count = params.cards.len();
+                let out = params.output_path.clone();
+                *self.captured.lock().unwrap() = Some(params);
+                Box::pin(async move {
+                    std::fs::write(&out, b"MOCK_APKG").unwrap();
+                    Ok(ExportAnkiResponse {
+                        path: out,
+                        card_count: count,
+                    })
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("anki_cite_only.db")).unwrap();
+        let course = course_create(&conn, "Cite Only Course", None).unwrap();
+        let now = now_millis();
+
+        set_settings(
+            &conn,
+            &AppSettings {
+                ui_lang: "en-US".to_string(),
+                output_lang: Some("en-US".to_string()),
+                theme: Theme::Light,
+                roles: HashMap::new(),
+                pandoc_path: None,
+                typst_path: None,
+            },
+        )
+        .unwrap();
+
+        let missing_uuid = "0193dead-beef-0000-0000-000000000000";
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, front, back, tags_json, created_at, updated_at)
+             VALUES ('fc_cite_only', ?1, '[[cite:0193dead-beef-0000-0000-000000000000]]',
+                     'Sources: [[cite:0193dead-beef-0000-0000-000000000000]]', '[]', ?2, ?2),
+                    ('fc_half_empty', ?1, 'Valid Question',
+                     'Sources: [[cite:0193dead-beef-0000-0000-000000000000]]', '[]', ?2, ?2),
+                    ('fc_valid', ?1, 'What is 2 + 2?', '4', '[\"math\"]', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let captured = Arc::new(Mutex::new(None));
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(CaptureAnkiSidecar {
+                captured: Arc::clone(&captured),
+            }),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        // Direct unit check on format_anki_card_field
+        let empty_map = HashMap::new();
+        assert_eq!(
+            format_anki_card_field("[[cite:0193dead-beef-0000-0000-000000000000]]", &empty_map, "en-US"),
+            ""
+        );
+        assert_eq!(
+            format_anki_card_field("Sources: [[cite:0193dead-beef-0000-0000-000000000000]]", &empty_map, "en-US"),
+            ""
+        );
+
+        // CSV export must skip empty-after-strip cards and never leak [[cite: or UUID
+        let csv_path = dir.path().join("cite_only.csv");
+        let csv_res = export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                kp_id: None,
+                card_ids: None,
+                format: AnkiExportFormat::Csv,
+                output_path: csv_path.to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(csv_res.card_count, 1);
+        let csv_body = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(!csv_body.contains("[[cite:"), "CSV leaked [[cite:: {csv_body}");
+        assert!(!csv_body.contains(missing_uuid), "CSV leaked UUID: {csv_body}");
+        assert!(!csv_body.contains("Valid Question"), "CSV should skip half-empty card: {csv_body}");
+        assert!(csv_body.contains("What is 2 + 2?"));
+
+        // APKG export must also skip empty-after-strip cards and never leak [[cite: or UUID
+        let apkg_path = dir.path().join("cite_only.apkg");
+        let apkg_res = export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                kp_id: None,
+                card_ids: None,
+                format: AnkiExportFormat::Apkg,
+                output_path: apkg_path.to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(apkg_res.card_count, 1);
+        let sent = captured.lock().unwrap().take().expect("sidecar export_anki called");
+        assert_eq!(sent.cards.len(), 1);
+        assert_eq!(sent.cards[0].front, "What is 2 + 2?");
+        assert_eq!(sent.cards[0].back, "4");
+        for c in &sent.cards {
+            assert!(!c.front.contains("[[cite:") && !c.back.contains("[[cite:"));
+            assert!(!c.front.contains(missing_uuid) && !c.back.contains(missing_uuid));
+        }
+
+        // Selecting only the cite-only card returns invalid_input instead of sending empty cards to sidecar
+        let only_err = export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                kp_id: None,
+                card_ids: Some(vec!["fc_cite_only".to_string()]),
+                format: AnkiExportFormat::Apkg,
+                output_path: dir.path().join("only_empty.apkg").to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(only_err.code, "invalid_input");
     }
 }

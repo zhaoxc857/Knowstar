@@ -1335,9 +1335,31 @@ pub async fn mistake_export(
                 ));
             }
 
-            if m.error_reason.is_some() || m.diagnosis.is_some() {
+            fn push_callout_labeled_field(md: &mut String, label: &str, value: &str) {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let mut lines = trimmed.lines();
+                if let Some(first) = lines.next() {
+                    md.push_str(&format!("> **{label}**: {first}\n"));
+                }
+                for line in lines {
+                    if line.trim().is_empty() {
+                        md.push_str(">\n");
+                    } else {
+                        md.push_str(&format!("> {line}\n"));
+                    }
+                }
+            }
+
+            if m.error_reason.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || m.diagnosis.as_deref().is_some_and(|s| !s.trim().is_empty())
+            {
                 md.push_str("> [!WARNING]\n");
-                if let Some(ref r) = m.error_reason {
+                if let Some(ref r) = m.error_reason
+                    && !r.trim().is_empty()
+                {
                     let localized_r = if is_zh {
                         match r.trim().to_ascii_lowercase().as_str() {
                             "wrong_attempt" => "作答错误（待 AI 归因分析）",
@@ -1348,14 +1370,21 @@ pub async fn mistake_export(
                     } else {
                         r.as_str()
                     };
-                    md.push_str(&format!(
-                        "> **{}**: {localized_r}\n",
-                        if is_zh { "错误原因" } else { "Error Reason" }
-                    ));
+                    push_callout_labeled_field(
+                        &mut md,
+                        if is_zh { "错误原因" } else { "Error Reason" },
+                        localized_r,
+                    );
                 }
-                if let Some(ref d) = m.diagnosis {
-                    for line in d.lines() {
-                        md.push_str(&format!("> {line}\n"));
+                if let Some(ref d) = m.diagnosis
+                    && !d.trim().is_empty()
+                {
+                    for line in d.trim().lines() {
+                        if line.trim().is_empty() {
+                            md.push_str(">\n");
+                        } else {
+                            md.push_str(&format!("> {line}\n"));
+                        }
                     }
                 }
                 md.push('\n');
@@ -1368,18 +1397,20 @@ pub async fn mistake_export(
                 if let Some(ref ak) = m.answer_key
                     && !ak.trim().is_empty()
                 {
-                    md.push_str(&format!(
-                        "> **{}**: {ak}\n",
-                        if is_zh { "参考答案" } else { "Reference Answer" }
-                    ));
+                    push_callout_labeled_field(
+                        &mut md,
+                        if is_zh { "参考答案" } else { "Reference Answer" },
+                        ak,
+                    );
                 }
                 if let Some(ref exp) = m.explanation
                     && !exp.trim().is_empty()
                 {
-                    md.push_str(&format!(
-                        "> **{}**: {exp}\n",
-                        if is_zh { "解析" } else { "Explanation" }
-                    ));
+                    push_callout_labeled_field(
+                        &mut md,
+                        if is_zh { "解析" } else { "Explanation" },
+                        exp,
+                    );
                 }
                 md.push('\n');
             }
@@ -2098,5 +2129,117 @@ mod tests {
                 .code,
             "mistake_not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn mistake_export_keeps_multiline_callout_fields_inside_blockquote() {
+        use crate::settings::{AppSettings, Theme, set_settings};
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("mistakes_multiline_callout.db")).unwrap();
+        let course = course_create(&conn, "Multiline Callout Course", None).unwrap();
+        let now = now_millis();
+
+        set_settings(
+            &conn,
+            &AppSettings {
+                ui_lang: "en-US".to_string(),
+                output_lang: Some("en-US".to_string()),
+                theme: Theme::Light,
+                roles: HashMap::new(),
+                pandoc_path: None,
+                typst_path: None,
+            },
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, explanation, created_at, updated_at)
+             VALUES ('q_multi', ?1, 'short_answer', 'intermediate', 'Prove continuity.', '[]', 'Line 1\n\nLine 2', 'Step A\n\nStep B', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, status, error_type, stem, error_reason, diagnosis, created_at, updated_at)
+             VALUES ('mis_multi', ?1, 'q_multi', 'reviewed', 'concept_unclear', 'Prove continuity.',
+                     'Reason 1\n\nReason 2', 'Diag 1\n\nDiag 2', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        let out_md = dir.path().join("multiline_callout.md");
+        mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: out_md.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Callout Check".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let md = std::fs::read_to_string(&out_md).unwrap();
+        let lines: Vec<&str> = md.lines().collect();
+
+        // Check > [!WARNING] block keeps Reason 1/2 and Diag 1/2 inside blockquote
+        let warn_idx = lines
+            .iter()
+            .position(|l| *l == "> [!WARNING]")
+            .expect("missing > [!WARNING]");
+        let mut warn_block = Vec::new();
+        for l in &lines[warn_idx..] {
+            if l.is_empty() {
+                break;
+            }
+            assert!(l.starts_with('>'), "line broke out of [!WARNING] block: {l:?}\nfull:\n{md}");
+            warn_block.push(*l);
+        }
+        let warn_joined = warn_block.join("\n");
+        assert!(warn_joined.contains("> **Error Reason**: Reason 1"));
+        assert!(warn_joined.contains("> Reason 2"));
+        assert!(warn_joined.contains("> Diag 1"));
+        assert!(warn_joined.contains("> Diag 2"));
+
+        // Check > [!TIP] block keeps Line 1/2 and Step A/B inside blockquote
+        let tip_idx = lines
+            .iter()
+            .position(|l| *l == "> [!TIP]")
+            .expect("missing > [!TIP]");
+        let mut tip_block = Vec::new();
+        for l in &lines[tip_idx..] {
+            if l.is_empty() {
+                break;
+            }
+            assert!(l.starts_with('>'), "line broke out of [!TIP] block: {l:?}\nfull:\n{md}");
+            tip_block.push(*l);
+        }
+        let tip_joined = tip_block.join("\n");
+        assert!(tip_joined.contains("> **Reference Answer**: Line 1"));
+        assert!(tip_joined.contains("> Line 2"));
+        assert!(tip_joined.contains("> **Explanation**: Step A"));
+        assert!(tip_joined.contains("> Step B"));
     }
 }
