@@ -933,3 +933,74 @@ fn citation_parity_malformed_loose_list_and_multiline_math_trailing_prose() {
     assert_eq!(trailing_norm, trailing_math);
     assert!(extract_citation_ids(&trailing_norm).is_empty());
 }
+
+#[tokio::test]
+async fn kp_context_excludes_soft_deleted_material_prereqs_and_keeps_active_or_unlinked() {
+    let tmp = tempdir().unwrap();
+    let mut conn = open_db(&tmp.path().join("kp_prereq_del.db")).unwrap();
+    let fx = seed_fixtures(&mut conn);
+    let now = now_millis();
+
+    // Seed an additional material that will be soft-deleted, plus an unlinked prereq KP
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_prereq_del', ?1, 'pdf', 'Deleted Prereq Material', '/tmp/del.pdf', 'shadel', 5, 'ready', ?2, ?2)",
+        params![fx.course1_id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, tags_json, created_at, updated_at)
+         VALUES ('kp_pre_deleted_mat', ?1, 'mat_prereq_del', NULL, 'SECRET_DELETED_PREREQ_TITLE', 'Should be hidden', 2, 3, '[]', ?2, ?2),
+                ('kp_pre_unlinked', ?1, NULL, NULL, 'Unlinked Prereq Title', 'Course-level prereq', 2, 3, '[]', ?2, ?2)",
+        params![fx.course1_id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+         VALUES (?1, 'kp_pre_deleted_mat', 0.8),
+                (?1, 'kp_pre_unlinked', 0.7)",
+        [&fx.kp1_id],
+    )
+    .unwrap();
+
+    // Soft-delete mat_prereq_del (knowledge_point row itself retains deleted_at = NULL)
+    material_delete(&mut conn, "mat_prereq_del").unwrap();
+
+    let s_kp = tutor_session_create(
+        &conn,
+        CreateTutorSessionInput {
+            scope_type: Some("kp".to_string()),
+            scope_id: Some(fx.kp1_id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let state = build_state(conn, tmp.path(), false);
+    let assembled = build_tutor_context(
+        &state,
+        BuildTutorContextParams {
+            session: &s_kp,
+            user_query: "Explain eigenvalues",
+            context_snippet: None,
+            focus_material_id: None,
+            focus_kp_id: None,
+            focus_mistake_id: None,
+            focus_artifact_id: None,
+            top_k: 4,
+            context_window: Some(32_000),
+            out_lang: "en-US",
+            exclude_msg_ids: &[],
+        },
+    )
+    .await
+    .unwrap();
+
+    let user_msg = &assembled.messages.last().unwrap().content;
+    assert!(user_msg.contains("Determinants"), "active material prereq should stay");
+    assert!(user_msg.contains("Unlinked Prereq Title"), "unlinked prereq should stay");
+    assert!(
+        !user_msg.contains("SECRET_DELETED_PREREQ_TITLE"),
+        "soft-deleted material prereq must not leak into tutor prompt: {user_msg}"
+    );
+}

@@ -63,7 +63,12 @@ fn load_kp_context(conn: &Connection, kp_id: &str) -> AppResult<Option<KpContext
         "SELECT pkp.title
          FROM knowledge_point_prereq kpp
          JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
-         WHERE kpp.kp_id = ?1 AND pkp.deleted_at IS NULL
+         JOIN course pc ON pc.id = pkp.course_id
+         LEFT JOIN material pm ON pm.id = pkp.material_id
+         WHERE kpp.kp_id = ?1
+           AND pkp.deleted_at IS NULL
+           AND pc.deleted_at IS NULL
+           AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
          ORDER BY pkp.title ASC",
     )?;
     let prereq_titles: Vec<String> = prereq_stmt

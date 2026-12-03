@@ -1116,6 +1116,16 @@ fn persist_custom_skill_internal(
         None
     };
 
+    if orig_row_id.is_none()
+        && orig_slug != Some(def.id.as_str())
+        && let Some((_, _, None)) = existing_target
+    {
+        return Err(AppError::skill_invalid(format!(
+            "Skill '{}' already exists",
+            def.id
+        )));
+    }
+
     let now = now_millis();
     let scope_json = serde_json::to_string(&def.scope)?;
     let name_json = serde_json::to_string(&def.name)?;
@@ -2335,5 +2345,152 @@ mod tests {
         let err = parse_and_validate_skill_yaml(bad_yaml).unwrap_err();
         assert_eq!(err.code, "skill_invalid");
         assert!(err.message.contains("json"));
+    }
+
+    #[test]
+    fn skill_save_custom_rejects_active_slug_collision_on_create_allows_edit_and_recreate_deleted() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        let tmpls = HashMap::from([
+            (
+                "prompts/main.zh-CN.md.j2".to_string(),
+                "<!-- SYSTEM -->\n原始中文\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+            ),
+            (
+                "prompts/main.en-US.md.j2".to_string(),
+                "<!-- SYSTEM -->\nOriginal EN\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+            ),
+        ]);
+
+        let created = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.dup-guard".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Original Skill".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.id, "custom.dup-guard");
+
+        // 1. Create / Duplicate (slug: None) must reject collision with active custom skill
+        let create_collide = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.dup-guard".to_string()),
+                version: Some("2.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Overwritten Name".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(create_collide.code, "skill_invalid");
+        assert!(create_collide.message.contains("already exists"));
+        assert_eq!(
+            skill_get(&conn, "custom.dup-guard").unwrap().name["en-US"],
+            "Original Skill"
+        );
+
+        // 2. Create / Duplicate (slug: None) must also reject collision with active skill_md skill
+        let imported = skill_import_md(
+            &conn,
+            "---\nid: custom.md-dup-guard\nname: Imported Original\n---\n\nKeep me intact.\n",
+            None,
+        )
+        .unwrap();
+        let md_collide = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some(imported.id.clone()),
+                version: Some("2.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Overwrite MD".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(md_collide.code, "skill_invalid");
+        assert_eq!(
+            skill_get(&conn, &imported.id).unwrap().name["en-US"],
+            "Imported Original"
+        );
+
+        // 3. In-place Edit (slug: Some(same_id)) still updates cleanly
+        let edited = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: Some("custom.dup-guard".to_string()),
+                id: Some("custom.dup-guard".to_string()),
+                version: Some("1.1.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Edited In Place".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.name["en-US"], "Edited In Place");
+
+        // 4. Soft-deleted custom slug can be recreated cleanly via slug: None
+        conn.execute(
+            "UPDATE skill SET deleted_at = 123456 WHERE slug = ?1",
+            ["custom.dup-guard"],
+        )
+        .unwrap();
+        let recreated = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.dup-guard".to_string()),
+                version: Some("2.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Recreated Skill".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: tmpls,
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(recreated.name["en-US"], "Recreated Skill");
+        assert_eq!(recreated.version, "2.0.0");
     }
 }

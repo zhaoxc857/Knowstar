@@ -170,3 +170,61 @@ def test_export_anki_duplicate_cards_get_distinct_guids_and_preserve_latex_subsc
                 assert "数学_重点" in rows[0][2]
             finally:
                 conn.close()
+
+
+def test_export_anki_strips_raw_cite_tokens_and_renders_tables(tmp_path: Path) -> None:
+    out_apkg = tmp_path / "citations_sanitized.apkg"
+    req = {
+        "jsonrpc": "2.0",
+        "id": 47,
+        "method": "export_anki",
+        "params": {
+            "title": "Citations",
+            "output_path": str(out_apkg),
+            "cards": [
+                {
+                    "front": "What is SVD? [[cite:0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee|p.4]]",
+                    "back": (
+                        "Singular Value Decomposition.\n\n"
+                        "Sources: [[cite:0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee|p.4]]\n\n"
+                        "## References\n\n"
+                        "| # | Material | Section | Pages | Excerpt |\n"
+                        "| --- | --- | --- | --- | --- |\n"
+                        "| [1] | LA Book | SVD | p.4 | A = U Sigma V^T |\n"
+                    ),
+                    "tags": ["svd"],
+                },
+                {
+                    "front": "Empty label citation",
+                    "back": "Keep body.\n\nSources: [[cite:0193dead-beef-0000-0000-000000000000]]",
+                    "tags": [],
+                },
+            ],
+        },
+    }
+
+    resp, _ = handle_line(json.dumps(req))
+    assert resp is not None and "result" in resp, f"Unexpected error: {resp}"
+    assert resp["result"]["card_count"] == 2
+
+    with zipfile.ZipFile(out_apkg, "r") as zf:
+        names = set(zf.namelist())
+        db_name = "collection.anki21" if "collection.anki21" in names else "collection.anki2"
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / db_name
+            db_path.write_bytes(zf.read(db_name))
+            conn = sqlite3.connect(db_path)
+            try:
+                rows = conn.execute("SELECT flds FROM notes").fetchall()
+                assert len(rows) == 2
+                joined = "\n".join(r[0] for r in rows)
+                assert "[[cite:" not in joined
+                assert "0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee" not in joined
+                assert "0193dead-beef-0000-0000-000000000000" not in joined
+                assert "[p.4]" in rows[0][0]
+                assert "<table>" in rows[0][0]
+                assert "LA Book" in rows[0][0]
+                assert "Keep body." in rows[1][0]
+                assert "Sources:" not in rows[1][0]
+            finally:
+                conn.close()

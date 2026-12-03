@@ -1,12 +1,17 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use rusqlite::{params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::settings::get_settings;
 use crate::sidecar::{ExportAnkiCard, ExportAnkiParams};
 use crate::state::AppState;
+use crate::tasks::repo::extract_citation_chunk_ids;
+use crate::tasks::{ResolvedChunk, chunks_resolve};
+
+use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +53,144 @@ fn csv_escape(field: &str) -> String {
         format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_string()
+    }
+}
+
+fn strip_residual_cite_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut idx = 0usize;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    while idx < bytes.len() {
+        let line_start = idx == 0 || bytes[idx - 1] == b'\n';
+        if line_start {
+            let line_end = input[idx..].find('\n').map_or(input.len(), |rel| idx + rel);
+            let trimmed = input[idx..line_end].trim_start();
+            if let Some((fc, flen)) = in_fence {
+                out.push_str(&input[idx..line_end]);
+                if line_end < input.len() {
+                    out.push('\n');
+                    idx = line_end + 1;
+                } else {
+                    idx = line_end;
+                }
+                let run = trimmed.bytes().take_while(|&b| b == fc as u8).count();
+                if run >= flen && trimmed[run..].trim().is_empty() {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if let Some(first) = trimmed.chars().next()
+                && (first == '`' || first == '~')
+            {
+                let run = trimmed.bytes().take_while(|&b| b == first as u8).count();
+                let info = trimmed[run..].trim();
+                if run >= 3 && (first == '~' || !info.contains('`')) {
+                    in_fence = Some((first, run));
+                    out.push_str(&input[idx..line_end]);
+                    if line_end < input.len() {
+                        out.push('\n');
+                        idx = line_end + 1;
+                    } else {
+                        idx = line_end;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if bytes[idx] == b'`' {
+            let mut ticks = 0usize;
+            while idx + ticks < bytes.len() && bytes[idx + ticks] == b'`' {
+                ticks += 1;
+            }
+            let closer = "`".repeat(ticks);
+            if let Some(rel_close) = input[idx + ticks..].find(&closer) {
+                let end = idx + ticks + rel_close + ticks;
+                out.push_str(&input[idx..end]);
+                idx = end;
+                continue;
+            }
+            out.push_str(&input[idx..idx + ticks]);
+            idx += ticks;
+            continue;
+        }
+
+        if input[idx..].starts_with("[[cite:")
+            && let Some(rel_end) = input[idx + 7..].find("]]")
+            && !input[idx + 7..idx + 7 + rel_end].contains('\n')
+        {
+            let inner = &input[idx + 7..idx + 7 + rel_end];
+            if let Some((_, raw_label)) = inner.split_once('|') {
+                let label = raw_label.trim();
+                if !label.is_empty() {
+                    out.push('[');
+                    out.push_str(label);
+                    out.push(']');
+                }
+            } else {
+                let after = &input[idx + 7 + rel_end + 2..];
+                if out.ends_with(' ')
+                    && after
+                        .chars()
+                        .next()
+                        .is_none_or(|c| matches!(c, ' ' | '\n' | '\r' | '.' | ',' | ';' | ':' | '!' | '?'))
+                {
+                    out.pop();
+                }
+            }
+            idx = idx + 7 + rel_end + 2;
+            continue;
+        }
+
+        let ch = input[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+fn format_anki_card_field(
+    raw: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    out_lang: &str,
+) -> String {
+    let preprocessed =
+        preprocess_knowstar_doc(raw, citations, true, out_lang, PreprocessTarget::Markdown, None);
+    let cleaned = strip_residual_cite_tokens(&preprocessed.markdown);
+
+    let mut filtered_lines: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        let is_empty_sources_header = matches!(
+            trimmed,
+            "Sources:" | "Sources：" | "依据:" | "依据："
+        );
+        if is_empty_sources_header {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !prev_blank && !filtered_lines.is_empty() {
+                filtered_lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            filtered_lines.push(line.trim_end().to_string());
+            prev_blank = false;
+        }
+    }
+    while filtered_lines.last().is_some_and(|l| l.is_empty()) {
+        filtered_lines.pop();
+    }
+
+    let formatted = filtered_lines.join("\n").trim().to_string();
+    if formatted.is_empty() {
+        raw.trim().to_string()
+    } else {
+        formatted
     }
 }
 
@@ -103,8 +246,13 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
         .or_else(|| explicit_deck.clone())
         .unwrap_or_else(|| "KnowStar Deck".to_string());
 
-    let cards: Vec<ExportAnkiCard> = {
+    let (cards, citations, out_lang): (Vec<ExportAnkiCard>, HashMap<String, ResolvedChunk>, String) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let settings = get_settings(&conn)?;
+        let out_lang = settings
+            .output_lang
+            .clone()
+            .unwrap_or_else(|| settings.ui_lang.clone());
         let mut clauses = vec![
             "fc.deleted_at IS NULL".to_string(),
             "c.deleted_at IS NULL".to_string(),
@@ -190,12 +338,22 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
         })?;
 
         let mut collected = Vec::new();
+        let mut all_cited_ids = Vec::new();
+        let mut seen_cited_ids = HashSet::new();
         for row in rows {
             let (id, front, back, tags_json, course_title) = row?;
             if let Some(ref set) = keep_ids
                 && !set.contains(&id)
             {
                 continue;
+            }
+            for cid in extract_citation_chunk_ids(&front)
+                .into_iter()
+                .chain(extract_citation_chunk_ids(&back))
+            {
+                if seen_cited_ids.insert(cid.clone()) {
+                    all_cited_ids.push(cid);
+                }
             }
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             let deck = explicit_deck
@@ -208,12 +366,27 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
                 deck: Some(deck),
             });
         }
-        collected
+        let resolved = chunks_resolve(&conn, &all_cited_ids)?;
+        let citations: HashMap<String, ResolvedChunk> = resolved
+            .into_iter()
+            .map(|c| (c.chunk_id.clone(), c))
+            .collect();
+        (collected, citations, out_lang)
     };
 
     if cards.is_empty() {
         return Err(AppError::invalid_input("No flashcards found to export"));
     }
+
+    let cards: Vec<ExportAnkiCard> = cards
+        .into_iter()
+        .map(|card| ExportAnkiCard {
+            front: format_anki_card_field(&card.front, &citations, &out_lang),
+            back: format_anki_card_field(&card.back, &citations, &out_lang),
+            tags: card.tags,
+            deck: card.deck,
+        })
+        .collect();
 
     match req.format {
         AnkiExportFormat::Apkg => {
@@ -685,5 +858,198 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(kp_err.code, "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn export_anki_csv_and_apkg_resolve_citations_and_strip_unresolved_tokens() {
+        use futures_util::future::BoxFuture;
+
+        use crate::materials::material_delete;
+        use crate::settings::{AppSettings, Theme, set_settings};
+        use crate::sidecar::{
+            DocTree, EmbedParams, EmbedResponse, ExportAnkiResponse, OcrParams, OcrResponse,
+            ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+        };
+
+        struct CaptureAnkiSidecar {
+            captured: Arc<Mutex<Option<ExportAnkiParams>>>,
+        }
+
+        impl SidecarClient for CaptureAnkiSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async { Ok(SidecarInfo::default()) })
+            }
+            fn parse(
+                &self,
+                _params: ParseParams,
+                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                unreachable!()
+            }
+            fn export_anki(
+                &self,
+                params: ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
+                let count = params.cards.len();
+                let out = params.output_path.clone();
+                *self.captured.lock().unwrap() = Some(params);
+                Box::pin(async move {
+                    std::fs::write(&out, b"MOCK_APKG").unwrap();
+                    Ok(ExportAnkiResponse {
+                        path: out,
+                        card_count: count,
+                    })
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut conn = open_db(&data_dir.join("anki_cites.db")).unwrap();
+        let course = course_create(&conn, "Linear Algebra", None).unwrap();
+        let now = now_millis();
+
+        set_settings(
+            &conn,
+            &AppSettings {
+                ui_lang: "en-US".to_string(),
+                output_lang: Some("en-US".to_string()),
+                theme: Theme::Light,
+                roles: HashMap::new(),
+                pandoc_path: None,
+                typst_path: None,
+            },
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_active', ?1, 'pdf', 'LA Textbook', 'la.pdf', 'a', 'ready', ?2, ?2),
+                    ('mat_deleted', ?1, 'pdf', 'Deleted Book', 'del.pdf', 'b', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_active', 'mat_active', NULL, 0, 1, 'Spectral Theorem', 4, 5),
+                    ('sec_deleted', 'mat_deleted', NULL, 0, 1, 'Hidden Sec', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        let active_cid = "0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let deleted_cid = "0193ffff-0000-1111-2222-333333333333";
+        let missing_cid = "0193dead-beef-0000-0000-000000000000";
+
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES (?1, 'sec_active', 'mat_active', 0, 'Symmetric matrices are orthogonally diagonalizable.', 4, 4, NULL, 10),
+                    (?2, 'sec_deleted', 'mat_deleted', 0, 'Deleted secret excerpt.', 9, 9, NULL, 5)",
+            params![active_cid, deleted_cid],
+        )
+        .unwrap();
+        material_delete(&mut conn, "mat_deleted").unwrap();
+
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, front, back, tags_json, created_at, updated_at)
+             VALUES ('fc_cite_ok', ?1, 'What is the Spectral Theorem? [[cite:0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee|p.4]]',
+                     'Symmetric matrices are orthogonally diagonalizable.\n\n> **Hint**: Real eigenvalues\n\nSources: [[cite:0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee|p.4]]', '[\"eigen\"]', ?2, ?2),
+                    ('fc_cite_del', ?1, 'Deleted source card',
+                     'Body text\n\nSources: [[cite:0193ffff-0000-1111-2222-333333333333]] [[cite:0193dead-beef-0000-0000-000000000000|p.7]]', '[]', ?2, ?2),
+                    ('fc_cite_empty_src', ?1, 'Empty sources header check',
+                     'Keep this body.\n\nSources: [[cite:0193dead-beef-0000-0000-000000000000]]', '[]', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let captured = Arc::new(Mutex::new(None));
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(CaptureAnkiSidecar {
+                captured: Arc::clone(&captured),
+            }),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        // 1. Verify CSV export resolves active citations and strips raw UUID tokens & empty Sources:
+        let csv_path = dir.path().join("cites.csv");
+        export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                kp_id: None,
+                card_ids: None,
+                format: AnkiExportFormat::Csv,
+                output_path: csv_path.to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let csv_content = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(!csv_content.contains("[[cite:"), "CSV leaked raw [[cite: token: {csv_content}");
+        assert!(!csv_content.contains(active_cid), "CSV leaked active UUID: {csv_content}");
+        assert!(!csv_content.contains(deleted_cid), "CSV leaked deleted UUID: {csv_content}");
+        assert!(!csv_content.contains(missing_cid), "CSV leaked missing UUID: {csv_content}");
+        assert!(!csv_content.contains("Deleted secret excerpt"), "CSV leaked deleted material text");
+        assert!(csv_content.contains("[p.4][1]"), "CSV missing formatted citation ref: {csv_content}");
+        assert!(csv_content.contains("LA Textbook"), "CSV missing resolved material title: {csv_content}");
+        assert!(csv_content.contains("Spectral Theorem"), "CSV missing resolved section title: {csv_content}");
+        assert!(csv_content.contains("Keep this body."));
+        assert!(
+            !csv_content.contains("Keep this body.\n\nSources:"),
+            "CSV left dangling empty Sources: header: {csv_content}"
+        );
+
+        // 2. Verify APKG sidecar payload receives formatted cards without raw [[cite:...]] tokens
+        let apkg_path = dir.path().join("cites.apkg");
+        export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                kp_id: None,
+                card_ids: None,
+                format: AnkiExportFormat::Apkg,
+                output_path: apkg_path.to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let sent = captured.lock().unwrap().take().expect("sidecar export_anki called");
+        assert_eq!(sent.cards.len(), 3);
+        for c in &sent.cards {
+            assert!(!c.front.contains("[[cite:"), "APKG front leaked [[cite:: {}", c.front);
+            assert!(!c.back.contains("[[cite:"), "APKG back leaked [[cite:: {}", c.back);
+            assert!(!c.front.contains(active_cid) && !c.back.contains(active_cid));
+            assert!(!c.back.contains(deleted_cid) && !c.back.contains(missing_cid));
+        }
+        assert!(sent.cards[0].back.contains("Body text"));
+        assert!(sent.cards[0].back.contains("[p.7]"));
+        assert_eq!(sent.cards[1].back, "Keep this body.");
+        assert!(sent.cards[2].front.contains("[p.4][1]"));
+        assert!(sent.cards[2].back.contains("## References"));
+        assert!(sent.cards[2].back.contains("LA Textbook"));
     }
 }

@@ -136,6 +136,12 @@ def test_ping_responds_immediately_while_parse_is_blocked() -> None:
     try:
         assert proc.stdin is not None
         assert proc.stdout is not None
+        # Complete an initial ping handshake so _prewarm_sidecar_modules() startup latency
+        # is excluded before timing concurrent RPC dispatch.
+        warmup_resp = _send(proc, json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}))
+        assert warmup_resp["id"] == 0
+        assert warmup_resp["result"]["version"] == "0.1.0"
+
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "parse", "params": {}}) + "\n")
         proc.stdin.flush()
 

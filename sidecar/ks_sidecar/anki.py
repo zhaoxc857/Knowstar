@@ -11,7 +11,7 @@ from markdown_it import MarkdownIt
 
 from ks_sidecar.rpc import ProgressFn, RpcException
 
-_MD = MarkdownIt("commonmark", {"breaks": True, "html": False})
+_MD = MarkdownIt("commonmark", {"breaks": True, "html": False}).enable("table")
 
 _CARD_CSS = """
 .card {
@@ -39,6 +39,17 @@ blockquote {
   padding-left: 12px;
   color: #475569;
 }
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-top: 8px;
+  font-size: 13px;
+}
+th, td {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  padding: 4px 8px;
+  text-align: left;
+}
 """
 
 
@@ -54,8 +65,24 @@ def _sanitize_tag(raw: str) -> str:
     return cleaned or "knowstar"
 
 
+_CITE_TOKEN_RE = re.compile(r"\[\[cite:[^\]\n|]+(?:\|([^\]\n]*))?\]\]")
+_EMPTY_SOURCES_LINE_RE = re.compile(r"(?m)^[ \t]*(?:Sources|依据)\s*[:：]\s*$")
+
+
+def _strip_raw_cite_tokens(raw: str) -> str:
+    def _replace_cite(match: re.Match[str]) -> str:
+        label = (match.group(1) or "").strip()
+        return f"[{label}]" if label else ""
+
+    cleaned = _CITE_TOKEN_RE.sub(_replace_cite, raw)
+    cleaned = _EMPTY_SOURCES_LINE_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _render_card_html(raw: str) -> str:
-    text = raw.strip()
+    text = _strip_raw_cite_tokens(raw)
     if not text:
         return ""
     try:
