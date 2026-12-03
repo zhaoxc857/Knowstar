@@ -113,6 +113,24 @@ fn parse_cite_token(s: &str, idx: usize) -> Option<(usize, bool, &str, Option<&s
     Some((total_len, double, raw_id, label))
 }
 
+fn starts_with_list_marker(trimmed_start: &str) -> bool {
+    let bytes = trimmed_start.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && matches!(bytes[1], b' ' | b'\t')
+    {
+        return true;
+    }
+    let mut digits = 0usize;
+    while digits < bytes.len() && digits < 9 && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    digits > 0
+        && digits + 1 < bytes.len()
+        && matches!(bytes[digits], b'.' | b')')
+        && matches!(bytes[digits + 1], b' ' | b'\t')
+}
+
 /// Normalizes single-bracket `[cite:<id>]` / `[cite:<id>|<label>]` outside code/math into
 /// `[[cite:<id>]]` / `[[cite:<id>|<label>]]`, and applies `normalize_knowstar_markdown`.
 pub fn normalize_tutor_citations(raw: &str) -> String {
@@ -125,13 +143,25 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut prev_blank = true;
+    let mut in_list = false;
     let mut in_display_math = false;
+    let mut display_math_standalone = false;
 
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
 
         if in_display_math {
+            if display_math_standalone {
+                out_lines.push(line.to_string());
+                if line.trim() == "$$" {
+                    in_display_math = false;
+                    display_math_standalone = false;
+                }
+                prev_blank = false;
+                i += 1;
+                continue;
+            }
             let (norm_line, still_in_math) = normalize_line_citations(line, true);
             out_lines.push(norm_line);
             in_display_math = still_in_math;
@@ -142,6 +172,9 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
 
         if let Some((fence_ch, fence_len)) = parse_fence_open(trimmed) {
             out_lines.push(line.to_string());
+            if line.len() == trimmed.len() {
+                in_list = false;
+            }
             i += 1;
             while i < lines.len() {
                 out_lines.push(lines[i].to_string());
@@ -155,8 +188,12 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
             continue;
         }
 
-        // Preserve 4-space / tab indented code blocks only after a blank line (CommonMark)
-        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+        // Preserve 4-space / tab indented code blocks only after a blank line (CommonMark),
+        // except loose nested list items while inside a list.
+        if prev_blank
+            && (line.starts_with("    ") || line.starts_with('\t'))
+            && !(in_list && starts_with_list_marker(trimmed))
+        {
             out_lines.push(line.to_string());
             i += 1;
             while i < lines.len() {
@@ -172,13 +209,29 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
             continue;
         }
 
+        if line.trim() == "$$" {
+            out_lines.push(line.to_string());
+            in_display_math = true;
+            display_math_standalone = true;
+            prev_blank = false;
+            if line.len() == trimmed.len() {
+                in_list = false;
+            }
+            i += 1;
+            continue;
+        }
+
         // Multi-line `$$ ... $$` display math opening at line start
         if let Some(after_open) = trimmed.strip_prefix("$$") {
             let open_end = line.len() - after_open.len();
             if find_closing_math(line, open_end, 2).is_none() {
                 out_lines.push(line.to_string());
                 in_display_math = true;
+                display_math_standalone = false;
                 prev_blank = false;
+                if line.len() == trimmed.len() {
+                    in_list = false;
+                }
                 i += 1;
                 continue;
             }
@@ -186,7 +239,16 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
 
         let (norm_line, _) = normalize_line_citations(line, false);
         out_lines.push(norm_line);
-        prev_blank = line.trim().is_empty();
+        let is_blank = line.trim().is_empty();
+        let is_indented = line.len() > trimmed.len();
+        if starts_with_list_marker(trimmed)
+            && (in_list || (!line.starts_with("    ") && !line.starts_with('\t')))
+        {
+            in_list = true;
+        } else if !is_blank && !is_indented {
+            in_list = false;
+        }
+        prev_blank = is_blank;
         i += 1;
     }
 
@@ -307,13 +369,24 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
     let lines: Vec<&str> = markdown.split('\n').collect();
     let mut i = 0usize;
     let mut prev_blank = true;
+    let mut in_list = false;
     let mut in_display_math = false;
+    let mut display_math_standalone = false;
 
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
 
         if in_display_math {
+            if display_math_standalone {
+                if line.trim() == "$$" {
+                    in_display_math = false;
+                    display_math_standalone = false;
+                }
+                prev_blank = false;
+                i += 1;
+                continue;
+            }
             in_display_math = collect_line_citation_ids(line, true, &mut ids, &mut seen);
             prev_blank = !in_display_math && line.trim().is_empty();
             i += 1;
@@ -321,6 +394,9 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
         }
 
         if let Some((fence_ch, fence_len)) = parse_fence_open(trimmed) {
+            if line.len() == trimmed.len() {
+                in_list = false;
+            }
             i += 1;
             while i < lines.len() {
                 if is_fence_close(lines[i].trim_start(), fence_ch, fence_len) {
@@ -332,7 +408,10 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
             prev_blank = false;
             continue;
         }
-        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+        if prev_blank
+            && (line.starts_with("    ") || line.starts_with('\t'))
+            && !(in_list && starts_with_list_marker(trimmed))
+        {
             i += 1;
             while i < lines.len() {
                 let next = lines[i];
@@ -345,17 +424,40 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
             prev_blank = false;
             continue;
         }
+        if line.trim() == "$$" {
+            in_display_math = true;
+            display_math_standalone = true;
+            prev_blank = false;
+            if line.len() == trimmed.len() {
+                in_list = false;
+            }
+            i += 1;
+            continue;
+        }
         if let Some(after_open) = trimmed.strip_prefix("$$") {
             let open_end = line.len() - after_open.len();
             if find_closing_math(line, open_end, 2).is_none() {
                 in_display_math = true;
+                display_math_standalone = false;
                 prev_blank = false;
+                if line.len() == trimmed.len() {
+                    in_list = false;
+                }
                 i += 1;
                 continue;
             }
         }
         collect_line_citation_ids(line, false, &mut ids, &mut seen);
-        prev_blank = line.trim().is_empty();
+        let is_blank = line.trim().is_empty();
+        let is_indented = line.len() > trimmed.len();
+        if starts_with_list_marker(trimmed)
+            && (in_list || (!line.starts_with("    ") && !line.starts_with('\t')))
+        {
+            in_list = true;
+        } else if !is_blank && !is_indented {
+            in_list = false;
+        }
+        prev_blank = is_blank;
         i += 1;
     }
 

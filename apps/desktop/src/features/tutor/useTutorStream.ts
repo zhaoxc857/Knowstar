@@ -53,6 +53,8 @@ export function useTutorStream() {
     >
   >(new Map());
   const cancelledStreamIdsRef = useRef<Set<string>>(new Set());
+  const cancelledInFlightEpochsRef = useRef<Set<number>>(new Set());
+  const mountedRef = useRef(true);
   const activeSessionIdRef = useRef<string | null>(null);
   const pendingDeltaRef = useRef("");
   const pendingReasoningRef = useRef("");
@@ -105,6 +107,7 @@ export function useTutorStream() {
     inFlightSendEpochRef.current = null;
     bufferedEventsRef.current.clear();
     cancelledStreamIdsRef.current.clear();
+    cancelledInFlightEpochsRef.current.clear();
     activeSessionIdRef.current = null;
     clearPendingDeltas();
     const activeId = activeStreamIdRef.current;
@@ -119,6 +122,7 @@ export function useTutorStream() {
   }, [clearPendingDeltas]);
 
   const cancelStream = useCallback(async () => {
+    const inFlightEpoch = inFlightSendEpochRef.current;
     streamEpochRef.current += 1;
     inFlightSendEpochRef.current = null;
     bufferedEventsRef.current.clear();
@@ -141,6 +145,8 @@ export function useTutorStream() {
       } catch {
         // Ignore cancel failures for already-finished streams
       }
+    } else if (inFlightEpoch !== null) {
+      cancelledInFlightEpochsRef.current.add(inFlightEpoch);
     }
   }, [flushPendingDeltas, qc]);
 
@@ -345,13 +351,17 @@ export function useTutorStream() {
   }, [processDelta, processDone, processError]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const bufferedEvents = bufferedEventsRef.current;
     const cancelledIds = cancelledStreamIdsRef.current;
+    const cancelledEpochs = cancelledInFlightEpochsRef.current;
     return () => {
+      mountedRef.current = false;
       streamEpochRef.current += 1;
       inFlightSendEpochRef.current = null;
       bufferedEvents.clear();
       cancelledIds.clear();
+      cancelledEpochs.clear();
       clearPendingDeltas();
       const activeId = activeStreamIdRef.current;
       activeStreamIdRef.current = null;
@@ -401,7 +411,51 @@ export function useTutorStream() {
         }
         if (epoch !== streamEpochRef.current) {
           bufferedEventsRef.current.delete(res.streamId);
-          void api.tutorCancel(res.streamId).catch(() => {});
+          const wasInFlightCancelled = cancelledInFlightEpochsRef.current.delete(epoch);
+          if (wasInFlightCancelled && mountedRef.current) {
+            cancelledStreamIdsRef.current.add(res.streamId);
+            await api.tutorCancel(res.streamId).catch(() => {});
+            if (!mountedRef.current) return null;
+            qc.setQueryData<TutorSessionDetail>(["tutorSession", input.sessionId], (old) => {
+              if (!old) return old;
+              if (old.messages.some((m) => m.id === res.userMessageId)) {
+                return old;
+              }
+              return {
+                ...old,
+                messages: [
+                  ...old.messages,
+                  {
+                    id: res.userMessageId,
+                    sessionId: input.sessionId,
+                    role: "user",
+                    content: text,
+                    citations: [],
+                    citationsJson: null,
+                    contextSnippet: input.contextSnippet ?? null,
+                    tokenIn: 0,
+                    tokenOut: 0,
+                    createdAt: new Date().toISOString(),
+                  },
+                ],
+              };
+            });
+            setPendingTurn((prev) =>
+              prev && prev.userMessageId === optimisticUserMsgId
+                ? {
+                    ...prev,
+                    userMessageId: res.userMessageId,
+                    assistantMessageId: res.assistantMessageId,
+                    done: true,
+                  }
+                : prev,
+            );
+            void qc.invalidateQueries({ queryKey: ["tutorSession", input.sessionId] });
+            void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
+            void qc.invalidateQueries({ queryKey: ["usageSummary"] });
+          } else {
+            void api.tutorCancel(res.streamId).catch(() => {});
+          }
           return null;
         }
         activeStreamIdRef.current = res.streamId;
@@ -431,6 +485,7 @@ export function useTutorStream() {
         }
         return res;
       } catch (err) {
+        cancelledInFlightEpochsRef.current.delete(epoch);
         if (inFlightSendEpochRef.current === epoch) {
           inFlightSendEpochRef.current = null;
         }
@@ -444,7 +499,7 @@ export function useTutorStream() {
         return null;
       }
     },
-    [clearPendingDeltas, errorText, processDelta, processDone, processError],
+    [clearPendingDeltas, errorText, processDelta, processDone, processError, qc],
   );
 
   return {

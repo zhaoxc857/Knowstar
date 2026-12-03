@@ -1,14 +1,18 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { Route, useLocation } from "react-router";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { extractDocCitationIds } from "@/components/docPlugins";
 import {
   api,
   type AppSettings,
   type ResolvedChunk,
+  type TutorMessage,
+  type TutorSendResult,
   type TutorSession,
 } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
-import { renderWithProviders } from "@/test/testUtils";
+import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { TutorDrawer } from "./TutorDrawer";
 import { normalizeTutorCitations } from "./citationNormalize";
 
@@ -567,5 +571,227 @@ describe("TutorDrawer", () => {
     await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith("st_course_A"));
     expect(screen.queryByTestId("tutor-stop-btn")).not.toBeInTheDocument();
     expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
+  });
+
+  it("matches Rust citation parity for malformed prefix, loose nested list, and multiline $$ with trailing prose", () => {
+    const malformed = "See [[cite:c1|p.1] and [cite:c2|p.2] and [[cite:c3|p.3]]";
+    const malformedNorm = normalizeTutorCitations(malformed);
+    expect(malformedNorm).toBe("See [[cite:c1|p.1] and [[cite:c2|p.2]] and [[cite:c3|p.3]]");
+    expect(extractDocCitationIds(malformedNorm)).toEqual(["c2", "c3"]);
+
+    const looseNested =
+      "- Item 1\n\n    - Loose nested [cite:c1|p.1] and [[cite:c2|p.2]]\n\nOutside paragraph.\n\n    - Code [cite:c3]";
+    const looseNorm = normalizeTutorCitations(looseNested);
+    expect(looseNorm).toBe(
+      "- Item 1\n\n    - Loose nested [[cite:c1|p.1]] and [[cite:c2|p.2]]\n\nOutside paragraph.\n\n    - Code [cite:c3]",
+    );
+    expect(extractDocCitationIds(looseNorm)).toEqual(["c1", "c2"]);
+
+    const trailingMath = "$$\nx + [cite:c1]\n$$ See [cite:c2|p.2].";
+    const trailingNorm = normalizeTutorCitations(trailingMath);
+    expect(trailingNorm).toBe(trailingMath);
+    expect(extractDocCitationIds(trailingNorm)).toEqual([]);
+  });
+
+  it("preserves first user message without duplicates when cancelled while tutorSend is in-flight and a second message is sent", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_inflight",
+      title: "Inflight Cancel",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const dbMessages: TutorMessage[] = [];
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockImplementation(async () => ({
+      session,
+      messages: [...dbMessages],
+    }));
+
+    let resolveFirstSend!: (ack: TutorSendResult) => void;
+    const firstSendPromise = new Promise<TutorSendResult>((resolve) => {
+      resolveFirstSend = resolve;
+    });
+
+    vi.spyOn(api, "tutorSend")
+      .mockImplementationOnce(() => firstSendPromise)
+      .mockImplementationOnce(async (input) => {
+        dbMessages.push({
+          id: "u_2",
+          sessionId: session.id,
+          role: "user",
+          content: input.content,
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:02.000Z",
+        });
+        return {
+          streamId: "st_2",
+          userMessageId: "u_2",
+          assistantMessageId: "a_2",
+        };
+      });
+    const cancelSpy = vi.spyOn(api, "tutorCancel").mockResolvedValue();
+
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_inflight" });
+    renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+
+    fireEvent.change(input, { target: { value: "First inflight question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    const stopBtn = await screen.findByTestId("tutor-stop-btn");
+    fireEvent.click(stopBtn);
+    expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
+
+    // Backend finishes persisting user message and returns stream ack after Stop was clicked
+    await act(async () => {
+      dbMessages.push({
+        id: "u_1",
+        sessionId: session.id,
+        role: "user",
+        content: "First inflight question",
+        citations: [],
+        citationsJson: null,
+        contextSnippet: null,
+        tokenIn: 0,
+        tokenOut: 0,
+        createdAt: "2026-12-03T10:00:01.000Z",
+      });
+      resolveFirstSend({
+        streamId: "st_1",
+        userMessageId: "u_1",
+        assistantMessageId: "a_1",
+      });
+    });
+
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith("st_1"));
+
+    // Send 2nd message; 1st user message must remain visible and appear exactly once
+    fireEvent.change(input, { target: { value: "Second question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
+    act(() => {
+      emitTauriEvent("llm:delta", {
+        streamId: "st_2",
+        sessionId: "sess_inflight",
+        messageId: "a_2",
+        delta: "Answer to second question.",
+        reasoningDelta: null,
+      });
+      emitTauriEvent("llm:done", {
+        streamId: "st_2",
+        sessionId: "sess_inflight",
+        messageId: "a_2",
+        content: "Answer to second question.",
+        citations: [],
+        usage: { promptTokens: 10, completionTokens: 5 },
+        cancelled: false,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText(/Answer to second question\./)).toBeInTheDocument(),
+    );
+    expect(screen.getAllByText("First inflight question")).toHaveLength(1);
+    expect(screen.getAllByText("Second question")).toHaveLength(1);
+  });
+
+  it("does not duplicate user message on refetch after cancelling an in-flight tutorSend", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_dup",
+      title: "Duplicate Check",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const dbMessages: TutorMessage[] = [];
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    const getSpy = vi.spyOn(api, "tutorSessionGet").mockImplementation(async () => ({
+      session,
+      messages: [...dbMessages],
+    }));
+
+    let resolveSend!: (ack: TutorSendResult) => void;
+    vi.spyOn(api, "tutorSend").mockImplementationOnce(
+      () =>
+        new Promise<TutorSendResult>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const cancelSpy = vi.spyOn(api, "tutorCancel").mockResolvedValue();
+
+    const qc = createTestQueryClient();
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_dup" });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route path="/" element={<TutorDrawer />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+
+    fireEvent.change(input, { target: { value: "Inflight question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    const stopBtn = await screen.findByTestId("tutor-stop-btn");
+    fireEvent.click(stopBtn);
+
+    await act(async () => {
+      dbMessages.push({
+        id: "u_dup_1",
+        sessionId: "sess_dup",
+        role: "user",
+        content: "Inflight question",
+        citations: [],
+        citationsJson: null,
+        contextSnippet: null,
+        tokenIn: 0,
+        tokenOut: 0,
+        createdAt: "2026-12-03T10:00:01.000Z",
+      });
+      resolveSend({
+        streamId: "st_dup",
+        userMessageId: "u_dup_1",
+        assistantMessageId: "a_dup_1",
+      });
+    });
+
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith("st_dup"));
+    await waitFor(() => expect(getSpy.mock.calls.length).toBeGreaterThanOrEqual(2));
+
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["tutorSession", "sess_dup"] });
+    });
+
+    expect(screen.getAllByText("Inflight question")).toHaveLength(1);
+    expect(screen.queryByText("…")).toBeNull();
   });
 });

@@ -906,3 +906,30 @@ fn citation_edge_cases_nested_lists_multiline_math_currency_and_malformed_bracke
     );
     assert!(extract_citation_ids(bracket_in_label).is_empty());
 }
+
+#[test]
+fn citation_parity_malformed_loose_list_and_multiline_math_trailing_prose() {
+    // 2a. Unclosed [[cite:... followed by [cite:...] and [[cite:...]]
+    let malformed = "See [[cite:c1|p.1] and [cite:c2|p.2] and [[cite:c3|p.3]]";
+    let malformed_norm = normalize_tutor_citations(malformed);
+    assert_eq!(
+        malformed_norm,
+        "See [[cite:c1|p.1] and [[cite:c2|p.2]] and [[cite:c3|p.3]]"
+    );
+    assert_eq!(extract_citation_ids(&malformed_norm), vec!["c2", "c3"]);
+
+    // 2b. Loose nested 4-space list items stay normalizable while indented code after paragraph stays ignored
+    let loose_nested = "- Item 1\n\n    - Loose nested [cite:c1|p.1] and [[cite:c2|p.2]]\n\n    1. Numbered nested [cite:c3]\n\nOutside paragraph.\n\n    - Code after paragraph [cite:c4]";
+    let loose_norm = normalize_tutor_citations(loose_nested);
+    assert_eq!(
+        loose_norm,
+        "- Item 1\n\n    - Loose nested [[cite:c1|p.1]] and [[cite:c2|p.2]]\n\n    1. Numbered nested [[cite:c3]]\n\nOutside paragraph.\n\n    - Code after paragraph [cite:c4]"
+    );
+    assert_eq!(extract_citation_ids(&loose_norm), vec!["c1", "c2", "c3"]);
+
+    // 2c. Multi-line $$ block with trailing prose on closing line remains display math
+    let trailing_math = "$$\nx + [cite:c1]\n$$ See [cite:c2|p.2].";
+    let trailing_norm = normalize_tutor_citations(trailing_math);
+    assert_eq!(trailing_norm, trailing_math);
+    assert!(extract_citation_ids(&trailing_norm).is_empty());
+}

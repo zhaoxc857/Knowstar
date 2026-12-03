@@ -102,9 +102,17 @@ function normalizeLineSingleCites(
       if (line.startsWith("[[cite:", i)) {
         const closeIdx = line.indexOf("]]", i + 7);
         if (closeIdx !== -1) {
-          out += line.slice(i, closeIdx + 2);
-          i = closeIdx + 2;
-          continue;
+          const inner = line.slice(i + 7, closeIdx);
+          if (
+            !inner.includes("[") &&
+            !inner.includes("]") &&
+            !inner.includes("\n") &&
+            !inner.includes("\r")
+          ) {
+            out += line.slice(i, closeIdx + 2);
+            i = closeIdx + 2;
+            continue;
+          }
         }
       }
       if (line[i] === "[") {
@@ -166,6 +174,10 @@ function normalizeLineSingleCites(
   };
 }
 
+function startsWithListMarker(trimmedStart: string): boolean {
+  return /^(?:[-*+]|\d{1,9}[.)])[ \t]/.test(trimmedStart);
+}
+
 /**
  * Converts single-bracket `[cite:chunkId]` / `[cite:chunkId|label]` outside
  * fenced/indented code and `$...$`/`$$...$$` math to `[[cite:...]]` so
@@ -181,7 +193,9 @@ export function normalizeTutorCitations(markdown: string): string {
   let fenceChar = "";
   let fenceLen = 0;
   let prevBlank = true;
+  let inList = false;
   let inDisplayMath = false;
+  let displayMathStandalone = false;
 
   let i = 0;
   while (i < lines.length) {
@@ -189,6 +203,16 @@ export function normalizeTutorCitations(markdown: string): string {
     const trimmed = line.trimStart();
 
     if (inDisplayMath) {
+      if (displayMathStandalone) {
+        out.push(line);
+        if (line.trim() === "$$") {
+          inDisplayMath = false;
+          displayMathStandalone = false;
+        }
+        prevBlank = false;
+        i += 1;
+        continue;
+      }
       const res = normalizeLineSingleCites(line, true);
       out.push(res.text);
       inDisplayMath = res.inDisplayMath;
@@ -207,11 +231,18 @@ export function normalizeTutorCitations(markdown: string): string {
           fenceLen = len;
           out.push(line);
           prevBlank = false;
+          if (line.length === trimmed.length) {
+            inList = false;
+          }
           i += 1;
           continue;
         }
       }
-      if (prevBlank && (line.startsWith("    ") || line.startsWith("\t"))) {
+      if (
+        prevBlank &&
+        (line.startsWith("    ") || line.startsWith("\t")) &&
+        !(inList && startsWithListMarker(trimmed))
+      ) {
         out.push(line);
         i += 1;
         while (i < lines.length) {
@@ -226,18 +257,40 @@ export function normalizeTutorCitations(markdown: string): string {
         prevBlank = false;
         continue;
       }
+      if (line.trim() === "$$") {
+        out.push(line);
+        inDisplayMath = true;
+        displayMathStandalone = true;
+        prevBlank = false;
+        if (line.length === trimmed.length) {
+          inList = false;
+        }
+        i += 1;
+        continue;
+      }
       if (trimmed.startsWith("$$")) {
         const openEnd = line.length - trimmed.length + 2;
         if (findClosingMath(line, openEnd, 2) === -1) {
           out.push(line);
           inDisplayMath = true;
+          displayMathStandalone = false;
           prevBlank = false;
+          if (line.length === trimmed.length) {
+            inList = false;
+          }
           i += 1;
           continue;
         }
       }
       out.push(normalizeLineSingleCites(line, false).text);
-      prevBlank = line.trim() === "";
+      const isBlank = line.trim() === "";
+      const isIndented = line.length > trimmed.length;
+      if (startsWithListMarker(trimmed) && (inList || (!line.startsWith("    ") && !line.startsWith("\t")))) {
+        inList = true;
+      } else if (!isBlank && !isIndented) {
+        inList = false;
+      }
+      prevBlank = isBlank;
       i += 1;
     } else {
       out.push(line);
