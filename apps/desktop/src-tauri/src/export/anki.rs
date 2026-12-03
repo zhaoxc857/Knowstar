@@ -56,6 +56,37 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
+fn sanitize_anki_tag(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push('_');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn sanitize_anki_tags(raw_tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_tags {
+        if let Some(tag) = sanitize_anki_tag(raw) {
+            let key = tag.to_lowercase();
+            if seen.insert(key) {
+                out.push(tag);
+            }
+        }
+    }
+    out
+}
+
 fn strip_residual_cite_tokens(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -384,7 +415,7 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
                 Some(ExportAnkiCard {
                     front,
                     back,
-                    tags: card.tags,
+                    tags: sanitize_anki_tags(&card.tags),
                     deck: card.deck,
                 })
             }
@@ -1236,5 +1267,131 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(only_err.code, "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn export_anki_csv_and_apkg_sanitize_whitespace_and_deduplicate_tags() {
+        use futures_util::future::BoxFuture;
+
+        use crate::sidecar::{
+            DocTree, EmbedParams, EmbedResponse, ExportAnkiResponse, OcrParams, OcrResponse,
+            ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+        };
+
+        struct CaptureTagSidecar {
+            captured: Arc<Mutex<Option<ExportAnkiParams>>>,
+        }
+
+        impl SidecarClient for CaptureTagSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async { Ok(SidecarInfo::default()) })
+            }
+            fn parse(
+                &self,
+                _params: ParseParams,
+                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                unreachable!()
+            }
+            fn export_anki(
+                &self,
+                params: ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
+                let count = params.cards.len();
+                let out = params.output_path.clone();
+                *self.captured.lock().unwrap() = Some(params);
+                Box::pin(async move {
+                    std::fs::write(&out, b"MOCK_APKG").unwrap();
+                    Ok(ExportAnkiResponse {
+                        path: out,
+                        card_count: count,
+                    })
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("anki_tags.db")).unwrap();
+        let course = course_create(&conn, "Tag Parity Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, front, back, tags_json, created_at, updated_at)
+             VALUES ('fc_tags', ?1, 'What is SVD?', 'Singular Value Decomposition',
+                     '[\"linear algebra\", \"matrix 101\", \"Linear Algebra\", \"  \"]', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let captured = Arc::new(Mutex::new(None));
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(CaptureTagSidecar {
+                captured: Arc::clone(&captured),
+            }),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        let csv_path = dir.path().join("tags.csv");
+        let csv_res = export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                kp_id: None,
+                card_ids: None,
+                format: AnkiExportFormat::Csv,
+                output_path: csv_path.to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(csv_res.card_count, 1);
+        let csv_body = std::fs::read_to_string(&csv_path).unwrap();
+        let data_line = csv_body.lines().nth(1).expect("CSV data row");
+        assert_eq!(
+            data_line,
+            "What is SVD?,Singular Value Decomposition,linear_algebra matrix_101,KnowStar::Tag Parity Course"
+        );
+
+        let apkg_path = dir.path().join("tags.apkg");
+        export_anki(
+            &state,
+            ExportAnkiRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                kp_id: None,
+                card_ids: None,
+                format: AnkiExportFormat::Apkg,
+                output_path: apkg_path.to_string_lossy().into_owned(),
+                title: None,
+                deck_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        let sent = captured.lock().unwrap().take().expect("sidecar export_anki called");
+        assert_eq!(
+            sent.cards[0].tags,
+            vec!["linear_algebra".to_string(), "matrix_101".to_string()]
+        );
     }
 }

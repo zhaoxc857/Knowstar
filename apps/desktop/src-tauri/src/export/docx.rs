@@ -15,7 +15,7 @@ use super::{ExportFormat, ExportResult};
 
 const REFERENCE_DOCX_BYTES: &[u8] = include_bytes!("../../assets/reference.docx");
 const PANDOC_FROM_FORMAT: &str =
-    "markdown+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+    "markdown-citations+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn export_docx(
@@ -269,5 +269,69 @@ mod tests {
         assert!(doc_xml.contains("<w:drawing"), "expected <w:drawing in word/document.xml");
         assert!(doc_xml.contains("r:embed"), "expected r:embed in word/document.xml");
         assert!(doc_xml.contains("a:blip"), "expected a:blip in word/document.xml");
+    }
+
+    #[tokio::test]
+    async fn export_docx_handles_unescaped_at_identifiers_and_bracket_labels() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("pandoc must be available locally to run real DOCX export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_docx = dir.path().join("at_identifiers.docx");
+
+        let mut citations = HashMap::new();
+        citations.insert(
+            "ck_docx_at_1".to_string(),
+            ResolvedChunk {
+                chunk_id: "ck_docx_at_1".to_string(),
+                material_id: "mat_docx_at_1".to_string(),
+                material_title: "OOP Reference".to_string(),
+                section_id: "sec_docx_at_1".to_string(),
+                section_title: "Annotations".to_string(),
+                page_start: 5,
+                page_end: 5,
+                bbox_json: None,
+                snippet: "Use @Override on overridden methods.".to_string(),
+            },
+        );
+
+        let md = concat!(
+            "# Annotations\n\n",
+            "Use @dataclass, @property, and @Override [[cite:ck_docx_at_1|p.5]].\n\n",
+            "Review note [@todo] and support@example.com with $x^2$.\n",
+        );
+
+        let res = export_docx(
+            md,
+            &citations,
+            true,
+            "en-US",
+            &out_docx,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_docx must succeed cleanly with unescaped @identifier and [@label]");
+
+        assert_eq!(res.format, ExportFormat::Docx);
+        assert!(res.bytes_written > 1000);
+        let f = std::fs::File::open(&out_docx).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let mut doc_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc_xml)
+            .unwrap();
+        assert!(doc_xml.contains("@dataclass"));
+        assert!(doc_xml.contains("[@todo]"));
+        assert!(doc_xml.contains("<m:oMath"));
     }
 }

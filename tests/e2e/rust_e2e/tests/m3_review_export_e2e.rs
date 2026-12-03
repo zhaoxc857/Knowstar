@@ -10,14 +10,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use knowstar_lib::db::open_db;
+use knowstar_lib::export::ExportFormat;
 use knowstar_lib::export::anki::{AnkiExportFormat, ExportAnkiRequest, export_anki};
 use knowstar_lib::export::mindmap::{ExportMindmapRequest, MindmapFormat, export_mindmap};
 use knowstar_lib::learning::mastery::{build_mastery_summary_sorted, compute_kp_mastery_for_ids};
 use knowstar_lib::learning::{
-    MistakeCreateFromImageRequest, MistakeListFilter, MistakeUpdateStatusRequest,
-    QuestionSubmitRequest, home_today_tasks, knowledge_graph_get, mistake_create_from_image,
-    mistake_update_status, mistakes_list, plan_generate_schedule, question_submit_attempt,
-    questions_list, review_due_cards, review_submit_rating,
+    MistakeCreateFromImageRequest, MistakeExportRequest, MistakeListFilter,
+    MistakeUpdateStatusRequest, QuestionSubmitRequest, home_today_tasks, knowledge_graph_get,
+    mistake_create_from_image, mistake_export, mistake_update_status, mistakes_list,
+    plan_generate_schedule, question_submit_attempt, questions_list, review_due_cards,
+    review_submit_rating,
 };
 use knowstar_lib::llm::ModelCaps;
 use knowstar_lib::llm::gateway::LlmGateway;
@@ -1217,4 +1219,89 @@ async fn t2_m3_07_5_export_anki_empty_deck_or_unwritable_path() {
         err_dir.code,
         "export_failed" | "invalid_input" | "file_not_found" | "unknown"
     ));
+}
+
+#[tokio::test]
+async fn t2_m3_04_4_mistake_export_pdf_handles_unescaped_at_identifiers_and_bracket_labels() {
+    let (dir, state) = setup_m3b_state();
+    let course_id = {
+        let conn = state.db.lock().unwrap();
+        let (cid, _, _) = seed_course_and_two_kps(&conn, "Mistake PDF @ Course");
+        let now = 1_760_000_000_000i64;
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, error_reason, diagnosis, created_at, updated_at)
+             VALUES (?1, ?2, 'open', 'concept_unclear',
+                     'Explain Python @dataclass and Java @Override',
+                     'Confused @property setter with field default',
+                     'Review [@todo] checklist and support@example.com', ?3, ?3)",
+            params![Uuid::now_v7().to_string(), cid, now],
+        )
+        .unwrap();
+        cid
+    };
+
+    let pdf_path = dir.path().join("mistakes_at.pdf");
+    let res = mistake_export(
+        &state,
+        MistakeExportRequest {
+            course_id: Some(course_id),
+            plan_id: None,
+            status: None,
+            error_type: None,
+            mistake_ids: None,
+            format: ExportFormat::Pdf,
+            output_path: pdf_path.to_string_lossy().to_string(),
+            include_citations: false,
+            title: Some("Mistakes @ Export".to_string()),
+        },
+    )
+    .await
+    .expect("mistake_export(Pdf) must succeed with @identifier and [@label]");
+
+    assert_eq!(res.format, ExportFormat::Pdf);
+    assert!(res.bytes_written > 2000);
+    assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"));
+}
+
+#[tokio::test]
+async fn t2_m3_07_6_export_anki_csv_normalizes_whitespace_and_dedups_tags() {
+    let (dir, state) = setup_m3b_state();
+    let course_id = {
+        let conn = state.db.lock().unwrap();
+        let (cid, kp1, _) = seed_course_and_two_kps(&conn, "Anki Tag Normalization");
+        let now = 1_760_000_000_000i64;
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'Define rank', 'Dimension of column space',
+                     '[\"linear algebra\", \"matrix 101\", \"Linear Algebra\", \"  \"]', ?4, ?4)",
+            params![Uuid::now_v7().to_string(), cid, kp1, now],
+        )
+        .unwrap();
+        cid
+    };
+
+    let csv_path = dir.path().join("tags_norm.csv");
+    let res = export_anki(
+        &state,
+        ExportAnkiRequest {
+            course_id: Some(course_id),
+            plan_id: None,
+            kp_id: None,
+            card_ids: None,
+            format: AnkiExportFormat::Csv,
+            output_path: csv_path.to_string_lossy().to_string(),
+            title: None,
+            deck_name: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.card_count, 1);
+
+    let csv_body = std::fs::read_to_string(&csv_path).unwrap();
+    let row = csv_body.lines().nth(1).expect("CSV data row");
+    assert!(
+        row.contains(",linear_algebra matrix_101,"),
+        "Expected normalized tags 'linear_algebra matrix_101', got row: {row}"
+    );
 }

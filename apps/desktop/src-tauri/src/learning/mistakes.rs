@@ -2242,4 +2242,87 @@ mod tests {
         assert!(tip_joined.contains("> **Explanation**: Step A"));
         assert!(tip_joined.contains("> Step B"));
     }
+
+    #[tokio::test]
+    async fn mistake_export_pdf_handles_unescaped_at_identifiers_and_bracket_labels() {
+        use crate::export::discovery::{resolve_pandoc, resolve_typst};
+        use crate::settings::{AppSettings, Theme, set_settings};
+
+        let settings = AppSettings {
+            ui_lang: "en-US".to_string(),
+            output_lang: Some("en-US".to_string()),
+            theme: Theme::Light,
+            roles: HashMap::new(),
+            pandoc_path: None,
+            typst_path: None,
+        };
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real mistake PDF test");
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("mistakes_at_pdf.db")).unwrap();
+        let course = course_create(&conn, "Python & Java Mistakes", None).unwrap();
+        let now = now_millis();
+
+        set_settings(&conn, &settings).unwrap();
+
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, explanation, created_at, updated_at)
+             VALUES ('q_at', ?1, 'short_answer', 'intermediate', 'Explain @dataclass vs @Override.', '[]', 'Use @dataclass for models and @Override for subclasses.', 'Remember @property getter syntax.', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, status, error_type, stem, error_reason, diagnosis, created_at, updated_at)
+             VALUES ('mis_at', ?1, 'q_at', 'open', 'concept_unclear', 'Python @dataclass usage',
+                     'Forgot @property decorator', 'Review [@todo] notes and support@example.com', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        let out_pdf = dir.path().join("mistakes_at.pdf");
+        let res = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Pdf,
+                output_path: out_pdf.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Mistakes @ Export".to_string()),
+            },
+        )
+        .await
+        .expect("mistake_export(Pdf) must succeed with unescaped @identifier and [@label]");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.bytes_written > 2000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"));
+    }
 }

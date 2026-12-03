@@ -1126,6 +1126,61 @@ async fn t2_m2_14_5_pdf_export_missing_pandoc_prevents_typ_generation() {
     assert_eq!(err.code, "export_tool_missing");
 }
 
+#[tokio::test]
+async fn t2_m2_14_6_pdf_and_docx_export_unescaped_at_identifiers_and_bracket_labels() {
+    let (dir, state) = setup_m2d_state();
+    let (course_id, chk_id) = seed_course_and_chunk(&state, 6, "At identifier export");
+    let md = format!(
+        concat!(
+            "# Python & Java Annotations\n\n",
+            "Use @dataclass and @property in Python, and @Override in Java [[cite:{chk_id}|p.6]].\n\n",
+            "Review [@todo] and email support@example.com with math $x^2 + y^2 = z^2$.\n"
+        ),
+        chk_id = chk_id,
+    );
+    let aid = seed_artifact(&state, &course_id, "At Identifiers", &md);
+
+    let pdf_path = dir.path().join("at_identifiers.pdf");
+    let pdf_res = export_artifact(
+        &state,
+        ExportArtifactRequest {
+            format: ExportFormat::Pdf,
+            artifact_ids: vec![aid.clone()],
+            output_path: pdf_path.to_string_lossy().to_string(),
+            include_citations: true,
+            title: None,
+        },
+    )
+    .await
+    .expect("PDF export must not fail on unescaped @identifier or [@label]");
+    assert!(pdf_res.bytes_written > 2000);
+    let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+    let docx_path = dir.path().join("at_identifiers.docx");
+    let docx_res = export_artifact(
+        &state,
+        ExportArtifactRequest {
+            format: ExportFormat::Docx,
+            artifact_ids: vec![aid],
+            output_path: docx_path.to_string_lossy().to_string(),
+            include_citations: true,
+            title: None,
+        },
+    )
+    .await
+    .expect("DOCX export must succeed on unescaped @identifier or [@label]");
+    assert!(docx_res.bytes_written > 1000);
+    let mut zf = ZipArchive::new(std::fs::File::open(&docx_path).unwrap()).unwrap();
+    let mut doc_xml = String::new();
+    zf.by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+    assert!(doc_xml.contains("@dataclass"));
+    assert!(doc_xml.contains("[@todo]"));
+}
+
 // ===========================================================================
 // M2-15: Export Binary Discovery, Acquisition & Contracts — 5 T1 + 5 T2
 // ===========================================================================

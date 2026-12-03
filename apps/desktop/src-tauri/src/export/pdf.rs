@@ -16,7 +16,7 @@ use super::{ExportFormat, ExportResult};
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
 const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
 const PANDOC_FROM_FORMAT: &str =
-    "markdown+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+    "markdown-citations+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 fn escape_typst_string(raw: &str) -> String {
     raw.replace('\\', "\\\\")
@@ -303,5 +303,64 @@ mod tests {
             let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
             assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
         }
+    }
+
+    #[tokio::test]
+    async fn export_pdf_handles_unescaped_at_identifiers_and_bracket_labels() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("at_identifiers.pdf");
+
+        let mut citations = HashMap::new();
+        citations.insert(
+            "ck_at_1".to_string(),
+            ResolvedChunk {
+                chunk_id: "ck_at_1".to_string(),
+                material_id: "mat_at_1".to_string(),
+                material_title: "Python & Java Notes".to_string(),
+                section_id: "sec_at_1".to_string(),
+                section_title: "Decorators".to_string(),
+                page_start: 3,
+                page_end: 3,
+                bbox_json: None,
+                snippet: "Use @dataclass and @property cleanly.".to_string(),
+            },
+        );
+
+        let md = concat!(
+            "# Python & Java Annotations\n\n",
+            "Use @dataclass and @property in Python, or @Override in Java [[cite:ck_at_1|p.3]].\n\n",
+            "Review note [@todo] before exam and email support@example.com.\n\n",
+            "Inline math remains intact: $x^2 + y^2 = z^2$.\n",
+        );
+
+        let res = export_pdf(
+            "Annotations & Citations",
+            md,
+            &citations,
+            true,
+            "en-US",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf must not treat @identifier or [@label] as Typst citations");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.bytes_written > 2000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
     }
 }
