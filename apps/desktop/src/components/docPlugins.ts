@@ -417,24 +417,66 @@ function isAsciiLetter(ch: string | undefined): boolean {
   return ch !== undefined && ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z"));
 }
 
-/**
- * Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
- * (`\frac` -> `\x0crac`, `\beta` -> `\x08eta`, `\times` -> `\times`, `\right` -> `\x0dight`).
- * Intentionally never rewrites `\n` (`\x0a`) so `\not` / `\nothing` and prose newlines stay safe.
- */
-export function repairJsonLatexControlChars(input: string): string {
-  if (
-    !input.includes("\x0c") &&
-    !input.includes("\x08") &&
-    !input.includes("\t") &&
-    !input.includes("\r")
-  ) {
-    return input;
+function parseFenceOpen(
+  trimmedStart: string,
+): { ch: "`" | "~"; len: number; info: string } | null {
+  const m = /^(`{3,}|~{3,})(.*)$/.exec(trimmedStart);
+  if (!m) return null;
+  const ch = m[1][0] as "`" | "~";
+  const len = m[1].length;
+  const info = m[2].trim();
+  if (ch === "`" && info.includes("`")) return null;
+  return { ch, len, info };
+}
+
+function isFenceClose(trimmedStart: string, fenceCh: "`" | "~", openLen: number): boolean {
+  let len = 0;
+  while (len < trimmedStart.length && trimmedStart[len] === fenceCh) {
+    len += 1;
   }
-  let out = "";
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i];
-    const rest = input.slice(i + 1);
+  return len >= openLen && trimmedStart.slice(len).trim() === "";
+}
+
+function splitLinesWithSep(input: string): Array<{ content: string; sep: string }> {
+  const lines: Array<{ content: string; sep: string }> = [];
+  let start = 0;
+  while (start < input.length) {
+    const nlIdx = input.indexOf("\n", start);
+    if (nlIdx === -1) {
+      lines.push({ content: input.slice(start), sep: "" });
+      break;
+    }
+    if (nlIdx > start && input[nlIdx - 1] === "\r") {
+      lines.push({ content: input.slice(start, nlIdx - 1), sep: "\r\n" });
+    } else {
+      lines.push({ content: input.slice(start, nlIdx), sep: "\n" });
+    }
+    start = nlIdx + 1;
+  }
+  if (lines.length === 0) {
+    lines.push({ content: "", sep: "" });
+  }
+  return lines;
+}
+
+function repairLineLatexControlChars(line: string): string {
+  if (
+    !line.includes("\x0c") &&
+    !line.includes("\x08") &&
+    !line.includes("\t") &&
+    !line.includes("\r")
+  ) {
+    return line;
+  }
+  // Preserve leading indentation verbatim so line-leading `\t` is never rewritten to `\\t`.
+  let leadEnd = 0;
+  while (leadEnd < line.length && (line[leadEnd] === " " || line[leadEnd] === "\t")) {
+    leadEnd += 1;
+  }
+  let out = line.slice(0, leadEnd);
+  for (let i = leadEnd; i < line.length; i += 1) {
+    const ch = line[i];
+    const rest = line.slice(i + 1);
     if (ch === "\x0c" && isAsciiLetter(rest[0])) {
       out += "\\f";
     } else if (ch === "\x08" && isAsciiLetter(rest[0])) {
@@ -448,6 +490,75 @@ export function repairJsonLatexControlChars(input: string): string {
     }
   }
   return out;
+}
+
+/**
+ * Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
+ * (`\frac` -> `\x0crac`, `\beta` -> `\x08eta`, `\times` -> `\times`, `\right` -> `\x0dight`).
+ * Intentionally never rewrites `\n` (`\x0a`) so `\not` / `\nothing` and prose newlines stay safe.
+ * Skips fenced code blocks, indented code blocks, and leading line indentation.
+ */
+export function repairJsonLatexControlChars(input: string): string {
+  if (
+    !input.includes("\x0c") &&
+    !input.includes("\x08") &&
+    !input.includes("\t") &&
+    !input.includes("\r")
+  ) {
+    return input;
+  }
+  const lines = splitLinesWithSep(input);
+  const out: string[] = [];
+  let i = 0;
+  let prevBlank = true;
+
+  while (i < lines.length) {
+    const { content, sep } = lines[i];
+    const trimmedStart = content.trimStart();
+
+    // 1. Skip fenced code blocks (``` or ~~~)
+    const fence = parseFenceOpen(trimmedStart);
+    if (fence) {
+      out.push(content + sep);
+      let j = i + 1;
+      while (j < lines.length) {
+        const next = lines[j];
+        out.push(next.content + next.sep);
+        if (isFenceClose(next.content.trimStart(), fence.ch, fence.len)) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      prevBlank = false;
+      continue;
+    }
+
+    // 2. Skip 4-space / tab-indented code blocks after blank line
+    if (prevBlank && (content.startsWith("    ") || content.startsWith("\t"))) {
+      out.push(content + sep);
+      let j = i + 1;
+      while (j < lines.length) {
+        const next = lines[j];
+        if (!next.content.trim() || next.content.startsWith("    ") || next.content.startsWith("\t")) {
+          out.push(next.content + next.sep);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      i = j;
+      prevBlank = false;
+      continue;
+    }
+
+    out.push(repairLineLatexControlChars(content) + sep);
+    prevBlank = content.trim().length === 0;
+    i += 1;
+  }
+
+  return out.join("");
 }
 
 function formatNormalizedCitation(body: string): string | null {
@@ -597,18 +708,13 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     const trimmedStart = line.trimStart();
 
     // 1. Fenced code block (``` or ~~~)
-    const fenceMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmedStart);
-    if (fenceMatch) {
-      const fence = fenceMatch[1];
-      const fenceCh = fence[0];
-      const fenceLen = fence.length;
-      const info = fenceMatch[2].trim();
+    const fence = parseFenceOpen(trimmedStart);
+    if (fence) {
       const bodyLines: string[] = [];
       let j = i + 1;
       let closed = false;
       while (j < lines.length) {
-        const cand = lines[j].trimStart();
-        if (cand.startsWith(fenceCh.repeat(fenceLen)) && cand.slice(fenceLen).replaceAll(fenceCh, "").trim() === "") {
+        if (isFenceClose(lines[j].trimStart(), fence.ch, fence.len)) {
           closed = true;
           break;
         }
@@ -617,9 +723,9 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       }
 
       const firstNonEmpty = bodyLines.find((l) => l.trim().length > 0)?.trim() ?? "";
-      if (!info && fenceCh === "`" && MERMAID_FIRST_LINE_RE.test(firstNonEmpty)) {
+      if (!fence.info && fence.ch === "`" && MERMAID_FIRST_LINE_RE.test(firstNonEmpty)) {
         const indent = line.slice(0, line.length - trimmedStart.length);
-        out.push(`${indent}${fence}mermaid`);
+        out.push(`${indent}${"`".repeat(fence.len)}mermaid`);
       } else {
         out.push(line);
       }
@@ -666,10 +772,14 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
         continue;
       }
 
-      // Scan ahead for matching `\]`
+      // Scan ahead for matching `\]`, stopping at fenced code block boundaries
       let closeIdx = -1;
       let closePos = -1;
       for (let j = i + 1; j < lines.length; j += 1) {
+        const candUnquoted = lines[j].replace(/^[ \t]*(?:>[ \t]?)+/, "").trimStart();
+        if (parseFenceOpen(candUnquoted)) {
+          break;
+        }
         const pos = lines[j].indexOf("\\]");
         if (pos !== -1) {
           closeIdx = j;
@@ -684,7 +794,17 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
           out.push(`${contPrefix}${afterOpen.trim()}`);
         }
         for (let k = i + 1; k < closeIdx; k += 1) {
-          out.push(lines[k]);
+          const mid = lines[k];
+          if (contPrefix.length > 0 && !mid.startsWith(contPrefix)) {
+            const strippedMid = contPrefix.includes(">")
+              ? mid.replace(/^[ \t]*(?:>[ \t]?)+/, "")
+              : mid;
+            if (strippedMid.trim().length > 0) {
+              out.push(`${contPrefix}${strippedMid}`);
+              continue;
+            }
+          }
+          out.push(mid);
         }
         const closeLine = lines[closeIdx];
         const beforeClose = closeLine.slice(0, closePos);

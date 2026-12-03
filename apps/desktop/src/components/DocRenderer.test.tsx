@@ -529,4 +529,83 @@ describe("DocRenderer", () => {
     fireEvent.mouseEnter(trigger);
     expect(screen.getByTestId("citation-link-tooltip")).toHaveTextContent("Linear Algebra");
   });
+
+  it("preserves closing-line math operators, lazy-continuation list indent, and fence boundaries in \\[...\\]", () => {
+    expect(normalizeKnowStarMarkdown("- \\[\n  a = b\n  + c \\]")).toBe(
+      "- $$\n  a = b\n  + c\n  $$",
+    );
+    expect(normalizeKnowStarMarkdown("- \\[\n  a = b\n  - c \\]")).toBe(
+      "- $$\n  a = b\n  - c\n  $$",
+    );
+    expect(normalizeKnowStarMarkdown("1. \\[\n   a = b\n   + 1.5 \\]")).toBe(
+      "1. $$\n   a = b\n   + 1.5\n   $$",
+    );
+    expect(normalizeKnowStarMarkdown("> - \\[\n>   a = b\n> - c \\]")).toBe(
+      "> - $$\n>   a = b\n>   - c\n>   $$",
+    );
+
+    // Unclosed \[ must stop lookahead at fenced code block boundaries, and \[ inside fences stays literal
+    const unclosedBeforeFence = "- \\[\n  x = 1\n\n```tex\n\\]\n```";
+    expect(normalizeKnowStarMarkdown(unclosedBeforeFence)).toBe(unclosedBeforeFence);
+
+    const unclosedBeforeTilde = "\\[\n  x = 1\n\n~~~tex\n\\]\n~~~";
+    expect(normalizeKnowStarMarkdown(unclosedBeforeTilde)).toBe(unclosedBeforeTilde);
+
+    const mathInsideFence = "```tex\n\\[\nx = 1\n\\]\n```";
+    expect(normalizeKnowStarMarkdown(mathInsideFence)).toBe(mathInsideFence);
+
+    // Lazy-continuation middle line in list-indented \[...\] renders into a single .katex-display inside <li>
+    const lazyListMath = "- \\[\na^2 + b^2 = c^2\n\\]";
+    expect(normalizeKnowStarMarkdown(lazyListMath)).toBe("- $$\n  a^2 + b^2 = c^2\n  $$");
+    expect(normalizeKnowStarMarkdown("1. \\[\nE = mc^2\n\\]")).toBe(
+      "1. $$\n   E = mc^2\n   $$",
+    );
+    expect(normalizeKnowStarMarkdown("> - \\[\n> y = mx + b\n> \\]")).toBe(
+      "> - $$\n>   y = mx + b\n>   $$",
+    );
+    // Already-indented middle lines must not have indentation doubled
+    expect(normalizeKnowStarMarkdown("- \\[\n  a^2 + b^2 = c^2\n  \\]")).toBe(
+      "- $$\n  a^2 + b^2 = c^2\n  $$",
+    );
+
+    const { container } = render(
+      <DocRenderer content={lazyListMath} autoResolveCitations={false} />,
+    );
+    const displays = container.querySelectorAll("li .katex-display");
+    expect(displays).toHaveLength(1);
+    expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
+    expect(container.querySelector("p")).toBeNull();
+  });
+
+  it("protects fenced and tab-indented code blocks from repairJsonLatexControlChars", () => {
+    const tabBlock = "Text:\n\n\tlet x = 1\n\tand y = 2\n\tto_do()\n\ttext_val = 3";
+    expect(repairJsonLatexControlChars(tabBlock)).toBe(tabBlock);
+    expect(normalizeKnowStarMarkdown(tabBlock)).toBe(tabBlock);
+
+    // Even without a preceding blank line, line-leading tabs are never rewritten
+    const leadingTabNoBlank = "Text:\n\tand y = 2\n\tto_do()\n\ttext_val = 3";
+    expect(repairJsonLatexControlChars(leadingTabNoBlank)).toBe(leadingTabNoBlank);
+
+    // Fenced code blocks (``` and ~~~) protect \t, \x0c, \x08, \r while surrounding math still repairs
+    const mixed = [
+      "Prose $\x0crac{1}{2}$, $\x08eta$, $a\times b$, $\text{ok}$, $x\to y$, $\rho$, $\right$ and \\not \\nothing \\\\nothing.",
+      "",
+      "```python",
+      "\tlet x = 1",
+      "\tand y = 2",
+      "\tbad = \"\x0crac\"",
+      "```",
+      "",
+      "~~~sh",
+      "\tand z = 3",
+      "~~~",
+    ].join("\n");
+
+    const repaired = repairJsonLatexControlChars(mixed);
+    expect(repaired).toContain(
+      "Prose $\\frac{1}{2}$, $\\beta$, $a\\times b$, $\\text{ok}$, $x\\to y$, $\\rho$, $\\right$ and \\not \\nothing \\\\nothing.",
+    );
+    expect(repaired).toContain("```python\n\tlet x = 1\n\tand y = 2\n\tbad = \"\x0crac\"\n```");
+    expect(repaired).toContain("~~~sh\n\tand z = 3\n~~~");
+  });
 });

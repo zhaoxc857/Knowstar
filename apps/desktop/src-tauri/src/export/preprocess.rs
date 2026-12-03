@@ -342,15 +342,54 @@ fn split_math_line_prefix(line: &str) -> (&str, String, &str) {
     (&line[..i], cont_prefix, &line[i..])
 }
 
-/// Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
-/// (`\frac` -> `\x0crac`, `\beta` -> `\x08eta`, `\times` -> `\times`, `\right` -> `\x0dight`).
-pub fn repair_json_latex_control_chars(input: &str) -> String {
-    if !input.contains(['\x0c', '\x08', '\t', '\r']) {
-        return input.to_string();
+fn strip_leading_blockquote_prefixes(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
     }
-    let mut out = String::with_capacity(input.len() + 16);
-    for (idx, ch) in input.char_indices() {
-        let rest = &input[idx + ch.len_utf8()..];
+    if i >= bytes.len() || bytes[i] != b'>' {
+        return s;
+    }
+    while i < bytes.len() && bytes[i] == b'>' {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+    }
+    &s[i..]
+}
+
+fn split_lines_with_sep(input: &str) -> Vec<(&str, &str)> {
+    if input.is_empty() {
+        return vec![("", "")];
+    }
+    let mut lines = Vec::new();
+    for chunk in input.split_inclusive('\n') {
+        if let Some(content) = chunk.strip_suffix("\r\n") {
+            lines.push((content, "\r\n"));
+        } else if let Some(content) = chunk.strip_suffix('\n') {
+            lines.push((content, "\n"));
+        } else {
+            lines.push((chunk, ""));
+        }
+    }
+    lines
+}
+
+fn repair_line_latex_control_chars(line: &str) -> String {
+    if !line.contains(['\x0c', '\x08', '\t', '\r']) {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut lead_end = 0usize;
+    while lead_end < bytes.len() && matches!(bytes[lead_end], b' ' | b'\t') {
+        lead_end += 1;
+    }
+    let mut out = String::with_capacity(line.len() + 16);
+    out.push_str(&line[..lead_end]);
+    for (idx, ch) in line[lead_end..].char_indices() {
+        let rest = &line[lead_end + idx + ch.len_utf8()..];
         match ch {
             '\x0c' if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) => {
                 out.push_str("\\f");
@@ -382,6 +421,75 @@ pub fn repair_json_latex_control_chars(input: &str) -> String {
             _ => out.push(ch),
         }
     }
+    out
+}
+
+/// Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
+/// (`\frac` -> `\x0crac`, `\beta` -> `\x08eta`, `\times` -> `\times`, `\right` -> `\x0dight`).
+/// Intentionally never rewrites `\n` (`\x0a`) so `\not` / `\nothing` and prose newlines stay safe.
+/// Skips fenced code blocks, indented code blocks, and leading line indentation.
+pub fn repair_json_latex_control_chars(input: &str) -> String {
+    if !input.contains(['\x0c', '\x08', '\t', '\r']) {
+        return input.to_string();
+    }
+    let lines = split_lines_with_sep(input);
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut i = 0usize;
+    let mut prev_blank = true;
+
+    while i < lines.len() {
+        let (content, sep) = lines[i];
+        let trimmed_start = content.trim_start();
+
+        // 1. Skip fenced code blocks (``` or ~~~)
+        if let Some((fence_ch, fence_len, _)) = parse_fence_open(trimmed_start) {
+            out.push_str(content);
+            out.push_str(sep);
+            let mut j = i + 1;
+            while j < lines.len() {
+                let (next_content, next_sep) = lines[j];
+                out.push_str(next_content);
+                out.push_str(next_sep);
+                if is_fence_close(next_content.trim_start(), fence_ch, fence_len) {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            prev_blank = false;
+            continue;
+        }
+
+        // 2. Skip 4-space / tab-indented code blocks after blank line
+        if prev_blank && (content.starts_with("    ") || content.starts_with('\t')) {
+            out.push_str(content);
+            out.push_str(sep);
+            let mut j = i + 1;
+            while j < lines.len() {
+                let (next_content, next_sep) = lines[j];
+                if next_content.trim().is_empty()
+                    || next_content.starts_with("    ")
+                    || next_content.starts_with('\t')
+                {
+                    out.push_str(next_content);
+                    out.push_str(next_sep);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            prev_blank = false;
+            continue;
+        }
+
+        out.push_str(&repair_line_latex_control_chars(content));
+        out.push_str(sep);
+        prev_blank = content.trim().is_empty();
+        i += 1;
+    }
+
     out
 }
 
@@ -483,6 +591,10 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
             }
             let mut close_line_idx: Option<(usize, usize)> = None;
             for (j, cand) in lines.iter().enumerate().skip(i + 1) {
+                let cand_unquoted = strip_leading_blockquote_prefixes(cand).trim_start();
+                if parse_fence_open(cand_unquoted).is_some() {
+                    break;
+                }
                 if let Some(pos) = cand.find("\\]") {
                     close_line_idx = Some((j, pos));
                     break;
@@ -493,13 +605,25 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
                 if !after_open.trim().is_empty() {
                     out.push(format!("{cont_prefix}{}", after_open.trim()));
                 }
-                for mid in &lines[i + 1..close_idx] {
-                    out.push((*mid).to_string());
+                for &mid in &lines[i + 1..close_idx] {
+                    if !cont_prefix.is_empty() && !mid.starts_with(&cont_prefix) {
+                        let stripped_mid = if cont_prefix.contains('>') {
+                            strip_leading_blockquote_prefixes(mid)
+                        } else {
+                            mid
+                        };
+                        if !stripped_mid.trim().is_empty() {
+                            out.push(format!("{cont_prefix}{stripped_mid}"));
+                            continue;
+                        }
+                    }
+                    out.push(mid.to_string());
                 }
                 let close_line = lines[close_idx];
-                let (_, _, before_close_stripped) = split_math_line_prefix(&close_line[..close_pos]);
-                if !before_close_stripped.trim().is_empty() {
-                    out.push(format!("{cont_prefix}{}", before_close_stripped.trim()));
+                let before_close_stripped =
+                    strip_leading_blockquote_prefixes(&close_line[..close_pos]).trim();
+                if !before_close_stripped.is_empty() {
+                    out.push(format!("{cont_prefix}{before_close_stripped}"));
                 }
                 let after_close = &close_line[close_pos + 2..];
                 out.push(format!(
@@ -2027,5 +2151,84 @@ mod tests {
         assert!(norm.contains("> - $$\n>   y = mx + b\n>   $$"));
         assert!(norm.contains("- $$z = 1$$"));
         assert!(norm.contains("Keep \\not and \\nothing untouched."));
+    }
+
+    #[test]
+    fn normalize_knowstar_markdown_preserves_closing_math_operators_fences_and_lazy_list_indent() {
+        assert_eq!(
+            normalize_knowstar_markdown("- \\[\n  a = b\n  + c \\]"),
+            "- $$\n  a = b\n  + c\n  $$"
+        );
+        assert_eq!(
+            normalize_knowstar_markdown("- \\[\n  a = b\n  - c \\]"),
+            "- $$\n  a = b\n  - c\n  $$"
+        );
+        assert_eq!(
+            normalize_knowstar_markdown("1. \\[\n   a = b\n   + 1.5 \\]"),
+            "1. $$\n   a = b\n   + 1.5\n   $$"
+        );
+        assert_eq!(
+            normalize_knowstar_markdown("> - \\[\n>   a = b\n> - c \\]"),
+            "> - $$\n>   a = b\n>   - c\n>   $$"
+        );
+
+        let unclosed_before_fence = "- \\[\n  x = 1\n\n```tex\n\\]\n```";
+        assert_eq!(
+            normalize_knowstar_markdown(unclosed_before_fence),
+            unclosed_before_fence
+        );
+
+        let unclosed_before_tilde = "\\[\n  x = 1\n\n~~~tex\n\\]\n~~~";
+        assert_eq!(
+            normalize_knowstar_markdown(unclosed_before_tilde),
+            unclosed_before_tilde
+        );
+
+        let math_inside_fence = "```tex\n\\[\nx = 1\n\\]\n```";
+        assert_eq!(normalize_knowstar_markdown(math_inside_fence), math_inside_fence);
+
+        assert_eq!(
+            normalize_knowstar_markdown("- \\[\na^2 + b^2 = c^2\n\\]"),
+            "- $$\n  a^2 + b^2 = c^2\n  $$"
+        );
+        assert_eq!(
+            normalize_knowstar_markdown("1. \\[\nE = mc^2\n\\]"),
+            "1. $$\n   E = mc^2\n   $$"
+        );
+        assert_eq!(
+            normalize_knowstar_markdown("> - \\[\n> y = mx + b\n> \\]"),
+            "> - $$\n>   y = mx + b\n>   $$"
+        );
+        assert_eq!(
+            normalize_knowstar_markdown("- \\[\n  a^2 + b^2 = c^2\n  \\]"),
+            "- $$\n  a^2 + b^2 = c^2\n  $$"
+        );
+    }
+
+    #[test]
+    fn repair_json_latex_control_chars_skips_fenced_and_tab_indented_code_blocks() {
+        let tab_block = "Text:\n\n\tlet x = 1\n\tand y = 2\n\tto_do()\n\ttext_val = 3";
+        assert_eq!(repair_json_latex_control_chars(tab_block), tab_block);
+        assert_eq!(normalize_knowstar_markdown(tab_block), tab_block);
+
+        let leading_tab_no_blank = "Text:\n\tand y = 2\n\tto_do()\n\ttext_val = 3";
+        assert_eq!(
+            repair_json_latex_control_chars(leading_tab_no_blank),
+            leading_tab_no_blank
+        );
+
+        let mixed = concat!(
+            "Line 1\r\n",
+            "Prose $\x0crac{1}{2}$, $\x08eta$, $a\times b$, $\text{ok}$, $x\to y$, $\rho$, $\right$ and \\not \\nothing \\\\nothing.\n\n",
+            "```python\n\tlet x = 1\n\tand y = 2\n\tbad = \"\x0crac\"\n```\n\n",
+            "~~~sh\n\tand z = 3\n~~~"
+        );
+        let repaired = repair_json_latex_control_chars(mixed);
+        assert!(repaired.contains("Line 1\r\n"));
+        assert!(repaired.contains(
+            "Prose $\\frac{1}{2}$, $\\beta$, $a\\times b$, $\\text{ok}$, $x\\to y$, $\\rho$, $\\right$ and \\not \\nothing \\\\nothing."
+        ));
+        assert!(repaired.contains("```python\n\tlet x = 1\n\tand y = 2\n\tbad = \"\x0crac\"\n```"));
+        assert!(repaired.contains("~~~sh\n\tand z = 3\n~~~"));
     }
 }
