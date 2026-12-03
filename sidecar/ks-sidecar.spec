@@ -11,6 +11,7 @@ hiddenimports = [
     'ks_sidecar.parsers',
     'ks_sidecar.ocr',
     'ks_sidecar.embed',
+    'ks_sidecar.anki',
 ]
 
 for pkg in (
@@ -32,6 +33,10 @@ for pkg in (
     'shapely',
     'yaml',
     'omegaconf',
+    'genanki',
+    'chevron',
+    'frozendict',
+    'cached_property',
 ):
     try:
         p_datas, p_binaries, p_hidden = collect_all(pkg)

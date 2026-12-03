@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use knowstar_lib::db::{open_db, run_migrations};
 use knowstar_lib::llm::ModelCaps;
+use knowstar_lib::llm::gateway::LlmGateway;
 use knowstar_lib::llm::vision_bridge::enrich_doctree_with_vision;
 use knowstar_lib::materials::import::import_material;
 use knowstar_lib::materials::{
@@ -34,22 +35,38 @@ fn setup_state() -> (tempfile::TempDir, Arc<AppState>) {
     let data_dir = dir.path().join("app_data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
+    let http = reqwest::Client::new();
+    let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),
-        http: reqwest::Client::new(),
+        http,
+        llm,
         streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+        tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
         sidecar: Arc::new(SidecarManager::new(None)),
         data_dir,
+        resource_dir: None,
         app_version: "0.1.0".to_string(),
     });
     (dir, state)
 }
 
 fn write_pdf_with_embedded_image(dest: &Path, text_line: &str) {
-    let w = 64u32;
-    let h = 64u32;
-    let rgb = vec![140u8; (w * h * 3) as usize];
+    let w = 128u32;
+    let h = 128u32;
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let checker = ((x / 16) + (y / 16)) % 2 == 0;
+            let r = if checker { 230u8 } else { 25u8 };
+            let g = ((x * 2) % 256) as u8;
+            let b = if checker { 40u8 } else { ((y * 2) % 256) as u8 };
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
 
     let mut objects: Vec<Vec<u8>> = Vec::new();
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
@@ -66,7 +83,7 @@ fn write_pdf_with_embedded_image(dest: &Path, text_line: &str) {
     objects.push(img_obj);
 
     let stream = format!(
-        "BT /F1 12 Tf 1 0 0 1 60 720 Tm ({text_line}) Tj ET\nq 64 0 0 64 60 560 cm /Im1 Do Q\n"
+        "BT /F1 12 Tf 1 0 0 1 60 720 Tm ({text_line}) Tj ET\nq {w} 0 0 {h} 60 560 cm /Im1 Do Q\n"
     );
     let content_obj = format!(
         "<< /Length {} >>\nstream\n{stream}\nendstream",
@@ -326,6 +343,8 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -602,6 +621,8 @@ async fn t3_12_model_caps_override_enables_direct_vision() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -637,7 +658,7 @@ async fn t3_12_model_caps_override_enables_direct_vision() {
     // 1. Before override: vision=false -> skipped, 0 HTTP calls
     let mut tree_before = make_tree();
     let out_before = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut tree_before,
@@ -673,7 +694,7 @@ async fn t3_12_model_caps_override_enables_direct_vision() {
     // 3. Re-run vision bridge -> direct vision call succeeds
     let mut tree_after = make_tree();
     let out_after = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut tree_after,
@@ -722,6 +743,8 @@ async fn t3_15_m0_playground_and_m1_import_db_coexistence() {
                 output_lang: Some("zh-CN".to_string()),
                 theme: Theme::Dark,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();

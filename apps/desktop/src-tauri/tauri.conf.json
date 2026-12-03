@@ -29,6 +29,10 @@
     "targets": ["nsis", "dmg", "app"],
     "category": "Education",
     "licenseFile": "../../../LICENSE",
+    "resources": {
+      "binaries/*": "binaries/",
+      "sidecar": "sidecar"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

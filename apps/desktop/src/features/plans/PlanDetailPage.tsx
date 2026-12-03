@@ -1,19 +1,47 @@
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, CalendarCheck, ExternalLink, FileText } from "lucide-react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
+import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
+import { GenerationPanel } from "@/components/GenerationPanel";
+import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { SearchPanel } from "@/components/SearchPanel";
+import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
+import { PlanSchedulePanel } from "@/features/plans/PlanSchedulePanel";
+import { PracticePanel } from "@/features/practice/PracticePanel";
+import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { ReviewPanel } from "@/features/review/ReviewPanel";
 import { buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
-import { api } from "@/lib/ipc";
+import { api, type QuestionSource } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+
+const PLAN_TABS = [
+  "materials",
+  "preview",
+  "generate",
+  "knowledgePoints",
+  "artifacts",
+  "practice",
+  "mistakes",
+  "review",
+  "schedule",
+] as const;
+type PlanTab = (typeof PLAN_TABS)[number];
 
 export function PlanDetailPage() {
   const { planId } = useParams<{ planId: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
+
+  const rawTab = searchParams.get("tab") ?? "";
+  const activeTab: PlanTab = (PLAN_TABS as readonly string[]).includes(rawTab)
+    ? (rawTab as PlanTab)
+    : "materials";
 
   const plansQuery = useQuery({
     queryKey: ["plans"],
@@ -87,48 +115,152 @@ export function PlanDetailPage() {
         </Badge>
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-3">
-        <section className="space-y-3 lg:col-span-2">
-          <h2 className="text-base font-semibold">{t("plans.linkedMaterials")}</h2>
-          {linkedMaterials.length === 0 ? (
-            <EmptyState
-              icon={FileText}
-              title={t("plans.noLinkedMaterials")}
-              description=""
-            />
-          ) : (
-            <div className="space-y-2.5">
-              {linkedMaterials.map((m) => (
-                <Card key={m.id}>
-                  <CardHeader className="flex flex-row items-center justify-between gap-3 py-3">
-                    <div className="min-w-0 space-y-1">
-                      <CardTitle className="truncate text-sm">{m.title}</CardTitle>
-                      <div className="flex items-center gap-1.5">
-                        <Badge className="uppercase">{m.kind}</Badge>
-                        <Badge className="bg-muted">{t("common.pages", { count: m.pageCount })}</Badge>
-                      </div>
-                    </div>
-                    <Link
-                      to={`/reader/${m.id}`}
-                      className={buttonVariants({ variant: "outline", size: "sm" })}
-                    >
-                      <ExternalLink className="size-3.5" />
-                      {t("courses.openReader")}
-                    </Link>
-                  </CardHeader>
-                </Card>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <aside className="rounded-xl border border-border bg-card p-4">
-          <SearchPanel
-            planId={plan.id}
-            onSelectHit={(hit) => navigate(`/reader/${hit.materialId}?page=${hit.pageStart}`)}
-          />
-        </aside>
+      <div
+        className="flex gap-1 overflow-x-auto border-b border-border"
+        data-testid="plan-detail-tabs"
+      >
+        {PLAN_TABS.map((key) => (
+          <button
+            key={key}
+            type="button"
+            data-testid={`plan-tab-${key}`}
+            onClick={() => setSearchParams({ tab: key }, { replace: true })}
+            className={cn(
+              "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
+              activeTab === key
+                ? "border-primary font-medium text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {t(`workspace.tabs.${key}`)}
+          </button>
+        ))}
       </div>
+
+      {activeTab === "materials" && (
+        <div className="grid gap-6 lg:grid-cols-3">
+          <section className="space-y-3 lg:col-span-2">
+            <h2 className="text-base font-semibold">{t("plans.linkedMaterials")}</h2>
+            {linkedMaterials.length === 0 ? (
+              <EmptyState
+                icon={FileText}
+                title={t("plans.noLinkedMaterials")}
+                description=""
+              />
+            ) : (
+              <div className="space-y-2.5">
+                {linkedMaterials.map((m) => (
+                  <Card key={m.id}>
+                    <CardHeader className="flex flex-row items-center justify-between gap-3 py-3">
+                      <div className="min-w-0 space-y-1">
+                        <CardTitle className="truncate text-sm">{m.title}</CardTitle>
+                        <div className="flex items-center gap-1.5">
+                          <Badge className="uppercase">{m.kind}</Badge>
+                          <Badge className="bg-muted">{t("common.pages", { count: m.pageCount })}</Badge>
+                        </div>
+                      </div>
+                      <Link
+                        to={`/reader/${m.id}`}
+                        className={buttonVariants({ variant: "outline", size: "sm" })}
+                      >
+                        <ExternalLink className="size-3.5" />
+                        {t("courses.openReader")}
+                      </Link>
+                    </CardHeader>
+                  </Card>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <aside className="rounded-xl border border-border bg-card p-4">
+            <SearchPanel
+              planId={plan.id}
+              onSelectHit={(hit) =>
+                navigate(
+                  `/reader/${hit.materialId}?page=${Math.max(1, hit.pageStart)}&chunkId=${encodeURIComponent(hit.chunkId)}`,
+                )
+              }
+            />
+          </aside>
+        </div>
+      )}
+
+      {activeTab === "preview" && (
+        <PreviewPanel
+          scopeKind="plan"
+          scopeId={plan.id}
+          planId={plan.id}
+          courseId={plan.courseId}
+          materials={linkedMaterials}
+          onOpenPractice={(source) =>
+            setSearchParams(
+              source ? { tab: "practice", source } : { tab: "practice" },
+              { replace: true },
+            )
+          }
+        />
+      )}
+
+      {activeTab === "generate" && (
+        <GenerationPanel scopeKind="plan" scopeId={plan.id} materials={linkedMaterials} />
+      )}
+
+      {activeTab === "knowledgePoints" && (
+        <KnowledgePointsPanel
+          courseId={plan.courseId ?? undefined}
+          materialIds={plan.materialIds}
+        />
+      )}
+
+      {activeTab === "artifacts" && <ArtifactsPanel planId={plan.id} />}
+
+      {activeTab === "practice" && (
+        <PracticePanel
+          scopeKind="plan"
+          scopeId={plan.id}
+          planId={plan.id}
+          courseId={plan.courseId}
+          materialIds={plan.materialIds}
+          materials={linkedMaterials}
+          initialSource={(searchParams.get("source") as QuestionSource | null) ?? null}
+          initialQuestionId={searchParams.get("questionId")}
+          initialKpId={searchParams.get("kpId")}
+        />
+      )}
+
+      {activeTab === "mistakes" && (
+        <MistakesPanel
+          scopeKind="plan"
+          scopeId={plan.id}
+          planId={plan.id}
+          courseId={plan.courseId}
+          materials={linkedMaterials}
+          onOpenPractice={(opts) => {
+            const next: Record<string, string> = { tab: "practice" };
+            if (opts?.source) next.source = opts.source;
+            if (opts?.questionId) next.questionId = opts.questionId;
+            setSearchParams(next, { replace: true });
+          }}
+        />
+      )}
+
+      {activeTab === "review" && (
+        <ReviewPanel
+          scopeKind="plan"
+          scopeId={plan.id}
+          planId={plan.id}
+          courseId={plan.courseId}
+          materials={linkedMaterials}
+          onOpenPractice={(opts) => {
+            const next: Record<string, string> = { tab: "practice" };
+            if (opts?.kpId) next.kpId = opts.kpId;
+            setSearchParams(next, { replace: true });
+          }}
+        />
+      )}
+
+      {activeTab === "schedule" && <PlanSchedulePanel plan={plan} />}
     </div>
   );
 }

@@ -71,20 +71,52 @@ body {
   font-family: var(--font-sans);
 }
 
-/* Minimal prose styles for generated Markdown */
+/* Prose styles for generated Markdown and cards */
 .ks-prose {
-  @apply text-sm leading-7;
+  @apply text-sm break-words;
+  line-height: 1.85;
+  overflow-wrap: break-word;
 }
-.ks-prose h1 { @apply mt-4 mb-2 text-xl font-semibold; }
-.ks-prose h2 { @apply mt-4 mb-2 text-lg font-semibold; }
-.ks-prose h3 { @apply mt-3 mb-1.5 font-semibold; }
-.ks-prose p { @apply my-2; }
-.ks-prose ul { @apply my-2 list-disc pl-6; }
-.ks-prose ol { @apply my-2 list-decimal pl-6; }
-.ks-prose code { @apply rounded bg-muted px-1 py-0.5 text-[0.85em]; }
-.ks-prose pre { @apply my-3 overflow-x-auto rounded-lg bg-muted p-3; }
-.ks-prose pre code { @apply bg-transparent p-0; }
-.ks-prose blockquote { @apply my-3 border-l-4 border-border pl-4 text-muted-foreground; }
-.ks-prose table { @apply my-3 w-full border-collapse text-left; }
-.ks-prose th, .ks-prose td { @apply border border-border px-2 py-1; }
+.ks-prose h1 { @apply mt-5 mb-2.5 text-xl font-semibold leading-snug; }
+.ks-prose h2 { @apply mt-4 mb-2 text-lg font-semibold leading-snug; }
+.ks-prose h3 { @apply mt-3.5 mb-1.5 text-base font-semibold leading-snug; }
+.ks-prose p { @apply my-2.5; }
+.ks-prose > p:first-child { @apply mt-0; }
+.ks-prose > p:last-child { @apply mb-0; }
+.ks-prose ul { @apply my-2.5 list-disc space-y-1.5 pl-6; }
+.ks-prose ol { @apply my-2.5 list-decimal space-y-1.5 pl-6; }
+.ks-prose li { @apply leading-relaxed; }
+.ks-prose li > p { @apply my-1; }
+.ks-prose code { @apply rounded bg-muted px-1.5 py-0.5 text-[0.85em] break-words; }
+.ks-prose pre { @apply my-3.5 overflow-x-auto rounded-lg bg-muted p-3.5 leading-relaxed; }
+.ks-prose pre code { @apply bg-transparent p-0 break-normal; }
+.ks-prose blockquote { @apply my-3 border-l-4 border-border pl-4 text-muted-foreground leading-relaxed; }
+.ks-prose table { @apply my-3.5 block max-w-full overflow-x-auto border-collapse text-left; }
+.ks-prose th, .ks-prose td { @apply border border-border px-3 py-2 align-top leading-relaxed; }
+.ks-prose th { @apply bg-muted/40 font-semibold; }
 .ks-prose a { @apply text-primary underline underline-offset-2; }
+.ks-prose .katex {
+  font-size: 1.06em;
+  line-height: 1.25;
+  padding-inline: 0.08em;
+}
+.ks-prose .katex-display {
+  @apply my-3.5 overflow-x-auto overflow-y-hidden py-1.5;
+}
+.ks-prose .katex-display > .katex {
+  padding-inline: 0;
+}
+
+/* Compact inline variant for quiz options, badges, mistake reasons, and card rows */
+.ks-prose-inline {
+  line-height: 1.7;
+}
+.ks-prose-inline p {
+  @apply my-1;
+}
+.ks-prose-inline > p:first-child {
+  @apply mt-0;
+}
+.ks-prose-inline > p:last-child {
+  @apply mb-0;
+}

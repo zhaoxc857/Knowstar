@@ -96,19 +96,182 @@ def _extract_placeholders(text: str) -> list[str]:
     return sorted(re.findall(r"\{\{(\w+)\}\}", text))
 
 
+_CHAR_LITERAL_RE = re.compile(r"b?'(?:[^'\\\n]|\\(?:[^\n]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'")
+_RAW_STR_RE = re.compile(r'(?:b|c)?r(#*)"')
+
+
+def _strip_rust_comments(text: str, *, blank_strings: bool = False) -> str:
+    """Strip Rust // and nested /* ... */ comments while respecting string and char literals."""
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        ch = text[pos]
+        if ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+            end = text.find("\n", pos)
+            if end == -1:
+                out.append(" " * (n - pos))
+                break
+            out.append(" " * (end - pos))
+            pos = end
+            continue
+        if ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+            depth = 1
+            pos += 2
+            out.append("  ")
+            while pos < n and depth > 0:
+                if text[pos] == "/" and pos + 1 < n and text[pos + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    pos += 2
+                elif text[pos] == "*" and pos + 1 < n and text[pos + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    pos += 2
+                else:
+                    out.append("\n" if text[pos] == "\n" else " ")
+                    pos += 1
+            continue
+        if ch in ("r", "b", "c") and (pos == 0 or not (text[pos - 1].isalnum() or text[pos - 1] == "_")):
+            rm = _RAW_STR_RE.match(text, pos)
+            if rm:
+                hashes = rm.group(1)
+                close_delim = '"' + hashes
+                close_idx = text.find(close_delim, rm.end())
+                end_pos = n if close_idx == -1 else close_idx + len(close_delim)
+                if blank_strings:
+                    inner = text[rm.end() : (n if close_idx == -1 else close_idx)]
+                    out.append(text[pos : rm.end()])
+                    out.append("".join("\n" if c == "\n" else " " for c in inner))
+                    if close_idx != -1:
+                        out.append(close_delim)
+                else:
+                    out.append(text[pos:end_pos])
+                pos = end_pos
+                continue
+            if ch in ("b", "c") and pos + 1 < n and text[pos + 1] == '"':
+                out.append(ch)
+                pos += 1
+                ch = '"'
+        if ch == '"':
+            start = pos
+            pos += 1
+            while pos < n:
+                if text[pos] == "\\":
+                    pos = min(pos + 2, n)
+                elif text[pos] == '"':
+                    pos += 1
+                    break
+                else:
+                    pos += 1
+            if blank_strings:
+                inner = text[start + 1 : pos - 1] if text[pos - 1 : pos] == '"' else text[start + 1 : pos]
+                out.append('"')
+                out.append("".join("\n" if c == "\n" else " " for c in inner))
+                if text[pos - 1 : pos] == '"':
+                    out.append('"')
+            else:
+                out.append(text[start:pos])
+            continue
+        if ch == "'" or (ch == "b" and pos + 1 < n and text[pos + 1] == "'" and (pos == 0 or not (text[pos - 1].isalnum() or text[pos - 1] == "_"))):
+            cm = _CHAR_LITERAL_RE.match(text, pos)
+            if cm:
+                if blank_strings:
+                    lit = cm.group(0)
+                    if lit.startswith("b'"):
+                        out.append("b'" + " " * (len(lit) - 3) + "'")
+                    else:
+                        out.append("'" + " " * (len(lit) - 2) + "'")
+                else:
+                    out.append(cm.group(0))
+                pos = cm.end()
+                continue
+        out.append(ch)
+        pos += 1
+    return "".join(out)
+
+
+def _strip_ts_comments(text: str, *, blank_strings: bool = False) -> str:
+    """Strip TS // and /* ... */ comments while respecting single/double/template strings."""
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        ch = text[pos]
+        if ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+            end = text.find("\n", pos)
+            if end == -1:
+                out.append(" " * (n - pos))
+                break
+            out.append(" " * (end - pos))
+            pos = end
+            continue
+        if ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+            end = text.find("*/", pos + 2)
+            end_pos = n if end == -1 else end + 2
+            out.append("".join("\n" if c == "\n" else " " for c in text[pos:end_pos]))
+            pos = end_pos
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            start = pos
+            pos += 1
+            while pos < n:
+                if text[pos] == "\\":
+                    pos = min(pos + 2, n)
+                elif text[pos] == quote:
+                    pos += 1
+                    break
+                else:
+                    pos += 1
+            if blank_strings:
+                inner = text[start + 1 : pos - 1] if text[pos - 1 : pos] == quote else text[start + 1 : pos]
+                out.append(quote)
+                out.append("".join("\n" if c == "\n" else " " for c in inner))
+                if text[pos - 1 : pos] == quote:
+                    out.append(quote)
+            else:
+                out.append(text[start:pos])
+            continue
+        out.append(ch)
+        pos += 1
+    return "".join(out)
+
+
+def _bracket_delta_outside_literals(line_no_comments: str) -> int:
+    """Return net [ minus ] count on a comment-stripped Rust line, ignoring string/char literals."""
+    blanked = _strip_rust_comments(line_no_comments, blank_strings=True)
+    return blanked.count("[") - blanked.count("]")
+
+
 def _extract_rust_registered_commands(lib_rs_text: str) -> set[str]:
-    m = re.search(r"tauri::generate_handler!\s*\[(.*?)\]", lib_rs_text, re.DOTALL)
+    cleaned = _strip_rust_comments(lib_rs_text, blank_strings=True)
+    m = re.search(r"tauri::generate_handler!\s*\[", cleaned)
     assert m, "tauri::generate_handler![] macro not found in lib.rs"
-    body = m.group(1)
-    return set(re.findall(r"commands::([a-zA-Z0-9_]+)", body))
+    start = m.end()
+    depth = 1
+    pos = start
+    while pos < len(cleaned) and depth > 0:
+        ch = cleaned[pos]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        pos += 1
+    assert depth == 0, "Unterminated tauri::generate_handler![] macro in lib.rs"
+    body = cleaned[start : pos - 1]
+    return set(re.findall(r"commands::\s*(?:[a-zA-Z0-9_]+::\s*)*([a-zA-Z0-9_]+)", body))
 
 
 def _extract_rust_tauri_commands(commands_dir_or_file: Path) -> set[str]:
     files = [commands_dir_or_file] if commands_dir_or_file.is_file() else sorted(commands_dir_or_file.rglob("*.rs"))
     names: set[str] = set()
-    pattern = re.compile(r"#\[tauri::command\]\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)")
+    pattern = re.compile(
+        r"#\[tauri::command(?:\([^)]*\))?\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)"
+    )
     for f in files:
-        names.update(pattern.findall(f.read_text(encoding="utf-8")))
+        cleaned = _strip_rust_comments(f.read_text(encoding="utf-8"), blank_strings=False)
+        names.update(pattern.findall(cleaned))
     return names
 
 
@@ -366,35 +529,431 @@ def _snake_to_camel(name: str) -> str:
     return parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
 
 
-def _extract_ts_interface_fields(ts_text: str, iface_name: str) -> set[str]:
-    m = re.search(rf"export\s+interface\s+{re.escape(iface_name)}\s*\{{(.*?)\}}", ts_text, re.DOTALL)
-    assert m, f"TS interface {iface_name} not found in ipc.ts"
+def _split_top_level_commas(clause: str) -> list[str]:
+    parts: list[str] = []
+    angle_d = 0
+    paren_d = 0
+    brack_d = 0
+    brace_d = 0
+    start = 0
+    for idx, ch in enumerate(clause):
+        if ch == "<":
+            angle_d += 1
+        elif ch == ">" and not (idx > 0 and clause[idx - 1] == "="):
+            if angle_d > 0:
+                angle_d -= 1
+        elif ch == "(":
+            paren_d += 1
+        elif ch == ")" and paren_d > 0:
+            paren_d -= 1
+        elif ch == "[":
+            brack_d += 1
+        elif ch == "]" and brack_d > 0:
+            brack_d -= 1
+        elif ch == "{":
+            brace_d += 1
+        elif ch == "}" and brace_d > 0:
+            brace_d -= 1
+        elif ch == "," and angle_d == 0 and paren_d == 0 and brack_d == 0 and brace_d == 0:
+            parts.append(clause[start:idx])
+            start = idx + 1
+    parts.append(clause[start:])
+    return parts
+
+
+def _extract_ts_interface_fields(
+    ts_text: str,
+    iface_name: str,
+    _visited: frozenset[str] | None = None,
+) -> set[str]:
+    visited = _visited or frozenset()
+    if iface_name in visited:
+        return set()
+    cleaned = _strip_ts_comments(ts_text, blank_strings=False)
+    blanked = _strip_ts_comments(cleaned, blank_strings=True)
+
+    m_head = re.search(
+        rf"\bexport\s+interface\s+{re.escape(iface_name)}\b",
+        blanked,
+    )
+    assert m_head, f"TS interface {iface_name} not found in ipc.ts"
+
+    pos = m_head.end()
+    n = len(blanked)
+    while pos < n and blanked[pos].isspace():
+        pos += 1
+
+    if pos < n and blanked[pos] == "<":
+        angle_depth = 0
+        while pos < n:
+            ch = blanked[pos]
+            if ch == "<":
+                angle_depth += 1
+            elif ch == ">" and not (pos > 0 and blanked[pos - 1] == "="):
+                angle_depth -= 1
+                if angle_depth == 0:
+                    pos += 1
+                    break
+            pos += 1
+        assert angle_depth == 0, f"Unterminated generic parameters in TS interface {iface_name}"
+        while pos < n and blanked[pos].isspace():
+            pos += 1
+
+    extends_clause = ""
+    ext_m = re.match(r"extends\b", blanked[pos:])
+    if ext_m:
+        pos += ext_m.end()
+        ext_start = pos
+        angle_d = 0
+        paren_d = 0
+        brack_d = 0
+        while pos < n:
+            ch = blanked[pos]
+            if ch == "<":
+                angle_d += 1
+            elif ch == ">" and not (pos > 0 and blanked[pos - 1] == "="):
+                if angle_d > 0:
+                    angle_d -= 1
+            elif ch == "(":
+                paren_d += 1
+            elif ch == ")" and paren_d > 0:
+                paren_d -= 1
+            elif ch == "[":
+                brack_d += 1
+            elif ch == "]" and brack_d > 0:
+                brack_d -= 1
+            elif ch == "{" and angle_d == 0 and paren_d == 0 and brack_d == 0:
+                break
+            pos += 1
+        extends_clause = cleaned[ext_start:pos]
+
+    assert pos < n and blanked[pos] == "{", f"TS interface {iface_name} missing opening brace"
+    start = pos + 1
+
     fields: set[str] = set()
-    for line in m.group(1).splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        fm = re.match(r"^([a-zA-Z0-9_]+)\??\s*:", stripped)
-        if fm:
-            fields.add(fm.group(1))
+    if extends_clause:
+        next_visited = visited | {iface_name}
+        for raw_base in _split_top_level_commas(extends_clause):
+            base_name = re.sub(r"<.*>$", "", raw_base.strip(), flags=re.DOTALL).strip()
+            if base_name and re.search(rf"\bexport\s+interface\s+{re.escape(base_name)}\b", blanked):
+                fields.update(_extract_ts_interface_fields(cleaned, base_name, next_visited))
+
+    depth = 1
+    pos = start
+    while pos < n and depth > 0:
+        if blanked[pos] == "{":
+            depth += 1
+        elif blanked[pos] == "}":
+            depth -= 1
+        pos += 1
+    assert depth == 0, f"Unterminated TS interface {iface_name}"
+    body = cleaned[start : pos - 1]
+    body_blanked = blanked[start : pos - 1]
+
+    brace_depth = 0
+    for line, line_blanked in zip(body.splitlines(), body_blanked.splitlines()):
+        rem = line
+        rem_blanked = line_blanked
+        while rem:
+            if brace_depth > 0:
+                close_idx = None
+                for idx, c in enumerate(rem_blanked):
+                    if c == "{":
+                        brace_depth += 1
+                    elif c == "}":
+                        brace_depth -= 1
+                        if brace_depth == 0:
+                            close_idx = idx
+                            break
+                if close_idx is None:
+                    rem = ""
+                    rem_blanked = ""
+                    break
+                rem = rem[close_idx + 1 :]
+                rem_blanked = rem_blanked[close_idx + 1 :]
+                continue
+
+            lead = len(rem) - len(rem.lstrip(" \t;,"))
+            if lead:
+                rem = rem[lead:]
+                rem_blanked = rem_blanked[lead:]
+            if not rem:
+                break
+
+            fm = re.match(r"^(?:readonly\s+)?([a-zA-Z0-9_]+)\??\s*:", rem)
+            if fm:
+                fields.add(fm.group(1))
+
+            angle_d = 0
+            paren_d = 0
+            brack_d = 0
+            split_idx = None
+            for idx, c in enumerate(rem_blanked):
+                if c == "{":
+                    brace_depth += 1
+                elif c == "}":
+                    if brace_depth > 0:
+                        brace_depth -= 1
+                elif brace_depth == 0:
+                    if c == "<":
+                        angle_d += 1
+                    elif c == ">" and not (idx > 0 and rem_blanked[idx - 1] == "="):
+                        if angle_d > 0:
+                            angle_d -= 1
+                    elif c == "(":
+                        paren_d += 1
+                    elif c == ")" and paren_d > 0:
+                        paren_d -= 1
+                    elif c == "[":
+                        brack_d += 1
+                    elif c == "]" and brack_d > 0:
+                        brack_d -= 1
+                    elif c in (";", ",") and angle_d == 0 and paren_d == 0 and brack_d == 0:
+                        split_idx = idx
+                        break
+            if split_idx is not None:
+                rem = rem[split_idx + 1 :]
+                rem_blanked = rem_blanked[split_idx + 1 :]
+            else:
+                break
     return fields
 
 
-def _extract_rust_struct_fields(rust_text: str, struct_name: str) -> set[str]:
-    m = re.search(
-        rf"#\[serde\(rename_all\s*=\s*\"camelCase\"\)\]\s*pub\s+struct\s+{re.escape(struct_name)}\s*\{{(.*?)\}}",
-        rust_text,
+def _extract_inner_struct_name(type_expr: str) -> str | None:
+    expr = type_expr.strip().rstrip(",").strip()
+    while expr.startswith("Option<") and expr.endswith(">"):
+        expr = expr[len("Option<") : -1].strip()
+    while expr.startswith("Box<") and expr.endswith(">"):
+        expr = expr[len("Box<") : -1].strip()
+    expr = re.sub(r"<.*>$", "", expr).strip()
+    if "::" in expr:
+        expr = expr.split("::")[-1].strip()
+    return expr if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", expr) else None
+
+
+def _collect_preceding_rust_attrs(text: str, blanked: str, struct_start: int) -> str:
+    pos = struct_start
+    chunks: list[str] = []
+    while pos > 0:
+        while pos > 0 and blanked[pos - 1].isspace():
+            pos -= 1
+        if pos == 0 or blanked[pos - 1] != "]":
+            break
+        end = pos
+        depth = 0
+        pos -= 1
+        while pos >= 0:
+            if blanked[pos] == "]":
+                depth += 1
+            elif blanked[pos] == "[":
+                depth -= 1
+                if depth == 0:
+                    break
+            pos -= 1
+        if depth != 0:
+            break
+        if pos > 0 and blanked[pos - 1] == "#" and not (pos >= 2 and blanked[pos - 2] == "!"):
+            attr_start = pos - 1
+            chunks.append(text[attr_start:end])
+            pos = attr_start
+        else:
+            break
+    chunks.reverse()
+    return "\n".join(chunks)
+
+
+def _find_top_level_comma(text_blanked: str, start_idx: int) -> int | None:
+    angle_d = 0
+    paren_d = 0
+    brack_d = 0
+    brace_d = 0
+    for idx in range(start_idx, len(text_blanked)):
+        ch = text_blanked[idx]
+        if ch == "<":
+            angle_d += 1
+        elif ch == ">" and not (idx > 0 and text_blanked[idx - 1] == "="):
+            if angle_d > 0:
+                angle_d -= 1
+        elif ch == "(":
+            paren_d += 1
+        elif ch == ")" and paren_d > 0:
+            paren_d -= 1
+        elif ch == "[":
+            brack_d += 1
+        elif ch == "]" and brack_d > 0:
+            brack_d -= 1
+        elif ch == "{":
+            brace_d += 1
+        elif ch == "}" and brace_d > 0:
+            brace_d -= 1
+        elif ch == "," and angle_d == 0 and paren_d == 0 and brack_d == 0 and brace_d == 0:
+            return idx
+    return None
+
+
+def _extract_rust_struct_fields_from_texts(
+    texts: list[str],
+    blanked_texts: list[str],
+    struct_name: str,
+    *,
+    require_camel_case: bool = True,
+    _visited: frozenset[str] | None = None,
+) -> set[str] | None:
+    visited = _visited or frozenset()
+    if struct_name in visited:
+        return set()
+
+    struct_re = re.compile(
+        rf"(?<![A-Za-z0-9_])((?:pub(?:\([^)]*\))?\s+)?struct\s+{re.escape(struct_name)}\b[^{{;]*\{{)",
         re.DOTALL,
     )
-    assert m, f"Rust #[serde(rename_all = \"camelCase\")] pub struct {struct_name} not found"
-    fields: set[str] = set()
-    for line in m.group(1).splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("//") or stripped.startswith("#["):
-            continue
-        fm = re.match(r"^(?:pub\s+)?([a-zA-Z0-9_]+)\s*:", stripped)
-        if fm:
-            fields.add(_snake_to_camel(fm.group(1)))
+
+    for text, blanked in zip(texts, blanked_texts):
+        for m in struct_re.finditer(blanked):
+            decl = m.group(1)
+            attrs = _collect_preceding_rust_attrs(text, blanked, m.start(1))
+            if require_camel_case:
+                if not re.match(r"^pub\s+struct\b", decl):
+                    continue
+                if not re.search(r'rename_all\s*=\s*"camelCase"', attrs):
+                    continue
+                camel_case = True
+            else:
+                camel_case = bool(re.search(r'rename_all\s*=\s*"camelCase"', attrs))
+
+            start = m.end()
+            depth = 1
+            pos = start
+            while pos < len(blanked) and depth > 0:
+                ch = blanked[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                pos += 1
+            assert depth == 0, f"Unterminated Rust struct {struct_name}"
+            body = text[start : pos - 1]
+            body_blanked = blanked[start : pos - 1]
+
+            fields: set[str] = set()
+            pending_attrs: list[str] = []
+            pending_attrs_blanked: list[str] = []
+            attr_bracket_depth = 0
+
+            for line, line_blanked in zip(body.splitlines(), body_blanked.splitlines()):
+                rem = line.strip()
+                if not rem:
+                    continue
+                rem_blanked = line_blanked.strip()
+
+                while rem:
+                    if attr_bracket_depth > 0:
+                        close_idx = None
+                        for idx, c in enumerate(rem_blanked):
+                            if c == "[":
+                                attr_bracket_depth += 1
+                            elif c == "]":
+                                attr_bracket_depth -= 1
+                                if attr_bracket_depth == 0:
+                                    close_idx = idx
+                                    break
+                        if close_idx is None:
+                            pending_attrs.append(rem)
+                            pending_attrs_blanked.append(rem_blanked)
+                            rem = ""
+                            rem_blanked = ""
+                            break
+                        pending_attrs.append(rem[: close_idx + 1])
+                        pending_attrs_blanked.append(rem_blanked[: close_idx + 1])
+                        rem = rem[close_idx + 1 :].lstrip()
+                        rem_blanked = rem_blanked[close_idx + 1 :].lstrip()
+                        continue
+
+                    if rem.startswith("#["):
+                        consumed_inline = False
+                        while rem.startswith("#["):
+                            d = 0
+                            end_idx = None
+                            for idx, c in enumerate(rem_blanked):
+                                if c == "[":
+                                    d += 1
+                                elif c == "]":
+                                    d -= 1
+                                    if d == 0:
+                                        end_idx = idx
+                                        break
+                            if end_idx is None:
+                                pending_attrs.append(rem)
+                                pending_attrs_blanked.append(rem_blanked)
+                                attr_bracket_depth = rem_blanked.count("[") - rem_blanked.count("]")
+                                consumed_inline = True
+                                break
+                            pending_attrs.append(rem[: end_idx + 1])
+                            pending_attrs_blanked.append(rem_blanked[: end_idx + 1])
+                            rem = rem[end_idx + 1 :].lstrip()
+                            rem_blanked = rem_blanked[end_idx + 1 :].lstrip()
+                        if consumed_inline or not rem:
+                            break
+
+                    fm = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?([a-zA-Z0-9_]+)\s*:", rem)
+                    if fm:
+                        attr_blob = " ".join(pending_attrs)
+                        attr_blob_blanked = " ".join(pending_attrs_blanked)
+                        pending_attrs.clear()
+                        pending_attrs_blanked.clear()
+                        comma_idx = _find_top_level_comma(rem_blanked, fm.end())
+                        if not re.search(r"\bskip(?:_serializing)?\b", attr_blob_blanked):
+                            if re.search(r"\bflatten\b", attr_blob_blanked):
+                                type_expr = rem[fm.end() : comma_idx] if comma_idx is not None else rem[fm.end() :]
+                                inner_name = _extract_inner_struct_name(type_expr)
+                                if inner_name:
+                                    inner_fields = _extract_rust_struct_fields_from_texts(
+                                        texts,
+                                        blanked_texts,
+                                        inner_name,
+                                        require_camel_case=False,
+                                        _visited=visited | {struct_name},
+                                    )
+                                    if inner_fields is not None:
+                                        fields.update(inner_fields)
+                            else:
+                                rm = re.search(r'rename\s*=\s*"([^"]+)"', attr_blob)
+                                if rm:
+                                    fields.add(rm.group(1))
+                                else:
+                                    fname = fm.group(1)
+                                    fields.add(_snake_to_camel(fname) if camel_case else fname)
+                        if comma_idx is not None:
+                            rem = rem[comma_idx + 1 :].lstrip()
+                            rem_blanked = rem_blanked[comma_idx + 1 :].lstrip()
+                        else:
+                            break
+                    else:
+                        pending_attrs.clear()
+                        pending_attrs_blanked.clear()
+                        break
+            return fields
+
+    return None
+
+
+def _extract_rust_struct_fields(rust_source: str | Path, struct_name: str) -> set[str]:
+    if isinstance(rust_source, Path):
+        files = [rust_source] if rust_source.is_file() else sorted(rust_source.rglob("*.rs"))
+        raw_texts = [f.read_text(encoding="utf-8") for f in files]
+    else:
+        raw_texts = [rust_source]
+
+    texts = [_strip_rust_comments(t, blank_strings=False) for t in raw_texts]
+    blanked_texts = [_strip_rust_comments(t, blank_strings=True) for t in texts]
+    fields = _extract_rust_struct_fields_from_texts(
+        texts,
+        blanked_texts,
+        struct_name,
+        require_camel_case=True,
+    )
+    if fields is None:
+        raise AssertionError(f'Rust #[serde(rename_all = "camelCase")] pub struct {struct_name} not found')
     return fields
 
 

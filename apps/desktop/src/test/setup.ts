@@ -5,6 +5,7 @@ import { initI18n } from "@/i18n";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: vi.fn(async () => null),
+  save: vi.fn(async () => null),
 }));
 
 if (typeof window !== "undefined" && !window.matchMedia) {

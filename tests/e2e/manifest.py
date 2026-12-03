@@ -5,7 +5,52 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+import sys
+from typing import Collection, Dict, List, Tuple
+
+
+M0_FEATURES = [f"M0-{i:02d}" for i in range(1, 14)]
+M1_FEATURES = [f"M1-{i:02d}" for i in range(1, 13)]
+M2_FEATURES = [f"M2-{i:02d}" for i in range(1, 16)]
+M3_FEATURES = [f"M3-{i:02d}" for i in range(1, 8)]
+ALL_KNOWN_FEATURES = set(M0_FEATURES) | set(M1_FEATURES) | set(M2_FEATURES) | set(M3_FEATURES)
+
+VALID_MILESTONES = {"m0", "m1", "m2a", "m2b", "m2c", "m2d", "m2", "m3a", "m3b", "m3"}
+SUBMILESTONE_FEATURES: Dict[str, List[str]] = {
+    "m0": M0_FEATURES,
+    "m1": M1_FEATURES,
+    "m2a": ["M2-01", "M2-02"],
+    "m2b": [f"M2-{i:02d}" for i in range(3, 9)],
+    "m2c": ["M2-09", "M2-10", "M2-11"],
+    "m2d": [f"M2-{i:02d}" for i in range(12, 16)],
+    "m2": M2_FEATURES,
+    "m3a": ["M3-01", "M3-02", "M3-03"],
+    "m3b": ["M3-04", "M3-05", "M3-06", "M3-07"],
+    "m3": M3_FEATURES,
+}
+
+_SINGLE_FEATURE_TO_MILESTONE: Dict[str, str] = {
+    **{f: "m0" for f in M0_FEATURES},
+    **{f: "m1" for f in M1_FEATURES},
+    **{f: ms for ms in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b") for f in SUBMILESTONE_FEATURES[ms]},
+}
+
+
+def _infer_milestone(feature: str, tier: int) -> str:
+    tokens = [tok.strip() for tok in feature.split(",") if tok.strip()]
+    if not tokens:
+        return ""
+    if tier in (1, 2) and len(tokens) == 1:
+        return _SINGLE_FEATURE_TO_MILESTONE.get(tokens[0], "")
+    if any(tok.startswith("M3-") for tok in tokens):
+        return "m3"
+    if any(tok.startswith("M2-") for tok in tokens):
+        return "m2"
+    if any(tok.startswith("M1-") for tok in tokens):
+        return "m1"
+    if any(tok.startswith("M0-") for tok in tokens):
+        return "m0"
+    return ""
 
 
 @dataclass(frozen=True)
@@ -17,9 +62,15 @@ class TestEntry:
     file_rel: str
     symbol: str
     description: str
+    milestone: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.milestone:
+            inferred = _infer_milestone(self.feature, self.tier)
+            object.__setattr__(self, "milestone", inferred)
 
 
-TESTS: List[TestEntry] = [
+M0_M1_TESTS: List[TestEntry] = [
     # -----------------------------------------------------------------------
     # Tier 1: M0 Baseline Feature Coverage (M0-01 .. M0-13)
     # -----------------------------------------------------------------------
@@ -255,11 +306,24 @@ TESTS: List[TestEntry] = [
     TestEntry("T4-06", "M0-03,M1-01,M1-03,M1-10,M1-11,M1-12", 4, "full", "integration/test_cross_layer_workflows.py", "test_t4_06_bilingual_switch_legacy_doc_guidance_and_shim_conversion", "Bilingual switch, legacy .doc guidance & shimmed conversion"),
 ]
 
-M0_FEATURES = [f"M0-{i:02d}" for i in range(1, 14)]
-M1_FEATURES = [f"M1-{i:02d}" for i in range(1, 13)]
+_E2E_DIR = str(Path(__file__).resolve().parent)
+if _E2E_DIR not in sys.path:
+    sys.path.insert(0, _E2E_DIR)
+sys.modules.setdefault("manifest", sys.modules[__name__])
+if __package__:
+    from .manifest_m2 import M2_TESTS
+    from .manifest_m3 import M3_TESTS
+else:
+    from manifest_m2 import M2_TESTS
+    from manifest_m3 import M3_TESTS
+
+TESTS: List[TestEntry] = [*M0_M1_TESTS, *M2_TESTS, *M3_TESTS]
 
 
-def validate_manifest(e2e_root: Path | None = None) -> Tuple[bool, List[str], Dict[str, int]]:
+def validate_manifest(
+    e2e_root: Path | None = None,
+    milestones: Collection[str] | None = None,
+) -> Tuple[bool, List[str], Dict[str, int]]:
     """Validate coverage minimums and confirm every registered entry maps to a real test symbol on disk."""
     root = e2e_root or Path(__file__).resolve().parent
     errors: List[str] = []
@@ -270,6 +334,45 @@ def validate_manifest(e2e_root: Path | None = None) -> Tuple[bool, List[str], Di
             errors.append(f"Duplicate test_id: {entry.test_id}")
         seen_ids.add(entry.test_id)
 
+        if entry.tier not in {1, 2, 3, 4}:
+            errors.append(f"Invalid tier {entry.tier!r} for {entry.test_id}")
+
+        if entry.milestone not in VALID_MILESTONES:
+            errors.append(f"Invalid milestone '{entry.milestone}' for {entry.test_id}")
+
+        feature_tokens = [tok.strip() for tok in entry.feature.split(",") if tok.strip()]
+        if not feature_tokens:
+            errors.append(f"Empty feature for {entry.test_id}")
+        else:
+            for tok in feature_tokens:
+                if tok not in ALL_KNOWN_FEATURES:
+                    errors.append(f"Unknown feature '{tok}' for {entry.test_id}")
+            if entry.tier in (1, 2):
+                if len(feature_tokens) != 1:
+                    errors.append(
+                        f"Tier {entry.tier} entry {entry.test_id} must specify a single feature (got {entry.feature!r})"
+                    )
+                elif entry.milestone in SUBMILESTONE_FEATURES:
+                    feat = feature_tokens[0]
+                    if feat not in SUBMILESTONE_FEATURES[entry.milestone]:
+                        errors.append(
+                            f"Feature '{feat}' does not belong to milestone '{entry.milestone}' for {entry.test_id}"
+                        )
+            elif entry.tier in (3, 4) and all(tok in ALL_KNOWN_FEATURES for tok in feature_tokens):
+                expected_ms = _infer_milestone(entry.feature, entry.tier)
+                allowed_ms = {expected_ms}
+                if expected_ms in ("m2", "m3"):
+                    prefix = f"{expected_ms.upper()}-"
+                    highest_tokens = [tok for tok in feature_tokens if tok.startswith(prefix)]
+                    sub_milestones = {_SINGLE_FEATURE_TO_MILESTONE[tok] for tok in highest_tokens}
+                    if len(sub_milestones) == 1:
+                        allowed_ms.update(sub_milestones)
+                if entry.milestone not in allowed_ms:
+                    errors.append(
+                        f"Tier {entry.tier} entry {entry.test_id} milestone '{entry.milestone}' "
+                        f"is inconsistent with features {entry.feature!r} (expected one of {sorted(allowed_ms)})"
+                    )
+
         target_file = root / entry.file_rel
         if not target_file.is_file():
             errors.append(f"Missing test file for {entry.test_id}: {target_file}")
@@ -278,11 +381,11 @@ def validate_manifest(e2e_root: Path | None = None) -> Tuple[bool, List[str], Di
             if entry.symbol not in content:
                 errors.append(f"Symbol '{entry.symbol}' for {entry.test_id} not found in {entry.file_rel}")
 
-    t1_by_feat = Counter(e.feature for e in TESTS if e.tier == 1)
-    t2_by_feat = Counter(e.feature for e in TESTS if e.tier == 2)
-    t3_count = sum(1 for e in TESTS if e.tier == 3)
-    t4_count = sum(1 for e in TESTS if e.tier == 4)
-    m0_t2_count = sum(1 for e in TESTS if e.tier == 2 and e.feature.startswith("M0-"))
+    t1_by_feat = Counter(e.feature for e in M0_M1_TESTS if e.tier == 1)
+    t2_by_feat = Counter(e.feature for e in M0_M1_TESTS if e.tier == 2)
+    t3_count = sum(1 for e in M0_M1_TESTS if e.tier == 3)
+    t4_count = sum(1 for e in M0_M1_TESTS if e.tier == 4)
+    m0_t2_count = sum(1 for e in M0_M1_TESTS if e.tier == 2 and e.feature.startswith("M0-"))
 
     for feat in M0_FEATURES:
         if t1_by_feat[feat] < 1:
@@ -300,17 +403,87 @@ def validate_manifest(e2e_root: Path | None = None) -> Tuple[bool, List[str], Di
         errors.append(f"Tier 3 count {t3_count} < 12")
     if t4_count < 5:
         errors.append(f"Tier 4 count {t4_count} < 5")
-    if len(TESTS) < 138:
-        errors.append(f"Total test count {len(TESTS)} < 138")
+    if len(M0_M1_TESTS) < 138:
+        errors.append(f"Total test count {len(M0_M1_TESTS)} < 138")
+
+    req_ms = set(milestones) if milestones is not None else set()
+    if "all" in req_ms:
+        req_ms = set(VALID_MILESTONES)
+
+    m2_t1_by_feat = Counter(e.feature for e in M2_TESTS if e.tier == 1)
+    m2_t2_by_feat = Counter(e.feature for e in M2_TESTS if e.tier == 2)
+    m2_t3_count = sum(1 for e in M2_TESTS if e.tier == 3)
+    m2_t4_count = sum(1 for e in M2_TESTS if e.tier == 4)
+
+    m2_check_feats: set[str] = set()
+    check_m2_t3_t4 = False
+    if M2_TESTS and (milestones is None or "m2" in req_ms):
+        m2_check_feats.update(M2_FEATURES)
+        check_m2_t3_t4 = True
+    else:
+        for m in ("m2a", "m2b", "m2c", "m2d", "m2"):
+            if m in req_ms:
+                m2_check_feats.update(SUBMILESTONE_FEATURES[m])
+                if m == "m2":
+                    check_m2_t3_t4 = True
+
+    for feat in sorted(m2_check_feats):
+        if m2_t1_by_feat[feat] < 5:
+            errors.append(f"M2 feature {feat} has {m2_t1_by_feat[feat]} Tier 1 tests (< 5)")
+        if m2_t2_by_feat[feat] < 5:
+            errors.append(f"M2 feature {feat} has {m2_t2_by_feat[feat]} Tier 2 tests (< 5)")
+    if check_m2_t3_t4:
+        if m2_t3_count < 15:
+            errors.append(f"M2 Tier 3 count {m2_t3_count} < 15")
+        if m2_t4_count < 6:
+            errors.append(f"M2 Tier 4 count {m2_t4_count} < 6")
+
+    m3_t1_by_feat = Counter(e.feature for e in M3_TESTS if e.tier == 1)
+    m3_t2_by_feat = Counter(e.feature for e in M3_TESTS if e.tier == 2)
+    m3_t3_count = sum(1 for e in M3_TESTS if e.tier == 3)
+    m3_t4_count = sum(1 for e in M3_TESTS if e.tier == 4)
+
+    m3_check_feats: set[str] = set()
+    check_m3_t3_t4 = False
+    if M3_TESTS and (milestones is None or "m3" in req_ms):
+        m3_check_feats.update(M3_FEATURES)
+        check_m3_t3_t4 = True
+    else:
+        for m in ("m3a", "m3b", "m3"):
+            if m in req_ms:
+                m3_check_feats.update(SUBMILESTONE_FEATURES[m])
+                if m == "m3":
+                    check_m3_t3_t4 = True
+
+    for feat in sorted(m3_check_feats):
+        if m3_t1_by_feat[feat] < 5:
+            errors.append(f"M3 feature {feat} has {m3_t1_by_feat[feat]} Tier 1 tests (< 5)")
+        if m3_t2_by_feat[feat] < 5:
+            errors.append(f"M3 feature {feat} has {m3_t2_by_feat[feat]} Tier 2 tests (< 5)")
+    if check_m3_t3_t4:
+        if m3_t3_count < 7:
+            errors.append(f"M3 Tier 3 count {m3_t3_count} < 7")
+        if m3_t4_count < 5:
+            errors.append(f"M3 Tier 4 count {m3_t4_count} < 5")
 
     summary = {
         "total": len(TESTS),
         "tier1": sum(1 for e in TESTS if e.tier == 1),
         "tier2": sum(1 for e in TESTS if e.tier == 2),
-        "tier3": t3_count,
-        "tier4": t4_count,
-        "m1_tier1": sum(1 for e in TESTS if e.tier == 1 and e.feature.startswith("M1-")),
-        "m1_tier2": sum(1 for e in TESTS if e.tier == 2 and e.feature.startswith("M1-")),
+        "tier3": sum(1 for e in TESTS if e.tier == 3),
+        "tier4": sum(1 for e in TESTS if e.tier == 4),
+        "m1_tier1": sum(1 for e in M0_M1_TESTS if e.tier == 1 and e.feature.startswith("M1-")),
+        "m1_tier2": sum(1 for e in M0_M1_TESTS if e.tier == 2 and e.feature.startswith("M1-")),
+        "m2_total": len(M2_TESTS),
+        "m2_tier1": sum(1 for e in M2_TESTS if e.tier == 1),
+        "m2_tier2": sum(1 for e in M2_TESTS if e.tier == 2),
+        "m2_tier3": m2_t3_count,
+        "m2_tier4": m2_t4_count,
+        "m3_total": len(M3_TESTS),
+        "m3_tier1": sum(1 for e in M3_TESTS if e.tier == 1),
+        "m3_tier2": sum(1 for e in M3_TESTS if e.tier == 2),
+        "m3_tier3": m3_t3_count,
+        "m3_tier4": m3_t4_count,
     }
     return len(errors) == 0, errors, summary
 

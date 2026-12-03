@@ -2,24 +2,38 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{Emitter, State};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
+use crate::export::mindmap::{ExportMindmapRequest, ExportMindmapResult};
+use crate::learning::{
+    self, AttemptAppealRequest, AttemptView, ExamImportResult, FlashcardView, KnowledgeGraph,
+    MistakeCreateFromImageRequest, MistakeCreateFromImageResult, MistakeExportRequest,
+    MistakeListFilter, MistakeUpdateStatusRequest, MistakeView, PlanDailyTaskView,
+    PracticeGenerateRequest, PracticeImportExamRequest, PrereqCheckReport, QuestionListFilter,
+    QuestionSubmitRequest, QuestionView, ReviewCardView, ReviewSubmitResult,
+};
 use crate::llm::openai_compat::{self, DeepSeekBalance};
 use crate::llm::outline;
-use crate::llm::{ChatEvent, ChatMessage, ModelCaps, ModelInfo};
+use crate::llm::{ChatEvent, ChatMessage, ChatStreamRequest, ModelCaps, ModelInfo};
 use crate::materials::import::{import_material, reindex_material};
 use crate::materials::{
     self, Course, ImportEvent, Material, MaterialDetail, SectionNode, StudyPlan, StudyPlanInput,
 };
-use crate::providers::{self, ProviderInput, ProviderView, TestResult, UsageSummary};
+use crate::providers::{self, ProviderInput, ProviderKind, ProviderView, TestResult, UsageSummary};
 use crate::rag::search::{self, SearchHit};
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::SidecarInfo;
+use crate::skills::{self, SkillView};
 use crate::state::AppState;
+use crate::tasks::{
+    self, ArtifactDetail, ArtifactSummary, CostEstimate, KnowledgePointView, ResolvedChunk,
+    RunSkillRequest, TaskDetailView, TaskEmitter, TaskEvent, TaskView,
+};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,12 +85,15 @@ pub fn provider_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult
 
 #[tauri::command]
 pub async fn provider_test(state: State<'_, Arc<AppState>>, id: String) -> AppResult<TestResult> {
-    let (base_url, api_key) = {
+    let (cfg, caps) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        providers::get_provider_credentials(&conn, state.secrets.as_ref(), &id)?
+        let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?;
+        let caps = providers::load_model_caps_map(&conn, &id)?;
+        (cfg, caps)
     };
+    let provider = state.llm.provider_for(&cfg, caps);
     let start = Instant::now();
-    let models = openai_compat::list_models(&state.http, &base_url, &api_key).await?;
+    let models = provider.list_models().await?;
     Ok(TestResult {
         latency_ms: start.elapsed().as_millis() as u64,
         model_count: models.len(),
@@ -88,11 +105,15 @@ pub async fn provider_fetch_models(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<Vec<ModelInfo>> {
-    let (base_url, api_key) = {
+    let (cfg, caps) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        providers::get_provider_credentials(&conn, state.secrets.as_ref(), &id)?
+        let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?;
+        let caps = providers::load_model_caps_map(&conn, &id)?;
+        (cfg, caps)
     };
-    let model_ids = openai_compat::list_models(&state.http, &base_url, &api_key).await?;
+    let provider = state.llm.provider_for(&cfg, caps);
+    let models = provider.list_models().await?;
+    let model_ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     providers::save_fetched_models(&mut conn, &id, &model_ids)
 }
@@ -119,7 +140,7 @@ pub async fn chat_start(
         return Err(AppError::invalid_input("Messages cannot be empty"));
     }
 
-    let (provider_id, model, base_url, api_key) = {
+    let (provider_id, model, cfg, caps) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let app_settings = settings::get_settings(&conn)?;
         let model_ref = app_settings
@@ -127,12 +148,13 @@ pub async fn chat_start(
             .get(&role)
             .ok_or_else(|| AppError::role_not_configured(role.as_str()))?
             .clone();
-        let (base_url, api_key) = providers::get_provider_credentials(
+        let cfg = providers::get_provider_config(
             &conn,
             state.secrets.as_ref(),
             &model_ref.provider_id,
         )?;
-        (model_ref.provider_id, model_ref.model, base_url, api_key)
+        let caps = providers::load_model_caps_map(&conn, &model_ref.provider_id)?;
+        (model_ref.provider_id, model_ref.model, cfg, caps)
     };
 
     let stream_id = Uuid::now_v7().to_string();
@@ -147,19 +169,30 @@ pub async fn chat_start(
 
     let state_clone = Arc::clone(&state);
     let stream_id_clone = stream_id.clone();
+    let provider = state.llm.provider_for(&cfg, caps);
     tokio::spawn(async move {
-        let result = openai_compat::chat_stream(
-            &state_clone.http,
-            &base_url,
-            &api_key,
-            &model,
-            &messages,
-            cancel,
-            |ev| {
-                let _ = on_event.send(ev);
-            },
-        )
-        .await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let on_event_forward = on_event.clone();
+        let forward_task = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let _ = on_event_forward.send(ev);
+            }
+        });
+
+        let result = provider
+            .chat_stream(
+                ChatStreamRequest {
+                    model: model.clone(),
+                    messages,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                cancel,
+                tx,
+            )
+            .await;
+
+        let _ = forward_task.await;
 
         match result {
             Ok(Some(usage)) => {
@@ -369,11 +402,22 @@ pub async fn provider_balance(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<DeepSeekBalance> {
-    let (base_url, api_key) = {
+    let cfg = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        providers::get_provider_credentials(&conn, state.secrets.as_ref(), &id)?
+        providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?
     };
-    openai_compat::fetch_deepseek_balance(&state.http, &base_url, &api_key).await
+    if matches!(cfg.kind, ProviderKind::Anthropic | ProviderKind::Gemini) {
+        return Err(AppError::invalid_input(
+            "Balance check is only supported for DeepSeek providers",
+        ));
+    }
+    openai_compat::fetch_deepseek_balance_via_transport(
+        state.llm.transport().as_ref(),
+        state.llm.retry_config(),
+        &cfg.base_url,
+        &cfg.api_key,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -395,4 +439,504 @@ pub async fn material_generate_outline(
     id: String,
 ) -> AppResult<Vec<SectionNode>> {
     outline::regenerate_material_outline(state.inner(), id).await
+}
+
+fn make_task_emitter(
+    app: tauri::AppHandle,
+    state: Arc<AppState>,
+    on_event: Channel<TaskEvent>,
+) -> TaskEmitter {
+    Arc::new(move |ev: TaskEvent| {
+        let _ = on_event.send(ev.clone());
+        let task_view_opt = match &ev {
+            TaskEvent::Started { task }
+            | TaskEvent::Completed { task, .. }
+            | TaskEvent::Failed { task, .. }
+            | TaskEvent::Cancelled { task } => Some(task.clone()),
+            TaskEvent::StepStarted { task_id, .. }
+            | TaskEvent::StepCompleted { task_id, .. }
+            | TaskEvent::StepFailed { task_id, .. } => state
+                .db
+                .lock()
+                .ok()
+                .and_then(|conn| tasks::repo::get_task_view(&conn, task_id).ok()),
+        };
+        if let Some(view) = task_view_opt {
+            let _ = app.emit("task://updated", &view);
+        }
+    })
+}
+
+#[tauri::command]
+pub fn skill_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SkillView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::skill_list(&conn)
+}
+
+#[tauri::command]
+pub fn skill_estimate_cost(
+    state: State<'_, Arc<AppState>>,
+    req: RunSkillRequest,
+) -> AppResult<CostEstimate> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::estimate_skill_cost(&conn, state.secrets.as_ref(), &req)
+}
+
+#[tauri::command]
+pub async fn task_start_skill(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: RunSkillRequest,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    tasks::start_skill_task_bg(state_arc, req, emit).await
+}
+
+#[tauri::command]
+pub fn task_list(
+    state: State<'_, Arc<AppState>>,
+    scope_kind: Option<String>,
+    scope_id: Option<String>,
+) -> AppResult<Vec<TaskView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::task_list(&conn, scope_kind.as_deref(), scope_id.as_deref())
+}
+
+#[tauri::command]
+pub fn task_get(state: State<'_, Arc<AppState>>, task_id: String) -> AppResult<TaskDetailView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::task_get(&conn, &task_id)
+}
+
+#[tauri::command]
+pub async fn task_resume(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    tasks::resume_task_bg(state_arc, task_id, emit).await
+}
+
+#[tauri::command]
+pub async fn task_retry_failed(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    tasks::retry_failed_task_bg(state_arc, task_id, emit).await
+}
+
+#[tauri::command]
+pub fn task_cancel(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+) -> AppResult<TaskView> {
+    let app_clone = app.clone();
+    let emit: TaskEmitter = Arc::new(move |ev: TaskEvent| {
+        if let TaskEvent::Cancelled { task } = ev {
+            let _ = app_clone.emit("task://updated", &task);
+        }
+    });
+    tasks::cancel_task(state.inner(), &task_id, &emit)
+}
+
+#[tauri::command]
+pub fn knowledge_points_list(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    material_id: Option<String>,
+) -> AppResult<Vec<KnowledgePointView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::knowledge_points_list(&conn, course_id.as_deref(), material_id.as_deref())
+}
+
+#[tauri::command]
+pub fn artifacts_list(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    material_id: Option<String>,
+    plan_id: Option<String>,
+    stage: Option<String>,
+) -> AppResult<Vec<ArtifactSummary>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::artifacts_list(
+        &conn,
+        course_id.as_deref(),
+        material_id.as_deref(),
+        plan_id.as_deref(),
+        stage.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn artifact_get(
+    state: State<'_, Arc<AppState>>,
+    artifact_id: String,
+) -> AppResult<ArtifactDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::artifact_get(&conn, &artifact_id)
+}
+
+#[tauri::command]
+pub fn artifact_delete(state: State<'_, Arc<AppState>>, artifact_id: String) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::artifact_delete(&conn, &artifact_id)
+}
+
+#[tauri::command]
+pub fn chunks_resolve(
+    state: State<'_, Arc<AppState>>,
+    chunk_ids: Vec<String>,
+) -> AppResult<Vec<ResolvedChunk>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::chunks_resolve(&conn, &chunk_ids)
+}
+
+#[tauri::command]
+pub async fn export_artifact(
+    state: State<'_, Arc<AppState>>,
+    req: crate::export::ExportArtifactRequest,
+) -> AppResult<crate::export::ExportResult> {
+    crate::export::export_artifact(state.inner(), req).await
+}
+
+#[tauri::command]
+pub async fn export_check_tools(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<crate::export::ExportToolsStatus> {
+    crate::export::export_check_tools(state.inner()).await
+}
+
+#[tauri::command]
+pub fn preview_prereq_check(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    material_id: Option<String>,
+    plan_id: Option<String>,
+    section_ids: Option<Vec<String>>,
+) -> AppResult<PrereqCheckReport> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::preview_prereq_check(
+        &conn,
+        course_id.as_deref(),
+        material_id.as_deref(),
+        plan_id.as_deref(),
+        section_ids.as_deref(),
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn questions_list(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    material_id: Option<String>,
+    plan_id: Option<String>,
+    kp_id: Option<String>,
+    difficulty: Option<String>,
+    kind: Option<String>,
+    source: Option<String>,
+) -> AppResult<Vec<QuestionView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::questions_list_filtered(
+        &conn,
+        &QuestionListFilter {
+            course_id,
+            material_id,
+            plan_id,
+            kp_id,
+            difficulty,
+            kind,
+            source,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn question_get(state: State<'_, Arc<AppState>>, question_id: String) -> AppResult<QuestionView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::question_get(&conn, &question_id)
+}
+
+#[tauri::command]
+pub fn question_delete(state: State<'_, Arc<AppState>>, question_id: String) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::question_delete(&conn, &question_id)
+}
+
+#[tauri::command]
+pub async fn question_submit_attempt(
+    state: State<'_, Arc<AppState>>,
+    question_id: String,
+    answer_json: String,
+) -> AppResult<AttemptView> {
+    learning::question_submit_attempt(
+        state.inner(),
+        QuestionSubmitRequest {
+            question_id,
+            answer_json,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn attempt_appeal(
+    state: State<'_, Arc<AppState>>,
+    attempt_id: String,
+    reason: String,
+) -> AppResult<AttemptView> {
+    learning::attempt_appeal(state.inner(), AttemptAppealRequest { attempt_id, reason }).await
+}
+
+#[tauri::command]
+pub fn attempts_list(
+    state: State<'_, Arc<AppState>>,
+    question_id: Option<String>,
+    course_id: Option<String>,
+) -> AppResult<Vec<AttemptView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::attempts_list(&conn, question_id.as_deref(), course_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn practice_import_exam(
+    state: State<'_, Arc<AppState>>,
+    req: PracticeImportExamRequest,
+) -> AppResult<ExamImportResult> {
+    learning::practice_import_exam(state.inner(), req).await
+}
+
+#[tauri::command]
+pub async fn practice_generate(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    req: PracticeGenerateRequest,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    learning::practice_generate(state_arc, req, emit).await
+}
+
+// M3-B: Mistakes Notebook, Review/FSRS, Knowledge Graph, Daily Plan Scheduler & Anki/Mindmap Export
+
+#[tauri::command]
+pub fn mistakes_list(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    plan_id: Option<String>,
+    kp_id: Option<String>,
+    status: Option<String>,
+    error_type: Option<String>,
+) -> AppResult<Vec<MistakeView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::mistakes_list(
+        &conn,
+        &MistakeListFilter {
+            course_id,
+            material_id: None,
+            plan_id,
+            kp_id,
+            status,
+            error_type,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn mistake_get(state: State<'_, Arc<AppState>>, mistake_id: String) -> AppResult<MistakeView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::mistake_get(&conn, &mistake_id)
+}
+
+#[tauri::command]
+pub async fn mistake_create_from_image(
+    state: State<'_, Arc<AppState>>,
+    req: MistakeCreateFromImageRequest,
+) -> AppResult<MistakeCreateFromImageResult> {
+    learning::mistake_create_from_image(state.inner(), req).await
+}
+
+#[tauri::command]
+pub fn mistake_update_status(
+    state: State<'_, Arc<AppState>>,
+    req: MistakeUpdateStatusRequest,
+) -> AppResult<MistakeView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::mistake_update_status(&conn, req)
+}
+
+#[tauri::command]
+pub fn mistake_read_image(
+    state: State<'_, Arc<AppState>>,
+    mistake_id: String,
+) -> AppResult<String> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::mistake_read_image(&conn, &state.data_dir, &mistake_id)
+}
+
+#[tauri::command]
+pub fn mistake_variants_list(
+    state: State<'_, Arc<AppState>>,
+    mistake_id: String,
+) -> AppResult<Vec<QuestionView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::mistake_variants_list(&conn, &mistake_id)
+}
+
+#[tauri::command]
+pub async fn mistake_classify(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mistake_id: String,
+    out_lang: Option<String>,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    learning::mistake_classify(state_arc, mistake_id, out_lang, emit).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn mistake_generate_variants(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mistake_id: String,
+    count: Option<u32>,
+    difficulty: Option<String>,
+    out_lang: Option<String>,
+    custom_prompt: Option<String>,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    learning::mistake_generate_variants(
+        state_arc,
+        mistake_id,
+        count,
+        difficulty,
+        out_lang,
+        custom_prompt,
+        emit,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mistake_export(
+    state: State<'_, Arc<AppState>>,
+    req: MistakeExportRequest,
+) -> AppResult<crate::export::ExportResult> {
+    learning::mistake_export(state.inner(), req).await
+}
+
+#[tauri::command]
+pub fn review_due_cards(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    plan_id: Option<String>,
+    limit: Option<u32>,
+    include_upcoming: Option<bool>,
+) -> AppResult<Vec<ReviewCardView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::review_due_cards(
+        &conn,
+        course_id.as_deref(),
+        plan_id.as_deref(),
+        limit,
+        include_upcoming,
+    )
+}
+
+#[tauri::command]
+pub fn review_submit_rating(
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+    rating: i32,
+) -> AppResult<ReviewSubmitResult> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::review_submit_rating(&mut conn, &card_id, rating)
+}
+
+#[tauri::command]
+pub fn flashcards_list(
+    state: State<'_, Arc<AppState>>,
+    course_id: Option<String>,
+    plan_id: Option<String>,
+) -> AppResult<Vec<FlashcardView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::flashcards_list(&conn, course_id.as_deref(), plan_id.as_deref())
+}
+
+#[tauri::command]
+pub fn knowledge_graph_get(
+    state: State<'_, Arc<AppState>>,
+    course_id: String,
+) -> AppResult<KnowledgeGraph> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::knowledge_graph_get(&conn, &course_id)
+}
+
+#[tauri::command]
+pub fn plan_generate_schedule(
+    state: State<'_, Arc<AppState>>,
+    plan_id: String,
+) -> AppResult<Vec<PlanDailyTaskView>> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::plan_generate_schedule(&mut conn, &plan_id)
+}
+
+#[tauri::command]
+pub fn plan_daily_tasks_list(
+    state: State<'_, Arc<AppState>>,
+    plan_id: String,
+) -> AppResult<Vec<PlanDailyTaskView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::plan_daily_tasks_list(&conn, &plan_id)
+}
+
+#[tauri::command]
+pub fn plan_daily_task_update_status(
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    completed: bool,
+) -> AppResult<PlanDailyTaskView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::plan_daily_task_update_status(&conn, &task_id, completed)
+}
+
+#[tauri::command]
+pub fn home_today_tasks(
+    state: State<'_, Arc<AppState>>,
+    date: Option<String>,
+) -> AppResult<Vec<PlanDailyTaskView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::home_today_tasks(&conn, date.as_deref())
+}
+
+#[tauri::command]
+pub async fn export_anki(
+    state: State<'_, Arc<AppState>>,
+    req: ExportAnkiRequest,
+) -> AppResult<ExportAnkiResult> {
+    crate::export::anki::export_anki(state.inner(), req).await
+}
+
+#[tauri::command]
+pub fn export_mindmap(
+    state: State<'_, Arc<AppState>>,
+    req: ExportMindmapRequest,
+) -> AppResult<ExportMindmapResult> {
+    crate::export::mindmap::export_mindmap(state.inner(), req)
 }

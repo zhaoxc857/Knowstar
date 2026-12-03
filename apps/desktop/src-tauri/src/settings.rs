@@ -49,6 +49,10 @@ pub struct AppSettings {
     pub theme: Theme,
     #[serde(default)]
     pub roles: HashMap<ModelRole, ModelRef>,
+    #[serde(default)]
+    pub pandoc_path: Option<String>,
+    #[serde(default)]
+    pub typst_path: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -58,6 +62,8 @@ impl Default for AppSettings {
             output_lang: None,
             theme: Theme::System,
             roles: HashMap::new(),
+            pandoc_path: None,
+            typst_path: None,
         }
     }
 }
@@ -71,6 +77,12 @@ pub fn detect_default_lang() -> String {
 
 fn is_valid_lang(lang: &str) -> bool {
     matches!(lang, "zh-CN" | "en-US")
+}
+
+pub fn normalize_optional_path(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 pub fn get_settings(conn: &Connection) -> AppResult<AppSettings> {
@@ -103,7 +115,16 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
         )));
     }
 
-    let json = serde_json::to_string(settings)?;
+    let normalized = AppSettings {
+        ui_lang: settings.ui_lang.clone(),
+        output_lang: settings.output_lang.clone(),
+        theme: settings.theme,
+        roles: settings.roles.clone(),
+        pandoc_path: normalize_optional_path(settings.pandoc_path.as_deref()),
+        typst_path: normalize_optional_path(settings.typst_path.as_deref()),
+    };
+
+    let json = serde_json::to_string(&normalized)?;
     let now = now_millis();
     conn.execute(
         "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -160,11 +181,18 @@ mod tests {
             output_lang: Some("zh-CN".to_string()),
             theme: Theme::Dark,
             roles,
+            pandoc_path: Some("  /custom/pandoc  ".to_string()),
+            typst_path: Some("   ".to_string()),
         };
         set_settings(&conn, &updated).unwrap();
 
         let reloaded = get_settings(&conn).unwrap();
-        assert_eq!(reloaded, updated);
+        assert_eq!(reloaded.ui_lang, "en-US");
+        assert_eq!(reloaded.output_lang, Some("zh-CN".to_string()));
+        assert_eq!(reloaded.theme, Theme::Dark);
+        assert_eq!(reloaded.roles, updated.roles);
+        assert_eq!(reloaded.pandoc_path, Some("/custom/pandoc".to_string()));
+        assert_eq!(reloaded.typst_path, None);
     }
 
     #[test]

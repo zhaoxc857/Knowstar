@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use knowstar_lib::db::{open_db, run_migrations};
 use knowstar_lib::llm::ModelCaps;
+use knowstar_lib::llm::gateway::LlmGateway;
 use knowstar_lib::llm::vision_bridge::enrich_doctree_with_vision;
 use knowstar_lib::materials::import::import_material;
 use knowstar_lib::materials::{
@@ -48,13 +49,18 @@ fn setup_m1_state() -> (tempfile::TempDir, Arc<AppState>) {
     let data_dir = dir.path().join("app_data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
+    let http = reqwest::Client::new();
+    let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),
-        http: reqwest::Client::new(),
+        http,
+        llm,
         streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+        tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
         sidecar: Arc::new(SidecarManager::new(None)),
         data_dir,
+        resource_dir: None,
         app_version: "0.1.0".to_string(),
     });
     (dir, state)
@@ -141,6 +147,8 @@ fn configure_vision_roles(
             output_lang: None,
             theme: Theme::Light,
             roles,
+            pandoc_path: None,
+            typst_path: None,
         },
     )
     .unwrap();
@@ -178,9 +186,20 @@ fn sample_doctree_with_images(img_paths: &[std::path::PathBuf]) -> DocTree {
 }
 
 fn write_pdf_with_embedded_image(dest: &Path, text_line: &str) {
-    let w = 64u32;
-    let h = 64u32;
-    let rgb = vec![128u8; (w * h * 3) as usize];
+    let w = 128u32;
+    let h = 128u32;
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let checker = ((x / 16) + (y / 16)) % 2 == 0;
+            let r = if checker { 230u8 } else { 25u8 };
+            let g = ((x * 2) % 256) as u8;
+            let b = if checker { 40u8 } else { ((y * 2) % 256) as u8 };
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+    }
 
     let mut objects: Vec<Vec<u8>> = Vec::new();
     // 1: Catalog
@@ -189,7 +208,7 @@ fn write_pdf_with_embedded_image(dest: &Path, text_line: &str) {
     objects.push(b"<< /Type /Pages /Kids [5 0 R] /Count 1 >>".to_vec());
     // 3: Font
     objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-    // 4: Image XObject (64x64 DeviceRGB raw)
+    // 4: Image XObject (128x128 DeviceRGB raw, non-decorative)
     let mut img_obj = format!(
         "<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",
         rgb.len()
@@ -200,7 +219,7 @@ fn write_pdf_with_embedded_image(dest: &Path, text_line: &str) {
     objects.push(img_obj);
     // 5: Page (added after content)
     let stream = format!(
-        "BT /F1 12 Tf 1 0 0 1 60 720 Tm ({text_line}) Tj ET\nq 64 0 0 64 60 560 cm /Im1 Do Q\n"
+        "BT /F1 12 Tf 1 0 0 1 60 720 Tm ({text_line}) Tj ET\nq {w} 0 0 {h} 60 560 cm /Im1 Do Q\n"
     );
     let content_obj = format!(
         "<< /Length {} >>\nstream\n{stream}\nendstream",
@@ -631,6 +650,8 @@ async fn t1_m1_05_1_direct_vision_when_main_has_vision_cap() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -641,7 +662,7 @@ async fn t1_m1_05_1_direct_vision_when_main_has_vision_cap() {
     let mut doctree = sample_doctree_with_images(&[img]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -741,6 +762,8 @@ async fn t1_m1_05_2_vision_role_bridge_when_main_lacks_vision() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -751,7 +774,7 @@ async fn t1_m1_05_2_vision_role_bridge_when_main_lacks_vision() {
     let mut doctree = sample_doctree_with_images(&[img]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -775,7 +798,7 @@ async fn t1_m1_05_3_ocr_only_fallback_when_no_vision_capable_model() {
     let mut doctree = sample_doctree_with_images(&[img]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -835,6 +858,8 @@ async fn t1_m1_05_4_enable_vision_false_makes_zero_http_calls() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -844,7 +869,7 @@ async fn t1_m1_05_4_enable_vision_false_makes_zero_http_calls() {
     let mut doctree = sample_doctree_with_images(&[img]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -904,6 +929,8 @@ async fn t2_m1_05_1_missing_api_key_falls_back_gracefully() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -913,7 +940,7 @@ async fn t2_m1_05_1_missing_api_key_falls_back_gracefully() {
     let mut doctree = sample_doctree_with_images(&[img]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -978,6 +1005,8 @@ async fn t2_m1_05_2_http_500_from_vision_endpoint_does_not_fail_import() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -987,7 +1016,7 @@ async fn t2_m1_05_2_http_500_from_vision_endpoint_does_not_fail_import() {
     let mut doctree = sample_doctree_with_images(&[img]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -1006,7 +1035,7 @@ async fn t2_m1_05_3_zero_images_makes_zero_vision_calls_and_no_false_warning() {
     let mut doctree = sample_doctree_with_images(&[]);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -1075,6 +1104,8 @@ async fn t2_m1_05_4_more_than_10_images_processed_cleanly() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();
@@ -1090,7 +1121,7 @@ async fn t2_m1_05_4_more_than_10_images_processed_cleanly() {
     let mut doctree = sample_doctree_with_images(&imgs);
 
     let res = enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -1182,6 +1213,8 @@ async fn t2_m1_05_5_dedup_reimport_skips_second_vision_call() {
                 output_lang: None,
                 theme: Theme::Light,
                 roles,
+                pandoc_path: None,
+                typst_path: None,
             },
         )
         .unwrap();

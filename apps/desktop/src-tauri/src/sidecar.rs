@@ -169,6 +169,29 @@ pub struct EmbedResponse {
     pub dim: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportAnkiCard {
+    pub front: String,
+    pub back: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deck: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportAnkiParams {
+    pub title: String,
+    pub cards: Vec<ExportAnkiCard>,
+    pub output_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportAnkiResponse {
+    pub path: String,
+    pub card_count: usize,
+}
+
 pub trait SidecarClient: Send + Sync {
     fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>>;
 
@@ -181,6 +204,8 @@ pub trait SidecarClient: Send + Sync {
     fn ocr(&self, params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>>;
 
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>>;
+
+    fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>>;
 
     fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async { Ok(()) })
@@ -260,6 +285,7 @@ fn map_rpc_error(method: &str, err: RpcError) -> AppError {
         "parse" => AppError::parse_failed(detail),
         "ocr" => AppError::ocr_failed(detail),
         "embed" => AppError::embed_failed(detail),
+        "export_anki" => AppError::export_failed(detail),
         _ => AppError::sidecar_unavailable(detail),
     }
 }
@@ -379,6 +405,7 @@ impl SidecarManager {
             tokio::pin!(timer);
 
             tokio::select! {
+                biased;
                 res = &mut rx => {
                     return match res {
                         Ok(inner) => inner,
@@ -697,6 +724,18 @@ impl SidecarClient for SidecarManager {
                 .map_err(|e| AppError::embed_failed(format!("Invalid sidecar embed response: {e}")))
         })
     }
+
+    fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
+        Box::pin(async move {
+            let val = serde_json::to_value(params)?;
+            let res = self
+                .call_with_options("export_anki", val, LONG_RPC_IDLE_TIMEOUT, None)
+                .await?;
+            serde_json::from_value(res).map_err(|e| {
+                AppError::export_failed(format!("Invalid sidecar export_anki response: {e}"))
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -721,9 +760,9 @@ for line in sys.stdin:
         continue
     # Emit string-encoded progress id and numeric progress id across idle boundary
     for i, raw_id in enumerate([str(rid), rid, str(rid)], start=1):
-        time.sleep(0.08)
+        time.sleep(0.15)
         print(json.dumps({"jsonrpc":"2.0","method":"progress","params":{"id":raw_id,"stage":"ocr","done":i,"total":3}}), flush=True)
-    time.sleep(0.08)
+    time.sleep(0.15)
     print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"doctree":{"title":"Test","kind":"pdf","lang":"en","page_count":3,"sections":[],"warnings":[]}}}), flush=True)
 "#;
         let script_owned = script.to_string();
@@ -736,12 +775,12 @@ for line in sys.stdin:
         assert_eq!(info.version, "0.1.0");
 
         let (ptx, mut prx) = mpsc::unbounded_channel();
-        // Total runtime ~320ms exceeds idle_timeout=160ms, so only progress reset keeps it alive
+        // Total runtime ~600ms exceeds idle_timeout=350ms, so only progress reset keeps it alive
         let val = mgr
             .call_with_options(
                 "parse",
                 serde_json::json!({"path": "a.pdf"}),
-                Duration::from_millis(160),
+                Duration::from_millis(350),
                 Some(ptx),
             )
             .await

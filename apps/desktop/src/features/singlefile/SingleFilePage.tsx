@@ -1,21 +1,48 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowRightLeft, ExternalLink, FileText, FolderUp, Trash2 } from "lucide-react";
-import { Link, useNavigate } from "react-router";
+import { AlertTriangle, ArrowRightLeft, ExternalLink, FileText, FolderUp, Sparkles, Trash2 } from "lucide-react";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
+import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
+import { GenerationPanel } from "@/components/GenerationPanel";
+import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
+import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
+import { PracticePanel } from "@/features/practice/PracticePanel";
+import { PreviewPanel } from "@/features/preview/PreviewPanel";
+import { ReviewPanel } from "@/features/review/ReviewPanel";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
-import { api, type Material } from "@/lib/ipc";
+import { api, type Material, type QuestionSource } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+
+const SINGLE_FILE_TABS = [
+  "files",
+  "preview",
+  "generate",
+  "knowledgePoints",
+  "artifacts",
+  "practice",
+  "mistakes",
+  "review",
+] as const;
+type SingleFileTab = (typeof SINGLE_FILE_TABS)[number];
 
 export function SingleFilePage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const errorText = useErrorText();
+
+  const rawTab = searchParams.get("tab") ?? "";
+  const activeTab: SingleFileTab = (SINGLE_FILE_TABS as readonly string[]).includes(rawTab)
+    ? (rawTab as SingleFileTab)
+    : "files";
+  const [selectedMaterialId, setSelectedMaterialId] = useState<string>("");
 
   const [promoting, setPromoting] = useState<Material | null>(null);
   const [promoteTitle, setPromoteTitle] = useState("");
@@ -96,160 +123,307 @@ export function SingleFilePage() {
 
   const materials = materialsQuery.data ?? [];
   const courses = coursesQuery.data ?? [];
+  const activeMaterial =
+    materials.find((m) => m.id === selectedMaterialId) ?? materials[0] ?? null;
 
   return (
     <div className="space-y-6">
       <PageHeader title={t("files.title")} description={t("files.desc")} />
 
-      <MaterialImportPanel courseId={null} />
+      <div
+        className="flex gap-1 overflow-x-auto border-b border-border"
+        data-testid="single-file-tabs"
+      >
+        {SINGLE_FILE_TABS.map((key) => (
+          <button
+            key={key}
+            type="button"
+            data-testid={`single-file-tab-${key}`}
+            onClick={() => setSearchParams({ tab: key }, { replace: true })}
+            className={cn(
+              "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
+              activeTab === key
+                ? "border-primary font-medium text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground",
+            )}
+          >
+            {key === "files" ? t("workspace.tabs.files") : t(`workspace.tabs.${key}`)}
+          </button>
+        ))}
+      </div>
 
-      {actionError && (
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
-          {actionError}
-        </div>
-      )}
+      {activeTab === "files" && (
+        <>
+          <MaterialImportPanel courseId={null} />
 
-      {promoting && (
-        <Card data-testid="promote-course-form">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <FolderUp className="size-4 text-primary" />
-              {t("files.promoteTitle")}
-            </CardTitle>
-            <CardDescription>{t("files.promoteDesc")}</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form onSubmit={handlePromoteSubmit} className="space-y-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="promote-title">{t("courses.courseTitle")}</Label>
-                <Input
-                  id="promote-title"
-                  value={promoteTitle}
-                  onChange={(e) => setPromoteTitle(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="promote-desc">{t("courses.courseDesc")}</Label>
-                <Textarea
-                  id="promote-desc"
-                  rows={2}
-                  value={promoteDesc}
-                  onChange={(e) => setPromoteDesc(e.target.value)}
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <Button type="submit" size="sm" disabled={promoteMutation.isPending || !promoteTitle.trim()}>
-                  {t("files.promoteConfirm")}
-                </Button>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setPromoting(null)}>
-                  {t("common.cancel")}
-                </Button>
-              </div>
-            </form>
-          </CardContent>
-        </Card>
-      )}
+          {actionError && (
+            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              {actionError}
+            </div>
+          )}
 
-      {materialsQuery.isLoading ? (
-        <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
-      ) : materialsQuery.error ? (
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-          {errorText(materialsQuery.error)}
-        </div>
-      ) : materials.length === 0 ? (
-        <EmptyState
-          icon={FileText}
-          title={t("files.empty")}
-          description={t("files.emptyDesc")}
-        />
-      ) : (
-        <div className="space-y-3">
-          {materials.map((m) => {
-            const targetCourseId = moveTargets[m.id] ?? courses[0]?.id ?? "";
-            return (
-              <Card key={m.id} data-testid={`standalone-file-${m.id}`}>
-                <CardHeader className="pb-3">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0 space-y-1">
-                      <CardTitle className="truncate text-base">{m.title}</CardTitle>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge className="uppercase">{m.kind}</Badge>
-                        <Badge className="bg-muted">{t(`import.status.${m.parseStatus}`)}</Badge>
-                        <Badge className="bg-muted">{t("common.pages", { count: m.pageCount })}</Badge>
-                        {m.visionSkippedReason && (
-                          <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
-                            <AlertTriangle className="mr-1 size-3" />
-                            {t("reader.visionSkippedBadge")}
-                          </Badge>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Link to={`/reader/${m.id}`} className={buttonVariants({ size: "sm" })}>
-                        <ExternalLink className="size-3.5" />
-                        {t("files.openReader")}
-                      </Link>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => openPromote(m)}
-                      >
-                        <FolderUp className="size-3.5" />
-                        {t("files.promote")}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        aria-label={t("common.delete")}
-                        onClick={() => {
-                          if (window.confirm(t("courses.deleteMaterialConfirm", { title: m.title }))) {
-                            deleteMutation.mutate(m.id);
-                          }
-                        }}
-                      >
-                        <Trash2 className="size-4 text-destructive" />
-                      </Button>
-                    </div>
+          {promoting && (
+            <Card data-testid="promote-course-form">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <FolderUp className="size-4 text-primary" />
+                  {t("files.promoteTitle")}
+                </CardTitle>
+                <CardDescription>{t("files.promoteDesc")}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form onSubmit={handlePromoteSubmit} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="promote-title">{t("courses.courseTitle")}</Label>
+                    <Input
+                      id="promote-title"
+                      value={promoteTitle}
+                      onChange={(e) => setPromoteTitle(e.target.value)}
+                      required
+                    />
                   </div>
-                </CardHeader>
-
-                {courses.length > 0 && (
-                  <CardContent className="flex flex-wrap items-center gap-2 pt-0">
-                    <Select
-                      value={targetCourseId}
-                      onChange={(e) =>
-                        setMoveTargets((prev) => ({ ...prev, [m.id]: e.target.value }))
-                      }
-                      aria-label={t("files.moveToCourse")}
-                      className="h-8 max-w-xs text-xs"
-                    >
-                      {courses.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.title}
-                        </option>
-                      ))}
-                    </Select>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={!targetCourseId || moveMutation.isPending}
-                      onClick={() =>
-                        moveMutation.mutate({ materialId: m.id, targetCourseId })
-                      }
-                    >
-                      <ArrowRightLeft className="size-3.5" />
-                      {t("files.moveAction")}
+                  <div className="space-y-1.5">
+                    <Label htmlFor="promote-desc">{t("courses.courseDesc")}</Label>
+                    <Textarea
+                      id="promote-desc"
+                      rows={2}
+                      value={promoteDesc}
+                      onChange={(e) => setPromoteDesc(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button type="submit" size="sm" disabled={promoteMutation.isPending || !promoteTitle.trim()}>
+                      {t("files.promoteConfirm")}
                     </Button>
-                  </CardContent>
-                )}
-              </Card>
-            );
-          })}
+                    <Button type="button" variant="ghost" size="sm" onClick={() => setPromoting(null)}>
+                      {t("common.cancel")}
+                    </Button>
+                  </div>
+                </form>
+              </CardContent>
+            </Card>
+          )}
+
+          {materialsQuery.isLoading ? (
+            <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
+          ) : materialsQuery.error ? (
+            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+              {errorText(materialsQuery.error)}
+            </div>
+          ) : materials.length === 0 ? (
+            <EmptyState
+              icon={FileText}
+              title={t("files.empty")}
+              description={t("files.emptyDesc")}
+            />
+          ) : (
+            <div className="space-y-3">
+              {materials.map((m) => {
+                const targetCourseId = moveTargets[m.id] ?? courses[0]?.id ?? "";
+                return (
+                  <Card key={m.id} data-testid={`standalone-file-${m.id}`}>
+                    <CardHeader className="pb-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <CardTitle className="truncate text-base">{m.title}</CardTitle>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge className="uppercase">{m.kind}</Badge>
+                            <Badge className="bg-muted">{t(`import.status.${m.parseStatus}`)}</Badge>
+                            <Badge className="bg-muted">{t("common.pages", { count: m.pageCount })}</Badge>
+                            {m.visionSkippedReason && (
+                              <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                                <AlertTriangle className="mr-1 size-3" />
+                                {t("reader.visionSkippedBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Link to={`/reader/${m.id}`} className={buttonVariants({ size: "sm" })}>
+                            <ExternalLink className="size-3.5" />
+                            {t("files.openReader")}
+                          </Link>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => {
+                              setSelectedMaterialId(m.id);
+                              setSearchParams({ tab: "generate" }, { replace: true });
+                            }}
+                          >
+                            <Sparkles className="size-3.5" />
+                            {t("workspace.tabs.generate")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => openPromote(m)}
+                          >
+                            <FolderUp className="size-3.5" />
+                            {t("files.promote")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            aria-label={t("common.delete")}
+                            onClick={() => {
+                              if (window.confirm(t("courses.deleteMaterialConfirm", { title: m.title }))) {
+                                deleteMutation.mutate(m.id);
+                              }
+                            }}
+                          >
+                            <Trash2 className="size-4 text-destructive" />
+                          </Button>
+                        </div>
+                      </div>
+                    </CardHeader>
+
+                    {courses.length > 0 && (
+                      <CardContent className="flex flex-wrap items-center gap-2 pt-0">
+                        <Select
+                          value={targetCourseId}
+                          onChange={(e) =>
+                            setMoveTargets((prev) => ({ ...prev, [m.id]: e.target.value }))
+                          }
+                          aria-label={t("files.moveToCourse")}
+                          className="h-8 max-w-xs text-xs"
+                        >
+                          {courses.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.title}
+                            </option>
+                          ))}
+                        </Select>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={!targetCourseId || moveMutation.isPending}
+                          onClick={() =>
+                            moveMutation.mutate({ materialId: m.id, targetCourseId })
+                          }
+                        >
+                          <ArrowRightLeft className="size-3.5" />
+                          {t("files.moveAction")}
+                        </Button>
+                      </CardContent>
+                    )}
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      {activeTab !== "files" && (
+        <div className="space-y-4">
+          {materials.length === 0 ? (
+            <EmptyState
+              icon={FileText}
+              title={t("files.empty")}
+              description={t("files.emptyDesc")}
+            />
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card p-3">
+                <Label htmlFor="standalone-material-select" className="shrink-0 text-xs">
+                  {t("files.selectMaterialForWorkspace")}
+                </Label>
+                <Select
+                  id="standalone-material-select"
+                  value={activeMaterial?.id ?? ""}
+                  onChange={(e) => setSelectedMaterialId(e.target.value)}
+                  className="max-w-sm"
+                >
+                  {materials.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.title}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
+              {activeMaterial && activeTab === "preview" && (
+                <PreviewPanel
+                  key={activeMaterial.id}
+                  scopeKind="material"
+                  scopeId={activeMaterial.id}
+                  materialId={activeMaterial.id}
+                  courseId={activeMaterial.courseId}
+                  materials={[activeMaterial]}
+                  onOpenPractice={(source) =>
+                    setSearchParams(
+                      source ? { tab: "practice", source } : { tab: "practice" },
+                      { replace: true },
+                    )
+                  }
+                />
+              )}
+              {activeMaterial && activeTab === "generate" && (
+                <GenerationPanel
+                  key={activeMaterial.id}
+                  scopeKind="material"
+                  scopeId={activeMaterial.id}
+                  materials={[activeMaterial]}
+                />
+              )}
+              {activeMaterial && activeTab === "knowledgePoints" && (
+                <KnowledgePointsPanel key={activeMaterial.id} materialId={activeMaterial.id} />
+              )}
+              {activeMaterial && activeTab === "artifacts" && (
+                <ArtifactsPanel key={activeMaterial.id} materialId={activeMaterial.id} />
+              )}
+              {activeMaterial && activeTab === "practice" && (
+                <PracticePanel
+                  key={activeMaterial.id}
+                  scopeKind="material"
+                  scopeId={activeMaterial.id}
+                  materialId={activeMaterial.id}
+                  courseId={activeMaterial.courseId}
+                  materials={[activeMaterial]}
+                  initialSource={(searchParams.get("source") as QuestionSource | null) ?? null}
+                  initialQuestionId={searchParams.get("questionId")}
+                  initialKpId={searchParams.get("kpId")}
+                />
+              )}
+              {activeMaterial && activeTab === "mistakes" && (
+                <MistakesPanel
+                  key={activeMaterial.id}
+                  scopeKind="material"
+                  scopeId={activeMaterial.id}
+                  materialId={activeMaterial.id}
+                  courseId={activeMaterial.courseId}
+                  materials={[activeMaterial]}
+                  onOpenPractice={(opts) => {
+                    const next: Record<string, string> = { tab: "practice" };
+                    if (opts?.source) next.source = opts.source;
+                    if (opts?.questionId) next.questionId = opts.questionId;
+                    setSearchParams(next, { replace: true });
+                  }}
+                />
+              )}
+              {activeMaterial && activeTab === "review" && (
+                <ReviewPanel
+                  key={activeMaterial.id}
+                  scopeKind="material"
+                  scopeId={activeMaterial.id}
+                  materialId={activeMaterial.id}
+                  courseId={activeMaterial.courseId}
+                  materials={[activeMaterial]}
+                  onOpenPractice={(opts) => {
+                    const next: Record<string, string> = { tab: "practice" };
+                    if (opts?.kpId) next.kpId = opts.kpId;
+                    setSearchParams(next, { replace: true });
+                  }}
+                />
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

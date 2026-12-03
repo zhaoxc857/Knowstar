@@ -49,7 +49,17 @@ def main() -> int:
         str(spec_file),
     ]
     result = subprocess.run(cmd, cwd=root, check=False)
-    return result.returncode
+    if result.returncode != 0:
+        return result.returncode
+
+    dist_dir = root / "dist" / "ks-sidecar"
+    tauri_sidecar_dir = root.parent / "apps" / "desktop" / "src-tauri" / "sidecar"
+    tauri_sidecar_dir.mkdir(parents=True, exist_ok=True)
+    staged_dir = tauri_sidecar_dir / "ks-sidecar"
+    _rmtree_with_retry(staged_dir)
+    if dist_dir.is_dir():
+        shutil.copytree(dist_dir, staged_dir)
+    return 0
 
 
 if __name__ == "__main__":

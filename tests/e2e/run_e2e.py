@@ -2,6 +2,7 @@
 
 Supports:
   --mode baseline|m1_sidecar|m1_rust|m1_frontend|full
+  --milestone comma-separated {m0,m1,m2a,m2b,m2c,m2d,m2,m3a,m3b,m3,all}
   --tier 1|2|3|4|all
   --dry-run
   --json-report <path>
@@ -21,7 +22,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 E2E_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = E2E_ROOT.parents[1]
@@ -30,11 +31,20 @@ SRC_TAURI_CARGO = DESKTOP_DIR / "src-tauri" / "Cargo.toml"
 SIDECAR_DIR = REPO_ROOT / "sidecar"
 RUST_E2E_CARGO = E2E_ROOT / "rust_e2e" / "Cargo.toml"
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 if str(E2E_ROOT) not in sys.path:
     sys.path.insert(0, str(E2E_ROOT))
 
 from fixtures.generate_fixtures import generate_all_fixtures
-from manifest import TESTS, validate_manifest
+from manifest import M2_TESTS, M3_TESTS, TESTS, VALID_MILESTONES, TestEntry, validate_manifest
+
+VALID_MILESTONE_TOKENS = VALID_MILESTONES | {"all"}
+M2_MILESTONES = {"m2a", "m2b", "m2c", "m2d", "m2"}
+M3_MILESTONES = {"m3a", "m3b", "m3"}
 
 
 @dataclass
@@ -125,9 +135,113 @@ def _vitest_tier_args(tier: str) -> List[str]:
     return []
 
 
-def _run_dry_run(mode: str, tier: str) -> List[StepResult]:
+def _vitest_m2_args(milestones: Set[str], tier: str) -> List[str]:
+    if "m2" in milestones or {"m2a", "m2c", "m2d"} <= milestones:
+        return _vitest_tier_args(tier)
+    has_a = "m2a" in milestones
+    has_c = "m2c" in milestones
+    has_d = "m2d" in milestones
+    if has_a and not has_c and not has_d:
+        feat_expr = "M2-02"
+    elif has_d and not has_a and not has_c:
+        feat_expr = "M2-15"
+    elif has_c and not has_a and not has_d:
+        feat_expr = "M2-[01][019]"
+    elif has_a and has_c and not has_d:
+        feat_expr = "M2-[01][0129]"
+    elif has_a and has_d and not has_c:
+        feat_expr = "M2-[01][25]"
+    elif has_c and has_d and not has_a:
+        feat_expr = "M2-[01][0159]"
+    else:
+        return _vitest_tier_args(tier)
+    if tier == "1":
+        return ["-t", f"T1-{feat_expr}"]
+    if tier == "2":
+        return ["-t", f"T2-{feat_expr}"]
+    return ["-t", feat_expr]
+
+
+def _resolve_scope(mode: Optional[str], milestone_arg: Optional[str]) -> Tuple[str, Set[str]]:
+    if milestone_arg is None:
+        eff_mode = mode or "baseline"
+        milestones = {"m0"} if eff_mode == "baseline" else {"m0", "m1"}
+        return eff_mode, milestones
+
+    raw_tokens = [tok.strip() for tok in milestone_arg.split(",")]
+    tokens = [tok for tok in raw_tokens if tok]
+    if not tokens or any(not tok for tok in raw_tokens):
+        raise ValueError(f"Invalid --milestone value: {milestone_arg!r}")
+
+    unknown = [tok for tok in tokens if tok not in VALID_MILESTONE_TOKENS]
+    if unknown:
+        raise ValueError(
+            f"Unknown --milestone token(s): {', '.join(unknown)}. "
+            f"Allowed: {', '.join(sorted(VALID_MILESTONE_TOKENS))}"
+        )
+
+    milestones: Set[str] = set()
+    for tok in tokens:
+        if tok == "all":
+            milestones.update(VALID_MILESTONES)
+        elif tok == "m2":
+            milestones.update(M2_MILESTONES)
+        elif tok == "m3":
+            milestones.update(M3_MILESTONES)
+        else:
+            milestones.add(tok)
+
+    eff_mode = mode or "full"
+    return eff_mode, milestones
+
+
+def _entry_matches_scope(entry: TestEntry, eff_mode: str, milestones: Set[str], tier: str) -> bool:
+    if tier != "all" and str(entry.tier) != tier:
+        return False
+    if entry.milestone not in milestones:
+        return False
+    if entry.milestone == "m1" and eff_mode in ("m1_sidecar", "m1_rust", "m1_frontend"):
+        return entry.mode == eff_mode
+    return True
+
+
+def _contracts_marker_expr(eff_mode: str, milestones: Set[str]) -> Optional[str]:
+    terms: List[str] = []
+    if "m0" in milestones:
+        terms.extend(["baseline", "m0"])
+    if "m1" in milestones:
+        if eff_mode in ("m1_sidecar", "m1_rust", "m1_frontend"):
+            terms.append(eff_mode)
+        else:
+            terms.extend(["m1_sidecar", "m1_rust", "m1_frontend", "full", "m1"])
+    for m in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b"):
+        if m in milestones:
+            terms.append(m)
+    if not terms:
+        return None
+    deduped = list(dict.fromkeys(terms))
+    return f"contracts and ({' or '.join(deduped)}) and tier1"
+
+
+def _rust_test_exists(filename: str) -> bool:
+    return (E2E_ROOT / "rust_e2e" / "tests" / filename).is_file()
+
+
+def _validation_milestones(milestones: Set[str]) -> Set[str]:
+    selected: Set[str] = set()
+    for m in milestones:
+        if m in ("m0", "m1"):
+            selected.add(m)
+        elif m in M2_MILESTONES and M2_TESTS:
+            selected.add(m)
+        elif m in M3_MILESTONES and M3_TESTS:
+            selected.add(m)
+    return selected
+
+
+def _run_dry_run(mode: str, milestones: Set[str], tier: str) -> List[StepResult]:
     results: List[StepResult] = []
-    ok, errs, stats = validate_manifest(E2E_ROOT)
+    ok, errs, stats = validate_manifest(E2E_ROOT, milestones=_validation_milestones(milestones))
     print(f"\n==> [manifest] stats={stats}")
     if not ok:
         for e in errs:
@@ -180,8 +294,8 @@ def _run_dry_run(mode: str, tier: str) -> List[StepResult]:
         )
     )
 
-    # Cargo check M1 rust_e2e tests & driver when mode includes M1 Rust
-    if mode in ("m1_rust", "full"):
+    # Cargo check M1 rust_e2e tests & driver when mode/milestone includes M1 Rust
+    if "m1" in milestones and mode in ("m1_rust", "full"):
         results.append(
             _run_step(
                 "rust_e2e_m1_cargo_check",
@@ -189,17 +303,61 @@ def _run_dry_run(mode: str, tier: str) -> List[StepResult]:
             )
         )
 
-    # Print Tier 1-4 selection summary without masking unimplemented M1 tests as passes
-    selected = [
-        t
-        for t in TESTS
-        if (tier == "all" or str(t.tier) == tier)
-        and (mode == "full" or t.mode == mode or (mode == "baseline" and t.mode == "baseline") or (mode != "baseline" and t.mode in ("baseline", mode)))
+    m2_cargo_checks = [
+        ("m2a", "m2_a", "m2_gateway_e2e.rs"),
+        ("m2b", "m2_b", "m2_tasks_skills_e2e.rs"),
+        ("m2d", "m2_d", "m2_export_e2e.rs"),
     ]
-    pending_m1 = [t.test_id for t in selected if t.mode != "baseline"]
+    for ms, feat, target_rs in m2_cargo_checks:
+        if ms in milestones and _rust_test_exists(target_rs):
+            results.append(
+                _run_step(
+                    f"rust_e2e_{ms}_cargo_check",
+                    ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--tests", "--bins"],
+                )
+            )
+    if "m2c" in milestones and "m2b" not in milestones and _rust_test_exists("m2_tasks_skills_e2e.rs"):
+        results.append(
+            _run_step(
+                "rust_e2e_m2c_cargo_check",
+                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m2_b", "--tests", "--bins"],
+            )
+        )
+    if (milestones & {"m2d", "m2"}) and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
+        results.append(
+            _run_step(
+                "rust_e2e_m2_cross_cargo_check",
+                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m2", "--tests", "--bins"],
+            )
+        )
+
+    m3_cargo_checks = [
+        ("m3a", "m3_a", "m3_preview_practice_e2e.rs"),
+        ("m3b", "m3_b", "m3_review_export_e2e.rs"),
+    ]
+    for ms, feat, target_rs in m3_cargo_checks:
+        if ms in milestones and _rust_test_exists(target_rs):
+            results.append(
+                _run_step(
+                    f"rust_e2e_{ms}_cargo_check",
+                    ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--tests", "--bins"],
+                )
+            )
+    if (milestones & M3_MILESTONES) and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
+        results.append(
+            _run_step(
+                "rust_e2e_m3_cross_cargo_check",
+                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m3", "--tests", "--bins"],
+            )
+        )
+
+    # Print Tier 1-4 selection summary without masking unimplemented tests as passes
+    selected = [t for t in TESTS if _entry_matches_scope(t, mode, milestones, tier)]
+    pending_non_m0 = [t.test_id for t in selected if t.mode != "baseline"]
     print(
-        f"\n[DRY-RUN] mode={mode}, tier={tier}: selected={len(selected)}/{len(TESTS)} cases "
-        f"(baseline={len(selected) - len(pending_m1)}, m1_gated={len(pending_m1)})"
+        f"\n[DRY-RUN] mode={mode}, milestones={','.join(sorted(milestones))}, tier={tier}: "
+        f"selected={len(selected)}/{len(TESTS)} cases "
+        f"(baseline={len(selected) - len(pending_non_m0)}, gated={len(pending_non_m0)})"
     )
     return results
 
@@ -209,8 +367,13 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         choices=["baseline", "m1_sidecar", "m1_rust", "m1_frontend", "full"],
-        default="baseline",
-        help="Execution gate mode",
+        default=None,
+        help="Execution gate mode (defaults to baseline when --milestone is omitted, else full)",
+    )
+    parser.add_argument(
+        "--milestone",
+        default=None,
+        help="Comma-separated milestones from {m0,m1,m2a,m2b,m2c,m2d,m2,m3a,m3b,m3,all}",
     )
     parser.add_argument(
         "--tier",
@@ -223,15 +386,21 @@ def main() -> int:
     parser.add_argument("--include-build", action="store_true", help="Include PyInstaller sidecar bundle smoke test")
     args = parser.parse_args()
 
+    try:
+        eff_mode, milestones = _resolve_scope(args.mode, args.milestone)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     # Always validate manifest invariants before running
-    ok, errs, stats = validate_manifest(E2E_ROOT)
+    ok, errs, stats = validate_manifest(E2E_ROOT, milestones=_validation_milestones(milestones))
     if not ok:
         print("Manifest validation failed:", file=sys.stderr)
         for e in errs:
             print(f"  - {e}", file=sys.stderr)
         return 1
 
-    if args.mode == "baseline" and args.tier in ("3", "4"):
+    if eff_mode == "baseline" and milestones == {"m0"} and args.tier in ("3", "4"):
         print(
             f"ERROR: --mode baseline only defines Tier 1 and Tier 2 tests (got --tier {args.tier}).",
             file=sys.stderr,
@@ -239,19 +408,24 @@ def main() -> int:
         return 2
 
     has_integ = any(
-        t.mode == args.mode
+        t.mode == eff_mode
         and ((args.tier == "all" and t.tier in (3, 4)) or str(t.tier) == args.tier)
         for t in TESTS
     )
-    if args.mode in ("m1_sidecar", "m1_rust", "m1_frontend") and args.tier in ("3", "4") and not has_integ:
+    if (
+        eff_mode in ("m1_sidecar", "m1_rust", "m1_frontend")
+        and milestones <= {"m0", "m1"}
+        and args.tier in ("3", "4")
+        and not has_integ
+    ):
         print(
-            f"ERROR: Mode {args.mode} has no standalone Tier {args.tier} integration tests (use --mode full).",
+            f"ERROR: Mode {eff_mode} has no standalone Tier {args.tier} integration tests (use --mode full).",
             file=sys.stderr,
         )
         return 2
 
     if args.dry_run:
-        results = _run_dry_run(args.mode, args.tier)
+        results = _run_dry_run(eff_mode, milestones, args.tier)
     else:
         results = []
         t12_expr = _tier12_marker(args.tier)
@@ -262,15 +436,19 @@ def main() -> int:
             fx = generate_all_fixtures(Path(tmp))
             assert len(fx) >= 20
 
-        # 1. Baseline checks (Tier 1 & Tier 2 across all modes)
-        if args.tier in ("1", "2", "all"):
-            if args.tier in ("1", "all"):
+        # 0. Contracts (Tier 1)
+        if args.tier in ("1", "all"):
+            contracts_expr = _contracts_marker_expr(eff_mode, milestones)
+            if contracts_expr:
                 results.append(
                     _run_step(
-                        "contracts_baseline",
-                        _pytest_cmd([str(E2E_ROOT / "contracts")], "baseline and tier1"),
+                        "contracts",
+                        _pytest_cmd([str(E2E_ROOT / "contracts")], contracts_expr),
                     )
                 )
+
+        # 1. Baseline M0 checks (Tier 1 & Tier 2)
+        if "m0" in milestones and args.tier in ("1", "2", "all"):
             results.append(_run_step("desktop_typecheck", ["pnpm", "--filter", "@knowstar/desktop", "typecheck"]))
             results.append(_run_step("desktop_lint", ["pnpm", "--filter", "@knowstar/desktop", "lint"]))
             results.append(_run_step("desktop_unit_test", ["pnpm", "--filter", "@knowstar/desktop", "test"]))
@@ -298,94 +476,166 @@ def main() -> int:
             results.append(
                 _run_step(
                     "sidecar_e2e_baseline",
-                    _pytest_cmd([str(E2E_ROOT / "sidecar_e2e")], f"baseline and {t12_expr}", include_build=args.include_build),
+                    _pytest_cmd([str(E2E_ROOT / "sidecar_e2e")], f"(baseline or m0) and {t12_expr}", include_build=args.include_build),
                 )
             )
 
-        # 2. M1 Sidecar checks
-        if args.mode in ("m1_sidecar", "full") and args.tier in ("1", "2", "all"):
-            if args.tier in ("1", "all"):
+        # 2. M1 Sidecar / Rust / Frontend checks
+        if "m1" in milestones and args.tier in ("1", "2", "all"):
+            if eff_mode in ("m1_sidecar", "full"):
                 results.append(
                     _run_step(
-                        "contracts_m1_sidecar",
-                        _pytest_cmd([str(E2E_ROOT / "contracts")], "m1_sidecar and tier1"),
+                        "sidecar_e2e_m1",
+                        _pytest_cmd([str(E2E_ROOT / "sidecar_e2e")], f"(m1_sidecar or (m1 and sidecar)) and {t12_expr}"),
                     )
                 )
-            results.append(
-                _run_step(
-                    "sidecar_e2e_m1",
-                    _pytest_cmd([str(E2E_ROOT / "sidecar_e2e")], f"m1_sidecar and {t12_expr}"),
-                )
-            )
-
-        # 3. M1 Rust checks
-        if args.mode in ("m1_rust", "full") and args.tier in ("1", "2", "all"):
-            if args.tier in ("1", "all"):
+            if eff_mode in ("m1_rust", "full"):
+                rust_m1_cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m1", "--test", "m1_e2e"]
+                if args.tier == "1":
+                    rust_m1_cmd.append("t1_m1_")
+                elif args.tier == "2":
+                    rust_m1_cmd.append("t2_m1_")
+                results.append(_run_step("rust_e2e_m1", rust_m1_cmd, extra_env={"RUST_TEST_THREADS": "2"}))
+            if eff_mode in ("m1_frontend", "full"):
                 results.append(
                     _run_step(
-                        "contracts_m1_rust",
-                        _pytest_cmd([str(E2E_ROOT / "contracts")], "m1_rust and tier1"),
+                        "frontend_e2e_m1",
+                        [
+                            "pnpm",
+                            "--dir",
+                            str(DESKTOP_DIR),
+                            "exec",
+                            "vitest",
+                            "run",
+                            "--config",
+                            "../../tests/e2e/vitest.m1.config.ts",
+                            *vitest_filter,
+                        ],
+                        extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
                     )
                 )
-            rust_m1_cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m1", "--test", "m1_e2e"]
-            if args.tier == "1":
-                rust_m1_cmd.append("t1_m1_")
-            elif args.tier == "2":
-                rust_m1_cmd.append("t2_m1_")
-            results.append(_run_step("rust_e2e_m1", rust_m1_cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
-        # 4. M1 Frontend checks
-        if args.mode in ("m1_frontend", "full") and args.tier in ("1", "2", "all"):
-            if args.tier in ("1", "all"):
+        # 3. M2 & M3 Tier 1/2 checks (Rust, Sidecar, Vitest; guarded for incremental E2E-2/E2E-3 rollout)
+        if args.tier in ("1", "2", "all"):
+            if "m3b" in milestones:
                 results.append(
                     _run_step(
-                        "contracts_m1_frontend",
-                        _pytest_cmd([str(E2E_ROOT / "contracts")], "m1_frontend and tier1"),
+                        "sidecar_e2e_m3b",
+                        _pytest_cmd([str(E2E_ROOT / "sidecar_e2e")], f"m3b and sidecar and {t12_expr}"),
                     )
                 )
-            results.append(
-                _run_step(
-                    "frontend_e2e_m1",
-                    [
-                        "pnpm",
-                        "--dir",
-                        str(DESKTOP_DIR),
-                        "exec",
-                        "vitest",
-                        "run",
-                        "--config",
-                        "../../tests/e2e/vitest.m1.config.ts",
-                        *vitest_filter,
-                    ],
-                    extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
-                )
-            )
 
-        # 5. Tier 3 & Tier 4 Cross-Layer Integration checks
-        if args.mode == "full" and args.tier in ("3", "4", "all"):
+            rust_targets = [
+                ("m2a", "m2_a", "m2_gateway_e2e"),
+                ("m2b", "m2_b", "m2_tasks_skills_e2e"),
+                ("m2d", "m2_d", "m2_export_e2e"),
+                ("m3a", "m3_a", "m3_preview_practice_e2e"),
+                ("m3b", "m3_b", "m3_review_export_e2e"),
+            ]
+            for ms, feat, target in rust_targets:
+                if ms in milestones and _rust_test_exists(f"{target}.rs"):
+                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--test", target]
+                    if args.tier == "1":
+                        cmd.append("t1_")
+                    elif args.tier == "2":
+                        cmd.append("t2_")
+                    results.append(_run_step(f"rust_e2e_{ms}", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
+
+            if (milestones & {"m2a", "m2c", "m2d", "m2"}) and (E2E_ROOT / "vitest.m2.config.ts").is_file() and (E2E_ROOT / "frontend" / "m2_views.test.tsx").is_file():
+                m2_vitest_args = _vitest_m2_args(milestones, args.tier)
+                results.append(
+                    _run_step(
+                        "frontend_e2e_m2",
+                        [
+                            "pnpm",
+                            "--dir",
+                            str(DESKTOP_DIR),
+                            "exec",
+                            "vitest",
+                            "run",
+                            "--config",
+                            "../../tests/e2e/vitest.m2.config.ts",
+                            *m2_vitest_args,
+                        ],
+                        extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
+                    )
+                )
+            if (milestones & M3_MILESTONES) and (E2E_ROOT / "vitest.m3.config.ts").is_file() and (E2E_ROOT / "frontend" / "m3_views.test.tsx").is_file():
+                results.append(
+                    _run_step(
+                        "frontend_e2e_m3",
+                        [
+                            "pnpm",
+                            "--dir",
+                            str(DESKTOP_DIR),
+                            "exec",
+                            "vitest",
+                            "run",
+                            "--config",
+                            "../../tests/e2e/vitest.m3.config.ts",
+                            *vitest_filter,
+                        ],
+                        extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
+                    )
+                )
+
+        # 4. Tier 3 & Tier 4 Cross-Layer Integration checks
+        if args.tier in ("3", "4", "all"):
             integ_expr = _integ_tier_marker(args.tier)
-            results.append(
-                _run_step(
-                    "integration_tier3_tier4",
-                    _pytest_cmd([str(E2E_ROOT / "integration")], integ_expr),
-                )
-            )
-        elif args.mode in ("m1_sidecar", "m1_rust", "m1_frontend") and args.tier in ("3", "4", "all") and has_integ:
-            integ_expr = _integ_tier_marker(args.tier)
-            results.append(
-                _run_step(
-                    f"integration_{args.mode}_tier{args.tier}",
-                    _pytest_cmd([str(E2E_ROOT / "integration")], f"{args.mode} and not full and {integ_expr}"),
-                )
-            )
+            if "m1" in milestones:
+                if eff_mode == "full":
+                    results.append(
+                        _run_step(
+                            "integration_tier3_tier4",
+                            _pytest_cmd([str(E2E_ROOT / "integration" / "test_cross_layer_workflows.py")], integ_expr),
+                        )
+                    )
+                elif eff_mode in ("m1_sidecar", "m1_rust", "m1_frontend") and has_integ:
+                    results.append(
+                        _run_step(
+                            f"integration_{eff_mode}_tier{args.tier}",
+                            _pytest_cmd(
+                                [str(E2E_ROOT / "integration" / "test_cross_layer_workflows.py")],
+                                f"{eff_mode} and not full and {integ_expr}",
+                            ),
+                        )
+                    )
+
+            m2_sel = sorted(milestones & M2_MILESTONES)
+            if m2_sel:
+                m2_integ = E2E_ROOT / "integration" / "test_m2_workflows.py"
+                if m2_integ.is_file():
+                    results.append(
+                        _run_step(
+                            "integration_m2_tier3_tier4",
+                            _pytest_cmd([str(m2_integ)], f"({' or '.join(m2_sel)}) and {integ_expr}"),
+                        )
+                    )
+                if "m2" in milestones and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
+                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m2", "--test", "cross_layer_m2_m3_e2e", "_m2_"]
+                    results.append(_run_step("rust_e2e_m2_cross", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
+
+            m3_sel = sorted(milestones & M3_MILESTONES)
+            if m3_sel:
+                m3_integ = E2E_ROOT / "integration" / "test_m3_workflows.py"
+                if m3_integ.is_file():
+                    results.append(
+                        _run_step(
+                            "integration_m3_tier3_tier4",
+                            _pytest_cmd([str(m3_integ)], f"({' or '.join(m3_sel)}) and {integ_expr}"),
+                        )
+                    )
+                if "m3" in milestones and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
+                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m3", "--test", "cross_layer_m2_m3_e2e", "_m3_"]
+                    results.append(_run_step("rust_e2e_m3_cross", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
     if not results:
-        print("ERROR: Zero test steps executed for the requested mode/tier.", file=sys.stderr)
+        print("ERROR: Zero test steps executed for the requested mode/milestone/tier.", file=sys.stderr)
         return 1
 
     failed = [r for r in results if r.returncode != 0]
     print("\n" + "=" * 72)
-    print(f"KnowStar E2E Summary (mode={args.mode}, tier={args.tier}, dry_run={args.dry_run})")
+    print(f"KnowStar E2E Summary (mode={eff_mode}, milestones={','.join(sorted(milestones))}, tier={args.tier}, dry_run={args.dry_run})")
     print(f"Manifest Coverage: {stats}")
     for r in results:
         print(f"  [{r.status.upper():6s}] {r.name} ({r.duration_sec}s)")
@@ -394,7 +644,8 @@ def main() -> int:
     if args.json_report:
         args.json_report.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "mode": args.mode,
+            "mode": eff_mode,
+            "milestones": sorted(milestones),
             "tier": args.tier,
             "dry_run": args.dry_run,
             "manifest": stats,

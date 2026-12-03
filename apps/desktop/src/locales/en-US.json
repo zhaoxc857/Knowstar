@@ -37,7 +37,7 @@
     "welcome": "Welcome to KnowStar",
     "subtitle": "Import slides or e-books and let AI build complete study materials, from preview to review.",
     "setupTitle": "Step 1: configure a model",
-    "setupDesc": "DeepSeek is the default; any OpenAI-compatible endpoint also works. API keys are stored only in your OS keychain.",
+    "setupDesc": "Supports DeepSeek, Anthropic, Gemini, and any OpenAI-compatible endpoint. API keys are stored only in your OS keychain.",
     "setupAction": "Configure",
     "setupDone": "Main model ready: {{model}}",
     "tryPlayground": "Try it out",
@@ -53,6 +53,15 @@
       "practice": { "title": "Practice", "desc": "Tiered exercises, in-app answering and auto-grading" },
       "mistakes": { "title": "Mistakes", "desc": "Error analysis, variant questions and photo capture" },
       "review": { "title": "Review", "desc": "Knowledge graph, FSRS spaced repetition and cram sheets" }
+    },
+    "todayTasks": {
+      "title": "Today's Tasks",
+      "desc": "Daily study checklist scheduled from your active study plans.",
+      "empty": "No daily tasks scheduled for today yet.",
+      "emptyAction": "Open study plans",
+      "progress": "{{done}} / {{total}} done",
+      "openStage": "Open stage",
+      "managePlans": "Manage plans"
     }
   },
   "courses": {
@@ -91,7 +100,8 @@
     "moveToCourse": "Move to course",
     "movePlaceholder": "Select course…",
     "moveAction": "Move",
-    "openReader": "Open in reader"
+    "openReader": "Open in reader",
+    "selectMaterialForWorkspace": "Active material"
   },
   "plans": {
     "title": "Study plans",
@@ -117,7 +127,18 @@
     "notFound": "Study plan not found",
     "deadlineLabel": "Deadline: {{date}}",
     "courseLabel": "Course: {{title}}",
-    "standaloneGroup": "Standalone files"
+    "standaloneGroup": "Standalone files",
+    "schedule": {
+      "title": "Daily study schedule",
+      "desc": "Distribute preview, learn, practice, mistakes, and review tasks across days up to your deadline.",
+      "generate": "Generate / Regenerate Schedule",
+      "regenerating": "Generating…",
+      "empty": "No schedule generated yet",
+      "emptyDesc": "Click Generate Schedule above to build a daily learning roadmap weighted by mastery.",
+      "noDeadlineHint": "No deadline set — defaulting to a 7-day rolling schedule.",
+      "todayBadge": "Today",
+      "taskCount": "{{count}} tasks"
+    }
   },
   "import": {
     "title": "Import material",
@@ -220,7 +241,9 @@
       "ocr_skipped_generic": "OCR skipped for one or more pages"
     },
     "notFound": "Material not found",
-    "activeCitation": "Jumped to citation (p. {{start}}–{{end}}): {{title}}"
+    "activeCitation": "Jumped to citation (p. {{start}}–{{end}}): {{title}}",
+    "citationMissing": "The referenced citation source is unavailable or has been deleted.",
+    "citationHighlight": "Cited passage"
   },
   "quota": {
     "title": "Model quota",
@@ -229,10 +252,12 @@
     "granted": "Granted",
     "unavailable": "Balance unavailable",
     "configureDeepseek": "Configure DeepSeek for balance",
+    "balanceDeepseekOnly": "Balance check is only supported for DeepSeek",
     "fetchError": "Failed to fetch balance; click refresh",
     "todayTokens": "Today",
     "todayCost": "Today's cost",
     "costTooltip": "Estimated from DeepSeek official peak/off-peak rates; total ≈ ¥{{total}}",
+    "costDeepseekOnlyTooltip": "Cost estimation applies to DeepSeek models; token usage is tracked for all providers",
     "totalTokens": "Total",
     "requests": "{{count}} calls",
     "refresh": "Refresh quota"
@@ -257,16 +282,28 @@
       "outputLang": "Generated content language",
       "outputLangFollowUi": "Same as interface",
       "theme": "Theme",
-      "themes": { "light": "Light", "dark": "Dark", "system": "System" }
+      "themes": { "light": "Light", "dark": "Dark", "system": "System" },
+      "exportToolsTitle": "Export toolchain paths (optional)",
+      "exportToolsDesc": "Leave blank to auto-detect from bundled resources and PATH; set only for custom installations.",
+      "pandocPath": "Pandoc executable path",
+      "typstPath": "Typst executable path",
+      "autoDetectPlaceholder": "Auto-detect",
+      "browseBinary": "Browse",
+      "clearBinary": "Clear"
     },
     "models": {
       "providers": "Model providers",
       "addProvider": "Add provider",
       "editProvider": "Edit provider",
-      "noProviders": "No providers yet. Start by adding DeepSeek.",
+      "noProviders": "No providers yet. Add DeepSeek, Anthropic, Gemini, or an OpenAI-compatible provider.",
       "name": "Name",
       "kind": "Type",
-      "kinds": { "deepseek": "DeepSeek", "openai_compatible": "OpenAI-compatible" },
+      "kinds": {
+        "deepseek": "DeepSeek",
+        "anthropic": "Anthropic",
+        "gemini": "Gemini",
+        "openai_compatible": "OpenAI-compatible"
+      },
       "baseUrl": "Base URL",
       "apiKey": "API key",
       "apiKeySet": "Saved (leave empty to keep)",
@@ -302,6 +339,8 @@
     "role_not_configured": "No model is assigned to this role",
     "auth": "Authentication failed. Check your API key",
     "http": "The provider returned an error",
+    "rate_limited": "Rate limit exceeded; please retry shortly",
+    "json_invalid": "Model returned invalid JSON",
     "network": "Network connection failed",
     "sidecar_unavailable": "Parsing engine unavailable",
     "db": "Database error",
@@ -317,6 +356,528 @@
     "course_not_found": "Course not found",
     "material_not_found": "Material not found",
     "plan_not_found": "Study plan not found",
+    "task_interrupted": "Task was interrupted when the app closed and can be resumed",
+    "task_not_found": "Task not found",
+    "task_invalid_state": "Operation is not allowed in the current task state",
+    "skill_not_found": "Skill not found",
+    "skill_invalid": "Invalid skill definition or template",
+    "artifact_not_found": "Study artifact not found",
+    "export_tool_missing": "Required export tool is missing; install or configure Pandoc / Typst",
+    "export_failed": "Export failed",
+    "question_not_found": "Question not found",
+    "attempt_not_found": "Attempt not found",
+    "mistake_not_found": "Mistake entry not found",
+    "review_card_not_found": "Review card not found",
+    "plan_task_not_found": "Daily plan task not found",
     "unknown": "Unknown error"
+  },
+  "doc": {
+    "callout": {
+      "note": "Note",
+      "tip": "Tip",
+      "important": "Important",
+      "warning": "Warning",
+      "caution": "Caution"
+    },
+    "mermaid": {
+      "rendering": "Rendering diagram…",
+      "error": "Failed to render Mermaid diagram; showing raw source",
+      "sourceLabel": "Diagram source",
+      "showSource": "Show source",
+      "hideSource": "Hide source"
+    },
+    "citation": {
+      "jumpToSource": "Click to jump to source page",
+      "page": "p. {{page}}",
+      "pageRange": "p. {{start}}–{{end}}",
+      "missing": "Citation source is unavailable or deleted",
+      "loading": "Resolving citation…"
+    },
+    "question": {
+      "badge": "Question preview",
+      "showAnswer": "Show answer & explanation",
+      "hideAnswer": "Hide answer & explanation",
+      "answer": "Answer",
+      "explanation": "Explanation",
+      "invalidNotice": "Invalid question block format; showing raw content"
+    }
+  },
+  "workspace": {
+    "tabs": {
+      "materials": "Materials",
+      "files": "Files",
+      "preview": "Preview",
+      "generate": "Generate",
+      "knowledgePoints": "Knowledge points",
+      "artifacts": "Artifacts",
+      "practice": "Practice",
+      "mistakes": "Mistakes",
+      "review": "Review",
+      "schedule": "Schedule"
+    }
+  },
+  "generate": {
+    "title": "Generate study materials",
+    "desc": "Run AI skills on indexed materials to produce lecture notes or extract structured knowledge points.",
+    "noReadyMaterials": "No ready materials in this scope yet. Import a file and wait until indexing completes.",
+    "skillLabel": "Skill",
+    "noSkills": "No compatible skills available.",
+    "detailLabel": "Detail level",
+    "detailTiers": {
+      "brief": "Brief",
+      "standard": "Standard",
+      "deep": "Deep"
+    },
+    "outLangLabel": "Output language",
+    "outLangFollowUi": "Follow interface language",
+    "chaptersLabel": "Chapter scope",
+    "allChapters": "All chapters",
+    "customChapters": "Select chapters",
+    "chapterSearchPlaceholder": "Filter chapters by title…",
+    "selectAll": "Select all",
+    "deselectAll": "Clear all",
+    "noOutlineHint": "No outline sections available; the entire material will be processed.",
+    "noMatchingChapters": "No matching chapters.",
+    "selectAtLeastOneChapter": "Select at least one chapter or switch to \"All chapters\".",
+    "customTitleLabel": "Custom title (optional)",
+    "customTitlePlaceholder": "Leave blank to auto-generate",
+    "customPromptLabel": "Custom instructions (optional)",
+    "customPromptPlaceholder": "e.g. Emphasize eigenvalue proofs and common exam pitfalls…",
+    "costPreviewTitle": "Estimated tokens & cost",
+    "costUnavailable": "Select ready materials and chapters to estimate cost.",
+    "estimatingCost": "Estimating cost…",
+    "estimateTokens": "~{{prompt}} prompt / {{completion}} completion tokens",
+    "estimateSteps": "{{count}} steps",
+    "estimateCostCny": "Est. ¥{{cost}}",
+    "costNonDeepseek": "Token estimate only for non-DeepSeek models",
+    "startAction": "Start generation",
+    "starting": "Starting task…"
+  },
+  "tasks": {
+    "sidebarButton": "Tasks",
+    "drawerTitle": "Background tasks",
+    "empty": "No generation tasks yet.",
+    "selectPrompt": "Select a task on the left to inspect step progress.",
+    "stepProgress": "{{done}} / {{total}} steps",
+    "tokensUsage": "{{prompt}} prompt / {{completion}} completion tokens",
+    "stepTokens": "{{prompt}} in / {{completion}} out tokens",
+    "stepElapsed": "Waiting for model · {{seconds}}s elapsed",
+    "costCny": "Cost ¥{{cost}}",
+    "stepsTitle": "Steps",
+    "noSteps": "No steps recorded.",
+    "status": {
+      "queued": "Queued",
+      "running": "Running",
+      "paused": "Paused",
+      "completed": "Completed",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    },
+    "stepStatus": {
+      "pending": "Pending",
+      "running": "Running",
+      "completed": "Completed",
+      "failed": "Failed",
+      "skipped": "Skipped",
+      "paused": "Paused"
+    },
+    "actions": {
+      "cancel": "Cancel",
+      "resume": "Resume",
+      "retryFailed": "Retry failed",
+      "openArtifact": "Open artifact"
+    }
+  },
+  "kp": {
+    "searchPlaceholder": "Filter knowledge points by title, summary, or tag…",
+    "totalCount": "{{count}} knowledge points",
+    "empty": "No knowledge points yet",
+    "emptyDesc": "Run the Knowledge Point Extraction skill in the Generate tab to extract structured concepts.",
+    "difficulty": "Difficulty {{value}}/5",
+    "importance": "Importance {{value}}/5",
+    "prereqs": "Prerequisites",
+    "showSources": "View source evidence ({{count}})",
+    "openFirstSource": "Jump to first source",
+    "sourcesMissing": "Source passages are no longer available."
+  },
+  "artifacts": {
+    "empty": "No artifacts yet",
+    "emptyDesc": "Generate lecture notes in the Generate tab to view and read them here.",
+    "view": "Open document",
+    "deleteConfirm": "Delete artifact \"{{title}}\"?",
+    "notFound": "Study artifact not found",
+    "citationCount": "{{count}} citations"
+  },
+  "export": {
+    "action": "Export",
+    "title": "Export study artifact",
+    "selectedCount": "{{count}} artifacts selected (merged export)",
+    "bundleDefaultName": "KnowStar-Study-Notes",
+    "selectArtifact": "Select {{title}} for export",
+    "selectAll": "Select all",
+    "deselectAll": "Clear selection",
+    "exportSelected": "Export selected ({{count}})",
+    "formatLabel": "Export format",
+    "formats": {
+      "markdown": "Markdown (.md)",
+      "markdown_zip": "Markdown Bundle (.zip)",
+      "docx": "Word Document (.docx)",
+      "pdf": "PDF Document (.pdf)"
+    },
+    "formatDesc": {
+      "markdown": "Clean Markdown with readable page citations and reference table",
+      "markdown_zip": "ZIP archive with Markdown and bundled images",
+      "docx": "Native Word OMML equations and styled callouts via Pandoc",
+      "pdf": "Typeset PDF with CJK & math support via Pandoc + Typst"
+    },
+    "filters": {
+      "markdown": "Markdown file",
+      "markdownZip": "Markdown ZIP archive",
+      "docx": "Word document",
+      "pdf": "PDF document"
+    },
+    "includeCitations": "Include citations & reference appendix",
+    "includeCitationsDesc": "Convert [[cite:...]] markers into readable page labels with a source table; uncheck for plain prose.",
+    "outputPathLabel": "Output path",
+    "outputPathPlaceholder": "Click Browse or enter a destination file path…",
+    "browse": "Browse",
+    "saveDialogTitle": "Choose export destination",
+    "submit": "Export",
+    "exporting": "Exporting…",
+    "success": "Successfully exported {{count}} artifact(s):",
+    "toolsStatus": {
+      "title": "Export toolchain status",
+      "checking": "Checking tools…",
+      "recheck": "Re-check",
+      "pandocReady": "Pandoc ready",
+      "pandocMissing": "Pandoc not found (required for DOCX / PDF)",
+      "typstReady": "Typst ready",
+      "typstMissing": "Typst not found (required for PDF)",
+      "fontsReady": "CJK fonts ready",
+      "fontsMissing": "Noto CJK fonts not found; PDF will fall back to system fonts",
+      "missingSelected": "Required binary for this format is missing. Configure its path in Settings → General or install Pandoc/Typst.",
+      "goSettings": "Open settings"
+    }
+  },
+  "preview": {
+    "title": "Stage 1: Preview & Readiness",
+    "desc": "Generate a preview study guide, check prerequisite mastery, and run a baseline diagnostic quiz.",
+    "noReadyMaterials": "No ready materials in this scope yet. Wait until indexing finishes before running preview skills.",
+    "prereq": {
+      "title": "Prerequisite Readiness",
+      "desc": "Tracks prerequisite knowledge point accuracy and flags concepts needing review before deeper study.",
+      "recheck": "Re-check",
+      "generateReport": "Generate Remediation Report",
+      "remediating": "Starting…",
+      "remediate": "Remediate",
+      "empty": "No knowledge points or prerequisite data yet. Extract knowledge points in the Generate tab first.",
+      "accuracy": "{{pct}}% ({{count}} attempts)",
+      "noAttempts": "Untested",
+      "requiredBy": "Required by: {{titles}}",
+      "status": {
+        "ready": "Ready",
+        "needs_review": "Needs review",
+        "untested": "Untested",
+        "no_kp_data": "No KP data"
+      },
+      "itemStatus": {
+        "mastered": "Mastered",
+        "needs_review": "Needs review",
+        "untested": "Untested"
+      },
+      "counts": {
+        "mastered": "Mastered: {{count}}",
+        "needsReview": "Needs review: {{count}}",
+        "untested": "Untested: {{count}}"
+      }
+    },
+    "guide": {
+      "title": "Preview Study Guide",
+      "desc": "Big-picture roadmap, guiding questions, and cited overview.",
+      "generate": "Generate Preview Guide",
+      "generating": "Starting…",
+      "empty": "No preview guides yet",
+      "selectArtifact": "Select preview document",
+      "openFull": "Open full view"
+    },
+    "diagnostic": {
+      "title": "Diagnostic Quiz",
+      "desc": "Quick 5–8 objective questions to assess baseline readiness.",
+      "generate": "Generate Diagnostic Quiz",
+      "generating": "Starting…",
+      "startQuiz": "Start Diagnostic Quiz ({{count}})"
+    }
+  },
+  "practice": {
+    "tabs": {
+      "bank": "Question Bank & Generate",
+      "quiz": "Quiz Runner"
+    },
+    "generate": {
+      "title": "Generate Practice Questions",
+      "desc": "Create tiered exercises linked to knowledge points.",
+      "difficultyLabel": "Difficulty tier",
+      "difficulties": {
+        "basic": "Basic",
+        "intermediate": "Intermediate",
+        "challenge": "Challenge"
+      },
+      "countLabel": "Question count",
+      "subjectLabel": "Subject focus (weight matrix)",
+      "subjectHint": "Adapts question balance by discipline: STEM emphasizes derivation, calculation, and proofs; Humanities emphasizes comparison and structured analysis.",
+      "subjects": {
+        "auto": "Auto-detect subject from material",
+        "stem_math": "STEM · Math & Theory",
+        "stem_engineering": "Engineering & Computing",
+        "humanities": "Humanities & Law",
+        "social_science": "Social Science & Economics",
+        "medicine_bio": "Medicine & Life Sciences"
+      },
+      "matrixToggleShow": "Customize weight matrix",
+      "matrixToggleHide": "Hide weight matrix",
+      "matrixTypeWeights": "Question-type weights",
+      "matrixFocusWeights": "Cognitive focus weights",
+      "matrixReset": "Reset preset",
+      "dimensions": {
+        "concept_recall": "Concept recall",
+        "conceptual_comparison": "Comparison",
+        "derivation_calculation": "Calculation",
+        "rigorous_proof": "Proof",
+        "case_essay_analysis": "Case / Essay",
+        "applied_problem_solving": "Application"
+      },
+      "kindsLabel": "Question types",
+      "kpScopeLabel": "Focus knowledge points (optional)",
+      "startAction": "Generate Questions",
+      "starting": "Starting…"
+    },
+    "kinds": {
+      "mcq": "Multiple choice",
+      "tf": "True / False",
+      "single_choice": "Single choice",
+      "multi_choice": "Multi-select",
+      "fill_blank": "Fill in the blank",
+      "short_answer": "Short answer",
+      "calculation": "Calculation",
+      "proof": "Proof"
+    },
+    "examImport": {
+      "title": "Import Exam Paper",
+      "desc": "Import an exam file or parse an already indexed material into structured practice questions.",
+      "modeFile": "Local file",
+      "modeMaterial": "Existing material",
+      "filePlaceholder": "Enter or browse exam file path (.pdf, .docx, .md, .txt)…",
+      "browse": "Browse",
+      "selectMaterial": "Select ready material",
+      "startAction": "Parse & Import Questions",
+      "importing": "Importing & parsing…",
+      "success": "Imported {{count}} question(s) into the bank."
+    },
+    "bank": {
+      "filterDifficulty": "All difficulties",
+      "filterKind": "All types",
+      "filterSource": "All sources",
+      "filterKp": "All knowledge points",
+      "startQuiz": "Start Quiz ({{count}})",
+      "empty": "No practice questions yet",
+      "emptyDesc": "Generate tiered questions or import an exam paper above to start practicing.",
+      "solve": "Solve",
+      "deleteConfirm": "Delete this question from the bank?",
+      "sources": {
+        "ai": "AI Generated",
+        "diagnostic": "Diagnostic",
+        "exam_import": "Exam Import",
+        "variant": "Variant",
+        "manual": "Manual"
+      }
+    },
+    "runner": {
+      "backToBank": "Back to Bank",
+      "progress": "Question {{current}} / {{total}}",
+      "prev": "Previous",
+      "next": "Next",
+      "answerLabel": "Your answer",
+      "answerPlaceholder": "Type your answer here (KaTeX $...$ supported)…",
+      "mathPreviewToggle": "Toggle math preview",
+      "submit": "Submit Answer",
+      "submitting": "Submitting…",
+      "gradingInProgress": "Grading subjective answer with rubric…",
+      "correct": "Correct",
+      "incorrect": "Needs review",
+      "objectiveCorrectFeedback": "Correct",
+      "objectiveIncorrectFeedback": "Incorrect. Reference answer: {{answer}}",
+      "scoreLabel": "Score: {{score}} / {{max}}",
+      "gradingModes": {
+        "objective": "Local objective grader",
+        "rubric": "AI rubric grader"
+      },
+      "feedbackLabel": "Grading feedback",
+      "rubricTitle": "Rubric breakdown",
+      "rubricPoints": "{{awarded}} / {{max}}",
+      "referenceAnswer": "Reference answer",
+      "explanation": "Explanation",
+      "addedToMistakes": "Added to Mistakes"
+    },
+    "attempts": {
+      "title": "Attempt History & Appeals",
+      "empty": "No attempts submitted for this question yet.",
+      "originalResult": "Original score",
+      "appealAction": "Appeal Grading",
+      "appealResultTitle": "Appeal Re-evaluation Result",
+      "appealedScoreLabel": "Appealed score: {{score}} / {{max}}",
+      "appealReasonLabel": "Appeal reason",
+      "appealReasonPlaceholder": "Explain why your derivation or answer should receive credit…",
+      "appealSubmit": "Submit Appeal",
+      "appealing": "Re-evaluating…"
+    }
+  },
+  "mistakes": {
+    "title": "Mistake Notebook",
+    "desc": "Review wrong attempts, capture problems from photos, classify root causes, and practice targeted variants.",
+    "empty": "No mistakes recorded yet",
+    "emptyDesc": "Wrong practice attempts are captured automatically, or upload a problem photo above.",
+    "classifyAll": "AI Diagnose All",
+    "classifying": "Diagnosing…",
+    "filters": {
+      "allStatus": "All statuses",
+      "allErrorTypes": "All error types"
+    },
+    "status": {
+      "open": "Open",
+      "reviewed": "Reviewed",
+      "resolved": "Resolved"
+    },
+    "errorTypes": {
+      "concept_unclear": "Concept unclear",
+      "misread_question": "Misread question",
+      "calculation_error": "Calculation error",
+      "method_unknown": "Method unknown",
+      "knowledge_gap": "Knowledge gap"
+    },
+    "reasons": {
+      "wrong_attempt": "Incorrect attempt (click AI Diagnose for detailed analysis)",
+      "photo_ocr": "Captured from photo OCR (click AI Diagnose to analyze)",
+      "manual_entry": "Manual entry"
+    },
+    "card": {
+      "statusSelect": "Mistake status",
+      "diagnosis": "Diagnosis",
+      "reason": "Error reason",
+      "referenceAnswer": "Reference answer & explanation",
+      "notesLabel": "Personal notes",
+      "notesPlaceholder": "Record reflections, formulas to remember, or follow-up reminders…",
+      "saveNotes": "Save notes",
+      "savingNotes": "Saving…",
+      "classifyOne": "AI Diagnose",
+      "generateVariant": "Generate Variant",
+      "generatingVariant": "Generating…",
+      "variantsTitle": "Variants ({{count}})",
+      "practiceVariant": "Practice Variant #{{index}}",
+      "photoSource": "Photo / OCR",
+      "showPhoto": "Preview photo",
+      "hidePhoto": "Hide photo"
+    },
+    "photo": {
+      "title": "Capture mistake from photo",
+      "desc": "Select a problem image to extract text via RapidOCR and optional Vision analysis.",
+      "filterName": "Images",
+      "pathLabel": "Image path",
+      "pathPlaceholder": "Choose or enter path to a problem photo (.png, .jpg, .webp)…",
+      "browse": "Choose image",
+      "kpLabel": "Knowledge point (optional)",
+      "kpNone": "Auto-match / None",
+      "notesPlaceholder": "Optional note about what went wrong…",
+      "submit": "Create from Photo",
+      "submitting": "Analyzing…",
+      "noCourseError": "A course context is required to save a mistake.",
+      "ocrOnlyNotice": "Vision model unavailable or skipped; created using OCR text only."
+    },
+    "export": {
+      "action": "Export Notebook",
+      "title": "Export Mistake Notebook",
+      "desc": "Export filtered mistakes with error diagnoses, solutions, and source citations.",
+      "submit": "Export"
+    }
+  },
+  "review": {
+    "title": "Review & Consolidation",
+    "desc": "Review FSRS spaced-repetition flashcards, inspect your mastery knowledge graph, and generate cram sheets.",
+    "tabs": {
+      "flashcards": "FSRS Flashcards",
+      "graph": "Knowledge Graph",
+      "cram": "Cram Sheet"
+    },
+    "flashcards": {
+      "title": "Spaced-Repetition Queue",
+      "desc": "Powered by FSRS scheduling. Rate recall to schedule the optimal next review interval.",
+      "generate": "Generate Flashcards",
+      "generating": "Generating…",
+      "dueCount": "{{count}} due",
+      "empty": "No flashcards yet",
+      "emptyDesc": "Generate flashcards from your materials and weak knowledge points to start reviewing.",
+      "allCaughtUp": "All due flashcards reviewed!",
+      "showAnswer": "Show answer",
+      "state": {
+        "new": "New",
+        "learning": "Learning",
+        "review": "Review",
+        "relearning": "Relearning"
+      },
+      "stats": "Reps: {{reps}} · Lapses: {{lapses}}",
+      "ratings": {
+        "1": "Again",
+        "2": "Hard",
+        "3": "Good",
+        "4": "Easy"
+      }
+    },
+    "anki": {
+      "title": "Anki Export",
+      "formatApkg": "Anki Package (.apkg)",
+      "formatCsv": "UTF-8 CSV (.csv)",
+      "export": "Export Anki",
+      "exporting": "Exporting…",
+      "success": "Exported {{count}} flashcards"
+    },
+    "graph": {
+      "title": "Mastery Knowledge Graph",
+      "desc": "Nodes are colored by mastery score combining attempt accuracy, FSRS stability, and recent mistakes.",
+      "empty": "No knowledge graph nodes yet",
+      "emptyDesc": "Extract knowledge points in the Knowledge Points or Generate tab first.",
+      "tiers": {
+        "weak": "Weak (<45%)",
+        "learning": "Learning (45–77%)",
+        "mastered": "Mastered (≥78%)"
+      },
+      "masteryPct": "Mastery: {{pct}}%",
+      "attemptsCount": "{{count}} attempts",
+      "openMistakes": "{{count}} open mistakes",
+      "dueCards": "{{count}} due cards",
+      "prereqs": "Prerequisites",
+      "dependents": "Leads to",
+      "practiceKp": "Practice this topic",
+      "zoomIn": "Zoom in",
+      "zoomOut": "Zoom out",
+      "zoomReset": "Reset zoom",
+      "mindmapTitle": "Mindmap export format",
+      "mindmapFormats": {
+        "markmap_html": "Offline Markmap HTML (.html)",
+        "xmind": "XMind (.xmind)",
+        "opml": "OPML 2.0 (.opml)"
+      },
+      "mindmapExport": "Export Mindmap",
+      "mindmapExporting": "Exporting…",
+      "mindmapSuccess": "Exported {{count}} mindmap nodes"
+    },
+    "cram": {
+      "title": "Exam Cram Sheet",
+      "desc": "One-page high-yield synthesis prioritizing your weakest knowledge points and open mistakes.",
+      "generate": "Generate Cram Sheet",
+      "generating": "Generating…",
+      "empty": "No cram sheets generated yet",
+      "emptyDesc": "Click Generate Cram Sheet above to synthesize key formulas, traps, and citations.",
+      "selectArtifact": "Select cram sheet",
+      "openFull": "Open full view"
+    }
   }
 }

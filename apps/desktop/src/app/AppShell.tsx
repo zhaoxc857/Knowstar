@@ -5,6 +5,7 @@ import {
   FlaskConical,
   Home,
   Languages,
+  ListChecks,
   Moon,
   Puzzle,
   Settings,
@@ -12,10 +13,14 @@ import {
 } from "lucide-react";
 import { NavLink, Outlet, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
+import { useQuery } from "@tanstack/react-query";
 import { useSettings } from "@/app/useSettings";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
+import { TaskDrawer } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
+import { api } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
 const NAV = [
   { to: "/", key: "home", icon: Home, end: true },
@@ -30,6 +35,15 @@ export function AppShell() {
   const { t } = useTranslation();
   const { settings, update, resolvedTheme } = useSettings();
   const isReader = Boolean(useMatch("/reader/*"));
+  const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
+
+  const tasksQuery = useQuery({
+    queryKey: ["tasks"],
+    queryFn: async () => (await api.taskList()) ?? [],
+  });
+  const activeTaskCount = (tasksQuery.data ?? []).filter(
+    (task) => task.status === "running" || task.status === "paused" || task.status === "queued",
+  ).length;
 
   const navItem = ({ isActive }: { isActive: boolean }) =>
     cn(
@@ -55,6 +69,27 @@ export function AppShell() {
             </NavLink>
           ))}
         </nav>
+        <div className="mb-2">
+          <button
+            type="button"
+            data-testid="sidebar-tasks-trigger"
+            onClick={() => openDrawer()}
+            className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground transition-colors hover:bg-accent"
+          >
+            <span className="flex items-center gap-2.5">
+              <ListChecks className="size-4 text-primary" />
+              <span>{t("tasks.sidebarButton")}</span>
+            </span>
+            {activeTaskCount > 0 && (
+              <span
+                data-testid="sidebar-tasks-badge"
+                className="inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground"
+              >
+                {activeTaskCount}
+              </span>
+            )}
+          </button>
+        </div>
         <ModelQuotaCard />
         <div className="flex items-center gap-1 border-t border-border pt-3">
           <NavLink to="/settings" className={(s) => cn(navItem(s), "flex-1")}>
@@ -92,6 +127,7 @@ export function AppShell() {
           </div>
         )}
       </main>
+      <TaskDrawer />
     </div>
   );
 }

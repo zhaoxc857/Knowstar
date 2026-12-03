@@ -9,6 +9,8 @@ use crate::error::AppResult;
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/0001_init.sql")),
     (2, include_str!("../migrations/0002_m1.sql")),
+    (3, include_str!("../migrations/0003_m2.sql")),
+    (4, include_str!("../migrations/0004_m3.sql")),
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -82,7 +84,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 4);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -104,6 +106,23 @@ mod tests {
             "chunk_vec",
             "study_plan",
             "plan_material",
+            "knowledge_point",
+            "knowledge_point_chunk",
+            "knowledge_point_prereq",
+            "skill",
+            "task",
+            "task_step",
+            "artifact",
+            "artifact_section",
+            "question",
+            "question_kp",
+            "attempt",
+            "mistake",
+            "mistake_variant",
+            "flashcard",
+            "review_card",
+            "review_log",
+            "plan_daily_task",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -125,7 +144,19 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 2);
+        assert_eq!(version_after, 4);
+
+        // Verify llm_usage M2 columns exist
+        for col in ["task_id", "task_step_id"] {
+            let has_col: i32 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('llm_usage') WHERE name = ?1",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_col, 1, "missing llm_usage.{col}");
+        }
     }
 
     #[test]

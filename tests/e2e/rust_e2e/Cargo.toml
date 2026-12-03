@@ -3,12 +3,24 @@ name = "knowstar_e2e"
 version = "0.1.0"
 edition = "2024"
 publish = false
+autobins = false
 
 [workspace]
+
+[[bin]]
+name = "ks_e2e_driver"
+path = "src/bin/ks_e2e_driver.rs"
 
 [features]
 default = []
 m1 = []
+m2_a = []
+m2_b = ["m2_a"]
+m2_d = ["m2_b"]
+m2 = ["m2_a", "m2_b", "m2_d"]
+m3_a = ["m2_b"]
+m3_b = ["m2_d", "m3_a"]
+m3 = ["m3_a", "m3_b"]
 
 [dependencies]
 knowstar = { path = "../../../apps/desktop/src-tauri" }
@@ -21,3 +33,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 tokio-util = "0.7"
 uuid = { version = "1", features = ["v7", "serde"] }
 wiremock = "0.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }

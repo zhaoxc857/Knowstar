@@ -37,7 +37,7 @@
     "welcome": "欢迎使用 KnowStar",
     "subtitle": "导入课件或电子书，让 AI 为你生成从预习到复习的完整学习资料。",
     "setupTitle": "第一步：配置大模型",
-    "setupDesc": "默认使用 DeepSeek，也可以接入任意 OpenAI 兼容接口。API Key 仅保存在本机系统钥匙串中。",
+    "setupDesc": "支持 DeepSeek、Anthropic、Gemini 及任意 OpenAI 兼容接口。API Key 仅保存在本机系统钥匙串中。",
     "setupAction": "去配置",
     "setupDone": "主模型已就绪：{{model}}",
     "tryPlayground": "去试运行",
@@ -53,6 +53,15 @@
       "practice": { "title": "课后练习", "desc": "分层题目、在线作答与自动批改" },
       "mistakes": { "title": "错题集", "desc": "错因归类、变式题与拍照录入" },
       "review": { "title": "复习", "desc": "知识图谱、FSRS 间隔复习与考前速记" }
+    },
+    "todayTasks": {
+      "title": "今日任务",
+      "desc": "根据各学习计划自动排程的每日学习清单。",
+      "empty": "今天暂无待完成的学习任务。",
+      "emptyAction": "前往学习计划",
+      "progress": "已完成 {{done}} / {{total}}",
+      "openStage": "进入阶段",
+      "managePlans": "管理计划"
     }
   },
   "courses": {
@@ -91,7 +100,8 @@
     "moveToCourse": "移入课程",
     "movePlaceholder": "选择目标课程…",
     "moveAction": "移入",
-    "openReader": "在阅读器中打开"
+    "openReader": "在阅读器中打开",
+    "selectMaterialForWorkspace": "当前操作的资料"
   },
   "plans": {
     "title": "学习计划",
@@ -117,7 +127,18 @@
     "notFound": "找不到该学习计划",
     "deadlineLabel": "截止日期：{{date}}",
     "courseLabel": "所属课程：{{title}}",
-    "standaloneGroup": "单文件资料"
+    "standaloneGroup": "单文件资料",
+    "schedule": {
+      "title": "每日学习排程",
+      "desc": "结合知识点数量与掌握度，将预习、学习、练习、错题、复习五阶段任务合理分配到截止日期前每一天。",
+      "generate": "生成 / 重新排程",
+      "regenerating": "排程中…",
+      "empty": "尚未生成学习排程",
+      "emptyDesc": "点击上方“生成 / 重新排程”，自动规划每日学习路线。",
+      "noDeadlineHint": "未设置截止日期 —— 将默认按未来 7 天生成排程。",
+      "todayBadge": "今日",
+      "taskCount": "{{count}} 项任务"
+    }
   },
   "import": {
     "title": "导入资料",
@@ -220,7 +241,9 @@
       "ocr_skipped_generic": "部分页面已跳过 OCR 识别"
     },
     "notFound": "找不到该资料",
-    "activeCitation": "已跳转到引用位置（第 {{start}}–{{end}} 页）：{{title}}"
+    "activeCitation": "已跳转到引用位置（第 {{start}}–{{end}} 页）：{{title}}",
+    "citationMissing": "该引用对应的原文片段已不存在或资料已删除。",
+    "citationHighlight": "引用片段"
   },
   "quota": {
     "title": "模型额度",
@@ -229,10 +252,12 @@
     "granted": "赠送",
     "unavailable": "余额暂不可用",
     "configureDeepseek": "配置 DeepSeek 查看余额",
+    "balanceDeepseekOnly": "当前服务商不支持余额查询（仅 DeepSeek 支持）",
     "fetchError": "余额查询失败，可点击刷新重试",
     "todayTokens": "今日用量",
     "todayCost": "今日花费",
     "costTooltip": "按 DeepSeek 官方峰谷单价估算，累计约 ¥{{total}}",
+    "costDeepseekOnlyTooltip": "仅 DeepSeek 模型提供本地费用估算；已记录所有模型 Token 用量",
     "totalTokens": "累计用量",
     "requests": "{{count}} 次",
     "refresh": "刷新额度"
@@ -257,16 +282,28 @@
       "outputLang": "生成内容语言",
       "outputLangFollowUi": "跟随界面语言",
       "theme": "主题",
-      "themes": { "light": "浅色", "dark": "深色", "system": "跟随系统" }
+      "themes": { "light": "浅色", "dark": "深色", "system": "跟随系统" },
+      "exportToolsTitle": "导出工具链路径（可选）",
+      "exportToolsDesc": "留空时按内置目录 → 环境变量 PATH 自动查找；仅在自定义安装位置时需要填写。",
+      "pandocPath": "Pandoc 可执行文件路径",
+      "typstPath": "Typst 可执行文件路径",
+      "autoDetectPlaceholder": "自动检测",
+      "browseBinary": "浏览",
+      "clearBinary": "清除"
     },
     "models": {
       "providers": "模型服务商",
       "addProvider": "添加服务商",
       "editProvider": "编辑服务商",
-      "noProviders": "还没有服务商，先添加一个 DeepSeek 吧。",
+      "noProviders": "还没有服务商，点击右上角添加 DeepSeek、Anthropic、Gemini 或 OpenAI 兼容服务商。",
       "name": "名称",
       "kind": "类型",
-      "kinds": { "deepseek": "DeepSeek", "openai_compatible": "OpenAI 兼容" },
+      "kinds": {
+        "deepseek": "DeepSeek",
+        "anthropic": "Anthropic",
+        "gemini": "Gemini",
+        "openai_compatible": "OpenAI 兼容"
+      },
       "baseUrl": "API 地址",
       "apiKey": "API Key",
       "apiKeySet": "已保存（留空则不修改）",
@@ -302,6 +339,8 @@
     "role_not_configured": "该角色尚未配置模型",
     "auth": "鉴权失败，请检查 API Key",
     "http": "服务商返回错误",
+    "rate_limited": "请求过于频繁，请稍后重试",
+    "json_invalid": "模型返回的 JSON 格式无效",
     "network": "网络连接失败",
     "sidecar_unavailable": "解析引擎不可用",
     "db": "数据库错误",
@@ -317,6 +356,528 @@
     "course_not_found": "找不到该课程",
     "material_not_found": "找不到该资料",
     "plan_not_found": "找不到该学习计划",
+    "task_interrupted": "任务在上次应用关闭时被中断，可点击继续恢复",
+    "task_not_found": "找不到该任务",
+    "task_invalid_state": "当前任务状态不允许该操作",
+    "skill_not_found": "找不到该 Skill",
+    "skill_invalid": "Skill 定义或模板无效",
+    "artifact_not_found": "找不到该学习文档",
+    "export_tool_missing": "缺少导出工具，请先安装或配置 Pandoc / Typst",
+    "export_failed": "导出失败",
+    "question_not_found": "找不到该练习题",
+    "attempt_not_found": "找不到该作答记录",
+    "mistake_not_found": "找不到该错题记录",
+    "review_card_not_found": "找不到该复习卡片",
+    "plan_task_not_found": "找不到该每日计划任务",
     "unknown": "未知错误"
+  },
+  "doc": {
+    "callout": {
+      "note": "注记",
+      "tip": "提示",
+      "important": "重要",
+      "warning": "警告",
+      "caution": "注意"
+    },
+    "mermaid": {
+      "rendering": "正在渲染图表…",
+      "error": "Mermaid 图表渲染失败，已显示原始代码",
+      "sourceLabel": "图表源码",
+      "showSource": "查看源码",
+      "hideSource": "收起源码"
+    },
+    "citation": {
+      "jumpToSource": "点击跳转到原文对应页码",
+      "page": "第 {{page}} 页",
+      "pageRange": "第 {{start}}–{{end}} 页",
+      "missing": "引用来源不可用或对应资料已被删除",
+      "loading": "正在解析引用来源…"
+    },
+    "question": {
+      "badge": "练习题预览",
+      "showAnswer": "显示答案与解析",
+      "hideAnswer": "隐藏答案与解析",
+      "answer": "参考答案",
+      "explanation": "解析",
+      "invalidNotice": "题目数据格式异常，已展示原始内容"
+    }
+  },
+  "workspace": {
+    "tabs": {
+      "materials": "资料列表",
+      "files": "文件列表",
+      "preview": "预习",
+      "generate": "AI 生成",
+      "knowledgePoints": "知识点",
+      "artifacts": "学习文档",
+      "practice": "课后练习",
+      "mistakes": "错题集",
+      "review": "复习",
+      "schedule": "学习排程"
+    }
+  },
+  "generate": {
+    "title": "AI 学习资料生成",
+    "desc": "基于已解析的资料，生成章节讲义或抽取结构化知识点与前置依赖。",
+    "noReadyMaterials": "当前范围暂无已完成解析的资料，请先导入并等待解析就绪。",
+    "skillLabel": "选择生成 Skill",
+    "noSkills": "暂无可用的 Skill。",
+    "detailLabel": "讲义详细程度",
+    "detailTiers": {
+      "brief": "精简",
+      "standard": "标准",
+      "deep": "深入"
+    },
+    "outLangLabel": "输出语言",
+    "outLangFollowUi": "跟随界面语言",
+    "chaptersLabel": "章节范围",
+    "allChapters": "全部章节",
+    "customChapters": "按章节多选",
+    "chapterSearchPlaceholder": "搜索章节标题（适用于长教材）…",
+    "selectAll": "全选",
+    "deselectAll": "取消全选",
+    "noOutlineHint": "该资料暂无目录结构，将在全书范围直接处理。",
+    "noMatchingChapters": "没有匹配的章节。",
+    "selectAtLeastOneChapter": "请至少选择一个章节，或切换为“全部章节”。",
+    "customTitleLabel": "自定义标题（可选）",
+    "customTitlePlaceholder": "留空则自动生成标题",
+    "customPromptLabel": "补充要求（可选）",
+    "customPromptPlaceholder": "例如：重点推导特征值分解并附带常见考法…",
+    "costPreviewTitle": "预估 Token 与费用",
+    "costUnavailable": "请先选择就绪资料与章节范围以估算开销。",
+    "estimatingCost": "正在估算费用…",
+    "estimateTokens": "约输入 {{prompt}} / 输出 {{completion}} tokens",
+    "estimateSteps": "{{count}} 个步骤",
+    "estimateCostCny": "预估 ¥{{cost}}",
+    "costNonDeepseek": "非 DeepSeek 模型仅估算 Token 用量",
+    "startAction": "开始生成",
+    "starting": "正在启动任务…"
+  },
+  "tasks": {
+    "sidebarButton": "任务队列",
+    "drawerTitle": "后台生成任务",
+    "empty": "暂无生成任务。",
+    "selectPrompt": "请在左侧选择一个任务查看步骤详情。",
+    "stepProgress": "进度 {{done}} / {{total}} 步",
+    "tokensUsage": "已消耗 {{prompt}} 输入 / {{completion}} 输出 tokens",
+    "stepTokens": "{{prompt}} 输入 / {{completion}} 输出 tokens",
+    "stepElapsed": "等待模型生成中 · 已运行 {{seconds}}s",
+    "costCny": "费用 ¥{{cost}}",
+    "stepsTitle": "执行步骤",
+    "noSteps": "暂无步骤记录。",
+    "status": {
+      "queued": "排队中",
+      "running": "运行中",
+      "paused": "已暂停",
+      "completed": "已完成",
+      "failed": "失败",
+      "cancelled": "已取消"
+    },
+    "stepStatus": {
+      "pending": "待执行",
+      "running": "执行中",
+      "completed": "已完成",
+      "failed": "失败",
+      "skipped": "已跳过",
+      "paused": "已暂停"
+    },
+    "actions": {
+      "cancel": "取消任务",
+      "resume": "继续恢复",
+      "retryFailed": "重试失败步骤",
+      "openArtifact": "打开生成文档"
+    }
+  },
+  "kp": {
+    "searchPlaceholder": "筛选知识点标题、摘要或标签…",
+    "totalCount": "共 {{count}} 个知识点",
+    "empty": "暂无知识点",
+    "emptyDesc": "可在“AI 生成”标签页运行知识点抽取 Skill 来生成结构化知识点。",
+    "difficulty": "难度 {{value}}/5",
+    "importance": "重要度 {{value}}/5",
+    "prereqs": "前置知识",
+    "showSources": "查看原文证据（{{count}}）",
+    "openFirstSource": "跳转到首个原文证据",
+    "sourcesMissing": "未找到对应的原文片段（可能已被删除）。"
+  },
+  "artifacts": {
+    "empty": "暂无学习文档",
+    "emptyDesc": "可在“AI 生成”标签页生成章节讲义，完成后将保存在这里。",
+    "view": "阅读文档",
+    "deleteConfirm": "确定删除学习文档“{{title}}”？",
+    "notFound": "找不到该学习文档",
+    "citationCount": "{{count}} 处引用"
+  },
+  "export": {
+    "action": "导出",
+    "title": "导出学习文档",
+    "selectedCount": "已选择 {{count}} 份文档（将合并导出）",
+    "bundleDefaultName": "KnowStar-学习文档汇总",
+    "selectArtifact": "选择导出 {{title}}",
+    "selectAll": "全选",
+    "deselectAll": "取消全选",
+    "exportSelected": "导出所选 ({{count}})",
+    "formatLabel": "导出格式",
+    "formats": {
+      "markdown": "Markdown (.md)",
+      "markdown_zip": "Markdown 资源包 (.zip)",
+      "docx": "Word 文档 (.docx)",
+      "pdf": "PDF 文档 (.pdf)"
+    },
+    "formatDesc": {
+      "markdown": "纯文本 Markdown，引用转为可读页码与文末参考表",
+      "markdown_zip": "包含 Markdown 与关联图片的压缩包",
+      "docx": "通过 Pandoc 生成原生 Word 数学公式与样式提示框",
+      "pdf": "通过 Pandoc + Typst 排版引擎生成高质量中文/公式 PDF"
+    },
+    "filters": {
+      "markdown": "Markdown 文件",
+      "markdownZip": "Markdown 压缩包",
+      "docx": "Word 文档",
+      "pdf": "PDF 文档"
+    },
+    "includeCitations": "包含引用来源与文末参考表",
+    "includeCitationsDesc": "将 [[cite:...]] 转换为可读页码标注并在文末生成出处对照表；取消勾选则输出纯正文。",
+    "outputPathLabel": "保存路径",
+    "outputPathPlaceholder": "点击右侧“选择位置”或输入目标文件路径…",
+    "browse": "选择位置",
+    "saveDialogTitle": "选择导出保存位置",
+    "submit": "开始导出",
+    "exporting": "正在导出…",
+    "success": "已成功导出 {{count}} 份文档：",
+    "toolsStatus": {
+      "title": "导出工具链状态",
+      "checking": "正在检测工具…",
+      "recheck": "重新检测",
+      "pandocReady": "Pandoc 就绪",
+      "pandocMissing": "未检测到 Pandoc（DOCX / PDF 需要）",
+      "typstReady": "Typst 就绪",
+      "typstMissing": "未检测到 Typst（PDF 需要）",
+      "fontsReady": "CJK 字体就绪",
+      "fontsMissing": "未检测到 Noto CJK 字体，PDF 将回退使用系统默认字体",
+      "missingSelected": "当前所选格式缺少必要工具，请在“设置 → 通用”中配置路径或运行二进制获取脚本。",
+      "goSettings": "前往设置"
+    }
+  },
+  "preview": {
+    "title": "第一阶段：智能预习与准备度诊断",
+    "desc": "生成预习导读、诊断前置知识薄弱项，并开展课前诊断自测。",
+    "noReadyMaterials": "当前范围暂无已完成解析的资料，请等待解析就绪后再执行预习任务。",
+    "prereq": {
+      "title": "前置知识准备度",
+      "desc": "基于知识点前置依赖与历史作答准确率评估准备情况，标记需巩固概念。",
+      "recheck": "重新检测",
+      "generateReport": "生成前置补救报告",
+      "remediating": "正在启动…",
+      "remediate": "专项补救",
+      "empty": "暂无知识点或前置关系数据，请先在“AI 生成”标签页抽取知识点。",
+      "accuracy": "{{pct}}%（{{count}} 次作答）",
+      "noAttempts": "未作答",
+      "requiredBy": "后续依赖：{{titles}}",
+      "status": {
+        "ready": "准备就绪",
+        "needs_review": "建议巩固",
+        "untested": "待自测",
+        "no_kp_data": "暂无知识点"
+      },
+      "itemStatus": {
+        "mastered": "已掌握",
+        "needs_review": "需巩固",
+        "untested": "待测试"
+      },
+      "counts": {
+        "mastered": "已掌握：{{count}}",
+        "needsReview": "需巩固：{{count}}",
+        "untested": "待测试：{{count}}"
+      }
+    },
+    "guide": {
+      "title": "预习导读",
+      "desc": "学习目标、核心脉络导图与带原文页码引用的课前导读。",
+      "generate": "生成预习导读",
+      "generating": "正在启动…",
+      "empty": "暂无预习文档",
+      "selectArtifact": "选择预习文档",
+      "openFull": "全屏阅读"
+    },
+    "diagnostic": {
+      "title": "诊断自测",
+      "desc": "快速生成 5–8 道基础诊断客观题，检验课前掌握基线。",
+      "generate": "生成诊断自测题",
+      "generating": "正在启动…",
+      "startQuiz": "开始诊断自测（{{count}}）"
+    }
+  },
+  "practice": {
+    "tabs": {
+      "bank": "题库与出题",
+      "quiz": "在线答题"
+    },
+    "generate": {
+      "title": "分层练习题生成",
+      "desc": "按难度层级与题型生成关联知识点的练习题。",
+      "difficultyLabel": "难度层级",
+      "difficulties": {
+        "basic": "基础",
+        "intermediate": "进阶",
+        "challenge": "挑战"
+      },
+      "countLabel": "题目数量",
+      "subjectLabel": "学科出题重心（权重矩阵）",
+      "subjectHint": "不同学科出题重心不同：偏理科侧重公式推导、计算与证明，偏文科侧重概念辨析、材料分析与综合论述。",
+      "subjects": {
+        "auto": "自动识别学科（按资料内容）",
+        "stem_math": "偏理科 · 数理推导",
+        "stem_engineering": "偏工科 · 算法与工程",
+        "humanities": "偏文科 · 文史哲法",
+        "social_science": "偏社科 · 经管商科",
+        "medicine_bio": "医学与生命科学"
+      },
+      "matrixToggleShow": "展开权重矩阵微调",
+      "matrixToggleHide": "收起权重矩阵",
+      "matrixTypeWeights": "题型权重配额",
+      "matrixFocusWeights": "考查重心维度",
+      "matrixReset": "恢复预设",
+      "dimensions": {
+        "concept_recall": "概念识记",
+        "conceptual_comparison": "原理辨析",
+        "derivation_calculation": "公式计算",
+        "rigorous_proof": "严密证明",
+        "case_essay_analysis": "材料论述",
+        "applied_problem_solving": "工程应用"
+      },
+      "kindsLabel": "题型选择",
+      "kpScopeLabel": "指定考察知识点（可选）",
+      "startAction": "生成练习题",
+      "starting": "正在启动…"
+    },
+    "kinds": {
+      "mcq": "选择题",
+      "tf": "判断题",
+      "single_choice": "单选题",
+      "multi_choice": "多选题",
+      "fill_blank": "填空题",
+      "short_answer": "简答题",
+      "calculation": "计算题",
+      "proof": "证明题"
+    },
+    "examImport": {
+      "title": "导入真题卷",
+      "desc": "上传本地试卷或选择已导入资料，自动解析题目、答案与评分细则入库。",
+      "modeFile": "本地文件",
+      "modeMaterial": "已有资料",
+      "filePlaceholder": "输入或浏览试卷文件路径（.pdf, .docx, .md, .txt）…",
+      "browse": "选择文件",
+      "selectMaterial": "选择已就绪资料",
+      "startAction": "解析并导入试题",
+      "importing": "正在导入解析…",
+      "success": "已成功解析入库 {{count}} 道题目。"
+    },
+    "bank": {
+      "filterDifficulty": "全部难度",
+      "filterKind": "全部题型",
+      "filterSource": "全部来源",
+      "filterKp": "全部知识点",
+      "startQuiz": "开始刷题（{{count}}）",
+      "empty": "题库暂无题目",
+      "emptyDesc": "可在上方生成分层练习题或导入往年真题卷开始练习。",
+      "solve": "作答",
+      "deleteConfirm": "确定从题库中删除这道题？",
+      "sources": {
+        "ai": "AI 生成",
+        "diagnostic": "预习诊断",
+        "exam_import": "真题导入",
+        "variant": "变式题",
+        "manual": "手动录入"
+      }
+    },
+    "runner": {
+      "backToBank": "返回题库",
+      "progress": "第 {{current}} / {{total}} 题",
+      "prev": "上一题",
+      "next": "下一题",
+      "answerLabel": "作答区",
+      "answerPlaceholder": "请输入你的答案（支持 KaTeX 公式 $...$）…",
+      "mathPreviewToggle": "切换公式预览",
+      "submit": "提交作答",
+      "submitting": "提交中…",
+      "gradingInProgress": "正在按评分细则进行主观题批改…",
+      "correct": "回答正确",
+      "incorrect": "需要巩固",
+      "objectiveCorrectFeedback": "回答正确",
+      "objectiveIncorrectFeedback": "回答有误，参考答案：{{answer}}",
+      "scoreLabel": "得分：{{score}} / {{max}}",
+      "gradingModes": {
+        "objective": "本地客观判分",
+        "rubric": "AI 细则批改"
+      },
+      "feedbackLabel": "批改反馈",
+      "rubricTitle": "评分细则明细",
+      "rubricPoints": "{{awarded}} / {{max}}",
+      "referenceAnswer": "参考答案",
+      "explanation": "解析",
+      "addedToMistakes": "已自动记入错题集"
+    },
+    "attempts": {
+      "title": "作答历史与申诉复评",
+      "empty": "本题暂无作答记录。",
+      "originalResult": "初始得分",
+      "appealAction": "申诉复评",
+      "appealResultTitle": "申诉复评结果",
+      "appealedScoreLabel": "复评得分：{{score}} / {{max}}",
+      "appealReasonLabel": "申诉理由",
+      "appealReasonPlaceholder": "说明你的等价推导过程或认为应得分的依据…",
+      "appealSubmit": "提交申诉",
+      "appealing": "正在复评…"
+    }
+  },
+  "mistakes": {
+    "title": "错题本",
+    "desc": "整理错题、拍照 OCR 录题、AI 智能错因归因，并生成同知识点变式题巩固。",
+    "empty": "暂无错题记录",
+    "emptyDesc": "练习答错的题目会自动收入错题本，也可在上方拍照上传错题。",
+    "classifyAll": "AI 批量诊断",
+    "classifying": "诊断中…",
+    "filters": {
+      "allStatus": "全部状态",
+      "allErrorTypes": "全部错因类型"
+    },
+    "status": {
+      "open": "待复盘",
+      "reviewed": "已复盘",
+      "resolved": "已攻克"
+    },
+    "errorTypes": {
+      "concept_unclear": "概念不清",
+      "misread_question": "审题错误",
+      "calculation_error": "计算失误",
+      "method_unknown": "方法不会",
+      "knowledge_gap": "知识遗漏"
+    },
+    "reasons": {
+      "wrong_attempt": "作答错误（可点击“AI 归因”深入诊断错因）",
+      "photo_ocr": "拍照 OCR 录入（可点击“AI 归因”分析错因）",
+      "manual_entry": "手动录入"
+    },
+    "card": {
+      "statusSelect": "错题状态",
+      "diagnosis": "AI 诊断建议",
+      "reason": "错误原因",
+      "referenceAnswer": "参考答案与解析",
+      "notesLabel": "个人复盘笔记",
+      "notesPlaceholder": "记录易错点提醒、关键公式或复盘心得…",
+      "saveNotes": "保存笔记",
+      "savingNotes": "保存中…",
+      "classifyOne": "AI 归因",
+      "generateVariant": "生成变式题",
+      "generatingVariant": "生成中…",
+      "variantsTitle": "已生成变式题（{{count}}）",
+      "practiceVariant": "练习变式 #{{index}}",
+      "photoSource": "拍照 / OCR",
+      "showPhoto": "查看原图",
+      "hidePhoto": "收起原图"
+    },
+    "photo": {
+      "title": "拍照录入错题",
+      "desc": "选择题目照片，通过 RapidOCR 与识图桥自动识别题干并建档。",
+      "filterName": "图片文件",
+      "pathLabel": "图片路径",
+      "pathPlaceholder": "选择或输入错题照片路径（.png, .jpg, .webp）…",
+      "browse": "选择图片",
+      "kpLabel": "关联知识点（可选）",
+      "kpNone": "自动匹配 / 暂不指定",
+      "notesPlaceholder": "可选：补充记录当时做错的想法…",
+      "submit": "识别并录入",
+      "submitting": "识别分析中…",
+      "noCourseError": "保存错题需要关联所属课程。",
+      "ocrOnlyNotice": "当前未配置可用识图模型或调用失败，已仅使用 OCR 文本建档。"
+    },
+    "export": {
+      "action": "导出错题本",
+      "title": "导出错题本",
+      "desc": "按当前筛选条件导出错题本（含错因诊断、解析与原文引用）。",
+      "submit": "开始导出"
+    }
+  },
+  "review": {
+    "title": "复习与巩固",
+    "desc": "FSRS 间隔重复闪卡复习、知识点掌握度图谱与考前速记一页纸。",
+    "tabs": {
+      "flashcards": "FSRS 闪卡",
+      "graph": "知识图谱",
+      "cram": "考前速记"
+    },
+    "flashcards": {
+      "title": "间隔重复复习队列",
+      "desc": "基于 FSRS 算法排程，根据回忆清晰度评分自动安排最佳复习间隔。",
+      "generate": "生成复习闪卡",
+      "generating": "生成中…",
+      "dueCount": "{{count}} 张待复习",
+      "empty": "还没有复习闪卡",
+      "emptyDesc": "点击“生成复习闪卡”，围绕薄弱知识点与错题生成主动回忆卡片。",
+      "allCaughtUp": "今日到期闪卡已全部复习完毕！",
+      "showAnswer": "显示答案",
+      "state": {
+        "new": "新卡片",
+        "learning": "学习中",
+        "review": "复习中",
+        "relearning": "重学中"
+      },
+      "stats": "复习 {{reps}} 次 · 遗忘 {{lapses}} 次",
+      "ratings": {
+        "1": "重来",
+        "2": "困难",
+        "3": "良好",
+        "4": "简单"
+      }
+    },
+    "anki": {
+      "title": "导出 Anki",
+      "formatApkg": "Anki 卡包 (.apkg)",
+      "formatCsv": "UTF-8 CSV (.csv)",
+      "export": "导出 Anki",
+      "exporting": "导出中…",
+      "success": "已导出 {{count}} 张闪卡"
+    },
+    "graph": {
+      "title": "掌握度知识图谱",
+      "desc": "节点颜色综合作答正确率、FSRS 记忆稳定度与近期错题自动着色。",
+      "empty": "暂无知识点图谱",
+      "emptyDesc": "请先在“知识点”或“AI 生成”标签页抽取知识点与前置依赖。",
+      "tiers": {
+        "weak": "薄弱 (<45%)",
+        "learning": "学习中 (45–77%)",
+        "mastered": "已掌握 (≥78%)"
+      },
+      "masteryPct": "掌握度：{{pct}}%",
+      "attemptsCount": "{{count}} 次作答",
+      "openMistakes": "{{count}} 道未攻克错题",
+      "dueCards": "{{count}} 张到期卡片",
+      "prereqs": "前置知识点",
+      "dependents": "后续知识点",
+      "practiceKp": "练习该知识点",
+      "zoomIn": "放大",
+      "zoomOut": "缩小",
+      "zoomReset": "重置缩放",
+      "mindmapTitle": "思维导图导出格式",
+      "mindmapFormats": {
+        "markmap_html": "离线 Markmap HTML (.html)",
+        "xmind": "XMind (.xmind)",
+        "opml": "OPML 2.0 (.opml)"
+      },
+      "mindmapExport": "导出思维导图",
+      "mindmapExporting": "导出中…",
+      "mindmapSuccess": "已导出 {{count}} 个导图节点"
+    },
+    "cram": {
+      "title": "考前速记一页纸",
+      "desc": "优先聚焦低掌握度知识点与未解决错题，生成高密度核心公式与避坑清单。",
+      "generate": "生成考前速记",
+      "generating": "生成中…",
+      "empty": "还没有生成考前速记",
+      "emptyDesc": "点击上方“生成考前速记”，立即汇总高频考点与原文依据。",
+      "selectArtifact": "选择速记文档",
+      "openFull": "全屏查看"
+    }
   }
 }

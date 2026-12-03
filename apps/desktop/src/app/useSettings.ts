@@ -26,7 +26,10 @@ export function useSettings() {
   const mutation = useMutation({
     mutationFn: (next: AppSettings) => api.settingsSet(next).then(() => next),
     onMutate: (next) => qc.setQueryData(SETTINGS_KEY, next),
-    onSettled: () => qc.invalidateQueries({ queryKey: SETTINGS_KEY }),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: SETTINGS_KEY });
+      qc.invalidateQueries({ queryKey: ["exportTools"] });
+    },
   });
 
   const settings = query.data;

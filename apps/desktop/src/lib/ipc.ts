@@ -6,7 +6,7 @@ import type { Lang } from "@/i18n";
 
 export type Theme = "light" | "dark" | "system";
 export type ModelRole = "main" | "reasoner" | "vision";
-export type ProviderKind = "deepseek" | "openai_compatible";
+export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini";
 
 export interface ModelRef {
   providerId: string;
@@ -19,6 +19,9 @@ export interface AppSettings {
   outputLang: Lang | null;
   theme: Theme;
   roles: Partial<Record<ModelRole, ModelRef>>;
+  /** Optional custom path overrides for export binaries (`null`/undefined = auto-detect) */
+  pandocPath?: string | null;
+  typstPath?: string | null;
 }
 
 export interface ModelCaps {
@@ -93,6 +96,8 @@ export function isAppError(e: unknown): e is AppError {
 }
 
 export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+export const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
@@ -181,6 +186,200 @@ export const api = {
   },
   materialGenerateOutline: (id: string) =>
     invoke<SectionNode[]>("material_generate_outline", { id }),
+
+  // M2-B: Skills, Persistent Tasks, Knowledge Points, Artifacts & Citations
+  skillList: () => invoke<SkillView[]>("skill_list"),
+  skillEstimateCost: (req: RunSkillRequest) =>
+    invoke<CostEstimate>("skill_estimate_cost", { req }),
+  taskStartSkill: (req: RunSkillRequest, onEvent: (e: TaskEvent) => void) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("task_start_skill", { req, onEvent: channel });
+  },
+  taskList: (params?: { scopeKind?: string | null; scopeId?: string | null }) =>
+    invoke<TaskView[]>("task_list", {
+      scopeKind: params?.scopeKind ?? null,
+      scopeId: params?.scopeId ?? null,
+    }),
+  taskGet: (taskId: string) => invoke<TaskDetailView>("task_get", { taskId }),
+  taskResume: (taskId: string, onEvent: (e: TaskEvent) => void) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("task_resume", { taskId, onEvent: channel });
+  },
+  taskRetryFailed: (taskId: string, onEvent: (e: TaskEvent) => void) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("task_retry_failed", { taskId, onEvent: channel });
+  },
+  taskCancel: (taskId: string) => invoke<TaskView>("task_cancel", { taskId }),
+  knowledgePointsList: (params?: { courseId?: string | null; materialId?: string | null }) =>
+    invoke<KnowledgePointView[]>("knowledge_points_list", {
+      courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
+    }),
+  artifactsList: (params?: {
+    courseId?: string | null;
+    materialId?: string | null;
+    planId?: string | null;
+    stage?: string | null;
+  }) =>
+    invoke<ArtifactSummary[]>("artifacts_list", {
+      courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
+      planId: params?.planId ?? null,
+      stage: params?.stage ?? null,
+    }),
+  artifactGet: (artifactId: string) => invoke<ArtifactDetail>("artifact_get", { artifactId }),
+  artifactDelete: (artifactId: string) => invoke<void>("artifact_delete", { artifactId }),
+  chunksResolve: (chunkIds: string[]) => invoke<ResolvedChunk[]>("chunks_resolve", { chunkIds }),
+
+  // M2-D: Export Pipelines
+  exportArtifact: (req: ExportArtifactRequest) =>
+    invoke<ExportResult>("export_artifact", { req }),
+  exportCheckTools: () => invoke<ExportToolsStatus>("export_check_tools"),
+
+  // M3-A: Preview & Practice Core
+  previewPrereqCheck: (params: {
+    courseId?: string | null;
+    materialId?: string | null;
+    planId?: string | null;
+    sectionIds?: string[] | null;
+  }) =>
+    invoke<PrereqCheckReport>("preview_prereq_check", {
+      courseId: params.courseId ?? null,
+      materialId: params.materialId ?? null,
+      planId: params.planId ?? null,
+      sectionIds: params.sectionIds ?? null,
+    }),
+  questionsList: (params?: {
+    courseId?: string | null;
+    materialId?: string | null;
+    planId?: string | null;
+    kpId?: string | null;
+    difficulty?: QuestionDifficulty | null;
+    kind?: QuestionKind | null;
+    source?: QuestionSource | null;
+  }) =>
+    invoke<QuestionView[]>("questions_list", {
+      courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
+      planId: params?.planId ?? null,
+      kpId: params?.kpId ?? null,
+      difficulty: params?.difficulty ?? null,
+      kind: params?.kind ?? null,
+      source: params?.source ?? null,
+    }),
+  questionGet: (questionId: string) => invoke<QuestionView>("question_get", { questionId }),
+  questionDelete: (questionId: string) => invoke<void>("question_delete", { questionId }),
+  questionSubmitAttempt: (questionId: string, answerJson: string) =>
+    invoke<AttemptView>("question_submit_attempt", { questionId, answerJson }),
+  attemptAppeal: (attemptId: string, reason: string) =>
+    invoke<AttemptView>("attempt_appeal", { attemptId, reason }),
+  attemptsList: (params?: { questionId?: string | null; courseId?: string | null }) =>
+    invoke<AttemptView[]>("attempts_list", {
+      questionId: params?.questionId ?? null,
+      courseId: params?.courseId ?? null,
+    }),
+  practiceImportExam: (req: PracticeImportExamRequest) =>
+    invoke<ExamImportResult>("practice_import_exam", { req }),
+  practiceGenerate: (req: PracticeGenerateRequest, onEvent: (e: TaskEvent) => void) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("practice_generate", { req, onEvent: channel });
+  },
+
+  // M3-B: Mistakes Notebook, Review/FSRS, Knowledge Graph, Daily Scheduler & Anki/Mindmap Export
+  mistakesList: (params?: {
+    courseId?: string | null;
+    planId?: string | null;
+    kpId?: string | null;
+    status?: MistakeStatus | null;
+    errorType?: MistakeErrorType | string | null;
+  }) =>
+    invoke<MistakeView[]>("mistakes_list", {
+      courseId: params?.courseId ?? null,
+      planId: params?.planId ?? null,
+      kpId: params?.kpId ?? null,
+      status: params?.status ?? null,
+      errorType: params?.errorType ?? null,
+    }),
+  mistakeGet: (mistakeId: string) => invoke<MistakeView>("mistake_get", { mistakeId }),
+  mistakeCreateFromImage: (req: MistakeCreateFromImageRequest) =>
+    invoke<MistakeCreateFromImageResult>("mistake_create_from_image", { req }),
+  mistakeUpdateStatus: (req: MistakeUpdateStatusRequest) =>
+    invoke<MistakeView>("mistake_update_status", { req }),
+  mistakeReadImage: (mistakeId: string) =>
+    invoke<string>("mistake_read_image", { mistakeId }),
+  mistakeVariantsList: (mistakeId: string) =>
+    invoke<QuestionView[]>("mistake_variants_list", { mistakeId }),
+  mistakeClassify: (
+    params: { mistakeId: string; outLang?: string | null },
+    onEvent: (e: TaskEvent) => void,
+  ) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("mistake_classify", {
+      mistakeId: params.mistakeId,
+      outLang: params.outLang ?? null,
+      onEvent: channel,
+    });
+  },
+  mistakeGenerateVariants: (
+    params: {
+      mistakeId: string;
+      count?: number | null;
+      difficulty?: QuestionDifficulty | null;
+      outLang?: string | null;
+      customPrompt?: string | null;
+    },
+    onEvent: (e: TaskEvent) => void,
+  ) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("mistake_generate_variants", {
+      mistakeId: params.mistakeId,
+      count: params.count ?? null,
+      difficulty: params.difficulty ?? null,
+      outLang: params.outLang ?? null,
+      customPrompt: params.customPrompt ?? null,
+      onEvent: channel,
+    });
+  },
+  mistakeExport: (req: MistakeExportRequest) =>
+    invoke<ExportResult>("mistake_export", { req }),
+  reviewDueCards: (params?: {
+    courseId?: string | null;
+    planId?: string | null;
+    limit?: number | null;
+    includeUpcoming?: boolean | null;
+  }) =>
+    invoke<ReviewCardView[]>("review_due_cards", {
+      courseId: params?.courseId ?? null,
+      planId: params?.planId ?? null,
+      limit: params?.limit ?? null,
+      includeUpcoming: params?.includeUpcoming ?? null,
+    }),
+  reviewSubmitRating: (cardId: string, rating: FsrsRating) =>
+    invoke<ReviewSubmitResult>("review_submit_rating", { cardId, rating }),
+  flashcardsList: (params?: { courseId?: string | null; planId?: string | null }) =>
+    invoke<FlashcardView[]>("flashcards_list", {
+      courseId: params?.courseId ?? null,
+      planId: params?.planId ?? null,
+    }),
+  knowledgeGraphGet: (courseId: string) =>
+    invoke<KnowledgeGraph>("knowledge_graph_get", { courseId }),
+  planGenerateSchedule: (planId: string) =>
+    invoke<PlanDailyTaskView[]>("plan_generate_schedule", { planId }),
+  planDailyTasksList: (planId: string) =>
+    invoke<PlanDailyTaskView[]>("plan_daily_tasks_list", { planId }),
+  planDailyTaskUpdateStatus: (taskId: string, completed: boolean) =>
+    invoke<PlanDailyTaskView>("plan_daily_task_update_status", { taskId, completed }),
+  homeTodayTasks: (date?: string | null) =>
+    invoke<PlanDailyTaskView[]>("home_today_tasks", { date: date ?? null }),
+  exportAnki: (req: ExportAnkiRequest) => invoke<ExportAnkiResult>("export_anki", { req }),
+  exportMindmap: (req: ExportMindmapRequest) =>
+    invoke<ExportMindmapResult>("export_mindmap", { req }),
 };
 
 export type MaterialKind = "pdf" | "pptx" | "docx" | "epub" | "md" | "txt" | "ppt" | "doc";
@@ -308,4 +507,541 @@ export interface UsageSummary {
   todayCostCny: number;
   totalCostCny: number;
   byProvider: ProviderUsageSummary[];
+}
+
+export type TaskStatus =
+  | "queued"
+  | "running"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type TaskStepStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "skipped"
+  | "paused";
+
+export interface SkillView {
+  id: string;
+  version: string;
+  source: string;
+  stage: string;
+  scope: string[];
+  name: Record<string, string>;
+  description: Record<string, string>;
+  params: Record<string, unknown>;
+  enabled: boolean;
+  outputType: string;
+}
+
+export interface RunSkillRequest {
+  skillId: string;
+  scopeKind: string;
+  scopeId: string;
+  sectionIds?: string[] | null;
+  detail?: string | null;
+  outLang?: string | null;
+  customPrompt?: string | null;
+  title?: string | null;
+}
+
+export interface CostEstimate {
+  promptTokens: number;
+  completionTokens: number;
+  estimatedCostCny: number;
+  currency: string;
+  stepCount: number;
+  roleUsed: string;
+  modelUsed: string;
+  isDeepseekPricing: boolean;
+}
+
+export interface TaskView {
+  id: string;
+  kind: string;
+  skillId: string | null;
+  scopeKind: string;
+  scopeId: string;
+  title: string;
+  status: TaskStatus;
+  totalSteps: number;
+  completedSteps: number;
+  progressPct: number;
+  actualPromptTokens: number;
+  actualCompletionTokens: number;
+  actualCostCny: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+  artifactId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TaskStepView {
+  id: string;
+  taskId: string;
+  stepKey: string;
+  ord: number;
+  title: string;
+  stepKind: string;
+  status: TaskStepStatus;
+  promptTokens: number;
+  completionTokens: number;
+  attempts: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TaskDetailView {
+  task: TaskView;
+  steps: TaskStepView[];
+}
+
+export interface KnowledgePointView {
+  id: string;
+  courseId: string;
+  materialId: string | null;
+  sectionId: string | null;
+  title: string;
+  summary: string;
+  difficulty: number;
+  importance: number;
+  tags: string[];
+  chunkIds: string[];
+  prereqIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ArtifactSummary {
+  id: string;
+  courseId: string | null;
+  materialId: string | null;
+  planId: string | null;
+  taskId: string | null;
+  skillId: string;
+  stage: string;
+  outputType: string;
+  title: string;
+  outLang: string;
+  detailTier: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResolvedChunk {
+  chunkId: string;
+  materialId: string;
+  materialTitle: string;
+  sectionId: string;
+  sectionTitle: string;
+  pageStart: number;
+  pageEnd: number;
+  bboxJson: string | null;
+  snippet: string;
+}
+
+export interface ArtifactDetail {
+  summary: ArtifactSummary;
+  contentMd: string;
+  sectionIds: string[];
+  citations: Record<string, ResolvedChunk>;
+  metadataJson: string;
+}
+
+export type TaskEvent =
+  | { type: "started"; task: TaskView }
+  | {
+      type: "step_started";
+      taskId: string;
+      stepId: string;
+      stepKey: string;
+      title: string;
+      completedSteps: number;
+      totalSteps: number;
+    }
+  | {
+      type: "step_completed";
+      taskId: string;
+      stepId: string;
+      stepKey: string;
+      completedSteps: number;
+      totalSteps: number;
+    }
+  | {
+      type: "step_failed";
+      taskId: string;
+      stepId: string;
+      stepKey: string;
+      code: string;
+      message: string;
+    }
+  | { type: "completed"; task: TaskView; artifactId: string | null }
+  | { type: "failed"; task: TaskView; code: string; message: string }
+  | { type: "cancelled"; task: TaskView };
+
+export type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf";
+
+export interface ExportArtifactRequest {
+  format: ExportFormat;
+  artifactIds: string[];
+  outputPath: string;
+  includeCitations: boolean;
+  title?: string | null;
+}
+
+export interface ExportResult {
+  outputPath: string;
+  format: ExportFormat;
+  bytesWritten: number;
+  artifactCount: number;
+  missingCitations: number;
+  warnings: string[];
+}
+
+export interface ExportToolsStatus {
+  pandocAvailable: boolean;
+  pandocPath: string | null;
+  pandocVersion: string | null;
+  typstAvailable: boolean;
+  typstPath: string | null;
+  typstVersion: string | null;
+  fontsAvailable: boolean;
+  cjkFonts: string[];
+}
+
+export type QuestionKind =
+  | "mcq"
+  | "tf"
+  | "single_choice"
+  | "multi_choice"
+  | "fill_blank"
+  | "short_answer"
+  | "calculation"
+  | "proof";
+
+export type QuestionDifficulty = "basic" | "intermediate" | "challenge";
+
+export type QuestionSource = "diagnostic" | "ai" | "exam_import" | "variant" | "manual";
+
+export type PrereqStatus = "mastered" | "needs_review" | "untested";
+
+export interface PrereqItem {
+  kpId: string;
+  kpTitle: string;
+  requiredByKpIds: string[];
+  requiredByTitles: string[];
+  status: PrereqStatus;
+  pastAttempts: number;
+  pastAccuracy: number | null;
+  chunkIds: string[];
+}
+
+export interface PrereqCheckReport {
+  courseId: string;
+  overallStatus: "ready" | "needs_review" | "untested" | "no_kp_data";
+  targetKpCount: number;
+  masteredCount: number;
+  needsReviewCount: number;
+  untestedCount: number;
+  items: PrereqItem[];
+}
+
+export interface QuestionView {
+  id: string;
+  courseId: string;
+  materialId: string | null;
+  sectionId: string | null;
+  kpId: string | null;
+  kpIds: string[];
+  source: QuestionSource;
+  kind: QuestionKind;
+  difficulty: QuestionDifficulty;
+  stem: string;
+  options: string[];
+  answerKey: string;
+  rubric: string | null;
+  explanation: string | null;
+  tags: string[];
+  sourceTaskId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RubricCriterionItem {
+  criterion: string;
+  maxPoints: number;
+  awardedPoints?: number | null;
+  comment?: string | null;
+}
+
+export interface AttemptView {
+  id: string;
+  questionId: string;
+  answerJson: string;
+  isCorrect: boolean;
+  score: number;
+  maxScore: number;
+  feedback: string;
+  gradingMode: "objective" | "rubric";
+  rubricBreakdown: RubricCriterionItem[];
+  mistakeId: string | null;
+  originalScore: number | null;
+  originalFeedback: string | null;
+  appealed: boolean;
+  appealReason: string | null;
+  appealedScore: number | null;
+  appealedFeedback: string | null;
+  appealedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type SubjectProfileId =
+  | "auto"
+  | "stem_math"
+  | "stem_engineering"
+  | "humanities"
+  | "social_science"
+  | "medicine_bio";
+
+export interface SubjectWeightMatrixInput {
+  questionTypeWeights?: Record<string, number>;
+  focusDimensionWeights?: Record<string, number>;
+}
+
+export interface PracticeGenerateRequest {
+  scopeKind: string;
+  scopeId: string;
+  sectionIds?: string[] | null;
+  difficulty?: QuestionDifficulty | null;
+  count?: number | null;
+  questionTypes?: QuestionKind[] | null;
+  kpIds?: string[] | null;
+  subjectProfile?: SubjectProfileId | null;
+  weightMatrix?: SubjectWeightMatrixInput | null;
+  outLang?: string | null;
+  customPrompt?: string | null;
+  title?: string | null;
+}
+
+export interface PracticeImportExamRequest {
+  filePath?: string | null;
+  materialId?: string | null;
+  courseId?: string | null;
+  planId?: string | null;
+  outLang?: string | null;
+}
+
+export interface ExamImportResult {
+  material: Material;
+  task: TaskView;
+  importedCount: number;
+  questions: QuestionView[];
+}
+
+export type MistakeStatus = "open" | "reviewed" | "resolved";
+export type MistakeErrorType =
+  | "concept_unclear"
+  | "misread_question"
+  | "calculation_error"
+  | "method_unknown"
+  | "knowledge_gap";
+
+export interface MistakeView {
+  id: string;
+  courseId: string;
+  questionId: string | null;
+  attemptId: string | null;
+  kpId: string | null;
+  kpIds?: string[];
+  kpTitle?: string | null;
+  status: MistakeStatus;
+  errorType: MistakeErrorType | string;
+  errorReason: string | null;
+  diagnosis: string | null;
+  sourceImagePath: string | null;
+  stem: string;
+  notes: string | null;
+  answerKey?: string | null;
+  explanation?: string | null;
+  variantQuestionIds: string[];
+  variantCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MistakeCreateFromImageRequest {
+  courseId: string;
+  imagePath: string;
+  kpId?: string | null;
+  notes?: string | null;
+}
+
+export interface MistakeCreateFromImageResult {
+  mistake: MistakeView;
+  ocrText: string;
+  visionUsed: boolean;
+  warnings: string[];
+}
+
+export interface MistakeUpdateStatusRequest {
+  mistakeId: string;
+  status?: MistakeStatus | null;
+  notes?: string | null;
+  errorType?: MistakeErrorType | string | null;
+  errorReason?: string | null;
+  diagnosis?: string | null;
+  kpId?: string | null;
+}
+
+export interface MistakeExportRequest {
+  courseId?: string | null;
+  planId?: string | null;
+  status?: MistakeStatus | null;
+  errorType?: MistakeErrorType | null;
+  mistakeIds?: string[] | null;
+  format: ExportFormat;
+  outputPath: string;
+  includeCitations?: boolean;
+  title?: string | null;
+}
+
+export type MasteryTier = "weak" | "learning" | "mastered";
+
+export interface KnowledgeGraphNode {
+  id: string;
+  title: string;
+  summary: string;
+  difficulty: number;
+  importance: number;
+  masteryScore: number;
+  tier: MasteryTier;
+  attemptCount: number;
+  accuracy: number | null;
+  openMistakeCount: number;
+  dueCardCount: number;
+  chunkIds: string[];
+}
+
+export interface KnowledgeGraphEdge {
+  fromId: string;
+  toId: string;
+  strength: number;
+}
+
+export interface KnowledgeGraph {
+  courseId: string;
+  nodes: KnowledgeGraphNode[];
+  edges: KnowledgeGraphEdge[];
+}
+
+export type ReviewCardState = "new" | "learning" | "review" | "relearning";
+export type FsrsRating = 1 | 2 | 3 | 4;
+
+export interface ReviewCardView {
+  id: string;
+  courseId: string;
+  flashcardId: string | null;
+  kpId: string | null;
+  kpTitle?: string | null;
+  front: string;
+  back: string;
+  tags: string[];
+  state: ReviewCardState;
+  reps: number;
+  lapses: number;
+  stability: number;
+  difficulty: number;
+  dueAt: number;
+  lastReviewAt: number | null;
+  nextIntervalsDays?: Partial<Record<FsrsRating, number>> | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ReviewSubmitResult {
+  card: ReviewCardView;
+  logId: string;
+  rating: FsrsRating;
+  elapsedDays: number;
+  scheduledDays: number;
+  nextDueAt: number;
+  stateBefore: string;
+  stateAfter: string;
+}
+
+export interface FlashcardView {
+  id: string;
+  courseId: string;
+  kpId: string | null;
+  kpTitle?: string | null;
+  front: string;
+  back: string;
+  tags: string[];
+  sourceTaskId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type LearningStage = "preview" | "learn" | "practice" | "mistakes" | "review";
+
+export interface PlanDailyTaskView {
+  id: string;
+  planId: string;
+  planTitle?: string | null;
+  courseId: string | null;
+  kpId: string | null;
+  kpTitle?: string | null;
+  stage: LearningStage;
+  title: string;
+  scheduledDate: string;
+  ord: number;
+  completed: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AnkiExportFormat = "apkg" | "csv";
+
+export interface ExportAnkiRequest {
+  courseId?: string | null;
+  planId?: string | null;
+  kpId?: string | null;
+  cardIds?: string[] | null;
+  format: AnkiExportFormat;
+  outputPath: string;
+  title?: string | null;
+  deckName?: string | null;
+}
+
+export interface ExportAnkiResult {
+  outputPath: string;
+  format: AnkiExportFormat;
+  cardCount: number;
+  bytesWritten: number;
+}
+
+export type MindmapExportFormat = "markmap_html" | "xmind" | "opml";
+
+export interface ExportMindmapRequest {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  format: MindmapExportFormat;
+  outputPath: string;
+  title?: string | null;
+}
+
+export interface ExportMindmapResult {
+  outputPath: string;
+  format: MindmapExportFormat;
+  nodeCount: number;
+  bytesWritten: number;
 }

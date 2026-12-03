@@ -1,5 +1,6 @@
 import { createHashRouter } from "react-router";
 import { AppShell } from "@/app/AppShell";
+import { ArtifactDetailPage } from "@/features/artifacts/ArtifactDetailPage";
 import { CourseDetailPage } from "@/features/courses/CourseDetailPage";
 import { CoursesPage } from "@/features/courses/CoursesPage";
 import { HomePage } from "@/features/home/HomePage";
@@ -23,6 +24,7 @@ export const router = createHashRouter([
       { path: "files", element: <SingleFilePage /> },
       { path: "plans", element: <PlansPage /> },
       { path: "plans/:planId", element: <PlanDetailPage /> },
+      { path: "artifacts/:artifactId", element: <ArtifactDetailPage /> },
       { path: "reader/:materialId", element: <MaterialReaderPage /> },
       { path: "skills", element: <SkillsPage /> },
       { path: "playground", element: <PlaygroundPage /> },

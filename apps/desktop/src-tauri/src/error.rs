@@ -36,6 +36,14 @@ impl AppError {
         Self::new("http", message)
     }
 
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new("rate_limited", message)
+    }
+
+    pub fn json_invalid(message: impl Into<String>) -> Self {
+        Self::new("json_invalid", message)
+    }
+
     pub fn network(message: impl Into<String>) -> Self {
         Self::new("network", message)
     }
@@ -98,6 +106,67 @@ impl AppError {
 
     pub fn plan_not_found(id: &str) -> Self {
         Self::new("plan_not_found", format!("Study plan not found: {id}"))
+    }
+
+    pub fn task_interrupted(message: impl Into<String>) -> Self {
+        Self::new("task_interrupted", message)
+    }
+
+    pub fn task_not_found(id: &str) -> Self {
+        Self::new("task_not_found", format!("Task not found: {id}"))
+    }
+
+    pub fn task_invalid_state(message: impl Into<String>) -> Self {
+        Self::new("task_invalid_state", message)
+    }
+
+    pub fn skill_not_found(id: &str) -> Self {
+        Self::new("skill_not_found", format!("Skill not found: {id}"))
+    }
+
+    pub fn skill_invalid(message: impl Into<String>) -> Self {
+        Self::new("skill_invalid", message)
+    }
+
+    pub fn artifact_not_found(id: &str) -> Self {
+        Self::new("artifact_not_found", format!("Artifact not found: {id}"))
+    }
+
+    pub fn export_tool_missing(tool: &str) -> Self {
+        Self::new(
+            "export_tool_missing",
+            format!("Required export tool not found: {tool}"),
+        )
+    }
+
+    pub fn export_failed(message: impl Into<String>) -> Self {
+        Self::new("export_failed", message)
+    }
+
+    pub fn question_not_found(id: &str) -> Self {
+        Self::new("question_not_found", format!("Question not found: {id}"))
+    }
+
+    pub fn attempt_not_found(id: &str) -> Self {
+        Self::new("attempt_not_found", format!("Attempt not found: {id}"))
+    }
+
+    pub fn mistake_not_found(id: &str) -> Self {
+        Self::new("mistake_not_found", format!("Mistake not found: {id}"))
+    }
+
+    pub fn review_card_not_found(id: &str) -> Self {
+        Self::new(
+            "review_card_not_found",
+            format!("Review card not found: {id}"),
+        )
+    }
+
+    pub fn plan_task_not_found(id: &str) -> Self {
+        Self::new(
+            "plan_task_not_found",
+            format!("Plan daily task not found: {id}"),
+        )
     }
 }
 

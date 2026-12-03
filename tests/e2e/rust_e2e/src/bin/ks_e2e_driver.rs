@@ -1,33 +1,83 @@
 //! Cross-layer Rust E2E driver binary (`ks_e2e_driver`).
 //!
-//! Invoked by `tests/e2e/integration/test_cross_layer_workflows.py` for full-stack
-//! scenarios (`T3-01`, `T3-06`, `T3-09`, `T4-01`..`T4-06`). Runs real `knowstar_lib`
-//! operations (SQLite, `SidecarManager`, `import_material`, `rag_search`, `plan_upsert`,
-//! `enrich_doctree_with_vision`) and writes serialized IPC payloads to `--out <bridge.json>`.
+//! Invoked by `tests/e2e/integration/test_cross_layer_workflows.py` (and M2/M3 integration suites)
+//! for full-stack scenarios (`T3-01`, `T3-06`, `T3-09`, `T4-01`..`T4-06`, plus M2/M3 scenarios).
+//! Runs real `knowstar_lib` operations and writes serialized IPC payloads to `--out <bridge.json>`.
 
-#[cfg(not(feature = "m1"))]
+#[cfg(any(feature = "m2_b", feature = "m2"))]
+mod driver_m2;
+
+#[cfg(feature = "m3")]
+mod driver_m3;
+
+#[cfg(not(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3")))]
 fn main() {
-    eprintln!("ks_e2e_driver requires `--features m1`");
+    eprintln!("ks_e2e_driver requires `--features m1`, `m2_b`, `m2`, or `m3`");
     std::process::exit(2);
 }
 
-#[cfg(feature = "m1")]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ErrorPayload {
+    pub(crate) code: String,
+    pub(crate) message: String,
+}
+
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct BridgePatch {
+    pub(crate) search_hits: Vec<knowstar_lib::rag::search::SearchHit>,
+    pub(crate) import_error: Option<ErrorPayload>,
+    pub(crate) extra: HashMap<String, serde_json::Value>,
+    pub(crate) skills: Option<Vec<serde_json::Value>>,
+    pub(crate) tasks: Option<Vec<serde_json::Value>>,
+    pub(crate) knowledge_points: Option<Vec<serde_json::Value>>,
+    pub(crate) artifacts: Option<Vec<serde_json::Value>>,
+    pub(crate) resolved_chunks: Option<HashMap<String, serde_json::Value>>,
+    pub(crate) export_paths: Option<HashMap<String, String>>,
+    pub(crate) questions: Option<Vec<serde_json::Value>>,
+    pub(crate) attempts: Option<Vec<serde_json::Value>>,
+    pub(crate) mistakes: Option<Vec<serde_json::Value>>,
+    pub(crate) review_cards: Option<Vec<serde_json::Value>>,
+    pub(crate) knowledge_graph: Option<serde_json::Value>,
+    pub(crate) today_tasks: Option<Vec<serde_json::Value>>,
+}
+
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+use std::collections::HashMap;
+
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[allow(dead_code)]
+pub(crate) fn fixture_str(
+    fixtures: &HashMap<String, std::path::PathBuf>,
+    key: &str,
+) -> Result<String, String> {
+    fixtures
+        .get(key)
+        .map(|p| p.to_string_lossy().to_string())
+        .ok_or_else(|| format!("Missing required --fixture {key}=..."))
+}
+
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
 #[tokio::main]
 async fn main() {
-    if let Err(err) = m1_impl::run().await {
+    if let Err(err) = driver_impl::run().await {
         eprintln!("ks_e2e_driver error: {err}");
         std::process::exit(1);
     }
 }
 
-#[cfg(feature = "m1")]
-mod m1_impl {
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+mod driver_impl {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
     use knowstar_lib::db::open_db;
     use knowstar_lib::llm::ModelCaps;
+    use knowstar_lib::llm::gateway::LlmGateway;
     use knowstar_lib::materials::import::import_material;
     use knowstar_lib::materials::{
         Course, ImportEvent, Material, MaterialDetail, ParseStatus, StudyPlan, StudyPlanInput,
@@ -48,12 +98,7 @@ mod m1_impl {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ErrorPayload {
-        code: String,
-        message: String,
-    }
+    use super::{BridgePatch, ErrorPayload, fixture_str};
 
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -68,6 +113,30 @@ mod m1_impl {
         slide_images: HashMap<String, HashMap<i32, String>>,
         import_error: Option<ErrorPayload>,
         extra: HashMap<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skills: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tasks: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        knowledge_points: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifacts: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_chunks: Option<HashMap<String, serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        export_paths: Option<HashMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        questions: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempts: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mistakes: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review_cards: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        knowledge_graph: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        today_tasks: Option<Vec<serde_json::Value>>,
     }
 
     struct CliArgs {
@@ -110,22 +179,13 @@ mod m1_impl {
         })
     }
 
-    fn fixture_str(fixtures: &HashMap<String, PathBuf>, key: &str) -> Result<String, String> {
-        fixtures
-            .get(key)
-            .map(|p| p.to_string_lossy().to_string())
-            .ok_or_else(|| format!("Missing required --fixture {key}=..."))
-    }
-
     fn snapshot_state(
         state: &Arc<AppState>,
         scenario: &str,
-        mut search_hits: Vec<SearchHit>,
-        import_error: Option<ErrorPayload>,
-        extra: HashMap<String, serde_json::Value>,
+        mut patch: BridgePatch,
     ) -> Result<BridgePayload, String> {
         let mut seen_chunks = std::collections::HashSet::new();
-        search_hits.retain(|h| seen_chunks.insert(h.chunk_id.clone()));
+        patch.search_hits.retain(|h| seen_chunks.insert(h.chunk_id.clone()));
         let conn = state.db.lock().map_err(|_| "db lock poisoned".to_string())?;
         let courses = course_list(&conn, true).map_err(|e| e.to_string())?;
         let materials = material_list(&conn, None, false).map_err(|e| e.to_string())?;
@@ -173,11 +233,23 @@ mod m1_impl {
             materials,
             details,
             plans,
-            search_hits,
+            search_hits: patch.search_hits,
             material_bytes,
             slide_images,
-            import_error,
-            extra,
+            import_error: patch.import_error,
+            extra: patch.extra,
+            skills: patch.skills,
+            tasks: patch.tasks,
+            knowledge_points: patch.knowledge_points,
+            artifacts: patch.artifacts,
+            resolved_chunks: patch.resolved_chunks,
+            export_paths: patch.export_paths,
+            questions: patch.questions,
+            attempts: patch.attempts,
+            mistakes: patch.mistakes,
+            review_cards: patch.review_cards,
+            knowledge_graph: patch.knowledge_graph,
+            today_tasks: patch.today_tasks,
         })
     }
 
@@ -185,19 +257,25 @@ mod m1_impl {
         let cli = parse_args()?;
         std::fs::create_dir_all(&cli.data_dir).map_err(|e| e.to_string())?;
         let conn = open_db(&cli.data_dir.join("knowstar.db")).map_err(|e| e.to_string())?;
+        let http = reqwest::Client::new();
+        let llm = Arc::new(LlmGateway::new(http.clone()));
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
-            http: reqwest::Client::new(),
+            http,
+            llm,
             streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
             sidecar: Arc::new(SidecarManager::new(None)),
             data_dir: cli.data_dir.clone(),
+            resource_dir: None,
             app_version: "0.1.0".to_string(),
         });
 
         let mut search_hits: Vec<SearchHit> = Vec::new();
         let mut import_error: Option<ErrorPayload> = None;
         let mut extra: HashMap<String, serde_json::Value> = HashMap::new();
+        let mut patch = BridgePatch::default();
 
         match cli.scenario.as_str() {
             "T3-01" => {
@@ -433,6 +511,8 @@ mod m1_impl {
                             output_lang: None,
                             theme: Theme::Light,
                             roles,
+                            pandoc_path: None,
+                            typst_path: None,
                         },
                     )
                     .map_err(|e| e.to_string())?;
@@ -758,10 +838,66 @@ mod m1_impl {
                     serde_json::Value::Bool(m1.sha256 == m2.sha256),
                 );
             }
-            other => return Err(format!("Unsupported scenario: {other}")),
+            s if s.starts_with("T3-M2-") || s.starts_with("T4-M2-") => {
+                #[cfg(any(feature = "m2_b", feature = "m2"))]
+                {
+                    let handled =
+                        super::driver_m2::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                    if !handled {
+                        return Err(format!("Unsupported M2 scenario: {s}"));
+                    }
+                }
+                #[cfg(not(any(feature = "m2_b", feature = "m2")))]
+                {
+                    return Err(format!("Scenario {s} requires `--features m2_b` or `m2`"));
+                }
+            }
+            s if s.starts_with("T3-M3-") || s.starts_with("T4-M3-") => {
+                #[cfg(feature = "m3")]
+                {
+                    let handled =
+                        super::driver_m3::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                    if !handled {
+                        return Err(format!("Unsupported M3 scenario: {s}"));
+                    }
+                }
+                #[cfg(not(feature = "m3"))]
+                {
+                    return Err(format!("Scenario {s} requires `--features m3`"));
+                }
+            }
+            other => {
+                #[allow(unused_mut)]
+                let mut handled = false;
+                #[cfg(any(feature = "m2_b", feature = "m2"))]
+                if !handled {
+                    handled =
+                        super::driver_m2::run_scenario(other, &state, &cli.fixtures, &mut patch)
+                            .await?;
+                }
+                #[cfg(feature = "m3")]
+                if !handled {
+                    handled =
+                        super::driver_m3::run_scenario(other, &state, &cli.fixtures, &mut patch)
+                            .await?;
+                }
+                if !handled {
+                    return Err(format!("Unsupported scenario: {other}"));
+                }
+            }
         }
 
-        let payload = snapshot_state(&state, &cli.scenario, search_hits, import_error, extra)?;
+        if !search_hits.is_empty() {
+            patch.search_hits.extend(search_hits);
+        }
+        if import_error.is_some() {
+            patch.import_error = import_error;
+        }
+        if !extra.is_empty() {
+            patch.extra.extend(extra);
+        }
+
+        let payload = snapshot_state(&state, &cli.scenario, patch)?;
         if let Some(parent) = cli.out.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }

@@ -62,6 +62,11 @@ _FONT_5X7: Dict[str, List[str]] = {
     "X": ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
     "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
     "Z": ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+    "=": ["00000", "00000", "11111", "00000", "11111", "00000", "00000"],
+    "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+    "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+    ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
 }
 
 
@@ -836,6 +841,83 @@ def generate_all_fixtures(output_dir: Path) -> Dict[str, str]:
 
     files["corrupt_png"] = output_dir / "corrupt_image.png"
     files["corrupt_png"].write_bytes(b"\x89PNG\r\n\x1a\nCORRUPTED_PNG_PAYLOAD")
+
+    # 10. M2 / M3 fixtures: 200-page textbook PDF, sample exam PDF, mistake photo PNG
+    chapter_specs = [
+        ("Limits and Continuity", "Epsilon-delta definitions, squeeze theorem, and asymptotic limits"),
+        ("Derivatives and Differentiation", "Chain rule, implicit differentiation, and Taylor linearization"),
+        ("Definite and Indefinite Integrals", "Riemann sums, integration by parts, and fundamental theorem"),
+        ("Linear Algebra and Eigenvalues", "Matrix rank, orthogonal projections, and det(A - lambda I) = 0"),
+        ("Differential Equations", "First-order linear ODEs, characteristic roots, and stability"),
+        ("Probability and Distributions", "Bayes theorem, expectation, variance, and normal approximations"),
+        ("Vector Calculus", "Gradient, divergence, curl, and Stokes theorem over manifolds"),
+        ("Fourier Analysis", "Orthogonal trigonometric series, transforms, and Parseval identity"),
+        ("Graph Algorithms", "Shortest paths, Dijkstra priority queues, and dynamic programming"),
+        ("Numerical Optimization", "Convexity, gradient descent step size, and Newton-Raphson convergence"),
+    ]
+    tb_pages: List[Dict[str, object]] = []
+    tb_outlines: List[Tuple[str, int]] = []
+    for ch_idx, (ch_title, ch_topic) in enumerate(chapter_specs, start=1):
+        tb_outlines.append((f"Chapter {ch_idx}: {ch_title}", (ch_idx - 1) * 20))
+        for local_p in range(1, 21):
+            global_p = (ch_idx - 1) * 20 + local_p
+            marker = f"KS_TB200_CH{ch_idx:02d}_P{global_p:03d}"
+            header = (
+                f"Chapter {ch_idx}: {ch_title}"
+                if local_p == 1
+                else f"Chapter {ch_idx} Section {local_p}: {ch_title}"
+            )
+            tb_pages.append(
+                {
+                    "text_lines": [
+                        header,
+                        f"Marker: {marker}",
+                        f"Core concept ({marker}): {ch_topic} with rigorous proof and worked examples.",
+                        f"Key equation for page {global_p}: det(A - lambda I) = 0 and f(x + h) = f(x) + h f'(x).",
+                        f"Practice takeaway {global_p}: connect chapter {ch_idx} definitions to problem-solving steps.",
+                    ]
+                }
+            )
+    files["textbook_200p_pdf"] = output_dir / "textbook_200p.pdf"
+    files["textbook_200p_pdf"].write_bytes(_build_pdf(tb_pages, outlines=tb_outlines))
+
+    sample_exam_pdf = _build_pdf(
+        pages=[
+            {
+                "text_lines": [
+                    "Part I: Objective Questions (KS_EXAM_PART1)",
+                    "Q1 [MCQ] KS_EXAM_OBJ_Q1: What is the derivative of sin(2x)? (A) 2cos(2x) (B) cos(2x) (C) -2cos(2x) (D) sin(2x)",
+                    "Q2 [MCQ] KS_EXAM_OBJ_Q2: For det(A - lambda I) = 0, eigenvalues of diag(3, 5) are: (A) 3, 5 (B) 1, 8 (C) 0, 15 (D) -3, -5",
+                    "Q3 [TF] KS_EXAM_OBJ_Q3: True or False: Every continuous function on [a, b] is Riemann integrable. Answer: True",
+                ]
+            },
+            {
+                "text_lines": [
+                    "Part II: Subjective Problems (KS_EXAM_PART2)",
+                    "Q4 [Calculation] KS_EXAM_SUBJ_Q4: Compute the eigenvalues of A = [[4, 1], [2, 3]] and show the characteristic polynomial.",
+                    "Q5 [Short Answer] KS_EXAM_SUBJ_Q5: Explain why gradient descent requires bounded step size eta < 2/L for L-smooth convex functions.",
+                ]
+            },
+        ],
+        outlines=[
+            ("Part I: Objective Questions", 0),
+            ("Part II: Subjective Problems", 1),
+        ],
+    )
+    files["sample_exam_pdf"] = output_dir / "sample_exam.pdf"
+    files["sample_exam_pdf"].write_bytes(sample_exam_pdf)
+
+    mistake_lines = [
+        "Problem: Solve 2x + 5 = 17",
+        "Student answer: x = 5",
+        "Correct answer: x = 6",
+        "KS MISTAKE PHOTO 2026",
+    ]
+    mistake_png = _try_render_pillow_png(mistake_lines, width=900, height=260) or _encode_png_rgb(
+        *_render_bitmap_rgb(["PROBLEM: 2X + 5 = 17", "STUDENT: X = 5", "CORRECT: X = 6", "KS MISTAKE 2026"])
+    )
+    files["mistake_photo_png"] = output_dir / "mistake_photo.png"
+    files["mistake_photo_png"].write_bytes(mistake_png)
 
     manifest = {k: str(v) for k, v in files.items()}
     (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

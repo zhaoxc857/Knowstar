@@ -1,6 +1,8 @@
 pub mod commands;
 pub mod db;
 pub mod error;
+pub mod export;
+pub mod learning;
 pub mod llm;
 pub mod materials;
 pub mod providers;
@@ -8,7 +10,9 @@ pub mod rag;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
+pub mod skills;
 pub mod state;
+pub mod tasks;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +20,7 @@ use std::time::Duration;
 
 use tauri::Manager;
 
+use crate::llm::gateway::LlmGateway;
 use crate::secrets::KeyringStore;
 use crate::sidecar::SidecarManager;
 use crate::state::AppState;
@@ -47,19 +52,29 @@ pub fn run() {
             {
                 log::warn!("Recovered {recovered} interrupted material import(s) on startup");
             }
+            if let Ok(recovered_tasks) = tasks::recover_interrupted_tasks(&conn)
+                && recovered_tasks > 0
+            {
+                log::warn!("Recovered {recovered_tasks} interrupted task(s) on startup");
+            }
+            skills::seed_builtin_skills(&conn)?;
 
             let resource_dir = app.path().resource_dir().ok();
             let http = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(15))
                 .build()?;
+            let llm = Arc::new(LlmGateway::new(http.clone()));
 
             let state = Arc::new(AppState {
                 db: Mutex::new(conn),
                 secrets: Arc::new(KeyringStore),
                 http,
+                llm,
                 streams: Arc::new(Mutex::new(HashMap::new())),
-                sidecar: Arc::new(SidecarManager::new(resource_dir)),
+                tasks: Arc::new(Mutex::new(HashMap::new())),
+                sidecar: Arc::new(SidecarManager::new(resource_dir.clone())),
                 data_dir,
+                resource_dir,
                 app_version: app.package_info().version.to_string(),
             });
 
@@ -99,6 +114,49 @@ pub fn run() {
             commands::provider_balance,
             commands::material_reindex,
             commands::material_generate_outline,
+            commands::skill_list,
+            commands::skill_estimate_cost,
+            commands::task_start_skill,
+            commands::task_list,
+            commands::task_get,
+            commands::task_resume,
+            commands::task_retry_failed,
+            commands::task_cancel,
+            commands::knowledge_points_list,
+            commands::artifacts_list,
+            commands::artifact_get,
+            commands::artifact_delete,
+            commands::chunks_resolve,
+            commands::export_artifact,
+            commands::export_check_tools,
+            commands::preview_prereq_check,
+            commands::questions_list,
+            commands::question_get,
+            commands::question_delete,
+            commands::question_submit_attempt,
+            commands::attempt_appeal,
+            commands::attempts_list,
+            commands::practice_import_exam,
+            commands::practice_generate,
+            commands::mistakes_list,
+            commands::mistake_get,
+            commands::mistake_create_from_image,
+            commands::mistake_update_status,
+            commands::mistake_read_image,
+            commands::mistake_variants_list,
+            commands::mistake_classify,
+            commands::mistake_generate_variants,
+            commands::mistake_export,
+            commands::review_due_cards,
+            commands::review_submit_rating,
+            commands::flashcards_list,
+            commands::knowledge_graph_get,
+            commands::plan_generate_schedule,
+            commands::plan_daily_tasks_list,
+            commands::plan_daily_task_update_status,
+            commands::home_today_tasks,
+            commands::export_anki,
+            commands::export_mindmap,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

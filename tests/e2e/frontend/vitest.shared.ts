@@ -29,6 +29,7 @@ export function createE2EVitestConfig(relativeIncludes: string[]) {
         { find: "react-router", replacement: path.join(desktopModules, "react-router") },
         { find: "@tanstack/react-query", replacement: path.join(desktopModules, "@tanstack/react-query") },
         { find: "@tauri-apps/api", replacement: path.join(desktopModules, "@tauri-apps/api") },
+        { find: "@tauri-apps/plugin-dialog", replacement: path.join(desktopModules, "@tauri-apps/plugin-dialog") },
         { find: "@testing-library/react", replacement: path.join(desktopModules, "@testing-library/react") },
         { find: "@testing-library/jest-dom", replacement: path.join(desktopModules, "@testing-library/jest-dom") },
         { find: "vitest", replacement: path.join(desktopModules, "vitest") },
