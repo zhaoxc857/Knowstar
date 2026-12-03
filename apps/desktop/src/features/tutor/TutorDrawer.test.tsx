@@ -10,6 +10,7 @@ import {
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
 import { TutorDrawer } from "./TutorDrawer";
+import { normalizeTutorCitations } from "./citationNormalize";
 
 const eventHandlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
 
@@ -207,6 +208,7 @@ describe("TutorDrawer", () => {
         "/reader/m_la?page=12&chunkId=ck_la_04",
       ),
     );
+    expect(useTutorDrawerStore.getState().isOpen).toBe(false);
   });
 
   it("cancels active stream on Stop, ignores late deltas, and closes on Escape", async () => {
@@ -265,5 +267,305 @@ describe("TutorDrawer", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(useTutorDrawerStore.getState().isOpen).toBe(false);
+  });
+
+  it("normalizes nested 4-space lists and currency $ while preserving multi-line $$ math and indented code blocks", () => {
+    expect(
+      normalizeTutorCitations("- Item 1\n    - Nested [cite:c1|p.1] and [[cite:c2|p.2]]"),
+    ).toBe("- Item 1\n    - Nested [[cite:c1|p.1]] and [[cite:c2|p.2]]");
+
+    expect(
+      normalizeTutorCitations("- Item 1\n\n    code [cite:c_code]\n\nAfter [cite:c3]."),
+    ).toBe("- Item 1\n\n    code [cite:c_code]\n\nAfter [[cite:c3]].");
+
+    expect(
+      normalizeTutorCitations("$$\nx + [cite:c1]\n+ [[cite:c2|p.2]]\n$$\nAfter [cite:c3]."),
+    ).toBe("$$\nx + [cite:c1]\n+ [[cite:c2|p.2]]\n$$\nAfter [[cite:c3]].");
+
+    expect(normalizeTutorCitations("It costs $50 and see [cite:c1|p.1].")).toBe(
+      "It costs $50 and see [[cite:c1|p.1]].",
+    );
+    expect(normalizeTutorCitations("[[cite:c1|p.1]")).toBe("[[cite:c1|p.1]");
+  });
+
+  it("buffers and replays fast llm:delta/done/error emitted before tutorSend resolves", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_fast",
+      title: "Fast Race",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    vi.spyOn(api, "chunksResolve").mockResolvedValue([SAMPLE_CHUNK]);
+
+    vi.spyOn(api, "tutorSend")
+      .mockImplementationOnce(async () => {
+        emitTauriEvent("llm:delta", {
+          streamId: "st_fast_1",
+          sessionId: "sess_fast",
+          messageId: "a_fast_1",
+          delta: "Instant reply [[cite:ck_la_04|p.12]].",
+          reasoningDelta: null,
+        });
+        emitTauriEvent("llm:done", {
+          streamId: "st_fast_1",
+          sessionId: "sess_fast",
+          messageId: "a_fast_1",
+          content: "Instant reply [[cite:ck_la_04|p.12]].",
+          citations: [SAMPLE_CHUNK],
+          usage: { promptTokens: 12, completionTokens: 8 },
+          cancelled: false,
+        });
+        return {
+          streamId: "st_fast_1",
+          userMessageId: "u_fast_1",
+          assistantMessageId: "a_fast_1",
+        };
+      })
+      .mockImplementationOnce(async () => {
+        emitTauriEvent("llm:error", {
+          streamId: "st_fast_2",
+          sessionId: "sess_fast",
+          messageId: "a_fast_2",
+          code: "network_error",
+          message: "Immediate connection refused",
+        });
+        return {
+          streamId: "st_fast_2",
+          userMessageId: "u_fast_2",
+          assistantMessageId: "a_fast_2",
+        };
+      });
+
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_fast" });
+    renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(input, { target: { value: "Fast question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() => expect(screen.getByText(/Instant reply/)).toBeInTheDocument());
+    expect(screen.getByTestId("tutor-citation-list")).toHaveTextContent("Linear Algebra");
+    expect(screen.queryByTestId("tutor-stop-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
+
+    // Fast error before tutorSend resolves also exits streaming cleanly
+    fireEvent.change(input, { target: { value: "Fast error question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Immediate connection refused/)).toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("tutor-stop-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
+  });
+
+  it("preserves cancelled llm:done citations and avoids stray placeholder on pre-delta cancel", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_cancel_cite",
+      title: "Cancel Cite Test",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({
+      session,
+      messages: [
+        {
+          id: "u_pre",
+          sessionId: "sess_cancel_cite",
+          role: "user",
+          content: "Pre-delta cancel turn",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:00.000Z",
+        },
+        {
+          id: "a_pre",
+          sessionId: "sess_cancel_cite",
+          role: "assistant",
+          content: "",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:01.000Z",
+        },
+      ],
+    });
+    vi.spyOn(api, "tutorSend")
+      .mockResolvedValueOnce({
+        streamId: "st_cc_1",
+        userMessageId: "u_cc_1",
+        assistantMessageId: "a_cc_1",
+      })
+      .mockResolvedValueOnce({
+        streamId: "st_cc_2",
+        userMessageId: "u_pre",
+        assistantMessageId: "a_pre",
+      });
+    vi.spyOn(api, "tutorCancel").mockResolvedValue();
+    vi.spyOn(api, "chunksResolve").mockResolvedValue([SAMPLE_CHUNK]);
+
+    useTutorDrawerStore
+      .getState()
+      .openTutor({ scopeType: "global" }, { sessionId: "sess_cancel_cite" });
+    renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(input, { target: { value: "Partial then cancel" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
+    act(() => {
+      emitTauriEvent("llm:delta", {
+        streamId: "st_cc_1",
+        sessionId: "sess_cancel_cite",
+        messageId: "a_cc_1",
+        delta: "Partial [cite:ck_la_04|p.12]",
+        reasoningDelta: null,
+      });
+    });
+    await waitFor(() => expect(screen.getByText(/Partial/)).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("tutor-stop-btn"));
+    await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument());
+
+    // Late delta must still be ignored, while terminal cancelled llm:done delivers citations
+    act(() => {
+      emitTauriEvent("llm:delta", {
+        streamId: "st_cc_1",
+        sessionId: "sess_cancel_cite",
+        messageId: "a_cc_1",
+        delta: " should_not_appear",
+        reasoningDelta: null,
+      });
+      emitTauriEvent("llm:done", {
+        streamId: "st_cc_1",
+        sessionId: "sess_cancel_cite",
+        messageId: "a_cc_1",
+        content: "Partial [[cite:ck_la_04|p.12]]",
+        citations: [SAMPLE_CHUNK],
+        usage: { promptTokens: 20, completionTokens: 5 },
+        cancelled: true,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("tutor-citation-list")).toHaveTextContent("Linear Algebra"),
+    );
+    expect(screen.queryByText(/should_not_appear/)).toBeNull();
+
+    // Pre-delta cancel even with empty placeholder in session messages must not leave "…" bubble
+    fireEvent.change(input, { target: { value: "Pre-delta cancel turn" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    const stopBtn2 = await screen.findByTestId("tutor-stop-btn");
+    fireEvent.click(stopBtn2);
+    await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument());
+    expect(screen.queryByText("…")).toBeNull();
+  });
+
+  it("isolates active stream on scope switch and filters entity-bound sibling sessions from broad course scope", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const mistakeSession: TutorSession = {
+      id: "sess_mistake",
+      title: "Mistake Diagnosis",
+      scopeType: "course",
+      scopeId: "cA",
+      materialId: null,
+      kpId: "kp1",
+      mistakeId: "ms1",
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:05:00.000Z",
+      updatedAt: "2026-12-03T10:05:00.000Z",
+    };
+    const courseASession: TutorSession = {
+      id: "sess_cA",
+      title: "Course A General",
+      scopeType: "course",
+      scopeId: "cA",
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+
+    vi.spyOn(api, "tutorSessionList").mockImplementation(async (params) => {
+      if (params?.scopeId === "cA") return [mistakeSession, courseASession];
+      return [];
+    });
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({
+      session: courseASession,
+      messages: [],
+    });
+    vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_course_A",
+      userMessageId: "u_cA",
+      assistantMessageId: "a_cA",
+    });
+    const cancelSpy = vi.spyOn(api, "tutorCancel").mockResolvedValue();
+
+    useTutorDrawerStore.getState().openTutor({
+      scopeType: "course",
+      scopeId: "cA",
+      label: "Course A",
+    });
+    renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
+
+    // Broad Course A scope must select courseASession, NOT mistakeSession
+    const select = (await screen.findByTestId("tutor-session-select")) as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe("sess_cA"));
+    expect(screen.queryByRole("option", { name: "Mistake Diagnosis" })).toBeNull();
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(input, { target: { value: "Course A question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
+
+    // Close and open on Course B while streaming
+    act(() => {
+      useTutorDrawerStore.getState().closeTutor();
+      useTutorDrawerStore.getState().openTutor({
+        scopeType: "course",
+        scopeId: "cB",
+        label: "Course B",
+      });
+    });
+
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledWith("st_course_A"));
+    expect(screen.queryByTestId("tutor-stop-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
   });
 });

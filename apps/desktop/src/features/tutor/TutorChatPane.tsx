@@ -73,6 +73,9 @@ function mergeDisplayTurns(
         !activePending.done ||
         (!m.content && (Boolean(activePending.assistantContent) || Boolean(activePending.error)));
       const content = usePendingContent ? activePending.assistantContent : m.content;
+      if (activePending.done && !content.trim() && !activePending.error) {
+        continue;
+      }
       const citations =
         usePendingContent && activePending.citations.length > 0
           ? activePending.citations
@@ -116,7 +119,9 @@ function mergeDisplayTurns(
   if (
     activePending &&
     !matchedPendingAst &&
-    (!activePending.done || Boolean(activePending.assistantContent) || Boolean(activePending.error))
+    (!activePending.done ||
+      Boolean(activePending.assistantContent.trim()) ||
+      Boolean(activePending.error))
   ) {
     base.push({
       id: activePending.assistantMessageId,
@@ -258,43 +263,48 @@ export function TutorChatPane({
         onScroll={handleScroll}
         className="min-h-0 flex-1 overflow-y-auto p-4"
       >
-        {!hasModel ? (
-          <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground">
-            <p>{t("playground.noModel")}</p>
-            <Link
-              to="/settings?tab=models"
-              onClick={onBeforeNavigateSettings}
-              className={buttonVariants({ variant: "outline", size: "sm" })}
+        {turns.length === 0 ? (
+          !hasModel ? (
+            <div
+              data-testid="tutor-no-model-empty"
+              className="flex h-full flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground"
             >
-              {t("playground.goSettings")}
-            </Link>
-          </div>
-        ) : turns.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-4 px-4 text-center">
-            <div className="rounded-full bg-primary/10 p-3 text-primary">
-              <Bot className="size-6" />
+              <p>{t("playground.noModel")}</p>
+              <Link
+                to="/settings?tab=models"
+                onClick={onBeforeNavigateSettings}
+                className={buttonVariants({ variant: "outline", size: "sm" })}
+              >
+                {t("playground.goSettings")}
+              </Link>
             </div>
-            <div className="max-w-md space-y-1">
-              <h3 className="text-sm font-semibold text-foreground">
-                {emptyTitle ?? t("tutor.emptyTitle")}
-              </h3>
-              <p className="text-xs text-muted-foreground">{emptyDesc ?? t("tutor.emptyDesc")}</p>
-            </div>
-            {quickPrompts && quickPrompts.length > 0 && (
-              <div className="flex max-w-lg flex-wrap justify-center gap-2">
-                {quickPrompts.map((qp) => (
-                  <button
-                    key={qp.label}
-                    type="button"
-                    onClick={() => void submitText(qp.prompt)}
-                    className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
-                  >
-                    {qp.label}
-                  </button>
-                ))}
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-4 px-4 text-center">
+              <div className="rounded-full bg-primary/10 p-3 text-primary">
+                <Bot className="size-6" />
               </div>
-            )}
-          </div>
+              <div className="max-w-md space-y-1">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {emptyTitle ?? t("tutor.emptyTitle")}
+                </h3>
+                <p className="text-xs text-muted-foreground">{emptyDesc ?? t("tutor.emptyDesc")}</p>
+              </div>
+              {quickPrompts && quickPrompts.length > 0 && (
+                <div className="flex max-w-lg flex-wrap justify-center gap-2">
+                  {quickPrompts.map((qp) => (
+                    <button
+                      key={qp.label}
+                      type="button"
+                      onClick={() => void submitText(qp.prompt)}
+                      className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
+                    >
+                      {qp.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
         ) : (
           <div className="flex flex-col gap-4">
             {turns.map((turn) => (
@@ -310,6 +320,21 @@ export function TutorChatPane({
       </div>
 
       <div className="border-t border-border bg-card/60 p-3">
+        {!hasModel && turns.length > 0 && (
+          <div
+            data-testid="tutor-no-model-banner"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground"
+          >
+            <span>{t("playground.noModel")}</span>
+            <Link
+              to="/settings?tab=models"
+              onClick={onBeforeNavigateSettings}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              {t("playground.goSettings")}
+            </Link>
+          </div>
+        )}
         <div className="flex items-end gap-2">
           <Textarea
             rows={2}

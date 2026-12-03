@@ -48,10 +48,26 @@ export function TutorDrawer() {
   const matchingSessions = useMemo(() => {
     const list = sessionsQuery.data ?? [];
     return list.filter((s) => {
-      if (context.materialId && s.materialId !== context.materialId) return false;
-      if (context.kpId && s.kpId !== context.kpId) return false;
-      if (context.mistakeId && s.mistakeId !== context.mistakeId) return false;
-      if (context.artifactId && s.artifactId !== context.artifactId) return false;
+      if (context.materialId) {
+        if (s.materialId !== context.materialId) return false;
+      } else if (context.scopeType !== "material" && s.materialId) {
+        return false;
+      }
+      if (context.kpId) {
+        if (s.kpId !== context.kpId) return false;
+      } else if (context.scopeType !== "kp" && s.kpId) {
+        return false;
+      }
+      if (context.mistakeId) {
+        if (s.mistakeId !== context.mistakeId) return false;
+      } else if (context.scopeType !== "mistake" && s.mistakeId) {
+        return false;
+      }
+      if (context.artifactId) {
+        if (s.artifactId !== context.artifactId) return false;
+      } else if (context.scopeType !== "artifact" && s.artifactId) {
+        return false;
+      }
       return true;
     });
   }, [context, sessionsQuery.data]);
@@ -85,8 +101,11 @@ export function TutorDrawer() {
     onError: (err) => setDrawerError(errorText(err)),
   });
 
-  // Reset new-draft flag whenever context changes externally
+  const { resetStream } = stream;
+
+  // Reset new-draft flag and isolate active stream whenever scope/entity context changes externally
   useEffect(() => {
+    resetStream();
     setIsNewDraft(false);
     setDrawerError(null);
   }, [
@@ -96,6 +115,7 @@ export function TutorDrawer() {
     context.kpId,
     context.mistakeId,
     context.artifactId,
+    resetStream,
   ]);
 
   useEffect(() => {
@@ -214,6 +234,7 @@ export function TutorDrawer() {
   }
 
   function handleNavigateCitation(resolved: ResolvedChunk) {
+    closeTutor();
     navigate(buildCitationReaderUrl(resolved));
   }
 

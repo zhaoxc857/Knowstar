@@ -266,4 +266,55 @@ describe("PlaygroundPage", () => {
     expect(screen.getByText(/10/)).toBeInTheDocument();
     expect(screen.getByTestId("tutor-citation-list")).toHaveTextContent("Linear Algebra");
   });
+
+  it("keeps saved session history visible when switching to an unconfigured role and surfaces session load errors", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const s1 = makeSession("s1", "Saved Session");
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([s1]);
+    vi.spyOn(api, "tutorSessionGet").mockImplementation(async (id) => {
+      if (id === "s1") {
+        return {
+          session: s1,
+          messages: [
+            makeMessage("m1", "s1", "user", "Saved question"),
+            makeMessage("m2", "s1", "assistant", "Saved answer"),
+          ],
+        };
+      }
+      throw { code: "tutor_session_not_found", message: "Session not found" };
+    });
+
+    renderWithProviders(<PlaygroundPage />, {
+      route: "/playground?sessionId=s1",
+      path: "/playground",
+    });
+
+    expect(await screen.findByText("Saved question")).toBeInTheDocument();
+    expect(screen.getByText("Saved answer")).toBeInTheDocument();
+
+    // Switch role to unconfigured "reasoner": history must remain visible while banner appears in composer
+    const roleSelect = screen.getByLabelText(/^Role$|^角色$/);
+    fireEvent.change(roleSelect, { target: { value: "reasoner" } });
+
+    expect(screen.getByText("Saved question")).toBeInTheDocument();
+    expect(screen.getByText("Saved answer")).toBeInTheDocument();
+    expect(screen.getByTestId("tutor-no-model-banner")).toBeInTheDocument();
+  });
+
+  it("displays an error banner when ?sessionId fails to load", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    vi.spyOn(api, "tutorSessionGet").mockRejectedValue({
+      code: "tutor_session_not_found",
+      message: "Missing session id",
+    });
+
+    renderWithProviders(<PlaygroundPage />, {
+      route: "/playground?sessionId=missing_id",
+      path: "/playground",
+    });
+
+    const banner = await screen.findByTestId("playground-error-banner");
+    expect(banner).toBeInTheDocument();
+  });
 });

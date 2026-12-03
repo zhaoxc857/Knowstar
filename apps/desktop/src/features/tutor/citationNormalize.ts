@@ -18,6 +18,26 @@ function isEscaped(str: string, idx: number): boolean {
   return backslashes % 2 === 1;
 }
 
+function findClosingMath(line: string, startPos: number, dollarLen: number): number {
+  let pos = startPos;
+  while (pos < line.length) {
+    if (line[pos] === "\\") {
+      pos += 2;
+      continue;
+    }
+    if (line[pos] === "$") {
+      const run = countRun(line, pos, "$");
+      if (run === dollarLen) {
+        return pos;
+      }
+      pos += run;
+    } else {
+      pos += 1;
+    }
+  }
+  return -1;
+}
+
 function parseSingleCiteAt(
   line: string,
   idx: number,
@@ -40,8 +60,13 @@ function parseSingleCiteAt(
   };
 }
 
-function normalizeLineSingleCites(line: string): string {
-  let mode: "text" | "code" | "inlineMath" | "displayMath" = "text";
+function normalizeLineSingleCites(
+  line: string,
+  startInDisplayMath: boolean,
+): { text: string; inDisplayMath: boolean } {
+  let mode: "text" | "code" | "inlineMath" | "displayMath" = startInDisplayMath
+    ? "displayMath"
+    : "text";
   let codeTicks = 0;
   let out = "";
   let i = 0;
@@ -57,15 +82,21 @@ function normalizeLineSingleCites(line: string): string {
         continue;
       }
       if (line[i] === "$" && !isEscaped(line, i)) {
-        if (line[i + 1] === "$") {
+        const run = countRun(line, i, "$");
+        if (run === 2 && findClosingMath(line, i + 2, 2) !== -1) {
           out += "$$";
           i += 2;
           mode = "displayMath";
           continue;
         }
-        out += "$";
-        i += 1;
-        mode = "inlineMath";
+        if (run === 1 && findClosingMath(line, i + 1, 1) !== -1) {
+          out += "$";
+          i += 1;
+          mode = "inlineMath";
+          continue;
+        }
+        out += line.slice(i, i + run);
+        i += run;
         continue;
       }
       if (line.startsWith("[[cite:", i)) {
@@ -129,7 +160,10 @@ function normalizeLineSingleCites(line: string): string {
     i += 1;
   }
 
-  return out;
+  return {
+    text: out,
+    inDisplayMath: mode === "displayMath",
+  };
 }
 
 /**
@@ -146,9 +180,23 @@ export function normalizeTutorCitations(markdown: string): string {
   let inFence = false;
   let fenceChar = "";
   let fenceLen = 0;
+  let prevBlank = true;
+  let inDisplayMath = false;
 
-  for (const line of lines) {
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
     const trimmed = line.trimStart();
+
+    if (inDisplayMath) {
+      const res = normalizeLineSingleCites(line, true);
+      out.push(res.text);
+      inDisplayMath = res.inDisplayMath;
+      prevBlank = !inDisplayMath && line.trim() === "";
+      i += 1;
+      continue;
+    }
+
     if (!inFence) {
       const ch = trimmed[0];
       if ((ch === "`" || ch === "~") && countRun(trimmed, 0, ch) >= 3) {
@@ -158,14 +206,39 @@ export function normalizeTutorCitations(markdown: string): string {
           fenceChar = ch;
           fenceLen = len;
           out.push(line);
+          prevBlank = false;
+          i += 1;
           continue;
         }
       }
-      if (line.startsWith("    ") || line.startsWith("\t")) {
+      if (prevBlank && (line.startsWith("    ") || line.startsWith("\t"))) {
         out.push(line);
+        i += 1;
+        while (i < lines.length) {
+          const next = lines[i];
+          if (next.trim() === "" || next.startsWith("    ") || next.startsWith("\t")) {
+            out.push(next);
+            i += 1;
+          } else {
+            break;
+          }
+        }
+        prevBlank = false;
         continue;
       }
-      out.push(normalizeLineSingleCites(line));
+      if (trimmed.startsWith("$$")) {
+        const openEnd = line.length - trimmed.length + 2;
+        if (findClosingMath(line, openEnd, 2) === -1) {
+          out.push(line);
+          inDisplayMath = true;
+          prevBlank = false;
+          i += 1;
+          continue;
+        }
+      }
+      out.push(normalizeLineSingleCites(line, false).text);
+      prevBlank = line.trim() === "";
+      i += 1;
     } else {
       out.push(line);
       if (
@@ -175,6 +248,8 @@ export function normalizeTutorCitations(markdown: string): string {
       ) {
         inFence = false;
       }
+      prevBlank = false;
+      i += 1;
     }
   }
 

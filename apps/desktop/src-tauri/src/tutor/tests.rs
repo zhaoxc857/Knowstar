@@ -847,3 +847,62 @@ async fn streaming_persistence_cancellation_and_errors() {
         "empty assistant placeholder should be removed on error"
     );
 }
+
+#[test]
+fn citation_edge_cases_nested_lists_multiline_math_currency_and_malformed_brackets() {
+    // 1. Nested 4-space list items (no preceding blank line) must normalize & extract
+    let nested = "- Item 1\n    - Nested [cite:c1|p.1] and [[cite:c2|p.2]]";
+    let nested_norm = normalize_tutor_citations(nested);
+    assert_eq!(
+        nested_norm,
+        "- Item 1\n    - Nested [[cite:c1|p.1]] and [[cite:c2|p.2]]"
+    );
+    assert_eq!(extract_citation_ids(&nested_norm), vec!["c1", "c2"]);
+
+    // 2. Indented code block after blank line must stay ignored
+    let indented_code = "- Item 1\n\n    code [cite:c_code]\n\nAfter [cite:c3].";
+    let indented_norm = normalize_tutor_citations(indented_code);
+    assert!(indented_norm.contains("    code [cite:c_code]"));
+    assert!(indented_norm.contains("After [[cite:c3]]."));
+    assert_eq!(extract_citation_ids(&indented_norm), vec!["c3"]);
+
+    // 3. Multi-line $$...$$ display math must not rewrite or extract inside math
+    let multiline_math = "$$\nx + [cite:c1]\n+ [[cite:c2|p.2]]\n$$\nAfter [cite:c3].";
+    let math_norm = normalize_tutor_citations(multiline_math);
+    assert_eq!(
+        math_norm,
+        "$$\nx + [cite:c1]\n+ [[cite:c2|p.2]]\n$$\nAfter [[cite:c3]]."
+    );
+    assert_eq!(extract_citation_ids(&math_norm), vec!["c3"]);
+
+    // 4. Unclosed currency $ must not poison citations on the rest of the line
+    let currency = "It costs $50 and see [cite:c1|p.1].";
+    let currency_norm = normalize_tutor_citations(currency);
+    assert_eq!(currency_norm, "It costs $50 and see [[cite:c1|p.1]].");
+    assert_eq!(extract_citation_ids(&currency_norm), vec!["c1"]);
+
+    // 5. Real inline math with closing $ still protects inner citations
+    let inline_math = "Formula $x + [cite:c_in]$ and text [cite:c_out].";
+    let inline_norm = normalize_tutor_citations(inline_math);
+    assert_eq!(
+        inline_norm,
+        "Formula $x + [cite:c_in]$ and text [[cite:c_out]]."
+    );
+    assert_eq!(extract_citation_ids(&inline_norm), vec!["c_out"]);
+
+    // 6. Double-open single-close [[cite:c1|p.1] must not become [[[cite:c1|p.1]]
+    let double_open_single_close = "Malformed [[cite:c1|p.1] here";
+    assert_eq!(
+        normalize_tutor_citations(double_open_single_close),
+        double_open_single_close
+    );
+    assert!(extract_citation_ids(double_open_single_close).is_empty());
+
+    // 7. Bracket ']' inside label must be rejected to match DocRenderer CITATION_REGEX
+    let bracket_in_label = "Malformed [[cite:c1|label] extra]] here";
+    assert_eq!(
+        normalize_tutor_citations(bracket_in_label),
+        bracket_in_label
+    );
+    assert!(extract_citation_ids(bracket_in_label).is_empty());
+}

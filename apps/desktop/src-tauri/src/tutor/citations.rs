@@ -36,6 +36,26 @@ fn is_escaped(bytes: &[u8], idx: usize) -> bool {
     backslashes % 2 == 1
 }
 
+fn find_closing_math(line: &str, mut pos: usize, dollar_len: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos = (pos + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[pos] == b'$' {
+            let run = count_char_run(bytes, pos, b'$');
+            if run == dollar_len {
+                return Some(pos);
+            }
+            pos += run;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
 fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
     let bytes = trimmed.as_bytes();
     let ch = *bytes.first()?;
@@ -63,6 +83,9 @@ fn parse_cite_token(s: &str, idx: usize) -> Option<(usize, bool, &str, Option<&s
     let (double, prefix_len, close_pat) = if rest.starts_with("[[cite:") {
         (true, 7usize, "]]")
     } else if rest.starts_with("[cite:") {
+        if idx > 0 && s.as_bytes()[idx - 1] == b'[' {
+            return None;
+        }
         (false, 6usize, "]")
     } else {
         return None;
@@ -71,7 +94,11 @@ fn parse_cite_token(s: &str, idx: usize) -> Option<(usize, bool, &str, Option<&s
     let after = &rest[prefix_len..];
     let end_rel = after.find(close_pat)?;
     let inner = &after[..end_rel];
-    if inner.contains('\n') || inner.contains('\r') || inner.contains('[') {
+    if inner.contains('\n')
+        || inner.contains('\r')
+        || inner.contains('[')
+        || inner.contains(']')
+    {
         return None;
     }
     let (raw_id, raw_label) = match inner.split_once('|') {
@@ -97,10 +124,22 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
     let lines: Vec<&str> = pre.split('\n').collect();
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut prev_blank = true;
+    let mut in_display_math = false;
 
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
+
+        if in_display_math {
+            let (norm_line, still_in_math) = normalize_line_citations(line, true);
+            out_lines.push(norm_line);
+            in_display_math = still_in_math;
+            prev_blank = !in_display_math && line.trim().is_empty();
+            i += 1;
+            continue;
+        }
+
         if let Some((fence_ch, fence_len)) = parse_fence_open(trimmed) {
             out_lines.push(line.to_string());
             i += 1;
@@ -112,26 +151,55 @@ pub fn normalize_tutor_citations(raw: &str) -> String {
                 }
                 i += 1;
             }
+            prev_blank = false;
             continue;
         }
 
-        // Preserve 4-space / tab indented code blocks outside fences
-        if line.starts_with("    ") || line.starts_with('\t') {
+        // Preserve 4-space / tab indented code blocks only after a blank line (CommonMark)
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
             out_lines.push(line.to_string());
             i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if next.trim().is_empty() || next.starts_with("    ") || next.starts_with('\t') {
+                    out_lines.push(next.to_string());
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            prev_blank = false;
             continue;
         }
 
-        out_lines.push(normalize_line_citations(line));
+        // Multi-line `$$ ... $$` display math opening at line start
+        if let Some(after_open) = trimmed.strip_prefix("$$") {
+            let open_end = line.len() - after_open.len();
+            if find_closing_math(line, open_end, 2).is_none() {
+                out_lines.push(line.to_string());
+                in_display_math = true;
+                prev_blank = false;
+                i += 1;
+                continue;
+            }
+        }
+
+        let (norm_line, _) = normalize_line_citations(line, false);
+        out_lines.push(norm_line);
+        prev_blank = line.trim().is_empty();
         i += 1;
     }
 
     out_lines.join("\n")
 }
 
-fn normalize_line_citations(line: &str) -> String {
+fn normalize_line_citations(line: &str, start_in_display_math: bool) -> (String, bool) {
     let bytes = line.as_bytes();
-    let mut state = ScanState::Text;
+    let mut state = if start_in_display_math {
+        ScanState::DisplayMath
+    } else {
+        ScanState::Text
+    };
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
 
@@ -146,15 +214,21 @@ fn normalize_line_citations(line: &str) -> String {
                     continue;
                 }
                 if bytes[i] == b'$' && !is_escaped(bytes, i) {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                    let run = count_char_run(bytes, i, b'$');
+                    if run == 2 && find_closing_math(line, i + 2, 2).is_some() {
                         out.push_str("$$");
                         i += 2;
                         state = ScanState::DisplayMath;
                         continue;
                     }
-                    out.push('$');
-                    i += 1;
-                    state = ScanState::InlineMath;
+                    if run == 1 && find_closing_math(line, i + 1, 1).is_some() {
+                        out.push('$');
+                        i += 1;
+                        state = ScanState::InlineMath;
+                        continue;
+                    }
+                    out.push_str(&line[i..i + run]);
+                    i += run;
                     continue;
                 }
                 if bytes[i] == b'['
@@ -217,7 +291,8 @@ fn normalize_line_citations(line: &str) -> String {
         }
     }
 
-    out
+    let still_in_display_math = state == ScanState::DisplayMath;
+    (out, still_in_display_math)
 }
 
 /// Extracts unique citation chunk IDs in first-seen order from `[[cite:...]]` and `[cite:...]`
@@ -231,10 +306,20 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let lines: Vec<&str> = markdown.split('\n').collect();
     let mut i = 0usize;
+    let mut prev_blank = true;
+    let mut in_display_math = false;
 
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim_start();
+
+        if in_display_math {
+            in_display_math = collect_line_citation_ids(line, true, &mut ids, &mut seen);
+            prev_blank = !in_display_math && line.trim().is_empty();
+            i += 1;
+            continue;
+        }
+
         if let Some((fence_ch, fence_len)) = parse_fence_open(trimmed) {
             i += 1;
             while i < lines.len() {
@@ -244,22 +329,51 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
                 }
                 i += 1;
             }
+            prev_blank = false;
             continue;
         }
-        if line.starts_with("    ") || line.starts_with('\t') {
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
             i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                if next.trim().is_empty() || next.starts_with("    ") || next.starts_with('\t') {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            prev_blank = false;
             continue;
         }
-        collect_line_citation_ids(line, &mut ids, &mut seen);
+        if let Some(after_open) = trimmed.strip_prefix("$$") {
+            let open_end = line.len() - after_open.len();
+            if find_closing_math(line, open_end, 2).is_none() {
+                in_display_math = true;
+                prev_blank = false;
+                i += 1;
+                continue;
+            }
+        }
+        collect_line_citation_ids(line, false, &mut ids, &mut seen);
+        prev_blank = line.trim().is_empty();
         i += 1;
     }
 
     ids
 }
 
-fn collect_line_citation_ids(line: &str, ids: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn collect_line_citation_ids(
+    line: &str,
+    start_in_display_math: bool,
+    ids: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) -> bool {
     let bytes = line.as_bytes();
-    let mut state = ScanState::Text;
+    let mut state = if start_in_display_math {
+        ScanState::DisplayMath
+    } else {
+        ScanState::Text
+    };
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -272,13 +386,18 @@ fn collect_line_citation_ids(line: &str, ids: &mut Vec<String>, seen: &mut HashS
                     continue;
                 }
                 if bytes[i] == b'$' && !is_escaped(bytes, i) {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                    let run = count_char_run(bytes, i, b'$');
+                    if run == 2 && find_closing_math(line, i + 2, 2).is_some() {
                         i += 2;
                         state = ScanState::DisplayMath;
                         continue;
                     }
-                    i += 1;
-                    state = ScanState::InlineMath;
+                    if run == 1 && find_closing_math(line, i + 1, 1).is_some() {
+                        i += 1;
+                        state = ScanState::InlineMath;
+                        continue;
+                    }
+                    i += run;
                     continue;
                 }
                 if bytes[i] == b'['
@@ -329,6 +448,7 @@ fn collect_line_citation_ids(line: &str, ids: &mut Vec<String>, seen: &mut HashS
             }
         }
     }
+    state == ScanState::DisplayMath
 }
 
 pub fn resolve_and_serialize_citations(
