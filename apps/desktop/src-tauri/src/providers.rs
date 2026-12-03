@@ -15,6 +15,8 @@ use crate::settings::{ModelRole, clear_provider_roles};
 pub enum ProviderKind {
     Deepseek,
     OpenaiCompatible,
+    Anthropic,
+    Gemini,
 }
 
 impl ProviderKind {
@@ -22,6 +24,8 @@ impl ProviderKind {
         match self {
             Self::Deepseek => "deepseek",
             Self::OpenaiCompatible => "openai_compatible",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -29,9 +33,19 @@ impl ProviderKind {
         match raw {
             "deepseek" => Ok(Self::Deepseek),
             "openai_compatible" => Ok(Self::OpenaiCompatible),
+            "anthropic" => Ok(Self::Anthropic),
+            "gemini" => Ok(Self::Gemini),
             other => Err(AppError::db(format!("Unknown provider kind: {other}"))),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderConfig {
+    pub id: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub api_key: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,15 +90,38 @@ pub fn guess_model_caps(model_id: &str) -> ModelCaps {
         || id.contains("qwq")
         || id.contains("o1")
         || id.contains("o3")
-        || id.contains("o4");
+        || id.contains("o4")
+        || id.contains("gemini-2.5")
+        || id.contains("claude-3-7")
+        || id.contains("claude-3.7")
+        || id.contains("claude-sonnet-4")
+        || id.contains("claude-opus-4")
+        || id.contains("claude-haiku-4");
+    let context_window = if id.contains("claude-") {
+        Some(200_000)
+    } else if id.contains("gemini-1.5") || id.contains("gemini-2") {
+        Some(1_000_000)
+    } else if id.contains("deepseek") {
+        Some(64_000)
+    } else {
+        None
+    };
 
     ModelCaps {
         vision,
         json: true,
         tools: true,
         reasoning,
-        context_window: None,
+        context_window,
     }
+}
+
+pub fn load_model_caps_map(
+    conn: &Connection,
+    provider_id: &str,
+) -> AppResult<HashMap<String, ModelCaps>> {
+    let models = load_models_for_provider(conn, provider_id)?;
+    Ok(models.into_iter().map(|m| (m.id, m.caps)).collect())
 }
 
 fn load_models_for_provider(conn: &Connection, provider_id: &str) -> AppResult<Vec<ModelInfo>> {
@@ -258,22 +295,39 @@ pub fn delete_provider(conn: &Connection, secrets: &dyn SecretStore, id: &str) -
     Ok(())
 }
 
+pub fn get_provider_config(
+    conn: &Connection,
+    secrets: &dyn SecretStore,
+    id: &str,
+) -> AppResult<ProviderConfig> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, base_url FROM provider WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (kind_raw, base_url) = row.ok_or_else(|| AppError::provider_not_found(id))?;
+    let kind = ProviderKind::from_db(&kind_raw)?;
+    let api_key = secrets
+        .get(id)?
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| AppError::no_api_key(id))?;
+    Ok(ProviderConfig {
+        id: id.to_string(),
+        kind,
+        base_url,
+        api_key,
+    })
+}
+
 pub fn get_provider_credentials(
     conn: &Connection,
     secrets: &dyn SecretStore,
     id: &str,
 ) -> AppResult<(String, String)> {
-    let base_url: Option<String> = conn
-        .query_row("SELECT base_url FROM provider WHERE id = ?1", [id], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let base_url = base_url.ok_or_else(|| AppError::provider_not_found(id))?;
-    let api_key = secrets
-        .get(id)?
-        .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| AppError::no_api_key(id))?;
-    Ok((base_url, api_key))
+    let cfg = get_provider_config(conn, secrets, id)?;
+    Ok((cfg.base_url, cfg.api_key))
 }
 
 pub fn save_fetched_models(
@@ -382,11 +436,23 @@ pub fn record_usage(
     role: ModelRole,
     usage: &Usage,
 ) -> AppResult<()> {
+    record_usage_for_task(conn, provider_id, model, role, usage, None, None)
+}
+
+pub fn record_usage_for_task(
+    conn: &Connection,
+    provider_id: &str,
+    model: &str,
+    role: ModelRole,
+    usage: &Usage,
+    task_id: Option<&str>,
+    task_step_id: Option<&str>,
+) -> AppResult<()> {
     let id = Uuid::now_v7().to_string();
     let now = now_millis();
     conn.execute(
-        "INSERT INTO llm_usage (id, provider_id, model, role, prompt_tokens, completion_tokens, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO llm_usage (id, provider_id, model, role, prompt_tokens, completion_tokens, created_at, task_id, task_step_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             id,
             provider_id,
@@ -394,7 +460,9 @@ pub fn record_usage(
             role.as_str(),
             usage.prompt_tokens as i64,
             usage.completion_tokens as i64,
-            now
+            now,
+            task_id,
+            task_step_id
         ],
     )?;
     Ok(())
@@ -799,5 +867,73 @@ mod tests {
         );
         assert!((peak_cost - 10.0).abs() < 1e-6);
         assert!((off_peak_cost - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn anthropic_and_gemini_round_trip_and_caps_guessing() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+
+        let ant = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Anthropic".to_string(),
+                kind: ProviderKind::Anthropic,
+                base_url: "https://api.anthropic.com/".to_string(),
+                api_key: Some("sk-ant-test".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(ant.kind, ProviderKind::Anthropic);
+        assert_eq!(ant.base_url, "https://api.anthropic.com");
+
+        let gem = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Gemini".to_string(),
+                kind: ProviderKind::Gemini,
+                base_url: "https://generativelanguage.googleapis.com".to_string(),
+                api_key: Some("AIza-test".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(gem.kind, ProviderKind::Gemini);
+
+        let listed = list_providers(&conn, &secrets).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].kind, ProviderKind::Anthropic);
+        assert_eq!(listed[1].kind, ProviderKind::Gemini);
+
+        let ant_cfg = get_provider_config(&conn, &secrets, &ant.id).unwrap();
+        assert_eq!(ant_cfg.kind, ProviderKind::Anthropic);
+        assert_eq!(ant_cfg.api_key, "sk-ant-test");
+
+        let gem_cfg = get_provider_config(&conn, &secrets, &gem.id).unwrap();
+        assert_eq!(gem_cfg.kind, ProviderKind::Gemini);
+        assert_eq!(gem_cfg.api_key, "AIza-test");
+
+        let c37 = guess_model_caps("claude-3-7-sonnet-20250219");
+        assert!(c37.vision);
+        assert!(c37.reasoning);
+        assert_eq!(c37.context_window, Some(200_000));
+
+        let c4 = guess_model_caps("claude-sonnet-4-20250514");
+        assert!(c4.vision);
+        assert!(c4.reasoning);
+        assert_eq!(c4.context_window, Some(200_000));
+
+        let g_pro = guess_model_caps("gemini-2.5-pro");
+        assert!(g_pro.vision);
+        assert!(g_pro.reasoning);
+        assert_eq!(g_pro.context_window, Some(1_000_000));
+
+        let g_flash = guess_model_caps("gemini-2.5-flash");
+        assert!(g_flash.vision);
+        assert!(g_flash.reasoning);
+        assert_eq!(g_flash.context_window, Some(1_000_000));
     }
 }

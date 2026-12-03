@@ -1,0 +1,1219 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::settings;
+use crate::learning::mastery::build_mastery_summary_sorted;
+use crate::learning::mistakes::{MistakeListFilter, mistake_get, mistakes_list};
+use crate::learning::preview::build_prereq_context;
+use crate::skills::executor::{
+    FlashcardsEnvelope, KnowledgePointsEnvelope, QuestionsEnvelope, ReduceInputs, ScopeContext,
+    ScopeSectionItem, execute_llm_step, execute_reduce_step, execute_render_step,
+    execute_retrieve_step, execute_validate_step, execute_vision_step, persist_document_artifact,
+    persist_flashcards_from_skill, persist_knowledge_points, persist_mistake_classification,
+    persist_questions_from_skill, persist_questions_from_skill_returning_ids, plan_section_batches,
+    resolve_ctx_ref, resolve_scope_context_with_options,
+};
+use crate::skills::loader::{SkillDefinition, SkillStepDef, StepKind, get_skill_bundle};
+use crate::skills::template::{
+    build_jinja_env, eval_when, render_inline_template, resolve_out_lang,
+};
+use crate::state::AppState;
+use crate::tasks::estimator::estimate_skill_cost;
+use crate::tasks::repo::{
+    NewTaskStep, TaskStepRecord, checkpoint_step_completed, checkpoint_step_failed,
+    checkpoint_step_running, checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
+    finalize_task_completed, finalize_task_failed, get_task_record, get_task_step_records,
+    get_task_view, mark_task_cancelled, reset_failed_steps_and_claim,
+};
+use crate::tasks::types::{RunSkillRequest, TaskEmitter, TaskEvent, TaskStepStatus, TaskView};
+
+const MAP_CONCURRENCY: usize = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedTaskParams {
+    pub request: RunSkillRequest,
+    pub out_lang: String,
+    pub detail: String,
+    pub custom_prompt: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub extra_params: serde_json::Value,
+}
+
+pub(crate) fn resolve_detail_param(def: &SkillDefinition, req: &RunSkillRequest) -> AppResult<String> {
+    let raw = req
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            def.params
+                .get("detail")
+                .and_then(|p| p.default.as_ref())
+                .and_then(|d| d.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "standard".to_string());
+
+    if let Some(param_def) = def.params.get("detail")
+        && !param_def.values.is_empty()
+        && !param_def.values.iter().any(|v| v == &raw)
+    {
+        return Err(AppError::invalid_input(format!(
+            "Invalid detail tier '{raw}' for skill '{}'",
+            def.id
+        )));
+    }
+    Ok(raw)
+}
+
+fn materialize_steps(
+    def: &SkillDefinition,
+    scope: &ScopeContext,
+    detail: &str,
+) -> AppResult<Vec<NewTaskStep>> {
+    let mut out = Vec::new();
+    let mut ord = 0i64;
+
+    for step in &def.steps {
+        if step.step_use == StepKind::Map {
+            let over = step.over.as_deref().unwrap_or("sections");
+            let items: Vec<ScopeSectionItem> = match over {
+                "batches" => {
+                    let max_tokens = step
+                        .with
+                        .get("max_batch_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(20_000) as usize;
+                    plan_section_batches(&scope.sections, max_tokens)
+                }
+                _ => scope.sections.clone(),
+            };
+            let item_count = items.len();
+            for (idx, item) in items.into_iter().enumerate() {
+                for sub in &step.steps {
+                    // For static `detail == 'deep'` checks in `brief`/`standard` we still materialize
+                    // as pending so `eval_when` marks them skipped during execution cleanly.
+                    let _ = detail;
+                    let step_key = format!("{}:{}:{}", step.id, idx, sub.id);
+                    let input_json = serde_json::to_string(&serde_json::json!({
+                        "mapStepId": step.id,
+                        "subStepId": sub.id,
+                        "itemIndex": idx,
+                        "itemCount": item_count,
+                        "item": item,
+                    }))?;
+                    out.push(NewTaskStep {
+                        id: Uuid::now_v7().to_string(),
+                        step_key,
+                        ord,
+                        title: format!("{} ({}/{})", item.title, idx + 1, item_count),
+                        step_kind: sub.step_use.as_str().to_string(),
+                        input_json,
+                    });
+                    ord += 1;
+                }
+            }
+        } else {
+            let input_json = serde_json::to_string(&serde_json::json!({
+                "stepId": step.id,
+            }))?;
+            out.push(NewTaskStep {
+                id: Uuid::now_v7().to_string(),
+                step_key: step.id.clone(),
+                ord,
+                title: step.id.clone(),
+                step_kind: step.step_use.as_str().to_string(),
+                input_json,
+            });
+            ord += 1;
+        }
+    }
+
+    Ok(out)
+}
+
+pub(crate) fn step_output_for_context(raw_output_json: &str) -> serde_json::Value {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_output_json).unwrap_or_else(|_| serde_json::json!({}));
+    if val.as_object().is_some_and(|m| m.len() == 1)
+        && let Some(text) = val.get("text").and_then(|v| v.as_str())
+    {
+        serde_json::Value::String(text.to_string())
+    } else {
+        val
+    }
+}
+
+fn create_and_prepare_task(
+    state: &Arc<AppState>,
+    req: &RunSkillRequest,
+    extra_params: serde_json::Value,
+) -> AppResult<(TaskView, CancellationToken)> {
+    let (task_view, cancel) = {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let skill = get_skill_bundle(&conn, &req.skill_id)?;
+        if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
+            return Err(AppError::invalid_input(format!(
+                "Skill '{}' does not support scopeKind '{}'",
+                skill.definition.id, req.scope_kind
+            )));
+        }
+
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
+        let detail = resolve_detail_param(&skill.definition, req)?;
+        let custom_prompt = req
+            .custom_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let allow_empty_materials = matches!(skill.definition.stage.as_str(), "mistakes" | "review");
+        let scope = resolve_scope_context_with_options(
+            &conn,
+            &req.scope_kind,
+            &req.scope_id,
+            req.section_ids.as_deref(),
+            allow_empty_materials,
+        )?;
+
+        let estimate = estimate_skill_cost(&conn, state.secrets.as_ref(), req)?;
+        let skill_display = skill
+            .definition
+            .name
+            .get(&out_lang)
+            .or_else(|| skill.definition.name.get("en-US"))
+            .cloned()
+            .unwrap_or_else(|| skill.definition.id.clone());
+        let title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{} — {}", scope.default_title, skill_display));
+
+        let persisted_params = PersistedTaskParams {
+            request: req.clone(),
+            out_lang,
+            detail: detail.clone(),
+            custom_prompt,
+            title: title.clone(),
+            extra_params,
+        };
+        let params_json = serde_json::to_string(&persisted_params)?;
+        let steps = materialize_steps(&skill.definition, &scope, &detail)?;
+        let task_id = Uuid::now_v7().to_string();
+
+        let view = create_task_with_steps(
+            &mut conn,
+            &task_id,
+            "skill",
+            Some(&skill.definition.id),
+            &req.scope_kind,
+            &req.scope_id,
+            &title,
+            &params_json,
+            estimate.prompt_tokens as i64,
+            estimate.completion_tokens as i64,
+            estimate.estimated_cost_cny,
+            &steps,
+        )?;
+        (view, CancellationToken::new())
+    };
+
+    {
+        let mut tasks = state
+            .tasks
+            .lock()
+            .map_err(|_| AppError::unknown("Tasks registry lock poisoned"))?;
+        tasks.insert(task_view.id.clone(), cancel.clone());
+    }
+
+    Ok((task_view, cancel))
+}
+
+fn register_resume_token(state: &Arc<AppState>, task_id: &str) -> AppResult<CancellationToken> {
+    let mut tasks = state
+        .tasks
+        .lock()
+        .map_err(|_| AppError::unknown("Tasks registry lock poisoned"))?;
+    if tasks.contains_key(task_id) {
+        return Err(AppError::task_invalid_state(format!(
+            "Task '{task_id}' is already running"
+        )));
+    }
+    let cancel = CancellationToken::new();
+    tasks.insert(task_id.to_string(), cancel.clone());
+    Ok(cancel)
+}
+
+fn unregister_task_token(state: &Arc<AppState>, task_id: &str) {
+    if let Ok(mut tasks) = state.tasks.lock() {
+        tasks.remove(task_id);
+    }
+}
+
+pub async fn start_skill_task_bg(
+    state: Arc<AppState>,
+    req: RunSkillRequest,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    start_skill_task_bg_with_params(state, req, serde_json::Value::Null, emit).await
+}
+
+pub async fn start_skill_task_bg_with_params(
+    state: Arc<AppState>,
+    req: RunSkillRequest,
+    extra_params: serde_json::Value,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let (task_view, cancel) = create_and_prepare_task(&state, &req, extra_params)?;
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    let task_id = task_view.id.clone();
+    let state_bg = Arc::clone(&state);
+    tokio::spawn(async move {
+        let _ = execute_task_loop(&state_bg, &task_id, cancel, emit).await;
+        unregister_task_token(&state_bg, &task_id);
+    });
+
+    Ok(task_view)
+}
+
+pub async fn run_skill_task_to_completion(
+    state: Arc<AppState>,
+    req: RunSkillRequest,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    run_skill_task_to_completion_with_params(state, req, serde_json::Value::Null, emit).await
+}
+
+pub async fn run_skill_task_to_completion_with_params(
+    state: Arc<AppState>,
+    req: RunSkillRequest,
+    extra_params: serde_json::Value,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let (task_view, cancel) = create_and_prepare_task(&state, &req, extra_params)?;
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    let task_id = task_view.id.clone();
+    let res = execute_task_loop(&state, &task_id, cancel, emit).await;
+    unregister_task_token(&state, &task_id);
+    res
+}
+
+pub async fn resume_task_bg(
+    state: Arc<AppState>,
+    task_id: String,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let cancel = register_resume_token(&state, &task_id)?;
+    let claim_res = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        claim_task_for_resume(&conn, &task_id)
+    };
+    let task_view = match claim_res {
+        Ok(v) => v,
+        Err(e) => {
+            unregister_task_token(&state, &task_id);
+            return Err(e);
+        }
+    };
+
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    let state_bg = Arc::clone(&state);
+    let tid = task_id.clone();
+    tokio::spawn(async move {
+        let _ = execute_task_loop(&state_bg, &tid, cancel, emit).await;
+        unregister_task_token(&state_bg, &tid);
+    });
+
+    Ok(task_view)
+}
+
+pub async fn resume_task_to_completion(
+    state: Arc<AppState>,
+    task_id: String,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let cancel = register_resume_token(&state, &task_id)?;
+    let claim_res = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        claim_task_for_resume(&conn, &task_id)
+    };
+    let task_view = match claim_res {
+        Ok(v) => v,
+        Err(e) => {
+            unregister_task_token(&state, &task_id);
+            return Err(e);
+        }
+    };
+
+    emit(TaskEvent::Started { task: task_view });
+    let res = execute_task_loop(&state, &task_id, cancel, emit).await;
+    unregister_task_token(&state, &task_id);
+    res
+}
+
+pub async fn retry_failed_task_bg(
+    state: Arc<AppState>,
+    task_id: String,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let cancel = register_resume_token(&state, &task_id)?;
+    let claim_res = {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        reset_failed_steps_and_claim(&mut conn, &task_id)
+    };
+    let task_view = match claim_res {
+        Ok(v) => v,
+        Err(e) => {
+            unregister_task_token(&state, &task_id);
+            return Err(e);
+        }
+    };
+
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    let state_bg = Arc::clone(&state);
+    let tid = task_id.clone();
+    tokio::spawn(async move {
+        let _ = execute_task_loop(&state_bg, &tid, cancel, emit).await;
+        unregister_task_token(&state_bg, &tid);
+    });
+
+    Ok(task_view)
+}
+
+pub async fn retry_failed_task_to_completion(
+    state: Arc<AppState>,
+    task_id: String,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let cancel = register_resume_token(&state, &task_id)?;
+    let claim_res = {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        reset_failed_steps_and_claim(&mut conn, &task_id)
+    };
+    let task_view = match claim_res {
+        Ok(v) => v,
+        Err(e) => {
+            unregister_task_token(&state, &task_id);
+            return Err(e);
+        }
+    };
+
+    emit(TaskEvent::Started { task: task_view });
+    let res = execute_task_loop(&state, &task_id, cancel, emit).await;
+    unregister_task_token(&state, &task_id);
+    res
+}
+
+pub fn cancel_task(state: &Arc<AppState>, task_id: &str, emit: &TaskEmitter) -> AppResult<TaskView> {
+    let token = {
+        let mut tasks = state
+            .tasks
+            .lock()
+            .map_err(|_| AppError::unknown("Tasks registry lock poisoned"))?;
+        tasks.remove(task_id)
+    };
+    if let Some(cancel) = token {
+        cancel.cancel();
+    }
+
+    let view = {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        mark_task_cancelled(&mut conn, task_id)?
+    };
+    emit(TaskEvent::Cancelled { task: view.clone() });
+    Ok(view)
+}
+
+struct StepExecArgs<'a> {
+    task_id: &'a str,
+    step_rec: &'a TaskStepRecord,
+    step_def: &'a SkillStepDef,
+    scope: &'a ScopeContext,
+    item: Option<&'a ScopeSectionItem>,
+    env: &'a minijinja::Environment<'a>,
+    ctx_val: &'a serde_json::Value,
+    cancel: &'a CancellationToken,
+    emit: &'a TaskEmitter,
+}
+
+async fn execute_single_step_record(
+    state: &Arc<AppState>,
+    args: StepExecArgs<'_>,
+) -> AppResult<Option<serde_json::Value>> {
+    let StepExecArgs {
+        task_id,
+        step_rec,
+        step_def,
+        scope,
+        item,
+        env,
+        ctx_val,
+        cancel,
+        emit,
+    } = args;
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled("Task cancelled"));
+    }
+
+    if step_rec.view.status == TaskStepStatus::Completed {
+        let raw = step_rec.output_json.as_deref().unwrap_or("{}");
+        return Ok(Some(step_output_for_context(raw)));
+    }
+    if step_rec.view.status == TaskStepStatus::Skipped {
+        return Ok(None);
+    }
+
+    if let Some(ref when_expr) = step_def.when {
+        let should_run = eval_when(env, when_expr, ctx_val)?;
+        if !should_run {
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            checkpoint_step_skipped(&mut conn, task_id, &step_rec.view.id)?;
+            return Ok(None);
+        }
+    }
+
+    let total_steps = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        checkpoint_step_running(&conn, task_id, &step_rec.view.id)?;
+        get_task_view(&conn, task_id)?
+    };
+    emit(TaskEvent::StepStarted {
+        task_id: task_id.to_string(),
+        step_id: step_rec.view.id.clone(),
+        step_key: step_rec.view.step_key.clone(),
+        title: step_rec.view.title.clone(),
+        completed_steps: total_steps.completed_steps,
+        total_steps: total_steps.total_steps,
+    });
+
+    let exec_result: AppResult<(serde_json::Value, u64, u64, f64)> = match step_def.step_use {
+        StepKind::Retrieve => execute_retrieve_step(state, scope, step_def, item, env, ctx_val)
+            .await
+            .map(|out| (out, 0, 0, 0.0)),
+        StepKind::Llm => execute_llm_step(
+            state,
+            task_id,
+            &step_rec.view.id,
+            step_def,
+            env,
+            ctx_val,
+            cancel,
+        )
+        .await
+        .map(|(out, usage, cost)| (out, usage.prompt_tokens, usage.completion_tokens, cost)),
+        StepKind::Validate => {
+            execute_validate_step(step_def, env, ctx_val).map(|out| (out, 0, 0, 0.0))
+        }
+        StepKind::Render => execute_render_step(step_def, env, ctx_val).map(|out| (out, 0, 0, 0.0)),
+        StepKind::Vision => execute_vision_step(
+            state,
+            task_id,
+            &step_rec.view.id,
+            step_def,
+            env,
+            ctx_val,
+            cancel,
+        )
+        .await
+        .map(|(out, usage, cost)| (out, usage.prompt_tokens, usage.completion_tokens, cost)),
+        StepKind::Map | StepKind::Reduce => Err(AppError::skill_invalid(format!(
+            "Unexpected nested step kind '{}' in single step runner",
+            step_def.step_use.as_str()
+        ))),
+    };
+
+    match exec_result {
+        Ok((out_val, pt, ct, cost)) => {
+            let out_json = serde_json::to_string(&out_val)?;
+            let (done_cnt, total_cnt) = {
+                let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                checkpoint_step_completed(
+                    &mut conn,
+                    task_id,
+                    &step_rec.view.id,
+                    &out_json,
+                    pt,
+                    ct,
+                    cost,
+                )?
+            };
+            emit(TaskEvent::StepCompleted {
+                task_id: task_id.to_string(),
+                step_id: step_rec.view.id.clone(),
+                step_key: step_rec.view.step_key.clone(),
+                completed_steps: done_cnt,
+                total_steps: total_cnt,
+            });
+            Ok(Some(step_output_for_context(&out_json)))
+        }
+        Err(err) => {
+            if err.code != "cancelled" {
+                {
+                    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let _ = checkpoint_step_failed(
+                        &mut conn,
+                        task_id,
+                        &step_rec.view.id,
+                        err.code,
+                        &err.message,
+                    );
+                }
+                emit(TaskEvent::StepFailed {
+                    task_id: task_id.to_string(),
+                    step_id: step_rec.view.id.clone(),
+                    step_key: step_rec.view.step_key.clone(),
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn execute_task_loop(
+    state: &Arc<AppState>,
+    task_id: &str,
+    cancel: CancellationToken,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let run_res: AppResult<TaskView> = async {
+        let (task_rec, step_recs, skill_bundle, persisted, scope, prereq_ctx, extra_ctx) = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let task_rec = get_task_record(&conn, task_id)?;
+            let step_recs = get_task_step_records(&conn, task_id)?;
+            let skill_slug = task_rec
+                .view
+                .skill_id
+                .clone()
+                .ok_or_else(|| AppError::skill_invalid("Task missing skill_id"))?;
+            let skill_bundle = get_skill_bundle(&conn, &skill_slug)?;
+            let persisted: PersistedTaskParams = serde_json::from_str(&task_rec.params_json)?;
+            let allow_empty_materials =
+                matches!(skill_bundle.definition.stage.as_str(), "mistakes" | "review");
+            let scope = resolve_scope_context_with_options(
+                &conn,
+                &persisted.request.scope_kind,
+                &persisted.request.scope_id,
+                persisted.request.section_ids.as_deref(),
+                allow_empty_materials,
+            )?;
+            let prereq_ctx = build_prereq_context(&conn, &scope).unwrap_or_else(|_| {
+                crate::learning::preview::PrereqContextSummary {
+                    knowledge_points: Vec::new(),
+                    prereq_summary: String::new(),
+                }
+            });
+
+            let mut extra_map = serde_json::Map::new();
+            let mistake_id_opt = if persisted.request.scope_kind == "mistake" {
+                Some(persisted.request.scope_id.clone())
+            } else {
+                persisted
+                    .extra_params
+                    .get("mistakeId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        persisted
+                            .custom_prompt
+                            .as_deref()
+                            .and_then(|cp| cp.strip_prefix("mistake_id:"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+            };
+
+            if let Some(ref mid) = mistake_id_opt
+                && let Ok(mv) = mistake_get(&conn, mid)
+            {
+                let user_answer: Option<String> = mv.attempt_id.as_deref().and_then(|aid| {
+                    conn.query_row(
+                        "SELECT answer_json FROM attempt WHERE id = ?1 AND deleted_at IS NULL",
+                        [aid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                });
+                let mut m_val = serde_json::to_value(&mv).unwrap_or_default();
+                if let Some(obj) = m_val.as_object_mut() {
+                    obj.insert(
+                        "userAnswer".to_string(),
+                        user_answer.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null),
+                    );
+                }
+                extra_map.insert("mistake".to_string(), m_val);
+                extra_map.insert(
+                    "resolvedMistakeId".to_string(),
+                    serde_json::Value::String(mid.clone()),
+                );
+            }
+
+            if matches!(skill_bundle.definition.stage.as_str(), "review" | "mistakes") {
+                if let Ok(summary) = build_mastery_summary_sorted(
+                    &conn,
+                    scope.course_id.as_deref(),
+                    scope.material_id.as_deref(),
+                    scope.plan_id.as_deref(),
+                ) {
+                    extra_map.insert(
+                        "masterySummary".to_string(),
+                        serde_json::to_value(summary).unwrap_or_default(),
+                    );
+                }
+                let mistake_course_id = if persisted.request.scope_kind == "plan" {
+                    None
+                } else {
+                    scope.course_id.clone()
+                };
+                if let Ok(open_list) = mistakes_list(
+                    &conn,
+                    &MistakeListFilter {
+                        course_id: mistake_course_id,
+                        material_id: scope.material_id.clone(),
+                        plan_id: scope.plan_id.clone(),
+                        kp_id: None,
+                        status: Some("open".to_string()),
+                        error_type: None,
+                    },
+                ) {
+                    let capped: Vec<_> = open_list.into_iter().take(20).collect();
+                    extra_map.insert(
+                        "openMistakes".to_string(),
+                        serde_json::to_value(capped).unwrap_or_default(),
+                    );
+                }
+            }
+
+            (
+                task_rec,
+                step_recs,
+                skill_bundle,
+                persisted,
+                scope,
+                prereq_ctx,
+                extra_map,
+            )
+        };
+
+        let _ = task_rec;
+        let env = Arc::new(build_jinja_env(&skill_bundle.templates)?);
+        let step_by_key: HashMap<String, TaskStepRecord> = step_recs
+            .into_iter()
+            .map(|r| (r.view.step_key.clone(), r))
+            .collect();
+
+        let default_difficulty = match persisted.detail.as_str() {
+            "basic" | "intermediate" | "challenge" => persisted.detail.as_str(),
+            "deep" => "challenge",
+            "brief" => "basic",
+            _ => "intermediate",
+        };
+        let mut root_ctx = serde_json::json!({
+            "scope": persisted.request.scope_kind,
+            "scopeId": persisted.request.scope_id,
+            "out_lang": persisted.out_lang,
+            "detail": persisted.detail,
+            "custom_prompt": persisted.custom_prompt,
+            "knowledgePoints": prereq_ctx.knowledge_points,
+            "prereqSummary": prereq_ctx.prereq_summary,
+            "difficulty": default_difficulty,
+            "count": 5,
+            "questionTypes": [],
+            "kpIds": [],
+        });
+        if let Some(extra_obj) = persisted.extra_params.as_object()
+            && let Some(root_obj) = root_ctx.as_object_mut()
+        {
+            for (k, v) in extra_obj {
+                root_obj.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(root_obj) = root_ctx.as_object_mut() {
+            for (k, v) in &extra_ctx {
+                root_obj.insert(k.clone(), v.clone());
+            }
+        }
+
+        let mut map_results: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+
+        for step_def in &skill_bundle.definition.steps {
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled("Task cancelled"));
+            }
+
+            if let Some(ref when_expr) = step_def.when
+                && !eval_when(&env, when_expr, &root_ctx)?
+            {
+                if step_def.step_use == StepKind::Map {
+                    let prefix = format!("{}:", step_def.id);
+                    let mut to_skip: Vec<&TaskStepRecord> = step_by_key
+                        .iter()
+                        .filter(|(k, rec)| {
+                            k.strip_prefix(&prefix)
+                                .and_then(|rest| rest.split_once(':'))
+                                .is_some_and(|(idx_str, _)| idx_str.parse::<usize>().is_ok())
+                                && rec.view.status != TaskStepStatus::Completed
+                                && rec.view.status != TaskStepStatus::Skipped
+                        })
+                        .map(|(_, rec)| rec)
+                        .collect();
+                    to_skip.sort_by_key(|rec| rec.view.ord);
+                    if !to_skip.is_empty() {
+                        let mut conn =
+                            state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                        for rec in to_skip {
+                            checkpoint_step_skipped(&mut conn, task_id, &rec.view.id)?;
+                        }
+                    }
+                } else if let Some(rec) = step_by_key.get(&step_def.id)
+                    && rec.view.status != TaskStepStatus::Completed
+                    && rec.view.status != TaskStepStatus::Skipped
+                {
+                    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                    checkpoint_step_skipped(&mut conn, task_id, &rec.view.id)?;
+                }
+                continue;
+            }
+
+            match step_def.step_use {
+                StepKind::Map => {
+                    // Collect all items belonging to this map step from materialized `step_by_key`
+                    // grouped by `itemIndex`, preserving `0..itemCount` canonical order.
+                    let prefix = format!("{}:", step_def.id);
+                    let mut by_idx: HashMap<usize, (ScopeSectionItem, HashMap<String, TaskStepRecord>)> =
+                        HashMap::new();
+
+                    for (key, rec) in &step_by_key {
+                        if let Some(rest) = key.strip_prefix(&prefix)
+                            && let Some((idx_str, sub_id)) = rest.split_once(':')
+                            && let Ok(idx) = idx_str.parse::<usize>()
+                        {
+                            let input_val: serde_json::Value =
+                                serde_json::from_str(&rec.input_json)?;
+                            let item: ScopeSectionItem = serde_json::from_value(
+                                input_val.get("item").cloned().unwrap_or_default(),
+                            )?;
+                            by_idx
+                                .entry(idx)
+                                .or_insert_with(|| (item, HashMap::new()))
+                                .1
+                                .insert(sub_id.to_string(), rec.clone());
+                        }
+                    }
+
+                    let mut sorted_items: Vec<(usize, ScopeSectionItem, HashMap<String, TaskStepRecord>)> =
+                        by_idx
+                            .into_iter()
+                            .map(|(idx, (item, subs))| (idx, item, subs))
+                            .collect();
+                    sorted_items.sort_by_key(|(idx, _, _)| *idx);
+
+                    let base_ctx_arc = Arc::new(root_ctx.clone());
+                    let scope_arc = Arc::new(scope.clone());
+                    let sub_defs = Arc::new(step_def.steps.clone());
+
+                    let item_outcomes: Vec<(usize, AppResult<serde_json::Value>)> =
+                        stream::iter(sorted_items)
+                            .map(|(idx, item, subs)| {
+                                let state = Arc::clone(state);
+                                let env = Arc::clone(&env);
+                                let base_ctx = Arc::clone(&base_ctx_arc);
+                                let scope_ref = Arc::clone(&scope_arc);
+                                let sub_defs = Arc::clone(&sub_defs);
+                                let cancel = cancel.clone();
+                                let emit = Arc::clone(&emit);
+                                let tid = task_id.to_string();
+
+                                async move {
+                                    let mut item_ctx = (*base_ctx).clone();
+                                    if let Some(obj) = item_ctx.as_object_mut() {
+                                        obj.insert(
+                                            "item".to_string(),
+                                            serde_json::to_value(&item).unwrap_or_default(),
+                                        );
+                                        obj.insert(
+                                            "itemIndex".to_string(),
+                                            serde_json::Value::from(idx),
+                                        );
+                                    }
+
+                                    let mut last_output: Option<serde_json::Value> = None;
+                                    for sub_def in sub_defs.iter() {
+                                        let Some(sub_rec) = subs.get(&sub_def.id) else {
+                                            return (
+                                                idx,
+                                                Err(AppError::db(format!(
+                                                    "Missing materialized task_step for {}:{}:{}",
+                                                    tid, idx, sub_def.id
+                                                ))),
+                                            );
+                                        };
+                                        match execute_single_step_record(
+                                            &state,
+                                            StepExecArgs {
+                                                task_id: &tid,
+                                                step_rec: sub_rec,
+                                                step_def: sub_def,
+                                                scope: &scope_ref,
+                                                item: Some(&item),
+                                                env: &env,
+                                                ctx_val: &item_ctx,
+                                                cancel: &cancel,
+                                                emit: &emit,
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(val)) => {
+                                                last_output = Some(val.clone());
+                                                if let Some(obj) = item_ctx.as_object_mut() {
+                                                    obj.insert(
+                                                        sub_def.id.clone(),
+                                                        serde_json::json!({ "output": val }),
+                                                    );
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => return (idx, Err(e)),
+                                        }
+                                    }
+
+                                    (
+                                        idx,
+                                        Ok(serde_json::json!({
+                                            "itemIndex": idx,
+                                            "output": last_output.unwrap_or(serde_json::Value::Null),
+                                        })),
+                                    )
+                                }
+                            })
+                            .buffer_unordered(MAP_CONCURRENCY)
+                            .collect()
+                            .await;
+
+                    let mut sorted_outcomes = item_outcomes;
+                    sorted_outcomes.sort_by_key(|(idx, _)| *idx);
+
+                    let mut first_err: Option<AppError> = None;
+                    let mut collected = Vec::with_capacity(sorted_outcomes.len());
+                    for (_idx, res) in sorted_outcomes {
+                        match res {
+                            Ok(v) => collected.push(v),
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e);
+                    }
+                    map_results.insert(step_def.id.clone(), collected);
+                }
+                StepKind::Reduce => {
+                    let rec = step_by_key.get(&step_def.id).ok_or_else(|| {
+                        AppError::db(format!("Missing reduce step '{}'", step_def.id))
+                    })?;
+                    let out_ctx = if rec.view.status == TaskStepStatus::Completed {
+                        step_output_for_context(rec.output_json.as_deref().unwrap_or("{}"))
+                    } else {
+                        let from_id = step_def
+                            .with
+                            .get("from")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| {
+                                AppError::skill_invalid(format!(
+                                    "Reduce step '{}' missing 'with.from'",
+                                    step_def.id
+                                ))
+                            })?;
+                        let source_items = map_results
+                            .get(from_id)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        let cur_task = {
+                            let conn =
+                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            checkpoint_step_running(&conn, task_id, &rec.view.id)?;
+                            get_task_view(&conn, task_id)?
+                        };
+                        emit(TaskEvent::StepStarted {
+                            task_id: task_id.to_string(),
+                            step_id: rec.view.id.clone(),
+                            step_key: rec.view.step_key.clone(),
+                            title: rec.view.title.clone(),
+                            completed_steps: cur_task.completed_steps,
+                            total_steps: cur_task.total_steps,
+                        });
+
+                        let (out_val, usage, cost) = match execute_reduce_step(
+                            state,
+                            ReduceInputs {
+                                task_id,
+                                step_id: &rec.view.id,
+                                step: step_def,
+                                map_outputs: &source_items,
+                                env: &env,
+                                base_ctx: &root_ctx,
+                            },
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(e) => {
+                                if e.code != "cancelled" {
+                                    {
+                                        let mut conn = state
+                                            .db
+                                            .lock()
+                                            .map_err(|_| AppError::db("DB lock poisoned"))?;
+                                        let _ = checkpoint_step_failed(
+                                            &mut conn,
+                                            task_id,
+                                            &rec.view.id,
+                                            e.code,
+                                            &e.message,
+                                        );
+                                    }
+                                    emit(TaskEvent::StepFailed {
+                                        task_id: task_id.to_string(),
+                                        step_id: rec.view.id.clone(),
+                                        step_key: rec.view.step_key.clone(),
+                                        code: e.code.to_string(),
+                                        message: e.message.clone(),
+                                    });
+                                }
+                                return Err(e);
+                            }
+                        };
+
+                        let out_json = serde_json::to_string(&out_val)?;
+                        let (done_cnt, total_cnt) = {
+                            let mut conn =
+                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            checkpoint_step_completed(
+                                &mut conn,
+                                task_id,
+                                &rec.view.id,
+                                &out_json,
+                                usage.prompt_tokens,
+                                usage.completion_tokens,
+                                cost,
+                            )?
+                        };
+                        emit(TaskEvent::StepCompleted {
+                            task_id: task_id.to_string(),
+                            step_id: rec.view.id.clone(),
+                            step_key: rec.view.step_key.clone(),
+                            completed_steps: done_cnt,
+                            total_steps: total_cnt,
+                        });
+                        step_output_for_context(&out_json)
+                    };
+
+                    if let Some(obj) = root_ctx.as_object_mut() {
+                        obj.insert(
+                            step_def.id.clone(),
+                            serde_json::json!({ "output": out_ctx }),
+                        );
+                    }
+                }
+                _ => {
+                    let rec = step_by_key.get(&step_def.id).ok_or_else(|| {
+                        AppError::db(format!("Missing task_step '{}'", step_def.id))
+                    })?;
+                    if let Some(val) = execute_single_step_record(
+                        state,
+                        StepExecArgs {
+                            task_id,
+                            step_rec: rec,
+                            step_def,
+                            scope: &scope,
+                            item: None,
+                            env: &env,
+                            ctx_val: &root_ctx,
+                            cancel: &cancel,
+                            emit: &emit,
+                        },
+                    )
+                    .await?
+                        && let Some(obj) = root_ctx.as_object_mut()
+                    {
+                        obj.insert(
+                            step_def.id.clone(),
+                            serde_json::json!({ "output": val }),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Persist final output artifact / knowledge points
+        let final_val = resolve_ctx_ref(&skill_bundle.definition.output.from, &root_ctx)
+            .unwrap_or_else(|| {
+                let s = render_inline_template(&env, &skill_bundle.definition.output.from, &root_ctx)
+                    .unwrap_or_default();
+                serde_json::Value::String(s)
+            });
+
+        let mut artifact_id_opt: Option<String> = None;
+        if skill_bundle.definition.output.output_type == "knowledge_points" {
+            let kps: KnowledgePointsEnvelope = serde_json::from_value(final_val)?;
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            persist_knowledge_points(&mut conn, task_id, &scope, &kps)?;
+        } else if matches!(
+            skill_bundle.definition.output.output_type.as_str(),
+            "questions" | "quiz"
+        ) {
+            let envelope: QuestionsEnvelope = serde_json::from_value(final_val)?;
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            persist_questions_from_skill(
+                &mut conn,
+                task_id,
+                &skill_bundle.definition.id,
+                &scope,
+                &envelope,
+            )?;
+        } else if skill_bundle.definition.output.output_type == "mistake_classification" {
+            let resolved_mid = extra_ctx
+                .get("resolvedMistakeId")
+                .and_then(|v| v.as_str());
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            persist_mistake_classification(&mut conn, &scope, resolved_mid, &final_val)?;
+        } else if skill_bundle.definition.output.output_type == "mistake_variants" {
+            let envelope: QuestionsEnvelope = serde_json::from_value(final_val)?;
+            let resolved_mid = extra_ctx
+                .get("resolvedMistakeId")
+                .and_then(|v| v.as_str());
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let q_ids = persist_questions_from_skill_returning_ids(
+                &mut conn,
+                task_id,
+                &skill_bundle.definition.id,
+                &scope,
+                &envelope,
+            )?;
+            if let Some(mid) = resolved_mid {
+                let now = crate::db::now_millis();
+                for q_id in q_ids {
+                    conn.execute(
+                        "INSERT INTO mistake_variant (mistake_id, question_id, created_at)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(mistake_id, question_id) DO NOTHING",
+                        rusqlite::params![mid, q_id, now],
+                    )?;
+                }
+            }
+        } else if skill_bundle.definition.output.output_type == "flashcards" {
+            let envelope: FlashcardsEnvelope = serde_json::from_value(final_val)?;
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            persist_flashcards_from_skill(
+                &mut conn,
+                task_id,
+                &scope,
+                &persisted.out_lang,
+                &envelope,
+            )?;
+        } else {
+            let content_md = match final_val {
+                serde_json::Value::String(s) => s,
+                other => serde_json::to_string_pretty(&other)?,
+            };
+            let detail_tier = if skill_bundle.definition.params.contains_key("detail") {
+                Some(persisted.detail.as_str())
+            } else {
+                None
+            };
+            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let aid = persist_document_artifact(
+                &mut conn,
+                task_id,
+                &skill_bundle.definition.id,
+                &skill_bundle.definition.stage,
+                &skill_bundle.definition.output.output_type,
+                &persisted.title,
+                &content_md,
+                &persisted.out_lang,
+                detail_tier,
+                &scope,
+            )?;
+            artifact_id_opt = Some(aid);
+        }
+
+        let completed_view = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            finalize_task_completed(&conn, task_id, artifact_id_opt.as_deref())?
+        };
+        Ok(completed_view)
+    }
+    .await;
+
+    match run_res {
+        Ok(view) => {
+            if view.status == crate::tasks::types::TaskStatus::Cancelled {
+                emit(TaskEvent::Cancelled { task: view.clone() });
+            } else {
+                let aid = view.artifact_id.clone();
+                emit(TaskEvent::Completed {
+                    task: view.clone(),
+                    artifact_id: aid,
+                });
+            }
+            Ok(view)
+        }
+        Err(err) => {
+            if err.code == "cancelled" || cancel.is_cancelled() {
+                let view = {
+                    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                    mark_task_cancelled(&mut conn, task_id)?
+                };
+                emit(TaskEvent::Cancelled { task: view });
+                Err(err)
+            } else {
+                let view = {
+                    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                    finalize_task_failed(&conn, task_id, err.code, &err.message)?
+                };
+                emit(TaskEvent::Failed {
+                    task: view,
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+                Err(err)
+            }
+        }
+    }
+}

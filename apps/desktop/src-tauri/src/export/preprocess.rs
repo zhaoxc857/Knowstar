@@ -1,0 +1,1924 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use crate::tasks::ResolvedChunk;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreprocessTarget {
+    Markdown,
+    MarkdownZip,
+    PandocDocx,
+    PandocTypst,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedAsset {
+    pub original_ref: String,
+    pub source_path: PathBuf,
+    pub archive_rel_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreprocessedDoc {
+    pub markdown: String,
+    pub missing_citations: usize,
+    pub warnings: Vec<String>,
+    pub assets: Vec<CollectedAsset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalloutKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    fn from_marker(token: &str) -> Option<Self> {
+        match token.to_ascii_uppercase().as_str() {
+            "NOTE" => Some(Self::Note),
+            "TIP" => Some(Self::Tip),
+            "IMPORTANT" => Some(Self::Important),
+            "WARNING" => Some(Self::Warning),
+            "CAUTION" => Some(Self::Caution),
+            _ => None,
+        }
+    }
+
+    fn gfm_tag(self) -> &'static str {
+        match self {
+            Self::Note => "NOTE",
+            Self::Tip => "TIP",
+            Self::Important => "IMPORTANT",
+            Self::Warning => "WARNING",
+            Self::Caution => "CAUTION",
+        }
+    }
+
+    fn custom_style(self) -> &'static str {
+        match self {
+            Self::Note => "CalloutNote",
+            Self::Tip => "CalloutTip",
+            Self::Important => "CalloutImportant",
+            Self::Warning => "CalloutWarning",
+            Self::Caution => "CalloutCaution",
+        }
+    }
+
+    fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::Note, true) => "注记",
+            (Self::Tip, true) => "提示",
+            (Self::Important, true) => "重要",
+            (Self::Warning, true) => "警告",
+            (Self::Caution, true) => "注意",
+            (Self::Note, false) => "Note",
+            (Self::Tip, false) => "Tip",
+            (Self::Important, false) => "Important",
+            (Self::Warning, false) => "Warning",
+            (Self::Caution, false) => "Caution",
+        }
+    }
+}
+
+struct UsedCitation {
+    index: usize,
+    chunk: ResolvedChunk,
+}
+
+struct Scanner<'a> {
+    citations: &'a HashMap<String, ResolvedChunk>,
+    include_citations: bool,
+    is_zh: bool,
+    target: PreprocessTarget,
+    has_asset_root: bool,
+    allowed_asset_root: Option<PathBuf>,
+    used_citation_map: HashMap<String, usize>,
+    used_citations: Vec<UsedCitation>,
+    missing_citations: usize,
+    warnings: BTreeSet<String>,
+    assets_by_canonical: HashMap<PathBuf, String>,
+    assets: Vec<CollectedAsset>,
+}
+
+fn is_mermaid_first_line(trimmed: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "flowchart",
+        "graph",
+        "sequenceDiagram",
+        "classDiagram",
+        "stateDiagram",
+        "erDiagram",
+        "mindmap",
+        "gantt",
+        "pie",
+        "gitGraph",
+        "timeline",
+        "journey",
+        "quadrantChart",
+        "sankey-beta",
+        "xychart-beta",
+    ];
+    PREFIXES.iter().any(|kw| {
+        trimmed.strip_prefix(kw).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('-')
+                || rest.starts_with(':')
+        })
+    })
+}
+
+fn rescue_standalone_math_citations(segment: &str) -> String {
+    if !segment.contains("[[cite:") || !segment.contains("\\left[") {
+        return segment.to_string();
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some(dollar_idx) = rest.find('$') {
+        out.push_str(&rest[..dollar_idx]);
+        let after_open = &rest[dollar_idx + 1..];
+        if let Some(stripped) = after_open.strip_prefix('$') {
+            out.push_str("$$");
+            rest = stripped;
+            continue;
+        }
+        if let Some(close_rel) = after_open.find('$') {
+            let inner = after_open[..close_rel].trim();
+            if let Some(after_left) = inner.strip_prefix("\\left[")
+                && let Some(before_right) = after_left.strip_suffix("\\right]")
+            {
+                let cite_inner = before_right.trim();
+                if cite_inner.starts_with("[cite:")
+                    && cite_inner.ends_with(']')
+                    && !cite_inner.contains('\n')
+                {
+                    out.push('[');
+                    out.push_str(cite_inner);
+                    out.push(']');
+                    rest = &after_open[close_rel + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('$');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn replace_delimited_math(segment: &str, open: &str, close: &str, replacement_delim: &str) -> String {
+    if !segment.contains(open) {
+        return segment.to_string();
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some(start) = rest.find(open) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + open.len()..];
+        if let Some(end) = after_open.find(close) {
+            let inner = after_open[..end].trim();
+            out.push_str(replacement_delim);
+            out.push_str(inner);
+            out.push_str(replacement_delim);
+            rest = &after_open[end + close.len()..];
+        } else {
+            out.push_str(open);
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_inline_math_line(line: &str) -> String {
+    if !line.contains("\\(") && !line.contains("\\[") && !line.contains("[[cite:") {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    let flush_plain = |seg: &str, dst: &mut String| {
+        if seg.is_empty() {
+            return;
+        }
+        let step1 = rescue_standalone_math_citations(seg);
+        let step2 = replace_delimited_math(&step1, "\\[", "\\]", "$$");
+        let step3 = replace_delimited_math(&step2, "\\(", "\\)", "$");
+        dst.push_str(&step3);
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let closer = "`".repeat(ticks);
+            if let Some(rel_close) = line[i + ticks..].find(&closer) {
+                flush_plain(&line[plain_start..i], &mut out);
+                let end = i + ticks + rel_close + ticks;
+                out.push_str(&line[i..end]);
+                i = end;
+                plain_start = end;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+    flush_plain(&line[plain_start..], &mut out);
+    out
+}
+
+fn split_blockquote_prefix(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    loop {
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    (&line[..i], &line[i..])
+}
+
+/// Restores LaTeX commands corrupted when an LLM emitted single-escaped JSON strings
+/// (`\frac` -> `\x0crac`, `\beta` -> `\x08eta`, `\times` -> `\times`, `\right` -> `\x0dight`).
+pub fn repair_json_latex_control_chars(input: &str) -> String {
+    if !input.contains(['\x0c', '\x08', '\t', '\r']) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    for (idx, ch) in input.char_indices() {
+        let rest = &input[idx + ch.len_utf8()..];
+        match ch {
+            '\x0c' if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) => {
+                out.push_str("\\f");
+            }
+            '\x08' if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) => {
+                out.push_str("\\b");
+            }
+            '\r' if !rest.starts_with('\n') => {
+                const R_CMDS: &[&str] = &[
+                    "ight", "ho", "angle", "ceil", "floor", "m{", "ef", "eq", "em",
+                ];
+                if R_CMDS.iter().any(|p| rest.starts_with(p)) {
+                    out.push_str("\\r");
+                } else {
+                    out.push(ch);
+                }
+            }
+            '\t' => {
+                const T_CMDS: &[&str] = &[
+                    "imes", "ext", "heta", "au", "ilde", "riangle", "op", "frac", "o ", "o$",
+                    "o\\", "an", "anh",
+                ];
+                if T_CMDS.iter().any(|p| rest.starts_with(p)) {
+                    out.push_str("\\t");
+                } else {
+                    out.push(ch);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Normalizes LLM-generated KnowStar Doc Markdown deterministically:
+/// - Converts `\(...\)` and `\[...\]` (including multi-line and blockquoted) to `$...$` / `$$...$$`
+/// - Rescues standalone `$\left[[cite:id|label]\right]$` wrappers to `[[cite:id|label]]`
+/// - Labels bare Mermaid fences as ```` ```mermaid ````
+///
+/// Preserves fenced code blocks, 4-space indented code blocks, and inline code spans.
+pub fn normalize_knowstar_markdown(input: &str) -> String {
+    let repaired = repair_json_latex_control_chars(input);
+    let normalized = repaired.replace("\r\n", "\n");
+    if !normalized.contains("\\(")
+        && !normalized.contains("\\[")
+        && !normalized.contains("\\]")
+        && !normalized.contains("[[cite:")
+        && !normalized.contains("```")
+    {
+        return normalized;
+    }
+
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut prev_blank = true;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed_start = line.trim_start();
+
+        // 1. Fenced code blocks
+        if let Some((fence_ch, fence_len, info)) = parse_fence_open(trimmed_start) {
+            let mut body = Vec::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if is_fence_close(lines[j].trim_start(), fence_ch, fence_len) {
+                    closed = true;
+                    break;
+                }
+                body.push(lines[j]);
+                j += 1;
+            }
+            let first_non_empty = body
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            if info.trim().is_empty() && fence_ch == '`' && is_mermaid_first_line(first_non_empty) {
+                let indent = &line[..line.len() - trimmed_start.len()];
+                out.push(format!("{indent}{}mermaid", "`".repeat(fence_len)));
+            } else {
+                out.push(line.to_string());
+            }
+            for b in body {
+                out.push(b.to_string());
+            }
+            if closed {
+                out.push(lines[j].to_string());
+                i = j + 1;
+            } else {
+                i = lines.len();
+            }
+            prev_blank = false;
+            continue;
+        }
+
+        // 2. Indented code blocks
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+            out.push(line.to_string());
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next = lines[j];
+                if next.trim().is_empty() || next.starts_with("    ") || next.starts_with('\t') {
+                    out.push(next.to_string());
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            prev_blank = false;
+            continue;
+        }
+
+        // 3. Multi-line `\[ ... \]` display math (including blockquote-prefixed `> \[`)
+        let (bq_prefix, after_bq) = split_blockquote_prefix(line);
+        if let Some(after_open) = after_bq.strip_prefix("\\[") {
+            if let Some(close_pos) = after_open.find("\\]") {
+                let inner = after_open[..close_pos].trim();
+                let rest = &after_open[close_pos + 2..];
+                out.push(format!(
+                    "{bq_prefix}$${inner}$${}",
+                    normalize_inline_math_line(rest)
+                ));
+                i += 1;
+                prev_blank = false;
+                continue;
+            }
+            let mut close_line_idx: Option<(usize, usize)> = None;
+            for (j, cand) in lines.iter().enumerate().skip(i + 1) {
+                if let Some(pos) = cand.find("\\]") {
+                    close_line_idx = Some((j, pos));
+                    break;
+                }
+            }
+            if let Some((close_idx, close_pos)) = close_line_idx {
+                out.push(format!("{bq_prefix}$$"));
+                if !after_open.trim().is_empty() {
+                    out.push(format!("{bq_prefix}{}", after_open.trim()));
+                }
+                for mid in &lines[i + 1..close_idx] {
+                    out.push((*mid).to_string());
+                }
+                let close_line = lines[close_idx];
+                let (_, before_close_stripped) = split_blockquote_prefix(&close_line[..close_pos]);
+                if !before_close_stripped.trim().is_empty() {
+                    out.push(format!("{bq_prefix}{}", before_close_stripped.trim()));
+                }
+                let after_close = &close_line[close_pos + 2..];
+                out.push(format!(
+                    "{bq_prefix}$${}",
+                    normalize_inline_math_line(after_close)
+                ));
+                i = close_idx + 1;
+                prev_blank = false;
+                continue;
+            }
+        }
+
+        out.push(normalize_inline_math_line(line));
+        prev_blank = line.trim().is_empty();
+        i += 1;
+    }
+
+    out.join("\n")
+}
+
+impl<'a> Scanner<'a> {
+    fn new(
+        citations: &'a HashMap<String, ResolvedChunk>,
+        include_citations: bool,
+        out_lang: &str,
+        target: PreprocessTarget,
+        allowed_asset_root: Option<&Path>,
+    ) -> Self {
+        let has_asset_root = allowed_asset_root.is_some();
+        let canonical_root = allowed_asset_root.and_then(|p| std::fs::canonicalize(p).ok());
+        Self {
+            citations,
+            include_citations,
+            is_zh: out_lang.to_ascii_lowercase().starts_with("zh"),
+            target,
+            has_asset_root,
+            allowed_asset_root: canonical_root,
+            used_citation_map: HashMap::new(),
+            used_citations: Vec::new(),
+            missing_citations: 0,
+            warnings: BTreeSet::new(),
+            assets_by_canonical: HashMap::new(),
+            assets: Vec::new(),
+        }
+    }
+
+    fn add_warning(&mut self, code: &str) {
+        self.warnings.insert(code.to_string());
+    }
+
+    fn process(&mut self, input: &str) -> String {
+        let normalized = normalize_knowstar_markdown(input);
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+
+        let mut i = 0;
+        let mut prev_blank = true;
+
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed_start = line.trim_start();
+            let trimmed = line.trim();
+
+            // 1. Fenced code blocks (``` or ~~~, length >= 3)
+            if let Some((fence_ch, fence_len, info)) = parse_fence_open(trimmed_start) {
+                let mut block_body = Vec::new();
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < lines.len() {
+                    if is_fence_close(lines[j].trim_start(), fence_ch, fence_len) {
+                        closed = true;
+                        break;
+                    }
+                    block_body.push(lines[j]);
+                    j += 1;
+                }
+                let next_i = if closed { j + 1 } else { lines.len() };
+                let info_lang = info.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+
+                if info_lang == "mermaid" {
+                    let body_str = block_body.join("\n");
+                    match self.target {
+                        PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                            out_lines.push(line.to_string());
+                            for b in &block_body {
+                                out_lines.push((*b).to_string());
+                            }
+                            if closed {
+                                out_lines.push(lines[j].to_string());
+                            }
+                        }
+                        PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
+                            self.add_warning("mermaid_kept_as_source");
+                            let title = if self.is_zh {
+                                "Mermaid 图表源码"
+                            } else {
+                                "Mermaid Diagram (Source)"
+                            };
+                            out_lines.push("::: {custom-style=\"CalloutNote\"}".to_string());
+                            out_lines.push(format!("**{title}**"));
+                            out_lines.push(String::new());
+                            out_lines.push("```text".to_string());
+                            out_lines.push(body_str);
+                            out_lines.push("```".to_string());
+                            out_lines.push(":::".to_string());
+                        }
+                    }
+                } else if info_lang == "ks-question" {
+                    let body_str = block_body.join("\n");
+                    self.emit_question_block(&body_str, &mut out_lines);
+                } else {
+                    // Protected code block: copy verbatim without citation/image rewrites
+                    out_lines.push(line.to_string());
+                    for b in &block_body {
+                        out_lines.push((*b).to_string());
+                    }
+                    if closed {
+                        out_lines.push(lines[j].to_string());
+                    }
+                }
+
+                i = next_i;
+                prev_blank = false;
+                continue;
+            }
+
+            // 2. :::question ... ::: container
+            if is_question_open(trimmed) {
+                let mut block_body = Vec::new();
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < lines.len() {
+                    if is_directive_close(lines[j].trim()) {
+                        closed = true;
+                        break;
+                    }
+                    block_body.push(lines[j]);
+                    j += 1;
+                }
+                if closed {
+                    let body_str = block_body.join("\n");
+                    self.emit_question_block(&body_str, &mut out_lines);
+                    i = j + 1;
+                    prev_blank = false;
+                    continue;
+                }
+            }
+
+            // 3. Display math block ($$ ... $$)
+            if let Some(after_open) = trimmed_start.strip_prefix("$$") {
+                let open_end = line.len() - after_open.len();
+                if find_closing_math(line, open_end, 2).is_some() {
+                    out_lines.push(self.process_inline(line));
+                    i += 1;
+                    prev_blank = false;
+                    continue;
+                }
+                out_lines.push(line.to_string());
+                let mut j = i + 1;
+                while j < lines.len() {
+                    if let Some(close_pos) = find_closing_math(lines[j], 0, 2) {
+                        let split_at = close_pos + 2;
+                        let prefix = &lines[j][..split_at];
+                        let suffix = &lines[j][split_at..];
+                        if suffix.is_empty() {
+                            out_lines.push(lines[j].to_string());
+                        } else {
+                            let processed_suffix = self.process_inline(suffix);
+                            if processed_suffix.trim().is_empty() && suffix != processed_suffix {
+                                out_lines.push(prefix.to_string());
+                            } else {
+                                out_lines.push(format!("{prefix}{processed_suffix}"));
+                            }
+                        }
+                        j += 1;
+                        break;
+                    }
+                    out_lines.push(lines[j].to_string());
+                    j += 1;
+                }
+                i = j;
+                prev_blank = false;
+                continue;
+            }
+
+            // 4. Indented code block (4 spaces or tab after blank line)
+            if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+                out_lines.push(line.to_string());
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let next = lines[j];
+                    if next.trim().is_empty() || next.starts_with("    ") || next.starts_with('\t') {
+                        out_lines.push(next.to_string());
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                i = j;
+                prev_blank = false;
+                continue;
+            }
+
+            // 5. HTML block (comment or block tag at line start)
+            if is_html_block_start(trimmed_start) {
+                if trimmed_start.starts_with("<!--") {
+                    out_lines.push(line.to_string());
+                    if !trimmed_start.contains("-->") {
+                        let mut j = i + 1;
+                        while j < lines.len() {
+                            out_lines.push(lines[j].to_string());
+                            if lines[j].contains("-->") {
+                                j += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                    } else {
+                        i += 1;
+                    }
+                    prev_blank = false;
+                    continue;
+                }
+                out_lines.push(line.to_string());
+                let mut j = i + 1;
+                while j < lines.len() && !lines[j].trim().is_empty() {
+                    out_lines.push(lines[j].to_string());
+                    j += 1;
+                }
+                i = j;
+                prev_blank = false;
+                continue;
+            }
+
+            // 6. GitHub-style Callout block (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION] [title])
+            if let Some((kind, custom_title)) = parse_callout_header(trimmed_start) {
+                let mut quote_lines = Vec::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let q_trimmed = lines[j].trim_start();
+                    if let Some(rest) = strip_blockquote_prefix(q_trimmed) {
+                        quote_lines.push(rest);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.emit_callout_block(kind, custom_title, &quote_lines, &mut out_lines);
+                i = j;
+                prev_blank = false;
+                continue;
+            }
+
+            // 7. Regular line: process inline spans (citations + local images)
+            out_lines.push(self.process_inline(line));
+            prev_blank = trimmed.is_empty();
+            i += 1;
+        }
+
+        if self.include_citations && !self.used_citations.is_empty() {
+            while out_lines.last().is_some_and(|l| l.is_empty()) {
+                out_lines.pop();
+            }
+            out_lines.push(String::new());
+            out_lines.push(if self.is_zh {
+                "## 参考来源".to_string()
+            } else {
+                "## References".to_string()
+            });
+            out_lines.push(String::new());
+            out_lines.push(if self.is_zh {
+                "| 序号 | 资料 | 章节 | 页码 | 摘录 |".to_string()
+            } else {
+                "| # | Material | Section | Pages | Excerpt |".to_string()
+            });
+            out_lines.push("| --- | --- | --- | --- | --- |".to_string());
+
+            for used in &self.used_citations {
+                let c = &used.chunk;
+                let pages = if c.page_start == c.page_end {
+                    format!("p.{}", c.page_start)
+                } else {
+                    format!("p.{}-{}", c.page_start, c.page_end)
+                };
+                out_lines.push(format!(
+                    "| [{}] | {} | {} | {} | {} |",
+                    used.index,
+                    escape_md_cell(&c.material_title),
+                    escape_md_cell(&c.section_title),
+                    pages,
+                    escape_md_cell(&c.snippet),
+                ));
+            }
+        }
+
+        let mut result = out_lines.join("\n");
+        if !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result
+    }
+
+    fn emit_callout_block(
+        &mut self,
+        kind: CalloutKind,
+        custom_title: Option<&str>,
+        raw_body: &[&str],
+        out_lines: &mut Vec<String>,
+    ) {
+        let title_processed = custom_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| self.process_inline(t));
+
+        let mut body_processed: Vec<String> = Vec::with_capacity(raw_body.len());
+        let mut in_fence: Option<(char, usize)> = None;
+        let mut in_math = false;
+        for &l in raw_body {
+            let l_trimmed = l.trim_start();
+            if let Some((fence_ch, fence_len)) = in_fence {
+                body_processed.push(l.to_string());
+                if is_fence_close(l_trimmed, fence_ch, fence_len) {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if in_math {
+                if let Some(close_pos) = find_closing_math(l, 0, 2) {
+                    let split_at = close_pos + 2;
+                    let prefix = &l[..split_at];
+                    let suffix = &l[split_at..];
+                    if suffix.is_empty() {
+                        body_processed.push(l.to_string());
+                    } else {
+                        let processed_suffix = self.process_inline(suffix);
+                        if processed_suffix.trim().is_empty() && suffix != processed_suffix {
+                            body_processed.push(prefix.to_string());
+                        } else {
+                            body_processed.push(format!("{prefix}{processed_suffix}"));
+                        }
+                    }
+                    in_math = false;
+                } else {
+                    body_processed.push(l.to_string());
+                }
+                continue;
+            }
+            if let Some((fence_ch, fence_len, _info)) = parse_fence_open(l_trimmed) {
+                body_processed.push(l.to_string());
+                in_fence = Some((fence_ch, fence_len));
+                continue;
+            }
+            if let Some(after_open) = l_trimmed.strip_prefix("$$") {
+                let open_end = l.len() - after_open.len();
+                if find_closing_math(l, open_end, 2).is_none() {
+                    body_processed.push(l.to_string());
+                    in_math = true;
+                    continue;
+                }
+            }
+            body_processed.push(self.process_inline(l));
+        }
+        while body_processed.first().is_some_and(|l| l.trim().is_empty()) {
+            body_processed.remove(0);
+        }
+        while body_processed.last().is_some_and(|l| l.trim().is_empty()) {
+            body_processed.pop();
+        }
+
+        match self.target {
+            PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                out_lines.push(format!("> [!{}]", kind.gfm_tag()));
+                if let Some(title) = title_processed {
+                    out_lines.push(format!("> **{title}**"));
+                    if !body_processed.is_empty() {
+                        out_lines.push(">".to_string());
+                    }
+                }
+                for line in body_processed {
+                    if line.is_empty() {
+                        out_lines.push(">".to_string());
+                    } else {
+                        out_lines.push(format!("> {line}"));
+                    }
+                }
+            }
+            PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
+                let default_label = kind.label(self.is_zh);
+                let header = match title_processed {
+                    Some(title) => format!("**{default_label} — {title}**"),
+                    None => format!("**{default_label}**"),
+                };
+                out_lines.push(format!("::: {{custom-style=\"{}\"}}", kind.custom_style()));
+                out_lines.push(header);
+                if !body_processed.is_empty() {
+                    out_lines.push(String::new());
+                    out_lines.extend(body_processed);
+                }
+                out_lines.push(":::".to_string());
+            }
+        }
+    }
+
+    fn emit_question_block(&mut self, raw: &str, out_lines: &mut Vec<String>) {
+        self.add_warning("question_rendered_as_card");
+        if let Some(q) = parse_question_block(raw) {
+            let badge = if self.is_zh { "练习题" } else { "Question" };
+            let mut meta_parts = Vec::new();
+            if let Some(ref qt) = q.q_type {
+                meta_parts.push(qt.clone());
+            }
+            if let Some(ref diff) = q.difficulty {
+                meta_parts.push(if self.is_zh {
+                    format!("难度 {diff}")
+                } else {
+                    format!("Difficulty {diff}")
+                });
+            }
+            let header = if meta_parts.is_empty() {
+                format!("**[{badge}]**")
+            } else {
+                format!("**[{badge} · {}]**", meta_parts.join(" · "))
+            };
+
+            match self.target {
+                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                    out_lines.push(format!("> {header} {}", self.process_inline(&q.stem)));
+                    if !q.options.is_empty() {
+                        out_lines.push(">".to_string());
+                        for opt in &q.options {
+                            out_lines.push(format!("> - {}", self.process_inline(opt)));
+                        }
+                    }
+                    if let Some(ref ans) = q.answer {
+                        let ans_label = if self.is_zh { "参考答案" } else { "Answer" };
+                        out_lines.push(">".to_string());
+                        out_lines.push(format!("> **{ans_label}**: {}", self.process_inline(ans)));
+                    }
+                    if let Some(ref exp) = q.explanation {
+                        let exp_label = if self.is_zh { "解析" } else { "Explanation" };
+                        out_lines.push(format!("> **{exp_label}**: {}", self.process_inline(exp)));
+                    }
+                }
+                PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
+                    out_lines.push("::: {custom-style=\"CalloutNote\"}".to_string());
+                    out_lines.push(format!("{header} {}", self.process_inline(&q.stem)));
+                    if !q.options.is_empty() {
+                        out_lines.push(String::new());
+                        for opt in &q.options {
+                            out_lines.push(format!("- {}", self.process_inline(opt)));
+                        }
+                    }
+                    if let Some(ref ans) = q.answer {
+                        let ans_label = if self.is_zh { "参考答案" } else { "Answer" };
+                        out_lines.push(String::new());
+                        out_lines.push(format!("**{ans_label}**: {}", self.process_inline(ans)));
+                    }
+                    if let Some(ref exp) = q.explanation {
+                        let exp_label = if self.is_zh { "解析" } else { "Explanation" };
+                        out_lines.push(String::new());
+                        out_lines.push(format!("**{exp_label}**: {}", self.process_inline(exp)));
+                    }
+                    out_lines.push(":::".to_string());
+                }
+            }
+        } else {
+            out_lines.push("```text".to_string());
+            out_lines.push(raw.trim().to_string());
+            out_lines.push("```".to_string());
+        }
+    }
+
+    fn process_inline(&mut self, line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let bytes = line.as_bytes();
+        let mut idx = 0;
+
+        while idx < bytes.len() {
+            // 1. Inline code span (`...`)
+            if bytes[idx] == b'`' {
+                let tick_len = count_repeating(bytes, idx, b'`');
+                if let Some(close_pos) = find_closing_ticks(bytes, idx + tick_len, tick_len) {
+                    out.push_str(&line[idx..close_pos + tick_len]);
+                    idx = close_pos + tick_len;
+                    continue;
+                }
+                out.push_str(&line[idx..idx + tick_len]);
+                idx += tick_len;
+                continue;
+            }
+
+            // 2. Escaped dollar or inline math ($...$ or $$...$$)
+            if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                let ch_len = line[idx + 1..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1);
+                out.push_str(&line[idx..idx + 1 + ch_len]);
+                idx += 1 + ch_len;
+                continue;
+            }
+
+            if bytes[idx] == b'$' {
+                let dollar_len = count_repeating(bytes, idx, b'$');
+                if dollar_len <= 2
+                    && let Some(close_pos) = find_closing_math(line, idx + dollar_len, dollar_len)
+                {
+                    out.push_str(&line[idx..close_pos + dollar_len]);
+                    idx = close_pos + dollar_len;
+                    continue;
+                }
+                out.push_str(&line[idx..idx + dollar_len]);
+                idx += dollar_len;
+                continue;
+            }
+
+            // 3. Inline HTML tag/comment (<...>)
+            if bytes[idx] == b'<'
+                && (line[idx..].starts_with("<!--")
+                    || line[idx + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '/'))
+            {
+                let end_marker = if line[idx..].starts_with("<!--") { "-->" } else { ">" };
+                if let Some(rel_end) = line[idx..].find(end_marker) {
+                    let end = idx + rel_end + end_marker.len();
+                    out.push_str(&line[idx..end]);
+                    idx = end;
+                    continue;
+                }
+            }
+
+            // 4. KnowStar citation [[cite:<id>|<label>]]
+            if line[idx..].starts_with("[[cite:")
+                && let Some(rel_end) = line[idx + 7..].find("]]")
+                && !line[idx + 7..idx + 7 + rel_end].contains('\n')
+            {
+                let inner = &line[idx + 7..idx + 7 + rel_end];
+                let (raw_id, raw_label) = match inner.split_once('|') {
+                    Some((id, label)) => (id.trim(), label.trim()),
+                    None => (inner.trim(), ""),
+                };
+                let replacement = self.resolve_citation(raw_id, raw_label);
+                if replacement.is_empty() {
+                    let after_cite = &line[idx + 7 + rel_end + 2..];
+                    let next_char = after_cite.chars().next();
+                    if out.ends_with(' ')
+                        && next_char.is_none_or(|c| c == ' ' || is_closing_or_punct(c))
+                    {
+                        out.pop();
+                    }
+                } else {
+                    out.push_str(&replacement);
+                }
+                idx = idx + 7 + rel_end + 2;
+                continue;
+            }
+
+            // 5. Markdown image ![alt](target)
+            if line[idx..].starts_with("![")
+                && let Some((alt, raw_dest, consumed)) = parse_md_image(&line[idx..])
+            {
+                let rewritten = self.handle_image(&alt, &raw_dest);
+                out.push_str(&rewritten);
+                idx += consumed;
+                continue;
+            }
+
+            let ch = line[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+
+        out
+    }
+
+    fn resolve_citation(&mut self, chunk_id: &str, raw_label: &str) -> String {
+        if !self.include_citations || chunk_id.is_empty() {
+            return String::new();
+        }
+
+        if let Some(chunk) = self.citations.get(chunk_id) {
+            let ref_idx = if let Some(&existing) = self.used_citation_map.get(chunk_id) {
+                existing
+            } else {
+                let next_idx = self.used_citations.len() + 1;
+                self.used_citation_map.insert(chunk_id.to_string(), next_idx);
+                self.used_citations.push(UsedCitation {
+                    index: next_idx,
+                    chunk: chunk.clone(),
+                });
+                next_idx
+            };
+
+            let display = if !raw_label.is_empty() {
+                raw_label.to_string()
+            } else {
+                format!("p.{}", chunk.page_start)
+            };
+            format!("[{display}][{ref_idx}]")
+        } else {
+            self.missing_citations += 1;
+            self.add_warning("missing_citations_omitted");
+            if !raw_label.is_empty() {
+                format!("[{raw_label}]")
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    fn handle_image(&mut self, alt: &str, raw_dest: &str) -> String {
+        let dest_trimmed = raw_dest.trim();
+        let (path_token, title_suffix) = split_image_dest_and_title(dest_trimmed);
+        let lower = path_token.to_ascii_lowercase();
+
+        if path_token.is_empty() {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(alt);
+        }
+
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:")
+            || path_token.starts_with('#')
+        {
+            return format!("![{alt}]({dest_trimmed})");
+        }
+
+        let candidate_path = parse_local_path_token(path_token);
+        let Some(src_path) = candidate_path else {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(alt);
+        };
+
+        let Ok(canonical_src) = std::fs::canonicalize(&src_path) else {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(alt);
+        };
+
+        if self.has_asset_root {
+            let allowed = self
+                .allowed_asset_root
+                .as_ref()
+                .is_some_and(|root| canonical_src.starts_with(root));
+            if !allowed {
+                self.add_warning("asset_skipped");
+                return fallback_image_text(alt);
+            }
+        }
+
+        if !canonical_src.is_file() {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(alt);
+        }
+
+        let rel_path = if let Some(existing) = self.assets_by_canonical.get(&canonical_src) {
+            existing.clone()
+        } else {
+            let next_idx = self.assets.len() + 1;
+            let file_name = canonical_src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_asset_filename)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("image_{next_idx}.png"));
+            let rel = format!("assets/{next_idx}_{file_name}");
+            self.assets_by_canonical
+                .insert(canonical_src.clone(), rel.clone());
+            self.assets.push(CollectedAsset {
+                original_ref: path_token.to_string(),
+                source_path: canonical_src.clone(),
+                archive_rel_path: rel.clone(),
+            });
+            rel
+        };
+
+        let rewritten_dest = match self.target {
+            PreprocessTarget::MarkdownZip
+            | PreprocessTarget::PandocDocx
+            | PreprocessTarget::PandocTypst => rel_path,
+            PreprocessTarget::Markdown => {
+                let stripped = strip_windows_verbatim_prefix(&canonical_src);
+                if stripped.chars().any(char::is_whitespace) {
+                    format!("<{stripped}>")
+                } else {
+                    stripped
+                }
+            }
+        };
+
+        if let Some(title) = title_suffix {
+            format!("![{alt}]({rewritten_dest} {title})")
+        } else {
+            format!("![{alt}]({rewritten_dest})")
+        }
+    }
+}
+
+pub fn preprocess_knowstar_doc(
+    markdown: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    include_citations: bool,
+    out_lang: &str,
+    target: PreprocessTarget,
+    allowed_asset_root: Option<&Path>,
+) -> PreprocessedDoc {
+    let mut scanner = Scanner::new(
+        citations,
+        include_citations,
+        out_lang,
+        target,
+        allowed_asset_root,
+    );
+    let rendered = scanner.process(markdown);
+    PreprocessedDoc {
+        markdown: rendered,
+        missing_citations: scanner.missing_citations,
+        warnings: scanner.warnings.into_iter().collect(),
+        assets: scanner.assets,
+    }
+}
+
+fn parse_fence_open(trimmed_start: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed_start.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed_start.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    let info = trimmed_start[len..].trim();
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, len, info))
+}
+
+fn is_fence_close(trimmed_start: &str, fence_ch: char, open_len: usize) -> bool {
+    let len = trimmed_start
+        .bytes()
+        .take_while(|&b| b == fence_ch as u8)
+        .count();
+    len >= open_len && trimmed_start[len..].trim().is_empty()
+}
+
+fn is_question_open(trimmed: &str) -> bool {
+    if !trimmed.to_ascii_lowercase().starts_with(":::question") {
+        return false;
+    }
+    let rest = &trimmed[":::question".len()..];
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+fn is_directive_close(trimmed: &str) -> bool {
+    trimmed == ":::"
+}
+
+fn is_html_block_start(trimmed_start: &str) -> bool {
+    if trimmed_start.starts_with("<!--") {
+        return true;
+    }
+    let lower = trimmed_start.to_ascii_lowercase();
+    for tag in [
+        "<div", "<table", "<pre", "<script", "<style", "<details", "<section", "<article",
+        "<figure",
+    ] {
+        if lower.starts_with(tag)
+            && lower[tag.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == '>' || c.is_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_blockquote_prefix(trimmed_start: &str) -> Option<&str> {
+    if let Some(rest) = trimmed_start.strip_prefix("> ") {
+        Some(rest)
+    } else if let Some(rest) = trimmed_start.strip_prefix('>') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn parse_callout_header(trimmed_start: &str) -> Option<(CalloutKind, Option<&str>)> {
+    let after_gt = strip_blockquote_prefix(trimmed_start)?.trim_start();
+    if !after_gt.starts_with("[!") {
+        return None;
+    }
+    let close_bracket = after_gt.find(']')?;
+    let marker = &after_gt[2..close_bracket];
+    let kind = CalloutKind::from_marker(marker)?;
+    let rest = &after_gt[close_bracket + 1..];
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let title = rest.trim();
+    Some((kind, if title.is_empty() { None } else { Some(title) }))
+}
+
+fn count_repeating(bytes: &[u8], start: usize, target: u8) -> usize {
+    let mut n = 0;
+    while start + n < bytes.len() && bytes[start + n] == target {
+        n += 1;
+    }
+    n
+}
+
+fn find_closing_ticks(bytes: &[u8], mut pos: usize, tick_len: usize) -> Option<usize> {
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let run = count_repeating(bytes, pos, b'`');
+            if run == tick_len {
+                return Some(pos);
+            }
+            pos += run;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn find_closing_math(line: &str, mut pos: usize, dollar_len: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    while pos < bytes.len() {
+        if bytes[pos] == b'\\' {
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == b'$' {
+            let run = count_repeating(bytes, pos, b'$');
+            if run == dollar_len {
+                return Some(pos);
+            }
+            pos += run;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn is_closing_or_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '。' | '，' | '；' | '：' | '！' | '？' | '）' | '、'
+    )
+}
+
+fn parse_md_image(slice: &str) -> Option<(String, String, usize)> {
+    let bytes = slice.as_bytes();
+    if bytes.len() < 5 || !slice.starts_with("![") {
+        return None;
+    }
+    let mut i = 2;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 || i + 1 >= bytes.len() || bytes[i + 1] != b'(' {
+        return None;
+    }
+    let alt = slice[2..i].to_string();
+    let mut j = i + 2;
+    let mut paren_depth = 1usize;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'(' {
+            paren_depth += 1;
+        } else if bytes[j] == b')' {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                let dest = slice[i + 2..j].to_string();
+                return Some((alt, dest, j + 1));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn split_image_dest_and_title(dest: &str) -> (&str, Option<&str>) {
+    let trimmed = dest.trim();
+    if let Some(after_lt) = trimmed.strip_prefix('<')
+        && let Some(end_gt) = after_lt.find('>')
+    {
+        let path = &after_lt[..end_gt];
+        let rest = after_lt[end_gt + 1..].trim();
+        return (path, if rest.is_empty() { None } else { Some(rest) });
+    }
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            let path = &trimmed[..idx];
+            let rest = trimmed[idx..].trim();
+            return (path, if rest.is_empty() { None } else { Some(rest) });
+        }
+    }
+    (trimmed, None)
+}
+
+fn fallback_image_text(alt: &str) -> String {
+    if alt.is_empty() {
+        String::new()
+    } else {
+        format!("[{alt}]")
+    }
+}
+
+fn parse_local_path_token(token: &str) -> Option<PathBuf> {
+    if let Some(rest) = token.strip_prefix("file://") {
+        let cleaned = if let Some(win) = rest.strip_prefix('/')
+            && win.as_bytes().get(1) == Some(&b':')
+        {
+            win
+        } else {
+            rest
+        };
+        return Some(PathBuf::from(cleaned));
+    }
+    let p = PathBuf::from(token);
+    if p.is_absolute() || p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn sanitize_asset_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc_rest}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s.into_owned()
+}
+
+fn escape_md_cell(text: &str) -> String {
+    text.replace('\r', "")
+        .replace('\n', " ")
+        .replace('|', "\\|")
+        .trim()
+        .to_string()
+}
+
+struct ParsedQuestion {
+    stem: String,
+    options: Vec<String>,
+    answer: Option<String>,
+    explanation: Option<String>,
+    q_type: Option<String>,
+    difficulty: Option<String>,
+}
+
+fn value_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_question_map(map: &serde_json::Map<String, serde_json::Value>) -> Option<ParsedQuestion> {
+    let stem = map
+        .get("stem")
+        .or_else(|| map.get("question"))
+        .or_else(|| map.get("prompt"))
+        .and_then(value_to_string)?;
+
+    let options = map
+        .get("options")
+        .or_else(|| map.get("choices"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    if let Some(s) = value_to_string(item) {
+                        return Some(s);
+                    }
+                    if let Some(obj) = item.as_object() {
+                        let label = obj.get("label").and_then(value_to_string).unwrap_or_default();
+                        let text = obj.get("text").and_then(value_to_string).unwrap_or_default();
+                        if !label.is_empty() && !text.is_empty() {
+                            return Some(format!("{label}. {text}"));
+                        }
+                        if !text.is_empty() {
+                            return Some(text);
+                        }
+                        if !label.is_empty() {
+                            return Some(label);
+                        }
+                    }
+                    None
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(ParsedQuestion {
+        stem,
+        options,
+        answer: map.get("answer").and_then(value_to_string),
+        explanation: map.get("explanation").and_then(value_to_string),
+        q_type: map.get("type").and_then(value_to_string),
+        difficulty: map.get("difficulty").and_then(value_to_string),
+    })
+}
+
+fn parse_question_block(raw: &str) -> Option<ParsedQuestion> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(q) = normalize_question_map(&map)
+    {
+        return Some(q);
+    }
+
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_yaml_ng::from_str::<serde_json::Value>(trimmed)
+        && let Some(q) = normalize_question_map(&map)
+    {
+        return Some(q);
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_citations() -> HashMap<String, ResolvedChunk> {
+        let mut map = HashMap::new();
+        map.insert(
+            "ck_11111111-2222-3333-4444-555555555555".to_string(),
+            ResolvedChunk {
+                chunk_id: "ck_11111111-2222-3333-4444-555555555555".to_string(),
+                material_id: "mat_99999999-8888-7777-6666-555555555555".to_string(),
+                material_title: "Linear Algebra".to_string(),
+                section_id: "sec_1".to_string(),
+                section_title: "Chapter 1 | Vectors".to_string(),
+                page_start: 4,
+                page_end: 5,
+                bbox_json: None,
+                snippet: "A vector space is closed\nunder addition.".to_string(),
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn preprocess_citations_with_and_without_flag() {
+        let cites = sample_citations();
+        let md = concat!(
+            "# Vectors\n\n",
+            "Key definition [[cite:ck_11111111-2222-3333-4444-555555555555|p.4]] and missing [[cite:ck_missing|p.9]].\n\n",
+            "Inline `[[cite:ck_11111111-2222-3333-4444-555555555555|code]]` and math $[[cite:ck_11111111-2222-3333-4444-555555555555|m]]$ untouched.\n\n",
+            "```rust\nlet x = \"[[cite:ck_11111111-2222-3333-4444-555555555555|fenced]]\";\n```\n",
+        );
+
+        let with_cites = preprocess_knowstar_doc(
+            md,
+            &cites,
+            true,
+            "en-US",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert_eq!(with_cites.missing_citations, 1);
+        assert!(with_cites.warnings.contains(&"missing_citations_omitted".to_string()));
+        assert!(with_cites.markdown.contains("Key definition [p.4][1] and missing [p.9]."));
+        assert!(with_cites.markdown.contains("## References"));
+        assert!(with_cites.markdown.contains("Chapter 1 \\| Vectors"));
+        // Protected spans remain untouched
+        assert!(with_cites.markdown.contains("Inline `[[cite:ck_11111111-2222-3333-4444-555555555555|code]]`"));
+        assert!(with_cites.markdown.contains("$[[cite:ck_11111111-2222-3333-4444-555555555555|m]]$"));
+
+        // Without protected spans, zero UUID leakage when citations included or stripped
+        let clean_md = "Prose [[cite:ck_11111111-2222-3333-4444-555555555555|p.4]]. Next [[cite:ck_11111111-2222-3333-4444-555555555555|p.5]] word.";
+        let out_incl = preprocess_knowstar_doc(
+            clean_md,
+            &cites,
+            true,
+            "zh-CN",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert!(!out_incl.markdown.contains("ck_11111111"));
+        assert!(!out_incl.markdown.contains("mat_99999999"));
+        assert!(out_incl.markdown.contains("## 参考来源"));
+
+        let out_stripped = preprocess_knowstar_doc(
+            clean_md,
+            &cites,
+            false,
+            "en-US",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert!(!out_stripped.markdown.contains("ck_11111111"));
+        assert!(!out_stripped.markdown.contains("## References"));
+        assert_eq!(out_stripped.markdown.trim(), "Prose. Next word.");
+    }
+
+    #[test]
+    fn preprocess_callouts_all_five_kinds_and_custom_title() {
+        let md = concat!(
+            "> [!NOTE] Custom Note Title\n> Body one\n\n",
+            "> [!TIP]\n> Body tip\n\n",
+            "> [!IMPORTANT] Key Point\n> Body imp\n\n",
+            "> [!WARNING]\n> Body warn\n\n",
+            "> [!CAUTION] Danger\n> Body caut\n",
+        );
+
+        let pandoc_out = preprocess_knowstar_doc(
+            md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::PandocDocx,
+            None,
+        );
+        assert!(pandoc_out.markdown.contains("::: {custom-style=\"CalloutNote\"}\n**Note — Custom Note Title**\n\nBody one\n:::"));
+        assert!(pandoc_out.markdown.contains("::: {custom-style=\"CalloutTip\"}\n**Tip**\n\nBody tip\n:::"));
+        assert!(pandoc_out.markdown.contains("::: {custom-style=\"CalloutImportant\"}\n**Important — Key Point**"));
+        assert!(pandoc_out.markdown.contains("::: {custom-style=\"CalloutWarning\"}\n**Warning**"));
+        assert!(pandoc_out.markdown.contains("::: {custom-style=\"CalloutCaution\"}\n**Caution — Danger**"));
+
+        let md_out = preprocess_knowstar_doc(
+            md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert!(md_out.markdown.contains("> [!NOTE]\n> **Custom Note Title**\n>\n> Body one"));
+    }
+
+    #[test]
+    fn preprocess_questions_json_and_yaml_and_mermaid() {
+        let md = concat!(
+            "```ks-question\n{\"stem\":\"What is 1+1?\",\"options\":[\"1\",\"2\"],\"answer\":\"2\",\"explanation\":\"Basic math\"}\n```\n\n",
+            ":::question\nstem: Define rank\noptions:\n  - A. Row space dim\n  - B. Zero\nanswer: A\n:::\n\n",
+            "```mermaid\ngraph TD;\nA-->B;\n```\n",
+        );
+
+        let out = preprocess_knowstar_doc(
+            md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::PandocTypst,
+            None,
+        );
+        assert!(out.markdown.contains("What is 1+1?"));
+        assert!(out.markdown.contains("Define rank"));
+        assert!(out.markdown.contains("Mermaid Diagram (Source)"));
+        assert!(out.warnings.contains(&"question_rendered_as_card".to_string()));
+        assert!(out.warnings.contains(&"mermaid_kept_as_source".to_string()));
+    }
+
+    #[test]
+    fn preprocess_collects_bounded_assets_and_blocks_traversal() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let inside_img = root.path().join("slide_1.png");
+        let outside_img = outside.path().join("secret.png");
+        std::fs::write(&inside_img, b"PNGDATA").unwrap();
+        std::fs::write(&outside_img, b"SECRET").unwrap();
+
+        let md = format!(
+            "![Inside]({})\n![Outside]({})\n",
+            inside_img.display(),
+            outside_img.display()
+        );
+        let out = preprocess_knowstar_doc(
+            &md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::MarkdownZip,
+            Some(root.path()),
+        );
+        assert_eq!(out.assets.len(), 1);
+        assert_eq!(out.assets[0].archive_rel_path, "assets/1_slide_1.png");
+        assert!(out.markdown.contains("![Inside](assets/1_slide_1.png)"));
+        assert!(!out.markdown.contains(&outside_img.to_string_lossy().into_owned()));
+        assert!(out.warnings.contains(&"asset_skipped".to_string()));
+    }
+
+    #[test]
+    fn preprocess_single_line_and_multiline_display_math_trailing_citations() {
+        let cites = sample_citations();
+        let ck = "ck_11111111-2222-3333-4444-555555555555";
+        let md = format!(
+            "$$a^2 + b^2 = c^2$$ [[cite:{ck}|p.12]]\n\n$$\nx^2\n$$ [[cite:{ck}|p.13]]\n"
+        );
+
+        let with_cites = preprocess_knowstar_doc(
+            &md,
+            &cites,
+            true,
+            "en-US",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert!(
+            !with_cites.markdown.contains("ck_11111111"),
+            "must not leak raw chunk UUID: {}",
+            with_cites.markdown
+        );
+        assert!(with_cites.markdown.contains("$$a^2 + b^2 = c^2$$ [p.12][1]"));
+        assert!(with_cites.markdown.contains("$$\nx^2\n$$ [p.13][1]"));
+        assert!(with_cites.markdown.contains("## References"));
+
+        let without_cites = preprocess_knowstar_doc(
+            &md,
+            &cites,
+            false,
+            "en-US",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert!(
+            !without_cites.markdown.contains("ck_11111111"),
+            "must not leak raw chunk UUID when include_citations=false: {}",
+            without_cites.markdown
+        );
+        assert!(without_cites.markdown.contains("$$a^2 + b^2 = c^2$$\n"));
+        assert!(without_cites.markdown.contains("$$\nx^2\n$$\n"));
+        assert!(!without_cites.markdown.contains("## References"));
+    }
+
+    #[test]
+    fn preprocess_callout_fenced_code_preserves_literal_citations() {
+        let cites = sample_citations();
+        let ck = "ck_11111111-2222-3333-4444-555555555555";
+        let md = format!(
+            "> [!NOTE] Snippet\n> ```rust\n> let s = \"[[cite:{ck}|p.14]]\";\n> ```\n> Outside [[cite:{ck}|p.15]].\n"
+        );
+
+        let out = preprocess_knowstar_doc(
+            &md,
+            &cites,
+            true,
+            "en-US",
+            PreprocessTarget::PandocDocx,
+            None,
+        );
+        assert!(out.markdown.contains(&format!("let s = \"[[cite:{ck}|p.14]]\";")));
+        assert!(out.markdown.contains("Outside [p.15][1]."));
+    }
+
+    #[test]
+    fn preprocess_nonexistent_asset_root_fails_closed() {
+        let img_dir = tempdir().unwrap();
+        let img = img_dir.path().join("figure.png");
+        std::fs::write(&img, b"PNGDATA").unwrap();
+
+        let missing_root = img_dir.path().join("does_not_exist");
+        let md = format!("![Fig]({})\n", img.display());
+        let out = preprocess_knowstar_doc(
+            &md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::Markdown,
+            Some(&missing_root),
+        );
+        assert!(out.assets.is_empty());
+        assert!(out.warnings.contains(&"asset_skipped".to_string()));
+        assert_eq!(out.markdown.trim(), "[Fig]");
+    }
+
+    #[test]
+    fn preprocess_markdown_strips_verbatim_prefix_and_pandoc_uses_rel_path() {
+        let root = tempdir().unwrap();
+        let img = root.path().join("diagram.png");
+        std::fs::write(&img, b"PNGDATA").unwrap();
+        let md = format!("![Diagram]({})\n", img.display());
+
+        let md_out = preprocess_knowstar_doc(
+            &md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::Markdown,
+            Some(root.path()),
+        );
+        assert!(!md_out.markdown.contains(r"\\?\"));
+
+        for target in [PreprocessTarget::PandocDocx, PreprocessTarget::PandocTypst] {
+            let out = preprocess_knowstar_doc(
+                &md,
+                &HashMap::new(),
+                true,
+                "en-US",
+                target,
+                Some(root.path()),
+            );
+            assert!(out.markdown.contains("![Diagram](assets/1_diagram.png)"));
+        }
+    }
+
+    #[test]
+    fn preprocess_unresolvable_missing_and_directory_images_fallback_to_alt() {
+        let data_dir = tempdir().unwrap();
+        let md = format!(
+            concat!(
+                "![MissingWin](C:\\nonexistent\\missing.png)\n",
+                "![MissingFwd](C:/nonexistent/missing.png)\n",
+                "![RelWin](..\\outside\\secret.png)\n",
+                "![RelFwd](../outside/secret.png)\n",
+                "![Dir]({})\n",
+                "![](C:\\nonexistent\\empty_alt.png)\n",
+                "![Remote](https://example.com/a.png)\n",
+                "![Inline](data:image/png;base64,AAAA)\n",
+            ),
+            data_dir.path().display()
+        );
+
+        for root in [Some(data_dir.path()), None] {
+            for target in [
+                PreprocessTarget::Markdown,
+                PreprocessTarget::MarkdownZip,
+                PreprocessTarget::PandocDocx,
+                PreprocessTarget::PandocTypst,
+            ] {
+                let out = preprocess_knowstar_doc(
+                    &md,
+                    &HashMap::new(),
+                    false,
+                    "en-US",
+                    target,
+                    root,
+                );
+                assert!(out.assets.is_empty());
+                assert!(out.warnings.contains(&"asset_skipped".to_string()));
+                assert!(out.markdown.contains("[MissingWin]"));
+                assert!(out.markdown.contains("[MissingFwd]"));
+                assert!(out.markdown.contains("[RelWin]"));
+                assert!(out.markdown.contains("[RelFwd]"));
+                assert!(out.markdown.contains("[Dir]"));
+                assert!(!out.markdown.contains("missing.png"));
+                assert!(!out.markdown.contains("secret.png"));
+                assert!(!out.markdown.contains("empty_alt.png"));
+                assert!(!out.markdown.contains("![Dir]"));
+                assert!(out.markdown.contains("![Remote](https://example.com/a.png)"));
+                assert!(out.markdown.contains("![Inline](data:image/png;base64,AAAA)"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn preprocess_empty_image_dest_degrades_to_alt_and_compiles_typst_pdf() {
+        use crate::export::discovery::{resolve_pandoc, resolve_typst};
+        use crate::export::docx::export_docx;
+        use crate::export::pdf::export_pdf;
+        use crate::export::ExportFormat;
+        use crate::settings::AppSettings;
+
+        let md = concat!(
+            "# Title with \"quotes\" #hash $math$ [brackets]\n\n",
+            "Empty: ![alt]()\n\n",
+            "Angle: ![ang](<> \"t\")\n\n",
+            "Special Alt: ![Quote \"x\" #2 $y$ [z]]()\n\n",
+            "Nameless: ![]()\n",
+        );
+
+        for target in [
+            PreprocessTarget::Markdown,
+            PreprocessTarget::MarkdownZip,
+            PreprocessTarget::PandocDocx,
+            PreprocessTarget::PandocTypst,
+        ] {
+            let out = preprocess_knowstar_doc(md, &HashMap::new(), false, "en-US", target, None);
+            assert!(out.warnings.contains(&"asset_skipped".to_string()));
+            assert!(out.markdown.contains("[alt]"));
+            assert!(out.markdown.contains("[ang]"));
+            assert!(out.markdown.contains("[Quote \"x\" #2 $y$ [z]]"));
+            assert!(!out.markdown.contains("![alt]()"));
+            assert!(!out.markdown.contains("![ang]"));
+            assert!(!out.markdown.contains("![]()"));
+        }
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF/DOCX export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let doc_title = "Special \"Title\" #1 $x$ [Bracket]";
+
+        let out_pdf = dir.path().join("empty_img_special.pdf");
+        let pdf_res = export_pdf(
+            doc_title,
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf must compile when image destination is empty");
+        assert_eq!(pdf_res.format, ExportFormat::Pdf);
+        assert!(pdf_res.warnings.contains(&"asset_skipped".to_string()));
+        let pdf_bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        let out_docx = dir.path().join("empty_img_special.docx");
+        let docx_res = export_docx(
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_docx,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_docx must succeed when image destination is empty");
+        assert_eq!(docx_res.format, ExportFormat::Docx);
+        assert!(docx_res.warnings.contains(&"asset_skipped".to_string()));
+        assert!(std::fs::metadata(&out_docx).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn normalize_knowstar_markdown_fixes_latex_delimiters_citations_mermaid_and_control_chars() {
+        let raw = concat!(
+            "将 \\(N\\) 点分解为 \\(N/2\\) 点 $\\left[[cite:ck1|p.4]\\right]$。\n\n",
+            "\\[\nN=2^M\n\\]\n\n",
+            "> \\[\n> x=[1,2]\n> \\]\n\n",
+            "```\nflowchart TD\nA --> B\n```\n\n",
+            "Inline code `\\(literal\\)` and math $x + [[cite:fake|p.2]]$.\n",
+            "Corrupted: $\x0crac{N}{2}$ and $\x08eta$ and $a\times b$."
+        );
+        let norm = normalize_knowstar_markdown(raw);
+        assert!(norm.contains("将 $N$ 点分解为 $N/2$ 点 [[cite:ck1|p.4]]。"));
+        assert!(norm.contains("$$\nN=2^M\n$$"));
+        assert!(norm.contains("> $$\n> x=[1,2]\n> $$"));
+        assert!(norm.contains("```mermaid\nflowchart TD"));
+        assert!(norm.contains("`\\(literal\\)`"));
+        assert!(norm.contains("$x + [[cite:fake|p.2]]$"));
+        assert!(norm.contains("$\\frac{N}{2}$"));
+        assert!(norm.contains("$\\beta$"));
+        assert!(norm.contains("$a\\times b$"));
+    }
+}

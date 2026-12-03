@@ -1,0 +1,229 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Download, ExternalLink, FileCode2, Trash2 } from "lucide-react";
+import { Link } from "react-router";
+import { useTranslation } from "react-i18next";
+import { EmptyState } from "@/components/common";
+import { ExportModal } from "@/components/ExportModal";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
+import { useErrorText } from "@/lib/errors";
+import { api, type ArtifactSummary } from "@/lib/ipc";
+
+export interface ArtifactsPanelProps {
+  courseId?: string;
+  materialId?: string;
+  planId?: string;
+}
+
+export function ArtifactsPanel({
+  courseId,
+  materialId,
+  planId,
+}: ArtifactsPanelProps) {
+  const { t, i18n } = useTranslation();
+  const errorText = useErrorText();
+  const qc = useQueryClient();
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [exportTargets, setExportTargets] = useState<ArtifactSummary[] | null>(null);
+
+  const artifactsQuery = useQuery({
+    queryKey: [
+      "artifacts",
+      { courseId: courseId ?? null, materialId: materialId ?? null, planId: planId ?? null },
+    ],
+    queryFn: async () =>
+      (await api.artifactsList({
+        courseId: courseId ?? null,
+        materialId: materialId ?? null,
+        planId: planId ?? null,
+      })) ?? [],
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => api.artifactDelete(id),
+    onMutate: () => setActionError(null),
+    onSuccess: async () => {
+      setActionError(null);
+      await qc.invalidateQueries({ queryKey: ["artifacts"] });
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  if (artifactsQuery.isLoading) {
+    return (
+      <div className="py-10 text-center text-sm text-muted-foreground">
+        {t("common.loading")}
+      </div>
+    );
+  }
+
+  if (artifactsQuery.error) {
+    return (
+      <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+        {errorText(artifactsQuery.error)}
+      </div>
+    );
+  }
+
+  const artifacts = artifactsQuery.data ?? [];
+  const validSelectedIds = selectedIds.filter((id) =>
+    artifacts.some((a) => a.id === id),
+  );
+  const allSelected =
+    artifacts.length > 0 && validSelectedIds.length === artifacts.length;
+  const dateFmt = new Intl.DateTimeFormat(i18n.language, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+
+  const toggleSelected = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(artifacts.map((a) => a.id));
+    }
+  };
+
+  return (
+    <div className="space-y-4" data-testid="artifacts-panel">
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
+          {actionError}
+        </div>
+      )}
+
+      {artifacts.length === 0 ? (
+        <EmptyState
+          icon={FileCode2}
+          title={t("artifacts.empty")}
+          description={t("artifacts.emptyDesc")}
+        />
+      ) : (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="artifacts-select-all"
+              onClick={toggleSelectAll}
+            >
+              {allSelected ? t("export.deselectAll") : t("export.selectAll")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="artifacts-export-selected-btn"
+              disabled={validSelectedIds.length === 0}
+              onClick={() =>
+                setExportTargets(
+                  artifacts.filter((a) => validSelectedIds.includes(a.id)),
+                )
+              }
+            >
+              <Download className="size-3.5" />
+              {t("export.exportSelected", { count: validSelectedIds.length })}
+            </Button>
+          </div>
+
+          {artifacts.map((art: ArtifactSummary) => {
+            const isSelected = validSelectedIds.includes(art.id);
+            return (
+              <Card key={art.id} data-testid={`artifact-card-${art.id}`}>
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 py-4">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <input
+                      type="checkbox"
+                      data-testid={`artifact-select-${art.id}`}
+                      aria-label={t("export.selectArtifact", {
+                        title: art.title,
+                      })}
+                      checked={isSelected}
+                      onChange={() => toggleSelected(art.id)}
+                      className="mt-1 size-4 shrink-0 rounded border-input accent-primary"
+                    />
+                    <div className="min-w-0 space-y-1.5">
+                      <CardTitle className="truncate text-base">
+                        {art.title}
+                      </CardTitle>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge className="bg-muted">{art.skillId}</Badge>
+                        {art.detailTier && (
+                          <Badge className="border-primary/40 bg-primary/10 text-primary">
+                            {t(`generate.detailTiers.${art.detailTier}`, {
+                              defaultValue: art.detailTier,
+                            })}
+                          </Badge>
+                        )}
+                        <Badge className="bg-muted">{art.outLang}</Badge>
+                        <span className="text-xs text-muted-foreground">
+                          {dateFmt.format(new Date(art.createdAt))}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid={`artifact-export-${art.id}`}
+                      onClick={() => setExportTargets([art])}
+                    >
+                      <Download className="size-3.5" />
+                      {t("export.action")}
+                    </Button>
+                    <Link
+                      to={`/artifacts/${art.id}`}
+                      className={buttonVariants({ size: "sm" })}
+                    >
+                      <ExternalLink className="size-3.5" />
+                      {t("artifacts.view")}
+                    </Link>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t("common.delete")}
+                      disabled={deleteMutation.isPending}
+                      onClick={() => {
+                        if (
+                          window.confirm(
+                            t("artifacts.deleteConfirm", { title: art.title }),
+                          )
+                        ) {
+                          deleteMutation.mutate(art.id);
+                        }
+                      }}
+                    >
+                      <Trash2 className="size-4 text-destructive" />
+                    </Button>
+                  </div>
+                </CardHeader>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      <ExportModal
+        isOpen={Boolean(exportTargets && exportTargets.length > 0)}
+        onClose={() => setExportTargets(null)}
+        artifacts={exportTargets ?? []}
+      />
+    </div>
+  );
+}

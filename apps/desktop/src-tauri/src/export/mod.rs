@@ -1,0 +1,411 @@
+pub mod anki;
+pub mod discovery;
+pub mod docx;
+pub mod markdown;
+pub mod mindmap;
+pub mod pdf;
+pub mod preprocess;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+use crate::settings::get_settings;
+use crate::state::AppState;
+use crate::tasks::{ResolvedChunk, artifact_get};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Markdown,
+    MarkdownZip,
+    Docx,
+    Pdf,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportArtifactRequest {
+    pub artifact_ids: Vec<String>,
+    pub format: ExportFormat,
+    pub output_path: String,
+    #[serde(default = "default_true")]
+    pub include_citations: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub output_path: String,
+    pub format: ExportFormat,
+    pub bytes_written: u64,
+    pub artifact_count: usize,
+    pub missing_citations: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportToolsStatus {
+    pub pandoc_available: bool,
+    pub pandoc_path: Option<String>,
+    pub pandoc_version: Option<String>,
+    pub typst_available: bool,
+    pub typst_path: Option<String>,
+    pub typst_version: Option<String>,
+    pub fonts_available: bool,
+    pub cjk_fonts: Vec<String>,
+}
+
+pub async fn export_check_tools(state: &AppState) -> AppResult<ExportToolsStatus> {
+    let settings = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        get_settings(&conn)?
+    };
+    Ok(discovery::check_tools(&settings, state.resource_dir.as_deref()).await)
+}
+
+pub async fn export_artifact(
+    state: &AppState,
+    req: ExportArtifactRequest,
+) -> AppResult<ExportResult> {
+    if req.artifact_ids.is_empty() {
+        return Err(AppError::invalid_input("artifactIds must not be empty"));
+    }
+    let output_trimmed = req.output_path.trim();
+    if output_trimmed.is_empty() {
+        return Err(AppError::invalid_input("outputPath must not be empty"));
+    }
+    let output_path = PathBuf::from(output_trimmed);
+    if output_path.is_dir() {
+        return Err(AppError::invalid_input(format!(
+            "outputPath must be a file path, got directory: {}",
+            output_path.display()
+        )));
+    }
+
+    let (settings, artifacts) = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let settings = get_settings(&conn)?;
+        let mut loaded = Vec::with_capacity(req.artifact_ids.len());
+        for id in &req.artifact_ids {
+            loaded.push(artifact_get(&conn, id)?);
+        }
+        (settings, loaded)
+    };
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to create export directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let artifact_count = artifacts.len();
+    let out_lang = artifacts
+        .first()
+        .map(|a| a.summary.out_lang.clone())
+        .unwrap_or_else(|| settings.ui_lang.clone());
+
+    let doc_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if artifacts.len() == 1 {
+                artifacts[0].summary.title.clone()
+            } else {
+                "KnowStar Export".to_string()
+            }
+        });
+
+    let mut merged_citations: HashMap<String, ResolvedChunk> = HashMap::new();
+    for art in &artifacts {
+        for (k, v) in &art.citations {
+            merged_citations.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+
+    let combined_md = if artifacts.len() == 1 {
+        artifacts[0].content_md.clone()
+    } else {
+        let mut parts = Vec::with_capacity(artifacts.len() + 1);
+        if let Some(custom_title) = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("# {custom_title}"));
+        }
+        for art in &artifacts {
+            let trimmed = art.content_md.trim();
+            if trimmed.starts_with("# ") {
+                parts.push(trimmed.to_string());
+            } else {
+                parts.push(format!("# {}\n\n{trimmed}", art.summary.title));
+            }
+        }
+        parts.join("\n\n---\n\n")
+    };
+
+    let doc_stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&doc_title);
+
+    match req.format {
+        ExportFormat::Markdown => markdown::export_markdown(
+            &combined_md,
+            &merged_citations,
+            req.include_citations,
+            &out_lang,
+            &output_path,
+            artifact_count,
+            Some(&state.data_dir),
+        ),
+        ExportFormat::MarkdownZip => markdown::export_markdown_zip(
+            doc_stem,
+            &combined_md,
+            &merged_citations,
+            req.include_citations,
+            &out_lang,
+            &output_path,
+            artifact_count,
+            Some(&state.data_dir),
+        ),
+        ExportFormat::Docx => {
+            docx::export_docx(
+                &combined_md,
+                &merged_citations,
+                req.include_citations,
+                &out_lang,
+                &output_path,
+                artifact_count,
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )
+            .await
+        }
+        ExportFormat::Pdf => {
+            pdf::export_pdf(
+                &doc_title,
+                &combined_md,
+                &merged_citations,
+                req.include_citations,
+                &out_lang,
+                &output_path,
+                artifact_count,
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )
+            .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+    use std::sync::{Arc, Mutex};
+    use tempfile::tempdir;
+
+    use crate::db::{now_millis, open_memory};
+    use crate::llm::gateway::LlmGateway;
+    use crate::materials::course_create;
+    use crate::secrets::MemoryStore;
+    use crate::settings::{AppSettings, set_settings};
+    use crate::sidecar::SidecarManager;
+
+    use super::*;
+
+    fn make_state(data_dir: &std::path::Path) -> Arc<AppState> {
+        let conn = open_memory().unwrap();
+        let http = reqwest::Client::new();
+        Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: data_dir.to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        })
+    }
+
+    fn seed_artifact(state: &AppState, id: &str, title: &str, content_md: &str) {
+        let conn = state.db.lock().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Test Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, skill_id, stage, output_type, title, out_lang, detail_tier, content_md, metadata_json, created_at, updated_at)
+             VALUES (?1, ?2, 'ks.learn.lecture-notes', 'learn', 'document', ?3, 'en-US', 'standard', ?4, '{}', ?5, ?5)",
+            params![id, course.id, title, content_md, now],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn export_artifact_returns_export_tool_missing_when_override_invalid() {
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        seed_artifact(&state, "art_1", "Notes", "# Hello\n\nBody.");
+
+        {
+            let conn = state.db.lock().unwrap();
+            set_settings(
+                &conn,
+                &AppSettings {
+                    pandoc_path: Some("/nonexistent/pandoc_bin".to_string()),
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let err = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_1".to_string()],
+                format: ExportFormat::Docx,
+                output_path: dir.path().join("out.docx").to_string_lossy().into_owned(),
+                include_citations: true,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "export_tool_missing");
+    }
+
+    #[tokio::test]
+    async fn export_artifact_merges_multiple_artifacts_to_markdown() {
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        seed_artifact(&state, "art_1", "Part One", "First section body.");
+        seed_artifact(&state, "art_2", "Part Two", "# Custom Heading\n\nSecond body.");
+
+        let out_md = dir.path().join("merged.md");
+        let res = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_1".to_string(), "art_2".to_string()],
+                format: ExportFormat::Markdown,
+                output_path: out_md.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Combined Study Guide".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.artifact_count, 2);
+        let text = std::fs::read_to_string(&out_md).unwrap();
+        assert!(text.contains("# Combined Study Guide"));
+        assert!(text.contains("# Part One"));
+        assert!(text.contains("# Custom Heading"));
+        assert!(text.contains("\n---\n"));
+    }
+
+    #[tokio::test]
+    async fn export_artifact_rejects_directory_output_path() {
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        seed_artifact(&state, "art_dir", "Notes", "# Hello");
+
+        let out_dir = dir.path().join("dir_target");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let err = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_dir".to_string()],
+                format: ExportFormat::Markdown,
+                output_path: out_dir.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn export_artifact_rejects_artifact_of_deleted_course_material_or_plan() {
+        use crate::materials::{StudyPlanInput, course_delete, material_delete, plan_delete, plan_upsert};
+
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        {
+            let mut conn = state.db.lock().unwrap();
+            let now = now_millis();
+            let c_del = course_create(&conn, "Del Course", None).unwrap();
+            let c_act = course_create(&conn, "Act Course", None).unwrap();
+            conn.execute(
+                "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+                 VALUES ('mat_del', ?1, 'pdf', 'MDel.pdf', 'mdel.pdf', 'a', 'ready', ?2, ?2)",
+                params![c_act.id, now],
+            )
+            .unwrap();
+            let p_del = plan_upsert(
+                &mut conn,
+                StudyPlanInput {
+                    id: None,
+                    title: "Plan Del".to_string(),
+                    goal: None,
+                    deadline: None,
+                    course_id: Some(c_act.id.clone()),
+                    material_ids: vec![],
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, material_id, plan_id, skill_id, stage, output_type, title, out_lang, detail_tier, content_md, metadata_json, created_at, updated_at)
+                 VALUES ('art_cdel', ?1, NULL, NULL, 'ks.learn.lecture-notes', 'learn', 'document', 'CDel', 'en-US', 'brief', '# CDel', '{}', ?4, ?4),
+                        ('art_mdel', ?2, 'mat_del', NULL, 'ks.learn.lecture-notes', 'learn', 'document', 'MDel', 'en-US', 'brief', '# MDel', '{}', ?4, ?4),
+                        ('art_pdel', ?2, NULL, ?3, 'ks.review.cram-sheet', 'review', 'document', 'PDel', 'en-US', 'brief', '# PDel', '{}', ?4, ?4)",
+                params![c_del.id, c_act.id, p_del.id, now],
+            )
+            .unwrap();
+
+            course_delete(&mut conn, &c_del.id).unwrap();
+            material_delete(&mut conn, "mat_del").unwrap();
+            plan_delete(&mut conn, &p_del.id).unwrap();
+        }
+
+        for hidden_id in ["art_cdel", "art_mdel", "art_pdel"] {
+            let err = export_artifact(
+                &state,
+                ExportArtifactRequest {
+                    artifact_ids: vec![hidden_id.to_string()],
+                    format: ExportFormat::Markdown,
+                    output_path: dir.path().join(format!("{hidden_id}.md")).to_string_lossy().into_owned(),
+                    include_citations: false,
+                    title: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, "artifact_not_found", "expected artifact_not_found for {hidden_id}");
+        }
+    }
+}

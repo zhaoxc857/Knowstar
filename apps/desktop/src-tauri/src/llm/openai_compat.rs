@@ -1,13 +1,25 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::{Client, StatusCode};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
+use crate::llm::gateway::{
+    RetryConfig, acquire_permit, map_http_status_error, send_stream_with_retry, send_with_retry,
+};
 use crate::llm::sse::SseParser;
-use crate::llm::{ChatEvent, ChatMessage, MultimodalMessage, Usage};
+use crate::llm::transport::{DirectHttpTransport, Transport, TransportMethod, TransportRequest};
+use crate::llm::{
+    ChatEvent, ChatMessage, ChatProvider, ChatStreamRequest, CompletionResponse, ModelCaps,
+    ModelInfo, MultimodalCompletionRequest, MultimodalMessage, TextCompletionRequest, Usage,
+};
+use crate::providers::{ProviderKind, guess_model_caps};
 
 #[derive(Debug, Deserialize)]
 struct ModelsResponse {
@@ -31,6 +43,10 @@ struct ChatCompletionRequest<'a> {
     messages: &'a [ChatMessage],
     stream: bool,
     stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,58 +73,59 @@ struct ChunkUsage {
     completion_tokens: Option<u64>,
 }
 
+#[derive(Debug, Serialize)]
+struct MultimodalBody<'a> {
+    model: &'a str,
+    messages: &'a [MultimodalMessage],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamChoice {
+    message: Option<NonStreamMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamMessage {
+    content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NonStreamResponse {
+    #[serde(default)]
+    choices: Vec<NonStreamChoice>,
+    usage: Option<ChunkUsage>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResponseFormat {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct TextBody<'a> {
+    model: &'a str,
+    messages: &'a [ChatMessage],
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat>,
+}
+
 fn normalize_base_url(base_url: &str) -> &str {
     base_url.trim().trim_end_matches('/')
 }
 
-fn truncate_body(body: &str, max_chars: usize) -> String {
-    let trimmed = body.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let prefix: String = trimmed.chars().take(max_chars).collect();
-        format!("{prefix}…")
-    }
-}
-
-fn map_status_error(status: StatusCode, body: &str) -> AppError {
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        let detail = truncate_body(body, 200);
-        if detail.is_empty() {
-            AppError::auth(format!("HTTP {}", status.as_u16()))
-        } else {
-            AppError::auth(format!("HTTP {}: {detail}", status.as_u16()))
-        }
-    } else {
-        let detail = truncate_body(body, 500);
-        if detail.is_empty() {
-            AppError::http(format!("HTTP {}", status.as_u16()))
-        } else {
-            AppError::http(format!("HTTP {}: {detail}", status.as_u16()))
-        }
-    }
-}
-
-pub async fn list_models(http: &Client, base_url: &str, api_key: &str) -> AppResult<Vec<String>> {
-    let url = format!("{}/models", normalize_base_url(base_url));
-    let resp = http.get(url).bearer_auth(api_key).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_status_error(status, &body));
-    }
-
-    let parsed: ModelsResponse = resp.json().await.map_err(|e| {
-        AppError::http(format!("Invalid models response payload: {e}"))
-    })?;
-    let mut seen = std::collections::HashSet::new();
-    let mut ids = Vec::with_capacity(parsed.data.len());
-    for entry in parsed.data {
-        if seen.insert(entry.id.clone()) {
-            ids.push(entry.id);
-        }
-    }
-    Ok(ids)
+fn auth_headers(api_key: &str) -> Vec<(String, String)> {
+    vec![("authorization".to_string(), format!("Bearer {api_key}"))]
 }
 
 fn handle_sse_payload<F>(payload: &str, last_usage: &mut Option<Usage>, emit: &mut F) -> bool
@@ -151,6 +168,309 @@ where
     false
 }
 
+pub struct OpenAICompatibleProvider {
+    id: String,
+    kind: ProviderKind,
+    base_url: String,
+    api_key: String,
+    model_caps: HashMap<String, ModelCaps>,
+    transport: Arc<dyn Transport>,
+    limiter: Arc<Semaphore>,
+    retry: RetryConfig,
+}
+
+impl OpenAICompatibleProvider {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        kind: ProviderKind,
+        base_url: String,
+        api_key: String,
+        model_caps: HashMap<String, ModelCaps>,
+        transport: Arc<dyn Transport>,
+        limiter: Arc<Semaphore>,
+        retry: RetryConfig,
+    ) -> Self {
+        Self {
+            id,
+            kind,
+            base_url,
+            api_key,
+            model_caps,
+            transport,
+            limiter,
+            retry,
+        }
+    }
+
+    fn from_legacy_http(http: &Client, base_url: &str, api_key: &str) -> Self {
+        Self {
+            id: "legacy".to_string(),
+            kind: ProviderKind::OpenaiCompatible,
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+            model_caps: HashMap::new(),
+            transport: Arc::new(DirectHttpTransport::new(http.clone())),
+            limiter: Arc::new(Semaphore::new(8)),
+            retry: RetryConfig::no_retry(),
+        }
+    }
+
+    fn parse_non_stream_response(
+        &self,
+        body: &[u8],
+        label: &str,
+    ) -> AppResult<CompletionResponse> {
+        let parsed: NonStreamResponse = serde_json::from_slice(body)
+            .map_err(|e| AppError::http(format!("Invalid {label} completion response: {e}")))?;
+        let content = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message)
+            .and_then(|m| m.content)
+            .unwrap_or_default();
+        let usage = parsed.usage.map(|u| Usage {
+            prompt_tokens: u.prompt_tokens.unwrap_or(0),
+            completion_tokens: u.completion_tokens.unwrap_or(0),
+        });
+        Ok(CompletionResponse { content, usage })
+    }
+}
+
+#[async_trait]
+impl ChatProvider for OpenAICompatibleProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn capabilities(&self, model: &str) -> ModelCaps {
+        self.model_caps
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| guess_model_caps(model))
+    }
+
+    async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
+        let cancel = CancellationToken::new();
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+
+        let url = format!("{}/models", normalize_base_url(&self.base_url));
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Get,
+                url,
+                headers: auth_headers(&self.api_key),
+                body: None,
+                timeout: Some(Duration::from_secs(20)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let parsed: ModelsResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| AppError::http(format!("Invalid models response payload: {e}")))?;
+
+        let mut seen = HashSet::new();
+        let mut models = Vec::with_capacity(parsed.data.len());
+        for entry in parsed.data {
+            if seen.insert(entry.id.clone()) {
+                let caps = self.capabilities(&entry.id);
+                models.push(ModelInfo { id: entry.id, caps });
+            }
+        }
+        Ok(models)
+    }
+
+    async fn chat_stream(
+        &self,
+        req: ChatStreamRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ChatEvent>,
+    ) -> AppResult<Option<Usage>> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+
+        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let body = serde_json::to_value(ChatCompletionRequest {
+            model: &req.model,
+            messages: &req.messages,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            temperature: req.temperature,
+            max_tokens: req.max_tokens,
+        })?;
+
+        let mut stream = send_stream_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: auth_headers(&self.api_key),
+                body: Some(body),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut parser = SseParser::new();
+        let mut last_usage: Option<Usage> = None;
+        let mut done_seen = false;
+        let mut emit = |ev: ChatEvent| {
+            let _ = tx.send(ev);
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    emit(ChatEvent::Done { usage: last_usage.clone() });
+                    return Ok(last_usage);
+                }
+                next = stream.next() => {
+                    match next {
+                        Some(Ok(bytes)) => {
+                            for payload in parser.push(&bytes) {
+                                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
+                                    done_seen = true;
+                                    break;
+                                }
+                            }
+                            if done_seen {
+                                break;
+                            }
+                        }
+                        Some(Err(err)) => return Err(err),
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if !done_seen {
+            for payload in parser.finish() {
+                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
+                    break;
+                }
+            }
+        }
+
+        emit(ChatEvent::Done {
+            usage: last_usage.clone(),
+        });
+        Ok(last_usage)
+    }
+
+    async fn complete_text(
+        &self,
+        req: TextCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+
+        let build_req = |use_json_format: bool| -> AppResult<TransportRequest> {
+            let body = serde_json::to_value(TextBody {
+                model: &req.model,
+                messages: &req.messages,
+                stream: false,
+                temperature: req.temperature.or(Some(0.2)),
+                max_tokens: req.max_tokens,
+                response_format: if use_json_format {
+                    Some(ResponseFormat {
+                        kind: "json_object",
+                    })
+                } else {
+                    None
+                },
+            })?;
+            Ok(TransportRequest {
+                method: TransportMethod::Post,
+                url: url.clone(),
+                headers: auth_headers(&self.api_key),
+                body: Some(body),
+                timeout: Some(Duration::from_secs(180)),
+            })
+        };
+
+        let resp = match send_with_retry(
+            self.transport.as_ref(),
+            build_req(req.json_mode)?,
+            &self.retry,
+            &cancel,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err)
+                if req.json_mode
+                    && err.code == "http"
+                    && (err.message.starts_with("HTTP 400")
+                        || err.message.starts_with("HTTP 422")) =>
+            {
+                send_with_retry(
+                    self.transport.as_ref(),
+                    build_req(false)?,
+                    &self.retry,
+                    &cancel,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        self.parse_non_stream_response(&resp.body, "text")
+    }
+
+    async fn complete_multimodal(
+        &self,
+        req: MultimodalCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let body = serde_json::to_value(MultimodalBody {
+            model: &req.model,
+            messages: &req.messages,
+            stream: false,
+            temperature: req.temperature,
+            max_tokens: req.max_tokens,
+        })?;
+
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: auth_headers(&self.api_key),
+                body: Some(body),
+                timeout: Some(Duration::from_secs(120)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        self.parse_non_stream_response(&resp.body, "multimodal")
+    }
+}
+
+// Legacy free-function wrappers (preserving M0/M1 signatures & unit tests)
+
+pub async fn list_models(http: &Client, base_url: &str, api_key: &str) -> AppResult<Vec<String>> {
+    let provider = OpenAICompatibleProvider::from_legacy_http(http, base_url, api_key);
+    let models = provider.list_models().await?;
+    Ok(models.into_iter().map(|m| m.id).collect())
+}
+
 pub async fn chat_stream<F>(
     http: &Client,
     base_url: &str,
@@ -163,98 +483,47 @@ pub async fn chat_stream<F>(
 where
     F: FnMut(ChatEvent) + Send,
 {
-    let url = format!("{}/chat/completions", normalize_base_url(base_url));
-    let body = ChatCompletionRequest {
-        model,
-        messages,
-        stream: true,
-        stream_options: StreamOptions {
-            include_usage: true,
-        },
-    };
-
-    let req = http.post(url).bearer_auth(api_key).json(&body);
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => {
-            emit(ChatEvent::Done { usage: None });
-            return Ok(None);
-        }
-        res = req.send() => res?,
-    };
-
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(map_status_error(status, &text));
+    if cancel.is_cancelled() {
+        emit(ChatEvent::Done { usage: None });
+        return Ok(None);
     }
 
-    let mut stream = resp.bytes_stream();
-    let mut parser = SseParser::new();
-    let mut last_usage: Option<Usage> = None;
-    let mut done_seen = false;
+    let provider = OpenAICompatibleProvider::from_legacy_http(http, base_url, api_key);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let req = ChatStreamRequest {
+        model: model.to_string(),
+        messages: messages.to_vec(),
+        temperature: None,
+        max_tokens: None,
+    };
+
+    let fut = provider.chat_stream(req, cancel, tx);
+    tokio::pin!(fut);
+    let mut result: Option<AppResult<Option<Usage>>> = None;
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => {
-                emit(ChatEvent::Done { usage: last_usage.clone() });
-                return Ok(last_usage);
+            res = &mut fut, if result.is_none() => {
+                result = Some(res);
+                while let Ok(ev) = rx.try_recv() {
+                    emit(ev);
+                }
+                break;
             }
-            next = stream.next() => {
-                match next {
-                    Some(Ok(bytes)) => {
-                        for payload in parser.push(&bytes) {
-                            if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
-                                done_seen = true;
-                                break;
-                            }
-                        }
-                        if done_seen {
-                            break;
-                        }
-                    }
-                    Some(Err(err)) => return Err(err.into()),
+            maybe_ev = rx.recv() => {
+                match maybe_ev {
+                    Some(ev) => emit(ev),
                     None => break,
                 }
             }
         }
     }
 
-    if !done_seen {
-        for payload in parser.finish() {
-            if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
-                break;
-            }
-        }
+    while let Ok(ev) = rx.try_recv() {
+        emit(ev);
     }
 
-    emit(ChatEvent::Done {
-        usage: last_usage.clone(),
-    });
-    Ok(last_usage)
-}
-
-#[derive(Debug, Serialize)]
-struct MultimodalCompletionRequest<'a> {
-    model: &'a str,
-    messages: &'a [MultimodalMessage],
-    stream: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct NonStreamChoice {
-    message: Option<NonStreamMessage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct NonStreamMessage {
-    content: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct NonStreamResponse {
-    #[serde(default)]
-    choices: Vec<NonStreamChoice>,
-    usage: Option<ChunkUsage>,
+    result.unwrap_or(Ok(None))
 }
 
 pub async fn complete_multimodal(
@@ -264,61 +533,19 @@ pub async fn complete_multimodal(
     model: &str,
     messages: &[MultimodalMessage],
 ) -> AppResult<(String, Option<Usage>)> {
-    let url = format!("{}/chat/completions", normalize_base_url(base_url));
-    let body = MultimodalCompletionRequest {
-        model,
-        messages,
-        stream: false,
-    };
-
-    let resp = http
-        .post(url)
-        .bearer_auth(api_key)
-        .timeout(Duration::from_secs(45))
-        .json(&body)
-        .send()
+    let provider = OpenAICompatibleProvider::from_legacy_http(http, base_url, api_key);
+    let out = provider
+        .complete_multimodal(
+            MultimodalCompletionRequest {
+                model: model.to_string(),
+                messages: messages.to_vec(),
+                temperature: None,
+                max_tokens: None,
+            },
+            CancellationToken::new(),
+        )
         .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(map_status_error(status, &text));
-    }
-
-    let parsed: NonStreamResponse = resp.json().await.map_err(|e| {
-        AppError::http(format!("Invalid multimodal completion response: {e}"))
-    })?;
-
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message)
-        .and_then(|m| m.content)
-        .unwrap_or_default();
-
-    let usage = parsed.usage.map(|u| Usage {
-        prompt_tokens: u.prompt_tokens.unwrap_or(0),
-        completion_tokens: u.completion_tokens.unwrap_or(0),
-    });
-
-    Ok((content, usage))
-}
-
-#[derive(Debug, Serialize)]
-struct ResponseFormat {
-    #[serde(rename = "type")]
-    kind: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-struct TextCompletionRequest<'a> {
-    model: &'a str,
-    messages: &'a [ChatMessage],
-    stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    response_format: Option<ResponseFormat>,
+    Ok((out.content, out.usage))
 }
 
 pub async fn complete_text(
@@ -329,62 +556,20 @@ pub async fn complete_text(
     messages: &[ChatMessage],
     json_mode: bool,
 ) -> AppResult<(String, Option<Usage>)> {
-    let url = format!("{}/chat/completions", normalize_base_url(base_url));
-
-    let send_once = |use_json_format: bool| {
-        let body = TextCompletionRequest {
-            model,
-            messages,
-            stream: false,
-            temperature: Some(0.2),
-            response_format: if use_json_format {
-                Some(ResponseFormat {
-                    kind: "json_object",
-                })
-            } else {
-                None
+    let provider = OpenAICompatibleProvider::from_legacy_http(http, base_url, api_key);
+    let out = provider
+        .complete_text(
+            TextCompletionRequest {
+                model: model.to_string(),
+                messages: messages.to_vec(),
+                json_mode,
+                temperature: Some(0.2),
+                max_tokens: None,
             },
-        };
-        http.post(&url)
-            .bearer_auth(api_key)
-            .timeout(Duration::from_secs(45))
-            .json(&body)
-            .send()
-    };
-
-    let mut resp = send_once(json_mode).await?;
-    let mut status = resp.status();
-    if !status.is_success()
-        && json_mode
-        && matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
-    {
-        resp = send_once(false).await?;
-        status = resp.status();
-    }
-
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(map_status_error(status, &text));
-    }
-
-    let parsed: NonStreamResponse = resp.json().await.map_err(|e| {
-        AppError::http(format!("Invalid text completion response: {e}"))
-    })?;
-
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message)
-        .and_then(|m| m.content)
-        .unwrap_or_default();
-
-    let usage = parsed.usage.map(|u| Usage {
-        prompt_tokens: u.prompt_tokens.unwrap_or(0),
-        completion_tokens: u.completion_tokens.unwrap_or(0),
-    });
-
-    Ok((content, usage))
+            CancellationToken::new(),
+        )
+        .await?;
+    Ok((out.content, out.usage))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -421,27 +606,38 @@ struct WireBalanceResponse {
     balance_infos: Vec<WireBalanceInfo>,
 }
 
-pub async fn fetch_deepseek_balance(
-    http: &Client,
+pub async fn fetch_deepseek_balance_via_transport(
+    transport: &dyn Transport,
+    retry: &RetryConfig,
     base_url: &str,
     api_key: &str,
 ) -> AppResult<DeepSeekBalance> {
     let url = format!("{}/user/balance", normalize_base_url(base_url));
-    let resp = http
-        .get(url)
-        .bearer_auth(api_key)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_status_error(status, &body));
+    let cancel = CancellationToken::new();
+    let resp = send_with_retry(
+        transport,
+        TransportRequest {
+            method: TransportMethod::Get,
+            url,
+            headers: auth_headers(api_key),
+            body: None,
+            timeout: Some(Duration::from_secs(10)),
+        },
+        retry,
+        &cancel,
+    )
+    .await?;
+
+    if !(200..300).contains(&resp.status) {
+        return Err(map_http_status_error(
+            resp.status,
+            &resp.body_text(),
+            resp.retry_after_secs(),
+        ));
     }
 
-    let parsed: WireBalanceResponse = resp.json().await.map_err(|e| {
-        AppError::http(format!("Invalid DeepSeek balance response payload: {e}"))
-    })?;
+    let parsed: WireBalanceResponse = serde_json::from_slice(&resp.body)
+        .map_err(|e| AppError::http(format!("Invalid DeepSeek balance response payload: {e}")))?;
 
     Ok(DeepSeekBalance {
         is_available: parsed.is_available,
@@ -456,6 +652,16 @@ pub async fn fetch_deepseek_balance(
             })
             .collect(),
     })
+}
+
+pub async fn fetch_deepseek_balance(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+) -> AppResult<DeepSeekBalance> {
+    let transport = DirectHttpTransport::new(http.clone());
+    fetch_deepseek_balance_via_transport(&transport, &RetryConfig::no_retry(), base_url, api_key)
+        .await
 }
 
 #[cfg(test)]
@@ -602,7 +808,6 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.flush().await.unwrap();
-            // Hold stream open until test completes
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
 

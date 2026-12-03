@@ -1,0 +1,220 @@
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import { Route } from "react-router";
+import type { TaskDetailView, TaskView } from "@/lib/ipc";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { renderWithProviders } from "@/test/testUtils";
+import { TaskDrawer } from "./TaskDrawer";
+
+const TASKS: TaskView[] = [
+  {
+    id: "t_paused",
+    kind: "skill",
+    skillId: "ks.learn.lecture-notes",
+    scopeKind: "course",
+    scopeId: "c1",
+    title: "200-Page Linear Algebra Notes",
+    status: "paused",
+    totalSteps: 4,
+    completedSteps: 2,
+    progressPct: 50,
+    actualPromptTokens: 4000,
+    actualCompletionTokens: 1500,
+    actualCostCny: 0.012,
+    errorCode: "task_interrupted",
+    errorMessage: null,
+    artifactId: null,
+    createdAt: 1000,
+    updatedAt: 2000,
+  },
+  {
+    id: "t_running",
+    kind: "skill",
+    skillId: "ks.learn.extract-kp",
+    scopeKind: "course",
+    scopeId: "c1",
+    title: "Extract KPs",
+    status: "running",
+    totalSteps: 3,
+    completedSteps: 1,
+    progressPct: 33,
+    actualPromptTokens: 1000,
+    actualCompletionTokens: 400,
+    actualCostCny: 0.003,
+    errorCode: null,
+    errorMessage: null,
+    artifactId: null,
+    createdAt: 1100,
+    updatedAt: 2100,
+  },
+  {
+    id: "t_failed",
+    kind: "skill",
+    skillId: "ks.learn.lecture-notes",
+    scopeKind: "course",
+    scopeId: "c1",
+    title: "Failed Draft",
+    status: "failed",
+    totalSteps: 2,
+    completedSteps: 1,
+    progressPct: 50,
+    actualPromptTokens: 500,
+    actualCompletionTokens: 100,
+    actualCostCny: 0.001,
+    errorCode: "http",
+    errorMessage: "Provider returned 503",
+    artifactId: null,
+    createdAt: 1200,
+    updatedAt: 2200,
+  },
+  {
+    id: "t_done",
+    kind: "skill",
+    skillId: "ks.learn.lecture-notes",
+    scopeKind: "course",
+    scopeId: "c1",
+    title: "Completed Lecture Notes",
+    status: "completed",
+    totalSteps: 2,
+    completedSteps: 2,
+    progressPct: 100,
+    actualPromptTokens: 2000,
+    actualCompletionTokens: 800,
+    actualCostCny: 0.006,
+    errorCode: null,
+    errorMessage: null,
+    artifactId: "art_99",
+    createdAt: 1300,
+    updatedAt: 2300,
+  },
+];
+
+describe("TaskDrawer", () => {
+  afterEach(() => {
+    clearMocks();
+    useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+  });
+
+  it("displays paused/running/failed/completed tasks, runs resume/cancel/retry, and navigates to artifact", async () => {
+    const called: Array<{ cmd: string; taskId?: string }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "task_list") return TASKS;
+      if (cmd === "task_get") {
+        const { taskId } = args as { taskId: string };
+        const task = TASKS.find((t) => t.id === taskId) ?? TASKS[0];
+        const detail: TaskDetailView = {
+          task,
+          steps: [
+            {
+              id: `${task.id}_s1`,
+              taskId: task.id,
+              stepKey: "draft",
+              ord: 0,
+              title: "Draft Chapter 1",
+              stepKind: "llm",
+              status: task.status === "failed" ? "failed" : "completed",
+              promptTokens: 500,
+              completionTokens: 200,
+              attempts: 1,
+              errorCode: task.status === "failed" ? "http" : null,
+              errorMessage: task.status === "failed" ? "Timeout" : null,
+              createdAt: 1000,
+              updatedAt: 2000,
+            },
+          ],
+        };
+        return detail;
+      }
+      if (cmd === "task_resume" || cmd === "task_cancel" || cmd === "task_retry_failed") {
+        const { taskId } = args as { taskId: string };
+        called.push({ cmd, taskId });
+        return TASKS.find((t) => t.id === taskId);
+      }
+      return undefined;
+    });
+
+    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_paused" });
+
+    renderWithProviders(<TaskDrawer />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+      extraRoutes: [
+        <Route
+          key="artifact"
+          path="/artifacts/:artifactId"
+          element={<div data-testid="artifact-route">Artifact Target</div>}
+        />,
+      ],
+    });
+
+    await screen.findByTestId("task-drawer");
+    await screen.findByTestId("task-interrupted-notice");
+    expect(await screen.findByText("1. Draft Chapter 1")).toBeInTheDocument();
+
+    // Resume paused task
+    fireEvent.click(screen.getByRole("button", { name: "继续恢复" }));
+    await waitFor(() =>
+      expect(called).toContainEqual({ cmd: "task_resume", taskId: "t_paused" }),
+    );
+
+    // Select running task & cancel
+    fireEvent.click(screen.getByTestId("task-item-t_running"));
+    const cancelBtn = await screen.findByRole("button", { name: "取消任务" });
+    fireEvent.click(cancelBtn);
+    await waitFor(() =>
+      expect(called).toContainEqual({ cmd: "task_cancel", taskId: "t_running" }),
+    );
+
+    // Select failed task & retry failed
+    fireEvent.click(screen.getByTestId("task-item-t_failed"));
+    const retryBtn = await screen.findByRole("button", { name: "重试失败步骤" });
+    fireEvent.click(retryBtn);
+    await waitFor(() =>
+      expect(called).toContainEqual({ cmd: "task_retry_failed", taskId: "t_failed" }),
+    );
+
+    // Select completed task & open artifact
+    fireEvent.click(screen.getByTestId("task-item-t_done"));
+    const openBtn = await screen.findByRole("button", { name: "打开生成文档" });
+    fireEvent.click(openBtn);
+    expect(await screen.findByTestId("artifact-route")).toBeInTheDocument();
+    expect(useTaskDrawerStore.getState().isOpen).toBe(false);
+  });
+
+  it("shows Cancel button and invokes task_cancel for paused and failed tasks", async () => {
+    const cancelledIds: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "task_list") return TASKS;
+      if (cmd === "task_get") {
+        const { taskId } = args as { taskId: string };
+        const task = TASKS.find((t) => t.id === taskId) ?? TASKS[0];
+        return { task, steps: [] } as TaskDetailView;
+      }
+      if (cmd === "task_cancel") {
+        const { taskId } = args as { taskId: string };
+        cancelledIds.push(taskId);
+        return { ...TASKS.find((t) => t.id === taskId)!, status: "cancelled" };
+      }
+      return undefined;
+    });
+
+    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_paused" });
+    renderWithProviders(<TaskDrawer />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    await screen.findByTestId("task-drawer");
+    const cancelPausedBtn = await screen.findByRole("button", { name: "取消任务" });
+    fireEvent.click(cancelPausedBtn);
+    await waitFor(() => expect(cancelledIds).toContain("t_paused"));
+
+    fireEvent.click(screen.getByTestId("task-item-t_failed"));
+    const cancelFailedBtn = await screen.findByRole("button", { name: "取消任务" });
+    fireEvent.click(cancelFailedBtn);
+    await waitFor(() => expect(cancelledIds).toContain("t_failed"));
+  });
+});

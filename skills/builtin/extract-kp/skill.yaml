@@ -1,0 +1,56 @@
+id: ks.learn.extract-kp
+version: "1.0.0"
+name:
+  zh-CN: 知识点与前置关系抽取
+  en-US: Knowledge Point & Prerequisite Extraction
+description:
+  zh-CN: 从已解析的教材或课件分块中提取结构化知识点、前置依赖关系及原文证据分块。
+  en-US: Extract structured knowledge points, prerequisite edges, and source chunk evidence from indexed material chunks.
+stage: learn
+scope:
+  - section
+  - material
+  - course
+  - plan
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: batches
+    use: map
+    over: batches
+    with:
+      max_batch_tokens: 4500
+    steps:
+      - id: ctx
+        use: retrieve
+        with:
+          scope: batch
+          top_k: 36
+          include_neighbors: false
+      - id: extract
+        use: llm
+        role: main
+        prompt: "prompts/extract.{{ out_lang }}.md.j2"
+        output:
+          format: json
+          schema: knowledge_points_v1
+  - id: merge_kps
+    use: reduce
+    prompt: "prompts/reduce.{{ out_lang }}.md.j2"
+    with:
+      from: batches
+      mode: knowledge_points
+      schema: knowledge_points_v1
+  - id: validate_kps
+    use: validate
+    with:
+      from: "{{ merge_kps.output }}"
+      schema: knowledge_points_v1
+output:
+  type: knowledge_points
+  from: "{{ validate_kps.output }}"

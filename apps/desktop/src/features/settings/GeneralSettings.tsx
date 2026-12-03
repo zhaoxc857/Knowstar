@@ -1,52 +1,273 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { open } from "@tauri-apps/plugin-dialog";
+import { CheckCircle2, FolderOpen, RefreshCw, X, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { Card, CardContent } from "@/components/ui/card";
-import { Label, Select } from "@/components/ui/form";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Input, Label, Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
-import type { Theme } from "@/lib/ipc";
+import { api, type Theme } from "@/lib/ipc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
 export function GeneralSettings() {
   const { t } = useTranslation();
   const { settings, update } = useSettings();
+  const [pandocDraft, setPandocDraft] = useState<string | null>(null);
+  const [typstDraft, setTypstDraft] = useState<string | null>(null);
+
+  const toolsQuery = useQuery({
+    queryKey: ["exportTools"],
+    queryFn: api.exportCheckTools,
+    staleTime: 30_000,
+  });
+
   if (!settings) return null;
 
+  const pandocVal = pandocDraft ?? settings.pandocPath ?? "";
+  const typstVal = typstDraft ?? settings.typstPath ?? "";
+
+  const commitPandoc = (raw: string) => {
+    const trimmed = raw.trim() || null;
+    setPandocDraft(null);
+    if ((settings.pandocPath ?? null) !== trimmed) {
+      update({ pandocPath: trimmed });
+    }
+  };
+
+  const commitTypst = (raw: string) => {
+    const trimmed = raw.trim() || null;
+    setTypstDraft(null);
+    if ((settings.typstPath ?? null) !== trimmed) {
+      update({ typstPath: trimmed });
+    }
+  };
+
+  const browseTool = async (which: "pandoc" | "typst") => {
+    const picked = await open({ multiple: false, directory: false });
+    if (typeof picked === "string" && picked.trim()) {
+      if (which === "pandoc") {
+        setPandocDraft(null);
+        update({ pandocPath: picked.trim() });
+      } else {
+        setTypstDraft(null);
+        update({ typstPath: picked.trim() });
+      }
+    }
+  };
+
+  const tools = toolsQuery.data;
+
   return (
-    <Card>
-      <CardContent className="grid gap-5 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
-        <Label htmlFor="ui-lang">{t("settings.general.uiLang")}</Label>
-        <Select id="ui-lang" value={settings.uiLang} onChange={(e) => update({ uiLang: e.target.value as Lang })}>
-          {SUPPORTED_LANGS.map((l) => (
-            <option key={l} value={l}>
-              {LANG_LABELS[l]}
-            </option>
-          ))}
-        </Select>
+    <div className="space-y-4">
+      <Card>
+        <CardContent className="grid gap-5 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
+          <Label htmlFor="ui-lang">{t("settings.general.uiLang")}</Label>
+          <Select
+            id="ui-lang"
+            value={settings.uiLang}
+            onChange={(e) => update({ uiLang: e.target.value as Lang })}
+          >
+            {SUPPORTED_LANGS.map((l) => (
+              <option key={l} value={l}>
+                {LANG_LABELS[l]}
+              </option>
+            ))}
+          </Select>
 
-        <Label htmlFor="out-lang">{t("settings.general.outputLang")}</Label>
-        <Select
-          id="out-lang"
-          value={settings.outputLang ?? ""}
-          onChange={(e) => update({ outputLang: (e.target.value || null) as Lang | null })}
-        >
-          <option value="">{t("settings.general.outputLangFollowUi")}</option>
-          {SUPPORTED_LANGS.map((l) => (
-            <option key={l} value={l}>
-              {LANG_LABELS[l]}
-            </option>
-          ))}
-        </Select>
+          <Label htmlFor="out-lang">{t("settings.general.outputLang")}</Label>
+          <Select
+            id="out-lang"
+            value={settings.outputLang ?? ""}
+            onChange={(e) =>
+              update({ outputLang: (e.target.value || null) as Lang | null })
+            }
+          >
+            <option value="">{t("settings.general.outputLangFollowUi")}</option>
+            {SUPPORTED_LANGS.map((l) => (
+              <option key={l} value={l}>
+                {LANG_LABELS[l]}
+              </option>
+            ))}
+          </Select>
 
-        <Label htmlFor="theme">{t("settings.general.theme")}</Label>
-        <Select id="theme" value={settings.theme} onChange={(e) => update({ theme: e.target.value as Theme })}>
-          {THEMES.map((th) => (
-            <option key={th} value={th}>
-              {t(`settings.general.themes.${th}`)}
-            </option>
-          ))}
-        </Select>
-      </CardContent>
-    </Card>
+          <Label htmlFor="theme">{t("settings.general.theme")}</Label>
+          <Select
+            id="theme"
+            value={settings.theme}
+            onChange={(e) => update({ theme: e.target.value as Theme })}
+          >
+            {THEMES.map((th) => (
+              <option key={th} value={th}>
+                {t(`settings.general.themes.${th}`)}
+              </option>
+            ))}
+          </Select>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <CardTitle className="text-base">
+              {t("settings.general.exportToolsTitle")}
+            </CardTitle>
+            <CardDescription>
+              {t("settings.general.exportToolsDesc")}
+            </CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="settings-check-export-tools"
+            disabled={toolsQuery.isFetching}
+            onClick={() => void toolsQuery.refetch()}
+          >
+            <RefreshCw
+              className={
+                toolsQuery.isFetching ? "size-3.5 animate-spin" : "size-3.5"
+              }
+            />
+            {t("export.toolsStatus.recheck")}
+          </Button>
+        </CardHeader>
+
+        <CardContent className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
+            <Label htmlFor="pandoc-path">
+              {t("settings.general.pandocPath")}
+            </Label>
+            <div className="flex gap-2">
+              <Input
+                id="pandoc-path"
+                data-testid="settings-pandoc-path"
+                value={pandocVal}
+                placeholder={t("settings.general.autoDetectPlaceholder")}
+                onChange={(e) => setPandocDraft(e.target.value)}
+                onBlur={() => commitPandoc(pandocVal)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commitPandoc(pandocVal);
+                }}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="settings-pandoc-browse"
+                onClick={() => void browseTool("pandoc")}
+              >
+                <FolderOpen className="size-3.5" />
+                {t("settings.general.browseBinary")}
+              </Button>
+              {settings.pandocPath && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="settings-pandoc-clear"
+                  aria-label={t("settings.general.clearBinary")}
+                  onClick={() => {
+                    setPandocDraft(null);
+                    update({ pandocPath: null });
+                  }}
+                >
+                  <X className="size-3.5" />
+                  {t("settings.general.clearBinary")}
+                </Button>
+              )}
+            </div>
+
+            <Label htmlFor="typst-path">{t("settings.general.typstPath")}</Label>
+            <div className="flex gap-2">
+              <Input
+                id="typst-path"
+                data-testid="settings-typst-path"
+                value={typstVal}
+                placeholder={t("settings.general.autoDetectPlaceholder")}
+                onChange={(e) => setTypstDraft(e.target.value)}
+                onBlur={() => commitTypst(typstVal)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commitTypst(typstVal);
+                }}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="settings-typst-browse"
+                onClick={() => void browseTool("typst")}
+              >
+                <FolderOpen className="size-3.5" />
+                {t("settings.general.browseBinary")}
+              </Button>
+              {settings.typstPath && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="settings-typst-clear"
+                  aria-label={t("settings.general.clearBinary")}
+                  onClick={() => {
+                    setTypstDraft(null);
+                    update({ typstPath: null });
+                  }}
+                >
+                  <X className="size-3.5" />
+                  {t("settings.general.clearBinary")}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {tools && (
+            <div
+              data-testid="settings-export-tools-status"
+              className="flex flex-wrap gap-4 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+            >
+              <span className="inline-flex items-center gap-1">
+                {tools.pandocAvailable ? (
+                  <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <XCircle className="size-3.5 text-destructive" />
+                )}
+                {tools.pandocAvailable
+                  ? t("export.toolsStatus.pandocReady")
+                  : t("export.toolsStatus.pandocMissing")}
+                {tools.pandocPath && (
+                  <code className="ml-1 text-[11px] text-muted-foreground">
+                    {tools.pandocPath}
+                  </code>
+                )}
+              </span>
+
+              <span className="inline-flex items-center gap-1">
+                {tools.typstAvailable ? (
+                  <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <XCircle className="size-3.5 text-destructive" />
+                )}
+                {tools.typstAvailable
+                  ? t("export.toolsStatus.typstReady")
+                  : t("export.toolsStatus.typstMissing")}
+                {tools.typstPath && (
+                  <code className="ml-1 text-[11px] text-muted-foreground">
+                    {tools.typstPath}
+                  </code>
+                )}
+              </span>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
   );
 }

@@ -1,0 +1,869 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppError, AppResult};
+use crate::llm::gateway::{
+    RetryConfig, acquire_permit, send_stream_with_retry, send_with_retry,
+};
+use crate::llm::sse::{SseEvent, SseParser};
+use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
+use crate::llm::{
+    ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
+    ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent, MultimodalMessage,
+    TextCompletionRequest, Usage, VisionContentPart, parse_data_uri,
+};
+use crate::providers::{ProviderKind, guess_model_caps};
+
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const DEFAULT_MAX_TOKENS: u32 = 8192;
+
+const CURATED_CLAUDE_MODELS: &[&str] = &[
+    "claude-sonnet-4-20250514",
+    "claude-3-7-sonnet-20250219",
+    "claude-3-5-sonnet-20241022",
+    "claude-3-5-haiku-20241022",
+    "claude-opus-4-20250514",
+];
+
+fn anthropic_endpoint(base_url: &str, suffix: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/{suffix}")
+    } else {
+        format!("{base}/v1/{suffix}")
+    }
+}
+
+fn anthropic_headers(api_key: &str) -> Vec<(String, String)> {
+    vec![
+        ("x-api-key".to_string(), api_key.to_string()),
+        (
+            "anthropic-version".to_string(),
+            ANTHROPIC_VERSION.to_string(),
+        ),
+    ]
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicWireMessage {
+    role: &'static str,
+    content: serde_json::Value,
+}
+
+fn split_text_messages(
+    messages: &[ChatMessage],
+) -> AppResult<(Option<String>, Vec<AnthropicWireMessage>)> {
+    let mut system_parts = Vec::new();
+    let mut out: Vec<AnthropicWireMessage> = Vec::new();
+
+    for msg in messages {
+        match msg.role {
+            ChatRole::System => {
+                let t = msg.content.trim();
+                if !t.is_empty() {
+                    system_parts.push(msg.content.clone());
+                }
+            }
+            ChatRole::User | ChatRole::Assistant => {
+                let role = if msg.role == ChatRole::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                if let Some(prev) = out.last_mut()
+                    && prev.role == role
+                    && let Some(prev_str) = prev.content.as_str()
+                {
+                    let merged = format!("{prev_str}\n\n{}", msg.content);
+                    prev.content = serde_json::Value::String(merged);
+                    continue;
+                }
+                out.push(AnthropicWireMessage {
+                    role,
+                    content: serde_json::Value::String(msg.content.clone()),
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(AppError::invalid_input(
+            "Anthropic requests require at least one non-system message",
+        ));
+    }
+
+    let system = if system_parts.is_empty() {
+        None
+    } else {
+        Some(system_parts.join("\n\n"))
+    };
+    Ok((system, out))
+}
+
+fn multimodal_content_to_blocks(content: &MultimodalContent) -> AppResult<Vec<serde_json::Value>> {
+    match content {
+        MultimodalContent::Text(text) => Ok(vec![json!({ "type": "text", "text": text })]),
+        MultimodalContent::Parts(parts) => {
+            let mut blocks = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    VisionContentPart::Text { text } => {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                    VisionContentPart::ImageUrl { image_url } => {
+                        if let Some((mime, data)) = parse_data_uri(&image_url.url) {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime,
+                                    "data": data
+                                }
+                            }));
+                        } else if image_url.url.starts_with("http://")
+                            || image_url.url.starts_with("https://")
+                        {
+                            blocks.push(json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "url",
+                                    "url": image_url.url
+                                }
+                            }));
+                        } else {
+                            return Err(AppError::invalid_input(
+                                "Unsupported image URL format for Anthropic provider",
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(blocks)
+        }
+    }
+}
+
+fn split_multimodal_messages(
+    messages: &[MultimodalMessage],
+) -> AppResult<(Option<String>, Vec<AnthropicWireMessage>)> {
+    let mut system_parts = Vec::new();
+    let mut out: Vec<AnthropicWireMessage> = Vec::new();
+
+    for msg in messages {
+        match msg.role {
+            ChatRole::System => match &msg.content {
+                MultimodalContent::Text(s) => {
+                    if !s.trim().is_empty() {
+                        system_parts.push(s.clone());
+                    }
+                }
+                MultimodalContent::Parts(parts) => {
+                    for p in parts {
+                        if let VisionContentPart::Text { text } = p
+                            && !text.trim().is_empty()
+                        {
+                            system_parts.push(text.clone());
+                        }
+                    }
+                }
+            },
+            ChatRole::User | ChatRole::Assistant => {
+                let role = if msg.role == ChatRole::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let blocks = multimodal_content_to_blocks(&msg.content)?;
+                if let Some(prev) = out.last_mut()
+                    && prev.role == role
+                    && let Some(arr) = prev.content.as_array_mut()
+                {
+                    arr.extend(blocks);
+                    continue;
+                }
+                out.push(AnthropicWireMessage {
+                    role,
+                    content: serde_json::Value::Array(blocks),
+                });
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(AppError::invalid_input(
+            "Anthropic requests require at least one non-system message",
+        ));
+    }
+
+    let system = if system_parts.is_empty() {
+        None
+    } else {
+        Some(system_parts.join("\n\n"))
+    };
+    Ok((system, out))
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicModelsResponse {
+    #[serde(default)]
+    data: Vec<AnthropicModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicModelEntry {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicContentBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessageResponse {
+    #[serde(default)]
+    content: Vec<AnthropicContentBlock>,
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamEnvelope {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: Option<AnthropicStreamMessage>,
+    delta: Option<AnthropicStreamDelta>,
+    usage: Option<AnthropicUsage>,
+    error: Option<AnthropicStreamError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamMessage {
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamDelta {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    text: Option<String>,
+    thinking: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicStreamError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: Option<String>,
+}
+
+pub struct AnthropicProvider {
+    id: String,
+    base_url: String,
+    api_key: String,
+    model_caps: HashMap<String, ModelCaps>,
+    transport: Arc<dyn Transport>,
+    limiter: Arc<Semaphore>,
+    retry: RetryConfig,
+}
+
+impl AnthropicProvider {
+    pub fn new(
+        id: String,
+        base_url: String,
+        api_key: String,
+        model_caps: HashMap<String, ModelCaps>,
+        transport: Arc<dyn Transport>,
+        limiter: Arc<Semaphore>,
+        retry: RetryConfig,
+    ) -> Self {
+        Self {
+            id,
+            base_url,
+            api_key,
+            model_caps,
+            transport,
+            limiter,
+            retry,
+        }
+    }
+
+    fn fallback_models(&self) -> Vec<ModelInfo> {
+        CURATED_CLAUDE_MODELS
+            .iter()
+            .map(|id| ModelInfo {
+                id: (*id).to_string(),
+                caps: self.capabilities(id),
+            })
+            .collect()
+    }
+
+    fn handle_sse_event<F>(
+        ev: &SseEvent,
+        last_usage: &mut Option<Usage>,
+        emit: &mut F,
+    ) -> AppResult<bool>
+    where
+        F: FnMut(ChatEvent),
+    {
+        let trimmed = ev.data.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Ok(parsed) = serde_json::from_str::<AnthropicStreamEnvelope>(trimmed) else {
+            log::debug!("Ignoring non-JSON Anthropic SSE event: {trimmed}");
+            return Ok(false);
+        };
+
+        let event_type = ev
+            .event
+            .as_deref()
+            .or(parsed.kind.as_deref())
+            .unwrap_or_default();
+
+        match event_type {
+            "message_start" => {
+                if let Some(u) = parsed.message.and_then(|m| m.usage) {
+                    let current = last_usage.get_or_insert_with(Usage::default);
+                    if let Some(inp) = u.input_tokens {
+                        current.prompt_tokens = inp;
+                    }
+                    if let Some(out) = u.output_tokens {
+                        current.completion_tokens = out;
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = parsed.delta {
+                    match delta.kind.as_deref() {
+                        Some("text_delta") => {
+                            if let Some(text) = delta.text
+                                && !text.is_empty()
+                            {
+                                emit(ChatEvent::Delta { content: text });
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = delta.thinking
+                                && !thinking.is_empty()
+                            {
+                                emit(ChatEvent::Reasoning { content: thinking });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(u) = parsed.usage {
+                    let current = last_usage.get_or_insert_with(Usage::default);
+                    if let Some(inp) = u.input_tokens {
+                        current.prompt_tokens = inp;
+                    }
+                    if let Some(out) = u.output_tokens {
+                        current.completion_tokens = out;
+                    }
+                }
+            }
+            "message_stop" => return Ok(true),
+            "error" => {
+                let err_kind = parsed
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.kind.as_deref())
+                    .unwrap_or("api_error");
+                let err_msg = parsed
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.message.clone())
+                    .unwrap_or_else(|| "Anthropic stream error".to_string());
+                return match err_kind {
+                    "authentication_error" | "permission_error" => Err(AppError::auth(err_msg)),
+                    "rate_limit_error" => Err(AppError::rate_limited(err_msg)),
+                    _ => Err(AppError::http(err_msg)),
+                };
+            }
+            _ => {}
+        }
+
+        Ok(false)
+    }
+}
+
+#[async_trait]
+impl ChatProvider for AnthropicProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Anthropic
+    }
+
+    fn capabilities(&self, model: &str) -> ModelCaps {
+        self.model_caps
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| guess_model_caps(model))
+    }
+
+    async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
+        let cancel = CancellationToken::new();
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+
+        let url = anthropic_endpoint(&self.base_url, "models");
+        let resp = match send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Get,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: None,
+                timeout: Some(Duration::from_secs(20)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) if err.code == "auth" => return Err(err),
+            Err(err)
+                if err.code == "http"
+                    && (err.message.starts_with("HTTP 404")
+                        || err.message.starts_with("HTTP 405")
+                        || err.message.starts_with("HTTP 501")) =>
+            {
+                return Ok(self.fallback_models());
+            }
+            Err(err) => return Err(err),
+        };
+
+        let parsed: AnthropicModelsResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| AppError::http(format!("Invalid Anthropic models payload: {e}")))?;
+
+        let mut seen = HashSet::new();
+        let mut models = Vec::with_capacity(parsed.data.len());
+        for entry in parsed.data {
+            if seen.insert(entry.id.clone()) {
+                let caps = self.capabilities(&entry.id);
+                models.push(ModelInfo { id: entry.id, caps });
+            }
+        }
+        if models.is_empty() {
+            return Ok(self.fallback_models());
+        }
+        Ok(models)
+    }
+
+    async fn chat_stream(
+        &self,
+        req: ChatStreamRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ChatEvent>,
+    ) -> AppResult<Option<Usage>> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let (system, messages) = split_text_messages(&req.messages)?;
+
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": true
+        });
+        if let Some(sys) = system {
+            payload["system"] = json!(sys);
+        }
+        if let Some(temp) = req.temperature {
+            payload["temperature"] = json!(temp);
+        }
+
+        let url = anthropic_endpoint(&self.base_url, "messages");
+        let mut stream = send_stream_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: Some(payload),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut parser = SseParser::new();
+        let mut last_usage: Option<Usage> = None;
+        let mut done_seen = false;
+        let mut emit = |ev: ChatEvent| {
+            let _ = tx.send(ev);
+        };
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    emit(ChatEvent::Done { usage: last_usage.clone() });
+                    return Ok(last_usage);
+                }
+                next = stream.next() => {
+                    match next {
+                        Some(Ok(bytes)) => {
+                            for ev in parser.push_events(&bytes) {
+                                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
+                                    done_seen = true;
+                                    break;
+                                }
+                            }
+                            if done_seen {
+                                break;
+                            }
+                        }
+                        Some(Err(err)) => return Err(err),
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if !done_seen {
+            for ev in parser.finish_events() {
+                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
+                    break;
+                }
+            }
+        }
+
+        emit(ChatEvent::Done {
+            usage: last_usage.clone(),
+        });
+        Ok(last_usage)
+    }
+
+    async fn complete_text(
+        &self,
+        req: TextCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let (system, messages) = split_text_messages(&req.messages)?;
+
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": false
+        });
+        if let Some(sys) = system {
+            payload["system"] = json!(sys);
+        }
+        if let Some(temp) = req.temperature.or(Some(0.2)) {
+            payload["temperature"] = json!(temp);
+        }
+
+        let url = anthropic_endpoint(&self.base_url, "messages");
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: Some(payload),
+                timeout: Some(Duration::from_secs(180)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let parsed: AnthropicMessageResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| AppError::http(format!("Invalid Anthropic completion response: {e}")))?;
+        let content = parsed
+            .content
+            .into_iter()
+            .filter(|b| b.kind == "text")
+            .filter_map(|b| b.text)
+            .collect::<Vec<_>>()
+            .join("");
+        let usage = parsed.usage.map(|u| Usage {
+            prompt_tokens: u.input_tokens.unwrap_or(0),
+            completion_tokens: u.output_tokens.unwrap_or(0),
+        });
+        Ok(CompletionResponse { content, usage })
+    }
+
+    async fn complete_multimodal(
+        &self,
+        req: MultimodalCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let (system, messages) = split_multimodal_messages(&req.messages)?;
+
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": false
+        });
+        if let Some(sys) = system {
+            payload["system"] = json!(sys);
+        }
+        if let Some(temp) = req.temperature {
+            payload["temperature"] = json!(temp);
+        }
+
+        let url = anthropic_endpoint(&self.base_url, "messages");
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: Some(payload),
+                timeout: Some(Duration::from_secs(120)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let parsed: AnthropicMessageResponse = serde_json::from_slice(&resp.body).map_err(|e| {
+            AppError::http(format!("Invalid Anthropic multimodal response: {e}"))
+        })?;
+        let content = parsed
+            .content
+            .into_iter()
+            .filter(|b| b.kind == "text")
+            .filter_map(|b| b.text)
+            .collect::<Vec<_>>()
+            .join("");
+        let usage = parsed.usage.map(|u| Usage {
+            prompt_tokens: u.input_tokens.unwrap_or(0),
+            completion_tokens: u.output_tokens.unwrap_or(0),
+        });
+        Ok(CompletionResponse { content, usage })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::{body_partial_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::llm::ImageUrlDetail;
+    use crate::llm::transport::DirectHttpTransport;
+
+    fn make_anthropic(uri: &str) -> AnthropicProvider {
+        AnthropicProvider::new(
+            "ant-1".to_string(),
+            uri.to_string(),
+            "sk-ant-test".to_string(),
+            HashMap::new(),
+            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(Semaphore::new(4)),
+            RetryConfig::no_retry(),
+        )
+    }
+
+    #[tokio::test]
+    async fn chat_stream_hoists_system_sends_headers_and_emits_thinking_text_and_usage() {
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":21,\"output_tokens\":0}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Step 1\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .and(header("anthropic-version", "2023-06-01"))
+            .and(body_partial_json(serde_json::json!({
+                "model": "claude-sonnet-4-20250514",
+                "system": "Be concise",
+                "max_tokens": 8192,
+                "messages": [{"role": "user", "content": "Explain"}]
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let usage = provider
+            .chat_stream(
+                ChatStreamRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![
+                        ChatMessage {
+                            role: ChatRole::System,
+                            content: "Be concise".to_string(),
+                        },
+                        ChatMessage {
+                            role: ChatRole::User,
+                            content: "Explain".to_string(),
+                        },
+                    ],
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        let expected = Usage {
+            prompt_tokens: 21,
+            completion_tokens: 9,
+        };
+        assert_eq!(usage, Some(expected.clone()));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Reasoning {
+                    content: "Step 1".to_string()
+                },
+                ChatEvent::Delta {
+                    content: "Answer".to_string()
+                },
+                ChatEvent::Done {
+                    usage: Some(expected)
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_multimodal_sends_base64_image_source() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .and(body_partial_json(serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+                    ]
+                }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [
+                    {"type": "thinking", "thinking": "hmm"},
+                    {"type": "text", "text": "Diagram of A"}
+                ],
+                "usage": {"input_tokens": 100, "output_tokens": 15}
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let resp = provider
+            .complete_multimodal(
+                MultimodalCompletionRequest {
+                    model: "claude-3-7-sonnet-20250219".to_string(),
+                    messages: vec![MultimodalMessage {
+                        role: ChatRole::User,
+                        content: MultimodalContent::Parts(vec![
+                            VisionContentPart::Text {
+                                text: "Describe".to_string(),
+                            },
+                            VisionContentPart::ImageUrl {
+                                image_url: ImageUrlDetail {
+                                    url: "data:image/png;base64,QUJD".to_string(),
+                                },
+                            },
+                        ]),
+                    }],
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "Diagram of A");
+        assert_eq!(
+            resp.usage,
+            Some(Usage {
+                prompt_tokens: 100,
+                completion_tokens: 15
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_parses_live_falls_back_on_404_and_never_falls_back_on_401() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "claude-sonnet-4-20250514"}]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let models = provider.list_models().await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "claude-sonnet-4-20250514");
+        assert!(models[0].caps.reasoning);
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+
+        let fallback = provider.list_models().await.unwrap();
+        assert!(fallback.len() >= 4);
+        assert!(fallback.iter().any(|m| m.id == "claude-sonnet-4-20250514"));
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("invalid key"))
+            .mount(&server)
+            .await;
+
+        let err = provider.list_models().await.unwrap_err();
+        assert_eq!(err.code, "auth");
+    }
+}

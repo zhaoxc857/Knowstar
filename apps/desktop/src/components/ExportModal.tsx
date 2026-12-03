@@ -1,0 +1,520 @@
+import { useEffect, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { save } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  RefreshCw,
+  X,
+  XCircle,
+} from "lucide-react";
+import { Link } from "react-router";
+import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/card";
+import { Input, Label } from "@/components/ui/form";
+import { useErrorText } from "@/lib/errors";
+import {
+  api,
+  type ArtifactSummary,
+  type ExportArtifactRequest,
+  type ExportFormat,
+  type ExportResult,
+} from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+
+export interface ExportModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  artifacts: ArtifactSummary[];
+}
+
+const FORMAT_OPTIONS: readonly ExportFormat[] = [
+  "markdown",
+  "markdown_zip",
+  "docx",
+  "pdf",
+] as const;
+
+const FORMAT_EXTENSIONS: Record<ExportFormat, string> = {
+  markdown: "md",
+  markdown_zip: "zip",
+  docx: "docx",
+  pdf: "pdf",
+};
+
+function sanitizeFilename(raw: string): string {
+  const withoutControl = Array.from(raw)
+    .filter((ch) => ch.charCodeAt(0) >= 32)
+    .join("");
+  const cleaned = withoutControl
+    .replace(/[<>:"/\\|?*]/g, "-")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, "");
+  if (!cleaned) return "knowstar-export";
+  return cleaned.slice(0, 80);
+}
+
+function replaceKnownExtension(path: string, nextExt: string): string {
+  if (!path.trim()) return path;
+  if (/\.(md|zip|docx|pdf)$/i.test(path.trim())) {
+    return path.trim().replace(/\.(md|zip|docx|pdf)$/i, `.${nextExt}`);
+  }
+  return path;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function ExportModal({ isOpen, onClose, artifacts }: ExportModalProps) {
+  if (!isOpen) return null;
+  const sessionKey = artifacts.map((a) => a.id).join(",");
+  return (
+    <ExportModalInner
+      key={sessionKey}
+      onClose={onClose}
+      artifacts={artifacts}
+    />
+  );
+}
+
+function ExportModalInner({
+  onClose,
+  artifacts,
+}: {
+  onClose: () => void;
+  artifacts: ArtifactSummary[];
+}) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+
+  const [format, setFormat] = useState<ExportFormat>("markdown");
+  const [includeCitations, setIncludeCitations] = useState(true);
+  const [outputPath, setOutputPath] = useState("");
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const toolsQuery = useQuery({
+    queryKey: ["exportTools"],
+    queryFn: api.exportCheckTools,
+    staleTime: 30_000,
+  });
+
+  const exportMutation = useMutation({
+    mutationFn: (req: ExportArtifactRequest) => api.exportArtifact(req),
+    onMutate: () => {
+      setErrorMsg(null);
+      setExportResult(null);
+    },
+    onSuccess: (res) => setExportResult(res),
+    onError: (err) => setErrorMsg(errorText(err)),
+  });
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !exportMutation.isPending) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [exportMutation.isPending, onClose]);
+
+  const ext = FORMAT_EXTENSIONS[format];
+  const baseName =
+    artifacts.length === 1
+      ? sanitizeFilename(artifacts[0].title)
+      : sanitizeFilename(t("export.bundleDefaultName"));
+  const defaultFileName = `${baseName}.${ext}`;
+
+  const getDialogFilter = (fmt: ExportFormat) => {
+    switch (fmt) {
+      case "markdown":
+        return { name: t("export.filters.markdown"), extensions: ["md"] };
+      case "markdown_zip":
+        return { name: t("export.filters.markdownZip"), extensions: ["zip"] };
+      case "docx":
+        return { name: t("export.filters.docx"), extensions: ["docx"] };
+      case "pdf":
+        return { name: t("export.filters.pdf"), extensions: ["pdf"] };
+    }
+  };
+
+  const tools = toolsQuery.data;
+  const toolsMissingForSelectedFormat = Boolean(
+    tools &&
+      ((format === "docx" && !tools.pandocAvailable) ||
+        (format === "pdf" && (!tools.pandocAvailable || !tools.typstAvailable))),
+  );
+  const cjkFontWarning = Boolean(
+    format === "pdf" &&
+      tools?.pandocAvailable &&
+      tools?.typstAvailable &&
+      !tools.fontsAvailable,
+  );
+  const anyToolMissing = Boolean(
+    tools && (!tools.pandocAvailable || !tools.typstAvailable),
+  );
+
+  const handleSelectFormat = (next: ExportFormat) => {
+    setFormat(next);
+    setOutputPath((prev) => replaceKnownExtension(prev, FORMAT_EXTENSIONS[next]));
+    setErrorMsg(null);
+    setExportResult(null);
+  };
+
+  const handleBrowse = async () => {
+    try {
+      const picked = await save({
+        title: t("export.saveDialogTitle"),
+        defaultPath: outputPath.trim() || defaultFileName,
+        filters: [getDialogFilter(format)],
+      });
+      if (picked) {
+        setOutputPath(picked);
+        setErrorMsg(null);
+        setExportResult(null);
+      }
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    }
+  };
+
+  const handleExport = async () => {
+    if (artifacts.length === 0 || exportMutation.isPending) return;
+    let targetPath = outputPath.trim();
+    if (!targetPath) {
+      try {
+        const picked = await save({
+          title: t("export.saveDialogTitle"),
+          defaultPath: defaultFileName,
+          filters: [getDialogFilter(format)],
+        });
+        if (!picked) return;
+        targetPath = picked;
+        setOutputPath(picked);
+      } catch (err) {
+        setErrorMsg(errorText(err));
+        return;
+      }
+    }
+
+    await exportMutation
+      .mutateAsync({
+        format,
+        artifactIds: artifacts.map((a) => a.id),
+        outputPath: targetPath,
+        includeCitations,
+      })
+      .catch(() => {
+        // Error state already captured by onError
+      });
+  };
+
+  return (
+    <div
+      data-testid="export-modal-backdrop"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !exportMutation.isPending) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="export-modal-title"
+        data-testid="export-modal"
+        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+          <div className="min-w-0">
+            <h2 id="export-modal-title" className="text-base font-semibold">
+              {t("export.title")}
+            </h2>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              {artifacts.length === 1
+                ? artifacts[0].title
+                : t("export.selectedCount", { count: artifacts.length })}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("common.close")}
+            disabled={exportMutation.isPending}
+            onClick={onClose}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+
+        <div className="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          <div className="space-y-2">
+            <Label>{t("export.formatLabel")}</Label>
+            <div className="grid gap-2 sm:grid-cols-2" role="radiogroup">
+              {FORMAT_OPTIONS.map((fmt) => {
+                const selected = format === fmt;
+                const badgeExt = `.${FORMAT_EXTENSIONS[fmt]}`;
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    data-testid={`export-format-${fmt}`}
+                    aria-pressed={selected}
+                    disabled={exportMutation.isPending}
+                    onClick={() => handleSelectFormat(fmt)}
+                    className={cn(
+                      "flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors",
+                      selected
+                        ? "border-primary bg-primary/10"
+                        : "border-border bg-background hover:bg-muted/50",
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="text-sm font-medium">
+                        {t(`export.formats.${fmt}`)}
+                      </span>
+                      <Badge className="bg-muted text-[11px]">{badgeExt}</Badge>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {t(`export.formatDesc.${fmt}`)}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            data-testid="export-tools-status"
+            className="rounded-lg border border-border bg-muted/30 p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-foreground">
+                {t("export.toolsStatus.title")}
+              </span>
+              <div className="flex items-center gap-2">
+                {anyToolMissing && (
+                  <Link
+                    to="/settings?tab=general"
+                    onClick={onClose}
+                    className="text-primary underline-offset-2 hover:underline"
+                  >
+                    {t("export.toolsStatus.goSettings")}
+                  </Link>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="export-recheck-tools"
+                  disabled={toolsQuery.isFetching}
+                  onClick={() => void toolsQuery.refetch()}
+                  className="h-7 px-2 text-xs"
+                >
+                  <RefreshCw
+                    className={cn(
+                      "size-3",
+                      toolsQuery.isFetching && "animate-spin",
+                    )}
+                  />
+                  {t("export.toolsStatus.recheck")}
+                </Button>
+              </div>
+            </div>
+
+            {toolsQuery.isLoading ? (
+              <p className="mt-2 text-muted-foreground">
+                {t("export.toolsStatus.checking")}
+              </p>
+            ) : toolsQuery.isError ? (
+              <p
+                role="alert"
+                data-testid="export-tools-error"
+                className="mt-2 flex items-center gap-1.5 text-destructive"
+              >
+                <XCircle className="size-3.5 shrink-0" />
+                <span>{errorText(toolsQuery.error)}</span>
+              </p>
+            ) : tools ? (
+              <div className="mt-2 flex flex-wrap gap-3">
+                <span
+                  className="inline-flex items-center gap-1"
+                  title={tools.pandocPath ?? undefined}
+                >
+                  {tools.pandocAvailable ? (
+                    <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <XCircle className="size-3.5 text-destructive" />
+                  )}
+                  {tools.pandocAvailable
+                    ? t("export.toolsStatus.pandocReady")
+                    : t("export.toolsStatus.pandocMissing")}
+                </span>
+                <span
+                  className="inline-flex items-center gap-1"
+                  title={tools.typstPath ?? undefined}
+                >
+                  {tools.typstAvailable ? (
+                    <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <XCircle className="size-3.5 text-destructive" />
+                  )}
+                  {tools.typstAvailable
+                    ? t("export.toolsStatus.typstReady")
+                    : t("export.toolsStatus.typstMissing")}
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  {tools.fontsAvailable ? (
+                    <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <AlertTriangle className="size-3.5 text-amber-500" />
+                  )}
+                  {tools.fontsAvailable
+                    ? t("export.toolsStatus.fontsReady")
+                    : t("export.toolsStatus.fontsMissing")}
+                </span>
+              </div>
+            ) : null}
+          </div>
+
+          <label
+            htmlFor="export-include-citations"
+            className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border p-3"
+          >
+            <input
+              id="export-include-citations"
+              data-testid="export-include-citations"
+              type="checkbox"
+              checked={includeCitations}
+              disabled={exportMutation.isPending}
+              onChange={(e) => setIncludeCitations(e.target.checked)}
+              className="mt-0.5 size-4 rounded border-input accent-primary"
+            />
+            <div className="space-y-0.5">
+              <div className="text-sm font-medium">
+                {t("export.includeCitations")}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t("export.includeCitationsDesc")}
+              </p>
+            </div>
+          </label>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="export-output-path">
+              {t("export.outputPathLabel")}
+            </Label>
+            <div className="flex gap-2">
+              <Input
+                id="export-output-path"
+                data-testid="export-output-path"
+                value={outputPath}
+                disabled={exportMutation.isPending}
+                onChange={(e) => setOutputPath(e.target.value)}
+                placeholder={t("export.outputPathPlaceholder")}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="export-browse-btn"
+                disabled={exportMutation.isPending}
+                onClick={() => void handleBrowse()}
+              >
+                <FolderOpen className="size-4" />
+                {t("export.browse")}
+              </Button>
+            </div>
+          </div>
+
+          {toolsMissingForSelectedFormat && (
+            <div
+              data-testid="export-tool-missing-banner"
+              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              <XCircle className="mt-0.5 size-4 shrink-0" />
+              <span>{t("export.toolsStatus.missingSelected")}</span>
+            </div>
+          )}
+
+          {cjkFontWarning && (
+            <div
+              data-testid="export-fonts-warning"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>{t("export.toolsStatus.fontsMissing")}</span>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div
+              role="alert"
+              data-testid="export-error"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {errorMsg}
+            </div>
+          )}
+
+          {exportResult && (
+            <div
+              role="status"
+              data-testid="export-success"
+              className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              <div className="flex items-center gap-1.5 font-medium">
+                <CheckCircle2 className="size-4 shrink-0" />
+                <span>
+                  {t("export.success", { count: exportResult.artifactCount })}
+                </span>
+                <span className="text-muted-foreground">
+                  ({formatBytes(exportResult.bytesWritten)})
+                </span>
+              </div>
+              <code className="block break-all rounded bg-background/70 px-2 py-1 text-[11px] text-foreground">
+                {exportResult.outputPath}
+              </code>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
+          <Button
+            type="button"
+            variant="outline"
+            data-testid="export-cancel-btn"
+            disabled={exportMutation.isPending}
+            onClick={onClose}
+          >
+            {t("common.close")}
+          </Button>
+          <Button
+            type="button"
+            data-testid="export-submit-btn"
+            disabled={
+              artifacts.length === 0 ||
+              exportMutation.isPending ||
+              toolsMissingForSelectedFormat
+            }
+            onClick={() => void handleExport()}
+          >
+            <Download className="size-4" />
+            {exportMutation.isPending
+              ? t("export.exporting")
+              : t("export.submit")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

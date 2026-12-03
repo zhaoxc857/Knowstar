@@ -1,0 +1,61 @@
+id: ks.learn.lecture-notes
+version: "1.0.0"
+name:
+  zh-CN: 章节讲义
+  en-US: Chapter Lecture Notes
+description:
+  zh-CN: 基于教材与课件原文生成带精确页码引用与公式图表的三档详细度学习讲义（支持长教材分章断点续跑）。
+  en-US: Generate structured lecture notes with inline page citations at brief, standard, or deep detail with chapter-level resume.
+stage: learn
+scope:
+  - section
+  - material
+  - course
+  - plan
+params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: chapters
+    use: map
+    over: sections
+    steps:
+      - id: ctx
+        use: retrieve
+        with:
+          scope: section
+          section_id: "{{ item.id }}"
+          top_k: 60
+          include_neighbors: true
+      - id: draft
+        use: llm
+        role: main
+        prompt: "prompts/lecture.{{ out_lang }}.md.j2"
+        output:
+          format: ks-markdown
+      - id: check
+        use: llm
+        role: reasoner
+        prompt: "prompts/fact-check.{{ out_lang }}.md.j2"
+        when: "{{ detail == 'deep' }}"
+        output:
+          format: ks-markdown
+  - id: merge
+    use: reduce
+    with:
+      from: chapters
+      separator: "\n\n---\n\n"
+output:
+  type: document
+  from: "{{ merge.output }}"

@@ -1,14 +1,5 @@
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
+import { DocRenderer } from "@/components/DocRenderer";
 
 export function Markdown({ children }: { children: string }) {
-  return (
-    <div className="ks-prose">
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
-        {children}
-      </ReactMarkdown>
-    </div>
-  );
+  return <DocRenderer content={children} autoResolveCitations={false} />;
 }

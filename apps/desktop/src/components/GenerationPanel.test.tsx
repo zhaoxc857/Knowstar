@@ -1,0 +1,462 @@
+import { useState } from "react";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SingleFilePage } from "@/features/singlefile/SingleFilePage";
+import type {
+  CostEstimate,
+  Material,
+  MaterialDetail,
+  RunSkillRequest,
+  SkillView,
+  TaskView,
+} from "@/lib/ipc";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { renderWithProviders } from "@/test/testUtils";
+import { GenerationPanel } from "./GenerationPanel";
+
+const SKILLS: SkillView[] = [
+  {
+    id: "ks.learn.lecture-notes",
+    version: "1.0.0",
+    source: "builtin",
+    stage: "learn",
+    scope: ["section", "material", "course", "plan"],
+    name: { "zh-CN": "章节讲义", "en-US": "Chapter Lecture Notes" },
+    description: { "zh-CN": "生成三档讲义", "en-US": "Generate lecture notes" },
+    params: {
+      detail: { type: "enum", values: ["brief", "standard", "deep"], default: "standard" },
+      out_lang: { type: "lang", default: "@ui" },
+    },
+    enabled: true,
+    outputType: "document",
+  },
+  {
+    id: "ks.learn.extract-kp",
+    version: "1.0.0",
+    source: "builtin",
+    stage: "learn",
+    scope: ["section", "material", "course", "plan"],
+    name: { "zh-CN": "知识点抽取", "en-US": "Extract Knowledge Points" },
+    description: { "zh-CN": "抽取知识点与前置依赖", "en-US": "Extract KPs" },
+    params: {
+      out_lang: { type: "lang", default: "@ui" },
+    },
+    enabled: true,
+    outputType: "knowledge_points",
+  },
+];
+
+const MATERIALS: Material[] = [
+  {
+    id: "m1",
+    courseId: "c1",
+    kind: "pdf",
+    title: "Linear Algebra Textbook.pdf",
+    filePath: "/docs/la.pdf",
+    sha256: "h1",
+    pageCount: 200,
+    parseStatus: "ready",
+    lang: "en",
+    visionUsed: false,
+    visionSkippedReason: null,
+    warnings: [],
+    createdAt: 1000,
+    updatedAt: 1000,
+  },
+];
+
+const DETAIL_M1: MaterialDetail = {
+  material: MATERIALS[0],
+  sections: [
+    { id: "sec1", materialId: "m1", parentId: null, ord: 0, level: 1, title: "Chapter 1: Vectors", pageStart: 1, pageEnd: 40 },
+    { id: "sec2", materialId: "m1", parentId: null, ord: 1, level: 1, title: "Chapter 2: Eigenvalues", pageStart: 41, pageEnd: 90 },
+  ],
+  slideImages: [],
+  textContent: null,
+};
+
+describe("GenerationPanel", () => {
+  afterEach(() => {
+    clearMocks();
+    useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+    vi.restoreAllMocks();
+  });
+
+  it("handles skill selection, detail tier toggle, chapter multi-select, debounced cost estimate, and task start", async () => {
+    const estimateCalls: RunSkillRequest[] = [];
+    const startedReqs: RunSkillRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "skill_list") return SKILLS;
+      if (cmd === "material_get") return DETAIL_M1;
+      if (cmd === "skill_estimate_cost") {
+        const { req } = args as { req: RunSkillRequest };
+        estimateCalls.push(req);
+        const est: CostEstimate = {
+          promptTokens: req.detail === "deep" ? 12000 : 6000,
+          completionTokens: req.detail === "deep" ? 4000 : 2000,
+          estimatedCostCny: req.detail === "deep" ? 0.036 : 0.018,
+          currency: "CNY",
+          stepCount: req.detail === "deep" ? 4 : 2,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        };
+        return est;
+      }
+      if (cmd === "task_start_skill") {
+        const { req } = args as { req: RunSkillRequest };
+        startedReqs.push(req);
+        const task: TaskView = {
+          id: "t_new_1",
+          kind: "skill",
+          skillId: req.skillId,
+          scopeKind: req.scopeKind,
+          scopeId: req.scopeId,
+          title: req.title ?? "Generated Notes",
+          status: "running",
+          totalSteps: 2,
+          completedSteps: 0,
+          progressPct: 0,
+          actualPromptTokens: 0,
+          actualCompletionTokens: 0,
+          actualCostCny: 0,
+          errorCode: null,
+          errorMessage: null,
+          artifactId: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        };
+        return task;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS} />,
+      { route: "/courses/c1", path: "/courses/:courseId" },
+    );
+
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    expect(await screen.findByTestId("detail-tier-deep")).toBeInTheDocument();
+
+    // Wait for initial debounced estimate ("All chapters" -> sectionIds: null)
+    await waitFor(() => expect(estimateCalls.length).toBeGreaterThanOrEqual(1));
+    expect(estimateCalls[estimateCalls.length - 1].sectionIds).toBeNull();
+    expect(await screen.findByText("预估 ¥0.0180")).toBeInTheDocument();
+
+    // Switch to custom chapter selection and uncheck Chapter 1
+    fireEvent.click(screen.getByTestId("chapters-mode-custom"));
+    const ch1Checkbox = await screen.findByLabelText(/Chapter 1: Vectors/);
+    fireEvent.click(ch1Checkbox);
+
+    // Switch detail tier to deep & set output language + custom prompt
+    fireEvent.click(screen.getByTestId("detail-tier-deep"));
+    fireEvent.change(screen.getByLabelText("输出语言"), { target: { value: "en-US" } });
+    fireEvent.change(screen.getByLabelText("补充要求（可选）"), {
+      target: { value: "Include spectral theorem proof" },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText("预估 ¥0.0360")).toBeInTheDocument(),
+    );
+
+    // Start generation -> sends explicit sectionIds: ["sec2"] and opens TaskDrawer
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(startedReqs).toHaveLength(1));
+    expect(startedReqs[0]).toMatchObject({
+      skillId: "ks.learn.lecture-notes",
+      scopeKind: "course",
+      scopeId: "c1",
+      sectionIds: ["sec2"],
+      detail: "deep",
+      outLang: "en-US",
+      customPrompt: "Include spectral theorem proof",
+    });
+    expect(useTaskDrawerStore.getState().isOpen).toBe(true);
+    expect(useTaskDrawerStore.getState().selectedTaskId).toBe("t_new_1");
+
+    // Switching to ks.learn.extract-kp hides detail tier selector
+    fireEvent.click(screen.getByTestId("skill-option-ks.learn.extract-kp"));
+    expect(screen.queryByTestId("detail-tier-deep")).not.toBeInTheDocument();
+  });
+
+  it("resets chapter selection when switching standalone materials in SingleFilePage so stale sectionIds never leak", async () => {
+    const matA: Material = { ...MATERIALS[0], id: "mA", title: "Material A.pdf" };
+    const matB: Material = { ...MATERIALS[0], id: "mB", title: "Material B.pdf" };
+    const detailA: MaterialDetail = {
+      material: matA,
+      sections: [
+        { id: "sec_A1", materialId: "mA", parentId: null, ord: 0, level: 1, title: "A Chapter 1", pageStart: 1, pageEnd: 10 },
+      ],
+      slideImages: [],
+      textContent: null,
+    };
+    const detailB: MaterialDetail = {
+      material: matB,
+      sections: [
+        { id: "sec_B1", materialId: "mB", parentId: null, ord: 0, level: 1, title: "B Chapter 1", pageStart: 1, pageEnd: 10 },
+      ],
+      slideImages: [],
+      textContent: null,
+    };
+    const startedReqs: RunSkillRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "material_list") return [matA, matB];
+      if (cmd === "course_list") return [];
+      if (cmd === "skill_list") return SKILLS;
+      if (cmd === "material_get") {
+        const { id } = args as { id: string };
+        return id === "mA" ? detailA : detailB;
+      }
+      if (cmd === "skill_estimate_cost") {
+        return {
+          promptTokens: 1000,
+          completionTokens: 500,
+          estimatedCostCny: 0.005,
+          currency: "CNY",
+          stepCount: 2,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        } satisfies CostEstimate;
+      }
+      if (cmd === "task_start_skill") {
+        const { req } = args as { req: RunSkillRequest };
+        startedReqs.push(req);
+        return {
+          id: "t_switch",
+          kind: "skill",
+          skillId: req.skillId,
+          scopeKind: req.scopeKind,
+          scopeId: req.scopeId,
+          title: "Notes",
+          status: "running",
+          totalSteps: 1,
+          completedSteps: 0,
+          progressPct: 0,
+          actualPromptTokens: 0,
+          actualCompletionTokens: 0,
+          actualCostCny: 0,
+          errorCode: null,
+          errorMessage: null,
+          artifactId: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        } satisfies TaskView;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, {
+      route: "/files?tab=generate",
+      path: "/files",
+    });
+
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    fireEvent.click(screen.getByTestId("chapters-mode-custom"));
+    const aCheckbox = await screen.findByLabelText(/A Chapter 1/);
+    expect(aCheckbox).toBeChecked();
+
+    // Switch to Material B
+    fireEvent.change(screen.getByLabelText("当前操作的资料"), { target: { value: "mB" } });
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    expect(screen.queryByLabelText(/A Chapter 1/)).not.toBeInTheDocument();
+
+    // Verify starting on Material B in default All mode sends sectionIds: null, and Custom mode checks B Chapter 1
+    fireEvent.click(screen.getByTestId("chapters-mode-custom"));
+    const bCheckbox = await screen.findByLabelText(/B Chapter 1/);
+    expect(bCheckbox).toBeChecked();
+
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(startedReqs).toHaveLength(1));
+    expect(startedReqs[0].scopeId).toBe("mB");
+    expect(startedReqs[0].sectionIds).toEqual(["sec_B1"]);
+  });
+
+  it("initializes custom chapter selection once material_get finishes loading", async () => {
+    const deferred: { resolve: ((d: MaterialDetail) => void) | null } = { resolve: null };
+    mockIPC((cmd) => {
+      if (cmd === "skill_list") return SKILLS;
+      if (cmd === "material_get") {
+        return new Promise<MaterialDetail>((resolve) => {
+          deferred.resolve = resolve;
+        });
+      }
+      if (cmd === "skill_estimate_cost") {
+        return {
+          promptTokens: 1000,
+          completionTokens: 500,
+          estimatedCostCny: 0.005,
+          currency: "CNY",
+          stepCount: 2,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        } satisfies CostEstimate;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <GenerationPanel scopeKind="material" scopeId="m1" materials={MATERIALS} />,
+      { route: "/files", path: "/files" },
+    );
+
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    fireEvent.click(screen.getByTestId("chapters-mode-custom"));
+    expect(screen.getByTestId("start-generation-btn")).toBeDisabled();
+
+    deferred.resolve?.(DETAIL_M1);
+
+    const ch1Checkbox = await screen.findByLabelText(/Chapter 1: Vectors/);
+    await waitFor(() => expect(ch1Checkbox).toBeChecked());
+    expect(screen.getByLabelText(/Chapter 2: Eigenvalues/)).toBeChecked();
+    await waitFor(() => expect(screen.getByTestId("start-generation-btn")).not.toBeDisabled());
+  });
+
+  it("prunes and resets selectedSectionIds internally when scopeId or materials prop changes without remount", async () => {
+    const matA: Material = { ...MATERIALS[0], id: "mA", title: "Mat A" };
+    const matB: Material = { ...MATERIALS[0], id: "mB", title: "Mat B" };
+    const detailA: MaterialDetail = {
+      material: matA,
+      sections: [
+        { id: "sec_A1", materialId: "mA", parentId: null, ord: 0, level: 1, title: "A Sec 1", pageStart: 1, pageEnd: 10 },
+      ],
+      slideImages: [],
+      textContent: null,
+    };
+    const detailB: MaterialDetail = {
+      material: matB,
+      sections: [
+        { id: "sec_B1", materialId: "mB", parentId: null, ord: 0, level: 1, title: "B Sec 1", pageStart: 1, pageEnd: 10 },
+      ],
+      slideImages: [],
+      textContent: null,
+    };
+    const startedReqs: RunSkillRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "skill_list") return SKILLS;
+      if (cmd === "material_get") {
+        const { id } = args as { id: string };
+        return id === "mA" ? detailA : detailB;
+      }
+      if (cmd === "skill_estimate_cost") {
+        return {
+          promptTokens: 500,
+          completionTokens: 200,
+          estimatedCostCny: 0.002,
+          currency: "CNY",
+          stepCount: 1,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        } satisfies CostEstimate;
+      }
+      if (cmd === "task_start_skill") {
+        const { req } = args as { req: RunSkillRequest };
+        startedReqs.push(req);
+        return {
+          id: "t_rerender",
+          kind: "skill",
+          skillId: req.skillId,
+          scopeKind: req.scopeKind,
+          scopeId: req.scopeId,
+          title: "Notes",
+          status: "running",
+          totalSteps: 1,
+          completedSteps: 0,
+          progressPct: 0,
+          actualPromptTokens: 0,
+          actualCompletionTokens: 0,
+          actualCostCny: 0,
+          errorCode: null,
+          errorMessage: null,
+          artifactId: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        } satisfies TaskView;
+      }
+      return undefined;
+    });
+
+    function Harness() {
+      const [target, setTarget] = useState({ scopeId: "mA", materials: [matA] });
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="switch-scope-b"
+            onClick={() => setTarget({ scopeId: "mB", materials: [matB] })}
+          >
+            Switch
+          </button>
+          <GenerationPanel scopeKind="material" scopeId={target.scopeId} materials={target.materials} />
+        </>
+      );
+    }
+
+    renderWithProviders(<Harness />, { route: "/files", path: "/files" });
+
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    fireEvent.click(screen.getByTestId("chapters-mode-custom"));
+    await screen.findByLabelText(/A Sec 1/);
+
+    // Update props on same GenerationPanel instance without remounting
+    fireEvent.click(screen.getByTestId("switch-scope-b"));
+    await waitFor(() => expect(screen.queryByLabelText(/A Sec 1/)).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(startedReqs).toHaveLength(1));
+    expect(startedReqs[0].scopeId).toBe("mB");
+    expect(startedReqs[0].sectionIds).toBeNull();
+  });
+
+  it("excludes preview and practice stage skills from GenerationPanel", async () => {
+    const mixedSkills: SkillView[] = [
+      ...SKILLS,
+      {
+        id: "ks.preview.guide",
+        version: "1.0.0",
+        source: "builtin",
+        stage: "preview",
+        scope: ["course"],
+        name: { "zh-CN": "预习导读", "en-US": "Preview Guide" },
+        description: { "zh-CN": "生成导读", "en-US": "Preview guide" },
+        params: {},
+        enabled: true,
+        outputType: "document",
+      },
+      {
+        id: "ks.practice.generate",
+        version: "1.0.0",
+        source: "builtin",
+        stage: "practice",
+        scope: ["course"],
+        name: { "zh-CN": "分层练习题", "en-US": "Practice Questions" },
+        description: { "zh-CN": "生成练习题", "en-US": "Generate questions" },
+        params: {},
+        enabled: true,
+        outputType: "questions",
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "skill_list") return mixedSkills;
+      if (cmd === "material_get") return DETAIL_M1;
+      return undefined;
+    });
+
+    renderWithProviders(
+      <GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS} />,
+      { route: "/courses/c1", path: "/courses/:courseId" },
+    );
+
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    expect(screen.queryByTestId("skill-option-ks.preview.guide")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("skill-option-ks.practice.generate")).not.toBeInTheDocument();
+  });
+});

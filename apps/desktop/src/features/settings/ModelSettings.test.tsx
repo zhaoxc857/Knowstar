@@ -1,0 +1,186 @@
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ANTHROPIC_BASE_URL,
+  api,
+  DEEPSEEK_BASE_URL,
+  GEMINI_BASE_URL,
+  type AppSettings,
+  type ProviderView,
+} from "@/lib/ipc";
+import { renderWithProviders } from "@/test/testUtils";
+import { ModelSettings } from "./ModelSettings";
+
+const DEFAULT_SETTINGS: AppSettings = {
+  uiLang: "zh-CN",
+  outputLang: null,
+  theme: "system",
+  roles: {},
+};
+
+describe("ModelSettings", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("preserves DeepSeek default and switches presets for Anthropic, Gemini, and OpenAI-compatible", async () => {
+    vi.spyOn(api, "providersList").mockResolvedValue([]);
+    vi.spyOn(api, "settingsGet").mockResolvedValue(DEFAULT_SETTINGS);
+
+    renderWithProviders(<ModelSettings />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "添加服务商" }));
+
+    const kindSelect = screen.getByLabelText("类型") as HTMLSelectElement;
+    const nameInput = screen.getByLabelText("名称") as HTMLInputElement;
+    const urlInput = screen.getByLabelText("API 地址") as HTMLInputElement;
+
+    expect(kindSelect.value).toBe("deepseek");
+    expect(nameInput.value).toBe("DeepSeek");
+    expect(urlInput.value).toBe(DEEPSEEK_BASE_URL);
+
+    fireEvent.change(kindSelect, { target: { value: "anthropic" } });
+    expect(nameInput.value).toBe("Anthropic");
+    expect(urlInput.value).toBe(ANTHROPIC_BASE_URL);
+
+    fireEvent.change(kindSelect, { target: { value: "gemini" } });
+    expect(nameInput.value).toBe("Gemini");
+    expect(urlInput.value).toBe(GEMINI_BASE_URL);
+
+    fireEvent.change(kindSelect, { target: { value: "openai_compatible" } });
+    expect(nameInput.value).toBe("");
+    expect(urlInput.value).toBe("");
+  });
+
+  it("creates Anthropic provider, auto-fetches models, and renders context window badges", async () => {
+    const providers: ProviderView[] = [
+      {
+        id: "p-ant",
+        name: "Anthropic",
+        kind: "anthropic",
+        baseUrl: ANTHROPIC_BASE_URL,
+        hasKey: true,
+        models: [
+          {
+            id: "claude-sonnet-4-20250514",
+            caps: { vision: true, json: true, tools: true, reasoning: true, contextWindow: 200_000 },
+          },
+        ],
+      },
+      {
+        id: "p-gem",
+        name: "Gemini",
+        kind: "gemini",
+        baseUrl: GEMINI_BASE_URL,
+        hasKey: true,
+        models: [
+          {
+            id: "gemini-2.5-flash",
+            caps: { vision: true, json: true, tools: true, reasoning: true, contextWindow: 1_000_000 },
+          },
+        ],
+      },
+    ];
+
+    const listSpy = vi.spyOn(api, "providersList").mockResolvedValueOnce([]).mockResolvedValue(providers);
+    vi.spyOn(api, "settingsGet").mockResolvedValue(DEFAULT_SETTINGS);
+    const upsertSpy = vi.spyOn(api, "providerUpsert").mockResolvedValue({
+      id: "p-ant",
+      name: "Anthropic",
+      kind: "anthropic",
+      baseUrl: ANTHROPIC_BASE_URL,
+      hasKey: true,
+      models: [],
+    });
+    const fetchSpy = vi.spyOn(api, "providerFetchModels").mockResolvedValue(providers[0].models);
+
+    renderWithProviders(<ModelSettings />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "添加服务商" }));
+    fireEvent.change(screen.getByLabelText("类型"), { target: { value: "anthropic" } });
+    fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "sk-ant-test" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(upsertSpy).toHaveBeenCalledWith({
+        name: "Anthropic",
+        kind: "anthropic",
+        baseUrl: ANTHROPIC_BASE_URL,
+        apiKey: "sk-ant-test",
+      }),
+    );
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("p-ant"));
+    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2));
+
+    expect((await screen.findAllByText("claude-sonnet-4-20250514")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("200K")).toBeInTheDocument();
+    expect(screen.getAllByText("gemini-2.5-flash").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("1M")).toBeInTheDocument();
+  });
+
+  it("toggles model caps preserving contextWindow, assigns roles, and invalidates settings on delete", async () => {
+    const providers: ProviderView[] = [
+      {
+        id: "p-ant",
+        name: "Anthropic",
+        kind: "anthropic",
+        baseUrl: ANTHROPIC_BASE_URL,
+        hasKey: true,
+        models: [
+          {
+            id: "claude-sonnet-4-20250514",
+            caps: { vision: true, json: true, tools: true, reasoning: true, contextWindow: 200_000 },
+          },
+        ],
+      },
+    ];
+    let currentSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      roles: {
+        main: { providerId: "p-ant", model: "claude-sonnet-4-20250514" },
+      },
+    };
+
+    const listSpy = vi.spyOn(api, "providersList").mockResolvedValue(providers);
+    const settingsGetSpy = vi.spyOn(api, "settingsGet").mockImplementation(async () => currentSettings);
+    const settingsSetSpy = vi.spyOn(api, "settingsSet").mockImplementation(async (next) => {
+      currentSettings = next;
+    });
+    const setCapsSpy = vi.spyOn(api, "providerSetModelCaps").mockResolvedValue();
+    const deleteSpy = vi.spyOn(api, "providerDelete").mockResolvedValue();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    renderWithProviders(<ModelSettings />);
+
+    const visionBox = await screen.findByRole("checkbox", { name: "claude-sonnet-4-20250514 vision" });
+    fireEvent.click(visionBox);
+
+    await waitFor(() =>
+      expect(setCapsSpy).toHaveBeenCalledWith("p-ant", "claude-sonnet-4-20250514", {
+        vision: false,
+        json: true,
+        tools: true,
+        reasoning: true,
+        contextWindow: 200_000,
+      }),
+    );
+
+    const visionRole = screen.getByLabelText("识图模型");
+    fireEvent.change(visionRole, { target: { value: "p-ant::claude-sonnet-4-20250514" } });
+    await waitFor(() =>
+      expect(settingsSetSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          roles: expect.objectContaining({
+            vision: { providerId: "p-ant", model: "claude-sonnet-4-20250514" },
+          }),
+        }),
+      ),
+    );
+
+    const callsBeforeDelete = settingsGetSpy.mock.calls.length;
+    fireEvent.click(screen.getByTitle("删除"));
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith("p-ant"));
+    await waitFor(() => expect(settingsGetSpy.mock.calls.length).toBeGreaterThan(callsBeforeDelete));
+    expect(listSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+});

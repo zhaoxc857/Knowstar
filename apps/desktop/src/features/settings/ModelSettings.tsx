@@ -8,8 +8,10 @@ import { Input, Label, Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { useErrorText } from "@/lib/errors";
 import {
+  ANTHROPIC_BASE_URL,
   api,
   DEEPSEEK_BASE_URL,
+  GEMINI_BASE_URL,
   type ModelCaps,
   type ModelRole,
   type ProviderInput,
@@ -18,8 +20,50 @@ import {
 } from "@/lib/ipc";
 
 const PROVIDERS_KEY = ["providers"] as const;
+const SETTINGS_KEY = ["settings"] as const;
 const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
 const CAP_KEYS = ["vision", "json", "tools", "reasoning"] as const;
+
+const PROVIDER_PRESETS: Record<
+  ProviderKind,
+  { name: string; baseUrl: string; urlPlaceholder: string; keyPlaceholder: string }
+> = {
+  deepseek: {
+    name: "DeepSeek",
+    baseUrl: DEEPSEEK_BASE_URL,
+    urlPlaceholder: DEEPSEEK_BASE_URL,
+    keyPlaceholder: "sk-...",
+  },
+  anthropic: {
+    name: "Anthropic",
+    baseUrl: ANTHROPIC_BASE_URL,
+    urlPlaceholder: ANTHROPIC_BASE_URL,
+    keyPlaceholder: "sk-ant-...",
+  },
+  gemini: {
+    name: "Gemini",
+    baseUrl: GEMINI_BASE_URL,
+    urlPlaceholder: GEMINI_BASE_URL,
+    keyPlaceholder: "AIza...",
+  },
+  openai_compatible: {
+    name: "",
+    baseUrl: "",
+    urlPlaceholder: "https://api.example.com/v1",
+    keyPlaceholder: "sk-...",
+  },
+};
+
+function formatContextWindow(tokens?: number | null): string | null {
+  if (!tokens || tokens <= 0) return null;
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}K`;
+  }
+  return String(tokens);
+}
 
 export function ModelSettings() {
   const { t } = useTranslation();
@@ -83,11 +127,15 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
   });
 
   const setKind = (kind: ProviderKind) =>
-    setForm((f) => ({
-      ...f,
-      kind,
-      ...(kind === "deepseek" ? { name: "DeepSeek", baseUrl: DEEPSEEK_BASE_URL } : { name: f.kind === "deepseek" ? "" : f.name, baseUrl: f.kind === "deepseek" ? "" : f.baseUrl }),
-    }));
+    setForm((f) => {
+      if (kind === "openai_compatible") {
+        return f.kind === "openai_compatible"
+          ? { ...f, kind }
+          : { ...f, kind, name: "", baseUrl: "" };
+      }
+      const preset = PROVIDER_PRESETS[kind];
+      return { ...f, kind, name: preset.name, baseUrl: preset.baseUrl };
+    });
 
   return (
     <Card className="border-primary/40">
@@ -105,6 +153,8 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
           <Label htmlFor="p-kind">{t("settings.models.kind")}</Label>
           <Select id="p-kind" value={form.kind} onChange={(e) => setKind(e.target.value as ProviderKind)} disabled={!!initial}>
             <option value="deepseek">{t("settings.models.kinds.deepseek")}</option>
+            <option value="anthropic">{t("settings.models.kinds.anthropic")}</option>
+            <option value="gemini">{t("settings.models.kinds.gemini")}</option>
             <option value="openai_compatible">{t("settings.models.kinds.openai_compatible")}</option>
           </Select>
 
@@ -116,7 +166,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
             id="p-url"
             required
             type="url"
-            placeholder="https://api.example.com/v1"
+            placeholder={PROVIDER_PRESETS[form.kind].urlPlaceholder}
             value={form.baseUrl}
             onChange={(e) => setForm({ ...form, baseUrl: e.target.value })}
           />
@@ -127,7 +177,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
               id="p-key"
               type="password"
               autoComplete="off"
-              placeholder={initial?.hasKey ? t("settings.models.apiKeySet") : "sk-..."}
+              placeholder={initial?.hasKey ? t("settings.models.apiKeySet") : PROVIDER_PRESETS[form.kind].keyPlaceholder}
               value={form.apiKey}
               onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
             />
@@ -157,7 +207,15 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
 
   const test = useMutation({ mutationFn: () => api.providerTest(provider.id) });
   const fetchModels = useMutation({ mutationFn: () => api.providerFetchModels(provider.id), onSuccess: refresh });
-  const remove = useMutation({ mutationFn: () => api.providerDelete(provider.id), onSuccess: refresh });
+  const remove = useMutation({
+    mutationFn: () => api.providerDelete(provider.id),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: PROVIDERS_KEY }),
+        qc.invalidateQueries({ queryKey: SETTINGS_KEY }),
+      ]);
+    },
+  });
   const setCaps = useMutation({
     mutationFn: ({ model, caps }: { model: string; caps: ModelCaps }) => api.providerSetModelCaps(provider.id, model, caps),
     onSuccess: refresh,
@@ -225,22 +283,30 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
                 </tr>
               </thead>
               <tbody>
-                {provider.models.map((m) => (
-                  <tr key={m.id} className="border-t border-border">
-                    <td className="py-1.5 font-mono text-xs">{m.id}</td>
-                    {CAP_KEYS.map((k) => (
-                      <td key={k} className="text-center">
-                        <input
-                          type="checkbox"
-                          aria-label={`${m.id} ${k}`}
-                          className="accent-primary"
-                          checked={m.caps[k]}
-                          onChange={(e) => setCaps.mutate({ model: m.id, caps: { ...m.caps, [k]: e.target.checked } })}
-                        />
+                {provider.models.map((m) => {
+                  const ctxLabel = formatContextWindow(m.caps.contextWindow);
+                  return (
+                    <tr key={m.id} className="border-t border-border">
+                      <td className="py-1.5 font-mono text-xs">
+                        <span>{m.id}</span>
+                        {ctxLabel && (
+                          <Badge className="ml-2 font-sans text-[10px] text-muted-foreground">{ctxLabel}</Badge>
+                        )}
                       </td>
-                    ))}
-                  </tr>
-                ))}
+                      {CAP_KEYS.map((k) => (
+                        <td key={k} className="text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`${m.id} ${k}`}
+                            className="accent-primary"
+                            checked={m.caps[k]}
+                            onChange={(e) => setCaps.mutate({ model: m.id, caps: { ...m.caps, [k]: e.target.checked } })}
+                          />
+                        </td>
+                      ))}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -303,6 +369,10 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
                   <div className="flex shrink-0 gap-1">
                     {caps &&
                       CAP_KEYS.filter((k) => caps[k]).map((k) => <Badge key={k}>{t(`settings.models.caps.${k}`)}</Badge>)}
+                    {(() => {
+                      const ctxLabel = formatContextWindow(caps?.contextWindow);
+                      return ctxLabel ? <Badge className="text-muted-foreground">{ctxLabel}</Badge> : null;
+                    })()}
                   </div>
                 </div>
               </div>
