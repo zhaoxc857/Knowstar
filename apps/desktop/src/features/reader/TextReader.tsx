@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef } from "react";
+import { Fragment, useEffect, useMemo, useRef } from "react";
+import { BookmarkCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
@@ -8,12 +9,22 @@ import type { MaterialKind, SectionNode } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { findDeepestSection } from "./OutlineSidebar";
 
+export interface TextCitationHighlight {
+  chunkId: string;
+  sectionId?: string | null;
+  sectionTitle?: string;
+  pageStart: number;
+  pageEnd: number;
+  snippet: string;
+}
+
 interface TextReaderProps {
   kind: MaterialKind;
   textContent: string | null | undefined;
   sections: SectionNode[];
   currentPage: number;
   activeSectionId?: string | null;
+  activeCitation?: TextCitationHighlight | null;
   scrollNonce?: number;
   onSelectSection?: (section: SectionNode) => void;
 }
@@ -31,25 +42,49 @@ function extractNodeText(children: unknown): string {
   return "";
 }
 
+function renderHighlightedPre(text: string, snippet?: string | null) {
+  const needle = snippet?.trim();
+  if (!needle || needle.length < 4) return text;
+  const idx = text.toLowerCase().indexOf(needle.toLowerCase());
+  if (idx === -1) return text;
+
+  const before = text.slice(0, idx);
+  const matched = text.slice(idx, idx + needle.length);
+  const after = text.slice(idx + needle.length);
+
+  return (
+    <Fragment>
+      {before}
+      <mark className="rounded bg-amber-300/60 px-0.5 text-foreground dark:bg-amber-500/40">
+        {matched}
+      </mark>
+      {after}
+    </Fragment>
+  );
+}
+
 export function TextReader({
   kind,
   textContent,
   sections,
   currentPage,
   activeSectionId,
+  activeCitation = null,
   scrollNonce = 0,
   onSelectSection,
 }: TextReaderProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const citationHighlightRef = useRef<HTMLDivElement | null>(null);
 
   const activeSection = useMemo(() => {
-    if (activeSectionId) {
-      const exact = sections.find((s) => s.id === activeSectionId);
+    const targetSectionId = activeSectionId ?? activeCitation?.sectionId ?? null;
+    if (targetSectionId) {
+      const exact = sections.find((s) => s.id === targetSectionId);
       if (exact) return exact;
     }
     return findDeepestSection(sections, currentPage);
-  }, [activeSectionId, currentPage, sections]);
+  }, [activeCitation?.sectionId, activeSectionId, currentPage, sections]);
 
   useEffect(() => {
     const root = containerRef.current;
@@ -62,10 +97,13 @@ export function TextReader({
     if (!target) {
       target = root.querySelector(`[data-page-start="${currentPage}"]`);
     }
+    if (!target && activeCitation) {
+      target = citationHighlightRef.current;
+    }
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     }
-  }, [activeSection, currentPage, scrollNonce]);
+  }, [activeCitation, activeSection, currentPage, scrollNonce]);
 
   const sectionByTitle = useMemo(() => {
     const map = new Map<string, SectionNode>();
@@ -110,6 +148,24 @@ export function TextReader({
   return (
     <div ref={containerRef} className="h-full overflow-y-auto p-6" data-testid="text-reader">
       <div className="mx-auto max-w-3xl space-y-6">
+        {activeCitation && (
+          <div
+            ref={citationHighlightRef}
+            data-testid="text-citation-highlight"
+            className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs"
+          >
+            <div className="mb-1 flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+              <BookmarkCheck className="size-3.5 shrink-0" />
+              <span>
+                {t("reader.citationHighlight")}
+                {activeCitation.sectionTitle ? ` · ${activeCitation.sectionTitle}` : ""} · p.
+                {activeCitation.pageStart}
+              </span>
+            </div>
+            <p className="leading-relaxed text-foreground">{activeCitation.snippet}</p>
+          </div>
+        )}
+
         {sections.length > 0 && (
           <div className="flex flex-wrap gap-1.5 rounded-lg border border-border bg-card/70 p-3">
             {sections.map((sec) => {
@@ -139,7 +195,7 @@ export function TextReader({
         {textContent?.trim() ? (
           kind === "txt" ? (
             <pre className="whitespace-pre-wrap rounded-xl border border-border bg-card p-6 font-mono text-sm leading-7">
-              {textContent}
+              {renderHighlightedPre(textContent, activeCitation?.snippet)}
             </pre>
           ) : (
             <div className="ks-prose rounded-xl border border-border bg-card p-6">

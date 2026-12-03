@@ -1016,7 +1016,7 @@ where
 
     // Vision bridge
     let vision_outcome = vision_bridge::enrich_doctree_with_vision(
-        &state.http,
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mut doctree,
@@ -1051,7 +1051,7 @@ where
             total: 1,
         });
         let _ = outline::try_enrich_doctree_outline(
-            &state.http,
+            &state.llm,
             &state.db,
             state.secrets.as_ref(),
             &mut doctree,
@@ -1468,16 +1468,27 @@ mod tests {
                 })
             })
         }
+
+        fn export_anki(
+            &self,
+            _params: crate::sidecar::ExportAnkiParams,
+        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+            Box::pin(async { unreachable!() })
+        }
     }
 
     fn make_test_state(data_dir: &Path, sidecar: Arc<dyn SidecarClient>) -> Arc<AppState> {
+        let http = reqwest::Client::new();
         Arc::new(AppState {
             db: Mutex::new(open_memory().unwrap()),
             secrets: Arc::new(MemoryStore::new()),
-            http: reqwest::Client::new(),
+            http: http.clone(),
+            llm: Arc::new(crate::llm::gateway::LlmGateway::new(http)),
             streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
             sidecar,
             data_dir: data_dir.to_path_buf(),
+            resource_dir: None,
             app_version: "0.1.0".to_string(),
         })
     }
@@ -1763,6 +1774,13 @@ mod tests {
                     dim: EMBEDDING_DIM,
                 })
             })
+        }
+
+        fn export_anki(
+            &self,
+            _params: crate::sidecar::ExportAnkiParams,
+        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+            Box::pin(async { unreachable!() })
         }
     }
 

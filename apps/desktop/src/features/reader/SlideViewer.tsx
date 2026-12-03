@@ -1,16 +1,26 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, StickyNote } from "lucide-react";
+import { BookmarkCheck, ChevronLeft, ChevronRight, StickyNote } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
 import { api, type SlideImage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { parseChunkBboxes } from "./citationUtils";
+
+export interface SlideCitationHighlight {
+  chunkId: string;
+  pageStart: number;
+  pageEnd: number;
+  snippet: string;
+  bboxJson?: string | null;
+}
 
 interface SlideViewerProps {
   materialId: string;
   slides: SlideImage[];
   page: number;
+  activeCitation?: SlideCitationHighlight | null;
   onPageChange: (page: number) => void;
 }
 
@@ -18,11 +28,15 @@ function SlideThumbnail({
   materialId,
   slide,
   active,
+  cited,
+  buttonRef,
   onClick,
 }: {
   materialId: string;
   slide: SlideImage;
   active: boolean;
+  cited: boolean;
+  buttonRef?: (el: HTMLButtonElement | null) => void;
   onClick: () => void;
 }) {
   const { t } = useTranslation();
@@ -34,13 +48,18 @@ function SlideThumbnail({
 
   return (
     <button
+      ref={buttonRef}
       type="button"
       onClick={onClick}
       data-testid={`slide-thumb-${slide.page}`}
       aria-label={t("reader.slideNumber", { page: slide.page })}
       className={cn(
         "group flex w-28 shrink-0 flex-col gap-1 rounded-lg border p-1.5 text-left transition-colors",
-        active ? "border-primary bg-primary/10" : "border-border bg-card hover:border-primary/50",
+        active
+          ? "border-primary bg-primary/10"
+          : cited
+            ? "border-amber-500/70 bg-amber-500/10"
+            : "border-border bg-card hover:border-primary/50",
       )}
     >
       <div className="flex aspect-video w-full items-center justify-center overflow-hidden rounded bg-muted">
@@ -63,9 +82,16 @@ function SlideThumbnail({
   );
 }
 
-export function SlideViewer({ materialId, slides, page, onPageChange }: SlideViewerProps) {
+export function SlideViewer({
+  materialId,
+  slides,
+  page,
+  activeCitation = null,
+  onPageChange,
+}: SlideViewerProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
+  const thumbRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
   const sortedSlides = useMemo(() => [...slides].sort((a, b) => a.page - b.page), [slides]);
 
@@ -93,12 +119,33 @@ export function SlideViewer({ materialId, slides, page, onPageChange }: SlideVie
   }
   const activeSlide = sortedSlides[currentIdx];
 
+  const isCitedSlide = Boolean(
+    activeCitation &&
+      activeSlide &&
+      activeSlide.page >= activeCitation.pageStart &&
+      activeSlide.page <= Math.max(activeCitation.pageStart, activeCitation.pageEnd),
+  );
+
+  const normalizedSlideBoxes = useMemo(() => {
+    if (!isCitedSlide || !activeCitation?.bboxJson || !activeSlide) return [];
+    const boxes = parseChunkBboxes(activeCitation.bboxJson, activeSlide.page);
+    return boxes.filter(([x0, y0, x1, y1]) => x0 >= 0 && y0 >= 0 && x1 <= 1 && y1 <= 1);
+  }, [activeCitation?.bboxJson, activeSlide, isCitedSlide]);
+
   const mainImageQuery = useQuery({
     queryKey: ["slide-image", materialId, activeSlide?.page ?? page],
     queryFn: () => api.materialReadSlideImage(materialId, activeSlide!.page),
     enabled: Boolean(activeSlide),
     staleTime: Infinity,
   });
+
+  useEffect(() => {
+    if (!activeSlide) return;
+    const btn = thumbRefs.current[activeSlide.page];
+    if (btn && typeof btn.scrollIntoView === "function") {
+      btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [activeSlide]);
 
   useEffect(() => {
     if (sortedSlides.length === 0) return;
@@ -158,7 +205,12 @@ export function SlideViewer({ materialId, slides, page, onPageChange }: SlideVie
 
       <div className="flex-1 overflow-y-auto bg-muted/30 p-6">
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
-          <div className="flex min-h-64 items-center justify-center overflow-hidden rounded-xl border border-border bg-card p-3 shadow-sm">
+          <div
+            className={cn(
+              "flex min-h-64 items-center justify-center overflow-hidden rounded-xl border bg-card p-3 shadow-sm transition-shadow",
+              isCitedSlide ? "border-amber-500 ring-2 ring-amber-500/70" : "border-border",
+            )}
+          >
             {mainImageQuery.isLoading && (
               <span className="text-sm text-muted-foreground">{t("common.loading")}</span>
             )}
@@ -166,14 +218,51 @@ export function SlideViewer({ materialId, slides, page, onPageChange }: SlideVie
               <span className="text-sm text-destructive">{errorText(mainImageQuery.error)}</span>
             )}
             {mainImageQuery.data && (
-              <img
-                data-testid="slide-main-image"
-                src={mainImageQuery.data}
-                alt={t("reader.slideNumber", { page: activeSlide.page })}
-                className="max-h-[55vh] w-auto rounded object-contain"
-              />
+              <div className="relative inline-block">
+                <img
+                  data-testid="slide-main-image"
+                  src={mainImageQuery.data}
+                  alt={t("reader.slideNumber", { page: activeSlide.page })}
+                  className="block max-h-[55vh] w-auto rounded object-contain"
+                />
+                {normalizedSlideBoxes.length > 0 && (
+                  <div
+                    className="pointer-events-none absolute inset-0"
+                    data-testid="slide-bbox-layer"
+                  >
+                    {normalizedSlideBoxes.map(([x0, y0, x1, y1], idx) => (
+                      <div
+                        key={idx}
+                        className="absolute rounded-xs bg-amber-400/25 ring-2 ring-amber-500/80"
+                        style={{
+                          left: `${x0 * 100}%`,
+                          top: `${y0 * 100}%`,
+                          width: `${(x1 - x0) * 100}%`,
+                          height: `${(y1 - y0) * 100}%`,
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
           </div>
+
+          {isCitedSlide && activeCitation && (
+            <div
+              data-testid="slide-citation-highlight"
+              className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs"
+            >
+              <div className="mb-1 flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                <BookmarkCheck className="size-3.5 shrink-0" />
+                <span>
+                  {t("reader.citationHighlight")} ·{" "}
+                  {t("reader.slideNumber", { page: activeSlide.page })}
+                </span>
+              </div>
+              <p className="leading-relaxed text-foreground">{activeCitation.snippet}</p>
+            </div>
+          )}
 
           <div
             data-testid="slide-speaker-notes"
@@ -197,6 +286,14 @@ export function SlideViewer({ materialId, slides, page, onPageChange }: SlideVie
             materialId={materialId}
             slide={slide}
             active={slide.page === activeSlide.page}
+            cited={Boolean(
+              activeCitation &&
+                slide.page >= activeCitation.pageStart &&
+                slide.page <= Math.max(activeCitation.pageStart, activeCitation.pageEnd),
+            )}
+            buttonRef={(el) => {
+              thumbRefs.current[slide.page] = el;
+            }}
             onClick={() => onPageChange(slide.page)}
           />
         ))}

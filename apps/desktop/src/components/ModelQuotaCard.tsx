@@ -45,6 +45,8 @@ export function ModelQuotaCard() {
   const deepseekProvider = (providersQuery.data ?? []).find(
     (p) => (p.kind === "deepseek" || p.baseUrl.toLowerCase().includes("deepseek")) && p.hasKey,
   );
+  const hasAnyKeyedProvider = (providersQuery.data ?? []).some((p) => p.hasKey);
+  const nonDeepseekOnly = !deepseekProvider && hasAnyKeyedProvider;
 
   const balanceQuery = useQuery({
     queryKey: ["providerBalance", deepseekProvider?.id],
@@ -133,6 +135,10 @@ export function ModelQuotaCard() {
           ) : (
             <div className="text-[11px] text-muted-foreground">{t("quota.unavailable")}</div>
           )
+        ) : nonDeepseekOnly ? (
+          <div className="text-[11px] text-muted-foreground">
+            {t("quota.balanceDeepseekOnly")}
+          </div>
         ) : (
           <Link
             to="/settings?tab=models"
@@ -152,13 +158,19 @@ export function ModelQuotaCard() {
         </div>
         <div
           className="flex items-center justify-between gap-1 text-[11px]"
-          title={t("quota.costTooltip", {
-            total: totalCostCny < 0.01 && totalCostCny > 0 ? totalCostCny.toFixed(4) : totalCostCny.toFixed(2),
-          })}
+          title={
+            nonDeepseekOnly && todayCostCny === 0 && totalCostCny === 0
+              ? t("quota.costDeepseekOnlyTooltip")
+              : t("quota.costTooltip", {
+                  total: totalCostCny < 0.01 && totalCostCny > 0 ? totalCostCny.toFixed(4) : totalCostCny.toFixed(2),
+                })
+          }
         >
           <span className="text-muted-foreground">{t("quota.todayCost")}</span>
           <span className="font-medium tabular-nums text-foreground" data-testid="quota-today-cost">
-            {formatEstimatedCny(todayCostCny)}
+            {nonDeepseekOnly && todayCostCny === 0 && totalCostCny === 0
+              ? "—"
+              : formatEstimatedCny(todayCostCny)}
           </span>
         </div>
         <div className="flex items-center justify-between gap-1 text-[11px]">

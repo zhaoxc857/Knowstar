@@ -1,19 +1,21 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::stream::{self, StreamExt};
-use reqwest::Client;
 use rusqlite::Connection;
+use tokio_util::sync::CancellationToken;
 
 const VISION_CONCURRENCY: usize = 5;
 
+use crate::llm::gateway::LlmGateway;
 use crate::llm::{
-    ChatRole, ImageUrlDetail, MultimodalContent, MultimodalMessage, VisionContentPart,
-    openai_compat,
+    ChatRole, ImageUrlDetail, ModelCaps, MultimodalCompletionRequest, MultimodalContent,
+    MultimodalMessage, VisionContentPart,
 };
-use crate::providers;
+use crate::providers::{self, ProviderConfig};
 use crate::secrets::SecretStore;
 use crate::settings::{self, ModelRole};
 use crate::sidecar::{DocSection, DocTree};
@@ -28,10 +30,9 @@ pub struct VisionOutcome {
 #[derive(Debug, Clone)]
 struct ResolvedVisionTarget {
     role: ModelRole,
-    provider_id: String,
+    config: ProviderConfig,
+    model_caps: HashMap<String, ModelCaps>,
     model: String,
-    base_url: String,
-    api_key: String,
 }
 
 enum TargetResolution {
@@ -113,14 +114,15 @@ fn resolve_vision_target(conn: &Connection, secrets: &dyn SecretStore) -> Target
         if !has_vision {
             continue;
         }
-        match providers::get_provider_credentials(conn, secrets, &model_ref.provider_id) {
-            Ok((base_url, api_key)) => {
+        match providers::get_provider_config(conn, secrets, &model_ref.provider_id) {
+            Ok(config) => {
+                let model_caps =
+                    providers::load_model_caps_map(conn, &model_ref.provider_id).unwrap_or_default();
                 return TargetResolution::Ready(ResolvedVisionTarget {
                     role,
-                    provider_id: model_ref.provider_id.clone(),
+                    config,
+                    model_caps,
                     model: model_ref.model.clone(),
-                    base_url,
-                    api_key,
                 });
             }
             Err(_) => {
@@ -156,7 +158,7 @@ fn mime_for_image_path(path: &str) -> &'static str {
 }
 
 pub async fn enrich_doctree_with_vision<F>(
-    http: &Client,
+    llm: &LlmGateway,
     db: &Mutex<Connection>,
     secrets: &dyn SecretStore,
     doctree: &mut DocTree,
@@ -210,14 +212,13 @@ where
     let mut succeeded = 0usize;
     let mut completed = 0u64;
     let mut indexed_warnings: Vec<(usize, String, String)> = Vec::new();
+    let provider = llm.provider_for(&target.config, target.model_caps.clone());
 
     on_progress(0, total);
 
     let mut pending = stream::iter(targets.into_iter().enumerate())
         .map(|(idx, (coord, image_path))| {
-            let http = http.clone();
-            let base_url = target.base_url.clone();
-            let api_key = target.api_key.clone();
+            let provider = Arc::clone(&provider);
             let model = target.model.clone();
             async move {
                 let bytes = match tokio::fs::read(&image_path).await {
@@ -260,10 +261,19 @@ where
                     },
                 ];
 
-                match openai_compat::complete_multimodal(&http, &base_url, &api_key, &model, &messages)
+                match provider
+                    .complete_multimodal(
+                        MultimodalCompletionRequest {
+                            model,
+                            messages,
+                            temperature: None,
+                            max_tokens: None,
+                        },
+                        CancellationToken::new(),
+                    )
                     .await
                 {
-                    Ok(ok) => (idx, coord, Ok(ok)),
+                    Ok(ok) => (idx, coord, Ok((ok.content, ok.usage))),
                     Err(err) => {
                         log::warn!("Vision call failed for {image_path}: {err}");
                         (
@@ -290,7 +300,7 @@ where
                     && let Ok(conn) = db.lock()
                     && let Err(e) = providers::record_usage(
                         &conn,
-                        &target.provider_id,
+                        &target.config.id,
                         &target.model,
                         target.role,
                         u,
@@ -341,6 +351,159 @@ where
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MistakeVisionAnalysis {
+    #[serde(default)]
+    pub stem: String,
+    #[serde(default, alias = "answerKey")]
+    pub answer_key: Option<String>,
+    #[serde(default)]
+    pub explanation: Option<String>,
+    #[serde(default)]
+    pub diagnosis: Option<String>,
+    #[serde(default, alias = "suggestedKpTitle")]
+    pub suggested_kp_title: Option<String>,
+    #[serde(default, alias = "errorType")]
+    pub error_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MistakeVisionOutcome {
+    pub analysis: Option<MistakeVisionAnalysis>,
+    pub vision_used: bool,
+    pub warnings: Vec<String>,
+}
+
+pub async fn analyze_mistake_image(
+    llm: &LlmGateway,
+    db: &Mutex<Connection>,
+    secrets: &dyn SecretStore,
+    image_path: &Path,
+    ocr_text: &str,
+) -> MistakeVisionOutcome {
+    let target = {
+        let Ok(conn) = db.lock() else {
+            return MistakeVisionOutcome {
+                analysis: None,
+                vision_used: false,
+                warnings: vec!["vision_skipped_ocr_only".to_string()],
+            };
+        };
+        match resolve_vision_target(&conn, secrets) {
+            TargetResolution::Ready(t) => t,
+            TargetResolution::Skipped { .. } => {
+                return MistakeVisionOutcome {
+                    analysis: None,
+                    vision_used: false,
+                    warnings: vec!["vision_skipped_ocr_only".to_string()],
+                };
+            }
+        }
+    };
+
+    let bytes = match tokio::fs::read(image_path).await {
+        Ok(b) => b,
+        Err(err) => {
+            log::warn!("Failed reading mistake image for vision analysis: {err}");
+            return MistakeVisionOutcome {
+                analysis: None,
+                vision_used: false,
+                warnings: vec!["vision_failed_ocr_only".to_string()],
+            };
+        }
+    };
+
+    let mime = mime_for_image_path(&image_path.to_string_lossy());
+    let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+    let provider = llm.provider_for(&target.config, target.model_caps.clone());
+
+    let user_prompt = if ocr_text.trim().is_empty() {
+        "Transcribe the problem stem, student work if visible, reference answer, explanation, and likely mistake diagnosis from this mistake photo as strict JSON.".to_string()
+    } else {
+        format!(
+            "Transcribe and structure this mistake photo as strict JSON.\nOCR hint:\n{}",
+            ocr_text.trim()
+        )
+    };
+
+    let messages = vec![
+        MultimodalMessage {
+            role: ChatRole::System,
+            content: MultimodalContent::Text(
+                "You are KnowStar's mistake photo analyzer. Extract the question stem (preserving LaTeX formulas as $...$/$$...$$), optional reference answer_key, explanation, diagnosis of the student's visible error, suggested_kp_title, and error_type (one of: concept_unclear, misread_question, calculation_error, method_unknown, knowledge_gap). Return ONLY JSON: {\"stem\":\"...\",\"answer_key\":null,\"explanation\":null,\"diagnosis\":null,\"suggested_kp_title\":null,\"error_type\":\"knowledge_gap\"}."
+                    .to_string(),
+            ),
+        },
+        MultimodalMessage {
+            role: ChatRole::User,
+            content: MultimodalContent::Parts(vec![
+                VisionContentPart::Text { text: user_prompt },
+                VisionContentPart::ImageUrl {
+                    image_url: ImageUrlDetail { url: data_uri },
+                },
+            ]),
+        },
+    ];
+
+    match provider
+        .complete_multimodal(
+            MultimodalCompletionRequest {
+                model: target.model.clone(),
+                messages,
+                temperature: Some(0.1),
+                max_tokens: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+    {
+        Ok(ok) => {
+            if let Some(ref u) = ok.usage
+                && let Ok(conn) = db.lock()
+                && let Err(e) =
+                    providers::record_usage(&conn, &target.config.id, &target.model, target.role, u)
+            {
+                log::warn!("Failed to record mistake vision usage: {e}");
+            }
+
+            let raw = ok.content.trim();
+            let candidate = crate::llm::repair::extract_json_str(raw);
+            let parsed = serde_json::from_str::<MistakeVisionAnalysis>(candidate).ok();
+            let analysis = match parsed {
+                Some(mut a) => {
+                    if a.stem.trim().is_empty() && !raw.is_empty() {
+                        a.stem = ocr_text.trim().to_string();
+                    }
+                    a
+                }
+                None => MistakeVisionAnalysis {
+                    stem: if raw.is_empty() {
+                        ocr_text.trim().to_string()
+                    } else {
+                        raw.to_string()
+                    },
+                    ..Default::default()
+                },
+            };
+
+            MistakeVisionOutcome {
+                analysis: Some(analysis),
+                vision_used: true,
+                warnings: Vec::new(),
+            }
+        }
+        Err(err) => {
+            log::warn!("Mistake vision analysis failed: {}", err.message);
+            MistakeVisionOutcome {
+                analysis: None,
+                vision_used: false,
+                warnings: vec!["vision_failed_ocr_only".to_string()],
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -351,10 +514,20 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use crate::llm::ModelCaps;
+    use crate::llm::gateway::RetryConfig;
+    use crate::llm::transport::DirectHttpTransport;
     use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
     use crate::secrets::MemoryStore;
     use crate::settings::{AppSettings, ModelRef, set_settings};
     use crate::sidecar::DocBlock;
+
+    fn test_gateway() -> LlmGateway {
+        LlmGateway::with_transport(
+            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            RetryConfig::no_retry(),
+            5,
+        )
+    }
 
     fn sample_doctree_with_image(img_path: &Path) -> DocTree {
         DocTree {
@@ -444,11 +617,11 @@ mod tests {
         .unwrap();
 
         let db = Mutex::new(conn);
-        let http = Client::new();
+        let llm = test_gateway();
         let mut doctree = sample_doctree_with_image(&img);
         let mut progress_steps = Vec::new();
 
-        let outcome = enrich_doctree_with_vision(&http, &db, &secrets, &mut doctree, true, |d, t| {
+        let outcome = enrich_doctree_with_vision(&llm, &db, &secrets, &mut doctree, true, |d, t| {
             progress_steps.push((d, t));
         })
         .await;
@@ -558,11 +731,11 @@ mod tests {
         .unwrap();
 
         let db = Mutex::new(conn);
-        let http = Client::new();
+        let llm = test_gateway();
         let mut doctree = sample_doctree_with_image(&img);
 
         let outcome =
-            enrich_doctree_with_vision(&http, &db, &secrets, &mut doctree, true, |_, _| {}).await;
+            enrich_doctree_with_vision(&llm, &db, &secrets, &mut doctree, true, |_, _| {}).await;
         assert!(outcome.vision_used);
         assert_eq!(
             doctree.sections[0].blocks[0].source.as_deref(),
@@ -579,7 +752,7 @@ mod tests {
 
         let mut dt_err = sample_doctree_with_image(&img);
         let err_outcome =
-            enrich_doctree_with_vision(&http, &db, &secrets, &mut dt_err, true, |_, _| {}).await;
+            enrich_doctree_with_vision(&llm, &db, &secrets, &mut dt_err, true, |_, _| {}).await;
         assert!(!err_outcome.vision_used);
         assert_eq!(
             err_outcome.vision_skipped_reason.as_deref(),
@@ -595,7 +768,7 @@ mod tests {
         let empty_db = Mutex::new(open_memory().unwrap());
         let mut dt_none = sample_doctree_with_image(&img);
         let none_outcome = enrich_doctree_with_vision(
-            &http,
+            &llm,
             &empty_db,
             &MemoryStore::new(),
             &mut dt_none,
@@ -674,7 +847,7 @@ mod tests {
         .unwrap();
 
         let db = Mutex::new(conn);
-        let http = Client::new();
+        let llm = test_gateway();
 
         // Case A: only missing file
         let mut dt_missing = DocTree {
@@ -702,7 +875,7 @@ mod tests {
         };
 
         let outcome_a =
-            enrich_doctree_with_vision(&http, &db, &secrets, &mut dt_missing, true, |_, _| {}).await;
+            enrich_doctree_with_vision(&llm, &db, &secrets, &mut dt_missing, true, |_, _| {}).await;
         assert!(!outcome_a.vision_used);
         assert_eq!(
             outcome_a.vision_skipped_reason.as_deref(),
@@ -752,7 +925,7 @@ mod tests {
         };
 
         let outcome_b =
-            enrich_doctree_with_vision(&http, &db, &secrets, &mut dt_mixed, true, |_, _| {}).await;
+            enrich_doctree_with_vision(&llm, &db, &secrets, &mut dt_mixed, true, |_, _| {}).await;
         assert!(outcome_b.vision_used);
         assert_eq!(outcome_b.vision_skipped_reason, None);
         assert_eq!(outcome_b.warnings.len(), 1);
@@ -828,7 +1001,7 @@ mod tests {
         .unwrap();
 
         let db = Mutex::new(conn);
-        let http = Client::new();
+        let llm = test_gateway();
         let mut doctree = DocTree {
             title: "Partial Read Fail".to_string(),
             kind: "pdf".to_string(),
@@ -865,7 +1038,7 @@ mod tests {
         };
 
         let outcome =
-            enrich_doctree_with_vision(&http, &db, &secrets, &mut doctree, true, |_, _| {}).await;
+            enrich_doctree_with_vision(&llm, &db, &secrets, &mut doctree, true, |_, _| {}).await;
         assert!(outcome.vision_used);
         assert_eq!(outcome.vision_skipped_reason, None);
         assert_eq!(outcome.warnings.len(), 1);
@@ -880,6 +1053,69 @@ mod tests {
                 && !warning_msg.contains("private_user_folder_xyz")
                 && !warning_msg.contains("missing_diagram_99.png"),
             "Warning message leaked raw local filesystem path: {warning_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn vision_bridge_routes_to_anthropic_provider() {
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("fig_ant.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{ "type": "text", "text": "Anthropic vision summary" }],
+                "usage": { "input_tokens": 42, "output_tokens": 9 }
+            })))
+            .mount(&server)
+            .await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Anthropic".to_string(),
+                kind: ProviderKind::Anthropic,
+                base_url: server.uri(),
+                api_key: Some("sk-ant-v".to_string()),
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Vision,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "claude-sonnet-4-20250514".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let db = Mutex::new(conn);
+        let llm = test_gateway();
+        let mut doctree = sample_doctree_with_image(&img);
+        let outcome =
+            enrich_doctree_with_vision(&llm, &db, &secrets, &mut doctree, true, |_, _| {}).await;
+
+        assert!(outcome.vision_used);
+        assert!(
+            doctree.sections[0].blocks[0]
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("Anthropic vision summary")
         );
     }
 }

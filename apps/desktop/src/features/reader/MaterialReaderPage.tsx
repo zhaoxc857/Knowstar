@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, PanelLeft, RefreshCw, Search, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, PanelLeft, RefreshCw, Search, X } from "lucide-react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
@@ -13,6 +13,16 @@ import { OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
 import { TextReader } from "./TextReader";
+
+export interface ActiveCitation {
+  chunkId: string;
+  sectionId: string | null;
+  sectionTitle: string;
+  pageStart: number;
+  pageEnd: number;
+  snippet: string;
+  bboxJson: string | null;
+}
 
 const REDUNDANT_VISION_WARNINGS = new Set([
   "disabled",
@@ -111,9 +121,12 @@ function ReaderBody({
   const errorText = useErrorText();
 
   const initialParsed = parsePageParam(searchParams.get("page"));
+  const chunkIdParam = searchParams.get("chunkId")?.trim() || null;
+
   const [currentPage, setCurrentPage] = useState(initialParsed.page);
   const [activeSectionId, setActiveSectionId] = useState<string | null>(null);
   const [activeHit, setActiveHit] = useState<SearchHit | null>(null);
+  const [missingDismissedFor, setMissingDismissedFor] = useState<string | null>(null);
   const [pdfNumPages, setPdfNumPages] = useState<number | null>(null);
   const [pdfLoadFailed, setPdfLoadFailed] = useState(false);
   const [scrollNonce, setScrollNonce] = useState(0);
@@ -126,6 +139,8 @@ function ReaderBody({
   const [reindexError, setReindexError] = useState<string | null>(null);
   const [generatingOutline, setGeneratingOutline] = useState(false);
   const [outlineError, setOutlineError] = useState<string | null>(null);
+
+  const syncedChunkRef = useRef<string | null>(null);
 
   const detailQuery = useQuery({
     queryKey: ["material", materialId],
@@ -140,6 +155,52 @@ function ReaderBody({
     },
   });
 
+  const chunkQuery = useQuery({
+    queryKey: ["chunk-resolve", chunkIdParam],
+    queryFn: async () => (await api.chunksResolve([chunkIdParam!])) ?? [],
+    enabled: Boolean(chunkIdParam),
+  });
+
+  const rawResolvedChunk = chunkQuery.data?.[0] ?? null;
+  const resolvedChunk =
+    rawResolvedChunk && rawResolvedChunk.materialId === materialId
+      ? rawResolvedChunk
+      : null;
+
+  const activeCitation: ActiveCitation | null = useMemo(() => {
+    if (activeHit) {
+      return {
+        chunkId: activeHit.chunkId,
+        sectionId: activeHit.sectionId || null,
+        sectionTitle: activeHit.sectionTitle,
+        pageStart: Math.max(1, activeHit.pageStart),
+        pageEnd: Math.max(1, activeHit.pageEnd),
+        snippet: activeHit.snippet,
+        bboxJson: activeHit.bboxJson,
+      };
+    }
+    if (resolvedChunk) {
+      return {
+        chunkId: resolvedChunk.chunkId,
+        sectionId: resolvedChunk.sectionId || null,
+        sectionTitle: resolvedChunk.sectionTitle,
+        pageStart: Math.max(1, resolvedChunk.pageStart),
+        pageEnd: Math.max(1, resolvedChunk.pageEnd),
+        snippet: resolvedChunk.snippet,
+        bboxJson: resolvedChunk.bboxJson,
+      };
+    }
+    return null;
+  }, [activeHit, resolvedChunk]);
+
+  const showMissingCitationBanner = Boolean(
+    chunkIdParam &&
+      missingDismissedFor !== chunkIdParam &&
+      !activeHit &&
+      chunkQuery.isSuccess &&
+      !resolvedChunk,
+  );
+
   const knownTotalPages = detailQuery.data
     ? Math.max(
         1,
@@ -152,6 +213,46 @@ function ReaderBody({
     detailQuery.data?.material.parseStatus !== "failed" &&
     pdfNumPages === null &&
     !pdfLoadFailed;
+
+  // Sync page/section when `?chunkId=` resolves
+  useEffect(() => {
+    if (!resolvedChunk || !chunkIdParam) return;
+    if (syncedChunkRef.current === chunkIdParam) return;
+    syncedChunkRef.current = chunkIdParam;
+
+    const targetPage = Math.max(1, resolvedChunk.pageStart);
+    setActiveSectionId(resolvedChunk.sectionId || null);
+    setScrollNonce((n) => n + 1);
+
+    if (searchParams.get("page") === null) {
+      const safeTarget =
+        knownTotalPages !== null && !isPdfWaitingForDoc
+          ? Math.min(targetPage, knownTotalPages)
+          : targetPage;
+      setCurrentPage(safeTarget);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set("page", String(safeTarget));
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  }, [
+    chunkIdParam,
+    isPdfWaitingForDoc,
+    knownTotalPages,
+    resolvedChunk,
+    searchParams,
+    setSearchParams,
+  ]);
+
+  useEffect(() => {
+    if (!chunkIdParam) {
+      syncedChunkRef.current = null;
+    }
+  }, [chunkIdParam]);
 
   useEffect(() => {
     const rawParam = searchParams.get("page");
@@ -173,6 +274,9 @@ function ReaderBody({
     }
 
     if (!parsed.hasParam) {
+      if (resolvedChunk && syncedChunkRef.current === chunkIdParam) {
+        return;
+      }
       setCurrentPage(1);
       return;
     }
@@ -194,9 +298,34 @@ function ReaderBody({
     }
 
     setCurrentPage(parsed.page);
-  }, [isPdfWaitingForDoc, knownTotalPages, searchParams, setSearchParams]);
+  }, [
+    chunkIdParam,
+    isPdfWaitingForDoc,
+    knownTotalPages,
+    resolvedChunk,
+    searchParams,
+    setSearchParams,
+  ]);
 
-  const jumpToPage = (nextPage: number, opts?: { sectionId?: string | null; hit?: SearchHit | null }) => {
+  const clearCitation = () => {
+    setActiveHit(null);
+    if (chunkIdParam) {
+      setMissingDismissedFor(chunkIdParam);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("chunkId");
+          return next;
+        },
+        { replace: true },
+      );
+    }
+  };
+
+  const jumpToPage = (
+    nextPage: number,
+    opts?: { sectionId?: string | null; hit?: SearchHit | null },
+  ) => {
     const safe =
       knownTotalPages !== null && !isPdfWaitingForDoc
         ? Math.min(Math.max(1, nextPage), knownTotalPages)
@@ -205,7 +334,19 @@ function ReaderBody({
     setActiveSectionId(opts?.sectionId ?? null);
     setActiveHit(opts?.hit ?? null);
     setScrollNonce((n) => n + 1);
-    setSearchParams({ page: String(safe) }, { replace: true });
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("page", String(safe));
+        if (opts?.hit) {
+          next.set("chunkId", opts.hit.chunkId);
+        } else {
+          next.delete("chunkId");
+        }
+        return next;
+      },
+      { replace: true },
+    );
   };
 
   const handleSelectSection = (section: SectionNode) => {
@@ -214,7 +355,9 @@ function ReaderBody({
 
   const handleSelectHit = (hit: SearchHit) => {
     if (hit.materialId !== materialId) {
-      navigate(`/reader/${hit.materialId}?page=${Math.max(1, hit.pageStart)}`);
+      navigate(
+        `/reader/${hit.materialId}?page=${Math.max(1, hit.pageStart)}&chunkId=${encodeURIComponent(hit.chunkId)}`,
+      );
       return;
     }
     jumpToPage(Math.max(1, hit.pageStart), { sectionId: hit.sectionId || null, hit });
@@ -364,7 +507,8 @@ function ReaderBody({
         reindexing ||
         reindexError ||
         extraWarnings.length > 0 ||
-        activeHit) && (
+        activeCitation ||
+        showMissingCitationBanner) && (
         <div className="space-y-2 border-b border-border bg-background px-4 py-2.5">
           {hasVisionWarning && (
             <VisionSkippedBanner reason={visionBannerReason} />
@@ -438,23 +582,49 @@ function ReaderBody({
               {extraWarnings.join(" · ")}
             </div>
           )}
-          {activeHit && (
+          {activeCitation && (
             <div
               data-testid="active-citation-banner"
-              className="flex items-center justify-between gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs"
+              className="flex items-start justify-between gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs"
             >
-              <span>
-                {t("reader.activeCitation", {
-                  start: activeHit.pageStart,
-                  end: activeHit.pageEnd,
-                  title: activeHit.sectionTitle,
-                })}
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-medium text-foreground">
+                  {t("reader.activeCitation", {
+                    start: activeCitation.pageStart,
+                    end: activeCitation.pageEnd,
+                    title: activeCitation.sectionTitle,
+                  })}
+                </div>
+                {activeCitation.snippet && (
+                  <div className="line-clamp-2 text-muted-foreground">
+                    {activeCitation.snippet}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label={t("common.close")}
+                onClick={clearCitation}
+                className="shrink-0 rounded p-0.5 hover:bg-primary/20"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          )}
+          {showMissingCitationBanner && (
+            <div
+              data-testid="missing-citation-banner"
+              className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-900 dark:text-amber-200"
+            >
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="size-3.5 shrink-0" />
+                {t("reader.citationMissing")}
               </span>
               <button
                 type="button"
                 aria-label={t("common.close")}
-                onClick={() => setActiveHit(null)}
-                className="rounded p-0.5 hover:bg-primary/20"
+                onClick={clearCitation}
+                className="shrink-0 rounded p-0.5 hover:bg-amber-500/20"
               >
                 <X className="size-3.5" />
               </button>
@@ -489,6 +659,7 @@ function ReaderBody({
                 sections={sections}
                 currentPage={currentPage}
                 activeSectionId={activeSectionId}
+                activeCitation={activeCitation}
                 scrollNonce={scrollNonce}
                 onSelectSection={handleSelectSection}
               />
@@ -499,6 +670,7 @@ function ReaderBody({
               materialId={material.id}
               page={currentPage}
               totalPages={totalPages}
+              activeCitation={activeCitation}
               onPageChange={(p) => jumpToPage(p)}
               onDocumentLoaded={(n) => {
                 setPdfLoadFailed(false);
@@ -512,6 +684,7 @@ function ReaderBody({
               materialId={material.id}
               slides={slideImages}
               page={currentPage}
+              activeCitation={activeCitation}
               onPageChange={(p) => jumpToPage(p)}
             />
           ) : (
@@ -522,6 +695,7 @@ function ReaderBody({
               sections={sections}
               currentPage={currentPage}
               activeSectionId={activeSectionId}
+              activeCitation={activeCitation}
               scrollNonce={scrollNonce}
               onSelectSection={handleSelectSection}
             />

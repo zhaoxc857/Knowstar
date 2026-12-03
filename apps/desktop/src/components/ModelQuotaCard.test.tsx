@@ -76,4 +76,40 @@ describe("ModelQuotaCard", () => {
     renderWithProviders(<ModelQuotaCard />);
     expect(await screen.findByRole("link", { name: "配置 DeepSeek 查看余额" })).toBeInTheDocument();
   });
+
+  it("shows non-DeepSeek balance notice when only Anthropic or Gemini provider has a key", async () => {
+    vi.spyOn(api, "providersList").mockResolvedValue([
+      {
+        id: "prov-ant",
+        name: "Anthropic",
+        kind: "anthropic",
+        baseUrl: "https://api.anthropic.com",
+        hasKey: true,
+        models: [],
+      },
+    ]);
+    const balanceSpy = vi.spyOn(api, "providerBalance");
+    vi.spyOn(api, "usageSummary").mockResolvedValue({
+      totalRequests: 3,
+      totalPromptTokens: 1_200,
+      totalCompletionTokens: 800,
+      todayRequests: 3,
+      todayPromptTokens: 1_200,
+      todayCompletionTokens: 800,
+      todayCostCny: 0,
+      totalCostCny: 0,
+      byProvider: [],
+    });
+
+    renderWithProviders(<ModelQuotaCard />);
+
+    const card = await screen.findByTestId("model-quota-card");
+    expect(
+      await screen.findByText("当前服务商不支持余额查询（仅 DeepSeek 支持）"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "配置 DeepSeek 查看余额" })).not.toBeInTheDocument();
+    expect(balanceSpy).not.toHaveBeenCalled();
+    expect(card).toHaveTextContent("2.0K");
+    expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("—");
+  });
 });

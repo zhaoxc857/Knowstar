@@ -262,6 +262,25 @@ def _build_nested_sections(
 # PDF Parser (PyMuPDF + pymupdf4llm + RapidOCR)
 # ---------------------------------------------------------------------------
 
+_PDF_PUA_BULLETS = str.maketrans({
+    "\uf070": "•",
+    "\uf06c": "•",
+    "\uf0a7": "•",
+    "\uf0b7": "•",
+    "\uf0d8": "•",
+    "\uf0fc": "•",
+})
+_PDF_PUA_STRIP_RE = re.compile(r"[\ue000-\uf8ff\x00]")
+
+
+def _clean_pdf_span_text(raw: str) -> str:
+    if not raw:
+        return ""
+    cleaned = raw.translate(_PDF_PUA_BULLETS)
+    cleaned = _PDF_PUA_STRIP_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
 def _extract_pdf_page_markdown(doc: Any, page_idx: int) -> str:
     page = doc[page_idx]
     try:
@@ -277,7 +296,7 @@ def _extract_pdf_page_markdown(doc: Any, page_idx: int) -> str:
                 parts: list[str] = []
                 sizes: list[float] = []
                 for span in line.get("spans", []):
-                    t = str(span.get("text", "")).strip()
+                    t = _clean_pdf_span_text(str(span.get("text", "")))
                     if t:
                         sz = float(span.get("size", 0.0))
                         parts.append(t)

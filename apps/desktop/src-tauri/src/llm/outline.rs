@@ -1,23 +1,25 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::llm::{ChatMessage, ChatRole, openai_compat};
+use crate::llm::gateway::LlmGateway;
+use crate::llm::repair;
+use crate::llm::{ChatMessage, ChatRole, ModelCaps};
 use crate::materials::{ParseStatus, SectionNode, get_material};
-use crate::providers;
+use crate::providers::{self, ProviderConfig};
 use crate::rag::chunker::{ChunkRow, SectionRow};
 use crate::secrets::SecretStore;
 use crate::settings::{self, ModelRole};
 use crate::sidecar::{DocBlock, DocSection, DocTree};
 use crate::state::AppState;
 
-const MAX_DIGEST_CHARS: usize = 12_000;
+const MAX_DIGEST_CHARS: usize = 28_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineEntry {
@@ -49,10 +51,9 @@ fn default_level() -> i32 {
 
 struct ResolvedOutlineModel {
     role: ModelRole,
-    provider_id: String,
+    config: ProviderConfig,
+    model_caps: HashMap<String, ModelCaps>,
     model: String,
-    base_url: String,
-    api_key: String,
     json_mode: bool,
     target_lang: String,
 }
@@ -99,20 +100,20 @@ fn resolve_outline_model(
 
     for role in [ModelRole::Main, ModelRole::Reasoner] {
         if let Some(model_ref) = app_settings.roles.get(&role)
-            && let Ok((base_url, api_key)) =
-                providers::get_provider_credentials(conn, secrets, &model_ref.provider_id)
+            && let Ok(config) =
+                providers::get_provider_config(conn, secrets, &model_ref.provider_id)
         {
-            let json_mode = providers::get_model_caps(conn, &model_ref.provider_id, &model_ref.model)
-                .ok()
-                .flatten()
+            let model_caps =
+                providers::load_model_caps_map(conn, &model_ref.provider_id).unwrap_or_default();
+            let json_mode = model_caps
+                .get(&model_ref.model)
                 .map(|c| c.json)
                 .unwrap_or(false);
             return Ok(ResolvedOutlineModel {
                 role,
-                provider_id: model_ref.provider_id.clone(),
+                config,
+                model_caps,
                 model: model_ref.model.clone(),
-                base_url,
-                api_key,
                 json_mode,
                 target_lang,
             });
@@ -120,6 +121,42 @@ fn resolve_outline_model(
     }
 
     Err(AppError::role_not_configured(ModelRole::Main.as_str()))
+}
+
+fn clean_pua_and_control(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\u{F070}' | '\u{F06C}' | '\u{F0A7}' | '\u{F0B7}' | '\u{F0D8}' | '\u{F0FC}' => '•',
+            '\u{E000}'..='\u{F8FF}' => ' ',
+            '\0' => ' ',
+            c if c.is_control() && c != '\n' && c != '\t' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+fn is_low_signal_outline_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    // Pure page number or punctuation/symbol fragment
+    if t.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()) {
+        return true;
+    }
+    // Single-character broken PDF formula fragments (e.g. "N", "k", "W", "=")
+    let non_ws: usize = t.chars().filter(|c| !c.is_whitespace()).count();
+    if non_ws <= 2 && t.chars().all(|c| c.is_ascii() || matches!(c, '−' | '×' | '·' | '•')) {
+        return true;
+    }
+    false
+}
+
+fn normalize_footer_key(line: &str) -> String {
+    line.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -133,62 +170,127 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn build_page_digest(page_texts: &[(i32, String)], total_pages: i32) -> String {
-    if page_texts.is_empty() {
+fn build_page_digest_ranged(page_entries: &[(i32, i32, String)], total_pages: i32) -> String {
+    if page_entries.is_empty() {
         return String::new();
     }
-    let per_page_budget = (MAX_DIGEST_CHARS / page_texts.len().max(1)).clamp(80, 280);
+
+    // 1. Detect repeated slide headers/footers appearing on >=25% of pages (at least 3 pages).
+    let mut line_page_freq: HashMap<String, usize> = HashMap::new();
+    let cleaned_pages: Vec<(i32, i32, Vec<String>)> = page_entries
+        .iter()
+        .map(|(ps, pe, text)| {
+            let cleaned = clean_pua_and_control(text);
+            let mut seen_in_page = std::collections::HashSet::new();
+            let lines: Vec<String> = cleaned
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            for l in &lines {
+                let key = normalize_footer_key(l);
+                if key.chars().count() >= 6 && seen_in_page.insert(key.clone()) {
+                    *line_page_freq.entry(key).or_insert(0) += 1;
+                }
+            }
+            (*ps, *pe, lines)
+        })
+        .collect();
+
+    let repeat_threshold = (cleaned_pages.len() / 4).max(3);
+    let repeated_boilerplate: std::collections::HashSet<String> = line_page_freq
+        .into_iter()
+        .filter(|(k, cnt)| {
+            *cnt >= repeat_threshold
+                && (k.contains("copyright")
+                    || k.contains("all rights reserved")
+                    || k.contains('©')
+                    || k.contains("http")
+                    || k.chars().count() <= 80)
+        })
+        .map(|(k, _)| k)
+        .collect();
+
+    // 2. Allocate per-entry char budget across ALL pages so tail pages are NEVER dropped.
+    let entry_count = cleaned_pages.len().max(1);
+    let base_budget = (MAX_DIGEST_CHARS / entry_count).clamp(60, 420);
+
     let mut out = String::new();
-    for (page, text) in page_texts {
-        let snippet = truncate_chars(text, per_page_budget);
+    let mut total_chars = 0usize;
+    let hard_cap = MAX_DIGEST_CHARS + 2_000;
+
+    for (idx, (ps, pe, lines)) in cleaned_pages.iter().enumerate() {
+        let mut heading_lines: Vec<String> = Vec::new();
+        let mut body_lines: Vec<String> = Vec::new();
+        for line in lines {
+            let key = normalize_footer_key(line);
+            if repeated_boilerplate.contains(&key) {
+                continue;
+            }
+            if is_low_signal_outline_line(line) {
+                continue;
+            }
+            if line.starts_with('#') {
+                let h = line.trim_start_matches('#').trim();
+                if !h.is_empty() && !is_low_signal_outline_line(h) {
+                    heading_lines.push(h.to_string());
+                }
+            } else {
+                body_lines.push(line.clone());
+            }
+        }
+
+        let mut combined_parts: Vec<String> = Vec::new();
+        if !heading_lines.is_empty() {
+            combined_parts.push(heading_lines.join(" | "));
+        }
+        if !body_lines.is_empty() {
+            combined_parts.push(body_lines.join(" "));
+        }
+        let combined = combined_parts.join(" — ");
+
+        let remaining_entries = (entry_count - idx).max(1);
+        let remaining_chars = hard_cap.saturating_sub(total_chars);
+        let entry_budget = base_budget.min((remaining_chars / remaining_entries).max(40));
+
+        let snippet = truncate_chars(&combined, entry_budget);
         if snippet.is_empty() {
             continue;
         }
-        let line = format!("[p.{page}/{total_pages}] {snippet}\n");
-        if out.len() + line.len() > MAX_DIGEST_CHARS + 512 {
-            break;
+        let page_tag = if pe > ps {
+            format!("[p.{ps}-{pe}/{total_pages}]")
+        } else {
+            format!("[p.{ps}/{total_pages}]")
+        };
+        let line = format!("{page_tag} {snippet}\n");
+        let line_chars = line.chars().count();
+        if total_chars + line_chars > hard_cap + 256 {
+            // Keep at least a compact heading line for remaining pages rather than breaking early.
+            let mini = truncate_chars(&combined, 40);
+            let mini_line = format!("{page_tag} {mini}\n");
+            total_chars += mini_line.chars().count();
+            out.push_str(&mini_line);
+        } else {
+            total_chars += line_chars;
+            out.push_str(&line);
         }
-        out.push_str(&line);
     }
     out
 }
 
-fn strip_code_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map(|idx| &rest[idx + 1..])
-            .unwrap_or(rest);
-        if let Some(end) = after_lang.rfind("```") {
-            return after_lang[..end].trim();
-        }
-        return after_lang.trim();
-    }
-    trimmed
-}
-
-fn extract_json_slice(raw: &str) -> &str {
-    let cleaned = strip_code_fences(raw);
-    if cleaned.starts_with('{') || cleaned.starts_with('[') {
-        return cleaned;
-    }
-    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}'))
-        && start < end
-    {
-        return &cleaned[start..=end];
-    }
-    if let (Some(start), Some(end)) = (cleaned.find('['), cleaned.rfind(']'))
-        && start < end
-    {
-        return &cleaned[start..=end];
-    }
-    cleaned
+#[cfg(test)]
+fn build_page_digest(page_texts: &[(i32, String)], total_pages: i32) -> String {
+    let ranged: Vec<(i32, i32, String)> = page_texts
+        .iter()
+        .map(|(p, t)| (*p, *p, t.clone()))
+        .collect();
+    build_page_digest_ranged(&ranged, total_pages)
 }
 
 pub(crate) fn parse_outline_json(raw: &str, total_pages: i32) -> AppResult<Vec<OutlineEntry>> {
     let total = total_pages.max(1);
-    let json_slice = extract_json_slice(raw);
+    let json_slice = repair::extract_json_str(raw);
 
     let items: Vec<WireOutlineItem> =
         if let Ok(env) = serde_json::from_str::<WireOutlineEnvelope>(json_slice) {
@@ -230,48 +332,65 @@ pub(crate) fn parse_outline_json(raw: &str, total_pages: i32) -> AppResult<Vec<O
     if cleaned[0].level > 1 {
         cleaned[0].level = 1;
     }
+    // Expand parent `page_end` so every parent covers all of its nested children cleanly.
+    let mut i = 0usize;
+    while i < cleaned.len() {
+        let parent_level = cleaned[i].level;
+        let mut max_end = cleaned[i].page_end;
+        let mut j = i + 1;
+        while j < cleaned.len() && cleaned[j].level > parent_level {
+            max_end = max_end.max(cleaned[j].page_end);
+            j += 1;
+        }
+        cleaned[i].page_end = max_end.min(total);
+        i += 1;
+    }
     Ok(cleaned)
 }
 
-async fn synthesize_outline_from_pages(
-    http: &Client,
+async fn synthesize_outline_from_ranged_pages(
+    llm: &LlmGateway,
     db: &Mutex<Connection>,
     secrets: &dyn SecretStore,
     doc_title: &str,
     total_pages: i32,
-    page_texts: &[(i32, String)],
+    page_entries: &[(i32, i32, String)],
 ) -> AppResult<Vec<OutlineEntry>> {
     let target = {
         let conn = db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         resolve_outline_model(&conn, secrets)?
     };
 
-    let digest = build_page_digest(page_texts, total_pages);
+    let digest = build_page_digest_ranged(page_entries, total_pages);
     if digest.trim().is_empty() {
         return Err(AppError::invalid_input("Material has no indexed text for outline generation"));
     }
 
     let is_zh = target.target_lang.to_ascii_lowercase().starts_with("zh");
     let system_prompt = if is_zh {
-        "你是专业的高校课程学习资料结构分析助手。请根据给定的逐页内容摘要，提炼一份清晰、精炼、按知识结构分层的核心学习大纲。\
+        "你是专业的高校课程教材与课件知识结构分析专家。请根据给定的全文逐页摘要，提炼一份覆盖全篇、层次分明、语义精准的核心学习大纲。\
 要求：\
-1. 只提炼关键知识点、章节主题、核心定理、重要方法与典型应用，绝不使用“Page 2”“第3页”等无意义标题，也不要把冗长例题计算或过渡页单独列为标题。\
-2. 使用层级结构：level=1 表示主要章节/核心主题（通常 3~8 个），level=2 表示其下的核心概念、定理或方法，必要时可用 level=3。\
-3. 每一条必须给出准确的 pageStart 和 pageEnd（1 到总页数之间的整数，且 pageStart <= pageEnd），按页码升序排列。\
-4. 标题简洁清晰（建议 4~24 字），专业术语可保留英文（如 Monte Carlo）。\
-5. 严格只输出合法 JSON 对象，格式：{\"outline\":[{\"title\":\"...\",\"level\":1,\"pageStart\":1,\"pageEnd\":4}]}，不要输出任何额外说明。"
+1. **必须覆盖全篇（从第 1 页直至最后一页）**：仔细通读所有页码摘要，绝不能只总结前半部分而遗漏中后半部分章节；最后一个一级主题的 pageEnd 应合理覆盖到文末内容。\
+2. **以正文内容为准**：若文档元数据标题与正文主题明显不符（如旧模板残留标题），完全以正文实际讲授的学科内容为准，切勿被元数据标题误导。\
+3. **聚合知识点而非机械按页切分**：把连续多页讲解同一算法/定理的内容（如“算法原理（1）~（8）”）合并为清晰的知识主题；绝不使用“Page 2”“第3页”“例题1”等无意义标题，也不要把纯过渡页或版权页列为标题。\
+4. **清晰的树状层级**：level=1 表示主要知识模块/核心章节（建议 4~10 个，按页码顺序完整划分全篇），level=2 表示其下的核心概念、定理、推导方法或典型应用（每章 1~5 个），仅在结构极复杂时使用 level=3。\
+5. **精确页码区间**：每一条必须给出准确的 pageStart 和 pageEnd（1 <= pageStart <= pageEnd <= 总页数），父节点区间应包含其所有子节点，整体按 pageStart 升序排列。\
+6. 标题精炼准确（建议 4~22 字），关键术语可保留规范缩写（如 DFT、DIT-FFT、DIF-FFT、IFFT、Monte Carlo）。\
+7. 严格只输出合法 JSON 对象，格式：{\"outline\":[{\"title\":\"...\",\"level\":1,\"pageStart\":1,\"pageEnd\":8}]}，不要输出任何额外说明或代码围栏。"
     } else {
-        "You are an expert study-material structure analyst. Given page-by-page excerpts of slides or a textbook, distill a concise, hierarchical key-content study outline.\
+        "You are an expert academic study-material structure analyst. Given page-by-page excerpts covering an entire slide deck or textbook, distill a comprehensive, hierarchical, semantically accurate study outline.\
 Rules:\
-1. Focus on key topics, theorems, concepts, and methods—never use generic labels like 'Page 2' or list boilerplate/transition slides.\
-2. Use clean hierarchy: level=1 for major themes/chapters (typically 3-8 items), level=2 for core concepts/theorems/methods, and level=3 only if needed.\
-3. Every entry must include accurate integer pageStart and pageEnd (1 <= pageStart <= pageEnd <= totalPages), ordered by ascending pageStart.\
-4. Keep titles concise and clear.\
-5. Return strictly valid JSON only: {\"outline\":[{\"title\":\"...\",\"level\":1,\"pageStart\":1,\"pageEnd\":4}]} with no extra prose."
+1. **Full-document coverage (page 1 through totalPages)**: Cover every major section all the way to the end of the material—never stop halfway or omit trailing chapters.\
+2. **Ground strictly in page content**: Ignore stale PDF metadata titles if they conflict with the actual content of the slides/pages.\
+3. **Group by concept, not slide number**: Merge consecutive multi-slide derivations (e.g. 'Algorithm (1)..(8)') into coherent conceptual topics; never output generic labels like 'Page 2' or boilerplate/transition slides.\
+4. **Clean hierarchy**: level=1 for major modules/chapters (typically 4–10 spanning the entire document), level=2 for core concepts/theorems/methods/applications (1–5 per chapter), level=3 only when genuinely needed.\
+5. **Accurate page ranges**: Every entry must have integer pageStart and pageEnd (1 <= pageStart <= pageEnd <= totalPages), parent ranges enclosing child ranges, sorted ascending by pageStart.\
+6. Keep titles concise and precise.\
+7. Return strictly valid JSON only: {\"outline\":[{\"title\":\"...\",\"level\":1,\"pageStart\":1,\"pageEnd\":8}]} with no extra prose or fences."
     };
 
     let user_prompt = format!(
-        "Document title: {doc_title}\nTotal pages: {total_pages}\n\nPage excerpts:\n{digest}"
+        "Document metadata title (may be filename or stale template title; trust page excerpts first): {doc_title}\nTotal pages: {total_pages}\n\nFull-document page excerpts:\n{digest}"
     );
 
     let messages = vec![
@@ -285,30 +404,32 @@ Rules:\
         },
     ];
 
-    let (raw, usage) = openai_compat::complete_text(
-        http,
-        &target.base_url,
-        &target.api_key,
+    let provider = llm.provider_for(&target.config, target.model_caps.clone());
+    let cancel = CancellationToken::new();
+    let (entries, usage) = repair::complete_json_with_repair(
+        provider.as_ref(),
         &target.model,
         &messages,
         target.json_mode,
+        &cancel,
+        |json_str| parse_outline_json(json_str, total_pages).map_err(|e| e.message),
     )
     .await?;
 
-    if let Some(ref u) = usage
+    if (usage.prompt_tokens > 0 || usage.completion_tokens > 0)
         && let Ok(conn) = db.lock()
         && let Err(err) = providers::record_usage(
             &conn,
-            &target.provider_id,
+            &target.config.id,
             &target.model,
             target.role,
-            u,
+            &usage,
         )
     {
         log::warn!("Failed to record outline LLM usage: {err}");
     }
 
-    parse_outline_json(&raw, total_pages)
+    Ok(entries)
 }
 
 fn collect_all_blocks_by_page(sections: &[DocSection], by_page: &mut BTreeMap<i32, Vec<DocBlock>>) {
@@ -404,7 +525,7 @@ pub(crate) fn apply_outline_to_doctree(doctree: &mut DocTree, entries: &[Outline
 
 /// Best-effort LLM outline refinement during import. Returns true if the doctree outline was updated.
 pub async fn try_enrich_doctree_outline(
-    http: &Client,
+    llm: &LlmGateway,
     db: &Mutex<Connection>,
     secrets: &dyn SecretStore,
     doctree: &mut DocTree,
@@ -416,30 +537,30 @@ pub async fn try_enrich_doctree_outline(
     let mut by_page: BTreeMap<i32, Vec<DocBlock>> = BTreeMap::new();
     collect_all_blocks_by_page(&doctree.sections, &mut by_page);
 
-    let page_texts: Vec<(i32, String)> = by_page
+    let page_entries: Vec<(i32, i32, String)> = by_page
         .into_iter()
         .map(|(pg, blks)| {
             let joined = blks
                 .into_iter()
                 .filter_map(|b| b.text)
                 .collect::<Vec<_>>()
-                .join(" ");
-            (pg, joined)
+                .join("\n");
+            (pg, pg, joined)
         })
-        .filter(|(_, txt)| !txt.trim().is_empty())
+        .filter(|(_, _, txt)| !txt.trim().is_empty())
         .collect();
 
-    if page_texts.is_empty() {
+    if page_entries.is_empty() {
         return false;
     }
 
-    match synthesize_outline_from_pages(
-        http,
+    match synthesize_outline_from_ranged_pages(
+        llm,
         db,
         secrets,
         &doctree.title,
         doctree.page_count.max(1),
-        &page_texts,
+        &page_entries,
     )
     .await
     {
@@ -494,26 +615,28 @@ pub async fn regenerate_material_outline(
         }
 
         let mut stmt = conn.prepare(
-            "SELECT page_start, text FROM chunk WHERE material_id = ?1 ORDER BY page_start ASC, ord ASC",
+            "SELECT page_start, page_end, text FROM chunk WHERE material_id = ?1 ORDER BY page_start ASC, ord ASC",
         )?;
         let rows = stmt.query_map([&material_id], |r| {
-            Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<_, i32>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?))
         })?;
-        let mut by_page: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+        let mut by_span: BTreeMap<(i32, i32), Vec<String>> = BTreeMap::new();
         for row in rows {
-            let (pg, text) = row?;
-            by_page.entry(pg.max(1)).or_default().push(text);
+            let (ps, pe, text) = row?;
+            let start = ps.max(1);
+            let end = pe.max(start);
+            by_span.entry((start, end)).or_default().push(text);
         }
-        let page_texts: Vec<(i32, String)> = by_page
+        let page_entries: Vec<(i32, i32, String)> = by_span
             .into_iter()
-            .map(|(pg, parts)| (pg, parts.join(" ")))
+            .map(|((ps, pe), parts)| (ps, pe, parts.join("\n")))
             .collect();
-        (mat, page_texts)
+        (mat, page_entries)
     };
 
     let total_pages = mat.page_count.max(1);
-    let entries = synthesize_outline_from_pages(
-        &state.http,
+    let entries = synthesize_outline_from_ranged_pages(
+        &state.llm,
         &state.db,
         state.secrets.as_ref(),
         &mat.title,
@@ -773,13 +896,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
         let secrets = Arc::new(MemoryStore::new());
+        let http = reqwest::Client::new();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets,
-            http: Client::new(),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
             streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
             sidecar: Arc::new(SidecarManager::new(None)),
             data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
             app_version: "0.1.0".to_string(),
         });
 
@@ -877,5 +1004,143 @@ mod tests {
         assert_eq!(usage.total_requests, 1);
         assert_eq!(usage.total_prompt_tokens, 250);
         assert_eq!(usage.total_completion_tokens, 90);
+    }
+
+    #[tokio::test]
+    async fn regenerate_material_outline_routes_to_gemini_and_repairs_json() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{Request, Respond};
+
+        struct RepairResponder(Arc<AtomicUsize>);
+        impl Respond for RepairResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let text = if n == 0 {
+                    "{broken json"
+                } else {
+                    "{\"outline\":[{\"title\":\"1. Intro\",\"level\":1,\"pageStart\":1,\"pageEnd\":2}]}"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "candidates": [{"content": {"parts": [{"text": text}]}}],
+                    "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 15}
+                }))
+            }
+        }
+
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+            .respond_with(RepairResponder(Arc::clone(&calls)))
+            .mount(&server)
+            .await;
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let secrets = Arc::new(MemoryStore::new());
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets,
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let mat_id = "mat-gemini-outline".to_string();
+        {
+            let conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "Gemini".to_string(),
+                    kind: ProviderKind::Gemini,
+                    base_url: server.uri(),
+                    api_key: Some("AIza-outline".to_string()),
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "gemini-2.5-flash".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    ui_lang: "en-US".to_string(),
+                    roles,
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+
+            let course = course_create(&conn, "CS", None).unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, warnings_json, created_at, updated_at)
+                 VALUES (?1, ?2, 'pdf', 'Ch1', '/tmp/ch1.pdf', 'sha-g1', 2, 'ready', '[]', ?3, ?3)",
+                params![&mat_id, &course.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+                 VALUES ('old-gs1', ?1, NULL, 0, 1, 'Page 1', 1, 2)",
+                [&mat_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+                 VALUES ('gc1', 'old-gs1', ?1, 0, 'Introduction to algorithms', 1, 2, 10)",
+                [&mat_id],
+            )
+            .unwrap();
+        }
+
+        let sections = regenerate_material_outline(&state, mat_id).await.unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "1. Intro");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let conn = state.db.lock().unwrap();
+        let usage = get_usage_summary(&conn, Some(0)).unwrap();
+        assert_eq!(usage.total_prompt_tokens, 60);
+        assert_eq!(usage.total_completion_tokens, 30);
+    }
+
+    #[test]
+    fn build_page_digest_covers_all_70_chinese_pages_and_strips_repeated_footers() {
+        let pages: Vec<(i32, String)> = (1..=70)
+            .map(|p| {
+                (
+                    p,
+                    format!(
+                        "## 第{p}页 核心主题：离散时间信号与快速傅里叶变换算法推导说明\n\u{F070} 详细阐述第{p}页的数学推导与工程意义。\n© 2004, CCID Consulting(HK8235) All Rights Reserved\n{p}"
+                    ),
+                )
+            })
+            .collect();
+        let digest = build_page_digest(&pages, 70);
+        assert!(digest.contains("[p.1/70]"), "digest should contain page 1");
+        assert!(digest.contains("[p.42/70]"), "digest should contain page 42");
+        assert!(digest.contains("[p.70/70]"), "digest must NOT truncate tail page 70");
+        assert!(
+            !digest.contains("CCID Consulting"),
+            "repeated slide footer should be stripped"
+        );
+        assert!(
+            !digest.contains('\u{F070}'),
+            "PUA Wingdings glyph should be normalized"
+        );
     }
 }
