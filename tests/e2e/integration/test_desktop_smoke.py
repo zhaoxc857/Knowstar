@@ -265,3 +265,197 @@ def test_t4_m6_02_live_desktop_models_and_export_binaries_verified(
     assert res.export_check_tools.get("typstAvailable") is True
     assert res.export_check_tools.get("pandocPath")
     assert res.export_check_tools.get("typstPath")
+
+
+# ---------------------------------------------------------------------------
+# Regression Tests: Windows PID Recycling & CreationMs Process Tracking
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.m6
+@pytest.mark.desktop_smoke
+@pytest.mark.tier2
+def test_desktop_smoke_process_tracking_ignores_stale_ppid_and_recycled_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root_pid = 63764
+    root_ms = 2_000_000
+
+    pre_spawn_table = [
+        {
+            "ProcessId": 31792,
+            "ParentProcessId": root_pid,
+            "Name": "Antigravity.exe",
+            "CommandLine": "Antigravity.exe",
+            "CreationMs": 1_500_000,
+        },
+        {
+            "ProcessId": 64260,
+            "ParentProcessId": 31792,
+            "Name": "wpscloudsvr.exe",
+            "CommandLine": "wpscloudsvr.exe",
+            "CreationMs": 1_600_000,
+        },
+        {
+            "ProcessId": 99001,
+            "ParentProcessId": 4,
+            "Name": "python.exe",
+            "CommandLine": "python -m ks_sidecar --preexisting",
+            "CreationMs": 1_700_000,
+        },
+    ]
+    preexisting_procs = desktop_smoke._snapshot_preexisting_procs(pre_spawn_table)
+
+    # Simulate spawned root_pid reusing stale ParentProcessId=63764 and spawning a genuine child tree
+    live_table = pre_spawn_table + [
+        {
+            "ProcessId": root_pid,
+            "ParentProcessId": 1000,
+            "Name": "uv.exe",
+            "CommandLine": "uv run python -m ks_sidecar",
+            "CreationMs": root_ms,
+        },
+        {
+            "ProcessId": 77001,
+            "ParentProcessId": root_pid,
+            "Name": "python.exe",
+            "CommandLine": "python -m ks_sidecar",
+            "CreationMs": root_ms + 50,
+        },
+        {
+            "ProcessId": 77002,
+            "ParentProcessId": 77001,
+            "Name": "conhost.exe",
+            "CommandLine": "conhost.exe",
+            "CreationMs": root_ms + 80,
+        },
+    ]
+
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: live_table)
+    tracked = desktop_smoke._collect_descendant_pids(
+        root_pid,
+        preexisting_procs=preexisting_procs,
+        min_creation_ms=root_ms - 5,
+    )
+
+    assert tracked == {
+        (root_pid, root_ms),
+        (77001, root_ms + 50),
+        (77002, root_ms + 80),
+    }
+    assert (31792, 1_500_000) not in tracked
+    assert (64260, 1_600_000) not in tracked
+
+    # Also verify CreationMs ordering alone blocks a pre-existing stale-PPID process even without preexisting_procs
+    tracked_no_snap = desktop_smoke._collect_descendant_pids(root_pid)
+    assert tracked_no_snap == tracked
+
+    # Post-teardown Case A: root + children exited cleanly, and Windows recycled child PID 77001
+    # to an unrelated process with a newer CreationMs -> must NOT be flagged as an orphan.
+    post_teardown_recycled = pre_spawn_table + [
+        {
+            "ProcessId": 77001,
+            "ParentProcessId": 1000,
+            "Name": "notepad.exe",
+            "CommandLine": "notepad.exe",
+            "CreationMs": root_ms + 5000,
+        }
+    ]
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: post_teardown_recycled)
+    assert (
+        desktop_smoke._find_orphan_processes(
+            tracked,
+            include_knowstar=False,
+            preexisting_procs=preexisting_procs,
+            run_start_ms=root_ms,
+        )
+        == []
+    )
+
+    # Post-teardown Case B: genuine child (77001, root_ms + 50) survived teardown -> MUST be flagged.
+    post_teardown_leaked_child = pre_spawn_table + [
+        {
+            "ProcessId": 77001,
+            "ParentProcessId": root_pid,
+            "Name": "python.exe",
+            "CommandLine": "python -m ks_sidecar",
+            "CreationMs": root_ms + 50,
+        }
+    ]
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: post_teardown_leaked_child)
+    orphans_b = desktop_smoke._find_orphan_processes(
+        tracked,
+        include_knowstar=False,
+        preexisting_procs=preexisting_procs,
+        run_start_ms=root_ms,
+    )
+    assert [int(p["ProcessId"]) for p in orphans_b] == [77001]
+
+    # Post-teardown Case C: reparented sidecar spawned during this run whose parent exited and had PID recycled
+    post_teardown_reparented = pre_spawn_table + [
+        {
+            "ProcessId": 88001,
+            "ParentProcessId": 77001,
+            "Name": "ks-sidecar.exe",
+            "CommandLine": "ks-sidecar.exe",
+            "CreationMs": root_ms + 120,
+        },
+        {
+            "ProcessId": 77001,
+            "ParentProcessId": 1000,
+            "Name": "notepad.exe",
+            "CommandLine": "notepad.exe",
+            "CreationMs": root_ms + 5000,
+        },
+    ]
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: post_teardown_reparented)
+    orphans_c = desktop_smoke._find_orphan_processes(
+        tracked,
+        include_knowstar=False,
+        preexisting_procs=preexisting_procs,
+        run_start_ms=root_ms,
+    )
+    assert [int(p["ProcessId"]) for p in orphans_c] == [88001]
+
+
+@pytest.mark.m6
+@pytest.mark.desktop_smoke
+@pytest.mark.tier2
+def test_desktop_smoke_process_tracking_handles_recycled_child_pid_and_missing_creation_ms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root_pid = 51000
+    root_ms = 3_000_000
+    pre_spawn_table = [
+        {
+            "ProcessId": 52000,
+            "ParentProcessId": 1000,
+            "Name": "old_unrelated.exe",
+            "CreationMs": 2_500_000,
+        }
+    ]
+    preexisting_procs = desktop_smoke._snapshot_preexisting_procs(pre_spawn_table)
+
+    # Genuine child gets PID 52000 after old_unrelated.exe exited, so same PID but newer CreationMs
+    live_table = [
+        {"ProcessId": root_pid, "ParentProcessId": 1000, "Name": "knowstar.exe", "CreationMs": root_ms},
+        {"ProcessId": 52000, "ParentProcessId": root_pid, "Name": "ks-sidecar.exe", "CreationMs": root_ms + 40},
+    ]
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: live_table)
+    tracked = desktop_smoke._collect_descendant_pids(
+        root_pid,
+        preexisting_procs=preexisting_procs,
+        min_creation_ms=root_ms - 5,
+    )
+    assert tracked == {(root_pid, root_ms), (52000, root_ms + 40)}
+
+    # Synthetic data lacking CreationMs remains backward-compatible
+    no_ts_table = [
+        {"ProcessId": 10, "ParentProcessId": 1, "Name": "knowstar.exe"},
+        {"ProcessId": 20, "ParentProcessId": 10, "Name": "ks-sidecar.exe"},
+    ]
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: no_ts_table)
+    tracked_no_ts = desktop_smoke._collect_descendant_pids(10)
+    assert tracked_no_ts == {(10, None), (20, None)}
+    orphans_no_ts = desktop_smoke._find_orphan_processes(tracked_no_ts, include_knowstar=True)
+    assert [int(p["ProcessId"]) for p in orphans_no_ts] == [10, 20]

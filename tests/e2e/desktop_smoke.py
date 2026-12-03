@@ -32,7 +32,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 import urllib.error
 import urllib.request
 
@@ -256,12 +256,16 @@ def _get_webview2_version() -> str:
     raise SmokeError("Microsoft Edge WebView2 Runtime was not detected in Windows registry.")
 
 
+ProcessKey = Tuple[int, Optional[int]]
+
+
 def list_all_processes() -> List[Dict[str, Any]]:
-    """Return all active Windows processes with ProcessId, ParentProcessId, Name, CommandLine."""
+    """Return all active Windows processes with ProcessId, ParentProcessId, Name, CommandLine, CreationMs."""
     if sys.platform != "win32":
         return []
     ps_script = (
-        "$procs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine; "
+        "$procs = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine, "
+        "@{Name='CreationMs';Expression={if ($null -ne $_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { $null }}}; "
         "if ($null -eq $procs) { '[]' } else { @($procs) | ConvertTo-Json -Compress }"
     )
     proc = subprocess.run(
@@ -281,6 +285,44 @@ def list_all_processes() -> List[Dict[str, Any]]:
     return list(parsed)
 
 
+def _proc_creation_ms(proc: Dict[str, Any]) -> Optional[int]:
+    val = proc.get("CreationMs")
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _proc_key(proc: Dict[str, Any]) -> Optional[ProcessKey]:
+    pid = proc.get("ProcessId")
+    if pid is None:
+        return None
+    return (int(pid), _proc_creation_ms(proc))
+
+
+def _normalize_proc_keys(
+    procs: Optional[Collection[ProcessKey] | Dict[int, Optional[int]]],
+) -> Set[ProcessKey]:
+    if not procs:
+        return set()
+    if isinstance(procs, dict):
+        return {(int(pid), None if ms is None else int(ms)) for pid, ms in procs.items()}
+    return {(int(pid), None if ms is None else int(ms)) for pid, ms in procs}
+
+
+def _snapshot_preexisting_procs(all_procs: Optional[List[Dict[str, Any]]] = None) -> Set[ProcessKey]:
+    """Capture active (ProcessId, CreationMs) pairs prior to spawning a process under test."""
+    procs = list_all_processes() if all_procs is None else all_procs
+    snap: Set[ProcessKey] = set()
+    for p in procs:
+        key = _proc_key(p)
+        if key is not None:
+            snap.add(key)
+    return snap
+
+
 def _is_knowstar_related(proc: Dict[str, Any]) -> bool:
     name = str(proc.get("Name", "")).lower()
     cmdline = str(proc.get("CommandLine") or "")
@@ -296,46 +338,144 @@ def list_knowstar_related_processes() -> List[Dict[str, Any]]:
     return [p for p in list_all_processes() if _is_knowstar_related(p)]
 
 
-def _collect_descendant_pids(root_pid: int) -> set[int]:
-    """Return root_pid plus all currently alive descendant PIDs."""
-    all_procs = list_all_processes()
-    children_by_ppid: Dict[int, List[int]] = {}
-    for p in all_procs:
+def _collect_descendant_pids(
+    root_pid: int,
+    *,
+    preexisting_procs: Optional[Collection[ProcessKey] | Dict[int, Optional[int]]] = None,
+    root_creation_ms: Optional[int] = None,
+    min_creation_ms: Optional[int] = None,
+    all_procs: Optional[List[Dict[str, Any]]] = None,
+) -> Set[ProcessKey]:
+    """Return (pid, creation_ms) for root_pid and all descendant processes created after root_pid."""
+    procs = list_all_processes() if all_procs is None else all_procs
+    preexisting_set = _normalize_proc_keys(preexisting_procs)
+    preexisting_pids = {pid for pid, _ in preexisting_set}
+
+    proc_by_pid: Dict[int, Dict[str, Any]] = {}
+    children_by_ppid: Dict[int, List[Dict[str, Any]]] = {}
+    for p in procs:
         pid = p.get("ProcessId")
+        if pid is None:
+            continue
+        pid_i = int(pid)
+        proc_by_pid[pid_i] = p
         ppid = p.get("ParentProcessId")
-        if pid is not None and ppid is not None:
-            children_by_ppid.setdefault(int(ppid), []).append(int(pid))
-    seen: set[int] = {root_pid}
-    stack = [root_pid]
+        if ppid is not None:
+            children_by_ppid.setdefault(int(ppid), []).append(p)
+
+    root_proc = proc_by_pid.get(root_pid)
+    resolved_root_ms = _proc_creation_ms(root_proc) if root_proc is not None else None
+    if resolved_root_ms is None:
+        resolved_root_ms = root_creation_ms
+    floor_ms = resolved_root_ms if resolved_root_ms is not None else min_creation_ms
+
+    root_key: ProcessKey = (root_pid, resolved_root_ms)
+    if root_proc is not None and (
+        root_key in preexisting_set or (resolved_root_ms is None and root_pid in preexisting_pids)
+    ):
+        return set()
+
+    seen: Set[ProcessKey] = {root_key}
+    stack: List[ProcessKey] = [(root_pid, floor_ms)]
     while stack:
-        cur = stack.pop()
-        for child in children_by_ppid.get(cur, []):
-            if child not in seen:
-                seen.add(child)
-                stack.append(child)
+        cur_pid, cur_ms = stack.pop()
+        for child in children_by_ppid.get(cur_pid, []):
+            child_pid_raw = child.get("ProcessId")
+            if child_pid_raw is None:
+                continue
+            child_pid = int(child_pid_raw)
+            child_ms = _proc_creation_ms(child)
+            child_key: ProcessKey = (child_pid, child_ms)
+
+            if child_key in preexisting_set:
+                continue
+            if child_ms is None and child_pid in preexisting_pids:
+                continue
+            if child_ms is not None:
+                if cur_ms is not None and child_ms < cur_ms:
+                    continue
+                if floor_ms is not None and child_ms < floor_ms:
+                    continue
+
+            if child_key not in seen:
+                seen.add(child_key)
+                next_ms = child_ms if child_ms is not None else cur_ms
+                stack.append((child_pid, next_ms))
     return seen
 
 
-def _find_orphan_processes(tracked_pids: set[int], include_knowstar: bool = True) -> List[Dict[str, Any]]:
-    """Find any tracked PID still alive, any reparented orphan sidecar, or any knowstar.exe."""
-    all_procs = list_all_processes()
-    alive_pids = {int(p["ProcessId"]) for p in all_procs if p.get("ProcessId") is not None}
+def _find_orphan_processes(
+    tracked_procs: Collection[ProcessKey | int],
+    include_knowstar: bool = True,
+    *,
+    preexisting_procs: Optional[Collection[ProcessKey] | Dict[int, Optional[int]]] = None,
+    run_start_ms: Optional[int] = None,
+    all_procs: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Find tracked processes still alive, newly spawned reparented sidecars, or knowstar.exe."""
+    procs = list_all_processes() if all_procs is None else all_procs
+    preexisting_set = _normalize_proc_keys(preexisting_procs)
+    preexisting_pids = {pid for pid, _ in preexisting_set}
+
+    alive_ms_by_pid: Dict[int, Optional[int]] = {}
+    for p in procs:
+        if p.get("ProcessId") is not None:
+            alive_ms_by_pid[int(p["ProcessId"])] = _proc_creation_ms(p)
+
+    tracked_keys: Set[ProcessKey] = set()
+    tracked_pids_no_ts: Set[int] = set()
+    tracked_min_ms_by_pid: Dict[int, int] = {}
+    for item in tracked_procs:
+        if isinstance(item, int):
+            tracked_pids_no_ts.add(item)
+            continue
+        t_pid = int(item[0])
+        t_ms = None if item[1] is None else int(item[1])
+        tracked_keys.add((t_pid, t_ms))
+        if t_ms is None:
+            tracked_pids_no_ts.add(t_pid)
+        elif t_pid not in tracked_min_ms_by_pid or t_ms < tracked_min_ms_by_pid[t_pid]:
+            tracked_min_ms_by_pid[t_pid] = t_ms
+
     orphans: List[Dict[str, Any]] = []
-    for p in all_procs:
+    for p in procs:
         pid = p.get("ProcessId")
         ppid = p.get("ParentProcessId")
         if pid is None:
             continue
         pid_i = int(pid)
         ppid_i = int(ppid) if ppid is not None else -1
+        creation_ms = _proc_creation_ms(p)
+        key: ProcessKey = (pid_i, creation_ms)
         name = str(p.get("Name", "")).lower()
-        if pid_i in tracked_pids:
+
+        if key in preexisting_set:
+            continue
+        if creation_ms is None and pid_i in preexisting_pids:
+            continue
+
+        is_tracked_match = key in tracked_keys or (
+            pid_i in tracked_pids_no_ts
+            and (creation_ms is None or run_start_ms is None or creation_ms >= run_start_ms)
+        )
+        if is_tracked_match:
             orphans.append(p)
         elif include_knowstar and name == "knowstar.exe":
-            orphans.append(p)
+            if run_start_ms is None or creation_ms is None or creation_ms >= run_start_ms:
+                orphans.append(p)
         elif _is_knowstar_related(p) and name != "knowstar.exe":
-            # Flag reparented sidecar processes (parent exited) or children of tracked PIDs
-            if ppid_i in tracked_pids or (ppid_i > 0 and ppid_i not in alive_pids):
+            if run_start_ms is not None and creation_ms is not None and creation_ms < run_start_ms:
+                continue
+            is_child_of_tracked = ppid_i in tracked_pids_no_ts or (
+                ppid_i in tracked_min_ms_by_pid
+                and (creation_ms is None or creation_ms >= tracked_min_ms_by_pid[ppid_i])
+            )
+            parent_alive = False
+            if ppid_i > 0 and ppid_i in alive_ms_by_pid:
+                parent_ms = alive_ms_by_pid[ppid_i]
+                if parent_ms is None or creation_ms is None or parent_ms <= creation_ms:
+                    parent_alive = True
+            if is_child_of_tracked or (ppid_i > 0 and not parent_alive):
                 orphans.append(p)
     return orphans
 
@@ -440,11 +580,27 @@ def run_sidecar_smoke(
         env["KNOWSTAR_MODELS_DIR"] = str(MODELS_DIR)
 
         pdf_path = _create_smoke_pdf(tmp_dir, multi_page_for_concurrency=check_r2_concurrency)
+        preexisting_procs = _snapshot_preexisting_procs()
+        run_start_ms = int(time.time() * 1000)
         client = _StdioJsonRpcClient(cmd, cwd=cwd, env=env)
-        tracked_pids = _collect_descendant_pids(client._proc.pid)
+        tracked_procs = _collect_descendant_pids(
+            client._proc.pid,
+            preexisting_procs=preexisting_procs,
+            min_creation_ms=run_start_ms,
+        )
+        root_creation_ms = next(
+            (ms for pid, ms in tracked_procs if pid == client._proc.pid and ms is not None),
+            None,
+        )
+        effective_start_ms = root_creation_ms if root_creation_ms is not None else run_start_ms
 
         ping_res = client.call("ping", {}, timeout=min(timeout, 20.0))
-        tracked_pids |= _collect_descendant_pids(client._proc.pid)
+        tracked_procs |= _collect_descendant_pids(
+            client._proc.pid,
+            preexisting_procs=preexisting_procs,
+            root_creation_ms=root_creation_ms,
+            min_creation_ms=effective_start_ms,
+        )
         if not isinstance(ping_res, dict) or not ping_res.get("version") or not ping_res.get("python"):
             raise SmokeError(f"Unexpected sidecar ping payload: {ping_res!r}")
 
@@ -488,6 +644,12 @@ def run_sidecar_smoke(
         if page_count <= 0 or not sections:
             raise SmokeError(f"Sidecar parse produced invalid doctree: {doctree!r}")
 
+        tracked_procs |= _collect_descendant_pids(
+            client._proc.pid,
+            preexisting_procs=preexisting_procs,
+            root_creation_ms=root_creation_ms,
+            min_creation_ms=effective_start_ms,
+        )
         rc = client.shutdown(timeout=10.0)
         client = None
         if rc != 0:
@@ -495,10 +657,20 @@ def run_sidecar_smoke(
 
         # Allow brief OS process-table settlement then assert 0 orphans spawned by this run
         deadline = time.monotonic() + 5.0
-        sidecar_orphans = _find_orphan_processes(tracked_pids, include_knowstar=False)
+        sidecar_orphans = _find_orphan_processes(
+            tracked_procs,
+            include_knowstar=False,
+            preexisting_procs=preexisting_procs,
+            run_start_ms=effective_start_ms,
+        )
         while sidecar_orphans and time.monotonic() < deadline:
             time.sleep(0.2)
-            sidecar_orphans = _find_orphan_processes(tracked_pids, include_knowstar=False)
+            sidecar_orphans = _find_orphan_processes(
+                tracked_procs,
+                include_knowstar=False,
+                preexisting_procs=preexisting_procs,
+                run_start_ms=effective_start_ms,
+            )
         if sidecar_orphans:
             raise SmokeError(f"Orphan sidecar processes detected after shutdown: {sidecar_orphans}")
 
@@ -964,6 +1136,8 @@ def run_desktop_smoke(
         env["KNOWSTAR_DATA_DIR"] = str(data_dir)
         env["KNOWSTAR_DISABLE_SINGLE_INSTANCE"] = "1"
 
+        preexisting_procs = _snapshot_preexisting_procs()
+        run_start_ms = int(time.time() * 1000)
         proc = subprocess.Popen(
             [str(exe)],
             cwd=str(exe.parent),
@@ -974,6 +1148,16 @@ def run_desktop_smoke(
             encoding="utf-8",
             errors="replace",
         )
+        tracked_procs = _collect_descendant_pids(
+            proc.pid,
+            preexisting_procs=preexisting_procs,
+            min_creation_ms=run_start_ms,
+        )
+        root_creation_ms = next(
+            (ms for pid, ms in tracked_procs if pid == proc.pid and ms is not None),
+            None,
+        )
+        effective_start_ms = root_creation_ms if root_creation_ms is not None else run_start_ms
 
         def _drain_stream(stream: Optional[Any], buf: deque[str]) -> None:
             if stream is None:
@@ -1021,7 +1205,19 @@ def run_desktop_smoke(
         uia_title = str(uia_info.get("title") or "KnowStar")
 
         cdp_res = _run_cdp_probe(ws_url, probe_script, timeout=max(25.0, float(timeout) / 2.0))
-        tracked_pids = _collect_descendant_pids(proc.pid)
+        tracked_procs |= _collect_descendant_pids(
+            proc.pid,
+            preexisting_procs=preexisting_procs,
+            root_creation_ms=root_creation_ms,
+            min_creation_ms=effective_start_ms,
+        )
+        if root_creation_ms is None:
+            root_creation_ms = next(
+                (ms for pid, ms in tracked_procs if pid == proc.pid and ms is not None),
+                None,
+            )
+            if root_creation_ms is not None:
+                effective_start_ms = root_creation_ms
 
         runtime_exceptions = list(cdp_res.get("runtimeExceptions") or [])
         console_errors = list(cdp_res.get("consoleErrors") or [])
@@ -1063,10 +1259,20 @@ def run_desktop_smoke(
 
         # Wait briefly for Windows process table to settle and verify 0 orphans spawned by this run
         orphan_deadline = time.monotonic() + 5.0
-        orphans = _find_orphan_processes(tracked_pids, include_knowstar=True)
+        orphans = _find_orphan_processes(
+            tracked_procs,
+            include_knowstar=True,
+            preexisting_procs=preexisting_procs,
+            run_start_ms=effective_start_ms,
+        )
         while orphans and time.monotonic() < orphan_deadline:
             time.sleep(0.25)
-            orphans = _find_orphan_processes(tracked_pids, include_knowstar=True)
+            orphans = _find_orphan_processes(
+                tracked_procs,
+                include_knowstar=True,
+                preexisting_procs=preexisting_procs,
+                run_start_ms=effective_start_ms,
+            )
 
         if not graceful_exit:
             raise SmokeError(
