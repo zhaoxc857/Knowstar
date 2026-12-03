@@ -565,4 +565,68 @@ describe("GenerationPanel", () => {
     const alert = await screen.findByTestId("generate-skills-error");
     expect(alert).toHaveAttribute("role", "alert");
   });
+
+  it("clears selectedSkillId and disables start button when availableSkills becomes empty on scopeKind change", async () => {
+    const courseOnlySkills: SkillView[] = [
+      {
+        ...SKILLS[0],
+        scope: ["course"],
+      },
+    ];
+    const startedReqs: RunSkillRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "skill_list") return courseOnlySkills;
+      if (cmd === "material_get") return DETAIL_M1;
+      if (cmd === "skill_estimate_cost") {
+        return {
+          promptTokens: 500,
+          completionTokens: 200,
+          estimatedCostCny: 0.002,
+          currency: "CNY",
+          stepCount: 2,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        } satisfies CostEstimate;
+      }
+      if (cmd === "task_start_skill") {
+        startedReqs.push((args as { req: RunSkillRequest }).req);
+      }
+      return undefined;
+    });
+
+    function ScopeHarness() {
+      const [scopeKind, setScopeKind] = useState<"course" | "material">("course");
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="switch-to-material-scope"
+            onClick={() => setScopeKind("material")}
+          >
+            Switch to Material
+          </button>
+          <GenerationPanel scopeKind={scopeKind} scopeId="c1" materials={MATERIALS} />
+        </>
+      );
+    }
+
+    renderWithProviders(<ScopeHarness />, { route: "/courses/c1", path: "/courses/:courseId" });
+
+    const skillBtn = await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    expect(skillBtn).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() =>
+      expect(screen.getByTestId("start-generation-btn")).not.toBeDisabled(),
+    );
+
+    fireEvent.click(screen.getByTestId("switch-to-material-scope"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-option-ks.learn.lecture-notes")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("start-generation-btn")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    expect(startedReqs).toHaveLength(0);
+  });
 });

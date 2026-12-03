@@ -268,4 +268,59 @@ mod tests {
             .unwrap();
         assert_eq!(after_delete, 0);
     }
+
+    #[test]
+    fn upgrade_populated_v5_db_to_v6_preserves_rows_and_populates_m5_defaults() {
+        ensure_sqlite_vec();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+        for &(version, sql) in &MIGRATIONS[..5] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.commit().unwrap();
+        }
+        let ver_v5: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v5, 5);
+
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO skill (
+                id, slug, version, source, stage, scope_json,
+                name_json, description_json, definition_yaml, enabled,
+                created_at, updated_at
+             ) VALUES (
+                'row_v5_1', 'custom.v5-legacy', '1.0.0', 'custom', 'learn', '[\"course\"]',
+                '{\"zh-CN\":\"旧技能\",\"en-US\":\"Legacy Skill\"}',
+                '{\"zh-CN\":\"描述\",\"en-US\":\"Desc\"}',
+                'id: custom.v5-legacy\nversion: 1.0.0\n', 1, ?1, ?1
+             )",
+            [now],
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).expect("upgrading v5 -> v6 should succeed");
+        let ver_v6: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v6, 6);
+
+        let (slug, pt_json, skill_md): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT slug, prompt_templates_json, skill_md FROM skill WHERE id = 'row_v5_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(slug, "custom.v5-legacy");
+        assert_eq!(pt_json, "{}");
+        assert!(skill_md.is_none());
+    }
 }

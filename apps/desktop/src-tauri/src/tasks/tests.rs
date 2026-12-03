@@ -34,9 +34,9 @@ use crate::state::AppState;
 use crate::tasks::{
     RunSkillRequest, TaskEmitter, TaskEvent, TaskStatus, TaskStepStatus, artifact_delete,
     artifact_get, artifacts_list, cancel_task, chunks_resolve, estimate_skill_cost,
-    knowledge_points_list, noop_emitter, recover_interrupted_tasks, resume_task_to_completion,
-    retry_failed_task_to_completion, run_skill_task_to_completion, start_skill_task_bg, task_get,
-    task_list,
+    knowledge_points_list, noop_emitter, recover_interrupted_tasks, resume_task_bg,
+    resume_task_to_completion, retry_failed_task_bg, retry_failed_task_to_completion,
+    run_skill_task_to_completion, start_skill_task_bg, task_get, task_list,
 };
 
 fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
@@ -2541,4 +2541,296 @@ async fn disabled_skills_are_rejected_and_imported_skill_md_executes_to_artifact
     assert_eq!(artifact.summary.skill_id, imported.id);
     assert!(artifact.content_md.contains("Symmetric matrices diagonalize orthogonally"));
     assert!(artifact.citations.contains_key("chk_m5_1"));
+}
+
+#[tokio::test]
+async fn skill_md_round_trip_and_marker_isolation_via_task_runner_wiremock() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    let course = course_create(&conn, "RoundTrip Course", None).unwrap();
+    let now = now_millis();
+
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_rt', ?1, 'pdf', 'RT Doc', '/tmp/rt.pdf', 'sha_rt', 4, 'ready', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_rt', 'mat_rt', NULL, 0, 1, 'Chapter 1', 1, 4)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_rt_1', 'mat_rt', 'sec_rt', 0, 2, 2, 'Frobenius norm equals sqrt of sum of squared entries.', 14)",
+        [],
+    )
+    .unwrap();
+
+    let captured_requests: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_requests);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |req: &Request| {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or_default();
+            cap_clone.lock().unwrap().push(payload);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "# Round-Trip Notes\n\nFrobenius norm definition [[cite:chk_rt_1|p.2]]."
+                    }
+                }],
+                "usage": { "prompt_tokens": 40, "completion_tokens": 20 }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    // 1. Visual custom skill export -> re-import -> execute
+    let visual = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_save_custom(
+            &conn,
+            crate::skills::SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.roundtrip-visual".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([
+                    ("zh-CN".to_string(), "回环测试".to_string()),
+                    ("en-US".to_string(), "Roundtrip Visual".to_string()),
+                ])),
+                description: Some(HashMap::from([
+                    ("zh-CN".to_string(), "回环描述".to_string()),
+                    ("en-US".to_string(), "Roundtrip desc".to_string()),
+                ])),
+                detail_enabled: Some(false),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    (
+                        "prompts/main.zh-CN.md.j2".to_string(),
+                        "<!-- SYSTEM -->\n你是学习助手。\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                    (
+                        "prompts/main.en-US.md.j2".to_string(),
+                        "<!-- SYSTEM -->\nYou are an assistant.\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                ]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap()
+    };
+    assert!(!visual.skill_md.contains("<!-- USER -->"));
+    assert!(!visual.skill_md.contains("{{ ctx.output.formattedContext }}"));
+
+    let reimported_visual = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_import_md(
+            &conn,
+            &visual.skill_md.replace("id: custom.roundtrip-visual", "id: custom.roundtrip-reimported"),
+            None,
+        )
+        .unwrap()
+    };
+
+    let t1 = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: reimported_visual.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_rt".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t1.status, TaskStatus::Completed);
+
+    // 2. Builtin SKILL.md export -> re-import -> execute
+    let builtin_md = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_get(&conn, "ks.learn.lecture-notes")
+            .unwrap()
+            .skill_md
+    };
+    let reimported_builtin = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_import_md(&conn, &builtin_md, None).unwrap()
+    };
+    let t2 = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: reimported_builtin.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_rt".to_string(),
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t2.status, TaskStatus::Completed);
+
+    // 3. Body with literal <!-- USER --> + {%- endraw -%} + {%  endraw  %}
+    let adv_imported = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_import_md(
+            &conn,
+            "---\nname: Literal Marker Guard\ndescription: Preserves literal markers\n---\n\nFollow these rules:\n<!-- USER -->\nKeep `{%- endraw -%}` and `{%  endraw  %}` verbatim.\n",
+            Some("marker-guard.md"),
+        )
+        .unwrap()
+    };
+    let t3 = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: adv_imported.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_rt".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: Some("Stay concise".to_string()),
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t3.status, TaskStatus::Completed);
+
+    let reqs = captured_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+
+    // Inspect request #1 (visual round-trip)
+    let msgs1 = reqs[0]["messages"].as_array().unwrap();
+    assert_eq!(msgs1.len(), 2);
+    let sys1 = msgs1[0]["content"].as_str().unwrap();
+    let usr1 = msgs1[1]["content"].as_str().unwrap();
+    assert!(sys1.contains("You are an assistant."));
+    assert!(sys1.contains("KnowStar Output Rules:"));
+    assert!(!usr1.contains("{{ ctx.output.formattedContext }}"));
+    assert!(!usr1.contains("KnowStar Output Rules:"));
+    assert!(usr1.contains("[chunk:chk_rt_1|p.2]"));
+
+    // Inspect request #3 (literal <!-- USER --> + whitespace-trim endraw)
+    let msgs3 = reqs[2]["messages"].as_array().unwrap();
+    assert_eq!(msgs3.len(), 2);
+    let sys3 = msgs3[0]["content"].as_str().unwrap();
+    let usr3 = msgs3[1]["content"].as_str().unwrap();
+    assert!(sys3.contains("<!-- USER -->"));
+    assert!(sys3.contains("{%- endraw -%}"));
+    assert!(sys3.contains("{%  endraw  %}"));
+    assert!(sys3.contains("KnowStar Output Rules:"));
+    assert!(!usr3.contains("KnowStar Output Rules:"));
+    assert!(!usr3.contains("{{ ctx.output.formattedContext }}"));
+    assert!(usr3.contains("Frobenius norm equals"));
+    assert!(usr3.contains("Stay concise"));
+}
+
+#[tokio::test]
+async fn resume_and_retry_reject_subsequently_disabled_skill() {
+    let dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    let (_course_id, mat_id) = seed_20_chapter_textbook(&conn);
+    let now = now_millis();
+
+    let paused_task_id = "task-paused-disabled-skill";
+    let failed_task_id = "task-failed-disabled-skill";
+    let params_json = serde_json::json!({
+        "request": {
+            "skillId": "ks.learn.lecture-notes",
+            "scopeKind": "material",
+            "scopeId": mat_id,
+            "sectionIds": null,
+            "detail": "brief",
+            "outLang": "en-US",
+            "customPrompt": null,
+            "title": null
+        },
+        "outLang": "en-US",
+        "detail": "brief",
+        "customPrompt": null,
+        "title": "Disabled Skill Check",
+        "extraParams": null
+    })
+    .to_string();
+
+    conn.execute(
+        "INSERT INTO task (id, kind, skill_id, scope_kind, scope_id, title, status, params_json, total_steps, completed_steps, progress_pct, error_code, error_message, created_at, updated_at)
+         VALUES (?1, 'skill', 'ks.learn.lecture-notes', 'material', ?2, 'Paused Task', 'paused', ?3, 1, 0, 0.0, 'task_interrupted', 'Interrupted', ?4, ?4)",
+        params![paused_task_id, mat_id, params_json, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO task_step (id, task_id, step_key, ord, title, step_kind, status, input_json, created_at, updated_at)
+         VALUES ('step-paused-1', ?1, 'merge', 0, 'merge', 'reduce', 'paused', '{}', ?2, ?2)",
+        params![paused_task_id, now],
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO task (id, kind, skill_id, scope_kind, scope_id, title, status, params_json, total_steps, completed_steps, progress_pct, error_code, error_message, created_at, updated_at)
+         VALUES (?1, 'skill', 'ks.learn.lecture-notes', 'material', ?2, 'Failed Task', 'failed', ?3, 1, 0, 0.0, 'http', 'HTTP 500', ?4, ?4)",
+        params![failed_task_id, mat_id, params_json, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO task_step (id, task_id, step_key, ord, title, step_kind, status, input_json, error_code, error_message, created_at, updated_at)
+         VALUES ('step-failed-1', ?1, 'merge', 0, 'merge', 'reduce', 'failed', '{}', 'http', 'HTTP 500', ?2, ?2)",
+        params![failed_task_id, now],
+    )
+    .unwrap();
+
+    crate::skills::skill_toggle(&conn, "ks.learn.lecture-notes", false).unwrap();
+    let state = build_state(conn, dir.path());
+
+    let resume_bg_err = resume_task_bg(
+        Arc::clone(&state),
+        paused_task_id.to_string(),
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(resume_bg_err.code, "skill_invalid");
+
+    let retry_bg_err = retry_failed_task_bg(
+        Arc::clone(&state),
+        failed_task_id.to_string(),
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retry_bg_err.code, "skill_invalid");
+
+    let retry_sync_err = retry_failed_task_to_completion(
+        Arc::clone(&state),
+        failed_task_id.to_string(),
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retry_sync_err.code, "skill_invalid");
 }

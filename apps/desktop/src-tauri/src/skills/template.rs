@@ -96,11 +96,22 @@ pub fn eval_when(
 }
 
 pub fn split_system_user_messages(rendered: &str) -> Vec<ChatMessage> {
+    const KS_USER_MARKER: &str = "<!-- KS_USER -->";
+    const KS_SYSTEM_MARKER: &str = "<!-- KS_SYSTEM -->";
     const USER_MARKER: &str = "<!-- USER -->";
     const SYSTEM_MARKER: &str = "<!-- SYSTEM -->";
 
-    if let Some((sys_raw, user_raw)) = rendered.split_once(USER_MARKER) {
-        let sys_clean = sys_raw.replace(SYSTEM_MARKER, "").trim().to_string();
+    let split = rendered
+        .rsplit_once(KS_USER_MARKER)
+        .map(|(sys_raw, user_raw)| (sys_raw, user_raw, KS_SYSTEM_MARKER))
+        .or_else(|| {
+            rendered
+                .split_once(USER_MARKER)
+                .map(|(sys_raw, user_raw)| (sys_raw, user_raw, SYSTEM_MARKER))
+        });
+
+    if let Some((sys_raw, user_raw, sys_marker)) = split {
+        let sys_clean = sys_raw.replace(sys_marker, "").trim().to_string();
         let user_clean = user_raw.trim().to_string();
         let mut msgs = Vec::new();
         if !sys_clean.is_empty() {

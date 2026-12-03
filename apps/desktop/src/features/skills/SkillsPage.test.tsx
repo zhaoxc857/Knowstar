@@ -306,4 +306,51 @@ describe("SkillsPage", () => {
     });
     expect(confirmSpy).not.toHaveBeenCalled();
   });
+
+  it("preserves visual name edits (with safe YAML quoting) when toggling Visual -> Advanced YAML on an existing skill", async () => {
+    const savedInputs: SaveCustomSkillInput[] = [];
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        return store.get(String(a.slug))!;
+      }
+      if (cmd === "skill_save_custom") {
+        const input = a.input as SaveCustomSkillInput;
+        savedInputs.push(input);
+        const updated: SkillDetail = {
+          ...CUSTOM_DETAIL,
+          definitionYaml: input.definitionYaml ?? CUSTOM_DETAIL.definitionYaml,
+          name: { "zh-CN": "公式速查", "en-US": "Formula: Updated Sheet" },
+        };
+        store.set(updated.id, updated);
+        return updated;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+
+    fireEvent.click(await screen.findByTestId("skill-card-custom.formula-sheet"));
+    fireEvent.click(await screen.findByTestId("skill-edit-btn"));
+    await screen.findByTestId("skill-editor-modal");
+
+    fireEvent.change(screen.getByTestId("skill-editor-name-en"), {
+      target: { value: "Formula: Updated Sheet" },
+    });
+    fireEvent.click(screen.getByTestId("skill-editor-yaml-toggle"));
+
+    const yamlBox = await screen.findByTestId("skill-editor-yaml-textarea");
+    expect((yamlBox as HTMLTextAreaElement).value).toContain('"Formula: Updated Sheet"');
+
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-editor-modal")).not.toBeInTheDocument();
+    });
+    expect(savedInputs).toHaveLength(1);
+    expect(savedInputs[0].definitionYaml).toContain('"Formula: Updated Sheet"');
+  });
 });

@@ -318,6 +318,14 @@ pub async fn run_skill_task_to_completion_with_params(
     res
 }
 
+fn ensure_task_skill_enabled(conn: &rusqlite::Connection, task_id: &str) -> AppResult<()> {
+    let view = get_task_view(conn, task_id)?;
+    if let Some(ref skill_id) = view.skill_id {
+        let _ = get_skill_bundle(conn, skill_id)?;
+    }
+    Ok(())
+}
+
 pub async fn resume_task_bg(
     state: Arc<AppState>,
     task_id: String,
@@ -326,7 +334,8 @@ pub async fn resume_task_bg(
     let cancel = register_resume_token(&state, &task_id)?;
     let claim_res = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        claim_task_for_resume(&conn, &task_id)
+        ensure_task_skill_enabled(&conn, &task_id)
+            .and_then(|()| claim_task_for_resume(&conn, &task_id))
     };
     let task_view = match claim_res {
         Ok(v) => v,
@@ -358,7 +367,8 @@ pub async fn resume_task_to_completion(
     let cancel = register_resume_token(&state, &task_id)?;
     let claim_res = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        claim_task_for_resume(&conn, &task_id)
+        ensure_task_skill_enabled(&conn, &task_id)
+            .and_then(|()| claim_task_for_resume(&conn, &task_id))
     };
     let task_view = match claim_res {
         Ok(v) => v,
@@ -382,7 +392,8 @@ pub async fn retry_failed_task_bg(
     let cancel = register_resume_token(&state, &task_id)?;
     let claim_res = {
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        reset_failed_steps_and_claim(&mut conn, &task_id)
+        ensure_task_skill_enabled(&conn, &task_id)
+            .and_then(|()| reset_failed_steps_and_claim(&mut conn, &task_id))
     };
     let task_view = match claim_res {
         Ok(v) => v,
@@ -414,7 +425,8 @@ pub async fn retry_failed_task_to_completion(
     let cancel = register_resume_token(&state, &task_id)?;
     let claim_res = {
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        reset_failed_steps_and_claim(&mut conn, &task_id)
+        ensure_task_skill_enabled(&conn, &task_id)
+            .and_then(|()| reset_failed_steps_and_claim(&mut conn, &task_id))
     };
     let task_view = match claim_res {
         Ok(v) => v,

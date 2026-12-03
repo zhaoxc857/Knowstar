@@ -1311,14 +1311,25 @@ pub async fn execute_retrieve_step(
                 for r in rows {
                     chunks.push(r?);
                 }
-                chunks.sort_by(|a, b| {
-                    a.material_ord
-                        .cmp(&b.material_ord)
-                        .then_with(|| a.ord.cmp(&b.ord))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
                 if top_k > 0 && chunks.len() > top_k {
-                    chunks.truncate(top_k);
+                    if item.is_none() && !has_kp_priority {
+                        chunks = interleave_balanced_chunks(chunks, Some(top_k));
+                    } else {
+                        chunks.sort_by(|a, b| {
+                            a.material_ord
+                                .cmp(&b.material_ord)
+                                .then_with(|| a.ord.cmp(&b.ord))
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
+                        chunks.truncate(top_k);
+                    }
+                } else {
+                    chunks.sort_by(|a, b| {
+                        a.material_ord
+                            .cmp(&b.material_ord)
+                            .then_with(|| a.ord.cmp(&b.ord))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
                 }
             }
         }
@@ -3320,6 +3331,123 @@ mod tests {
         let first_m2 = mats.iter().position(|m| *m == "m2").unwrap();
         assert!(mats[..first_m2].iter().all(|m| *m == "m1"));
         assert!(mats[first_m2..].iter().all(|m| *m == "m2"));
+    }
+
+    #[tokio::test]
+    async fn execute_retrieve_step_with_query_interleaves_multi_material_under_small_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Query MultiMat Scope", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m1', ?1, 'pdf', 'Mat 1', '/tmp/m1.pdf', 'sha1', 4, 'ready', ?2, ?2),
+                    ('m2', ?1, 'pdf', 'Mat 2', '/tmp/m2.pdf', 'sha2', 4, 'ready', ?2, ?2),
+                    ('m3', ?1, 'pdf', 'Mat 3', '/tmp/m3.pdf', 'sha3', 4, 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s1_a', 'm1', NULL, 0, 1, 'M1 Sec A', 1, 2),
+                    ('s1_b', 'm1', NULL, 1, 1, 'M1 Sec B', 3, 4),
+                    ('s2_a', 'm2', NULL, 0, 1, 'M2 Sec A', 1, 2),
+                    ('s2_b', 'm2', NULL, 1, 1, 'M2 Sec B', 3, 4),
+                    ('s3_a', 'm3', NULL, 0, 1, 'M3 Sec A', 1, 2),
+                    ('s3_b', 'm3', NULL, 1, 1, 'M3 Sec B', 3, 4)",
+            [],
+        )
+        .unwrap();
+
+        let m1_body = "Eigenvalue spectral theorem proof and matrix analysis. ".repeat(35);
+        let other_body = "Graph theory connectivity and spanning trees overview. ".repeat(35);
+        for i in 0..4 {
+            let s1 = if i < 2 { "s1_a" } else { "s1_b" };
+            let s2 = if i < 2 { "s2_a" } else { "s2_b" };
+            let s3 = if i < 2 { "s3_a" } else { "s3_b" };
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, 'm1', ?3, ?4, 1, 1, NULL, 550)",
+                params![format!("m1_chk_{i}"), s1, i, format!("M1 chunk {i}: {m1_body}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, 'm2', ?3, ?4, 1, 1, NULL, 550)",
+                params![format!("m2_chk_{i}"), s2, i, format!("M2 chunk {i}: {other_body}")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, 'm3', ?3, ?4, 1, 1, NULL, 550)",
+                params![format!("m3_chk_{i}"), s3, i, format!("M3 chunk {i}: {other_body}")],
+            )
+            .unwrap();
+        }
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: std::sync::Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let scope = {
+            let conn = state.db.lock().unwrap();
+            resolve_scope_context(&conn, "course", &course.id, None).unwrap()
+        };
+        let step = SkillStepDef {
+            id: "ctx".to_string(),
+            step_use: crate::skills::loader::StepKind::Retrieve,
+            over: None,
+            role: None,
+            prompt: None,
+            when: None,
+            with: serde_yaml_ng::from_str(
+                "top_k: 6\ninclude_neighbors: false\nmax_context_tokens: 1500\nquery: \"Eigenvalue\"\n",
+            )
+            .unwrap(),
+            output: None,
+            steps: Vec::new(),
+        };
+        let env = minijinja::Environment::new();
+        let out = execute_retrieve_step(
+            &state,
+            &scope,
+            &step,
+            None,
+            &env,
+            &serde_json::json!({ "kpIds": [] }),
+        )
+        .await
+        .unwrap();
+
+        let chunks = out["chunks"].as_array().unwrap();
+        assert!(chunks.len() >= 2 && chunks.len() <= 6, "len={}", chunks.len());
+        let unique_mats: HashSet<&str> = chunks
+            .iter()
+            .map(|c| c["materialId"].as_str().unwrap())
+            .collect();
+        assert!(
+            unique_mats.len() >= 2,
+            "expected chunks from multiple materials, got {unique_mats:?}"
+        );
+        let mats: Vec<&str> = chunks
+            .iter()
+            .map(|c| c["materialId"].as_str().unwrap())
+            .collect();
+        assert!(
+            mats.windows(2).all(|w| w[0] <= w[1]),
+            "expected canonical (material_ord, ord, id) ordering, got {mats:?}"
+        );
     }
 
     #[test]

@@ -106,7 +106,12 @@ export function GenerationPanel({
   );
 
   useEffect(() => {
-    if (availableSkills.length === 0) return;
+    if (availableSkills.length === 0) {
+      if (selectedSkillId) {
+        setSelectedSkillId("");
+      }
+      return;
+    }
     if (selectedSkillId && availableSkills.some((s) => s.id === selectedSkillId)) {
       return;
     }
@@ -183,11 +188,11 @@ export function GenerationPanel({
   }, [allSectionIds, isAnySectionLoading, pendingCustomInit, selectAllChapters]);
 
   const requestPayload: RunSkillRequest | null = useMemo(() => {
-    if (!selectedSkillId || readyMaterials.length === 0) return null;
+    if (!selectedSkill || readyMaterials.length === 0) return null;
     if (!selectAllChapters && effectiveSelectedSectionIds.length === 0) return null;
 
     return {
-      skillId: selectedSkillId,
+      skillId: selectedSkill.id,
       scopeKind,
       scopeId,
       sectionIds: selectAllChapters ? null : effectiveSelectedSectionIds,
@@ -207,7 +212,7 @@ export function GenerationPanel({
     scopeId,
     scopeKind,
     selectAllChapters,
-    selectedSkillId,
+    selectedSkill,
   ]);
 
   const [debouncedRequest, setDebouncedRequest] = useState<RunSkillRequest | null>(
@@ -287,7 +292,9 @@ export function GenerationPanel({
   };
 
   const needsChapterSelection = !selectAllChapters && effectiveSelectedSectionIds.length === 0;
-  const canStart = Boolean(requestPayload && !needsChapterSelection && !starting);
+  const canStart = Boolean(
+    selectedSkill && requestPayload && !needsChapterSelection && !starting,
+  );
   const estimateErrorIsRoleUnconfigured =
     isAppError(costQuery.error) && costQuery.error.code === "role_not_configured";
 

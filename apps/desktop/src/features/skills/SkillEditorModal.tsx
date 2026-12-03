@@ -70,6 +70,67 @@ function isSimpleTwoStepVisualSkill(detail: SkillDetail): boolean {
   );
 }
 
+function buildVisualSkillYaml(opts: {
+  id: string;
+  version: string;
+  stage: string;
+  scopes: string[];
+  nameZh: string;
+  nameEn: string;
+  descZh: string;
+  descEn: string;
+  detailEnabled: boolean;
+  outputType: string;
+  promptRef: string;
+}): string {
+  const fallbackId = opts.id.trim() || "custom.my-skill";
+  const ver = opts.version.trim() || "1.0.0";
+  const nZh = opts.nameZh.trim() || opts.nameEn.trim() || fallbackId;
+  const nEn = opts.nameEn.trim() || opts.nameZh.trim() || fallbackId;
+  const dZh = opts.descZh.trim() || nZh;
+  const dEn = opts.descEn.trim() || nEn;
+  const outType = opts.outputType.trim() || "document";
+  const scopeList = opts.scopes.length > 0 ? opts.scopes : ["course", "material"];
+  const detailBlock = opts.detailEnabled
+    ? `\n  detail:\n    type: enum\n    values:\n      - brief\n      - standard\n      - deep\n    default: "standard"`
+    : "";
+  return [
+    `id: ${JSON.stringify(fallbackId)}`,
+    `version: ${JSON.stringify(ver)}`,
+    `name:`,
+    `  zh-CN: ${JSON.stringify(nZh)}`,
+    `  en-US: ${JSON.stringify(nEn)}`,
+    `description:`,
+    `  zh-CN: ${JSON.stringify(dZh)}`,
+    `  en-US: ${JSON.stringify(dEn)}`,
+    `stage: ${JSON.stringify(opts.stage)}`,
+    `scope:`,
+    ...scopeList.map((s) => `  - ${JSON.stringify(s)}`),
+    `params:`,
+    `  out_lang:`,
+    `    type: lang`,
+    `    default: "@ui"`,
+    `  custom_prompt:`,
+    `    type: text`,
+    `    optional: true${detailBlock}`,
+    `steps:`,
+    `  - id: ctx`,
+    `    use: retrieve`,
+    `    with:`,
+    `      top_k: 24`,
+    `      include_neighbors: true`,
+    `  - id: run`,
+    `    use: llm`,
+    `    role: main`,
+    `    prompt: ${JSON.stringify(opts.promptRef)}`,
+    `    output:`,
+    `      format: ks-markdown`,
+    `output:`,
+    `  type: ${JSON.stringify(outType)}`,
+    `  from: "{{ run.output }}"`,
+  ].join("\n");
+}
+
 export interface SkillEditorModalProps {
   mode: "create" | "edit" | "duplicate";
   initialSkill?: SkillDetail | null;
@@ -124,6 +185,7 @@ export function SkillEditorModal({
   );
   const [outputType, setOutputType] = useState(initialSkill?.outputType ?? "document");
   const [advancedYaml, setAdvancedYaml] = useState(startInAdvancedYaml);
+  const [visualDirty, setVisualDirty] = useState(false);
   const [definitionYaml, setDefinitionYaml] = useState(() => {
     if (!initialSkill) return "";
     return mode === "duplicate"
@@ -153,6 +215,7 @@ export function SkillEditorModal({
   }, [onClose, saving]);
 
   const toggleScope = (sc: SkillScope) => {
+    setVisualDirty(true);
     setScopes((prev) =>
       prev.includes(sc) ? prev.filter((item) => item !== sc) : [...prev, sc],
     );
@@ -252,11 +315,32 @@ export function SkillEditorModal({
                 onChange={(e) => {
                   const next = e.target.checked;
                   setAdvancedYaml(next);
-                  if (next && !definitionYaml.trim()) {
-                    const fallbackId = id.trim() || "custom.my-skill";
+                  if (next && (!definitionYaml.trim() || visualDirty)) {
+                    const hasBilingual =
+                      "prompts/main.zh-CN.md.j2" in promptTemplates ||
+                      "prompts/main.en-US.md.j2" in promptTemplates;
+                    const promptRef = hasBilingual
+                      ? "prompts/main.{{ out_lang }}.md.j2"
+                      : "prompts/skill.md.j2" in promptTemplates
+                        ? "prompts/skill.md.j2"
+                        : (Object.keys(promptTemplates)[0] ??
+                          "prompts/main.{{ out_lang }}.md.j2");
                     setDefinitionYaml(
-                      `id: ${fallbackId}\nversion: "${version || "1.0.0"}"\nname:\n  zh-CN: ${nameZh || fallbackId}\n  en-US: ${nameEn || fallbackId}\ndescription:\n  zh-CN: ${descZh || nameZh || fallbackId}\n  en-US: ${descEn || nameEn || fallbackId}\nstage: ${stage}\nscope:\n${scopes.map((s) => `  - ${s}`).join("\n")}\nparams:\n  out_lang:\n    type: lang\n    default: "@ui"\n  custom_prompt:\n    type: text\n    optional: true\nsteps:\n  - id: ctx\n    use: retrieve\n    with:\n      top_k: 24\n      include_neighbors: true\n  - id: run\n    use: llm\n    role: main\n    prompt: "prompts/main.{{ out_lang }}.md.j2"\n    output:\n      format: ks-markdown\noutput:\n  type: ${outputType || "document"}\n  from: "{{ run.output }}"`,
+                      buildVisualSkillYaml({
+                        id,
+                        version,
+                        stage,
+                        scopes,
+                        nameZh,
+                        nameEn,
+                        descZh,
+                        descEn,
+                        detailEnabled,
+                        outputType,
+                        promptRef,
+                      }),
                     );
+                    setVisualDirty(false);
                   }
                 }}
               />
@@ -273,7 +357,10 @@ export function SkillEditorModal({
                     id="skill-editor-slug"
                     data-testid="skill-editor-slug"
                     value={id}
-                    onChange={(e) => setId(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setId(e.target.value);
+                    }}
                     placeholder={t("skills.editor.slugPlaceholder")}
                     required
                   />
@@ -283,7 +370,10 @@ export function SkillEditorModal({
                   <Input
                     id="skill-editor-version"
                     value={version}
-                    onChange={(e) => setVersion(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setVersion(e.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -295,7 +385,10 @@ export function SkillEditorModal({
                     id="skill-editor-stage"
                     data-testid="skill-editor-stage"
                     value={stage}
-                    onChange={(e) => setStage(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setStage(e.target.value);
+                    }}
                   >
                     {STAGES.map((st) => (
                       <option key={st} value={st}>
@@ -309,7 +402,10 @@ export function SkillEditorModal({
                   <Input
                     id="skill-editor-output-type"
                     value={outputType}
-                    onChange={(e) => setOutputType(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setOutputType(e.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -338,7 +434,10 @@ export function SkillEditorModal({
                     id="skill-editor-name-zh"
                     data-testid="skill-editor-name-zh"
                     value={nameZh}
-                    onChange={(e) => setNameZh(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setNameZh(e.target.value);
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -347,7 +446,10 @@ export function SkillEditorModal({
                     id="skill-editor-name-en"
                     data-testid="skill-editor-name-en"
                     value={nameEn}
-                    onChange={(e) => setNameEn(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setNameEn(e.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -359,7 +461,10 @@ export function SkillEditorModal({
                     id="skill-editor-desc-zh"
                     data-testid="skill-editor-desc-zh"
                     value={descZh}
-                    onChange={(e) => setDescZh(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setDescZh(e.target.value);
+                    }}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -368,7 +473,10 @@ export function SkillEditorModal({
                     id="skill-editor-desc-en"
                     data-testid="skill-editor-desc-en"
                     value={descEn}
-                    onChange={(e) => setDescEn(e.target.value)}
+                    onChange={(e) => {
+                      setVisualDirty(true);
+                      setDescEn(e.target.value);
+                    }}
                   />
                 </div>
               </div>
@@ -378,7 +486,10 @@ export function SkillEditorModal({
                   type="checkbox"
                   data-testid="skill-editor-detail-toggle"
                   checked={detailEnabled}
-                  onChange={(e) => setDetailEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    setVisualDirty(true);
+                    setDetailEnabled(e.target.checked);
+                  }}
                 />
                 <span>{t("skills.editor.detailToggleLabel")}</span>
               </label>
