@@ -798,3 +798,44 @@ def test_run_soffice_subprocess_no_stdin_pipe_deadlock_in_thread_pool() -> None:
             except OSError:
                 pass
         reader.join(timeout=2.0)
+
+
+def test_epub_nested_list_and_blockquote_no_duplication(tmp_path: Path) -> None:
+    from ebooklib import epub  # noqa: PLC0415
+
+    epub_path = tmp_path / "nested_blocks.epub"
+    book = epub.EpubBook()
+    book.set_identifier("knowstar-epub-nested-test")
+    book.set_title("Nested Block Test")
+    book.set_language("en")
+
+    chap = epub.EpubHtml(title="Chapter One", file_name="chap_01.xhtml", lang="en")
+    chap.content = (
+        "<html><body>"
+        "<h1>Chapter One</h1>"
+        "<ul>"
+        "<li><p>UNIQUE_LI_PARA_ALPHA</p></li>"
+        "<li>UNIQUE_OUTER_LI<ul><li><p>UNIQUE_NESTED_LI_BETA</p></li></ul></li>"
+        "</ul>"
+        "<blockquote><p>UNIQUE_BLOCKQUOTE_GAMMA</p><p>UNIQUE_BLOCKQUOTE_DELTA</p></blockquote>"
+        "<table><tr><th>Col</th></tr><tr><td><p>UNIQUE_TABLE_CELL_EPSILON</p></td></tr></table>"
+        "</body></html>"
+    )
+    book.add_item(chap)
+    book.toc = (epub.Link("chap_01.xhtml", "Chapter One", "chap_01"),)
+    book.spine = ["nav", chap]
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    epub.write_epub(str(epub_path), book)
+
+    doctree = parse_document(epub_path)
+    _assert_doctree_schema(doctree, "epub")
+    blocks = _collect_blocks(doctree["sections"])
+    combined = "\n".join(b.get("text") or "" for b in blocks)
+
+    assert combined.count("UNIQUE_LI_PARA_ALPHA") == 1
+    assert combined.count("UNIQUE_OUTER_LI") == 1
+    assert combined.count("UNIQUE_NESTED_LI_BETA") == 1
+    assert combined.count("UNIQUE_BLOCKQUOTE_GAMMA") == 1
+    assert combined.count("UNIQUE_BLOCKQUOTE_DELTA") == 1
+    assert combined.count("UNIQUE_TABLE_CELL_EPSILON") == 1

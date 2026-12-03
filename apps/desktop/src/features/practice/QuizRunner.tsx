@@ -92,6 +92,8 @@ export function QuizRunner({
   const rawIndex = activeQuestionId ? questionIds.indexOf(activeQuestionId) : -1;
   const index = rawIndex >= 0 ? rawIndex : 0;
   const currentQuestionId = questionIds[index] ?? "";
+  const currentQuestionIdRef = useRef(currentQuestionId);
+  currentQuestionIdRef.current = currentQuestionId;
 
   const questionQuery = useQuery({
     queryKey: ["question", currentQuestionId],
@@ -132,38 +134,54 @@ export function QuizRunner({
     mutationFn: ({ questionId, answerJson }: { questionId: string; answerJson: string }) =>
       api.questionSubmitAttempt(questionId, answerJson),
     onMutate: () => setSubmitError(null),
-    onSuccess: async (attempt) => {
-      setLatestAttempt(attempt);
+    onSuccess: async (attempt, variables) => {
+      if (currentQuestionIdRef.current === variables.questionId) {
+        setLatestAttempt(attempt);
+      }
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ["attempts", { questionId: currentQuestionId }] }),
+        qc.invalidateQueries({ queryKey: ["attempts", { questionId: variables.questionId }] }),
         qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
         qc.invalidateQueries({ queryKey: ["mistakes"] }),
         qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
         qc.invalidateQueries({ queryKey: ["todayTasks"] }),
       ]);
     },
-    onError: (err) => setSubmitError(errorText(err)),
+    onError: (err, variables) => {
+      if (currentQuestionIdRef.current === variables.questionId) {
+        setSubmitError(errorText(err));
+      }
+    },
   });
 
   const appealMutation = useMutation({
-    mutationFn: ({ attemptId, reason }: { attemptId: string; reason: string }) =>
-      api.attemptAppeal(attemptId, reason),
+    mutationFn: ({
+      attemptId,
+      reason,
+    }: {
+      attemptId: string;
+      reason: string;
+      questionId: string;
+    }) => api.attemptAppeal(attemptId, reason),
     onMutate: () => setAppealError(null),
-    onSuccess: async (updated) => {
-      setAppealingAttemptId(null);
-      setAppealReason("");
-      if (latestAttempt?.id === updated.id) {
-        setLatestAttempt(updated);
+    onSuccess: async (updated, variables) => {
+      if (currentQuestionIdRef.current === variables.questionId) {
+        setAppealingAttemptId(null);
+        setAppealReason("");
+        setLatestAttempt((prev) => (prev?.id === updated.id ? updated : prev));
       }
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ["attempts", { questionId: currentQuestionId }] }),
+        qc.invalidateQueries({ queryKey: ["attempts", { questionId: variables.questionId }] }),
         qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
         qc.invalidateQueries({ queryKey: ["mistakes"] }),
         qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
         qc.invalidateQueries({ queryKey: ["todayTasks"] }),
       ]);
     },
-    onError: (err) => setAppealError(errorText(err)),
+    onError: (err, variables) => {
+      if (currentQuestionIdRef.current === variables.questionId) {
+        setAppealError(errorText(err));
+      }
+    },
   });
 
   const q = questionQuery.data;
@@ -203,6 +221,11 @@ export function QuizRunner({
     }
     return stripped;
   };
+  const isSubmittingCurrentQuestion =
+    submitMutation.isPending && submitMutation.variables?.questionId === q?.id;
+  const isAppealingCurrentQuestion =
+    appealMutation.isPending && appealMutation.variables?.questionId === q?.id;
+
   const hasAnswer = isSingleChoice
     ? Boolean(selectedSingle.trim())
     : isMultiChoice
@@ -414,15 +437,15 @@ export function QuizRunner({
                 <Button
                   type="button"
                   data-testid="quiz-submit-btn"
-                  disabled={!hasAnswer || submitMutation.isPending}
+                  disabled={!hasAnswer || isSubmittingCurrentQuestion}
                   onClick={handleSubmit}
                 >
                   <Send className="size-4" />
-                  {submitMutation.isPending
+                  {isSubmittingCurrentQuestion
                     ? t("practice.runner.submitting")
                     : t("practice.runner.submit")}
                 </Button>
-                {submitMutation.isPending && isSubjective && (
+                {isSubmittingCurrentQuestion && isSubjective && (
                   <span className="text-xs text-muted-foreground">
                     {t("practice.runner.gradingInProgress")}
                   </span>
@@ -431,7 +454,7 @@ export function QuizRunner({
             </CardContent>
           </Card>
 
-          {latestAttempt && (
+          {latestAttempt && latestAttempt.questionId === q.id && (
             <Card data-testid="quiz-latest-result">
               <CardHeader className="pb-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -649,15 +672,16 @@ export function QuizRunner({
                               type="button"
                               size="sm"
                               data-testid={`attempt-appeal-submit-${a.id}`}
-                              disabled={!appealReason.trim() || appealMutation.isPending}
+                              disabled={!appealReason.trim() || isAppealingCurrentQuestion}
                               onClick={() =>
                                 appealMutation.mutate({
                                   attemptId: a.id,
                                   reason: appealReason.trim(),
+                                  questionId: q.id,
                                 })
                               }
                             >
-                              {appealMutation.isPending
+                              {isAppealingCurrentQuestion
                                 ? t("practice.attempts.appealing")
                                 : t("practice.attempts.appealSubmit")}
                             </Button>

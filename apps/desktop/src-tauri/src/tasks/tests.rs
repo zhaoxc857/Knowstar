@@ -2834,3 +2834,167 @@ async fn resume_and_retry_reject_subsequently_disabled_skill() {
     .unwrap_err();
     assert_eq!(retry_sync_err.code, "skill_invalid");
 }
+
+#[tokio::test]
+async fn custom_and_skill_md_structured_output_execute_end_to_end() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    let course = course_create(&conn, "Structured Skill Course", None).unwrap();
+    let now = now_millis();
+
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_struct', ?1, 'pdf', 'DSP Notes', '/tmp/dsp.pdf', 'sha_dsp', 3, 'ready', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_struct', 'mat_struct', NULL, 0, 1, 'FFT', 1, 3)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_struct_1', 'mat_struct', 'sec_struct', 0, 1, 1, 'Fast Fourier Transform (FFT) computes DFT in O(N log N).', 16)",
+        [],
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &Request| {
+            let body_str = String::from_utf8_lossy(&req.body);
+            let content = if body_str.contains("flashcards") {
+                serde_json::json!({
+                    "flashcards": [{
+                        "front": "What is FFT?",
+                        "back": "Fast Fourier Transform",
+                        "tags": ["dsp"]
+                    }]
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "questions": [{
+                        "kind": "single_choice",
+                        "difficulty": "basic",
+                        "stem": "Which algorithm computes DFT in $O(N \\log N)$?",
+                        "options": ["FFT", "Bubble Sort"],
+                        "answer_key": "FFT",
+                        "explanation": "FFT reduces DFT complexity.",
+                        "tags": ["dsp"]
+                    }]
+                })
+                .to_string()
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": content } }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 30 }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    let md_flashcards = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_import_md(
+            &conn,
+            "---\nname: MD Flashcards\ndescription: Flashcards via SKILL.md\nstage: review\noutput_type: flashcards\n---\n\nCreate active-recall flashcards from the source.\n",
+            Some("SKILL.md"),
+        )
+        .unwrap()
+    };
+
+    let visual_questions = {
+        let conn = state.db.lock().unwrap();
+        crate::skills::skill_save_custom(
+            &conn,
+            crate::skills::SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.visual-quiz".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("practice".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Visual Quiz".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("questions".to_string()),
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    (
+                        "prompts/main.zh-CN.md.j2".to_string(),
+                        "<!-- SYSTEM -->\n请输出 questions JSON。\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                    (
+                        "prompts/main.en-US.md.j2".to_string(),
+                        "<!-- SYSTEM -->\nOutput questions JSON.\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                ]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap()
+    };
+
+    let t_fc = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: md_flashcards.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_struct".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t_fc.status, TaskStatus::Completed);
+
+    let t_q = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: visual_questions.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_struct".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(t_q.status, TaskStatus::Completed);
+
+    let conn = state.db.lock().unwrap();
+    let fc_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM flashcard WHERE source_task_id = ?1",
+            [&t_fc.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fc_count, 1);
+
+    let q_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM question WHERE source_task_id = ?1",
+            [&t_q.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(q_count, 1);
+}

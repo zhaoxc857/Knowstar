@@ -1365,7 +1365,7 @@ def _parse_epub(
                 md_tbl = _rows_to_markdown_table(rows)
                 if md_tbl:
                     blocks.append(_make_block("table", page_idx, text=md_tbl, source="native"))
-            elif elem.find_parent("table") is None:
+            elif elem.find_parent(["table", "li", "blockquote", "pre", "h1", "h2", "h3", "h4"]) is None:
                 txt = elem.get_text(" ", strip=True)
                 if txt:
                     text_chunks.append(txt)

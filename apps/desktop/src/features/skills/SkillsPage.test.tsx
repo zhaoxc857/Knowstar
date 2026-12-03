@@ -402,4 +402,69 @@ describe("SkillsPage", () => {
     expect(savedInputs[0].definitionYaml).toContain('zh-CN: "章节讲义（自定义）"');
     expect(savedInputs[0].definitionYaml).toContain('en-US: "Chapter Lecture Notes (Custom)"');
   });
+
+  it("configures JSON format, schema, and structured default prompts when selecting structured outputType in Visual Mode", async () => {
+    const savedInputs: SaveCustomSkillInput[] = [];
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        return store.get(String(a.slug))!;
+      }
+      if (cmd === "skill_save_custom") {
+        const input = a.input as SaveCustomSkillInput;
+        savedInputs.push(input);
+        const created: SkillDetail = {
+          ...CUSTOM_DETAIL,
+          id: input.id ?? "custom.flash-deck",
+          outputType: input.outputType ?? "flashcards",
+          output: { type: input.outputType ?? "flashcards", from: "{{ run.output }}" },
+          promptTemplates: input.promptTemplates,
+        };
+        store.set(created.id, created);
+        return created;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    fireEvent.click(await screen.findByTestId("skills-create-btn"));
+    await screen.findByTestId("skill-editor-modal");
+
+    fireEvent.change(screen.getByTestId("skill-editor-slug"), {
+      target: { value: "custom.flash-deck" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-zh"), {
+      target: { value: "闪卡生成器" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-en"), {
+      target: { value: "Flash Deck" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-output-type"), {
+      target: { value: "flashcards" },
+    });
+
+    const enPrompt = screen.getByTestId("skill-editor-template-prompts/main.en-US.md.j2") as HTMLTextAreaElement;
+    expect(enPrompt.value).toContain("flashcards_v1");
+
+    // Toggling to Advanced YAML must emit format: json + schema: flashcards_v1
+    fireEvent.click(screen.getByTestId("skill-editor-yaml-toggle"));
+    const yamlBox = (await screen.findByTestId("skill-editor-yaml-textarea")) as HTMLTextAreaElement;
+    expect(yamlBox.value).toContain("format: json");
+    expect(yamlBox.value).toContain("schema: flashcards_v1");
+
+    // Toggle back to visual mode and save
+    fireEvent.click(screen.getByTestId("skill-editor-yaml-toggle"));
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("skill-editor-modal")).not.toBeInTheDocument();
+    });
+    expect(savedInputs).toHaveLength(1);
+    expect(savedInputs[0].outputType).toBe("flashcards");
+    expect(savedInputs[0].promptTemplates["prompts/main.en-US.md.j2"]).toContain("flashcards_v1");
+  });
 });

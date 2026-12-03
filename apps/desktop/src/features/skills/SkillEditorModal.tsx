@@ -14,6 +14,64 @@ import {
 
 const STAGES: SkillStage[] = ["learn", "any", "preview", "practice", "mistakes", "review"];
 const SCOPES: SkillScope[] = ["course", "plan", "material", "section", "mistake"];
+const OUTPUT_TYPES = [
+  "document",
+  "knowledge_points",
+  "questions",
+  "quiz",
+  "flashcards",
+  "mistake_classification",
+  "mistake_variants",
+] as const;
+
+function structuredSchemaForOutputType(outputType: string): string | null {
+  switch (outputType.trim()) {
+    case "knowledge_points":
+      return "knowledge_points_v1";
+    case "questions":
+    case "quiz":
+    case "mistake_variants":
+      return "questions_v1";
+    case "flashcards":
+      return "flashcards_v1";
+    case "mistake_classification":
+      return "mistake_classification_v1";
+    case "grade_result":
+      return "grade_result_v1";
+    default:
+      return null;
+  }
+}
+
+function defaultSchemaHint(schema: string): string {
+  switch (schema) {
+    case "knowledge_points_v1":
+      return '{"knowledgePoints": [{"title": "...", "summary": "...", "difficulty": 1, "importance": 3, "tags": ["..."], "chunkIds": ["..."], "prerequisites": []}]}';
+    case "questions_v1":
+      return '{"questions": [{"kind": "single_choice", "difficulty": "basic", "stem": "...", "options": ["..."], "answer_key": "...", "rubric": null, "explanation": "...", "tags": ["practice"]}]}';
+    case "flashcards_v1":
+      return '{"flashcards": [{"front": "...", "back": "...", "hint": null, "citations": ["..."], "tags": ["review"]}]}';
+    case "mistake_classification_v1":
+      return '{"error_type": "concept_unclear", "error_reason": "...", "diagnosis": "...", "kp_title": null}';
+    default:
+      return "{}";
+  }
+}
+
+function buildDefaultPromptsForOutputType(outputType: string): Record<string, string> {
+  const schema = structuredSchemaForOutputType(outputType);
+  if (!schema) {
+    return {
+      "prompts/main.zh-CN.md.j2": DEFAULT_PROMPT_ZH,
+      "prompts/main.en-US.md.j2": DEFAULT_PROMPT_EN,
+    };
+  }
+  const sample = defaultSchemaHint(schema);
+  return {
+    "prompts/main.zh-CN.md.j2": `<!-- SYSTEM -->\n你是 KnowStar 智能学习助手。请基于提供的教材上下文生成严格符合 JSON Schema（${schema}）的结构化输出。\n- 输出语言：{{ out_lang }}\n- 仅返回合法 JSON，不要包含 Markdown 代码块或额外解释文字\n- 示例结构：${sample}\n\n<!-- USER -->\n资料上下文：\n{{ ctx.output.formattedContext }}\n\n{% if custom_prompt %}\n补充要求：\n{{ custom_prompt }}\n{% endif %}`,
+    "prompts/main.en-US.md.j2": `<!-- SYSTEM -->\nYou are KnowStar's study assistant. Generate strict JSON matching schema ${schema} grounded in the provided context.\n- Language: {{ out_lang }}\n- Return ONLY valid JSON (no markdown fences or extra prose)\n- Schema shape: ${sample}\n\n<!-- USER -->\nSource context:\n{{ ctx.output.formattedContext }}\n\n{% if custom_prompt %}\nAdditional instructions:\n{{ custom_prompt }}\n{% endif %}`,
+  };
+}
 
 const DEFAULT_PROMPT_ZH = `<!-- SYSTEM -->
 你是 KnowStar 智能学习助手。请基于提供的教材上下文生成高质量学习内容。
@@ -153,10 +211,14 @@ function buildVisualSkillYaml(opts: {
   const dZh = opts.descZh.trim() || nZh;
   const dEn = opts.descEn.trim() || nEn;
   const outType = opts.outputType.trim() || "document";
+  const schema = structuredSchemaForOutputType(outType);
   const scopeList = opts.scopes.length > 0 ? opts.scopes : ["course", "material"];
   const detailBlock = opts.detailEnabled
     ? `\n  detail:\n    type: enum\n    values:\n      - brief\n      - standard\n      - deep\n    default: "standard"`
     : "";
+  const stepOutputLines = schema
+    ? [`    output:`, `      format: json`, `      schema: ${schema}`]
+    : [`    output:`, `      format: ks-markdown`];
   return [
     `id: ${JSON.stringify(fallbackId)}`,
     `version: ${JSON.stringify(ver)}`,
@@ -186,8 +248,7 @@ function buildVisualSkillYaml(opts: {
     `    use: llm`,
     `    role: main`,
     `    prompt: ${JSON.stringify(opts.promptRef)}`,
-    `    output:`,
-    `      format: ks-markdown`,
+    ...stepOutputLines,
     `output:`,
     `  type: ${JSON.stringify(outType)}`,
     `  from: "{{ run.output }}"`,
@@ -248,6 +309,7 @@ export function SkillEditorModal({
   const [outputType, setOutputType] = useState(initialSkill?.outputType ?? "document");
   const [advancedYaml, setAdvancedYaml] = useState(startInAdvancedYaml);
   const [visualDirty, setVisualDirty] = useState(false);
+  const [promptsDirty, setPromptsDirty] = useState(Boolean(initialSkill));
   const [definitionYaml, setDefinitionYaml] = useState(() => {
     if (!initialSkill) return "";
     if (mode !== "duplicate") return initialSkill.definitionYaml;
@@ -464,14 +526,28 @@ export function SkillEditorModal({
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="skill-editor-output-type">{t("skills.editor.outputTypeLabel")}</Label>
-                  <Input
+                  <Select
                     id="skill-editor-output-type"
+                    data-testid="skill-editor-output-type"
                     value={outputType}
                     onChange={(e) => {
+                      const nextType = e.target.value;
                       setVisualDirty(true);
-                      setOutputType(e.target.value);
+                      setOutputType(nextType);
+                      if (mode === "create" && !promptsDirty) {
+                        setPromptTemplates(buildDefaultPromptsForOutputType(nextType));
+                      }
                     }}
-                  />
+                  >
+                    {OUTPUT_TYPES.map((ot) => (
+                      <option key={ot} value={ot}>
+                        {t(`skills.editor.outputTypes.${ot}`)}
+                      </option>
+                    ))}
+                    {!OUTPUT_TYPES.includes(outputType as (typeof OUTPUT_TYPES)[number]) && (
+                      <option value={outputType}>{outputType}</option>
+                    )}
+                  </Select>
                 </div>
               </div>
 
@@ -590,12 +666,13 @@ export function SkillEditorModal({
                     rows={5}
                     className="font-mono text-xs"
                     value={val}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setPromptsDirty(true);
                       setPromptTemplates((prev) => ({
                         ...prev,
                         [key]: e.target.value,
-                      }))
-                    }
+                      }));
+                    }}
                   />
                 </div>
               );

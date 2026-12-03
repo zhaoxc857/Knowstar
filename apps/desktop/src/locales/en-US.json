@@ -338,6 +338,15 @@
       "versionLabel": "Version",
       "stageLabel": "Stage",
       "outputTypeLabel": "Output Type",
+      "outputTypes": {
+        "document": "Markdown Document (document)",
+        "knowledge_points": "Knowledge Points JSON (knowledge_points)",
+        "questions": "Practice Questions JSON (questions)",
+        "quiz": "Diagnostic Quiz JSON (quiz)",
+        "flashcards": "Flashcards JSON (flashcards)",
+        "mistake_classification": "Mistake Classification JSON (mistake_classification)",
+        "mistake_variants": "Mistake Variant Questions JSON (mistake_variants)"
+      },
       "scopeLabel": "Scopes",
       "nameZhLabel": "Chinese Name (zh-CN)",
       "nameEnLabel": "English Name (en-US)",

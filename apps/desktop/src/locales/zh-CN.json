@@ -338,6 +338,15 @@
       "versionLabel": "版本",
       "stageLabel": "所属阶段",
       "outputTypeLabel": "输出类型",
+      "outputTypes": {
+        "document": "Markdown 学习文档 (document)",
+        "knowledge_points": "知识点结构化 JSON (knowledge_points)",
+        "questions": "练习题结构化 JSON (questions)",
+        "quiz": "诊断测验结构化 JSON (quiz)",
+        "flashcards": "记忆闪卡结构化 JSON (flashcards)",
+        "mistake_classification": "错因归因结构化 JSON (mistake_classification)",
+        "mistake_variants": "错题变式结构化 JSON (mistake_variants)"
+      },
       "scopeLabel": "适用范围",
       "nameZhLabel": "中文名称",
       "nameEnLabel": "英文名称",

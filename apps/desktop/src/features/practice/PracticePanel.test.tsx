@@ -611,4 +611,131 @@ describe("PracticePanel", () => {
     await waitFor(() => expect(submittedAnswers).toHaveLength(1));
     expect(JSON.parse(submittedAnswers[0])).toEqual({ selected: "True" });
   });
+
+  it("ignores stale submitMutation and appealMutation completions after navigating to next question", async () => {
+    const Q1: QuestionView = {
+      ...Q_SUBJ,
+      id: "q-race-1",
+      stem: "Race Question 1",
+      answerKey: "Q1 Reference Answer",
+    };
+    const Q2: QuestionView = {
+      ...Q_SUBJ,
+      id: "q-race-2",
+      stem: "Race Question 2",
+      answerKey: "Q2 Reference Answer",
+    };
+    const all = [Q1, Q2];
+    const attemptsByQ: Record<string, AttemptView[]> = {
+      "q-race-1": [
+        {
+          id: "att-existing-1",
+          questionId: "q-race-1",
+          answerJson: JSON.stringify({ text: "prior" }),
+          isCorrect: false,
+          score: 0.2,
+          maxScore: 1.0,
+          feedback: "Prior feedback",
+          gradingMode: "rubric",
+          rubricBreakdown: [],
+          mistakeId: null,
+          originalScore: null,
+          originalFeedback: null,
+          appealed: false,
+          appealReason: null,
+          appealedScore: null,
+          appealedFeedback: null,
+          appealedAt: null,
+          createdAt: 900,
+          updatedAt: 900,
+        },
+      ],
+      "q-race-2": [],
+    };
+
+    let resolveSubmit!: (att: AttemptView) => void;
+    let resolveAppeal!: (att: AttemptView) => void;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "question_get") {
+        const { questionId } = args as { questionId: string };
+        return all.find((q) => q.id === questionId) ?? null;
+      }
+      if (cmd === "attempts_list") {
+        const { questionId } = args as { questionId: string };
+        return attemptsByQ[questionId] ?? [];
+      }
+      if (cmd === "question_submit_attempt") {
+        return new Promise<AttemptView>((res) => {
+          resolveSubmit = res;
+        });
+      }
+      if (cmd === "attempt_appeal") {
+        return new Promise<AttemptView>((res) => {
+          resolveAppeal = res;
+        });
+      }
+      return undefined;
+    });
+
+    const kpById = new Map(KPS.map((kp) => [kp.id, kp]));
+    renderWithProviders(
+      <QuizRunner questionIds={["q-race-1", "q-race-2"]} kpById={kpById} onBackToBank={() => {}} />,
+    );
+
+    expect(await screen.findByTestId("quiz-question-q-race-1")).toBeInTheDocument();
+    const textarea = await screen.findByPlaceholderText(/请输入你的答案/);
+    fireEvent.change(textarea, { target: { value: "Slow Q1 answer" } });
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+
+    // Start slow appeal on existing Q1 attempt too
+    fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-existing-1"));
+    const appealBox = screen.getByPlaceholderText(/说明你的等价推导过程/);
+    fireEvent.change(appealBox, { target: { value: "Slow Q1 appeal" } });
+    fireEvent.click(screen.getByTestId("attempt-appeal-submit-att-existing-1"));
+
+    // Navigate to Q2 before either mutation resolves
+    fireEvent.click(screen.getByRole("button", { name: "下一题" }));
+    expect(await screen.findByTestId("quiz-question-q-race-2")).toBeInTheDocument();
+    expect(screen.getByTestId("quiz-submit-btn")).toBeDisabled();
+
+    // Resolve both Q1 mutations while user is on Q2
+    await act(async () => {
+      resolveSubmit({
+        id: "att-stale-1",
+        questionId: "q-race-1",
+        answerJson: JSON.stringify({ text: "Slow Q1 answer" }),
+        isCorrect: false,
+        score: 0.3,
+        maxScore: 1.0,
+        feedback: "STALE_Q1_FEEDBACK_ON_Q2",
+        gradingMode: "rubric",
+        rubricBreakdown: [],
+        mistakeId: null,
+        originalScore: null,
+        originalFeedback: null,
+        appealed: false,
+        appealReason: null,
+        appealedScore: null,
+        appealedFeedback: null,
+        appealedAt: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      });
+      resolveAppeal({
+        ...attemptsByQ["q-race-1"][0],
+        appealed: true,
+        appealReason: "Slow Q1 appeal",
+        appealedScore: 1.0,
+        appealedFeedback: "STALE_Q1_APPEAL_ON_Q2",
+        score: 1.0,
+        isCorrect: true,
+        updatedAt: 1100,
+      });
+    });
+
+    expect(screen.queryByTestId("quiz-latest-result")).not.toBeInTheDocument();
+    expect(screen.queryByText("STALE_Q1_FEEDBACK_ON_Q2")).not.toBeInTheDocument();
+    expect(screen.queryByText("STALE_Q1_APPEAL_ON_Q2")).not.toBeInTheDocument();
+  });
 });

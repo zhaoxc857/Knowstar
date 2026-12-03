@@ -177,6 +177,78 @@ pub struct LoadedSkill {
     pub templates: HashMap<String, String>,
 }
 
+fn is_generic_skill_stem(stem: &str) -> bool {
+    matches!(
+        stem.trim().to_ascii_lowercase().as_str(),
+        "skill" | "readme" | "index"
+    )
+}
+
+pub fn structured_schema_for_output_type(output_type: &str) -> Option<&'static str> {
+    match output_type.trim() {
+        "knowledge_points" => Some("knowledge_points_v1"),
+        "questions" | "quiz" | "mistake_variants" => Some("questions_v1"),
+        "flashcards" => Some("flashcards_v1"),
+        "mistake_classification" => Some("mistake_classification_v1"),
+        "grade_result" => Some("grade_result_v1"),
+        _ => None,
+    }
+}
+
+fn extract_output_step_refs(from: &str) -> Vec<String> {
+    let inner = from
+        .trim()
+        .strip_prefix("{{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .map(str::trim)
+        .unwrap_or(from.trim());
+    inner
+        .split(" or ")
+        .filter_map(|part| part.trim().strip_suffix(".output"))
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn structured_output_rules_for_schema(schema: &str) -> &'static str {
+    match schema {
+        "knowledge_points_v1" => {
+            "KnowStar Output Rules:\n\
+             - Write `title`, `summary`, and `tags` in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+             - Return ONLY valid JSON (no markdown code fences or extra prose) matching:\n\
+               {\"knowledgePoints\": [{\"title\": \"...\", \"summary\": \"...\", \"difficulty\": 1, \"importance\": 3, \"tags\": [\"...\"], \"chunkIds\": [\"exact chunk_id from [chunk:<id>|p.<page>]\"], \"prerequisites\": [\"...\"]}]}\n\
+             - Use inline `$...$` for math and double-escape JSON backslashes (e.g. `\\\\frac`)."
+        }
+        "questions_v1" => {
+            "KnowStar Output Rules:\n\
+             - Write stems, options, and explanations in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+             - Return ONLY valid JSON (no markdown code fences or extra prose) matching:\n\
+               {\"questions\": [{\"kind\": \"single_choice | multi_choice | tf | fill_blank | short_answer | calculation | proof\", \"difficulty\": \"basic | intermediate | challenge\", \"stem\": \"...\", \"options\": [\"Clean option without A./B. prefix; [] for non-choice\"], \"answer_key\": \"...\", \"rubric\": \"Required for subjective kinds, else null\", \"explanation\": \"...\", \"tags\": [\"practice\"]}]}\n\
+             - Use ONLY `$...$` / `$$...$$` for math and double-escape JSON backslashes (e.g. `\\\\frac`)."
+        }
+        "flashcards_v1" => {
+            "KnowStar Output Rules:\n\
+             - Write `front`, `back`, `hint`, and `tags` in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+             - Return ONLY valid JSON (no markdown code fences or extra prose) matching:\n\
+               {\"flashcards\": [{\"front\": \"...\", \"back\": \"...\", \"hint\": null, \"citations\": [\"exact chunk_id\"], \"tags\": [\"review\"]}]}\n\
+             - Use ONLY `$...$` / `$$...$$` for math and double-escape JSON backslashes (e.g. `\\\\frac`)."
+        }
+        "mistake_classification_v1" => {
+            "KnowStar Output Rules:\n\
+             - Write `error_reason` and `diagnosis` in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+             - Return ONLY valid JSON (no markdown code fences or extra prose) matching:\n\
+               {\"error_type\": \"concept_unclear | misread_question | calculation_error | method_unknown | knowledge_gap\", \"error_reason\": \"...\", \"diagnosis\": \"...\", \"kp_title\": null}"
+        }
+        "grade_result_v1" => {
+            "KnowStar Output Rules:\n\
+             - Write `feedback` in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+             - Return ONLY valid JSON (no markdown code fences or extra prose) matching:\n\
+               {\"is_correct\": true, \"score\": 1.0, \"feedback\": \"...\"}"
+        }
+        _ => "",
+    }
+}
+
 fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> AppResult<()> {
     if steps.is_empty() {
         return Err(AppError::skill_invalid("Skill steps cannot be empty"));
@@ -268,6 +340,70 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
 
     let mut seen_ids = HashSet::new();
     validate_steps(&def.steps, &mut seen_ids)?;
+
+    if let Some(expected_schema) = structured_schema_for_output_type(&def.output.output_type) {
+        let step_refs = extract_output_step_refs(&def.output.from);
+        if step_refs.is_empty() {
+            return Err(AppError::skill_invalid(format!(
+                "Structured output.type '{}' must reference a step output via output.from (e.g. '{{{{ run.output }}}}')",
+                def.output.output_type
+            )));
+        }
+        for step_ref in &step_refs {
+            let step = def
+                .steps
+                .iter()
+                .find(|s| s.id == *step_ref)
+                .ok_or_else(|| {
+                    AppError::skill_invalid(format!(
+                        "Skill output.from references unknown step '{}'",
+                        step_ref
+                    ))
+                })?;
+            match step.step_use {
+                StepKind::Llm => {
+                    let fmt = step
+                        .output
+                        .as_ref()
+                        .map(|o| o.format.trim())
+                        .unwrap_or("text");
+                    if fmt != "json" {
+                        return Err(AppError::skill_invalid(format!(
+                            "Structured output.type '{}' requires step '{}' to set output.format 'json' (found '{}')",
+                            def.output.output_type, step.id, fmt
+                        )));
+                    }
+                    if let Some(schema) = step.output.as_ref().and_then(|o| o.schema.as_deref())
+                        && schema.trim() != expected_schema
+                    {
+                        return Err(AppError::skill_invalid(format!(
+                            "Structured output.type '{}' requires schema '{}', got '{}'",
+                            def.output.output_type, expected_schema, schema
+                        )));
+                    }
+                }
+                StepKind::Validate => {
+                    if let Some(schema) = step.with.get("schema").and_then(|v| v.as_str())
+                        && schema.trim() != expected_schema
+                    {
+                        return Err(AppError::skill_invalid(format!(
+                            "Structured output.type '{}' requires validate schema '{}', got '{}'",
+                            def.output.output_type, expected_schema, schema
+                        )));
+                    }
+                }
+                StepKind::Reduce => {}
+                StepKind::Render | StepKind::Retrieve | StepKind::Map | StepKind::Vision => {
+                    return Err(AppError::skill_invalid(format!(
+                        "Structured output.type '{}' cannot use '{}' step '{}' as final output",
+                        def.output.output_type,
+                        step.step_use.as_str(),
+                        step.id
+                    )));
+                }
+            }
+        }
+    }
 
     Ok(def)
 }
@@ -1194,6 +1330,18 @@ pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppR
             );
         }
 
+        let step_output = if let Some(schema) = structured_schema_for_output_type(&output_type) {
+            SkillStepOutput {
+                format: "json".to_string(),
+                schema: Some(schema.to_string()),
+            }
+        } else {
+            SkillStepOutput {
+                format: "ks-markdown".to_string(),
+                schema: None,
+            }
+        };
+
         let built = SkillDefinition {
             id: raw_id.to_string(),
             version,
@@ -1224,10 +1372,7 @@ pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppR
                     prompt: Some(prompt_ref),
                     when: None,
                     with: serde_json::Value::Null,
-                    output: Some(SkillStepOutput {
-                        format: "ks-markdown".to_string(),
-                        schema: None,
-                    }),
+                    output: Some(step_output),
                     over: None,
                     steps: Vec::new(),
                 },
@@ -1451,6 +1596,16 @@ pub fn skill_import_md(
                 "Cannot overwrite builtin skill '{raw_id}'"
             )));
         }
+        let already_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM skill WHERE slug = ?1 AND deleted_at IS NULL)",
+            [raw_id],
+            |r| r.get(0),
+        )?;
+        if already_exists {
+            return Err(AppError::skill_invalid(format!(
+                "Skill '{raw_id}' already exists"
+            )));
+        }
         raw_id.to_string()
     } else {
         let name_seed = name
@@ -1458,24 +1613,37 @@ pub fn skill_import_md(
             .or_else(|| name.get("zh-CN"))
             .map(String::as_str)
             .unwrap_or("");
-        let derived = file_stem
+        let non_generic_stem = file_stem
+            .filter(|s| !is_generic_skill_stem(s))
             .map(slugify_ascii)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let derived = non_generic_stem
             .or_else(|| {
                 let s = slugify_ascii(name_seed);
                 if s.is_empty() { None } else { Some(s) }
             })
             .unwrap_or_else(|| format!("skill-{}", short_fnv_hex(name_seed)));
-        let candidate = if derived.starts_with("custom.") {
+        let base_candidate = if derived.starts_with("custom.") {
             derived
         } else {
             format!("custom.{derived}")
         };
-        if is_builtin_slug(&candidate) {
-            format!("custom.{candidate}")
+        let base_candidate = if is_builtin_slug(&base_candidate) {
+            format!("custom.{base_candidate}")
         } else {
-            candidate
+            base_candidate
+        };
+        let mut candidate = base_candidate.clone();
+        let mut suffix = 2usize;
+        while conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM skill WHERE slug = ?1 AND deleted_at IS NULL)",
+            [&candidate],
+            |r| r.get::<_, bool>(0),
+        )? {
+            candidate = format!("{base_candidate}-{suffix}");
+            suffix += 1;
         }
+        candidate
     };
 
     let version = fm
@@ -1607,6 +1775,17 @@ pub fn skill_import_md(
         );
     }
 
+    let structured_schema = structured_schema_for_output_type(&output_type);
+    let output_rules = if let Some(schema) = structured_schema {
+        structured_output_rules_for_schema(schema).to_string()
+    } else {
+        "KnowStar Output Rules:\n\
+         - Write the response in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+         - Ground factual claims in the provided source context and attach inline citations `[[cite:<chunkId>|p.<page>]]` outside math delimiters, copied verbatim from `[chunk:<chunkId>|p.<page>]`.\n\
+         - Format inline math with `$...$` and display math with blank-line-separated `$$...$$` (never `\\(...\\)` or `\\[...\\]`)."
+            .to_string()
+    };
+
     let neutralized_body = body
         .trim()
         .replace("<!-- KS_USER -->", "<!-- USER -->")
@@ -1615,10 +1794,7 @@ pub fn skill_import_md(
     let template_content = format!(
         "<!-- KS_SYSTEM -->\n\
          {{% raw %}}{safe_body}{{% endraw %}}\n\n\
-         KnowStar Output Rules:\n\
-         - Write the response in {{{{ out_lang }}}} ({{% if out_lang == 'zh-CN' %}}简体中文{{% else %}}English{{% endif %}}).\n\
-         - Ground factual claims in the provided source context and attach inline citations `[[cite:<chunkId>|p.<page>]]` outside math delimiters, copied verbatim from `[chunk:<chunkId>|p.<page>]`.\n\
-         - Format inline math with `$...$` and display math with blank-line-separated `$$...$$` (never `\\(...\\)` or `\\[...\\]`).\n\n\
+         {output_rules}\n\n\
          <!-- KS_USER -->\n\
          Source context:\n\
          {{{{ ctx.output.formattedContext }}}}\n\n\
@@ -1630,6 +1806,18 @@ pub fn skill_import_md(
 
     let mut templates = HashMap::new();
     templates.insert("prompts/skill.md.j2".to_string(), template_content);
+
+    let run_step_output = if let Some(schema) = structured_schema {
+        SkillStepOutput {
+            format: "json".to_string(),
+            schema: Some(schema.to_string()),
+        }
+    } else {
+        SkillStepOutput {
+            format: "ks-markdown".to_string(),
+            schema: None,
+        }
+    };
 
     let def = SkillDefinition {
         id: skill_id,
@@ -1661,10 +1849,7 @@ pub fn skill_import_md(
                 prompt: Some("prompts/skill.md.j2".to_string()),
                 when: None,
                 with: serde_json::Value::Null,
-                output: Some(SkillStepOutput {
-                    format: "ks-markdown".to_string(),
-                    schema: None,
-                }),
+                output: Some(run_step_output),
                 over: None,
                 steps: Vec::new(),
             },
@@ -2037,5 +2222,118 @@ mod tests {
         assert!(imported.skill_md.contains("KnowStar Output Rules:"));
         assert!(imported.skill_md.contains("Custom body bullet that must survive round-trip."));
         assert!(!imported.skill_md.contains("<!-- KS_USER -->"));
+    }
+
+    #[test]
+    fn skill_import_md_generic_filename_uses_name_and_prevents_collision_overwrite() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        let s1 = skill_import_md(
+            &conn,
+            "---\nname: Algebra Tutor\ndescription: Linear algebra coach\n---\n\nHelp with eigenvalues.\n",
+            Some("SKILL.md"),
+        )
+        .unwrap();
+        assert_eq!(s1.id, "custom.algebra-tutor");
+
+        let s2 = skill_import_md(
+            &conn,
+            "---\nname: Chemistry Helper\ndescription: Organic chemistry coach\n---\n\nHelp with reaction mechanisms.\n",
+            Some("SKILL.md"),
+        )
+        .unwrap();
+        assert_eq!(s2.id, "custom.chemistry-helper");
+
+        // Same derived name must auto-disambiguate rather than overwrite
+        let s3 = skill_import_md(
+            &conn,
+            "---\nname: Algebra Tutor\ndescription: Another algebra variant\n---\n\nFocus on SVD.\n",
+            Some("README.md"),
+        )
+        .unwrap();
+        assert_eq!(s3.id, "custom.algebra-tutor-2");
+
+        // Explicit id collision must return skill_invalid instead of silently overwriting
+        let dup_explicit = skill_import_md(
+            &conn,
+            "---\nid: custom.algebra-tutor\nname: Overwrite Attempt\n---\n\nNope.\n",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(dup_explicit.code, "skill_invalid");
+
+        // All three imported skills coexist in DB
+        assert_eq!(
+            skill_get(&conn, "custom.algebra-tutor").unwrap().name["en-US"],
+            "Algebra Tutor"
+        );
+        assert_eq!(
+            skill_get(&conn, "custom.chemistry-helper").unwrap().name["en-US"],
+            "Chemistry Helper"
+        );
+        assert_eq!(
+            skill_get(&conn, "custom.algebra-tutor-2").unwrap().description["en-US"],
+            "Another algebra variant"
+        );
+    }
+
+    #[test]
+    fn structured_output_type_configures_json_step_and_rejects_mismatched_yaml() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+
+        // 1. SKILL.md with output_type: flashcards sets format: json + flashcards_v1 + JSON prompt rules
+        let md = "---\nname: MD Flashcards\ndescription: Flashcards via SKILL.md\nstage: review\noutput_type: flashcards\n---\n\nCreate active-recall flashcards.\n";
+        let imported = skill_import_md(&conn, md, Some("SKILL.md")).unwrap();
+        assert_eq!(imported.id, "custom.md-flashcards");
+        assert_eq!(imported.output_type, "flashcards");
+        let run_step = imported.steps.iter().find(|s| s.id == "run").unwrap();
+        let step_out = run_step.output.as_ref().unwrap();
+        assert_eq!(step_out.format, "json");
+        assert_eq!(step_out.schema.as_deref(), Some("flashcards_v1"));
+        assert!(
+            imported.prompt_templates["prompts/skill.md.j2"].contains("\"flashcards\""),
+            "expected structured JSON rules in imported template"
+        );
+
+        // 2. Visual custom skill with output_type: questions sets format: json + questions_v1
+        let visual = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.visual-quiz".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("practice".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Visual Quiz".to_string())])),
+                description: None,
+                detail_enabled: Some(false),
+                output_type: Some("questions".to_string()),
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    (
+                        "prompts/main.zh-CN.md.j2".to_string(),
+                        "<!-- SYSTEM -->\n生成 JSON\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                    (
+                        "prompts/main.en-US.md.j2".to_string(),
+                        "<!-- SYSTEM -->\nGenerate JSON\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                ]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+        let v_out = visual.steps[1].output.as_ref().unwrap();
+        assert_eq!(v_out.format, "json");
+        assert_eq!(v_out.schema.as_deref(), Some("questions_v1"));
+
+        // 3. Raw YAML mismatch (structured output.type with format: ks-markdown) is rejected
+        let bad_yaml = "id: custom.bad-structured\nversion: '1.0.0'\nname:\n  zh-CN: 错\n  en-US: Bad\ndescription:\n  zh-CN: 错\n  en-US: Bad\nstage: review\nscope:\n  - material\nsteps:\n  - id: run\n    use: llm\n    role: main\n    prompt: prompts/main.{{ out_lang }}.md.j2\n    output:\n      format: ks-markdown\noutput:\n  type: flashcards\n  from: '{{ run.output }}'\n";
+        let err = parse_and_validate_skill_yaml(bad_yaml).unwrap_err();
+        assert_eq!(err.code, "skill_invalid");
+        assert!(err.message.contains("json"));
     }
 }
