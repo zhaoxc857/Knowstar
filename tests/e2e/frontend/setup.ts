@@ -159,6 +159,61 @@ export interface MockSkill {
   outputType: string;
 }
 
+export interface MockSkillStepDef {
+  id: string;
+  use: string;
+  role?: string | null;
+  prompt?: string | null;
+  when?: string | null;
+  with?: Record<string, unknown>;
+  output?: { format: string; schema?: string | null } | null;
+  over?: string | null;
+  steps?: MockSkillStepDef[];
+}
+
+export interface MockSkillOutputDef {
+  type: string;
+  from: string;
+}
+
+export interface MockSkillDetail extends MockSkill {
+  definitionYaml: string;
+  steps: MockSkillStepDef[];
+  output: MockSkillOutputDef;
+  promptTemplates: Record<string, string>;
+  skillMd: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MockTutorSession {
+  id: string;
+  title: string;
+  scopeType: string;
+  scopeId: string | null;
+  materialId: string | null;
+  kpId: string | null;
+  mistakeId: string | null;
+  artifactId: string | null;
+  providerId: string | null;
+  modelId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MockTutorMessage {
+  id: string;
+  sessionId: string;
+  role: "system" | "user" | "assistant";
+  content: string;
+  citations: MockResolvedChunk[];
+  citationsJson: string | null;
+  contextSnippet: string | null;
+  tokenIn: number;
+  tokenOut: number;
+  createdAt: string;
+}
+
 export interface MockCostEstimate {
   promptTokens: number;
   completionTokens: number;
@@ -461,10 +516,11 @@ export interface MockState {
   details: Record<string, MockMaterialDetail>;
   plans: MockStudyPlan[];
   searchHits: MockSearchHit[];
-  materialBytes: Record<string, number[]>;
+  materialBytes: Record<string, number[] | ArrayBuffer | Uint8Array>;
   slideImages: Record<string, Record<number, string>>;
   importErrorCode: string | null;
   skills: MockSkill[];
+  skillDetails: Record<string, MockSkillDetail>;
   tasks: MockTaskDetailView[];
   knowledgePoints: MockKnowledgePointView[];
   artifacts: MockArtifactDetail[];
@@ -489,6 +545,11 @@ export interface MockState {
   todayTasks: MockDailyTask[];
   ankiExports: Array<Record<string, unknown>>;
   mindmapExports: Array<Record<string, unknown>>;
+  tutorSessions: MockTutorSession[];
+  tutorMessages: Record<string, MockTutorMessage[]>;
+  tutorAutoStream: boolean;
+  tutorStreamText: string;
+  tutorErrorCode: string | null;
 }
 
 export function createInitialMockState(): MockState {
@@ -509,6 +570,7 @@ export function createInitialMockState(): MockState {
     slideImages: {},
     importErrorCode: null,
     skills: [],
+    skillDetails: {},
     tasks: [],
     knowledgePoints: [],
     artifacts: [],
@@ -536,6 +598,11 @@ export function createInitialMockState(): MockState {
     todayTasks: [],
     ankiExports: [],
     mindmapExports: [],
+    tutorSessions: [],
+    tutorMessages: {},
+    tutorAutoStream: true,
+    tutorStreamText: "Mock response ready.",
+    tutorErrorCode: null,
   };
 }
 
@@ -569,6 +636,285 @@ export const mockDialogOpen = vi.fn(async (): Promise<string | string[] | null> 
 export const mockDialogSave = vi.fn(async (): Promise<string | null> => null);
 
 let seq = 1;
+function toDetachedArrayBuffer(val: number[] | ArrayBuffer | Uint8Array): ArrayBuffer {
+  if (val instanceof ArrayBuffer) {
+    return val.slice(0);
+  }
+  const u8 = val instanceof Uint8Array ? val : new Uint8Array(val);
+  const copy = new Uint8Array(u8.byteLength);
+  copy.set(u8);
+  return copy.buffer;
+}
+
+function skillViewFromDetail(detail: MockSkillDetail): MockSkill {
+  return {
+    id: detail.id,
+    version: detail.version,
+    source: detail.source,
+    stage: detail.stage,
+    scope: [...detail.scope],
+    name: { ...detail.name },
+    description: { ...detail.description },
+    params: structuredClone(detail.params),
+    enabled: detail.enabled,
+    outputType: detail.outputType,
+  };
+}
+
+function synthesizeSkillDetail(skill: MockSkill): MockSkillDetail {
+  const now = Date.now();
+  const zhName = skill.name["zh-CN"] ?? skill.name["en-US"] ?? skill.id;
+  const enName = skill.name["en-US"] ?? skill.name["zh-CN"] ?? skill.id;
+  const zhDesc = skill.description["zh-CN"] ?? zhName;
+  const enDesc = skill.description["en-US"] ?? enName;
+  const exportSlug = skill.source === "builtin" ? skill.id.replace(/^ks\./, "custom.") : skill.id;
+  const yaml = [
+    `id: ${JSON.stringify(skill.id)}`,
+    `version: ${JSON.stringify(skill.version)}`,
+    `name:`,
+    `  zh-CN: ${JSON.stringify(zhName)}`,
+    `  en-US: ${JSON.stringify(enName)}`,
+    `description:`,
+    `  zh-CN: ${JSON.stringify(zhDesc)}`,
+    `  en-US: ${JSON.stringify(enDesc)}`,
+    `stage: ${JSON.stringify(skill.stage)}`,
+    `scope:`,
+    ...skill.scope.map((sc) => `  - ${JSON.stringify(sc)}`),
+    `steps:`,
+    `  - id: ctx`,
+    `    use: retrieve`,
+    `  - id: run`,
+    `    use: llm`,
+    `    role: main`,
+    `    prompt: "prompts/main.{{ out_lang }}.md.j2"`,
+    `output:`,
+    `  type: ${JSON.stringify(skill.outputType)}`,
+    `  from: "{{ run.output }}"`,
+  ].join("\n");
+  const promptTemplates: Record<string, string> =
+    skill.source === "skill_md"
+      ? {
+          "prompts/skill.md.j2": `<!-- KS_SYSTEM -->\nInstructions for ${enName}\n\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}`,
+        }
+      : {
+          "prompts/main.zh-CN.md.j2": `<!-- SYSTEM -->\n你是 KnowStar 助手。\n\n<!-- USER -->\n{{ ctx.output.formattedContext }}`,
+          "prompts/main.en-US.md.j2": `<!-- SYSTEM -->\nYou are KnowStar.\n\n<!-- USER -->\n{{ ctx.output.formattedContext }}`,
+        };
+  const skillMd = [
+    "---",
+    `id: ${exportSlug}`,
+    `name: ${enName}`,
+    `description: ${enDesc}`,
+    `stage: ${skill.stage}`,
+    "scope:",
+    ...skill.scope.map((sc) => `  - ${sc}`),
+    "---",
+    "",
+    `# ${enName}`,
+    "",
+    enDesc,
+  ].join("\n");
+  return {
+    ...structuredClone(skill),
+    definitionYaml: yaml,
+    steps: [
+      { id: "ctx", use: "retrieve" },
+      { id: "run", use: "llm", role: "main", prompt: "prompts/main.{{ out_lang }}.md.j2" },
+    ],
+    output: { type: skill.outputType || "document", from: "{{ run.output }}" },
+    promptTemplates,
+    skillMd,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function isValidCustomSlug(slug: string): boolean {
+  if (!slug || slug.length > 128) return false;
+  if (slug.startsWith(".") || slug.endsWith(".") || slug.includes("..") || slug.includes("/") || slug.includes("\\")) {
+    return false;
+  }
+  return /^[A-Za-z0-9._-]+$/.test(slug);
+}
+
+function slugifyAscii(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || "imported-skill";
+}
+
+function parseSimpleYamlValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseSkillMdFrontmatter(markdown: string, filename?: string | null): {
+  id: string;
+  version: string;
+  stage: string;
+  scope: string[];
+  name: Record<string, string>;
+  description: Record<string, string>;
+  outputType: string;
+  body: string;
+} {
+  const normalized = markdown.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  if (!normalized.trim()) {
+    throw { code: "skill_invalid", message: "SKILL.md content cannot be empty" };
+  }
+  const lines = normalized.split("\n");
+  let startIdx = 0;
+  while (startIdx < lines.length && lines[startIdx].trim() === "") {
+    startIdx += 1;
+  }
+  if (lines[startIdx]?.trim() !== "---") {
+    throw { code: "skill_invalid", message: "SKILL.md must begin with YAML frontmatter delimited by '---'" };
+  }
+  let endIdx = -1;
+  for (let i = startIdx + 1; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (t === "---" || t === "...") {
+      endIdx = i;
+      break;
+    }
+  }
+  if (endIdx === -1) {
+    throw { code: "skill_invalid", message: "SKILL.md YAML frontmatter is missing closing '---'" };
+  }
+  const fmLines = lines.slice(startIdx + 1, endIdx);
+  const body = lines.slice(endIdx + 1).join("\n").trim();
+  if (!body) {
+    throw { code: "skill_invalid", message: "SKILL.md instruction body cannot be empty" };
+  }
+
+  let explicitId = "";
+  let version = "1.0.0";
+  let stage = "learn";
+  let outputType = "document";
+  const scopes: string[] = [];
+  const nameMap: Record<string, string> = {};
+  const descMap: Record<string, string> = {};
+  let section: "" | "scope" | "name" | "description" | "metadata" = "";
+  let seenMappingLine = false;
+
+  for (const line of fmLines) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    const trimmed = line.trim();
+    if (indent === 0) {
+      section = "";
+      const colon = trimmed.indexOf(":");
+      if (colon === -1) {
+        throw { code: "skill_invalid", message: "SKILL.md YAML frontmatter must be a YAML mapping" };
+      }
+      seenMappingLine = true;
+      const key = trimmed.slice(0, colon).trim();
+      const val = trimmed.slice(colon + 1).trim();
+      if (key === "id" || key === "slug") {
+        explicitId = parseSimpleYamlValue(val);
+      } else if (key === "version" && val) {
+        version = parseSimpleYamlValue(val);
+      } else if (key === "stage" && val) {
+        stage = parseSimpleYamlValue(val);
+      } else if (key === "output_type" || key === "outputType") {
+        if (val) outputType = parseSimpleYamlValue(val);
+      } else if (key === "scope") {
+        if (val.startsWith("[") && val.endsWith("]")) {
+          for (const part of val.slice(1, -1).split(",")) {
+            const s = parseSimpleYamlValue(part);
+            if (s) scopes.push(s);
+          }
+        } else if (val) {
+          scopes.push(parseSimpleYamlValue(val));
+        } else {
+          section = "scope";
+        }
+      } else if (key === "name") {
+        if (val) {
+          const v = parseSimpleYamlValue(val);
+          nameMap["zh-CN"] = v;
+          nameMap["en-US"] = v;
+        } else {
+          section = "name";
+        }
+      } else if (key === "description") {
+        if (val) {
+          const v = parseSimpleYamlValue(val);
+          descMap["zh-CN"] = v;
+          descMap["en-US"] = v;
+        } else {
+          section = "description";
+        }
+      } else if (key === "metadata" && !val) {
+        section = "metadata";
+      }
+    } else if (section === "scope" && trimmed.startsWith("-")) {
+      const s = parseSimpleYamlValue(trimmed.slice(1));
+      if (s) scopes.push(s);
+    } else if (section === "name" && trimmed.includes(":")) {
+      const idx = trimmed.indexOf(":");
+      const lang = parseSimpleYamlValue(trimmed.slice(0, idx));
+      const v = parseSimpleYamlValue(trimmed.slice(idx + 1));
+      if (lang && v) nameMap[lang] = v;
+    } else if (section === "description" && trimmed.includes(":")) {
+      const idx = trimmed.indexOf(":");
+      const lang = parseSimpleYamlValue(trimmed.slice(0, idx));
+      const v = parseSimpleYamlValue(trimmed.slice(idx + 1));
+      if (lang && v) descMap[lang] = v;
+    } else if (section === "metadata" && trimmed.includes(":")) {
+      const idx = trimmed.indexOf(":");
+      const k = trimmed.slice(0, idx).trim();
+      const v = parseSimpleYamlValue(trimmed.slice(idx + 1));
+      if ((k === "id" || k === "slug") && v && !explicitId) {
+        explicitId = v;
+      }
+    }
+  }
+
+  if (!seenMappingLine && fmLines.some((l) => l.trim())) {
+    throw { code: "skill_invalid", message: "SKILL.md YAML frontmatter must be a YAML mapping" };
+  }
+
+  const headingMatch = /^#\s+(.+)$/m.exec(body);
+  const fileStem = filename ? filename.replace(/\.[^.]+$/, "").trim() : "";
+  const fallbackTitle = nameMap["en-US"] || nameMap["zh-CN"] || headingMatch?.[1]?.trim() || fileStem;
+  if (!fallbackTitle) {
+    throw { code: "skill_invalid", message: "SKILL.md must specify a skill name" };
+  }
+  if (!nameMap["zh-CN"]) nameMap["zh-CN"] = fallbackTitle;
+  if (!nameMap["en-US"]) nameMap["en-US"] = fallbackTitle;
+  if (!descMap["zh-CN"]) descMap["zh-CN"] = nameMap["zh-CN"];
+  if (!descMap["en-US"]) descMap["en-US"] = nameMap["en-US"];
+
+  const rawId = explicitId || `custom.${slugifyAscii(fileStem || fallbackTitle)}`;
+  if (!isValidCustomSlug(rawId)) {
+    throw { code: "skill_invalid", message: `Invalid skill slug '${rawId}'` };
+  }
+  const existing = mockState.skills.find((s) => s.id === rawId);
+  if (rawId.startsWith("ks.") || existing?.source === "builtin") {
+    throw { code: "skill_invalid", message: `Cannot overwrite builtin skill '${rawId}'` };
+  }
+
+  return {
+    id: rawId,
+    version,
+    stage: stage || "learn",
+    scope: scopes.length > 0 ? scopes : ["material", "course"],
+    name: nameMap,
+    description: descMap,
+    outputType,
+    body,
+  };
+}
+
 const nextId = (prefix: string) => `${prefix}-${seq++}`;
 
 function syncCourseCounts() {
@@ -907,12 +1253,12 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     case "material_read_bytes": {
       const id = String(args.id);
       if (mockState.materialBytes[id]) {
-        return structuredClone(mockState.materialBytes[id]);
+        return toDetachedArrayBuffer(mockState.materialBytes[id]);
       }
       const detail = mockState.details[id];
       if (!detail) throw { code: "material_not_found", message: id };
       const pages = Math.max(1, detail.material.pageCount || 5);
-      return Array.from(new TextEncoder().encode(`%PDF-1.4\n%PAGES:${pages}\n%%EOF\n`));
+      return toDetachedArrayBuffer(new TextEncoder().encode(`%PDF-1.4\n%PAGES:${pages}\n%%EOF\n`));
     }
     case "material_read_slide_image": {
       const materialId = String(args.materialId);
@@ -1034,9 +1380,204 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       return structuredClone(detail.sections);
     }
 
-    // M2-B IPC handlers
+    // M2-B & M5: Skills & Tasks IPC handlers
     case "skill_list":
       return structuredClone(mockState.skills);
+    case "skill_get": {
+      const slug = String(args.slug ?? "");
+      if (mockState.skillDetails[slug]) {
+        return structuredClone(mockState.skillDetails[slug]);
+      }
+      const skill = mockState.skills.find((s) => s.id === slug);
+      if (!skill) throw { code: "skill_not_found", message: slug };
+      const detail = synthesizeSkillDetail(skill);
+      mockState.skillDetails[slug] = detail;
+      return structuredClone(detail);
+    }
+    case "skill_toggle": {
+      const slug = String(args.slug ?? "");
+      const enabled = Boolean(args.enabled);
+      const skill = mockState.skills.find((s) => s.id === slug);
+      if (!skill) throw { code: "skill_not_found", message: slug };
+      skill.enabled = enabled;
+      if (mockState.skillDetails[slug]) {
+        mockState.skillDetails[slug].enabled = enabled;
+        mockState.skillDetails[slug].updatedAt = Date.now();
+      }
+      return structuredClone(skill);
+    }
+    case "skill_save_custom": {
+      const input = (args.input ?? {}) as {
+        slug?: string | null;
+        id?: string | null;
+        version?: string | null;
+        stage?: string | null;
+        scope?: string[] | null;
+        name?: Record<string, string> | null;
+        description?: Record<string, string> | null;
+        detailEnabled?: boolean | null;
+        outputType?: string | null;
+        definitionYaml?: string | null;
+        promptTemplates?: Record<string, string>;
+        enabled?: boolean | null;
+        skillMd?: string | null;
+      };
+      const origSlug = input.slug?.trim() || null;
+      if (origSlug) {
+        const origSkill = mockState.skills.find((s) => s.id === origSlug);
+        if (!origSkill) throw { code: "skill_not_found", message: origSlug };
+        if (origSkill.source === "builtin" || origSlug.startsWith("ks.")) {
+          throw { code: "skill_invalid", message: "Cannot overwrite builtin skill" };
+        }
+      }
+
+      const yamlText = input.definitionYaml?.trim() || "";
+      let targetId = input.id?.trim() || "";
+      let stage = input.stage?.trim() || "learn";
+      let version = input.version?.trim() || "1.0.0";
+      let outputType = input.outputType?.trim() || "document";
+      let scope = input.scope && input.scope.length > 0 ? [...input.scope] : ["course", "material"];
+      const nameMap = { ...(input.name ?? {}) };
+      const descMap = { ...(input.description ?? {}) };
+
+      if (yamlText) {
+        const idMatch = /^id:\s*(.+)$/m.exec(yamlText);
+        if (!idMatch) {
+          throw { code: "skill_invalid", message: "Skill YAML is missing 'id'" };
+        }
+        targetId = parseSimpleYamlValue(idMatch[1]);
+        const stageMatch = /^stage:\s*(.+)$/m.exec(yamlText);
+        if (stageMatch) stage = parseSimpleYamlValue(stageMatch[1]);
+        const verMatch = /^version:\s*(.+)$/m.exec(yamlText);
+        if (verMatch) version = parseSimpleYamlValue(verMatch[1]);
+        const outTypeMatch = /^\s+type:\s*(.+)$/m.exec(yamlText);
+        if (outTypeMatch && yamlText.includes("output:")) {
+          outputType = parseSimpleYamlValue(outTypeMatch[1]);
+        }
+        if (!yamlText.includes("steps:")) {
+          throw { code: "skill_invalid", message: "Skill YAML must define 'steps'" };
+        }
+      }
+
+      if (!targetId) {
+        targetId = origSlug ?? nextId("custom.skill");
+      }
+      if (!isValidCustomSlug(targetId)) {
+        throw { code: "skill_invalid", message: `Invalid skill slug '${targetId}'` };
+      }
+      const existingTarget = mockState.skills.find((s) => s.id === targetId);
+      if (targetId.startsWith("ks.") || existingTarget?.source === "builtin") {
+        throw { code: "skill_invalid", message: "Cannot overwrite builtin skill" };
+      }
+      if (origSlug && targetId !== origSlug && existingTarget) {
+        throw { code: "skill_invalid", message: `Skill '${targetId}' already exists` };
+      }
+
+      const promptTemplates = { ...(input.promptTemplates ?? {}) };
+      if (Object.keys(promptTemplates).length === 0) {
+        throw { code: "skill_invalid", message: "Prompt templates cannot be empty" };
+      }
+
+      const fallbackTitle = nameMap["en-US"] || nameMap["zh-CN"] || targetId;
+      if (!nameMap["zh-CN"]) nameMap["zh-CN"] = fallbackTitle;
+      if (!nameMap["en-US"]) nameMap["en-US"] = fallbackTitle;
+      if (!descMap["zh-CN"]) descMap["zh-CN"] = nameMap["zh-CN"];
+      if (!descMap["en-US"]) descMap["en-US"] = nameMap["en-US"];
+
+      const now = Date.now();
+      const prevDetail = origSlug ? mockState.skillDetails[origSlug] : undefined;
+      const params: Record<string, unknown> = {
+        out_lang: { type: "lang", default: "@ui" },
+        custom_prompt: { type: "text", optional: true },
+      };
+      if (input.detailEnabled) {
+        params.detail = { type: "enum", values: ["brief", "standard", "deep"], default: "standard" };
+      }
+      const baseSkill: MockSkill = {
+        id: targetId,
+        version,
+        source: "custom",
+        stage,
+        scope,
+        name: nameMap,
+        description: descMap,
+        params,
+        enabled: input.enabled ?? existingTarget?.enabled ?? true,
+        outputType,
+      };
+      const synthesized = synthesizeSkillDetail(baseSkill);
+      const detail: MockSkillDetail = {
+        ...synthesized,
+        definitionYaml: yamlText || synthesized.definitionYaml,
+        promptTemplates,
+        skillMd: input.skillMd?.trim() ? input.skillMd : synthesized.skillMd,
+        createdAt: prevDetail?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      if (origSlug && origSlug !== targetId) {
+        mockState.skills = mockState.skills.filter((s) => s.id !== origSlug);
+        delete mockState.skillDetails[origSlug];
+      }
+      const idx = mockState.skills.findIndex((s) => s.id === targetId);
+      const view = skillViewFromDetail(detail);
+      if (idx >= 0) {
+        mockState.skills[idx] = view;
+      } else {
+        mockState.skills.push(view);
+      }
+      mockState.skillDetails[targetId] = detail;
+      return structuredClone(detail);
+    }
+    case "skill_import_md": {
+      const markdown = String(args.markdown ?? "");
+      const filename = args.filename != null ? String(args.filename) : null;
+      const parsed = parseSkillMdFrontmatter(markdown, filename);
+      const now = Date.now();
+      const skill: MockSkill = {
+        id: parsed.id,
+        version: parsed.version,
+        source: "skill_md",
+        stage: parsed.stage,
+        scope: parsed.scope,
+        name: parsed.name,
+        description: parsed.description,
+        params: { out_lang: { type: "lang", default: "@ui" } },
+        enabled: true,
+        outputType: parsed.outputType,
+      };
+      const synthesized = synthesizeSkillDetail(skill);
+      const detail: MockSkillDetail = {
+        ...synthesized,
+        promptTemplates: {
+          "prompts/skill.md.j2": `<!-- KS_SYSTEM -->\n${parsed.body}\n\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}`,
+        },
+        skillMd: markdown,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const idx = mockState.skills.findIndex((s) => s.id === parsed.id);
+      if (idx >= 0) {
+        mockState.skills[idx] = skillViewFromDetail(detail);
+      } else {
+        mockState.skills.push(skillViewFromDetail(detail));
+      }
+      mockState.skillDetails[parsed.id] = detail;
+      return structuredClone(detail);
+    }
+    case "skill_delete_custom": {
+      const slug = String(args.slug ?? "");
+      const skill = mockState.skills.find((s) => s.id === slug);
+      if (!skill && !mockState.skillDetails[slug]) {
+        throw { code: "skill_not_found", message: slug };
+      }
+      if (skill?.source === "builtin" || slug.startsWith("ks.")) {
+        throw { code: "skill_invalid", message: "Cannot delete builtin skill" };
+      }
+      mockState.skills = mockState.skills.filter((s) => s.id !== slug);
+      delete mockState.skillDetails[slug];
+      return undefined;
+    }
     case "skill_estimate_cost": {
       if (mockState.taskErrorCode) {
         throw { code: mockState.taskErrorCode, message: `Mocked task error: ${mockState.taskErrorCode}` };
@@ -1082,18 +1623,25 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       const taskId = nextId("task");
       const artifactId = nextId("art");
       const skillId = String(req.skillId ?? "ks.learn.lecture-notes");
+      const matchedSkill = mockState.skills.find((s) => s.id === skillId);
+      if (matchedSkill && !matchedSkill.enabled) {
+        throw { code: "skill_invalid", message: `Skill '${skillId}' is disabled` };
+      }
       const scopeKind = String(req.scopeKind ?? "course");
       const scopeId = String(req.scopeId ?? "");
       const title = req.title ?? `Generated ${skillId}`;
-      const stage = skillId.startsWith("ks.preview.")
-        ? "preview"
-        : skillId.startsWith("ks.practice.")
-          ? "practice"
-          : skillId.startsWith("ks.mistakes.")
-            ? "mistakes"
-            : skillId.startsWith("ks.review.")
-              ? "review"
-              : "learn";
+      const stage = matchedSkill?.stage && matchedSkill.stage !== "any"
+        ? matchedSkill.stage
+        : skillId.startsWith("ks.preview.")
+          ? "preview"
+          : skillId.startsWith("ks.practice.")
+            ? "practice"
+            : skillId.startsWith("ks.mistakes.")
+              ? "mistakes"
+              : skillId.startsWith("ks.review.")
+                ? "review"
+                : "learn";
+      const outputType = matchedSkill?.outputType ?? "document";
       const task: MockTaskView = {
         id: taskId,
         kind: "skill",
@@ -1158,7 +1706,7 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
           taskId,
           skillId,
           stage,
-          outputType: "document",
+          outputType,
           title,
           outLang: req.outLang ?? mockState.settings.outputLang ?? mockState.settings.uiLang,
           detailTier: req.detail ?? "standard",
@@ -1937,11 +2485,16 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       );
     }
     case "knowledge_graph_get": {
-      const courseId = String(args.courseId);
+      const courseId = args.courseId ? String(args.courseId) : null;
+      const planId = args.planId ? String(args.planId) : null;
+      const materialId = args.materialId ? String(args.materialId) : null;
       const tierFor = (score: number): "weak" | "learning" | "mastered" =>
         score >= 0.78 ? "mastered" : score >= 0.45 ? "learning" : "weak";
-      const normalizeGraph = (g: { nodes: MockKnowledgeGraphNode[]; edges: MockKnowledgeGraphEdge[] }) => ({
-        courseId,
+      const normalizeGraph = (
+        g: { nodes: MockKnowledgeGraphNode[]; edges: MockKnowledgeGraphEdge[] },
+        resolvedCourseId: string | null,
+      ) => ({
+        courseId: resolvedCourseId ?? "",
         nodes: g.nodes.map((n) => ({
           ...n,
           summary: n.summary ?? "",
@@ -1956,10 +2509,46 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
         })),
         edges: g.edges.map((e) => ({ ...e, strength: e.strength ?? 1.0 })),
       });
-      if (mockState.knowledgeGraph[courseId]) {
-        return structuredClone(normalizeGraph(mockState.knowledgeGraph[courseId]));
+      const lookupKey = planId ?? materialId ?? courseId ?? "";
+      if (lookupKey && mockState.knowledgeGraph[lookupKey]) {
+        return structuredClone(normalizeGraph(mockState.knowledgeGraph[lookupKey], courseId));
       }
-      const kps = mockState.knowledgePoints.filter((kp) => kp.courseId === courseId);
+      if (planId) {
+        const plan = mockState.plans.find((p) => p.id === planId);
+        if (plan?.courseId && mockState.knowledgeGraph[plan.courseId]) {
+          return structuredClone(normalizeGraph(mockState.knowledgeGraph[plan.courseId], plan.courseId));
+        }
+        const matSet = new Set(plan?.materialIds ?? []);
+        const kps = mockState.knowledgePoints.filter(
+          (kp) =>
+            (plan?.courseId && kp.courseId === plan.courseId) ||
+            (kp.materialId != null && matSet.has(kp.materialId)),
+        );
+        const nodes: MockKnowledgeGraphNode[] = kps.map((kp) => ({
+          id: kp.id,
+          title: kp.title,
+          summary: kp.summary,
+          difficulty: kp.difficulty,
+          importance: kp.importance,
+          masteryScore: 0,
+          tier: "weak",
+          attemptCount: 0,
+          accuracy: null,
+          openMistakeCount: 0,
+          dueCardCount: 0,
+          chunkIds: kp.chunkIds ?? [],
+        }));
+        const edges: MockKnowledgeGraphEdge[] = [];
+        for (const kp of kps) {
+          for (const pid of kp.prereqIds) {
+            edges.push({ fromId: pid, toId: kp.id, strength: 1.0 });
+          }
+        }
+        return { courseId: plan?.courseId ?? "", nodes, edges };
+      }
+      const kps = mockState.knowledgePoints.filter((kp) =>
+        materialId ? kp.materialId === materialId : courseId ? kp.courseId === courseId : true,
+      );
       const nodes: MockKnowledgeGraphNode[] = kps.map((kp) => ({
         id: kp.id,
         title: kp.title,
@@ -1980,7 +2569,7 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
           edges.push({ fromId: pid, toId: kp.id, strength: 1.0 });
         }
       }
-      return { courseId, nodes, edges };
+      return { courseId: courseId ?? "", nodes, edges };
     }
     case "plan_generate_schedule": {
       const planId = String(args.planId);
@@ -2095,6 +2684,162 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
         bytesWritten: 512,
       };
     }
+    // M4: Contextual AI Tutor IPC handlers
+    case "tutor_session_list": {
+      const scopeType = args.scopeType ? String(args.scopeType) : null;
+      const scopeId = args.scopeId ? String(args.scopeId) : null;
+      const filtered = mockState.tutorSessions.filter((s) => {
+        if (scopeType && s.scopeType !== scopeType) return false;
+        if (scopeId && s.scopeId !== scopeId) return false;
+        return true;
+      });
+      filtered.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return structuredClone(filtered);
+    }
+    case "tutor_session_create": {
+      const input = (args.input ?? {}) as {
+        title?: string | null;
+        scopeType?: string | null;
+        scopeId?: string | null;
+        materialId?: string | null;
+        kpId?: string | null;
+        mistakeId?: string | null;
+        artifactId?: string | null;
+        providerId?: string | null;
+        modelId?: string | null;
+      };
+      const rawScope = (input.scopeType ?? "global").trim() || "global";
+      const scopeType =
+        rawScope === "general" || rawScope === "playground" ? "global" : rawScope;
+      const nowIso = new Date().toISOString();
+      const id = nextId("tsess");
+      const session: MockTutorSession = {
+        id,
+        title: input.title?.trim() || (mockState.settings.uiLang === "zh-CN" ? "新对话" : "New chat"),
+        scopeType,
+        scopeId: scopeType === "global" ? null : (input.scopeId ?? null),
+        materialId: input.materialId ?? (scopeType === "material" ? (input.scopeId ?? null) : null),
+        kpId: input.kpId ?? (scopeType === "kp" ? (input.scopeId ?? null) : null),
+        mistakeId: input.mistakeId ?? (scopeType === "mistake" ? (input.scopeId ?? null) : null),
+        artifactId: input.artifactId ?? (scopeType === "artifact" ? (input.scopeId ?? null) : null),
+        providerId: input.providerId ?? null,
+        modelId: input.modelId ?? null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      mockState.tutorSessions.unshift(session);
+      mockState.tutorMessages[id] = [];
+      return structuredClone(session);
+    }
+    case "tutor_session_get": {
+      const sessionId = String(args.sessionId ?? "");
+      const session = mockState.tutorSessions.find((s) => s.id === sessionId);
+      if (!session) throw { code: "tutor_session_not_found", message: sessionId };
+      return structuredClone({
+        session,
+        messages: mockState.tutorMessages[sessionId] ?? [],
+      });
+    }
+    case "tutor_session_delete": {
+      const sessionId = String(args.sessionId ?? "");
+      const idx = mockState.tutorSessions.findIndex((s) => s.id === sessionId);
+      if (idx === -1) throw { code: "tutor_session_not_found", message: sessionId };
+      mockState.tutorSessions.splice(idx, 1);
+      delete mockState.tutorMessages[sessionId];
+      return undefined;
+    }
+    case "tutor_send": {
+      const input = (args.input ?? {}) as {
+        sessionId: string;
+        content: string;
+        contextSnippet?: string | null;
+        role?: string | null;
+      };
+      const session = mockState.tutorSessions.find((s) => s.id === input.sessionId);
+      if (!session) throw { code: "tutor_session_not_found", message: String(input.sessionId) };
+      const content = String(input.content ?? "").trim();
+      if (!content) throw { code: "invalid_input", message: "Message content cannot be empty" };
+      const nowIso = new Date().toISOString();
+      if (
+        session.scopeType === "global" &&
+        (session.title === "New chat" || session.title === "新对话" || !session.title.trim())
+      ) {
+        session.title = content.slice(0, 48);
+      }
+      session.updatedAt = nowIso;
+      const userMessageId = nextId("tmsg-u");
+      const assistantMessageId = nextId("tmsg-a");
+      const streamId = nextId("stream");
+      const list = mockState.tutorMessages[session.id] ?? [];
+      list.push({
+        id: userMessageId,
+        sessionId: session.id,
+        role: "user",
+        content,
+        citations: [],
+        citationsJson: null,
+        contextSnippet: input.contextSnippet ?? null,
+        tokenIn: 0,
+        tokenOut: 0,
+        createdAt: nowIso,
+      });
+      const assistantMsg: MockTutorMessage = {
+        id: assistantMessageId,
+        sessionId: session.id,
+        role: "assistant",
+        content: "",
+        citations: [],
+        citationsJson: null,
+        contextSnippet: null,
+        tokenIn: 0,
+        tokenOut: 0,
+        createdAt: nowIso,
+      };
+      list.push(assistantMsg);
+      mockState.tutorMessages[session.id] = list;
+
+      if (mockState.tutorAutoStream !== false) {
+        const replyText = mockState.tutorStreamText || "Mock response ready.";
+        const errCode = mockState.tutorErrorCode;
+        queueMicrotask(() => {
+          if (errCode) {
+            mockState.tutorMessages[session.id] = (mockState.tutorMessages[session.id] ?? []).filter(
+              (m) => m.id !== assistantMessageId,
+            );
+            emitMockTauriEvent("llm:error", {
+              streamId,
+              sessionId: session.id,
+              messageId: assistantMessageId,
+              code: errCode,
+              message: `Mocked tutor error: ${errCode}`,
+            });
+            return;
+          }
+          assistantMsg.content = replyText;
+          assistantMsg.tokenIn = 5;
+          assistantMsg.tokenOut = 4;
+          emitMockTauriEvent("llm:delta", {
+            streamId,
+            sessionId: session.id,
+            messageId: assistantMessageId,
+            delta: replyText,
+            reasoningDelta: "Mock thinking",
+          });
+          emitMockTauriEvent("llm:done", {
+            streamId,
+            sessionId: session.id,
+            messageId: assistantMessageId,
+            content: replyText,
+            citations: [],
+            usage: { promptTokens: 5, completionTokens: 4 },
+            cancelled: false,
+          });
+        });
+      }
+      return { streamId, userMessageId, assistantMessageId };
+    }
+    case "tutor_cancel":
+      return undefined;
     default:
       throw { code: "unknown", message: `Unmocked IPC command: ${cmd}` };
   }
@@ -2107,6 +2852,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 // Initialize i18n cleanly before tests run
 import { initI18n } from "@/i18n";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 beforeAll(async () => {
   await initI18n("zh-CN");
@@ -2138,4 +2884,24 @@ afterEach(() => {
   mockState.importErrorCode = null;
   mockState.exportErrorCode = null;
   mockState.taskErrorCode = null;
+  mockState.tutorErrorCode = null;
+  mockState.tutorAutoStream = true;
+  mockState.tutorStreamText = "Mock response ready.";
+  useTutorDrawerStore.setState({
+    isOpen: false,
+    selectedSessionId: null,
+    draftPrompt: "",
+    context: {
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      page: null,
+      sectionTitle: null,
+      selectionText: null,
+      label: null,
+    },
+  });
 });

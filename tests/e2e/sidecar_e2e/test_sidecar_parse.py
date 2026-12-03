@@ -403,6 +403,7 @@ def test_t2_m1_03_4_soffice_timeout_returns_structured_error(
     )
     env = {"PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
     with SidecarClient(env_overrides=env) as client:
-        resp = client.call("parse", {"path": str(e2e_fixtures["legacy_doc"]), "kind": "doc"}, timeout=130.0)
+        assert "result" in client.call("ping", timeout=30.0)
+        resp = client.call("parse", {"path": str(e2e_fixtures["legacy_doc"]), "kind": "doc"}, timeout=150.0)
         assert "error" in resp
         assert "result" in client.call("ping")

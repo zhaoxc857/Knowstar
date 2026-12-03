@@ -13,9 +13,22 @@ M0_FEATURES = [f"M0-{i:02d}" for i in range(1, 14)]
 M1_FEATURES = [f"M1-{i:02d}" for i in range(1, 13)]
 M2_FEATURES = [f"M2-{i:02d}" for i in range(1, 16)]
 M3_FEATURES = [f"M3-{i:02d}" for i in range(1, 8)]
-ALL_KNOWN_FEATURES = set(M0_FEATURES) | set(M1_FEATURES) | set(M2_FEATURES) | set(M3_FEATURES)
+R2_FEATURES = [f"R2-{i:02d}" for i in range(2, 11)]
+M4_FEATURES = [f"M4-{i:02d}" for i in range(1, 4)]
+M5_FEATURES = [f"M5-{i:02d}" for i in range(1, 4)]
+M6_FEATURES = ["M6-01"]
+ALL_KNOWN_FEATURES = (
+    set(M0_FEATURES)
+    | set(M1_FEATURES)
+    | set(M2_FEATURES)
+    | set(M3_FEATURES)
+    | set(R2_FEATURES)
+    | set(M4_FEATURES)
+    | set(M5_FEATURES)
+    | set(M6_FEATURES)
+)
 
-VALID_MILESTONES = {"m0", "m1", "m2a", "m2b", "m2c", "m2d", "m2", "m3a", "m3b", "m3"}
+VALID_MILESTONES = {"m0", "m1", "m2a", "m2b", "m2c", "m2d", "m2", "m3a", "m3b", "m3", "r2", "m4", "m5", "m6"}
 SUBMILESTONE_FEATURES: Dict[str, List[str]] = {
     "m0": M0_FEATURES,
     "m1": M1_FEATURES,
@@ -27,12 +40,20 @@ SUBMILESTONE_FEATURES: Dict[str, List[str]] = {
     "m3a": ["M3-01", "M3-02", "M3-03"],
     "m3b": ["M3-04", "M3-05", "M3-06", "M3-07"],
     "m3": M3_FEATURES,
+    "r2": R2_FEATURES,
+    "m4": M4_FEATURES,
+    "m5": M5_FEATURES,
+    "m6": M6_FEATURES,
 }
 
 _SINGLE_FEATURE_TO_MILESTONE: Dict[str, str] = {
     **{f: "m0" for f in M0_FEATURES},
     **{f: "m1" for f in M1_FEATURES},
     **{f: ms for ms in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b") for f in SUBMILESTONE_FEATURES[ms]},
+    **{f: "r2" for f in R2_FEATURES},
+    **{f: "m4" for f in M4_FEATURES},
+    **{f: "m5" for f in M5_FEATURES},
+    **{f: "m6" for f in M6_FEATURES},
 }
 
 
@@ -42,6 +63,14 @@ def _infer_milestone(feature: str, tier: int) -> str:
         return ""
     if tier in (1, 2) and len(tokens) == 1:
         return _SINGLE_FEATURE_TO_MILESTONE.get(tokens[0], "")
+    if any(tok.startswith("M6-") for tok in tokens):
+        return "m6"
+    if any(tok.startswith("M5-") for tok in tokens):
+        return "m5"
+    if any(tok.startswith("M4-") for tok in tokens):
+        return "m4"
+    if any(tok.startswith("R2-") for tok in tokens):
+        return "r2"
     if any(tok.startswith("M3-") for tok in tokens):
         return "m3"
     if any(tok.startswith("M2-") for tok in tokens):
@@ -313,11 +342,20 @@ sys.modules.setdefault("manifest", sys.modules[__name__])
 if __package__:
     from .manifest_m2 import M2_TESTS
     from .manifest_m3 import M3_TESTS
+    from .manifest_m4 import M4_TESTS
+    from .manifest_m5 import M5_TESTS
+    from .manifest_m6 import M6_TESTS
+    from .manifest_r2 import R2_TESTS
 else:
     from manifest_m2 import M2_TESTS
     from manifest_m3 import M3_TESTS
+    from manifest_m4 import M4_TESTS
+    from manifest_m5 import M5_TESTS
+    from manifest_m6 import M6_TESTS
+    from manifest_r2 import R2_TESTS
 
-TESTS: List[TestEntry] = [*M0_M1_TESTS, *M2_TESTS, *M3_TESTS]
+TESTS: List[TestEntry] = [*M0_M1_TESTS, *M2_TESTS, *M3_TESTS, *R2_TESTS, *M4_TESTS, *M5_TESTS, *M6_TESTS]
+ALL_TESTS: List[TestEntry] = TESTS
 
 
 def validate_manifest(
@@ -466,6 +504,51 @@ def validate_manifest(
         if m3_t4_count < 5:
             errors.append(f"M3 Tier 4 count {m3_t4_count} < 5")
 
+    m4_t1_by_feat = Counter(e.feature for e in M4_TESTS if e.tier == 1)
+    m4_t2_by_feat = Counter(e.feature for e in M4_TESTS if e.tier == 2)
+    m4_t3_count = sum(1 for e in M4_TESTS if e.tier == 3)
+    m4_t4_count = sum(1 for e in M4_TESTS if e.tier == 4)
+    if M4_TESTS and (milestones is None or "m4" in req_ms):
+        for feat in M4_FEATURES:
+            if m4_t1_by_feat[feat] < 5:
+                errors.append(f"M4 feature {feat} has {m4_t1_by_feat[feat]} Tier 1 tests (< 5)")
+            if m4_t2_by_feat[feat] < 5:
+                errors.append(f"M4 feature {feat} has {m4_t2_by_feat[feat]} Tier 2 tests (< 5)")
+        if m4_t3_count < 3:
+            errors.append(f"M4 Tier 3 count {m4_t3_count} < 3")
+        if m4_t4_count < 2:
+            errors.append(f"M4 Tier 4 count {m4_t4_count} < 2")
+
+    m5_t1_by_feat = Counter(e.feature for e in M5_TESTS if e.tier == 1)
+    m5_t2_by_feat = Counter(e.feature for e in M5_TESTS if e.tier == 2)
+    m5_t3_count = sum(1 for e in M5_TESTS if e.tier == 3)
+    m5_t4_count = sum(1 for e in M5_TESTS if e.tier == 4)
+    if M5_TESTS and (milestones is None or "m5" in req_ms):
+        for feat in M5_FEATURES:
+            if m5_t1_by_feat[feat] < 5:
+                errors.append(f"M5 feature {feat} has {m5_t1_by_feat[feat]} Tier 1 tests (< 5)")
+            if m5_t2_by_feat[feat] < 5:
+                errors.append(f"M5 feature {feat} has {m5_t2_by_feat[feat]} Tier 2 tests (< 5)")
+        if m5_t3_count < 3:
+            errors.append(f"M5 Tier 3 count {m5_t3_count} < 3")
+        if m5_t4_count < 2:
+            errors.append(f"M5 Tier 4 count {m5_t4_count} < 2")
+
+    m6_t1_by_feat = Counter(e.feature for e in M6_TESTS if e.tier == 1)
+    m6_t2_by_feat = Counter(e.feature for e in M6_TESTS if e.tier == 2)
+    m6_t3_count = sum(1 for e in M6_TESTS if e.tier == 3)
+    m6_t4_count = sum(1 for e in M6_TESTS if e.tier == 4)
+    if M6_TESTS and (milestones is None or "m6" in req_ms):
+        for feat in M6_FEATURES:
+            if m6_t1_by_feat[feat] < 5:
+                errors.append(f"M6 feature {feat} has {m6_t1_by_feat[feat]} Tier 1 tests (< 5)")
+            if m6_t2_by_feat[feat] < 5:
+                errors.append(f"M6 feature {feat} has {m6_t2_by_feat[feat]} Tier 2 tests (< 5)")
+        if m6_t3_count < 1:
+            errors.append(f"M6 Tier 3 count {m6_t3_count} < 1")
+        if m6_t4_count < 2:
+            errors.append(f"M6 Tier 4 count {m6_t4_count} < 2")
+
     summary = {
         "total": len(TESTS),
         "tier1": sum(1 for e in TESTS if e.tier == 1),
@@ -484,6 +567,24 @@ def validate_manifest(
         "m3_tier2": sum(1 for e in M3_TESTS if e.tier == 2),
         "m3_tier3": m3_t3_count,
         "m3_tier4": m3_t4_count,
+        "r2_total": len(R2_TESTS),
+        "r2_tier1": sum(1 for e in R2_TESTS if e.tier == 1),
+        "r2_tier2": sum(1 for e in R2_TESTS if e.tier == 2),
+        "m4_total": len(M4_TESTS),
+        "m4_tier1": sum(1 for e in M4_TESTS if e.tier == 1),
+        "m4_tier2": sum(1 for e in M4_TESTS if e.tier == 2),
+        "m4_tier3": m4_t3_count,
+        "m4_tier4": m4_t4_count,
+        "m5_total": len(M5_TESTS),
+        "m5_tier1": sum(1 for e in M5_TESTS if e.tier == 1),
+        "m5_tier2": sum(1 for e in M5_TESTS if e.tier == 2),
+        "m5_tier3": m5_t3_count,
+        "m5_tier4": m5_t4_count,
+        "m6_total": len(M6_TESTS),
+        "m6_tier1": sum(1 for e in M6_TESTS if e.tier == 1),
+        "m6_tier2": sum(1 for e in M6_TESTS if e.tier == 2),
+        "m6_tier3": m6_t3_count,
+        "m6_tier4": m6_t4_count,
     }
     return len(errors) == 0, errors, summary
 

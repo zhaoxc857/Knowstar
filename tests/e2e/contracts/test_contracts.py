@@ -1005,3 +1005,31 @@ def test_m1_10_struct_and_event_field_parity() -> None:
     ts_ev = _extract_ts_import_event_variants(ipc_ts)
     rs_ev = _extract_rust_import_event_variants(materials_rs)
     assert ts_ev == rs_ev, f"ImportEvent mismatch: ts={ts_ev} vs rs={rs_ev}"
+
+
+@pytest.mark.baseline
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_all_tauri_commands_parity_across_rust_and_ts() -> None:
+    """Full-crate IPC parity: every #[tauri::command] in commands.rs matches lib.rs generate_handler! and ipc.ts invoke()."""
+    ipc_ts = _strip_ts_comments((DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8"))
+    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    commands_path = SRC_TAURI / "src" / "commands.rs"
+    if not commands_path.exists():
+        commands_path = SRC_TAURI / "src" / "commands"
+
+    ts_cmds = _extract_ts_invoked_commands(ipc_ts)
+    rust_registered = _extract_rust_registered_commands(lib_rs)
+    rust_declared = _extract_rust_tauri_commands(commands_path)
+
+    assert len(rust_declared) >= 86, f"Expected at least 86 Tauri commands, found {len(rust_declared)}"
+    assert rust_declared == rust_registered, (
+        f"commands.rs vs lib.rs mismatch: "
+        f"only_in_commands={sorted(rust_declared - rust_registered)}, "
+        f"only_in_lib={sorted(rust_registered - rust_declared)}"
+    )
+    assert rust_registered == ts_cmds, (
+        f"lib.rs vs ipc.ts mismatch: "
+        f"only_in_rust={sorted(rust_registered - ts_cmds)}, "
+        f"only_in_ts={sorted(ts_cmds - rust_registered)}"
+    )

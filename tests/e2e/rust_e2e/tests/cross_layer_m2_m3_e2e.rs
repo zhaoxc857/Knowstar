@@ -1,3 +1,4 @@
+#![cfg(any(feature = "m2", feature = "m3"))]
 //! Tier 3 Cross-Layer M2 & M3 Rust E2E Tests.
 //!
 //! M2 cross-layer tests (`*_m2_*`) run under `--features m2`.
@@ -32,9 +33,6 @@ use knowstar_lib::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settin
 use knowstar_lib::sidecar::SidecarManager;
 use knowstar_lib::skills::seed_builtin_skills;
 use knowstar_lib::state::AppState;
-#[cfg(feature = "m3")]
-use knowstar_lib::tasks::{RunSkillRequest, noop_emitter, run_skill_task_to_completion};
-#[cfg(not(feature = "m3"))]
 use knowstar_lib::tasks::{RunSkillRequest, noop_emitter, run_skill_task_to_completion};
 #[cfg(feature = "m3")]
 use rusqlite::Connection;

@@ -476,7 +476,9 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
     expect(within(card).getByText("Algorithms")).toBeInTheDocument();
     fireEvent.click(within(card).getByLabelText("Delete"));
 
-    expect(window.confirm).toHaveBeenCalled();
+    expect(window.confirm).not.toHaveBeenCalled();
+    await screen.findByTestId("confirm-modal");
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("course_delete", { id: "c1" }));
     expect(await screen.findByText("No courses yet")).toBeInTheDocument();
     expect(screen.queryByTestId("course-card-c1")).not.toBeInTheDocument();

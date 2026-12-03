@@ -1,0 +1,707 @@
+#![cfg(feature = "m5")]
+//! M5 Skills Manager, Custom Skills & SKILL.md Import/Export E2E Tests (Tiers 1 & 2).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use knowstar_lib::db::{now_millis, open_db};
+use knowstar_lib::llm::ModelCaps;
+use knowstar_lib::llm::gateway::{LlmGateway, RetryConfig};
+use knowstar_lib::llm::transport::DirectHttpTransport;
+use knowstar_lib::materials::course_create;
+use knowstar_lib::providers::{
+    ProviderInput, ProviderKind, save_fetched_models, set_model_caps, upsert_provider,
+};
+use knowstar_lib::secrets::MemoryStore;
+use knowstar_lib::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
+use knowstar_lib::sidecar::SidecarManager;
+use knowstar_lib::skills::template::{build_jinja_env, render_named_template, split_system_user_messages};
+use knowstar_lib::skills::{
+    SaveCustomSkillInput, get_skill_bundle, seed_builtin_skills, skill_delete_custom, skill_get,
+    skill_import_md, skill_list, skill_save_custom, skill_toggle,
+};
+use knowstar_lib::state::AppState;
+use knowstar_lib::tasks::{
+    RunSkillRequest, TaskStatus, artifact_get, noop_emitter, run_skill_task_to_completion,
+};
+use rusqlite::params;
+use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn setup_m5_state() -> (tempfile::TempDir, Arc<AppState>) {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().join("app_data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
+    seed_builtin_skills(&conn).unwrap();
+
+    let http = reqwest::Client::new();
+    let llm = Arc::new(LlmGateway::with_transport(
+        Arc::new(DirectHttpTransport::new(http.clone())),
+        RetryConfig::no_retry(),
+        5,
+    ));
+    let state = Arc::new(AppState {
+        db: Mutex::new(conn),
+        secrets: Arc::new(MemoryStore::new()),
+        http,
+        llm,
+        streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+        tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+        sidecar: Arc::new(SidecarManager::new(None)),
+        data_dir,
+        resource_dir: None,
+        app_version: "0.1.0".to_string(),
+    });
+    (dir, state)
+}
+
+fn configure_mock_main(state: &Arc<AppState>, base_url: &str) {
+    let mut conn = state.db.lock().unwrap();
+    let prov = upsert_provider(
+        &conn,
+        state.secrets.as_ref(),
+        ProviderInput {
+            id: None,
+            name: "M5MockProvider".to_string(),
+            kind: ProviderKind::OpenaiCompatible,
+            base_url: base_url.to_string(),
+            api_key: Some("sk-m5-test".to_string()),
+        },
+    )
+    .unwrap();
+    save_fetched_models(&mut conn, &prov.id, &["mock-main".to_string()]).unwrap();
+    set_model_caps(
+        &conn,
+        &prov.id,
+        "mock-main",
+        &ModelCaps {
+            vision: false,
+            json: true,
+            tools: true,
+            reasoning: false,
+            context_window: Some(64_000),
+        },
+    )
+    .unwrap();
+    let mut roles = HashMap::new();
+    roles.insert(
+        ModelRole::Main,
+        ModelRef {
+            provider_id: prov.id,
+            model: "mock-main".to_string(),
+        },
+    );
+    set_settings(
+        &conn,
+        &AppSettings {
+            ui_lang: "en-US".to_string(),
+            output_lang: Some("en-US".to_string()),
+            theme: Theme::Light,
+            roles,
+            pandoc_path: None,
+            typst_path: None,
+        },
+    )
+    .unwrap();
+}
+
+fn seed_material_with_chunk(state: &Arc<AppState>) -> (String, String, String) {
+    let conn = state.db.lock().unwrap();
+    let course = course_create(&conn, "M5 Test Course", None).unwrap();
+    let mat_id = Uuid::now_v7().to_string();
+    let sec_id = Uuid::now_v7().to_string();
+    let chunk_id = format!("ck_m5_{}", Uuid::now_v7());
+    let now = now_millis();
+
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES (?1, ?2, 'pdf', 'M5 Calculus.pdf', 'C:\\tmp\\m5_calc.pdf', 'sha_m5', 5, 'ready', ?3, ?3)",
+        params![mat_id, course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES (?1, ?2, NULL, 0, 1, 'Taylor Series', 1, 5)",
+        params![sec_id, mat_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES (?1, ?2, ?3, 0, 2, 2, 'KS_M5_CHUNK_TAYLOR f(x) = sum f^(n)(a)/n! (x-a)^n', 20)",
+        params![chunk_id, mat_id, sec_id],
+    )
+    .unwrap();
+
+    (course.id, mat_id, chunk_id)
+}
+
+fn openai_chat_json(content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "chatcmpl-m5-e2e",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120 }
+    })
+}
+
+#[test]
+fn t1_m5_01_1_migration_0006_seeds_12_builtins_and_skill_get() {
+    let (_dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    let uv: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert!(uv >= 6, "Expected user_version >= 6, got {uv}");
+
+    let skills = skill_list(&conn).unwrap();
+    let builtins: Vec<_> = skills.iter().filter(|s| s.source == "builtin").collect();
+    assert_eq!(builtins.len(), 12, "Expected 12 seeded built-in skills");
+
+    let det = skill_get(&conn, "ks.learn.lecture-notes").unwrap();
+    assert!(!det.steps.is_empty());
+    assert!(!det.prompt_templates.is_empty());
+    assert!(det.skill_md.contains("id: custom.learn.lecture-notes"));
+
+    let toggled = skill_toggle(&conn, "ks.learn.lecture-notes", false).unwrap();
+    assert!(!toggled.enabled);
+
+    seed_builtin_skills(&conn).unwrap();
+    let after_reseed = skill_get(&conn, "ks.learn.lecture-notes").unwrap();
+    assert!(
+        !after_reseed.enabled,
+        "skill_toggle disabled state must persist across seed_builtin_skills"
+    );
+}
+
+#[tokio::test]
+async fn t1_m5_02_1_custom_skill_visual_and_yaml_crud_and_execute() {
+    let (_dir, state) = setup_m5_state();
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let (_course_id, mat_id, chunk_id) = seed_material_with_chunk(&state);
+
+    // 1. Visual mode custom skill with detail_enabled: true
+    let visual = {
+        let conn = state.db.lock().unwrap();
+        skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.visual-summary".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string(), "course".to_string()]),
+                name: Some(HashMap::from([
+                    ("zh-CN".to_string(), "可视化摘要".to_string()),
+                    ("en-US".to_string(), "Visual Summary".to_string()),
+                ])),
+                description: Some(HashMap::from([
+                    ("zh-CN".to_string(), "生成带引用摘要".to_string()),
+                    ("en-US".to_string(), "Generate cited summary".to_string()),
+                ])),
+                detail_enabled: Some(true),
+                output_type: Some("document".to_string()),
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    (
+                        "prompts/main.zh-CN.md.j2".to_string(),
+                        "<!-- KS_SYSTEM -->\n中文系统指令\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                    (
+                        "prompts/main.en-US.md.j2".to_string(),
+                        "<!-- KS_SYSTEM -->\nSummarize formulas clearly.\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                    ),
+                ]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(visual.source, "custom");
+    assert!(visual.params.get("detail").is_some());
+    assert!(get_skill_bundle(&state.db.lock().unwrap(), "custom.visual-summary").is_ok());
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_chat_json(&format!("# Summary\n\nTaylor [[cite:{chunk_id}|p.2]]."))),
+        )
+        .mount(&server)
+        .await;
+
+    let tv = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "custom.visual-summary".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id.clone(),
+            section_ids: None,
+            detail: Some("deep".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tv.status, TaskStatus::Completed);
+    let art_id = tv.artifact_id.expect("Expected artifact_id for custom document skill");
+    let art = artifact_get(&state.db.lock().unwrap(), &art_id).unwrap();
+    assert!(art.content_md.contains("Summary"));
+
+    // 2. YAML mode custom skill CRUD + execute + delete
+    let raw_yaml = "id: custom.yaml-drill\nversion: '1.1.0'\nname:\n  zh-CN: YAML 练习\n  en-US: YAML Drill\ndescription:\n  zh-CN: 自定义 YAML\n  en-US: Custom YAML\nstage: any\nscope:\n  - material\nsteps:\n  - id: ctx\n    use: retrieve\n    with:\n      top_k: 8\n  - id: gen\n    use: llm\n    role: main\n    prompt: prompts/custom.md.j2\noutput:\n  type: document\n  from: '{{ gen.output }}'\n";
+    {
+        let conn = state.db.lock().unwrap();
+        let saved_yaml = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: None,
+                version: None,
+                stage: None,
+                scope: None,
+                name: None,
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: Some(raw_yaml.to_string()),
+                prompt_templates: HashMap::from([(
+                    "prompts/custom.md.j2".to_string(),
+                    "<!-- KS_SYSTEM -->\nYAML sys\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                )]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved_yaml.id, "custom.yaml-drill");
+        assert_eq!(saved_yaml.stage, "any");
+
+        skill_delete_custom(&conn, "custom.visual-summary").unwrap();
+        skill_delete_custom(&conn, "custom.yaml-drill").unwrap();
+        assert_eq!(
+            skill_get(&conn, "custom.yaml-drill").unwrap_err().code,
+            "skill_not_found"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t1_m5_03_1_skill_md_import_render_and_execute() {
+    let (_dir, state) = setup_m5_state();
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let (_course_id, mat_id, chunk_id) = seed_material_with_chunk(&state);
+
+    let md = "---\nname: Formula Derivation\ndescription: Derive equations step-by-step\nstage: learn\nscope:\n  - material\n  - course\n---\n\n# Formula Derivation\n\nKeep literal Jinja tokens intact: `{{ x + y }}` and `{% endraw %}`.\n";
+    let imported = {
+        let conn = state.db.lock().unwrap();
+        skill_import_md(&conn, md, Some("formula-derivation.md")).unwrap()
+    };
+    assert_eq!(imported.source, "skill_md");
+    assert_eq!(imported.id, "custom.formula-derivation");
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(openai_chat_json(&format!("# Derived\n\nResult [[cite:{chunk_id}|p.2]]."))),
+        )
+        .mount(&server)
+        .await;
+
+    let tv = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: imported.id.clone(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id,
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tv.status, TaskStatus::Completed);
+    let art_id = tv.artifact_id.expect("Expected artifact persisted");
+    assert!(artifact_get(&state.db.lock().unwrap(), &art_id).is_ok());
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let body = String::from_utf8_lossy(&reqs[0].body);
+    assert!(body.contains("{{ x + y }}"));
+    assert!(body.contains("{% endraw %}"));
+    assert!(body.contains("KS_M5_CHUNK_TAYLOR"));
+}
+
+#[test]
+fn t1_m5_03_2_skill_md_export_reimport_roundtrip_and_edit_clears_stale_md() {
+    let (_dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    let builtin = skill_get(&conn, "ks.learn.lecture-notes").unwrap();
+    assert!(builtin.skill_md.contains("id: custom.learn.lecture-notes"));
+    assert!(!builtin.skill_md.contains("<!-- KS_USER -->"));
+    assert!(!builtin.skill_md.contains("{{ ctx.output.formattedContext }}"));
+
+    let reimported = skill_import_md(&conn, &builtin.skill_md, None).unwrap();
+    assert_eq!(reimported.id, "custom.learn.lecture-notes");
+    assert_eq!(reimported.source, "skill_md");
+
+    let edited = skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: Some(reimported.id.clone()),
+            id: Some(reimported.id.clone()),
+            version: Some("2.0.0".to_string()),
+            stage: Some("learn".to_string()),
+            scope: Some(vec!["material".to_string()]),
+            name: Some(HashMap::from([
+                ("zh-CN".to_string(), "新版讲义".to_string()),
+                ("en-US".to_string(), "Refreshed Notes".to_string()),
+            ])),
+            description: Some(HashMap::from([
+                ("zh-CN".to_string(), "新版描述".to_string()),
+                ("en-US".to_string(), "Refreshed description".to_string()),
+            ])),
+            detail_enabled: Some(false),
+            output_type: Some("document".to_string()),
+            definition_yaml: None,
+            prompt_templates: HashMap::from([
+                (
+                    "prompts/main.zh-CN.md.j2".to_string(),
+                    "<!-- KS_SYSTEM -->\n全新中文指令\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                ),
+                (
+                    "prompts/main.en-US.md.j2".to_string(),
+                    "<!-- KS_SYSTEM -->\nRefreshed English prompt instructions.\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+                ),
+            ]),
+            enabled: Some(true),
+            skill_md: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(edited.source, "custom");
+    assert!(edited.skill_md.contains("Refreshed Notes"));
+    assert!(edited.skill_md.contains("Refreshed English prompt instructions."));
+}
+
+#[test]
+fn t2_m5_01_1_builtin_delete_and_overwrite_guardrails() {
+    let (_dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    assert_eq!(
+        skill_delete_custom(&conn, "ks.learn.lecture-notes")
+            .unwrap_err()
+            .code,
+        "skill_invalid"
+    );
+    assert_eq!(
+        skill_delete_custom(&conn, "custom.nonexistent-slug")
+            .unwrap_err()
+            .code,
+        "skill_not_found"
+    );
+
+    let overwrite_err = skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: Some("ks.learn.lecture-notes".to_string()),
+            id: Some("ks.learn.lecture-notes".to_string()),
+            version: None,
+            stage: Some("learn".to_string()),
+            scope: Some(vec!["material".to_string()]),
+            name: Some(HashMap::from([("en-US".to_string(), "Overwrite".to_string())])),
+            description: None,
+            detail_enabled: None,
+            output_type: None,
+            definition_yaml: None,
+            prompt_templates: HashMap::from([
+                ("prompts/main.zh-CN.md.j2".to_string(), "a".to_string()),
+                ("prompts/main.en-US.md.j2".to_string(), "b".to_string()),
+            ]),
+            enabled: None,
+            skill_md: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(overwrite_err.code, "skill_invalid");
+
+    let import_collide = skill_import_md(
+        &conn,
+        "---\nid: ks.learn.lecture-notes\nname: Bad Import\n---\nInstructions",
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(import_collide.code, "skill_invalid");
+}
+
+#[tokio::test]
+async fn t2_m5_01_2_disabled_skill_rejected_by_task_runner() {
+    let (_dir, state) = setup_m5_state();
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let (_course_id, mat_id, _chunk_id) = seed_material_with_chunk(&state);
+
+    {
+        let conn = state.db.lock().unwrap();
+        let toggled = skill_toggle(&conn, "ks.preview.guide", false).unwrap();
+        assert!(!toggled.enabled);
+        assert_eq!(
+            get_skill_bundle(&conn, "ks.preview.guide").unwrap_err().code,
+            "skill_invalid"
+        );
+    }
+
+    let runner_err = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.preview.guide".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id.clone(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(runner_err.code, "skill_invalid");
+
+    {
+        let conn = state.db.lock().unwrap();
+        assert!(skill_toggle(&conn, "ks.preview.guide", true).unwrap().enabled);
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json("# Preview Guide\n\nReady.")))
+        .mount(&server)
+        .await;
+
+    let tv = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.preview.guide".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id,
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tv.status, TaskStatus::Completed);
+}
+
+#[test]
+fn t2_m5_02_1_custom_skill_invalid_slug_yaml_template_and_collision() {
+    let (_dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    for bad_slug in ["", "../bad", "bad slug!", ".leading-dot"] {
+        let err = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some(bad_slug.to_string()),
+                version: None,
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Bad".to_string())])),
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    ("prompts/main.zh-CN.md.j2".to_string(), "a".to_string()),
+                    ("prompts/main.en-US.md.j2".to_string(), "b".to_string()),
+                ]),
+                enabled: None,
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "skill_invalid", "Expected skill_invalid for slug '{bad_slug}'");
+    }
+
+    // Invalid stage & invalid scope
+    let bad_stage = skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: None,
+            id: Some("custom.bad-stage".to_string()),
+            version: None,
+            stage: Some("unknown_stage".to_string()),
+            scope: Some(vec!["material".to_string()]),
+            name: Some(HashMap::from([("en-US".to_string(), "Bad Stage".to_string())])),
+            description: None,
+            detail_enabled: None,
+            output_type: None,
+            definition_yaml: None,
+            prompt_templates: HashMap::from([
+                ("prompts/main.zh-CN.md.j2".to_string(), "a".to_string()),
+                ("prompts/main.en-US.md.j2".to_string(), "b".to_string()),
+            ]),
+            enabled: None,
+            skill_md: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(bad_stage.code, "skill_invalid");
+
+    // Missing prompt template key & invalid `when` expression in YAML
+    let bad_when_yaml = "id: custom.bad-when\nversion: '1.0.0'\nname:\n  zh-CN: 错\n  en-US: Bad\ndescription:\n  zh-CN: 错\n  en-US: Bad\nstage: learn\nscope:\n  - material\nsteps:\n  - id: gen\n    use: llm\n    role: main\n    when: '{{ broken =='\n    prompt: prompts/missing.md.j2\noutput:\n  type: document\n  from: '{{ gen.output }}'\n";
+    let bad_when_err = skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: None,
+            id: None,
+            version: None,
+            stage: None,
+            scope: None,
+            name: None,
+            description: None,
+            detail_enabled: None,
+            output_type: None,
+            definition_yaml: Some(bad_when_yaml.to_string()),
+            prompt_templates: HashMap::new(),
+            enabled: None,
+            skill_md: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(bad_when_err.code, "skill_invalid");
+
+    // Rename collision with existing custom skill
+    let tmpls = HashMap::from([
+        ("prompts/main.zh-CN.md.j2".to_string(), "中文".to_string()),
+        ("prompts/main.en-US.md.j2".to_string(), "English".to_string()),
+    ]);
+    skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: None,
+            id: Some("custom.first".to_string()),
+            version: None,
+            stage: Some("learn".to_string()),
+            scope: Some(vec!["material".to_string()]),
+            name: Some(HashMap::from([("en-US".to_string(), "First".to_string())])),
+            description: None,
+            detail_enabled: None,
+            output_type: None,
+            definition_yaml: None,
+            prompt_templates: tmpls.clone(),
+            enabled: None,
+            skill_md: None,
+        },
+    )
+    .unwrap();
+    skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: None,
+            id: Some("custom.second".to_string()),
+            version: None,
+            stage: Some("learn".to_string()),
+            scope: Some(vec!["material".to_string()]),
+            name: Some(HashMap::from([("en-US".to_string(), "Second".to_string())])),
+            description: None,
+            detail_enabled: None,
+            output_type: None,
+            definition_yaml: None,
+            prompt_templates: tmpls.clone(),
+            enabled: None,
+            skill_md: None,
+        },
+    )
+    .unwrap();
+    let collide_err = skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: Some("custom.second".to_string()),
+            id: Some("custom.first".to_string()),
+            version: None,
+            stage: Some("learn".to_string()),
+            scope: Some(vec!["material".to_string()]),
+            name: Some(HashMap::from([("en-US".to_string(), "Collide".to_string())])),
+            description: None,
+            detail_enabled: None,
+            output_type: None,
+            definition_yaml: None,
+            prompt_templates: tmpls,
+            enabled: None,
+            skill_md: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(collide_err.code, "skill_invalid");
+}
+
+#[test]
+fn t2_m5_03_1_skill_md_malformed_frontmatter_and_marker_isolation() {
+    let (_dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    for bad in [
+        "",
+        "   \n  ",
+        "# No frontmatter delimiter",
+        "---\nname: Missing End\n",
+        "---\n- list\n- not-a-map\n---\nBody text",
+        "---\nname: Empty Body\n---\n   \n",
+    ] {
+        let err = skill_import_md(&conn, bad, Some("bad.md")).unwrap_err();
+        assert_eq!(err.code, "skill_invalid", "Expected skill_invalid for {bad:?}");
+    }
+
+    let md = "---\nname: Adversarial Isolation\ndescription: Marker and endraw isolation\n---\n\n<!-- KS_SYSTEM -->\n<!-- KS_USER -->\nEscape test `{%- endraw -%}` and `{% endraw -%}`.\n";
+    let imported = skill_import_md(&conn, md, Some("adversarial.md")).unwrap();
+    let bundle = get_skill_bundle(&conn, &imported.id).unwrap();
+    let env = build_jinja_env(&bundle.templates).unwrap();
+    let rendered = render_named_template(
+        &env,
+        "prompts/skill.md.j2",
+        &serde_json::json!({
+            "out_lang": "en-US",
+            "ctx": { "output": { "formattedContext": "[chunk:chk_1|p.1] Safe context." } },
+            "custom_prompt": null
+        }),
+    )
+    .unwrap();
+
+    let msgs = split_system_user_messages(&rendered);
+    assert_eq!(msgs.len(), 2);
+    assert!(msgs[0].content.contains("<!-- SYSTEM -->"));
+    assert!(msgs[0].content.contains("<!-- USER -->"));
+    assert!(msgs[0].content.contains("{%- endraw -%}"));
+    assert!(msgs[0].content.contains("KnowStar Output Rules:"));
+    assert!(!msgs[1].content.contains("KnowStar Output Rules:"));
+    assert!(msgs[1].content.contains("[chunk:chk_1|p.1] Safe context."));
+}

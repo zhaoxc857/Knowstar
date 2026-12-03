@@ -21,6 +21,9 @@ m2 = ["m2_a", "m2_b", "m2_d"]
 m3_a = ["m2_b"]
 m3_b = ["m2_d", "m3_a"]
 m3 = ["m3_a", "m3_b"]
+r2 = ["m2", "m3"]
+m4 = ["m2", "m3"]
+m5 = ["m2"]
 
 [dependencies]
 knowstar = { path = "../../../apps/desktop/src-tauri" }

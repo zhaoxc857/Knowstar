@@ -10,13 +10,19 @@ mod driver_m2;
 #[cfg(feature = "m3")]
 mod driver_m3;
 
-#[cfg(not(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3")))]
+#[cfg(feature = "m4")]
+mod driver_m4;
+
+#[cfg(feature = "m5")]
+mod driver_m5;
+
+#[cfg(not(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5")))]
 fn main() {
-    eprintln!("ks_e2e_driver requires `--features m1`, `m2_b`, `m2`, or `m3`");
+    eprintln!("ks_e2e_driver requires `--features m1`, `m2_b`, `m2`, `m3`, `m4`, or `m5`");
     std::process::exit(2);
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ErrorPayload {
@@ -24,7 +30,7 @@ pub(crate) struct ErrorPayload {
     pub(crate) message: String,
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[derive(Default)]
 #[allow(dead_code)]
 pub(crate) struct BridgePatch {
@@ -43,12 +49,15 @@ pub(crate) struct BridgePatch {
     pub(crate) review_cards: Option<Vec<serde_json::Value>>,
     pub(crate) knowledge_graph: Option<serde_json::Value>,
     pub(crate) today_tasks: Option<Vec<serde_json::Value>>,
+    pub(crate) tutor_sessions: Option<Vec<serde_json::Value>>,
+    pub(crate) tutor_details: Option<HashMap<String, serde_json::Value>>,
+    pub(crate) skill_details: Option<HashMap<String, serde_json::Value>>,
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 use std::collections::HashMap;
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[allow(dead_code)]
 pub(crate) fn fixture_str(
     fixtures: &HashMap<String, std::path::PathBuf>,
@@ -60,7 +69,7 @@ pub(crate) fn fixture_str(
         .ok_or_else(|| format!("Missing required --fixture {key}=..."))
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[tokio::main]
 async fn main() {
     if let Err(err) = driver_impl::run().await {
@@ -69,7 +78,7 @@ async fn main() {
     }
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3"))]
+#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 mod driver_impl {
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -137,6 +146,12 @@ mod driver_impl {
         knowledge_graph: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         today_tasks: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tutor_sessions: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tutor_details: Option<HashMap<String, serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill_details: Option<HashMap<String, serde_json::Value>>,
     }
 
     struct CliArgs {
@@ -250,6 +265,9 @@ mod driver_impl {
             review_cards: patch.review_cards,
             knowledge_graph: patch.knowledge_graph,
             today_tasks: patch.today_tasks,
+            tutor_sessions: patch.tutor_sessions,
+            tutor_details: patch.tutor_details,
+            skill_details: patch.skill_details,
         })
     }
 
@@ -866,6 +884,34 @@ mod driver_impl {
                     return Err(format!("Scenario {s} requires `--features m3`"));
                 }
             }
+            s if s.starts_with("T3-M4-") || s.starts_with("T4-M4-") => {
+                #[cfg(feature = "m4")]
+                {
+                    let handled =
+                        super::driver_m4::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                    if !handled {
+                        return Err(format!("Unsupported M4 scenario: {s}"));
+                    }
+                }
+                #[cfg(not(feature = "m4"))]
+                {
+                    return Err(format!("Scenario {s} requires `--features m4`"));
+                }
+            }
+            s if s.starts_with("T3-M5-") || s.starts_with("T4-M5-") => {
+                #[cfg(feature = "m5")]
+                {
+                    let handled =
+                        super::driver_m5::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                    if !handled {
+                        return Err(format!("Unsupported M5 scenario: {s}"));
+                    }
+                }
+                #[cfg(not(feature = "m5"))]
+                {
+                    return Err(format!("Scenario {s} requires `--features m5`"));
+                }
+            }
             other => {
                 #[allow(unused_mut)]
                 let mut handled = false;
@@ -879,6 +925,18 @@ mod driver_impl {
                 if !handled {
                     handled =
                         super::driver_m3::run_scenario(other, &state, &cli.fixtures, &mut patch)
+                            .await?;
+                }
+                #[cfg(feature = "m4")]
+                if !handled {
+                    handled =
+                        super::driver_m4::run_scenario(other, &state, &cli.fixtures, &mut patch)
+                            .await?;
+                }
+                #[cfg(feature = "m5")]
+                if !handled {
+                    handled =
+                        super::driver_m5::run_scenario(other, &state, &cli.fixtures, &mut patch)
                             .await?;
                 }
                 if !handled {

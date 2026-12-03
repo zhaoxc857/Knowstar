@@ -36,7 +36,7 @@ describe("M0 Baseline Frontend E2E", () => {
     expect(await screen.findByText("界面语言")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "模型试运行" }));
-    expect(await screen.findByText("验证模型配置与流式输出。")).toBeInTheDocument();
+    expect(await screen.findByText("验证模型配置、RAG 原文引用与持久化会话。")).toBeInTheDocument();
   });
 
   it("T1-M0-03: Bilingual zh-CN <-> en-US toggle and light <-> dark theme toggle persist via IPC", async () => {
@@ -95,7 +95,14 @@ describe("M0 Baseline Frontend E2E", () => {
 
     expect(await screen.findByText("Mock response ready.")).toBeInTheDocument();
     expect(await screen.findByText(/5 prompt \/ 4 completion tokens/)).toBeInTheDocument();
-    expect(mockInvoke).toHaveBeenCalledWith("chat_start", expect.objectContaining({ role: "main" }));
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "tutor_session_create",
+      expect.objectContaining({ input: expect.objectContaining({ scopeType: "global" }) }),
+    );
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "tutor_send",
+      expect.objectContaining({ input: expect.objectContaining({ role: "main" }) }),
+    );
   });
 
   it("T2-M0-06: useErrorText translates known codes, falls back to errors.unknown, and handles empty message", async () => {

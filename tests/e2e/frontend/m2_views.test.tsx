@@ -708,8 +708,8 @@ describe("M2-A Live Settings, Providers & Error Localization (M2-02)", () => {
 
     expect(await screen.findByText(/Mock response ready\./)).toBeInTheDocument();
     expect(mockInvoke).toHaveBeenCalledWith(
-      "chat_start",
-      expect.objectContaining({ role: "main" }),
+      "tutor_send",
+      expect.objectContaining({ input: expect.objectContaining({ role: "main" }) }),
     );
   });
 
@@ -838,6 +838,8 @@ describe("M2-A Live Settings, Providers & Error Localization (M2-02)", () => {
     await renderApp("/settings?tab=models");
 
     fireEvent.click(await screen.findByTitle("Delete"));
+    await screen.findByTestId("confirm-modal");
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(mockInvoke).toHaveBeenCalledWith("provider_delete", { id: "prov-ant" }),
     );
@@ -1614,6 +1616,8 @@ describe("M2-C Generation Workspace, TaskDrawer, KPs & Artifacts (M2-11)", () =>
       artTitle.closest("[data-testid]") ?? artTitle.parentElement?.parentElement ?? document.body;
     const deleteBtn = within(artCard as HTMLElement).getByRole("button", { name: /delete/i });
     fireEvent.click(deleteBtn);
+    await screen.findByTestId("confirm-modal");
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
 
     await waitFor(() =>
       expect(mockInvoke).toHaveBeenCalledWith("artifact_delete", { artifactId: "art-1" }),
