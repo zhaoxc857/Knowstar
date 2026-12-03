@@ -15,7 +15,7 @@ use super::{ExportFormat, ExportResult};
 
 const REFERENCE_DOCX_BYTES: &[u8] = include_bytes!("../../assets/reference.docx");
 const PANDOC_FROM_FORMAT: &str =
-    "markdown-citations+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+    "markdown-citations-yaml_metadata_block+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn export_docx(
@@ -333,5 +333,48 @@ mod tests {
         assert!(doc_xml.contains("@dataclass"));
         assert!(doc_xml.contains("[@todo]"));
         assert!(doc_xml.contains("<m:oMath"));
+    }
+
+    #[tokio::test]
+    async fn export_docx_handles_leading_thematic_break_without_yaml_metadata_error() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("pandoc must be available locally to run real DOCX export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_docx = dir.path().join("leading_hr.docx");
+        let md = "---\nNote: Title: Subtitle\nRange: [0, 1)\n---\n\nBody paragraph.";
+
+        let res = export_docx(
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_docx,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_docx must not fail on leading --- divider with yaml-like prose");
+
+        assert_eq!(res.format, ExportFormat::Docx);
+        assert!(res.bytes_written > 1000);
+        let f = std::fs::File::open(&out_docx).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let mut doc_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc_xml)
+            .unwrap();
+        assert!(doc_xml.contains("Note: Title: Subtitle"));
+        assert!(doc_xml.contains("Range: [0, 1)"));
+        assert!(doc_xml.contains("Body paragraph."));
     }
 }

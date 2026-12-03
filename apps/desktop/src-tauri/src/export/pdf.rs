@@ -16,7 +16,7 @@ use super::{ExportFormat, ExportResult};
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
 const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
 const PANDOC_FROM_FORMAT: &str =
-    "markdown-citations+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+    "markdown-citations-yaml_metadata_block+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 fn escape_typst_string(raw: &str) -> String {
     raw.replace('\\', "\\\\")
@@ -358,6 +358,43 @@ mod tests {
 
         assert_eq!(res.format, ExportFormat::Pdf);
         assert!(res.bytes_written > 2000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
+    }
+
+    #[tokio::test]
+    async fn export_pdf_handles_leading_thematic_break_without_yaml_metadata_error() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("leading_hr.pdf");
+        let md = "---\nNote: Title: Subtitle\nRange: [0, 1)\n---\n\nBody paragraph.";
+
+        let res = export_pdf(
+            "Leading Divider",
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf must not fail on leading --- divider with yaml-like prose");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.bytes_written > 1000);
         let bytes = std::fs::read(&out_pdf).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");
         let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);

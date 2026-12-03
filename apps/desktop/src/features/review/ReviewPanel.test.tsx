@@ -1,6 +1,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { Route } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { ReviewPanel } from "@/features/review/ReviewPanel";
@@ -255,5 +256,80 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
       expect(node.querySelector("rect")).not.toHaveAttribute("fill", "#fef2f2");
       expect(node.querySelector("text")).not.toHaveAttribute("fill", "#0f172a");
     });
+  });
+
+  it("resolves [[cite:...]] tokens on flipped flashcard answers via chunks_resolve and navigates to reader", async () => {
+    const citedCard: ReviewCardView = {
+      ...CARD_1,
+      id: "rc_cited",
+      flashcardId: "fc_cited",
+      front: "已知 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$ 的极限是多少？",
+      back: "结果为 $1$。\n\n依据: [[cite:ck_fc_1|p.4]]",
+    };
+    const resolvedPayloads: string[][] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "review_due_cards") return [citedCard];
+      if (cmd === "flashcards_list") {
+        return [
+          {
+            id: "fc_cited",
+            courseId: "c1",
+            front: citedCard.front,
+            back: citedCard.back,
+            tags: ["limits"],
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "chunks_resolve") {
+        const chunkIds = (args as { chunkIds: string[] }).chunkIds;
+        resolvedPayloads.push(chunkIds);
+        return [
+          {
+            chunkId: "ck_fc_1",
+            materialId: "m1",
+            materialTitle: "Calculus.pdf",
+            sectionId: "sec1",
+            sectionTitle: "Limits",
+            pageStart: 4,
+            pageEnd: 4,
+            bboxJson: null,
+            snippet: "Limit of sin(x)/x as x approaches 0 equals 1.",
+          },
+        ];
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />,
+      {
+        extraRoutes: [
+          <Route
+            key="reader"
+            path="/reader/:materialId"
+            element={<div data-testid="reader-route-target" />}
+          />,
+        ],
+      },
+    );
+
+    await screen.findByTestId("review-card-rc_cited");
+    fireEvent.click(screen.getByTestId("review-show-answer-btn"));
+    const back = await screen.findByTestId("review-card-back");
+
+    await waitFor(() => {
+      expect(resolvedPayloads).toContainEqual(["ck_fc_1"]);
+      const trigger = back.querySelector('[data-chunk-id="ck_fc_1"]');
+      expect(trigger).not.toBeNull();
+      expect(trigger).not.toHaveAttribute("data-citation-missing", "true");
+      expect(trigger).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    const trigger = back.querySelector('[data-chunk-id="ck_fc_1"]') as HTMLElement;
+    fireEvent.click(trigger);
+    await screen.findByTestId("reader-route-target");
   });
 });

@@ -400,7 +400,7 @@ export function ReviewPanel({
 
               <CardContent className="space-y-4">
                 <div className="rounded-xl border border-border bg-background/70 p-4">
-                  <DocRenderer content={activeCard.front} autoResolveCitations={false} />
+                  <DocRenderer content={activeCard.front} />
                 </div>
 
                 {!showBack ? (
@@ -418,7 +418,7 @@ export function ReviewPanel({
                       data-testid="review-card-back"
                       className="rounded-xl border border-primary/30 bg-primary/5 p-4"
                     >
-                      <DocRenderer content={activeCard.back} autoResolveCitations={false} />
+                      <DocRenderer content={activeCard.back} />
                     </div>
 
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

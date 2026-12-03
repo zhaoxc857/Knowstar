@@ -1181,6 +1181,55 @@ async fn t2_m2_14_6_pdf_and_docx_export_unescaped_at_identifiers_and_bracket_lab
     assert!(doc_xml.contains("[@todo]"));
 }
 
+#[tokio::test]
+async fn t2_m2_14_7_pdf_and_docx_export_leading_thematic_break_without_yaml_error() {
+    let (dir, state) = setup_m2d_state();
+    let (course_id, _) = seed_course_and_chunk(&state, 7, "Leading divider export");
+    let md = "---\nNote: Title: Subtitle\nRange: [0, 1)\n---\n\nBody paragraph.";
+    let aid = seed_artifact(&state, &course_id, "Leading Divider", md);
+
+    let pdf_path = dir.path().join("leading_hr.pdf");
+    let pdf_res = export_artifact(
+        &state,
+        ExportArtifactRequest {
+            format: ExportFormat::Pdf,
+            artifact_ids: vec![aid.clone()],
+            output_path: pdf_path.to_string_lossy().to_string(),
+            include_citations: false,
+            title: None,
+        },
+    )
+    .await
+    .expect("PDF export must not fail on leading --- divider with yaml-like prose");
+    assert!(pdf_res.bytes_written > 1000);
+    let pdf_bytes = std::fs::read(&pdf_path).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+    let docx_path = dir.path().join("leading_hr.docx");
+    let docx_res = export_artifact(
+        &state,
+        ExportArtifactRequest {
+            format: ExportFormat::Docx,
+            artifact_ids: vec![aid],
+            output_path: docx_path.to_string_lossy().to_string(),
+            include_citations: false,
+            title: None,
+        },
+    )
+    .await
+    .expect("DOCX export must not fail on leading --- divider with yaml-like prose");
+    assert!(docx_res.bytes_written > 1000);
+    let mut zf = ZipArchive::new(std::fs::File::open(&docx_path).unwrap()).unwrap();
+    let mut doc_xml = String::new();
+    zf.by_name("word/document.xml")
+        .unwrap()
+        .read_to_string(&mut doc_xml)
+        .unwrap();
+    assert!(doc_xml.contains("Note: Title: Subtitle"));
+    assert!(doc_xml.contains("Range: [0, 1)"));
+    assert!(doc_xml.contains("Body paragraph."));
+}
+
 // ===========================================================================
 // M2-15: Export Binary Discovery, Acquisition & Contracts — 5 T1 + 5 T2
 // ===========================================================================
