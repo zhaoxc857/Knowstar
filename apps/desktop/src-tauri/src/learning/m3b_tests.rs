@@ -129,6 +129,7 @@ fn build_state_with_sidecar(
         data_dir: data_dir.to_path_buf(),
         resource_dir: None,
         app_version: "0.1.0".to_string(),
+        import_locks: Arc::new(Mutex::new(HashMap::new())),
     })
 }
 

@@ -254,9 +254,11 @@ fn load_mistake_kp_ids(
         let sql = format!(
             "SELECT kp.id
              FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.id IN ({placeholders})
                AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
         );
         let bind: Vec<SqlValue> = direct_kp_ids.into_iter().map(SqlValue::Text).collect();
@@ -1550,6 +1552,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let empty_dir = dir.path().join("should_not_exist_empty");
@@ -1683,6 +1686,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let out_dir = dir.path().join("existing_dir");
@@ -1820,6 +1824,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         let export_out = dir.path().join("plan_mistakes.md");
         mistake_export(
@@ -2181,6 +2186,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let out_md = dir.path().join("multiline_callout.md");
@@ -2298,6 +2304,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let out_pdf = dir.path().join("mistakes_at.pdf");
@@ -2388,6 +2395,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let out_pdf = dir.path().join("mistakes_photos.pdf");
@@ -2454,6 +2462,7 @@ mod tests {
             data_dir: data_dir.clone(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // 1. Markdown

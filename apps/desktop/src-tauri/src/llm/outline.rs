@@ -652,13 +652,22 @@ pub async fn regenerate_material_outline(
         let now = now_millis();
         let tx = conn.transaction()?;
 
-        // Temporarily drop FK check or insert new sections first, remap chunks, then delete old sections.
-        let mut old_section_ids: Vec<String> = Vec::new();
+        // Snapshot old sections before inserting new sections and deleting old ones.
+        let mut old_sections: Vec<(String, String, i32, i32)> = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT id FROM section WHERE material_id = ?1")?;
-            let rows = stmt.query_map([&material_id], |r| r.get::<_, String>(0))?;
+            let mut stmt = tx.prepare(
+                "SELECT id, title, page_start, page_end FROM section WHERE material_id = ?1 ORDER BY ord ASC",
+            )?;
+            let rows = stmt.query_map([&material_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, i32>(3)?,
+                ))
+            })?;
             for r in rows {
-                old_section_ids.push(r?);
+                old_sections.push(r?);
             }
         }
 
@@ -701,7 +710,42 @@ pub async fn regenerate_material_outline(
             )?;
         }
 
-        for old_id in &old_section_ids {
+        for (old_id, old_title, old_ps, old_pe) in &old_sections {
+            let old_start = (*old_ps).max(1);
+            let old_end = (*old_pe).max(old_start);
+            let old_title_norm = old_title.trim().to_ascii_lowercase();
+            let title_overlap_idx = if old_title_norm.is_empty() {
+                None
+            } else {
+                entries.iter().position(|e| {
+                    e.title.trim().to_ascii_lowercase() == old_title_norm
+                        && e.page_start <= old_end
+                        && e.page_end >= old_start
+                })
+            };
+            let target_idx = title_overlap_idx.unwrap_or_else(|| {
+                let mid = ((old_start + old_end) / 2).max(1);
+                pick_best_entry_index(&entries, mid)
+            });
+            let target_sec_id = &section_rows[target_idx].id;
+
+            tx.execute(
+                "UPDATE knowledge_point SET section_id = ?1 WHERE section_id = ?2",
+                params![target_sec_id, old_id],
+            )?;
+            tx.execute(
+                "UPDATE question SET section_id = ?1 WHERE section_id = ?2",
+                params![target_sec_id, old_id],
+            )?;
+            tx.execute(
+                "INSERT INTO artifact_section (artifact_id, section_id, ord)
+                 SELECT artifact_id, ?1, ord FROM artifact_section WHERE section_id = ?2
+                 ON CONFLICT(artifact_id, section_id) DO UPDATE SET ord = MIN(artifact_section.ord, excluded.ord)",
+                params![target_sec_id, old_id],
+            )?;
+        }
+
+        for (old_id, _, _, _) in &old_sections {
             tx.execute("DELETE FROM section WHERE id = ?1", [old_id])?;
         }
 
@@ -908,6 +952,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let mat_id = "mat-outline-test".to_string();
@@ -1007,6 +1052,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regenerate_material_outline_remaps_artifact_sections_kps_and_questions() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"outline\":[{\"title\":\"1. Part A\",\"level\":1,\"pageStart\":1,\"pageEnd\":3},{\"title\":\"2. Part B\",\"level\":1,\"pageStart\":4,\"pageEnd\":6}]}"
+                    }
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 20 }
+            })))
+            .mount(&server)
+            .await;
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let secrets = Arc::new(MemoryStore::new());
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets,
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let mat_id = "mat-outline-cascade".to_string();
+        {
+            let conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "DeepSeek".to_string(),
+                    kind: ProviderKind::Deepseek,
+                    base_url: server.uri(),
+                    api_key: Some("sk-cascade".to_string()),
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "deepseek-chat".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    ui_lang: "en-US".to_string(),
+                    roles,
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+
+            let course = course_create(&conn, "Math", None).unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, warnings_json, created_at, updated_at)
+                 VALUES (?1, ?2, 'pdf', 'Notes', '/tmp/notes.pdf', 'sha-cas', 6, 'ready', '[]', ?3, ?3)",
+                params![&mat_id, &course.id, now],
+            )
+            .unwrap();
+            // Two old sections in pages 1..=3 (collapsing into new Part A) + one in 4..=6 (Part B)
+            conn.execute(
+                "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+                 VALUES ('old-s1', ?1, NULL, 0, 1, 'Page 1', 1, 2),
+                        ('old-s2', ?1, NULL, 1, 1, 'Page 3', 3, 3),
+                        ('old-s3', ?1, NULL, 2, 1, 'Page 4-6', 4, 6)",
+                [&mat_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+                 VALUES ('ck1', 'old-s1', ?1, 0, 'Part A intro', 1, 2, 10),
+                        ('ck2', 'old-s3', ?1, 1, 'Part B body', 4, 6, 10)",
+                [&mat_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+                 VALUES ('kp-a', ?1, ?2, 'old-s2', 'KP A', 'Summary A', ?3, ?3),
+                        ('kp-b', ?1, ?2, 'old-s3', 'KP B', 'Summary B', ?3, ?3)",
+                params![&course.id, &mat_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO question (id, course_id, material_id, section_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES ('q-a', ?1, ?2, 'old-s1', 'ai', 'tf', 'basic', 'True?', '[\"T\",\"F\"]', 'T', ?3, ?3),
+                        ('q-b', ?1, ?2, 'old-s3', 'ai', 'tf', 'basic', 'True B?', '[\"T\",\"F\"]', 'T', ?3, ?3)",
+                params![&course.id, &mat_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+                 VALUES ('art-1', ?1, ?2, 'ks.learn.lecture-notes', 'learn', 'document', 'Guide', 'Body', 'en-US', ?3, ?3)",
+                params![&course.id, &mat_id, now],
+            )
+            .unwrap();
+            // Linking both old-s1 and old-s2 tests composite PK collision handling when both remap to Part A
+            conn.execute(
+                "INSERT INTO artifact_section (artifact_id, section_id, ord)
+                 VALUES ('art-1', 'old-s1', 0), ('art-1', 'old-s2', 1), ('art-1', 'old-s3', 2)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let sections = regenerate_material_outline(&state, mat_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(sections.len(), 2);
+        let part_a = &sections[0].id;
+        let part_b = &sections[1].id;
+
+        let conn = state.db.lock().unwrap();
+        let kp_a_sec: Option<String> = conn
+            .query_row("SELECT section_id FROM knowledge_point WHERE id = 'kp-a'", [], |r| r.get(0))
+            .unwrap();
+        let kp_b_sec: Option<String> = conn
+            .query_row("SELECT section_id FROM knowledge_point WHERE id = 'kp-b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kp_a_sec.as_deref(), Some(part_a.as_str()));
+        assert_eq!(kp_b_sec.as_deref(), Some(part_b.as_str()));
+
+        let q_a_sec: Option<String> = conn
+            .query_row("SELECT section_id FROM question WHERE id = 'q-a'", [], |r| r.get(0))
+            .unwrap();
+        let q_b_sec: Option<String> = conn
+            .query_row("SELECT section_id FROM question WHERE id = 'q-b'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(q_a_sec.as_deref(), Some(part_a.as_str()));
+        assert_eq!(q_b_sec.as_deref(), Some(part_b.as_str()));
+
+        let art = crate::tasks::artifact_get(&conn, "art-1").unwrap();
+        assert_eq!(art.section_ids, vec![part_a.clone(), part_b.clone()]);
+    }
+
+    #[tokio::test]
     async fn regenerate_material_outline_routes_to_gemini_and_repairs_json() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use wiremock::{Request, Respond};
@@ -1050,6 +1245,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let mat_id = "mat-gemini-outline".to_string();

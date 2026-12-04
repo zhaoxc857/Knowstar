@@ -3221,6 +3221,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         // 1. Scope restricted to sec2 -> only sec2 chunks
@@ -3331,6 +3332,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         let scope = {
@@ -3440,6 +3442,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         let scope = {
@@ -3649,6 +3652,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         let scope = {

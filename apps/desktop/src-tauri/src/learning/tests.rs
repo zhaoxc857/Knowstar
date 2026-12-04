@@ -50,6 +50,7 @@ fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
         data_dir: data_dir.to_path_buf(),
         resource_dir: None,
         app_version: "0.1.0".to_string(),
+        import_locks: Arc::new(Mutex::new(HashMap::new())),
     })
 }
 
@@ -250,6 +251,57 @@ fn prereq_check_computes_readiness_and_rejects_missing_course() {
     assert_eq!(rep2.needs_review_count, 1);
     assert_eq!(rep2.items[0].past_attempts, 1);
     assert_eq!(rep2.items[0].past_accuracy, Some(0.0));
+}
+
+#[test]
+fn preview_prereq_check_excludes_prerequisites_from_soft_deleted_course() {
+    use crate::materials::course_delete;
+    let dir = tempdir().unwrap();
+    let mut conn = open_db(&dir.path().join("test.db")).unwrap();
+    seed_builtin_skills(&conn).unwrap();
+
+    let prereq_course = course_create(&conn, "Prereq Course", None).unwrap();
+    let active_course = course_create(&conn, "Target Course", None).unwrap();
+    let now = now_millis();
+
+    conn.execute(
+        "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+         VALUES ('kp-ghost-pre', ?1, NULL, NULL, 'Ghost Prereq From Deleted Course', 'Should vanish', ?2, ?2)",
+        params![prereq_course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+         VALUES ('kp-local-pre', ?1, NULL, NULL, 'Active Local Prereq', 'Should stay', ?2, ?2)",
+        params![active_course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+         VALUES ('kp-target-c2', ?1, NULL, NULL, 'Target KP', 'Target', ?2, ?2)",
+        params![active_course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength) VALUES ('kp-target-c2', 'kp-ghost-pre', 1.0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength) VALUES ('kp-target-c2', 'kp-local-pre', 0.8)",
+        [],
+    )
+    .unwrap();
+
+    let before = preview_prereq_check(&conn, Some(&active_course.id), None, None, None).unwrap();
+    assert_eq!(before.items.len(), 2);
+
+    course_delete(&mut conn, &prereq_course.id).unwrap();
+
+    let after = preview_prereq_check(&conn, Some(&active_course.id), None, None, None).unwrap();
+    assert_eq!(after.items.len(), 1);
+    assert_eq!(after.items[0].kp_id, "kp-local-pre");
+    assert_eq!(after.items[0].kp_title, "Active Local Prereq");
 }
 
 #[tokio::test]
@@ -1124,6 +1176,7 @@ async fn multi_kp_wrong_attempt_updates_all_linked_kp_open_mistake_counts() {
         data_dir: dir.path().to_path_buf(),
         resource_dir: None,
         app_version: "0.1.0".to_string(),
+        import_locks: Arc::new(Mutex::new(HashMap::new())),
     });
 
     for _ in 0..2 {

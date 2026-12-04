@@ -122,7 +122,7 @@ fn find_incomplete_duplicate(
                  FROM material m
                  JOIN course c ON c.id = m.course_id
                  WHERE m.course_id = ?1 AND m.sha256 = ?2
-                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status != 'ready'
+                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'failed'
                  ORDER BY m.updated_at DESC
                  LIMIT 1",
                 params![cid, sha256],
@@ -137,7 +137,7 @@ fn find_incomplete_duplicate(
                  FROM material m
                  JOIN course c ON c.id = m.course_id
                  WHERE c.is_implicit = 1 AND m.sha256 = ?1
-                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status != 'ready'
+                   AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'failed'
                  ORDER BY m.updated_at DESC
                  LIMIT 1",
                 [sha256],
@@ -146,6 +146,457 @@ fn find_incomplete_duplicate(
             .optional()?,
     };
     Ok(row.map(|(m, _)| m))
+}
+
+async fn acquire_import_lock(
+    state: &AppState,
+    key: &str,
+) -> AppResult<tokio::sync::OwnedMutexGuard<()>> {
+    let mutex = {
+        let mut map = state
+            .import_locks
+            .lock()
+            .map_err(|_| AppError::unknown("Import lock map poisoned"))?;
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            map.insert(key.to_string(), Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+    Ok(mutex.lock_owned().await)
+}
+
+struct OldSectionSnapshot {
+    id: String,
+    title: String,
+    page_start: i32,
+    page_end: i32,
+}
+
+struct OldChunkSnapshot {
+    id: String,
+    section_id: String,
+    ord: i64,
+    text: String,
+    page_start: i32,
+    page_end: i32,
+}
+
+fn snapshot_old_material_rows_tx(
+    tx: &rusqlite::Transaction<'_>,
+    material_id: &str,
+) -> AppResult<(Vec<OldSectionSnapshot>, Vec<OldChunkSnapshot>)> {
+    let mut old_sections = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, title, page_start, page_end FROM section WHERE material_id = ?1 ORDER BY ord ASC",
+        )?;
+        let rows = stmt.query_map([material_id], |r| {
+            Ok(OldSectionSnapshot {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                page_start: r.get(2)?,
+                page_end: r.get(3)?,
+            })
+        })?;
+        for r in rows {
+            old_sections.push(r?);
+        }
+    }
+
+    let mut old_chunks = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, section_id, ord, text, page_start, page_end FROM chunk WHERE material_id = ?1 ORDER BY ord ASC",
+        )?;
+        let rows = stmt.query_map([material_id], |r| {
+            Ok(OldChunkSnapshot {
+                id: r.get(0)?,
+                section_id: r.get(1)?,
+                ord: r.get(2)?,
+                text: r.get(3)?,
+                page_start: r.get(4)?,
+                page_end: r.get(5)?,
+            })
+        })?;
+        for r in rows {
+            old_chunks.push(r?);
+        }
+    }
+
+    Ok((old_sections, old_chunks))
+}
+
+fn normalize_match_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn sorted_char_bigrams(norm: &str) -> Vec<(char, char)> {
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.len() < 2 {
+        return chars.into_iter().map(|c| (c, '\0')).collect();
+    }
+    let mut bigrams: Vec<(char, char)> = chars.windows(2).map(|w| (w[0], w[1])).collect();
+    bigrams.sort_unstable();
+    bigrams.dedup();
+    bigrams
+}
+
+fn sorted_intersection_len(a: &[(char, char)], b: &[(char, char)]) -> usize {
+    let (mut i, mut j, mut hits) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                hits += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    hits
+}
+
+fn make_chunk_snippet(text: &str, max_chars: usize) -> String {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn best_new_section_for_old<'a>(
+    old: &OldSectionSnapshot,
+    new_sections: &'a [SectionRow],
+) -> Option<&'a SectionRow> {
+    let old_title_norm = old.title.trim().to_ascii_lowercase();
+    let old_ps = old.page_start.max(1);
+    let old_pe = old.page_end.max(old_ps);
+    let old_mid = (old_ps + old_pe) / 2;
+
+    new_sections
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, ns)| {
+            let new_ps = ns.page_start.max(1);
+            let new_pe = ns.page_end.max(new_ps);
+            let overlap = (old_pe.min(new_pe) - old_ps.max(new_ps) + 1).max(0);
+            let title_exact =
+                !old_title_norm.is_empty() && ns.title.trim().to_ascii_lowercase() == old_title_norm;
+            let mid_inside = old_mid >= new_ps && old_mid <= new_pe;
+            let new_mid = (new_ps + new_pe) / 2;
+            let mid_dist = (old_mid - new_mid).abs();
+            let span = new_pe - new_ps;
+            (
+                i32::from(title_exact && overlap > 0),
+                overlap,
+                i32::from(mid_inside),
+                i32::from(title_exact),
+                ns.level,
+                -span,
+                -mid_dist,
+                -(*idx as i64),
+            )
+        })
+        .map(|(_, ns)| ns)
+}
+
+fn rewrite_cite_tokens(raw: &str, chunk_id_map: &HashMap<String, String>) -> Option<String> {
+    if !raw.contains("cite:") || chunk_id_map.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut changed = false;
+    let mut idx = 0usize;
+    let bytes = raw.as_bytes();
+
+    while idx < bytes.len() {
+        let rest = &raw[idx..];
+        let matched = if rest.starts_with("[[cite:") {
+            Some((true, 7usize, "]]"))
+        } else if rest.starts_with("[cite:") && (idx == 0 || bytes[idx - 1] != b'[') {
+            Some((false, 6usize, "]"))
+        } else {
+            None
+        };
+
+        if let Some((double, prefix_len, close_pat)) = matched
+            && let Some(end_rel) = rest[prefix_len..].find(close_pat)
+        {
+            let inner = &rest[prefix_len..prefix_len + end_rel];
+            if !inner.contains('\n')
+                && !inner.contains('\r')
+                && !inner.contains('[')
+                && !inner.contains(']')
+            {
+                let (id_part, label_part) = match inner.split_once('|') {
+                    Some((id, lbl)) => (id.trim(), Some(lbl)),
+                    None => (inner.trim(), None),
+                };
+                if let Some(new_id) = chunk_id_map.get(id_part)
+                    && new_id != id_part
+                {
+                    out.push_str(if double { "[[cite:" } else { "[cite:" });
+                    out.push_str(new_id);
+                    if let Some(lbl) = label_part {
+                        out.push('|');
+                        out.push_str(lbl);
+                    }
+                    out.push_str(close_pat);
+                    changed = true;
+                    idx += prefix_len + end_rel + close_pat.len();
+                    continue;
+                }
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    if changed { Some(out) } else { None }
+}
+
+fn remap_material_dependents_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old_sections: &[OldSectionSnapshot],
+    old_chunks: &[OldChunkSnapshot],
+    new_sections: &[SectionRow],
+    new_chunks: &[ChunkRow],
+) -> AppResult<()> {
+    let mut sec_map: HashMap<String, String> = HashMap::with_capacity(old_sections.len());
+    if !new_sections.is_empty() {
+        for old_sec in old_sections {
+            if let Some(target_sec) = best_new_section_for_old(old_sec, new_sections) {
+                sec_map.insert(old_sec.id.clone(), target_sec.id.clone());
+                tx.execute(
+                    "UPDATE knowledge_point SET section_id = ?1 WHERE section_id = ?2",
+                    params![&target_sec.id, &old_sec.id],
+                )?;
+                tx.execute(
+                    "UPDATE question SET section_id = ?1 WHERE section_id = ?2",
+                    params![&target_sec.id, &old_sec.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO artifact_section (artifact_id, section_id, ord)
+                     SELECT artifact_id, ?1, ord FROM artifact_section WHERE section_id = ?2
+                     ON CONFLICT(artifact_id, section_id) DO UPDATE SET ord = MIN(artifact_section.ord, excluded.ord)",
+                    params![&target_sec.id, &old_sec.id],
+                )?;
+            }
+        }
+    }
+
+    if old_chunks.is_empty() || new_chunks.is_empty() {
+        return Ok(());
+    }
+
+    let sec_title_by_id: HashMap<&str, &str> = new_sections
+        .iter()
+        .map(|s| (s.id.as_str(), s.title.as_str()))
+        .collect();
+    let new_norms: Vec<String> = new_chunks
+        .iter()
+        .map(|c| normalize_match_text(&c.text))
+        .collect();
+    let new_bigrams: Vec<Vec<(char, char)>> = new_norms
+        .iter()
+        .map(|n| sorted_char_bigrams(n))
+        .collect();
+
+    let mut chunk_id_map: HashMap<String, String> = HashMap::with_capacity(old_chunks.len());
+    let mut new_chunk_by_id: HashMap<&str, &ChunkRow> = HashMap::with_capacity(new_chunks.len());
+    for nc in new_chunks {
+        new_chunk_by_id.insert(nc.id.as_str(), nc);
+    }
+
+    for old_chk in old_chunks {
+        let old_norm = normalize_match_text(&old_chk.text);
+        let old_bg = sorted_char_bigrams(&old_norm);
+        let old_ps = old_chk.page_start.max(1);
+        let old_pe = old_chk.page_end.max(old_ps);
+
+        let best = new_chunks.iter().enumerate().max_by_key(|(idx, nc)| {
+            let new_ps = nc.page_start.max(1);
+            let new_pe = nc.page_end.max(new_ps);
+            let page_overlap = i64::from((old_pe.min(new_pe) - old_ps.max(new_ps) + 1).max(0));
+            let page_dist = if page_overlap > 0 {
+                0
+            } else {
+                i64::from((old_ps - new_pe).abs().min((new_ps - old_pe).abs()))
+            };
+            let exact = i64::from(!old_norm.is_empty() && old_norm == new_norms[*idx]);
+            let text_sim = if exact == 1 {
+                2000
+            } else if old_bg.is_empty() || new_bigrams[*idx].is_empty() {
+                0
+            } else {
+                let common = sorted_intersection_len(&old_bg, &new_bigrams[*idx]);
+                let min_len = old_bg.len().min(new_bigrams[*idx].len()).max(1);
+                let sum_len = (old_bg.len() + new_bigrams[*idx].len()).max(1);
+                let containment = (common * 1000) / min_len;
+                let dice = (common * 2000) / sum_len;
+                ((containment + dice) / 2) as i64
+            };
+            let sec_bonus = i64::from(sec_map.get(&old_chk.section_id) == Some(&nc.section_id));
+            let combined_score =
+                text_sim + if page_overlap > 0 { 150 } else { -page_dist * 40 } + sec_bonus * 50;
+            (
+                exact,
+                combined_score,
+                page_overlap,
+                -page_dist,
+                -(old_chk.ord - nc.ord).abs(),
+                -(*idx as i64),
+            )
+        });
+
+        if let Some((_, target_chk)) = best {
+            chunk_id_map.insert(old_chk.id.clone(), target_chk.id.clone());
+            tx.execute(
+                "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+                 SELECT kp_id, ?1, relevance FROM knowledge_point_chunk WHERE chunk_id = ?2
+                 ON CONFLICT(kp_id, chunk_id) DO UPDATE SET relevance = MAX(knowledge_point_chunk.relevance, excluded.relevance)",
+                params![&target_chk.id, &old_chk.id],
+            )?;
+        }
+    }
+
+    if chunk_id_map.is_empty() {
+        return Ok(());
+    }
+
+    // Rewrite [[cite:<oldChunkId>]] tokens in artifact.content_md
+    {
+        let mut stmt = tx.prepare("SELECT id, content_md FROM artifact WHERE content_md LIKE '%cite:%'")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (art_id, content_md) in rows {
+            if let Some(updated) = rewrite_cite_tokens(&content_md, &chunk_id_map) {
+                tx.execute(
+                    "UPDATE artifact SET content_md = ?1 WHERE id = ?2",
+                    params![updated, art_id],
+                )?;
+            }
+        }
+    }
+
+    // Rewrite [[cite:<oldChunkId>]] tokens and citations_json in tutor_message
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, content, citations_json FROM tutor_message
+             WHERE content LIKE '%cite:%' OR citations_json IS NOT NULL",
+        )?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (msg_id, content, citations_json) in rows {
+            let new_content = rewrite_cite_tokens(&content, &chunk_id_map);
+            let mut new_citations_json: Option<String> = None;
+            if let Some(ref raw_json) = citations_json
+                && !raw_json.trim().is_empty()
+                && let Ok(mut items) = serde_json::from_str::<Vec<serde_json::Value>>(raw_json)
+            {
+                let mut json_changed = false;
+                for item in &mut items {
+                    if let Some(obj) = item.as_object_mut()
+                        && let Some(old_cid) = obj.get("chunkId").and_then(|v| v.as_str()).map(ToOwned::to_owned)
+                        && let Some(new_cid) = chunk_id_map.get(&old_cid)
+                        && let Some(nc) = new_chunk_by_id.get(new_cid.as_str())
+                    {
+                        obj.insert("chunkId".to_string(), serde_json::Value::String(nc.id.clone()));
+                        obj.insert("sectionId".to_string(), serde_json::Value::String(nc.section_id.clone()));
+                        if let Some(sec_title) = sec_title_by_id.get(nc.section_id.as_str()) {
+                            obj.insert("sectionTitle".to_string(), serde_json::Value::String((*sec_title).to_string()));
+                        }
+                        obj.insert("pageStart".to_string(), serde_json::json!(nc.page_start));
+                        obj.insert("pageEnd".to_string(), serde_json::json!(nc.page_end));
+                        obj.insert(
+                            "bboxJson".to_string(),
+                            match &nc.bbox_json {
+                                Some(b) => serde_json::Value::String(b.clone()),
+                                None => serde_json::Value::Null,
+                            },
+                        );
+                        obj.insert(
+                            "snippet".to_string(),
+                            serde_json::Value::String(make_chunk_snippet(&nc.text, 240)),
+                        );
+                        json_changed = true;
+                    }
+                }
+                if json_changed {
+                    new_citations_json = serde_json::to_string(&items).ok();
+                }
+            }
+            if new_content.is_some() || new_citations_json.is_some() {
+                tx.execute(
+                    "UPDATE tutor_message SET content = ?1, citations_json = ?2 WHERE id = ?3",
+                    params![
+                        new_content.unwrap_or(content),
+                        new_citations_json.or(citations_json),
+                        msg_id
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // Rewrite [[cite:<oldChunkId>]] tokens in flashcard front/back if present
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, front, back FROM flashcard WHERE front LIKE '%cite:%' OR back LIKE '%cite:%'",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (fc_id, front, back) in rows {
+            let new_front = rewrite_cite_tokens(&front, &chunk_id_map);
+            let new_back = rewrite_cite_tokens(&back, &chunk_id_map);
+            if new_front.is_some() || new_back.is_some() {
+                tx.execute(
+                    "UPDATE flashcard SET front = ?1, back = ?2 WHERE id = ?3",
+                    params![new_front.unwrap_or(front), new_back.unwrap_or(back), fc_id],
+                )?;
+            }
+        }
+    }
+
+    // Rewrite [[cite:<oldChunkId>]] tokens in question stem/explanation if present
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, stem, explanation FROM question WHERE stem LIKE '%cite:%' OR explanation LIKE '%cite:%'",
+        )?;
+        let rows: Vec<(String, String, Option<String>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (q_id, stem, explanation) in rows {
+            let new_stem = rewrite_cite_tokens(&stem, &chunk_id_map);
+            let new_expl = explanation
+                .as_deref()
+                .and_then(|e| rewrite_cite_tokens(e, &chunk_id_map));
+            if new_stem.is_some() || new_expl.is_some() {
+                tx.execute(
+                    "UPDATE question SET stem = ?1, explanation = ?2 WHERE id = ?3",
+                    params![new_stem.unwrap_or(stem), new_expl.or(explanation), q_id],
+                )?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 struct CachedMaterialRecord {
@@ -481,8 +932,24 @@ fn hydrate_from_cache(
 
     let tx = conn.transaction()?;
 
+    let mut old_snapshot: Option<(Vec<OldSectionSnapshot>, Vec<OldChunkSnapshot>)> = None;
     let (target_material_id, target_course_id, old_files) = match req.existing_material {
         Some(existing) => {
+            let active_state: Option<(Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT m.deleted_at, c.deleted_at
+                     FROM material m
+                     JOIN course c ON c.id = m.course_id
+                     WHERE m.id = ?1",
+                    [&existing.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match active_state {
+                Some((None, None)) => {}
+                _ => return Err(AppError::material_not_found(&existing.id)),
+            }
+
             let mut old_slide_paths = Vec::new();
             {
                 let mut stmt = tx.prepare(
@@ -493,13 +960,12 @@ fn hydrate_from_cache(
                     old_slide_paths.push(r?);
                 }
             }
+            old_snapshot = Some(snapshot_old_material_rows_tx(&tx, &existing.id)?);
             tx.execute("DELETE FROM chunk_vec WHERE material_id = ?1", [&existing.id])?;
-            tx.execute("DELETE FROM chunk WHERE material_id = ?1", [&existing.id])?;
             tx.execute(
                 "DELETE FROM material_slide WHERE material_id = ?1",
                 [&existing.id],
             )?;
-            tx.execute("DELETE FROM section WHERE material_id = ?1", [&existing.id])?;
             tx.execute(
                 "UPDATE material
                  SET title = ?1, file_path = ?2, page_count = ?3, parse_status = 'ready',
@@ -565,6 +1031,7 @@ fn hydrate_from_cache(
         }
     };
 
+    let mut inserted_sections: Vec<SectionRow> = Vec::with_capacity(cache.sections.len());
     for sec in &cache.sections {
         let new_sec_id = sec_id_map
             .get(&sec.id)
@@ -588,6 +1055,16 @@ fn hydrate_from_cache(
                 sec.page_end,
             ],
         )?;
+        inserted_sections.push(SectionRow {
+            id: new_sec_id,
+            material_id: target_material_id.clone(),
+            parent_id: new_parent_id,
+            ord: sec.ord,
+            level: sec.level,
+            title: sec.title.clone(),
+            page_start: sec.page_start,
+            page_end: sec.page_end,
+        });
     }
 
     for slide in &copied_slides {
@@ -598,6 +1075,7 @@ fn hydrate_from_cache(
         )?;
     }
 
+    let mut inserted_chunks: Vec<ChunkRow> = Vec::with_capacity(cache.chunks.len());
     let stride = EMBEDDING_DIM * 4;
     for (idx, chunk) in cache.chunks.iter().enumerate() {
         let new_chunk_id = Uuid::now_v7().to_string();
@@ -628,6 +1106,33 @@ fn hydrate_from_cache(
             "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
             params![new_chunk_id, target_material_id, emb_bytes],
         )?;
+        inserted_chunks.push(ChunkRow {
+            id: new_chunk_id,
+            section_id: new_sec_id,
+            material_id: target_material_id.clone(),
+            ord: chunk.ord,
+            text: chunk.text.clone(),
+            page_start: chunk.page_start,
+            page_end: chunk.page_end,
+            bbox_json: chunk.bbox_json.clone(),
+            token_count: chunk.token_count,
+        });
+    }
+
+    if let Some((old_sections, old_chunks)) = old_snapshot {
+        remap_material_dependents_tx(
+            &tx,
+            &old_sections,
+            &old_chunks,
+            &inserted_sections,
+            &inserted_chunks,
+        )?;
+        for old_chk in &old_chunks {
+            tx.execute("DELETE FROM chunk WHERE id = ?1", [&old_chk.id])?;
+        }
+        for old_sec in &old_sections {
+            tx.execute("DELETE FROM section WHERE id = ?1", [&old_sec.id])?;
+        }
     }
 
     tx.execute(
@@ -690,7 +1195,7 @@ where
         path,
         course_id,
         enable_vision,
-        Some(existing),
+        Some(existing.id),
         true,
         Arc::clone(&emit),
     )
@@ -709,16 +1214,77 @@ async fn import_material_inner<F>(
     path: String,
     course_id: Option<String>,
     enable_vision: Option<bool>,
-    force_existing: Option<Material>,
+    force_existing_id: Option<String>,
     bypass_cache: bool,
     emit: Arc<F>,
 ) -> AppResult<Material>
 where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
-    let src_path = PathBuf::from(path.trim());
+    let requested_course_id = course_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let lock_key = if let Some(ref existing_id) = force_existing_id {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (mat, _) = get_material(&conn, existing_id)?;
+        let course = get_course(&conn, &mat.course_id)?;
+        let scope_key = if course.is_implicit {
+            "implicit".to_string()
+        } else {
+            format!("course:{}", mat.course_id)
+        };
+        format!("{scope_key}:{}", mat.sha256)
+    } else {
+        let src_path_pre = PathBuf::from(path.trim());
+        if !src_path_pre.is_file() {
+            return Err(AppError::file_not_found(&path));
+        }
+        let ext_pre = src_path_pre
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let _ = MaterialKind::from_extension(&ext_pre)?;
+
+        let scope_key = if let Some(ref cid) = requested_course_id {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let course = get_course(&conn, cid)?;
+            if course.is_implicit {
+                "implicit".to_string()
+            } else {
+                format!("course:{cid}")
+            }
+        } else {
+            "implicit".to_string()
+        };
+
+        let src_for_hash = src_path_pre;
+        let pre_sha256 = tokio::task::spawn_blocking(move || compute_sha256_blocking(&src_for_hash))
+            .await
+            .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))??;
+        format!("{scope_key}:{pre_sha256}")
+    };
+
+    let _import_guard = acquire_import_lock(state, &lock_key).await?;
+
+    let force_existing = if let Some(ref existing_id) = force_existing_id {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (mat, _) = get_material(&conn, existing_id)?;
+        Some(mat)
+    } else {
+        None
+    };
+
+    let effective_path = force_existing
+        .as_ref()
+        .map(|m| m.file_path.as_str())
+        .unwrap_or(path.as_str());
+    let src_path = PathBuf::from(effective_path.trim());
     if !src_path.is_file() {
-        return Err(AppError::file_not_found(&path));
+        return Err(AppError::file_not_found(effective_path));
     }
 
     let ext = src_path
@@ -741,12 +1307,6 @@ where
                 .unwrap_or("Untitled")
                 .to_string()
         });
-
-    let requested_course_id = course_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
 
     if let Some(ref cid) = requested_course_id {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -1177,6 +1737,22 @@ where
         let now = now_millis();
         let tx = conn.transaction()?;
 
+        let active_state: Option<(Option<i64>, Option<i64>)> = tx
+            .query_row(
+                "SELECT m.deleted_at, c.deleted_at
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.id = ?1",
+                [&target_material_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match active_state {
+            Some((None, None)) => {}
+            _ => return Err(AppError::material_not_found(&target_material_id)),
+        }
+
+        let mut old_snapshot: Option<(Vec<OldSectionSnapshot>, Vec<OldChunkSnapshot>)> = None;
         let old_files = if let Some(ref existing) = upgrading_existing {
             let mut old_slide_paths = Vec::new();
             {
@@ -1188,20 +1764,13 @@ where
                     old_slide_paths.push(r?);
                 }
             }
+            old_snapshot = Some(snapshot_old_material_rows_tx(&tx, &target_material_id)?);
             tx.execute(
                 "DELETE FROM chunk_vec WHERE material_id = ?1",
                 [&target_material_id],
             )?;
             tx.execute(
-                "DELETE FROM chunk WHERE material_id = ?1",
-                [&target_material_id],
-            )?;
-            tx.execute(
                 "DELETE FROM material_slide WHERE material_id = ?1",
-                [&target_material_id],
-            )?;
-            tx.execute(
-                "DELETE FROM section WHERE material_id = ?1",
                 [&target_material_id],
             )?;
             Some(SupersededFiles {
@@ -1258,6 +1827,22 @@ where
                 "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
                 params![chunk.id, target_material_id, emb_bytes],
             )?;
+        }
+
+        if let Some((old_sections, old_chunks)) = old_snapshot {
+            remap_material_dependents_tx(
+                &tx,
+                &old_sections,
+                &old_chunks,
+                &sections,
+                &chunks,
+            )?;
+            for old_chk in &old_chunks {
+                tx.execute("DELETE FROM chunk WHERE id = ?1", [&old_chk.id])?;
+            }
+            for old_sec in &old_sections {
+                tx.execute("DELETE FROM section WHERE id = ?1", [&old_sec.id])?;
+            }
         }
 
         tx.execute(
@@ -1487,6 +2072,7 @@ mod tests {
             llm: Arc::new(crate::llm::gateway::LlmGateway::new(http)),
             streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
             tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
             sidecar,
             data_dir: data_dir.to_path_buf(),
             resource_dir: None,
@@ -2181,5 +2767,658 @@ mod tests {
             detail.slide_images[0].image_path,
             m2.id
         );
+    }
+
+    #[tokio::test]
+    async fn reindex_and_vision_upgrade_preserve_kp_chunks_sections_artifacts_and_citations() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::llm::ModelCaps;
+        use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+        use crate::settings::{AppSettings, ModelRef, ModelRole, set_settings};
+        use crate::tasks::artifact_get;
+        use crate::tutor::repo::tutor_session_get;
+
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("diagram.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let pdf = dir.path().join("linear.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 linear algebra").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "Vision diagram insights" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let mock = Arc::new(ConfigurableMockSidecar {
+            parse_calls: AtomicUsize::new(0),
+            image_path: Some(img),
+            slide_path: None,
+            fail_parse: false,
+            fail_embed: false,
+        });
+        let state = make_test_state(dir.path(), Arc::clone(&mock) as Arc<dyn SidecarClient>);
+
+        {
+            let conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "OpenAI".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server.uri(),
+                    api_key: Some("sk-vis".to_string()),
+                },
+            )
+            .unwrap();
+            set_model_caps(
+                &conn,
+                &prov.id,
+                "gpt-4o",
+                &ModelCaps {
+                    vision: true,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: None,
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "gpt-4o".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    roles,
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 1. Initial import without vision
+        let mat = import_material(
+            &state,
+            pdf.to_string_lossy().into_owned(),
+            None,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let (old_sec_id, old_chunk_id) = {
+            let conn = state.db.lock().unwrap();
+            let sec_id: String = conn
+                .query_row(
+                    "SELECT id FROM section WHERE material_id = ?1 LIMIT 1",
+                    [&mat.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let chunk_id: String = conn
+                .query_row(
+                    "SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1",
+                    [&mat.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+                 VALUES ('kp-rx', ?1, ?2, ?3, 'Eigenvalues', 'Av = lv', ?4, ?4)",
+                params![&mat.course_id, &mat.id, &sec_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+                 VALUES ('kp-rx', ?1, 0.9)",
+                [&chunk_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO question (id, course_id, material_id, section_id, source, kind, difficulty, stem, options_json, answer_key, explanation, created_at, updated_at)
+                 VALUES ('q-rx', ?1, ?2, ?3, 'ai', 'tf', 'basic', 'True?', '[\"T\",\"F\"]', 'T', ?4, ?5, ?5)",
+                params![&mat.course_id, &mat.id, &sec_id, format!("See [[cite:{chunk_id}|p.1]]"), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+                 VALUES ('art-rx', ?1, ?2, 'ks.learn.lecture-notes', 'learn', 'document', 'Notes', ?3, 'en-US', ?4, ?4)",
+                params![&mat.course_id, &mat.id, format!("Key claim [[cite:{chunk_id}|p.1]]."), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact_section (artifact_id, section_id, ord) VALUES ('art-rx', ?1, 0)",
+                [&sec_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, created_at, updated_at)
+                 VALUES ('fc-rx', ?1, 'kp-rx', 'Front', ?2, '[]', ?3, ?3)",
+                params![&mat.course_id, format!("Back [[cite:{chunk_id}|p.1]]"), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tutor_session (id, title, scope_type, scope_id, material_id, created_at, updated_at)
+                 VALUES ('ts-rx', 'Tutor', 'material', ?1, ?1, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                [&mat.id],
+            )
+            .unwrap();
+            let cjson = serde_json::json!([{
+                "chunkId": chunk_id,
+                "materialId": mat.id,
+                "materialTitle": mat.title,
+                "sectionId": sec_id,
+                "sectionTitle": "Sec 1",
+                "pageStart": 1,
+                "pageEnd": 1,
+                "bboxJson": null,
+                "snippet": "Base lecture text."
+            }])
+            .to_string();
+            conn.execute(
+                "INSERT INTO tutor_message (id, session_id, role, content, citations_json, created_at)
+                 VALUES ('tm-rx', 'ts-rx', 'assistant', ?1, ?2, '2026-12-04T00:00:01Z')",
+                params![format!("Explained in [[cite:{chunk_id}|p.1]]."), cjson],
+            )
+            .unwrap();
+
+            (sec_id, chunk_id)
+        };
+
+        // 2. Reindex material (replaces section & chunk UUIDs)
+        let _ = reindex_material(&state, mat.id.clone(), Some(false), |_| {})
+            .await
+            .unwrap();
+
+        let (rx_sec_id, rx_chunk_id) = {
+            let conn = state.db.lock().unwrap();
+            let new_sec: String = conn
+                .query_row(
+                    "SELECT id FROM section WHERE material_id = ?1 LIMIT 1",
+                    [&mat.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let new_chk: String = conn
+                .query_row(
+                    "SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1",
+                    [&mat.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(new_sec, old_sec_id);
+            assert_ne!(new_chk, old_chunk_id);
+
+            let kp_sec: Option<String> = conn
+                .query_row("SELECT section_id FROM knowledge_point WHERE id = 'kp-rx'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kp_sec.as_deref(), Some(new_sec.as_str()));
+
+            let kp_chk: String = conn
+                .query_row("SELECT chunk_id FROM knowledge_point_chunk WHERE kp_id = 'kp-rx'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kp_chk, new_chk);
+
+            let q_sec: Option<String> = conn
+                .query_row("SELECT section_id FROM question WHERE id = 'q-rx'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(q_sec.as_deref(), Some(new_sec.as_str()));
+
+            let art = artifact_get(&conn, "art-rx").unwrap();
+            assert_eq!(art.section_ids, vec![new_sec.clone()]);
+            assert!(art.citations.contains_key(&new_chk), "artifact citations={:?}", art.citations);
+            assert!(art.content_md.contains(&format!("[[cite:{new_chk}|p.1]]")));
+
+            let fc_back: String = conn
+                .query_row("SELECT back FROM flashcard WHERE id = 'fc-rx'", [], |r| r.get(0))
+                .unwrap();
+            assert!(fc_back.contains(&format!("[[cite:{new_chk}|p.1]]")));
+
+            let sess = tutor_session_get(&conn, "ts-rx").unwrap();
+            assert!(sess.messages[0].content.contains(&format!("[[cite:{new_chk}|p.1]]")));
+            assert_eq!(sess.messages[0].citations.len(), 1);
+            assert_eq!(sess.messages[0].citations[0].chunk_id, new_chk);
+            assert_eq!(sess.messages[0].citations[0].section_id, new_sec);
+
+            (new_sec, new_chk)
+        };
+
+        // 3. Re-import with enable_vision = true (needs_vision_upgrade path)
+        let upgraded = import_material(
+            &state,
+            pdf.to_string_lossy().into_owned(),
+            None,
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(upgraded.id, mat.id);
+        assert!(upgraded.vision_used);
+
+        {
+            let conn = state.db.lock().unwrap();
+            let vis_sec: String = conn
+                .query_row(
+                    "SELECT id FROM section WHERE material_id = ?1 LIMIT 1",
+                    [&mat.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let vis_chk: String = conn
+                .query_row(
+                    "SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1",
+                    [&mat.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(vis_sec, rx_sec_id);
+            assert_ne!(vis_chk, rx_chunk_id);
+
+            let kp_chk: String = conn
+                .query_row("SELECT chunk_id FROM knowledge_point_chunk WHERE kp_id = 'kp-rx'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kp_chk, vis_chk);
+
+            let art = artifact_get(&conn, "art-rx").unwrap();
+            assert_eq!(art.section_ids, vec![vis_sec]);
+            assert!(art.citations.contains_key(&vis_chk));
+            assert!(art.content_md.contains(&format!("[[cite:{vis_chk}|p.1]]")));
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrate_from_cache_upgrade_preserves_kp_chunks_sections_and_citations() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::llm::ModelCaps;
+        use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+        use crate::settings::{AppSettings, ModelRef, ModelRole, set_settings};
+        use crate::tasks::artifact_get;
+
+        let dir = tempdir().unwrap();
+        let img = dir.path().join("fig.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let pdf = dir.path().join("cached_upgrade.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 cached upgrade test").unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "Vision diagram insights" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let mock = Arc::new(ConfigurableMockSidecar {
+            parse_calls: AtomicUsize::new(0),
+            image_path: Some(img),
+            slide_path: None,
+            fail_parse: false,
+            fail_embed: false,
+        });
+        let state = make_test_state(dir.path(), Arc::clone(&mock) as Arc<dyn SidecarClient>);
+
+        {
+            let conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "OpenAI".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server.uri(),
+                    api_key: Some("sk-vis".to_string()),
+                },
+            )
+            .unwrap();
+            set_model_caps(
+                &conn,
+                &prov.id,
+                "gpt-4o",
+                &ModelCaps {
+                    vision: true,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: None,
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "gpt-4o".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    roles,
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let (c1, c2) = {
+            let conn = state.db.lock().unwrap();
+            (
+                course_create(&conn, "Course 1", None).unwrap(),
+                course_create(&conn, "Course 2", None).unwrap(),
+            )
+        };
+
+        // Import into C1 with vision=false, attach KP/question/artifact
+        let m1 = import_material(
+            &state,
+            pdf.to_string_lossy().into_owned(),
+            Some(c1.id.clone()),
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let (old_sec_id, old_chunk_id) = {
+            let conn = state.db.lock().unwrap();
+            let sec_id: String = conn
+                .query_row("SELECT id FROM section WHERE material_id = ?1 LIMIT 1", [&m1.id], |r| r.get(0))
+                .unwrap();
+            let chunk_id: String = conn
+                .query_row("SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1", [&m1.id], |r| r.get(0))
+                .unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, created_at, updated_at)
+                 VALUES ('kp-ch', ?1, ?2, ?3, 'KP', 'Sum', ?4, ?4)",
+                params![&c1.id, &m1.id, &sec_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES ('kp-ch', ?1, 1.0)",
+                [&chunk_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+                 VALUES ('art-ch', ?1, ?2, 'ks.learn.lecture-notes', 'learn', 'document', 'Doc', ?3, 'en-US', ?4, ?4)",
+                params![&c1.id, &m1.id, format!("Claim [[cite:{chunk_id}|p.1]]."), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact_section (artifact_id, section_id, ord) VALUES ('art-ch', ?1, 0)",
+                [&sec_id],
+            )
+            .unwrap();
+            (sec_id, chunk_id)
+        };
+
+        // Import into C2 with vision=true -> populates material_cache with vision_used=true
+        let _m2 = import_material(
+            &state,
+            pdf.to_string_lossy().into_owned(),
+            Some(c2.id.clone()),
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let parse_calls_before = mock.parse_calls.load(Ordering::SeqCst);
+
+        // Re-import into C1 with vision=true -> hits hydrate_from_cache on existing m1!
+        let m1_up = import_material(
+            &state,
+            pdf.to_string_lossy().into_owned(),
+            Some(c1.id.clone()),
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(m1_up.id, m1.id);
+        assert!(m1_up.vision_used);
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), parse_calls_before);
+
+        let conn = state.db.lock().unwrap();
+        let new_sec: String = conn
+            .query_row("SELECT id FROM section WHERE material_id = ?1 LIMIT 1", [&m1.id], |r| r.get(0))
+            .unwrap();
+        let new_chk: String = conn
+            .query_row("SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1", [&m1.id], |r| r.get(0))
+            .unwrap();
+        assert_ne!(new_sec, old_sec_id);
+        assert_ne!(new_chk, old_chunk_id);
+
+        let kp_chk: String = conn
+            .query_row("SELECT chunk_id FROM knowledge_point_chunk WHERE kp_id = 'kp-ch'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kp_chk, new_chk);
+        let art = artifact_get(&conn, "art-ch").unwrap();
+        assert_eq!(art.section_ids, vec![new_sec]);
+        assert!(art.citations.contains_key(&new_chk));
+    }
+
+    struct StagedRaceSidecar {
+        parse_calls: AtomicUsize,
+        embed_calls: AtomicUsize,
+        fail_first_parse: bool,
+        first_started: Arc<tokio::sync::Notify>,
+        allow_first_finish: Arc<tokio::sync::Notify>,
+    }
+
+    impl SidecarClient for StagedRaceSidecar {
+        fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+            Box::pin(async {
+                Ok(SidecarInfo {
+                    version: "0.1.0".to_string(),
+                    python: "3.12.0".to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn parse(
+            &self,
+            _params: ParseParams,
+            _progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+        ) -> BoxFuture<'_, AppResult<DocTree>> {
+            let call_idx = self.parse_calls.fetch_add(1, Ordering::SeqCst);
+            let fail_first = self.fail_first_parse;
+            let first_started = Arc::clone(&self.first_started);
+            let allow_first_finish = Arc::clone(&self.allow_first_finish);
+            Box::pin(async move {
+                if call_idx == 0 {
+                    first_started.notify_one();
+                    allow_first_finish.notified().await;
+                    if fail_first {
+                        return Err(AppError::parse_failed("first import failed"));
+                    }
+                }
+                Ok(DocTree {
+                    title: "Concurrent Doc".to_string(),
+                    kind: "pdf".to_string(),
+                    lang: Some("en".to_string()),
+                    page_count: 1,
+                    warnings: vec![],
+                    sections: vec![DocSection {
+                        title: "Intro".to_string(),
+                        level: 1,
+                        page_start: 1,
+                        page_end: 1,
+                        children: vec![],
+                        blocks: vec![DocBlock {
+                            block_type: "text".to_string(),
+                            text: Some("Concurrent test content.".to_string()),
+                            page: 1,
+                            bbox: None,
+                            source: Some("native".to_string()),
+                            image_path: None,
+                            slide_image_path: None,
+                        }],
+                    }],
+                })
+            })
+        }
+
+        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
+        }
+
+        fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+            self.embed_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                let embeddings = params
+                    .texts
+                    .iter()
+                    .map(|_| {
+                        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+                        v[0] = 1.0;
+                        v
+                    })
+                    .collect();
+                Ok(EmbedResponse {
+                    embeddings,
+                    dim: EMBEDDING_DIM,
+                })
+            })
+        }
+
+        fn export_anki(
+            &self,
+            _params: crate::sidecar::ExportAnkiParams,
+        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+            Box::pin(async { unreachable!() })
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_standalone_import_failure_and_success_do_not_poison_material() {
+        use crate::materials::material_list;
+
+        let dir = tempdir().unwrap();
+        let pdf = dir.path().join("race_standalone.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 race standalone").unwrap();
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let allow_first_finish = Arc::new(tokio::sync::Notify::new());
+        let sidecar = Arc::new(StagedRaceSidecar {
+            parse_calls: AtomicUsize::new(0),
+            embed_calls: AtomicUsize::new(0),
+            fail_first_parse: true,
+            first_started: Arc::clone(&first_started),
+            allow_first_finish: Arc::clone(&allow_first_finish),
+        });
+        let state = make_test_state(dir.path(), Arc::clone(&sidecar) as Arc<dyn SidecarClient>);
+
+        let s1 = Arc::clone(&state);
+        let p1 = pdf.to_string_lossy().into_owned();
+        let t1 = tokio::spawn(async move { import_material(&s1, p1, None, Some(false), |_| {}).await });
+
+        first_started.notified().await;
+
+        let s2 = Arc::clone(&state);
+        let p2 = pdf.to_string_lossy().into_owned();
+        let t2 = tokio::spawn(async move { import_material(&s2, p2, None, Some(false), |_| {}).await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        allow_first_finish.notify_one();
+
+        let r1 = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+
+        assert_eq!(r1.unwrap_err().code, "parse_failed");
+        let mat2 = r2.expect("second concurrent standalone import must succeed cleanly");
+        assert_eq!(mat2.parse_status, ParseStatus::Ready);
+
+        let conn = state.db.lock().unwrap();
+        let listed = material_list(&conn, None, false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, mat2.id);
+
+        let soft_deleted_ready: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM material WHERE parse_status = 'ready' AND deleted_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(soft_deleted_ready, 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_explicit_course_imports_deduplicate_without_duplicate_parse() {
+        use crate::materials::material_list;
+
+        let dir = tempdir().unwrap();
+        let pdf = dir.path().join("race_course.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 race course").unwrap();
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let allow_first_finish = Arc::new(tokio::sync::Notify::new());
+        let sidecar = Arc::new(StagedRaceSidecar {
+            parse_calls: AtomicUsize::new(0),
+            embed_calls: AtomicUsize::new(0),
+            fail_first_parse: false,
+            first_started: Arc::clone(&first_started),
+            allow_first_finish: Arc::clone(&allow_first_finish),
+        });
+        let state = make_test_state(dir.path(), Arc::clone(&sidecar) as Arc<dyn SidecarClient>);
+        let course = {
+            let conn = state.db.lock().unwrap();
+            course_create(&conn, "Race Course", None).unwrap()
+        };
+
+        let s1 = Arc::clone(&state);
+        let p1 = pdf.to_string_lossy().into_owned();
+        let c1 = course.id.clone();
+        let t1 = tokio::spawn(async move {
+            import_material(&s1, p1, Some(c1), Some(false), |_| {}).await
+        });
+
+        first_started.notified().await;
+
+        let s2 = Arc::clone(&state);
+        let p2 = pdf.to_string_lossy().into_owned();
+        let c2 = course.id.clone();
+        let t2 = tokio::spawn(async move {
+            import_material(&s2, p2, Some(c2), Some(false), |_| {}).await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        allow_first_finish.notify_one();
+
+        let m1 = t1.await.unwrap().unwrap();
+        let m2 = t2.await.unwrap().unwrap();
+        assert_eq!(m1.id, m2.id);
+        assert_eq!(sidecar.parse_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sidecar.embed_calls.load(Ordering::SeqCst), 1);
+
+        let conn = state.db.lock().unwrap();
+        let listed = material_list(&conn, Some(&course.id), false).unwrap();
+        assert_eq!(listed.len(), 1);
     }
 }

@@ -100,8 +100,10 @@ pub fn build_prereq_context(
         let sql = format!(
             "SELECT kp.id, kp.title, kp.summary
              FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
                AND (kp.material_id IN ({placeholders})
                     OR (kp.material_id IS NULL AND kp.course_id = ?))
@@ -123,9 +125,11 @@ pub fn build_prereq_context(
         let mut stmt = conn.prepare(
             "SELECT kp.id, kp.title, kp.summary
              FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.course_id = ?1
                AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
              ORDER BY kp.importance DESC, kp.created_at ASC
              LIMIT 60",
@@ -144,9 +148,11 @@ pub fn build_prereq_context(
             "SELECT p.title
              FROM knowledge_point_prereq kpp
              JOIN knowledge_point p ON p.id = kpp.prereq_kp_id
+             JOIN course pc ON pc.id = p.course_id
              LEFT JOIN material pm ON pm.id = p.material_id
              WHERE kpp.kp_id = ?1
                AND p.deleted_at IS NULL
+               AND pc.deleted_at IS NULL
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
              ORDER BY kpp.strength DESC, p.title ASC",
         )?;
@@ -382,9 +388,11 @@ pub fn preview_prereq_check(
             "SELECT p.id, p.title
              FROM knowledge_point_prereq kpp
              JOIN knowledge_point p ON p.id = kpp.prereq_kp_id
+             JOIN course pc ON pc.id = p.course_id
              LEFT JOIN material pm ON pm.id = p.material_id
              WHERE kpp.kp_id = ?1
                AND p.deleted_at IS NULL
+               AND pc.deleted_at IS NULL
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
              ORDER BY kpp.strength DESC, p.title ASC",
         )?;
@@ -444,7 +452,8 @@ pub fn preview_prereq_check(
              FROM knowledge_point_chunk kpc
              JOIN chunk c ON c.id = kpc.chunk_id
              JOIN material cm ON cm.id = c.material_id
-             WHERE kpc.kp_id = ?1 AND cm.deleted_at IS NULL
+             JOIN course cmc ON cmc.id = cm.course_id
+             WHERE kpc.kp_id = ?1 AND cm.deleted_at IS NULL AND cmc.deleted_at IS NULL
              ORDER BY kpc.relevance DESC",
         )?;
         let chunk_ids: Vec<String> = c_stmt

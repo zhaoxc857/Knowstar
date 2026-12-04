@@ -70,6 +70,7 @@ fn setup_r2_state() -> (tempfile::TempDir, Arc<AppState>) {
         data_dir,
         resource_dir: None,
         app_version: "0.1.0".to_string(),
+        import_locks: Arc::new(Mutex::new(HashMap::new())),
     });
     (dir, state)
 }
@@ -97,6 +98,7 @@ fn setup_r2_no_retry_state() -> (tempfile::TempDir, Arc<AppState>) {
         data_dir,
         resource_dir: None,
         app_version: "0.1.0".to_string(),
+        import_locks: Arc::new(Mutex::new(HashMap::new())),
     });
     (dir, state)
 }

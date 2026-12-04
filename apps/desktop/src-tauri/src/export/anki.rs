@@ -524,6 +524,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let empty_err = export_anki(
@@ -677,6 +678,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let course_csv_path = dir.path().join("course.csv");
@@ -781,6 +783,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let out_csv = dir.path().join("excl_del_kp.csv");
@@ -860,6 +863,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let plan_csv = dir.path().join("plan_soft.csv");
@@ -1022,6 +1026,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // 1. Verify CSV export resolves active citations and strips raw UUID tokens & empty Sources:
@@ -1186,6 +1191,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // Direct unit check on format_anki_card_field
@@ -1346,6 +1352,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let csv_path = dir.path().join("tags.csv");

@@ -16,6 +16,7 @@ pub struct AppState {
     pub llm: Arc<LlmGateway>,
     pub streams: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub tasks: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    pub import_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     pub sidecar: Arc<dyn SidecarClient>,
     pub data_dir: PathBuf,
     pub resource_dir: Option<PathBuf>,

@@ -1277,6 +1277,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         // 1. Directory output_path returns invalid_input
@@ -1472,6 +1473,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let opml_path = dir.path().join("zero_kp_cycles.opml");

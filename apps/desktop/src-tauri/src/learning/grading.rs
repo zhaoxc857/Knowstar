@@ -1048,6 +1048,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let ok = question_submit_attempt(
@@ -1107,6 +1108,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let (course_id, kp_id, q_id) = {
@@ -1339,6 +1341,7 @@ mod tests {
             data_dir,
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let q_id = {

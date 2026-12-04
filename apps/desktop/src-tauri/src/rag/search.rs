@@ -1547,6 +1547,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         // 3+ char query hits both FTS5 trigram + vec0 -> page 12 citation
@@ -1690,6 +1691,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let hits = rag_search(
@@ -1757,6 +1759,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let hits_two_short = rag_search(&state, "AI 矩阵".to_string(), None, None, None, Some(10))
@@ -1830,6 +1833,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let hits = rag_search(&state, "algorithm ai".to_string(), None, None, None, Some(10))
@@ -1890,6 +1894,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let hits_comma = rag_search(&state, "eigenvalue,".to_string(), None, None, None, Some(5))
@@ -1977,6 +1982,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let hits = rag_search(&state, "基2时间抽选法".to_string(), None, None, None, Some(5))
@@ -2085,6 +2091,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let h1 = rag_search(&state, "eigenvalue".to_string(), None, None, None, Some(5))
@@ -2181,6 +2188,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         // <3-char CJK "矩阵" matches PDF-spaced "矩 阵"

@@ -288,6 +288,7 @@ mod driver_impl {
             data_dir: cli.data_dir.clone(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
         });
 
         let mut search_hits: Vec<SearchHit> = Vec::new();

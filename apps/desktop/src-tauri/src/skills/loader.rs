@@ -392,7 +392,33 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
                         )));
                     }
                 }
-                StepKind::Reduce => {}
+                StepKind::Reduce => {
+                    let mode = step
+                        .with
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("concat");
+                    if def.output.output_type.trim() != "knowledge_points"
+                        || mode != "knowledge_points"
+                    {
+                        return Err(AppError::skill_invalid(format!(
+                            "Structured output.type '{}' cannot use reduce step '{}' unless output.type is 'knowledge_points' with 'with.mode: knowledge_points' (found mode '{}')",
+                            def.output.output_type, step.id, mode
+                        )));
+                    }
+                    if let Some(schema_val) = step.with.get("schema")
+                        && !schema_val.is_null()
+                    {
+                        let schema = schema_val.as_str().map(str::trim).unwrap_or("");
+                        if schema != expected_schema {
+                            return Err(AppError::skill_invalid(format!(
+                                "Structured output.type '{}' requires reduce schema '{}', got '{}'",
+                                def.output.output_type, expected_schema, schema
+                            )));
+                        }
+                    }
+                }
                 StepKind::Render | StepKind::Retrieve | StepKind::Map | StepKind::Vision => {
                     return Err(AppError::skill_invalid(format!(
                         "Structured output.type '{}' cannot use '{}' step '{}' as final output",
@@ -2345,6 +2371,50 @@ mod tests {
         let err = parse_and_validate_skill_yaml(bad_yaml).unwrap_err();
         assert_eq!(err.code, "skill_invalid");
         assert!(err.message.contains("json"));
+
+        // 4. Structured output.type referencing a Reduce step is rejected unless
+        // output.type == knowledge_points and with.mode == knowledge_points (and matching schema)
+        let bad_reduce_questions = "id: custom.bad-reduce-q\nversion: '1.0.0'\nname:\n  zh-CN: 错\n  en-US: Bad\ndescription:\n  zh-CN: 错\n  en-US: Bad\nstage: practice\nscope:\n  - material\nsteps:\n  - id: merge\n    use: reduce\n    with:\n      from: batches\noutput:\n  type: questions\n  from: '{{ merge.output }}'\n";
+        let err_q = parse_and_validate_skill_yaml(bad_reduce_questions).unwrap_err();
+        assert_eq!(err_q.code, "skill_invalid");
+
+        let bad_reduce_fc = "id: custom.bad-reduce-fc\nversion: '1.0.0'\nname:\n  zh-CN: 错\n  en-US: Bad\ndescription:\n  zh-CN: 错\n  en-US: Bad\nstage: review\nscope:\n  - material\nsteps:\n  - id: merge\n    use: reduce\n    with:\n      from: batches\n      mode: knowledge_points\noutput:\n  type: flashcards\n  from: '{{ merge.output }}'\n";
+        let err_fc = parse_and_validate_skill_yaml(bad_reduce_fc).unwrap_err();
+        assert_eq!(err_fc.code, "skill_invalid");
+
+        let bad_reduce_kp_no_mode = "id: custom.bad-reduce-kp\nversion: '1.0.0'\nname:\n  zh-CN: 错\n  en-US: Bad\ndescription:\n  zh-CN: 错\n  en-US: Bad\nstage: learn\nscope:\n  - material\nsteps:\n  - id: merge\n    use: reduce\n    with:\n      from: batches\noutput:\n  type: knowledge_points\n  from: '{{ merge.output }}'\n";
+        let err_kp = parse_and_validate_skill_yaml(bad_reduce_kp_no_mode).unwrap_err();
+        assert_eq!(err_kp.code, "skill_invalid");
+
+        let bad_reduce_kp_schema = "id: custom.bad-reduce-kp-schema\nversion: '1.0.0'\nname:\n  zh-CN: 错\n  en-US: Bad\ndescription:\n  zh-CN: 错\n  en-US: Bad\nstage: learn\nscope:\n  - material\nsteps:\n  - id: merge\n    use: reduce\n    with:\n      from: batches\n      mode: knowledge_points\n      schema: questions_v1\noutput:\n  type: knowledge_points\n  from: '{{ merge.output }}'\n";
+        let err_schema = parse_and_validate_skill_yaml(bad_reduce_kp_schema).unwrap_err();
+        assert_eq!(err_schema.code, "skill_invalid");
+
+        // Saving via skill_save_custom also rejects invalid Reduce + structured output
+        let save_err = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.bad-reduce-q".to_string()),
+                version: None,
+                stage: None,
+                scope: None,
+                name: None,
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: Some(bad_reduce_questions.to_string()),
+                prompt_templates: HashMap::new(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(save_err.code, "skill_invalid");
+
+        // Valid knowledge_points reduce skill passes
+        let good_reduce_kp = "id: custom.good-reduce-kp\nversion: '1.0.0'\nname:\n  zh-CN: 好\n  en-US: Good\ndescription:\n  zh-CN: 好\n  en-US: Good\nstage: learn\nscope:\n  - material\nsteps:\n  - id: merge\n    use: reduce\n    with:\n      from: batches\n      mode: knowledge_points\n      schema: knowledge_points_v1\noutput:\n  type: knowledge_points\n  from: '{{ merge.output }}'\n";
+        assert!(parse_and_validate_skill_yaml(good_reduce_kp).is_ok());
     }
 
     #[test]

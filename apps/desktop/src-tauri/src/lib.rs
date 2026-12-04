@@ -85,6 +85,7 @@ pub fn run() {
                 llm,
                 streams: Arc::new(Mutex::new(HashMap::new())),
                 tasks: Arc::new(Mutex::new(HashMap::new())),
+                import_locks: Arc::new(Mutex::new(HashMap::new())),
                 sidecar: Arc::new(SidecarManager::with_dirs(
                     resource_dir.clone(),
                     Some(data_dir.clone()),
