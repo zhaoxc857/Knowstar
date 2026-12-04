@@ -128,6 +128,48 @@ def _is_atx_heading_or_thematic_break(cols: int, rest: str) -> bool:
     return False
 
 
+def _parse_list_marker(cols: int, rest: str) -> tuple[int, bool] | None:
+    stripped = rest.rstrip("\r\n")
+    if not stripped:
+        return None
+    marker_len = 0
+    if stripped[0] in ("-", "+", "*"):
+        if len(stripped) == 1 or stripped[1] in (" ", "\t"):
+            marker_len = 1
+    elif stripped[0].isdigit():
+        digits = 0
+        while digits < len(stripped) and digits < 9 and stripped[digits].isdigit():
+            digits += 1
+        if (
+            digits >= 1
+            and digits < len(stripped)
+            and stripped[digits] in (".", ")")
+            and (digits + 1 == len(stripped) or stripped[digits + 1] in (" ", "\t"))
+        ):
+            marker_len = digits + 1
+    if marker_len == 0:
+        return None
+
+    pos = marker_len
+    ws_cols = 0
+    col = cols + marker_len
+    while pos < len(stripped) and stripped[pos] in (" ", "\t"):
+        if stripped[pos] == " ":
+            ws_cols += 1
+            col += 1
+        else:
+            step = 4 - (col % 4)
+            ws_cols += step
+            col += step
+        pos += 1
+
+    if pos == len(stripped):
+        return cols + marker_len + 1, False
+    if ws_cols >= 5:
+        return cols + marker_len + 1, True
+    return cols + marker_len + ws_cols, False
+
+
 def _strip_raw_cite_tokens(raw: str) -> str:
     lines = raw.splitlines(keepends=True)
     segments: list[tuple[bool, str]] = []
@@ -135,6 +177,7 @@ def _strip_raw_cite_tokens(raw: str) -> str:
     fence_buf: list[str] = []
     indented_buf: list[str] = []
     indented_blank_buf: list[str] = []
+    list_stack: list[int] = []
     in_fence: tuple[str, int] | None = None
     in_indented = False
     can_start_indented = True
@@ -142,11 +185,12 @@ def _strip_raw_cite_tokens(raw: str) -> str:
     for line in lines:
         cols, after_ws = _leading_indent_cols(line)
         is_blank = after_ws.strip("\r\n") == ""
+        active_indent = list_stack[-1] if list_stack else 0
 
         if in_fence is not None:
             fence_buf.append(line)
             fc, flen = in_fence
-            if cols <= 3:
+            if cols <= active_indent + 3:
                 content = after_ws.rstrip("\r\n")
                 run = 0
                 while run < len(content) and content[run] == fc:
@@ -162,7 +206,7 @@ def _strip_raw_cite_tokens(raw: str) -> str:
             if is_blank:
                 indented_blank_buf.append(line)
                 continue
-            if cols >= 4:
+            if cols >= active_indent + 4:
                 if indented_blank_buf:
                     indented_buf.extend(indented_blank_buf)
                     indented_blank_buf.clear()
@@ -176,7 +220,12 @@ def _strip_raw_cite_tokens(raw: str) -> str:
                 indented_blank_buf.clear()
                 can_start_indented = True
 
-        if not is_blank and cols >= 4 and can_start_indented:
+        if not is_blank and can_start_indented:
+            while list_stack and cols < list_stack[-1]:
+                list_stack.pop()
+            active_indent = list_stack[-1] if list_stack else 0
+
+        if not is_blank and cols >= active_indent + 4 and can_start_indented:
             if prose_buf:
                 segments.append((False, "".join(prose_buf)))
                 prose_buf.clear()
@@ -184,7 +233,7 @@ def _strip_raw_cite_tokens(raw: str) -> str:
             indented_buf.append(line)
             continue
 
-        if cols <= 3 and not is_blank:
+        if not is_blank and cols <= active_indent + 3:
             first = after_ws[:1]
             if first in ("`", "~"):
                 content = after_ws.rstrip("\r\n")
@@ -201,8 +250,33 @@ def _strip_raw_cite_tokens(raw: str) -> str:
                     can_start_indented = False
                     continue
 
+            rel_cols = cols - active_indent if cols >= active_indent else cols
+            if _is_atx_heading_or_thematic_break(rel_cols, after_ws):
+                while list_stack and cols < list_stack[-1]:
+                    list_stack.pop()
+                prose_buf.append(line)
+                can_start_indented = True
+                continue
+
+            marker_res = _parse_list_marker(cols, after_ws)
+            if marker_res is not None:
+                content_indent, starts_code = marker_res
+                while list_stack and cols < list_stack[-1]:
+                    list_stack.pop()
+                list_stack.append(content_indent)
+                if starts_code:
+                    if prose_buf:
+                        segments.append((False, "".join(prose_buf)))
+                        prose_buf.clear()
+                    segments.append((True, line))
+                    can_start_indented = True
+                else:
+                    prose_buf.append(line)
+                    can_start_indented = False
+                continue
+
         prose_buf.append(line)
-        if is_blank or _is_atx_heading_or_thematic_break(cols, after_ws):
+        if is_blank:
             can_start_indented = True
         else:
             can_start_indented = False

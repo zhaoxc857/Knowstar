@@ -409,4 +409,117 @@ mod tests {
             assert_eq!(err.code, "artifact_not_found", "expected artifact_not_found for {hidden_id}");
         }
     }
+
+    #[tokio::test]
+    async fn export_artifact_blocks_ks_db_exfiltration_across_all_formats() {
+        use std::io::Read;
+        use zip::ZipArchive;
+
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        let db_leak_target = state.data_dir.join("ks.db");
+        std::fs::write(&db_leak_target, b"SQLite format 3\x00SECRET_SQLITE_LEAK").unwrap();
+        let valid_img = state.data_dir.join("valid_chart.png");
+        std::fs::write(&valid_img, VALID_1X1_PNG).unwrap();
+
+        let md = format!(
+            concat!(
+                "# Export Security Test\n\n",
+                "DB: ![DbSecret]({})\n\n",
+                "BadData: ![BadData](data:image/png;base64,AAAA)\n\n",
+                "Good: ![ValidChart]({})\n",
+            ),
+            db_leak_target.display(),
+            valid_img.display(),
+        );
+
+        let aid = "art_sec_1".to_string();
+        seed_artifact(&state, &aid, "Security Note", &md);
+
+        // 1. Markdown
+        let out_md = dir.path().join("out.md");
+        let res_md = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec![aid.clone()],
+                format: ExportFormat::Markdown,
+                output_path: out_md.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res_md.warnings.contains(&"asset_skipped".to_string()));
+        let md_text = std::fs::read_to_string(&out_md).unwrap();
+        assert!(md_text.contains("[DbSecret]"));
+        assert!(!md_text.contains("ks.db"));
+        assert!(md_text.contains("valid_chart.png"));
+
+        // 2. MarkdownZip
+        let out_zip = dir.path().join("out.zip");
+        let res_zip = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec![aid.clone()],
+                format: ExportFormat::MarkdownZip,
+                output_path: out_zip.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res_zip.warnings.contains(&"asset_skipped".to_string()));
+        let mut za = ZipArchive::new(std::fs::File::open(&out_zip).unwrap()).unwrap();
+        assert_eq!(za.len(), 2);
+        for i in 0..za.len() {
+            let mut entry = za.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            assert!(!name.contains("ks.db"), "ks.db must not be bundled in zip: {name}");
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).unwrap();
+            assert!(!buf.windows(18).any(|w| w == b"SECRET_SQLITE_LEAK"));
+        }
+
+        // 3. Docx (when pandoc is available)
+        let settings = crate::settings::AppSettings::default();
+        if discovery::resolve_pandoc(&settings, None).is_ok() {
+            let out_docx = dir.path().join("out.docx");
+            let res_docx = export_artifact(
+                &state,
+                ExportArtifactRequest {
+                    artifact_ids: vec![aid],
+                    format: ExportFormat::Docx,
+                    output_path: out_docx.to_string_lossy().into_owned(),
+                    include_citations: false,
+                    title: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(res_docx.warnings.contains(&"asset_skipped".to_string()));
+            let mut dza = ZipArchive::new(std::fs::File::open(&out_docx).unwrap()).unwrap();
+            let mut media = Vec::new();
+            for i in 0..dza.len() {
+                let mut entry = dza.by_index(i).unwrap();
+                let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+                if name.starts_with("word/media/") {
+                    let mut buf = Vec::new();
+                    entry.read_to_end(&mut buf).unwrap();
+                    assert!(!buf.windows(18).any(|w| w == b"SECRET_SQLITE_LEAK"));
+                    media.push(name);
+                }
+            }
+            assert_eq!(media.len(), 1);
+        }
+    }
 }

@@ -673,4 +673,141 @@ mod tests {
         let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
         assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
     }
+
+    #[tokio::test]
+    async fn export_pdf_degrades_non_dct_jpegs_corrupt_vp8_and_dtd_svg_and_compiles_valid_vp8_doctype() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Valid noisy VP8 WebP + plain PUBLIC DOCTYPE SVG must compile cleanly with zero asset_skipped
+        let valid_vp8 = STANDARD
+            .decode("UklGRjgBAABXRUJQVlA4ICwBAABQBgCdASoQABAAAQAcJbACdEyZ2LH7AH7QfsB7MxS1fEF8jewB/HP6H/sesB+oHsV/oAZfRk5jG3vTgAD++Kne3z5ehkB6z/SR/Vm3PkAEZj7Uf/3x89PKzd0y+NYGz6INP4a7Eh4O3+d+HFHf4juPJDkfnu2sOWQgfJyUDivj+/6AHj+TWqF9c9DuPf5NuQfR88kzgQehb6Uu47oNBMiY07/7rf0XOPzPihmm250//gx0uCqeH4pq/59P9KWpZvbo/QGHP3YQL80qj+fjPWdvYLHxy1NDdethXgn//9UtN/01Cszc+en/yv/fv7dfqIjr58epGEwBcD3xd7NbwtjzO+DXHj8LhrPlYx1/2Hfv5DE2BXjcE51eRILbqyZyYcQdjyOiu9OAZCIZAAA=")
+            .unwrap();
+        let valid_vp8_path = data_dir.join("valid_vp8.webp");
+        std::fs::write(&valid_vp8_path, &valid_vp8).unwrap();
+
+        let valid_doctype_svg = br#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="blue"/><text x="2" y="15">A &amp; B</text></svg>"#;
+        let valid_svg_path = data_dir.join("valid_doctype.svg");
+        std::fs::write(&valid_svg_path, valid_doctype_svg).unwrap();
+
+        let ok_pdf = dir.path().join("valid_vp8_doctype.pdf");
+        let ok_md = format!(
+            "# Valid Assets\n\n![VP8]({})\n\n![SvgDoc]({})\n",
+            valid_vp8_path.display(),
+            valid_svg_path.display()
+        );
+        let ok_res = export_pdf(
+            "Valid VP8 & DOCTYPE SVG",
+            &ok_md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &ok_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must compile valid noisy VP8 WebP and plain PUBLIC DOCTYPE SVG");
+        assert!(
+            !ok_res.warnings.contains(&"asset_skipped".to_string()),
+            "valid VP8 / plain DOCTYPE SVG must not be skipped: {:?}",
+            ok_res.warnings
+        );
+        assert!(std::fs::read(&ok_pdf).unwrap().starts_with(b"%PDF-"));
+
+        // 2. Non-DCT JPEG SOF3 / SOF5 / SOF9, corrupt-token VP8 WebP, and DTD+&x; SVG (local + data URI)
+        let make_non_dct_jpg = |marker: u8| -> Vec<u8> {
+            vec![
+                0xFF, 0xD8, 0xFF, marker, 0x00, 0x0B, 8, 0, 2, 0, 2, 1, 1, 0x11, 0,
+                0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0, 0x00, 0xFF, 0xD9,
+            ]
+        };
+        let sof3_path = data_dir.join("sof3.jpg");
+        let sof5_path = data_dir.join("sof5.jpg");
+        let sof9_path = data_dir.join("sof9.jpg");
+        std::fs::write(&sof3_path, make_non_dct_jpg(0xC3)).unwrap();
+        std::fs::write(&sof5_path, make_non_dct_jpg(0xC5)).unwrap();
+        std::fs::write(&sof9_path, make_non_dct_jpg(0xC9)).unwrap();
+
+        let mut bad_vp8 = Vec::new();
+        let chunk_len = 10u32 + 32 + 4;
+        let riff_len = 4 + 8 + chunk_len;
+        bad_vp8.extend_from_slice(b"RIFF");
+        bad_vp8.extend_from_slice(&riff_len.to_le_bytes());
+        bad_vp8.extend_from_slice(b"WEBP");
+        bad_vp8.extend_from_slice(b"VP8 ");
+        bad_vp8.extend_from_slice(&chunk_len.to_le_bytes());
+        let frame_tag: u32 = (32u32 << 5) | 0x10;
+        bad_vp8.extend_from_slice(&frame_tag.to_le_bytes()[..3]);
+        bad_vp8.extend_from_slice(&[0x9D, 0x01, 0x2A]);
+        bad_vp8.extend_from_slice(&16u16.to_le_bytes());
+        bad_vp8.extend_from_slice(&16u16.to_le_bytes());
+        bad_vp8.extend_from_slice(&[0u8; 32]);
+        bad_vp8.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let bad_vp8_path = data_dir.join("bad_vp8.webp");
+        std::fs::write(&bad_vp8_path, &bad_vp8).unwrap();
+
+        let xxe_svg = br#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&x;</text></svg>"#;
+        let xxe_svg_path = data_dir.join("xxe.svg");
+        std::fs::write(&xxe_svg_path, xxe_svg).unwrap();
+
+        let bad_md = format!(
+            concat!(
+                "# Tier5 R9 Adversarial PDF Regression\n\n",
+                "SOF3: ![JpgSof3]({})\n\n",
+                "SOF5: ![JpgSof5]({})\n\n",
+                "SOF9: ![JpgSof9]({})\n\n",
+                "DataSOF3: ![DataSof3](data:image/jpeg;base64,{})\n\n",
+                "BadVP8: ![BadVp8]({})\n\n",
+                "DataBadVP8: ![DataBadVp8](data:image/webp;base64,{})\n\n",
+                "XxeSvg: ![XxeSvg]({})\n\n",
+                "DataXxeSvg: ![DataXxeSvg](data:image/svg+xml;base64,{})\n",
+            ),
+            sof3_path.display(),
+            sof5_path.display(),
+            sof9_path.display(),
+            STANDARD.encode(make_non_dct_jpg(0xC3)),
+            bad_vp8_path.display(),
+            STANDARD.encode(&bad_vp8),
+            xxe_svg_path.display(),
+            STANDARD.encode(xxe_svg),
+        );
+
+        let degraded_pdf = dir.path().join("degraded_r9.pdf");
+        let res = export_pdf(
+            "Degraded R9",
+            &bad_md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &degraded_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must degrade non-DCT JPEGs, corrupt VP8, and DTD+entity SVGs cleanly");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
+        let bytes = std::fs::read(&degraded_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"));
+    }
 }

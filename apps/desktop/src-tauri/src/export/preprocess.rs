@@ -1284,11 +1284,18 @@ impl<'a> Scanner<'a> {
                     format!("![{alt}]({dest_trimmed})")
                 }
                 PreprocessTarget::PandocDocx => {
-                    if lower.starts_with("data:image/") {
-                        format!("![{alt}]({dest_trimmed})")
-                    } else {
-                        self.add_warning("asset_skipped");
-                        fallback_image_text(alt)
+                    match super::image_util::process_typst_data_uri(path_token) {
+                        Ok(rewritten_uri) => {
+                            if let Some(title) = title_suffix {
+                                format!("![{alt}]({rewritten_uri} {title})")
+                            } else {
+                                format!("![{alt}]({rewritten_uri})")
+                            }
+                        }
+                        Err(_) => {
+                            self.add_warning("asset_skipped");
+                            fallback_image_text(alt)
+                        }
                     }
                 }
                 PreprocessTarget::PandocTypst => {
@@ -1354,9 +1361,32 @@ impl<'a> Scanner<'a> {
             return fallback_image_text(alt);
         }
 
+        let ext_hint = canonical_src
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if !matches!(
+            ext_hint.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg")
+        ) {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(alt);
+        }
+
         let rel_path = if let Some(existing) = self.assets_by_canonical.get(&canonical_src) {
             existing.clone()
         } else {
+            let Ok(raw_bytes) = std::fs::read(&canonical_src) else {
+                self.add_warning("asset_skipped");
+                return fallback_image_text(alt);
+            };
+            let Ok(prepared) =
+                super::image_util::prepare_typst_local_image(&raw_bytes, ext_hint.as_deref())
+            else {
+                self.add_warning("asset_skipped");
+                return fallback_image_text(alt);
+            };
+
             let next_idx = self.assets.len() + 1;
             let base_file_name = canonical_src
                 .file_name()
@@ -1365,32 +1395,19 @@ impl<'a> Scanner<'a> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("image_{next_idx}.png"));
 
-            let (file_name, transcoded_bytes) = if self.target == PreprocessTarget::PandocTypst {
-                let Ok(raw_bytes) = std::fs::read(&canonical_src) else {
-                    self.add_warning("asset_skipped");
-                    return fallback_image_text(alt);
-                };
-                let ext_hint = canonical_src.extension().and_then(|e| e.to_str());
-                let Ok(prepared) = super::image_util::prepare_typst_local_image(&raw_bytes, ext_hint)
-                else {
-                    self.add_warning("asset_skipped");
-                    return fallback_image_text(alt);
-                };
-                let current_ext = Path::new(&base_file_name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase());
-                let adjusted_name = if current_ext.as_deref() == Some(prepared.ext) {
-                    base_file_name
-                } else {
-                    Path::new(&base_file_name)
-                        .with_extension(prepared.ext)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                (adjusted_name, prepared.transcoded_png)
-            } else {
-                (base_file_name, None)
+            let (file_name, transcoded_bytes) = match self.target {
+                PreprocessTarget::PandocTypst | PreprocessTarget::PandocDocx => {
+                    let adjusted_name = if ext_hint.as_deref() == Some(prepared.ext) {
+                        base_file_name
+                    } else {
+                        Path::new(&base_file_name)
+                            .with_extension(prepared.ext)
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    (adjusted_name, prepared.transcoded_png)
+                }
+                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => (base_file_name, None),
             };
 
             let rel = format!("assets/{next_idx}_{file_name}");
@@ -2116,12 +2133,19 @@ mod tests {
 
     #[test]
     fn preprocess_collects_bounded_assets_and_blocks_traversal() {
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
         let root = tempdir().unwrap();
         let outside = tempdir().unwrap();
         let inside_img = root.path().join("slide_1.png");
         let outside_img = outside.path().join("secret.png");
-        std::fs::write(&inside_img, b"PNGDATA").unwrap();
-        std::fs::write(&outside_img, b"SECRET").unwrap();
+        std::fs::write(&inside_img, VALID_1X1_PNG).unwrap();
+        std::fs::write(&outside_img, VALID_1X1_PNG).unwrap();
 
         let md = format!(
             "![Inside]({})\n![Outside]({})\n",
@@ -2318,14 +2342,7 @@ mod tests {
                         assert!(out.markdown.contains("![Anchor](#anchor)"));
                         assert!(out.markdown.contains("![InlineInvalid](data:image/png;base64,AAAA)"));
                     }
-                    PreprocessTarget::PandocDocx => {
-                        assert!(!out.markdown.contains("https://example.com/a.png"));
-                        assert!(out.markdown.contains("[Remote]"));
-                        assert!(!out.markdown.contains("(#anchor)"));
-                        assert!(out.markdown.contains("[Anchor]"));
-                        assert!(out.markdown.contains("![InlineInvalid](data:image/png;base64,AAAA)"));
-                    }
-                    PreprocessTarget::PandocTypst => {
+                    PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
                         assert!(!out.markdown.contains("https://example.com/a.png"));
                         assert!(out.markdown.contains("[Remote]"));
                         assert!(!out.markdown.contains("(#anchor)"));
@@ -2598,5 +2615,64 @@ mod tests {
         assert_eq!(out.assets.len(), 2);
         assert!(out.assets.iter().any(|a| a.archive_rel_path.ends_with("_inline.svg")));
         assert!(out.assets.iter().any(|a| a.archive_rel_path.ends_with(".png")));
+    }
+
+    #[test]
+    fn preprocess_blocks_non_image_and_corrupt_local_files_across_all_targets() {
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("ks.db");
+        let log_file = dir.path().join("sidecar.log");
+        let disguised_png = dir.path().join("fake.db");
+        let corrupt_png = dir.path().join("corrupt.png");
+        let valid_png = dir.path().join("valid.png");
+        std::fs::write(&db_file, b"SQLite format 3\x00SECRET").unwrap();
+        std::fs::write(&log_file, b"2026 log line").unwrap();
+        std::fs::write(&disguised_png, VALID_1X1_PNG).unwrap();
+        std::fs::write(&corrupt_png, b"corrupt-png-bytes").unwrap();
+        std::fs::write(&valid_png, VALID_1X1_PNG).unwrap();
+
+        let md = format!(
+            "![Db]({})\n![Log]({})\n![Disguised]({})\n![Corrupt]({})\n![Valid]({})\n",
+            db_file.display(),
+            log_file.display(),
+            disguised_png.display(),
+            corrupt_png.display(),
+            valid_png.display(),
+        );
+
+        for target in [
+            PreprocessTarget::Markdown,
+            PreprocessTarget::MarkdownZip,
+            PreprocessTarget::PandocDocx,
+            PreprocessTarget::PandocTypst,
+        ] {
+            let out = preprocess_knowstar_doc(
+                &md,
+                &HashMap::new(),
+                false,
+                "en-US",
+                target,
+                Some(dir.path()),
+            );
+            assert!(out.warnings.contains(&"asset_skipped".to_string()));
+            assert!(out.markdown.contains("[Db]"));
+            assert!(out.markdown.contains("[Log]"));
+            assert!(out.markdown.contains("[Disguised]"));
+            assert!(out.markdown.contains("[Corrupt]"));
+            assert!(!out.markdown.contains("ks.db"));
+            assert!(!out.markdown.contains("sidecar.log"));
+            assert!(!out.markdown.contains("fake.db"));
+            assert!(!out.markdown.contains("corrupt.png"));
+            assert_eq!(out.assets.len(), 1, "only valid.png should be collected for {target:?}");
+            assert_eq!(out.assets[0].archive_rel_path, "assets/1_valid.png");
+        }
     }
 }

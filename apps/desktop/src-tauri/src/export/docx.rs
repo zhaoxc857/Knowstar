@@ -56,12 +56,21 @@ pub async fn export_docx(
                 AppError::export_failed(format!("Failed to stage DOCX asset dir: {e}"))
             })?;
         }
-        std::fs::copy(&asset.source_path, &dest).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to copy asset {} for DOCX export: {e}",
-                asset.source_path.display()
-            ))
-        })?;
+        if let Some(ref bytes) = asset.transcoded_bytes {
+            std::fs::write(&dest, bytes).map_err(|e| {
+                AppError::export_failed(format!(
+                    "Failed to write transcoded asset {} for DOCX export: {e}",
+                    asset.source_path.display()
+                ))
+            })?;
+        } else {
+            std::fs::copy(&asset.source_path, &dest).map_err(|e| {
+                AppError::export_failed(format!(
+                    "Failed to copy asset {} for DOCX export: {e}",
+                    asset.source_path.display()
+                ))
+            })?;
+        }
     }
 
     std::fs::write(&input_md, preprocessed.markdown.as_bytes())
@@ -558,5 +567,95 @@ mod tests {
             }
         }
         assert!(stack.is_empty(), "unclosed XML tags remaining: {stack:?}");
+    }
+
+    #[tokio::test]
+    async fn export_docx_blocks_non_image_data_dir_files_and_bad_data_uris() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("pandoc must be available locally to run real DOCX asset-guard test");
+        }
+
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let data_dir = tempdir().unwrap();
+        let out_dir = tempdir().unwrap();
+
+        let db_file = data_dir.path().join("ks.db");
+        std::fs::write(&db_file, b"SQLite format 3\x00SECRET_DB_PAYLOAD").unwrap();
+        let bad_png = data_dir.path().join("corrupt.png");
+        std::fs::write(&bad_png, b"not-a-real-png").unwrap();
+        let good_png = data_dir.path().join("ok.png");
+        std::fs::write(&good_png, VALID_1X1_PNG).unwrap();
+
+        let bad_svg_b64 =
+            STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://127.0.0.1/ssrf.png"/></svg>"#);
+        let good_png_b64 = STANDARD.encode(VALID_1X1_PNG);
+
+        let md = format!(
+            concat!(
+                "# Asset Guard DOCX\n\n",
+                "LeakDB: ![DbLeak]({})\n\n",
+                "BadLocal: ![BadLocal]({})\n\n",
+                "BadData: ![BadData](data:image/png;base64,AAAA)\n\n",
+                "BadSvgData: ![BadSvg](data:image/svg+xml;base64,{})\n\n",
+                "GoodLocal: ![GoodLocal]({})\n\n",
+                "GoodData: ![GoodData](data:image/png;base64,{})\n",
+            ),
+            db_file.display(),
+            bad_png.display(),
+            bad_svg_b64,
+            good_png.display(),
+            good_png_b64,
+        );
+
+        let out_docx = out_dir.path().join("guarded.docx");
+        let res = export_docx(
+            &md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_docx,
+            1,
+            &settings,
+            None,
+            Some(data_dir.path()),
+        )
+        .await
+        .expect("export_docx must succeed while skipping ks.db and corrupt images");
+
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
+        let mut archive = ZipArchive::new(std::fs::File::open(&out_docx).unwrap()).unwrap();
+        let mut media_names = Vec::new();
+        for idx in 0..archive.len() {
+            let mut entry = archive.by_index(idx).unwrap();
+            let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+            if name.starts_with("word/media/") {
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                assert!(
+                    !bytes.windows(17).any(|w| w == b"SECRET_DB_PAYLOAD"),
+                    "ks.db payload must never be embedded into DOCX archive"
+                );
+                media_names.push(name);
+            }
+        }
+        assert_eq!(media_names.len(), 2, "expected only GoodLocal and GoodData media in DOCX: {media_names:?}");
+        assert!(
+            media_names.iter().all(|n| n.ends_with(".png")),
+            "unexpected non-PNG media entry in DOCX: {media_names:?}"
+        );
     }
 }

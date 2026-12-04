@@ -96,12 +96,16 @@ pub fn export_markdown_zip(
         .map_err(|e| AppError::export_failed(format!("ZIP write failed: {e}")))?;
 
     for asset in &preprocessed.assets {
-        let bytes = std::fs::read(&asset.source_path).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to read asset {}: {e}",
-                asset.source_path.display()
-            ))
-        })?;
+        let bytes = if let Some(ref transcoded) = asset.transcoded_bytes {
+            transcoded.clone()
+        } else {
+            std::fs::read(&asset.source_path).map_err(|e| {
+                AppError::export_failed(format!(
+                    "Failed to read asset {}: {e}",
+                    asset.source_path.display()
+                ))
+            })?
+        };
         zip.start_file(&asset.archive_rel_path, options)
             .map_err(|e| AppError::export_failed(format!("ZIP asset start_file failed: {e}")))?;
         zip.write_all(&bytes)
@@ -133,14 +137,21 @@ mod tests {
 
     #[test]
     fn export_markdown_zip_bundles_local_images_and_blocks_traversal() {
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
         let data_dir = tempdir().unwrap();
         let outside_dir = tempdir().unwrap();
         let out_dir = tempdir().unwrap();
 
         let img_inside = data_dir.path().join("diagram.png");
         let img_outside = outside_dir.path().join("leak.png");
-        std::fs::write(&img_inside, b"INSIDE_PNG").unwrap();
-        std::fs::write(&img_outside, b"OUTSIDE_SECRET").unwrap();
+        std::fs::write(&img_inside, VALID_1X1_PNG).unwrap();
+        std::fs::write(&img_outside, VALID_1X1_PNG).unwrap();
 
         let mut citations = HashMap::new();
         citations.insert(
@@ -202,6 +213,6 @@ mod tests {
             .unwrap()
             .read_to_end(&mut img_bytes)
             .unwrap();
-        assert_eq!(img_bytes, b"INSIDE_PNG");
+        assert_eq!(img_bytes, VALID_1X1_PNG);
     }
 }

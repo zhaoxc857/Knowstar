@@ -2416,4 +2416,120 @@ mod tests {
         let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
         assert!(tail.contains("%%EOF"));
     }
+
+    #[tokio::test]
+    async fn mistake_export_blocks_ks_db_and_bad_data_uri_across_non_typst_formats() {
+        use std::io::Read;
+        use zip::ZipArchive;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let db_path = data_dir.join("ks.db");
+        let conn = open_db(&db_path).unwrap();
+        crate::skills::seed_builtin_skills(&conn).unwrap();
+        let course = course_create(&conn, "Math", None).unwrap();
+        let now = now_millis();
+
+        let stem_with_db_and_bad_data = format!(
+            "Solve $x^2=1$.\n\n![LeakDB]({})\n\n![BadData](data:image/png;base64,AAAA)\n",
+            db_path.display()
+        );
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_sec_1', ?1, 'open', 'knowledge_gap', ?2, ?3, ?3)",
+            params![course.id, stem_with_db_and_bad_data, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: data_dir.clone(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        // 1. Markdown
+        let out_md = dir.path().join("mistakes_sec.md");
+        let res_md = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: out_md.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Sec Mistakes".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res_md.warnings.contains(&"asset_skipped".to_string()));
+        let md_text = std::fs::read_to_string(&out_md).unwrap();
+        assert!(md_text.contains("[LeakDB]"));
+        assert!(!md_text.contains("ks.db"));
+
+        // 2. MarkdownZip
+        let out_zip = dir.path().join("mistakes_sec.zip");
+        let res_zip = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::MarkdownZip,
+                output_path: out_zip.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Sec Mistakes".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res_zip.warnings.contains(&"asset_skipped".to_string()));
+        let za = ZipArchive::new(std::fs::File::open(&out_zip).unwrap()).unwrap();
+        assert_eq!(za.len(), 1, "ks.db must not be bundled into mistake ZIP");
+
+        // 3. Docx (if pandoc available)
+        if crate::export::discovery::resolve_pandoc(&crate::settings::AppSettings::default(), None).is_ok() {
+            let out_docx = dir.path().join("mistakes_sec.docx");
+            let res_docx = mistake_export(
+                &state,
+                MistakeExportRequest {
+                    course_id: Some(course.id),
+                    plan_id: None,
+                    status: None,
+                    error_type: None,
+                    mistake_ids: None,
+                    format: ExportFormat::Docx,
+                    output_path: out_docx.to_string_lossy().into_owned(),
+                    include_citations: false,
+                    title: Some("Sec Mistakes".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(res_docx.warnings.contains(&"asset_skipped".to_string()));
+            let mut dza = ZipArchive::new(std::fs::File::open(&out_docx).unwrap()).unwrap();
+            for i in 0..dza.len() {
+                let mut entry = dza.by_index(i).unwrap();
+                let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
+                assert!(!name.starts_with("word/media/"), "no media should be bundled: {name}");
+                let mut buf = Vec::new();
+                entry.read_to_end(&mut buf).unwrap();
+                assert!(!buf.windows(15).any(|w| w == b"SQLite format 3"));
+            }
+        }
+    }
 }

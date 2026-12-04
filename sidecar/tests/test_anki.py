@@ -311,3 +311,47 @@ def test_render_card_html_preserves_4space_indented_code_blocks_and_fences() -> 
     assert "[[cite:ck_10|p.5]]" not in rendered_3sp
 
 
+def test_render_card_html_strips_list_continuation_citations_and_preserves_nested_code() -> None:
+    from ks_sidecar.anki import _render_card_html, _strip_raw_cite_tokens
+
+    md = (
+        "- First item [[cite:ck_1|p.1]]\n\n"
+        "    Continuation paragraph with [[cite:abc|p.2]] and **bold**\n\n"
+        "      indented_in_bullet(\"[[cite:keep_bullet|p.9]]\")\n\n"
+        "1. Ordered item\n\n"
+        "    Ordered continuation [[cite:ck_2|p.3]]\n\n"
+        "       indented_in_ordered(\"[[cite:keep_ord|p.8]]\")\n\n"
+        "- Outer item\n"
+        "  - Inner item\n\n"
+        "      Nested continuation [[cite:ck_3|p.4]]\n\n"
+        "        nested_code(\"[[cite:keep_nested|p.7]]\")\n\n"
+        "Top-level prose [[cite:ck_4|p.5]]\n\n"
+        "    top_level_code(\"[[cite:keep_top|p.6]]\")\n"
+    )
+
+    cleaned = _strip_raw_cite_tokens(md)
+    assert "First item [p.1]" in cleaned
+    assert "Continuation paragraph with [p.2] and **bold**" in cleaned
+    assert "[[cite:abc|p.2]]" not in cleaned
+    assert '      indented_in_bullet("[[cite:keep_bullet|p.9]]")' in cleaned
+    assert "Ordered continuation [p.3]" in cleaned
+    assert "[[cite:ck_2|p.3]]" not in cleaned
+    assert '       indented_in_ordered("[[cite:keep_ord|p.8]]")' in cleaned
+    assert "Nested continuation [p.4]" in cleaned
+    assert "[[cite:ck_3|p.4]]" not in cleaned
+    assert '        nested_code("[[cite:keep_nested|p.7]]")' in cleaned
+    assert "Top-level prose [p.5]" in cleaned
+    assert '    top_level_code("[[cite:keep_top|p.6]]")' in cleaned
+
+    rendered = _render_card_html(md)
+    assert "Continuation paragraph with [p.2] and <strong>bold</strong>" in rendered
+    assert "[[cite:abc|p.2]]" not in rendered
+    assert "[[cite:ck_2|p.3]]" not in rendered
+    assert "[[cite:ck_3|p.4]]" not in rendered
+    assert "[[cite:keep_bullet|p.9]]" in rendered
+    assert "[[cite:keep_ord|p.8]]" in rendered
+    assert "[[cite:keep_nested|p.7]]" in rendered
+    assert "[[cite:keep_top|p.6]]" in rendered
+
+
+
