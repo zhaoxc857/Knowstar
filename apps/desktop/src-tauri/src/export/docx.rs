@@ -15,7 +15,7 @@ use super::{ExportFormat, ExportResult};
 
 const REFERENCE_DOCX_BYTES: &[u8] = include_bytes!("../../assets/reference.docx");
 const PANDOC_FROM_FORMAT: &str =
-    "markdown-citations-yaml_metadata_block+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+    "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn export_docx(
@@ -376,5 +376,106 @@ mod tests {
         assert!(doc_xml.contains("Note: Title: Subtitle"));
         assert!(doc_xml.contains("Range: [0, 1)"));
         assert!(doc_xml.contains("Body paragraph."));
+    }
+
+    #[tokio::test]
+    async fn export_docx_treats_raw_openxml_attribute_blocks_as_literal_code() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("pandoc must be available locally to run real DOCX export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_docx = dir.path().join("raw_openxml_literal.docx");
+        let md = concat!(
+            "# Raw OpenXML Literal Test\n\n",
+            "```{=openxml}\n<w:p><unclosed_tag></w:p>\n```\n\n",
+            "Inline raw attempt: `<w:bad/>`{=openxml}\n",
+        );
+
+        let res = export_docx(
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_docx,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_docx must treat {=openxml} blocks as literal code");
+
+        assert_eq!(res.format, ExportFormat::Docx);
+        assert!(res.bytes_written > 1000);
+
+        let f = std::fs::File::open(&out_docx).unwrap();
+        let mut archive = ZipArchive::new(f).unwrap();
+        let mut doc_xml = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut doc_xml)
+            .unwrap();
+
+        assert!(
+            !doc_xml.contains("<unclosed_tag>"),
+            "word/document.xml must not contain unescaped <unclosed_tag>"
+        );
+        assert!(
+            !doc_xml.contains("<w:bad/>"),
+            "word/document.xml must not contain unescaped <w:bad/>"
+        );
+        assert!(
+            doc_xml.contains("&lt;unclosed_tag&gt;") && doc_xml.contains("&lt;w:bad/&gt;"),
+            "word/document.xml must contain escaped literal XML text, got: {doc_xml}"
+        );
+        assert_xml_tags_balanced(&doc_xml);
+    }
+
+    fn assert_xml_tags_balanced(xml: &str) {
+        let mut stack: Vec<String> = Vec::new();
+        let bytes = xml.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'<' {
+                i += 1;
+                continue;
+            }
+            if xml[i..].starts_with("<?") {
+                let end = xml[i..]
+                    .find("?>")
+                    .expect("unterminated XML processing instruction");
+                i += end + 2;
+                continue;
+            }
+            if xml[i..].starts_with("<!--") {
+                let end = xml[i..].find("-->").expect("unterminated XML comment");
+                i += end + 3;
+                continue;
+            }
+            let close = xml[i..].find('>').expect("unterminated XML tag");
+            let tag_inner = xml[i + 1..i + close].trim();
+            i += close + 1;
+            if let Some(name_part) = tag_inner.strip_prefix('/') {
+                let name = name_part.split_whitespace().next().unwrap_or("");
+                let popped = stack.pop().unwrap_or_else(|| {
+                    panic!("unexpected closing XML tag </{name}> with empty stack")
+                });
+                assert_eq!(
+                    popped, name,
+                    "mismatched XML tag: expected </{popped}>, got </{name}>"
+                );
+            } else if !tag_inner.ends_with('/') {
+                let name = tag_inner.split_whitespace().next().unwrap_or("");
+                assert!(!name.is_empty(), "empty XML tag name");
+                stack.push(name.to_string());
+            }
+        }
+        assert!(stack.is_empty(), "unclosed XML tags remaining: {stack:?}");
     }
 }

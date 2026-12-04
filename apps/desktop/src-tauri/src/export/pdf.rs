@@ -16,7 +16,7 @@ use super::{ExportFormat, ExportResult};
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
 const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
 const PANDOC_FROM_FORMAT: &str =
-    "markdown-citations-yaml_metadata_block+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+    "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 fn escape_typst_string(raw: &str) -> String {
     raw.replace('\\', "\\\\")
@@ -392,6 +392,47 @@ mod tests {
         )
         .await
         .expect("export_pdf must not fail on leading --- divider with yaml-like prose");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.bytes_written > 1000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
+    }
+
+    #[tokio::test]
+    async fn export_pdf_treats_raw_typst_attribute_blocks_as_literal_code() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("raw_typst_literal.pdf");
+        let md = concat!(
+            "# Raw Typst Literal Test\n\n",
+            "```{=typst}\n#panic(\"boom\")\n```\n\n",
+            "Inline raw attempt: `#eval(\"1+1\")`{=typst}\n",
+        );
+
+        let res = export_pdf(
+            "Raw Typst Literal",
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf must treat {=typst} blocks as literal code without executing Typst directives");
 
         assert_eq!(res.format, ExportFormat::Pdf);
         assert!(res.bytes_written > 1000);
