@@ -30,14 +30,16 @@ export function ArtifactsPanel({
   const [exportTargets, setExportTargets] = useState<ArtifactSummary[] | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ArtifactSummary | null>(null);
 
+  const effectiveCourseId = planId || materialId ? null : (courseId ?? null);
+
   const artifactsQuery = useQuery({
     queryKey: [
       "artifacts",
-      { courseId: courseId ?? null, materialId: materialId ?? null, planId: planId ?? null },
+      { courseId: effectiveCourseId, materialId: materialId ?? null, planId: planId ?? null },
     ],
     queryFn: async () =>
       (await api.artifactsList({
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
       })) ?? [],

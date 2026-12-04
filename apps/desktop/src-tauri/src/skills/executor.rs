@@ -1243,17 +1243,19 @@ pub async fn execute_retrieve_step(
         }
     };
 
-    if let Some(query) = query_opt {
+    if let Some(query) = query_opt
+        && !scope.materials.is_empty()
+    {
         let mat_filter = item
             .map(|i| i.material_id.clone())
             .or_else(|| scope.material_id.clone());
-        let course_filter = if mat_filter.is_none() {
-            scope.course_id.clone()
+        let plan_filter = if mat_filter.is_none() {
+            scope.plan_id.clone()
         } else {
             None
         };
-        let plan_filter = if mat_filter.is_none() && course_filter.is_none() {
-            scope.plan_id.clone()
+        let course_filter = if mat_filter.is_none() && plan_filter.is_none() {
+            scope.course_id.clone()
         } else {
             None
         };
@@ -1269,61 +1271,101 @@ pub async fn execute_retrieve_step(
         .await
             && !hits.is_empty()
         {
-            let mut seen: HashSet<String> = chunks.iter().map(|c| c.id.clone()).collect();
+            let mut hit_seen = HashSet::new();
             let hit_ids: Vec<String> = hits
                 .into_iter()
                 .map(|h| h.chunk_id)
-                .filter(|id| seen.insert(id.clone()))
+                .filter(|id| hit_seen.insert(id.clone()))
                 .collect();
-            if !hit_ids.is_empty() {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                let mat_ord_map: HashMap<String, i64> = scope
-                    .materials
-                    .iter()
-                    .map(|(mid, _, _, _, ord)| (mid.clone(), *ord))
-                    .collect();
-                let placeholders = vec!["?"; hit_ids.len()].join(", ");
-                let sql = format!(
-                    "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
-                            c.page_start, c.page_end, c.ord, c.text
-                     FROM chunk c
-                     JOIN section s ON s.id = c.section_id
-                     JOIN material m ON m.id = c.material_id
-                     WHERE c.id IN ({placeholders}) AND m.deleted_at IS NULL"
-                );
-                let bind: Vec<SqlValue> = hit_ids.into_iter().map(SqlValue::Text).collect();
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(bind), |r| {
-                    let mid: String = r.get(1)?;
-                    Ok(RetrievedChunk {
-                        id: r.get(0)?,
-                        material_ord: *mat_ord_map.get(&mid).unwrap_or(&0),
-                        material_id: mid,
-                        material_title: r.get(2)?,
-                        section_id: r.get(3)?,
-                        section_title: r.get(4)?,
-                        page_start: r.get(5)?,
-                        page_end: r.get(6)?,
-                        ord: r.get(7)?,
-                        text: r.get(8)?,
-                    })
-                })?;
-                for r in rows {
-                    chunks.push(r?);
-                }
-                if top_k > 0 && chunks.len() > top_k {
-                    if item.is_none() && !has_kp_priority {
-                        chunks = interleave_balanced_chunks(chunks, Some(top_k));
-                    } else {
-                        chunks.sort_by(|a, b| {
-                            a.material_ord
-                                .cmp(&b.material_ord)
-                                .then_with(|| a.ord.cmp(&b.ord))
-                                .then_with(|| a.id.cmp(&b.id))
-                        });
-                        chunks.truncate(top_k);
+            let allowed_mat_ids: Vec<String> = if let Some(sec_item) = item {
+                vec![sec_item.material_id.clone()]
+            } else {
+                scope.materials.iter().map(|m| m.0.clone()).collect()
+            };
+            if !hit_ids.is_empty() && !allowed_mat_ids.is_empty() {
+                let mut rag_by_id: HashMap<String, RetrievedChunk> = HashMap::new();
+                {
+                    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let mat_ord_map: HashMap<String, i64> = scope
+                        .materials
+                        .iter()
+                        .map(|(mid, _, _, _, ord)| (mid.clone(), *ord))
+                        .collect();
+                    let placeholders = vec!["?"; hit_ids.len()].join(", ");
+                    let mat_ph = vec!["?"; allowed_mat_ids.len()].join(", ");
+                    let sql = format!(
+                        "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
+                                c.page_start, c.page_end, c.ord, c.text
+                         FROM chunk c
+                         JOIN section s ON s.id = c.section_id
+                         JOIN material m ON m.id = c.material_id
+                         WHERE c.id IN ({placeholders})
+                           AND c.material_id IN ({mat_ph})
+                           AND m.deleted_at IS NULL"
+                    );
+                    let mut bind: Vec<SqlValue> =
+                        Vec::with_capacity(hit_ids.len() + allowed_mat_ids.len());
+                    for hid in &hit_ids {
+                        bind.push(SqlValue::Text(hid.clone()));
                     }
-                } else {
+                    for mid in allowed_mat_ids {
+                        bind.push(SqlValue::Text(mid));
+                    }
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(params_from_iter(bind), |r| {
+                        let mid: String = r.get(1)?;
+                        Ok(RetrievedChunk {
+                            id: r.get(0)?,
+                            material_ord: *mat_ord_map.get(&mid).unwrap_or(&0),
+                            material_id: mid,
+                            material_title: r.get(2)?,
+                            section_id: r.get(3)?,
+                            section_title: r.get(4)?,
+                            page_start: r.get(5)?,
+                            page_end: r.get(6)?,
+                            ord: r.get(7)?,
+                            text: r.get(8)?,
+                        })
+                    })?;
+                    for r in rows {
+                        let chunk = r?;
+                        rag_by_id.insert(chunk.id.clone(), chunk);
+                    }
+                }
+                let mut rag_chunks: Vec<RetrievedChunk> = hit_ids
+                    .iter()
+                    .filter_map(|id| rag_by_id.remove(id))
+                    .collect();
+                if !rag_chunks.is_empty() {
+                    if top_k > 0 && rag_chunks.len() > top_k {
+                        rag_chunks.truncate(top_k);
+                    }
+                    let rag_seen: HashSet<String> =
+                        rag_chunks.iter().map(|c| c.id.clone()).collect();
+                    let mut backfill: Vec<RetrievedChunk> = chunks
+                        .into_iter()
+                        .filter(|c| !rag_seen.contains(&c.id))
+                        .collect();
+                    if top_k == 0 {
+                        rag_chunks.extend(backfill);
+                    } else if rag_chunks.len() < top_k {
+                        let remaining = top_k - rag_chunks.len();
+                        if backfill.len() > remaining {
+                            if item.is_none() && !has_kp_priority {
+                                backfill = interleave_balanced_chunks(backfill, Some(remaining));
+                            } else {
+                                backfill.sort_by(|a, b| {
+                                    a.material_ord
+                                        .cmp(&b.material_ord)
+                                        .then_with(|| a.ord.cmp(&b.ord))
+                                        .then_with(|| a.id.cmp(&b.id))
+                                });
+                                backfill.truncate(remaining);
+                            }
+                        }
+                        rag_chunks.extend(backfill);
+                    }
+                    chunks = rag_chunks;
                     chunks.sort_by(|a, b| {
                         a.material_ord
                             .cmp(&b.material_ord)
@@ -3526,5 +3568,159 @@ mod tests {
         })
         .to_string();
         assert!(validate_json_against_schema(Some("questions_v1"), &no_rubric).is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_retrieve_step_plan_scope_with_query_hits_cross_course_and_excludes_non_plan_materials() {
+        use crate::materials::{StudyPlanInput, plan_upsert};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+        let c1 = course_create(&conn, "Course C1", None).unwrap();
+        let c2 = course_create(&conn, "Course C2", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m1_plan', ?1, 'pdf', 'InPlanC1.pdf', '/tmp/m1p.pdf', 'sha1', 2, 'ready', ?3, ?3),
+                    ('m1_unrelated', ?1, 'pdf', 'OutOfPlanC1.pdf', '/tmp/m1u.pdf', 'sha2', 2, 'ready', ?3, ?3),
+                    ('m2_plan', ?2, 'pdf', 'InPlanC2.pdf', '/tmp/m2p.pdf', 'sha3', 8, 'ready', ?3, ?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_m1p', 'm1_plan', NULL, 0, 1, 'M1 Plan Sec', 1, 2),
+                    ('sec_m1u', 'm1_unrelated', NULL, 0, 1, 'M1 Unrelated Sec', 1, 2),
+                    ('sec_m2p', 'm2_plan', NULL, 0, 1, 'M2 Plan Sec', 1, 8)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('chk_m1p_0', 'sec_m1p', 'm1_plan', 0, 'Linear algebra overview inside plan C1.', 1, 1, NULL, 20),
+                    ('chk_m1u_hit', 'sec_m1u', 'm1_unrelated', 0, 'Quantum entanglement alpha from unrelated course material.', 1, 1, NULL, 20)",
+            [],
+        )
+        .unwrap();
+        for i in 0..6 {
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, 'sec_m2p', 'm2_plan', ?2, ?3, ?4, ?4, NULL, 20)",
+                params![
+                    format!("chk_m2p_{i}"),
+                    i,
+                    format!("Filler background chapter {i} in plan C2."),
+                    i + 1
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('chk_m2p_hit', 'sec_m2p', 'm2_plan', 6, 'Quantum entanglement target inside plan material.', 7, 7, NULL, 20)",
+            [],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Cross Course Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(c1.id.clone()),
+                material_ids: vec!["m1_plan".to_string(), "m2_plan".to_string()],
+            },
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: std::sync::Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let scope = {
+            let conn = state.db.lock().unwrap();
+            resolve_scope_context(&conn, "plan", &plan.id, None).unwrap()
+        };
+        assert_eq!(scope.course_id.as_deref(), Some(c1.id.as_str()));
+        assert_eq!(scope.plan_id.as_deref(), Some(plan.id.as_str()));
+
+        let step = SkillStepDef {
+            id: "ctx".to_string(),
+            step_use: crate::skills::loader::StepKind::Retrieve,
+            over: None,
+            role: None,
+            prompt: None,
+            when: None,
+            with: serde_yaml_ng::from_str(
+                "top_k: 5\ninclude_neighbors: false\nquery: \"quantum entanglement\"\n",
+            )
+            .unwrap(),
+            output: None,
+            steps: Vec::new(),
+        };
+        let env = minijinja::Environment::new();
+        let out = execute_retrieve_step(
+            &state,
+            &scope,
+            &step,
+            None,
+            &env,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+
+        let chunks = out["chunks"].as_array().unwrap();
+        let chunk_ids: Vec<&str> = chunks.iter().map(|c| c["id"].as_str().unwrap()).collect();
+        let mat_ids: Vec<&str> = chunks
+            .iter()
+            .map(|c| c["materialId"].as_str().unwrap())
+            .collect();
+        let sec_ids: Vec<&str> = out["sectionIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+
+        assert!(
+            chunk_ids.contains(&"chk_m2p_hit"),
+            "expected cross-course plan target chunk chk_m2p_hit, got {chunk_ids:?}"
+        );
+        assert!(
+            !chunk_ids.contains(&"chk_m1u_hit"),
+            "non-plan chunk chk_m1u_hit leaked into results: {chunk_ids:?}"
+        );
+        assert!(
+            !mat_ids.contains(&"m1_unrelated"),
+            "non-plan material m1_unrelated leaked into results: {mat_ids:?}"
+        );
+        assert!(!sec_ids.contains(&"sec_m1u"));
+        assert!(
+            out["formattedContext"]
+                .as_str()
+                .unwrap()
+                .contains("chk_m2p_hit")
+        );
+        assert!(
+            !out["formattedContext"]
+                .as_str()
+                .unwrap()
+                .contains("chk_m1u_hit")
+        );
     }
 }

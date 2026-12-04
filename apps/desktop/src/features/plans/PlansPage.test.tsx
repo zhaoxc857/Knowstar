@@ -2,7 +2,19 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
-import type { Course, Material, SearchHit, StudyPlan, StudyPlanInput } from "@/lib/ipc";
+import type {
+  ArtifactDetail,
+  ArtifactSummary,
+  Course,
+  KnowledgePointView,
+  Material,
+  QuestionView,
+  SearchHit,
+  StudyPlan,
+  StudyPlanInput,
+} from "@/lib/ipc";
+import { PracticePanel } from "@/features/practice/PracticePanel";
+import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { renderWithProviders } from "@/test/testUtils";
 import { PlanDetailPage } from "./PlanDetailPage";
 import { PlansPage } from "./PlansPage";
@@ -355,5 +367,307 @@ describe("PlansPage & PlanDetailPage", () => {
         (screen.getByTestId("schedule-task-t1").querySelector('input[type="checkbox"]') as HTMLInputElement).checked,
       ).toBe(true);
     });
+  });
+
+  it("omits courseId when planId is set in PracticePanel and PreviewPanel while preserving non-plan courseId", async () => {
+    const crossPlan: StudyPlan = {
+      id: "plan_cross",
+      title: "Cross-Course Finals",
+      goal: null,
+      deadline: null,
+      courseId: "c1",
+      materialIds: ["m1", "m2"],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const kps: KnowledgePointView[] = [
+      {
+        id: "kp_c1",
+        courseId: "c1",
+        materialId: "m1",
+        sectionId: "s1",
+        title: "Riemann Integrals",
+        summary: "Definite integrals",
+        difficulty: 2,
+        importance: 4,
+        tags: [],
+        chunkIds: [],
+        prereqIds: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "kp_c2",
+        courseId: "c2",
+        materialId: "m2",
+        sectionId: "s2",
+        title: "Markov Chains",
+        summary: "Transition matrix",
+        difficulty: 3,
+        importance: 5,
+        tags: [],
+        chunkIds: [],
+        prereqIds: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const questions: QuestionView[] = [
+      {
+        id: "q_c1",
+        courseId: "c1",
+        materialId: "m1",
+        sectionId: "s1",
+        kpId: "kp_c1",
+        kpIds: ["kp_c1"],
+        source: "ai",
+        kind: "single_choice",
+        difficulty: "basic",
+        stem: "C1 Integral Question",
+        options: ["A", "B"],
+        answerKey: "A",
+        rubric: null,
+        explanation: null,
+        tags: [],
+        sourceTaskId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "q_c2",
+        courseId: "c2",
+        materialId: "m2",
+        sectionId: "s2",
+        kpId: "kp_c2",
+        kpIds: ["kp_c2"],
+        source: "ai",
+        kind: "single_choice",
+        difficulty: "basic",
+        stem: "C2 Cross-Course Markov Question",
+        options: ["A", "B"],
+        answerKey: "A",
+        rubric: null,
+        explanation: null,
+        tags: [],
+        sourceTaskId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "q_diag_c2",
+        courseId: "c2",
+        materialId: "m2",
+        sectionId: "s2",
+        kpId: "kp_c2",
+        kpIds: ["kp_c2"],
+        source: "diagnostic",
+        kind: "single_choice",
+        difficulty: "basic",
+        stem: "C2 Diagnostic Question",
+        options: ["True", "False"],
+        answerKey: "True",
+        rubric: null,
+        explanation: null,
+        tags: [],
+        sourceTaskId: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    const artPlanNullCourse: ArtifactSummary = {
+      id: "art_plan_null_course",
+      courseId: null,
+      materialId: null,
+      planId: "plan_cross",
+      taskId: null,
+      skillId: "ks.preview.guide",
+      stage: "preview",
+      outputType: "document",
+      title: "Previous Plan Preview Guide",
+      outLang: "en-US",
+      detailTier: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const artDetail: ArtifactDetail = {
+      summary: artPlanNullCourse,
+      contentMd: "# Cross-Course Preview Body\n\nCovers Markov Chains.",
+      sectionIds: [],
+      citations: {},
+      metadataJson: "{}",
+    };
+
+    const questionListCalls: Array<Record<string, unknown>> = [];
+    const artifactListCalls: Array<Record<string, unknown>> = [];
+    const kpListCalls: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "plan_list") return [crossPlan];
+      if (cmd === "course_list") return SAMPLE_COURSES;
+      if (cmd === "material_list") return SAMPLE_MATERIALS;
+      if (cmd === "knowledge_points_list") {
+        const f = args as Record<string, unknown>;
+        kpListCalls.push(f);
+        return kps.filter((kp) => {
+          if (f.courseId && kp.courseId !== f.courseId) return false;
+          if (f.materialId && kp.materialId !== f.materialId) return false;
+          return true;
+        });
+      }
+      if (cmd === "questions_list") {
+        const f = args as Record<string, unknown>;
+        questionListCalls.push(f);
+        return questions.filter((q) => {
+          if (f.courseId && q.courseId !== f.courseId) return false;
+          if (f.materialId && q.materialId !== f.materialId) return false;
+          if (f.planId && !crossPlan.materialIds.includes(q.materialId ?? "")) return false;
+          if (f.source && q.source !== f.source) return false;
+          return true;
+        });
+      }
+      if (cmd === "artifacts_list") {
+        const f = args as Record<string, unknown>;
+        artifactListCalls.push(f);
+        return [artPlanNullCourse].filter((a) => {
+          if (f.courseId && a.courseId !== f.courseId) return false;
+          if (f.planId && a.planId !== f.planId) return false;
+          if (f.stage && a.stage !== f.stage) return false;
+          return true;
+        });
+      }
+      if (cmd === "artifact_get") return artDetail;
+      if (cmd === "preview_prereq_check") {
+        return {
+          courseId: "c1",
+          overallStatus: "ready",
+          targetKpCount: 2,
+          masteredCount: 2,
+          needsReviewCount: 0,
+          untestedCount: 0,
+          items: [],
+        };
+      }
+      return undefined;
+    });
+
+    // 1. Practice tab on PlanDetailPage
+    const practiceView = renderWithProviders(<PlanDetailPage />, {
+      route: "/plans/plan_cross?tab=practice",
+      path: "/plans/:planId",
+    });
+    expect(await screen.findByText("C1 Integral Question")).toBeInTheDocument();
+    expect(screen.getByText("C2 Cross-Course Markov Question")).toBeInTheDocument();
+    expect(screen.getByText("C2 Diagnostic Question")).toBeInTheDocument();
+    expect(questionListCalls).toContainEqual({
+      courseId: null,
+      materialId: null,
+      planId: "plan_cross",
+      kpId: null,
+      difficulty: null,
+      kind: null,
+      source: null,
+    });
+    expect(kpListCalls).toContainEqual({ courseId: null, materialId: "m1" });
+    expect(kpListCalls).toContainEqual({ courseId: null, materialId: "m2" });
+    practiceView.unmount();
+
+    // 2. Preview tab on PlanDetailPage
+    questionListCalls.length = 0;
+    artifactListCalls.length = 0;
+    const previewView = renderWithProviders(<PlanDetailPage />, {
+      route: "/plans/plan_cross?tab=preview",
+      path: "/plans/:planId",
+    });
+    expect(await screen.findByText("Previous Plan Preview Guide")).toBeInTheDocument();
+    expect(await screen.findByText(/Covers Markov Chains\./)).toBeInTheDocument();
+    expect(await screen.findByTestId("preview-start-diagnostic-btn")).toBeInTheDocument();
+    expect(artifactListCalls).toContainEqual({
+      courseId: null,
+      materialId: null,
+      planId: "plan_cross",
+      stage: "preview",
+    });
+    expect(questionListCalls).toContainEqual({
+      courseId: null,
+      materialId: null,
+      planId: "plan_cross",
+      kpId: null,
+      difficulty: null,
+      kind: null,
+      source: "diagnostic",
+    });
+    previewView.unmount();
+
+    // 3. Plan with empty materials falls back to courseId for KP list, and non-plan preserves courseId
+    questionListCalls.length = 0;
+    artifactListCalls.length = 0;
+    kpListCalls.length = 0;
+    const emptyPlanPractice = renderWithProviders(
+      <PracticePanel
+        scopeKind="plan"
+        scopeId="plan_empty"
+        planId="plan_empty"
+        courseId="c1"
+        materialIds={[]}
+        materials={[]}
+      />,
+      { route: "/plans/plan_empty?tab=practice", path: "/plans/:planId" },
+    );
+    await waitFor(() =>
+      expect(kpListCalls).toContainEqual({ courseId: "c1", materialId: null }),
+    );
+    expect(questionListCalls).toContainEqual({
+      courseId: null,
+      materialId: null,
+      planId: "plan_empty",
+      kpId: null,
+      difficulty: null,
+      kind: null,
+      source: null,
+    });
+    emptyPlanPractice.unmount();
+
+    questionListCalls.length = 0;
+    artifactListCalls.length = 0;
+    const coursePractice = renderWithProviders(
+      <PracticePanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={[SAMPLE_MATERIALS[0]]}
+      />,
+      { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
+    );
+    await waitFor(() =>
+      expect(questionListCalls).toContainEqual({
+        courseId: "c1",
+        materialId: null,
+        planId: null,
+        kpId: null,
+        difficulty: null,
+        kind: null,
+        source: null,
+      }),
+    );
+    coursePractice.unmount();
+
+    const coursePreview = renderWithProviders(
+      <PreviewPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={[SAMPLE_MATERIALS[0]]}
+      />,
+      { route: "/courses/c1?tab=preview", path: "/courses/:courseId" },
+    );
+    await waitFor(() =>
+      expect(artifactListCalls).toContainEqual({
+        courseId: "c1",
+        materialId: null,
+        planId: null,
+        stage: "preview",
+      }),
+    );
+    coursePreview.unmount();
   });
 });

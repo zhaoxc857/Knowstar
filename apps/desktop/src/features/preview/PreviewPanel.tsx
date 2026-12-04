@@ -49,11 +49,13 @@ export function PreviewPanel({
   );
   const hasReadyMaterials = readyMaterials.length > 0;
 
+  const effectiveCourseId = planId ? null : (courseId ?? null);
+
   const previewArtifactsQuery = useQuery({
     queryKey: [
       "artifacts",
       {
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
         stage: "preview",
@@ -61,19 +63,19 @@ export function PreviewPanel({
     ],
     queryFn: () =>
       api.artifactsList({
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
         stage: "preview",
       }),
-    enabled: Boolean(courseId || materialId || planId),
+    enabled: Boolean(effectiveCourseId || materialId || planId),
   });
 
   const diagnosticQuestionsQuery = useQuery({
     queryKey: [
       "questions",
       {
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
         source: "diagnostic",
@@ -81,12 +83,12 @@ export function PreviewPanel({
     ],
     queryFn: () =>
       api.questionsList({
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
         source: "diagnostic",
       }),
-    enabled: Boolean(courseId || materialId || planId),
+    enabled: Boolean(effectiveCourseId || materialId || planId),
   });
 
   const artifacts = useMemo(

@@ -14,6 +14,7 @@ import {
   type MockCourse,
   type MockDailyTask,
   type MockKnowledgePointView,
+  type MockMaterial,
   type MockMistake,
   type MockQuestion,
   type MockReviewCard,
@@ -879,5 +880,178 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
       ),
     );
     expect(document.documentElement.classList.contains("dark")).toBe(true);
+  });
+
+  it("Tier5-R10: cross-course Study Plan renders C2 practice/diagnostic questions and null-course plan preview artifacts via setup.ts", async () => {
+    const now = Date.now();
+    const c1: MockCourse = {
+      id: "c1-plan",
+      title: "Calculus I",
+      description: null,
+      isImplicit: false,
+      materialCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const c2: MockCourse = {
+      id: "c2-plan",
+      title: "Probability",
+      description: null,
+      isImplicit: false,
+      materialCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const m1: MockMaterial = {
+      id: "m1-plan",
+      courseId: c1.id,
+      kind: "pdf",
+      title: "Calc.pdf",
+      filePath: "/docs/calc.pdf",
+      sha256: "h1",
+      pageCount: 10,
+      parseStatus: "ready",
+      lang: "en",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const m2: MockMaterial = {
+      id: "m2-plan",
+      courseId: c2.id,
+      kind: "pdf",
+      title: "Markov.pdf",
+      filePath: "/docs/markov.pdf",
+      sha256: "h2",
+      pageCount: 10,
+      parseStatus: "ready",
+      lang: "en",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const plan: MockStudyPlan = {
+      id: "plan-cross-e2e",
+      title: "Cross-Course Exam Plan",
+      goal: null,
+      deadline: null,
+      courseId: c1.id,
+      materialIds: [m1.id, m2.id],
+      createdAt: now,
+      updatedAt: now,
+    };
+    const qC2: MockQuestion = {
+      id: "q-c2-cross",
+      courseId: c2.id,
+      materialId: m2.id,
+      sectionId: null,
+      kpId: null,
+      kpIds: [],
+      source: "ai",
+      kind: "single_choice",
+      difficulty: "basic",
+      stem: "C2 Cross-Course Markov Question",
+      options: ["A", "B"],
+      answerKey: "A",
+      rubric: null,
+      explanation: null,
+      tags: [],
+      sourceTaskId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const qDiagC2: MockQuestion = {
+      id: "q-diag-c2-cross",
+      courseId: c2.id,
+      materialId: m2.id,
+      sectionId: null,
+      kpId: null,
+      kpIds: [],
+      source: "diagnostic",
+      kind: "single_choice",
+      difficulty: "basic",
+      stem: "C2 Diagnostic Readiness Question",
+      options: ["True", "False"],
+      answerKey: "True",
+      rubric: null,
+      explanation: null,
+      tags: [],
+      sourceTaskId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const qUnrelatedC1: MockQuestion = {
+      id: "q-unrelated-c1",
+      courseId: c1.id,
+      materialId: "m-unrelated",
+      sectionId: null,
+      kpId: null,
+      kpIds: [],
+      source: "ai",
+      kind: "single_choice",
+      difficulty: "basic",
+      stem: "Unrelated C1 Question Should Not Leak",
+      options: ["A", "B"],
+      answerKey: "A",
+      rubric: null,
+      explanation: null,
+      tags: [],
+      sourceTaskId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const previewArt: MockArtifactDetail = {
+      summary: {
+        id: "art-plan-null-course",
+        courseId: null,
+        materialId: null,
+        planId: plan.id,
+        taskId: null,
+        skillId: "ks.preview.guide",
+        stage: "preview",
+        outputType: "document",
+        title: "Previous Plan Preview Guide",
+        outLang: "en-US",
+        detailTier: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      contentMd: "# Plan Preview Guide\n\nCross-course material summary.",
+      sectionIds: [],
+      citations: {},
+      metadataJson: "{}",
+    };
+
+    resetMockState({
+      settings: { uiLang: "en-US", outputLang: null, theme: "light", roles: {} },
+      courses: [c1, c2],
+      materials: [m1, m2],
+      plans: [plan],
+      questions: [qC2, qDiagC2, qUnrelatedC1],
+      artifacts: [previewArt],
+    });
+    await initI18n("en-US");
+
+    await renderApp(`/plans/${plan.id}?tab=practice`);
+    expect(await screen.findByText("C2 Cross-Course Markov Question")).toBeInTheDocument();
+    expect(screen.getByText("C2 Diagnostic Readiness Question")).toBeInTheDocument();
+    expect(screen.queryByText("Unrelated C1 Question Should Not Leak")).not.toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "questions_list",
+      expect.objectContaining({ courseId: null, planId: plan.id }),
+    );
+
+    cleanup();
+    await renderApp(`/plans/${plan.id}?tab=preview`);
+    expect(await screen.findByText("Previous Plan Preview Guide")).toBeInTheDocument();
+    expect(await screen.findByTestId("preview-start-diagnostic-btn")).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "artifacts_list",
+      expect.objectContaining({ courseId: null, planId: plan.id, stage: "preview" }),
+    );
   });
 });

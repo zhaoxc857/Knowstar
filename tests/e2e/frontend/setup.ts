@@ -1935,8 +1935,31 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
 
     // M3-A IPC handlers
     case "preview_prereq_check": {
-      const courseId = (args.courseId as string | null) ?? "";
-      const kps = mockState.knowledgePoints.filter((kp) => !courseId || kp.courseId === courseId);
+      const planId = (args.planId as string | null) ?? "";
+      const materialId = (args.materialId as string | null) ?? "";
+      const plan = planId ? mockState.plans.find((p) => p.id === planId) : undefined;
+      const courseId = ((args.courseId as string | null) ?? plan?.courseId ?? "").trim();
+      const planMatIds = new Set(plan?.materialIds ?? []);
+      const planCourseIds = new Set<string>();
+      if (plan?.courseId) planCourseIds.add(plan.courseId);
+      for (const mid of planMatIds) {
+        const mat = mockState.materials.find((m) => m.id === mid);
+        if (mat) planCourseIds.add(mat.courseId);
+      }
+      const kps = mockState.knowledgePoints.filter((kp) => {
+        if (plan) {
+          const inPlanMat = Boolean(kp.materialId && planMatIds.has(kp.materialId));
+          const fallbackCourse =
+            (!kp.materialId || planMatIds.size === 0) &&
+            (kp.courseId === courseId || planCourseIds.has(kp.courseId));
+          if (!inPlanMat && !fallbackCourse) return false;
+          if (materialId && kp.materialId !== materialId) return false;
+          return true;
+        }
+        if (courseId && kp.courseId !== courseId) return false;
+        if (materialId && kp.materialId !== materialId) return false;
+        return true;
+      });
       const prereqIds = new Set<string>();
       const requiredBy = new Map<string, string[]>();
       for (const kp of kps) {
@@ -1985,11 +2008,46 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
         tags: q.tags ?? [],
         sourceTaskId: q.sourceTaskId ?? null,
       });
+      const planId = typeof args.planId === "string" ? args.planId.trim() : "";
+      const plan = planId ? mockState.plans.find((p) => p.id === planId) : undefined;
+      const planMatIds = new Set(plan?.materialIds ?? []);
+      const planCourseIds = new Set<string>();
+      if (plan?.courseId) planCourseIds.add(plan.courseId);
+      for (const mid of planMatIds) {
+        const mat = mockState.materials.find((m) => m.id === mid);
+        if (mat) planCourseIds.add(mat.courseId);
+      }
+      const kpById = new Map(mockState.knowledgePoints.map((kp) => [kp.id, kp]));
+      const planTaskIds = new Set(
+        planId
+          ? mockState.tasks
+              .filter((t) => t.task.scopeKind === "plan" && t.task.scopeId === planId)
+              .map((t) => t.task.id)
+          : [],
+      );
       return structuredClone(
         mockState.questions
           .filter((q) => {
             if (args.courseId && q.courseId !== args.courseId) return false;
             if (args.materialId && q.materialId !== args.materialId) return false;
+            if (planId) {
+              if (!plan) return false;
+              const qKpIds = q.kpIds ?? (q.kpId ? [q.kpId] : []);
+              const inPlanMat = Boolean(q.materialId && planMatIds.has(q.materialId));
+              const viaPlanKp =
+                !q.materialId &&
+                qKpIds.some((kid) => {
+                  const kp = kpById.get(kid);
+                  return Boolean(kp?.materialId && planMatIds.has(kp.materialId));
+                });
+              const hasMatKp = qKpIds.some((kid) => Boolean(kpById.get(kid)?.materialId));
+              const viaCourseFallback =
+                (!q.materialId || planMatIds.size === 0) &&
+                (planMatIds.size === 0 || !hasMatKp) &&
+                planCourseIds.has(q.courseId);
+              const viaPlanTask = Boolean(q.sourceTaskId && planTaskIds.has(q.sourceTaskId));
+              if (!inPlanMat && !viaPlanKp && !viaCourseFallback && !viaPlanTask) return false;
+            }
             if (args.kpId && q.kpId !== args.kpId && !(q.kpIds ?? []).includes(String(args.kpId))) return false;
             if (args.difficulty && q.difficulty !== args.difficulty) return false;
             if (args.kind && q.kind !== args.kind) return false;

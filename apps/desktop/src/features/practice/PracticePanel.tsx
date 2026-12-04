@@ -79,9 +79,21 @@ export function PracticePanel({
     }
   }, [initialQuestionIdProp, initialSource]);
 
+  const effectiveCourseId = planId ? null : (courseId ?? null);
+
   const uniqueMaterialIds = useMemo(
-    () => Array.from(new Set((materialIds ?? []).filter(Boolean))),
-    [materialIds],
+    () =>
+      Array.from(
+        new Set(
+          (materialIds && materialIds.length > 0
+            ? materialIds
+            : planId
+              ? materials.map((m) => m.id)
+              : []
+          ).filter(Boolean),
+        ),
+      ),
+    [materialIds, materials, planId],
   );
   const usePerMaterialKp = Boolean(!materialId && uniqueMaterialIds.length > 0);
 
@@ -124,7 +136,7 @@ export function PracticePanel({
     queryKey: [
       "questions",
       {
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
         kpId: kpFilter || null,
@@ -135,7 +147,7 @@ export function PracticePanel({
     ],
     queryFn: () =>
       api.questionsList({
-        courseId: courseId ?? null,
+        courseId: effectiveCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
         kpId: kpFilter || null,
@@ -143,7 +155,7 @@ export function PracticePanel({
         kind: kindFilter || null,
         source: sourceFilter || null,
       }),
-    enabled: Boolean(courseId || materialId || planId),
+    enabled: Boolean(effectiveCourseId || materialId || planId),
   });
 
   const questions = useMemo(() => questionsQuery.data ?? [], [questionsQuery.data]);
