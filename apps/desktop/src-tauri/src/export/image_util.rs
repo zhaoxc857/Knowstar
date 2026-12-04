@@ -1218,6 +1218,7 @@ struct Vp8BoolDecoder<'a> {
     range: u32,
     value: u32,
     bit_count: i32,
+    eof_bytes: u8,
 }
 
 impl<'a> Vp8BoolDecoder<'a> {
@@ -1232,6 +1233,7 @@ impl<'a> Vp8BoolDecoder<'a> {
             range: 255,
             value,
             bit_count: 0,
+            eof_bytes: 0,
         })
     }
 
@@ -1251,11 +1253,15 @@ impl<'a> Vp8BoolDecoder<'a> {
             self.value <<= 1;
             self.bit_count += 1;
             if self.bit_count == 8 {
-                if self.pos >= self.data.len() {
+                if self.pos < self.data.len() {
+                    self.value |= u32::from(self.data[self.pos]);
+                    self.pos += 1;
+                } else if self.eof_bytes < 2 {
+                    // RFC 6386 §7.3 lookahead buffer can be zero-filled up to 2 bytes at partition EOF
+                    self.eof_bytes += 1;
+                } else {
                     return Err("truncated VP8 frame header".to_string());
                 }
-                self.value |= u32::from(self.data[self.pos]);
-                self.pos += 1;
                 self.bit_count = 0;
             }
         }
@@ -1397,13 +1403,13 @@ const VP8_KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
         [190, 80, 35, 99, 180, 80, 126, 54, 45],
         [85, 126, 47, 87, 176, 51, 41, 20, 32],
         [101, 75, 128, 139, 118, 146, 116, 128, 85],
-        [60, 38, 16, 122, 211, 154, 17, 10, 106],
-        [124, 29, 17, 24, 183, 255, 73, 17, 26],
-        [75, 42, 41, 113, 102, 171, 29, 26, 73],
-        [73, 30, 84, 128, 82, 92, 47, 64, 57],
-        [136, 43, 26, 85, 171, 85, 73, 171, 43],
-        [45, 17, 14, 116, 171, 255, 26, 15, 128],
-        [64, 42, 22, 64, 205, 136, 43, 21, 26],
+        [56, 41, 15, 176, 236, 85, 37, 9, 62],
+        [146, 36, 19, 30, 171, 255, 97, 27, 20],
+        [71, 30, 17, 119, 118, 255, 17, 18, 138],
+        [101, 38, 60, 138, 55, 70, 43, 26, 142],
+        [138, 45, 61, 62, 219, 1, 81, 188, 64],
+        [32, 41, 20, 117, 151, 142, 20, 21, 163],
+        [112, 19, 12, 61, 195, 128, 48, 4, 24],
     ],
 ];
 
@@ -1427,7 +1433,7 @@ const VP8_COEFF_UPDATE_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
         [[255,253,254,255,255,255,255,255,255,255,255],[252,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
         [[255,254,254,255,255,255,255,255,255,255,255],[253,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
         [[255,254,253,255,255,255,255,255,255,255,255],[250,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
+        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
     ],
     [
         [[186,251,250,255,255,255,255,255,255,255,255],[234,251,244,254,255,255,255,255,255,255,255],[251,251,243,253,254,255,254,255,255,255,255]],
@@ -1436,7 +1442,7 @@ const VP8_COEFF_UPDATE_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
         [[255,254,255,255,255,255,255,255,255,255,255],[254,254,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255]],
         [[255,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
         [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
+        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
         [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
     ],
     [
@@ -2295,11 +2301,24 @@ fn vp8l_distance_from_code(dist_code: usize, width: usize) -> usize {
     if dist < 1 { 1 } else { dist as usize }
 }
 
+fn is_xml10_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 fn validate_svg(bytes: &[u8]) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|e| format!("SVG is not valid UTF-8: {e}"))?;
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("SVG is empty".to_string());
+    }
+    if let Some(bad) = trimmed.chars().find(|&c| !is_xml10_char(c)) {
+        return Err(format!(
+            "SVG contains disallowed XML 1.0 character U+{:04X}",
+            bad as u32
+        ));
     }
 
     let mut reader = XmlReader::from_str(trimmed);
@@ -2339,13 +2358,26 @@ fn validate_svg(bytes: &[u8]) -> Result<(), String> {
             Ok(Event::Text(e)) => {
                 let unescaped = quick_xml::escape::unescape(e.as_ref())
                     .map_err(|err| format!("invalid SVG XML text: {err}"))?;
+                if let Some(bad) = unescaped.chars().find(|&c| !is_xml10_char(c)) {
+                    return Err(format!(
+                        "SVG text contains disallowed XML 1.0 character U+{:04X}",
+                        bad as u32
+                    ));
+                }
                 if style_depth > 0 {
                     validate_svg_css_urls(&unescaped)?;
                 }
             }
             Ok(Event::GeneralRef(e)) => {
                 match e.resolve_char_ref() {
-                    Ok(Some(_)) => {}
+                    Ok(Some(ch)) => {
+                        if !is_xml10_char(ch) {
+                            return Err(format!(
+                                "disallowed SVG XML 1.0 character reference: U+{:04X}",
+                                ch as u32
+                            ));
+                        }
+                    }
                     Ok(None) => {
                         let name: &str = e.as_ref();
                         if !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos") {
@@ -2412,6 +2444,12 @@ fn validate_svg_element_attrs(
         let val = attr
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|e| format!("invalid SVG attribute value: {e}"))?;
+        if let Some(bad) = val.chars().find(|&c| !is_xml10_char(c)) {
+            return Err(format!(
+                "SVG attribute contains disallowed XML 1.0 character U+{:04X}",
+                bad as u32
+            ));
+        }
 
         if key_local.eq_ignore_ascii_case("style") {
             validate_svg_css_urls(&val)?;
@@ -3733,13 +3771,33 @@ mod tests {
             "UklGRmYBAABXRUJQVlA4IFoBAADwBwCdASoNABEAPlEejEQjoaEYBAA4BQS2AE6ZQjwnYBUgUI7/gNUA9AD9QOsR/YD0u3AA2gHOpZ4XlXpZhQO4+wXTJ2VN5gAA/vXyf8x3zeZDg2wu1KoZ0don8+L2fMCmt8P/xP3H/Gx5AFFaCdnPTNPh/gvkob7X7H7DMv0yRwMU6Zb1f+neNm6fvUQ4GYf0S1aJL3pAhBJPbijDxD58U5Gk6RRsTslnqp/lNlZV85mqHAUV/57EXKonvDX9p3haSz1D8Hh94aSdanWBX//MVl6dfxhB8H//vZo/TRrRtoqGPPzDRfh/PG387qlwcO/iTzc71dJrDAUSvxF1q/bB/HPp87AgIGqD//4xV8brDIPP7/+iyC//4zzc7+g/+LM//zQXjDTgf3H2vNNz9ZmEt4DmDcP+szCW8EQoPD/TG/55PoTLzri/Oo4/TG/55PoTLzri/OoQAAAA",
             // 33x33 multi-macroblock RGB VP8
             "UklGRr4EAABXRUJQVlA4ILIEAABQGwCdASohACEAPlEejEQjoaEXFAA4BQS2AE6ZQj0H278AP2A+ASuv1v8AfszxMBRMwD3x/6D+Z+4DlAPUB/Dv5X/u/YB+jP+v/2Pu8f0v+q9YB/S/9p1gH7Aew7+pPo/f8P/d/AZ+un7P+z1/9LpL4L+B7vqoBdad4H9A6z7JD/gPABqsu80/gNdL/LeDD8a/snqHf1H/lf1H0+P9P7gPZH8u/+L3Cv5d/UP+h6s3ql/Y72Ov1gG7ofl9Iz8Xa/mixS9/NbcT5U64P/8FM7mFfeCCIxCCvSMbXaM8h0EVQuaxIAD+8bAoB4t1UAtz/vauSnBZypE6q3986PqfEw/3AL5E0OzRVo10BCa+hjEpSzBYPm+6txOqBypzm2xterLNd7o55qCdFt1QgMQDb2x+rHidpQerteY5PITRhIcihXev1pbupgPWsuAkdN7k0l8ajD3NJ5JhagKsf2H4jzH/zvQPqKQgy2o9V1aim8VewEeUleqCOM8rF8J3h3NvpPo2LfFLnvLAzCdzWGoBuZRSQ9GST4EjqqazccZgaK2hl338TrU6ujfSa516yQ5s4NPkrgXNXPcNd/1hRJWf7mLvvBpn049ouHbZy14hvNmvWA5yDctWxwxmac8Tvg7/gCQOv3PVt8hrK1JsodCP5Q7d8ZKYpsqD9PGPuvMNeOek+uLC8ve1Sri4zdrpVTKzDVbyneBL+Knh2nIYNSfyHaxu/gByeTHteabmz8/d8JGgWwFMwZXQy58tcohj1W2wv5+8wAp68x3YfW+PDH+1syd0WekgE7Xw2Jj2pmjWK+M738AZPCiHl6fBtNgqpnd9OFaMBnu2NisGisRFfyYmdeJ8qvo0vr+dRe90pvFizTfprrxqArlCa6rYLTBJ5v3dSyLy1k+oD46QvOvRp3pZTxTEjY5Judh1+pY8c0+X0oDP6zXm0i5F8Fryy+r7pS1eN+40Z2r1KylCrMktf94KV/KCnZX5CWThCC4IkiJwxCMoCuAw4tpXR7W/QjDXygza4sc1gFNb6HCwq8gIm8AXvBnPj/TRZDLt9erge3ZJuO26dG9jRUKQTREq4nd1K99DtRYRBf3mOBw1jI/cgsB3PzXw/WlUwlbN2CTECl+fKlOD4XRGX7HkS50y4OzAaKe6+o95LbKRhl94ct3ez+bAQwVEqqPHRz/J09VpJ21D8RrD59kgp8i7ne5SuAytDSqb8/ClGo4+Il2t/fCAQMsKdybN35Xyv2xJgG8CqfdpBpldyPiks4k0lgOAJh+UpP5hV8S9sYFHje/MqaX+XlEsNMUD2fo1yIfJDldopF3rJkL0EcrKwfDAsTDX/XDNxpmOHa9fz++8GcP6Qf44cSOUKv+fCsZW47XJxp9+5apzFsrfaBlcyfxUS+23RxHXurssWtsZtYIGn6v/8/8GXq9zPPlP+O+uGD/yN/kr5e/HDlJ3IDXJzVyv2GScguwI2e0GaQLG5Oh4xDlbsUU5kd/i7QZw3cMtI7/F2gzhu4f/3d3yIXmRzrb8T3vlZC3sRb+4HnWvxDRbWI6vgM2G2sR1fAZtid2q+PpZ5rBs+kC7Dx9LPNYNoj/5Wd0zioLMl7egywEAAA==",
+            // 32x32, 48x48, 64x64 solid black RGB VP8 (regression for tier5 r9)
+            "UklGRjIAAABXRUJQVlA4ICYAAADQAgCdASogACAAPm00lkekIyIhKAgAgA2JaQAAPaOgAP77nMAAAA==",
+            "UklGRjYAAABXRUJQVlA4ICoAAAAwAwCdASowADAAPm02mEikIyKhI4gAgA2JaQAAG4G9Pg4AAP77nMAAAAA=",
+            "UklGRjoAAABXRUJQVlA4IC4AAACQAwCdASpAAEAAPm02mEkkIyKhIggAgA2JaQAAEDdTUAV4hbkAAP77nMAAAAAA",
+            // 32x32, 48x48, 64x64, 80x80 solid color RGB VP8
+            "UklGRkQAAABXRUJQVlA4IDgAAAAQAwCdASogACAAPm00lkekIyIhKAgAgA2JZQB2AACAoKAA/u3O3//56Z/W38f+Zn/kZDbmAAAAAA==",
+            "UklGRkgAAABXRUJQVlA4IDwAAABwAwCdASowADAAPm02mEkkIyKhI4gAgA2JZwB2AAA5qPVKCAAA/u3O3//56Z/W38f+Zn/kZDbmAAAAAAA=",
+            "UklGRkoAAABXRUJQVlA4ID4AAADQAwCdASpAAEAAPm02mEkkIyKhIggAgA2JaQB2AAAgbqagCvELcgAA/u3O3//56Z/W38f+Zn/kZDbmAAAAAA==",
+            "UklGRlAAAABXRUJQVlA4IEQAAABQBACdASpQAFAAPm02mUmkIyKhIUgAgA2JaQB2AAAT40aNGjRo0aNGjPwAAP7tzt//+emf1t/H/mZ/5GQ25gAAAAAAAA==",
+            // 100x75 gradient RGB VP8
+            "UklGRogCAABXRUJQVlA4IHwCAAAQEgCdASpkAEsAPmkskUWkIrAXyW+NAAaEtBbAFIAedV/CLOWl8r+QH8A6V3oLwz+0mE7+zP2M+cA/kH2AcIDyQMkA/WD0rv0l+CnygHvPWV33HsKQCvnCC+L6j8ojVqHiI+Xt8zHeKyEChrUKPf6vBRopNLdHc0gO3C41E2hcMqA6H60DQqc77Gjrz3uVYjkFxJh7C7L/+GAA/v8+fvx1mndOHlq4ZqE5MMDxxDdFzrvhK/5W8efnr9naLkHRBe/NB/lHDWPRmxDOLJTTtj0T3h8V0x8iCcozWq04l132/5yz+tmIXBdbNn3DCghROOnncMRVQ1/Hel41S1UNIT75Ff3B3+AdkJzSIu51Q1TEsFOMeYKyL77puMnQW4Rwr5ShmjLGnIESoAC/l5UcSE4ILoMY68DOnBr/kjTiYqflO7D8m3+bM5rmrE0FDWR0FwQm8iAfcCYPVU15lA9vDPnuHH5LOvIATpLbsORNPSJeJ/er7OrxVDpfSJeKIKf97X//z/t3zjb08iijY4gvr4OGYKVyUpZduHan9dXW46F+rpP32IA//78n/9eM/B//zdgXIV8U6t0drwZ5g4NtuTeH+dg+ORf3sNTwQPl/72Gp4HoDVV+yJBbhQDgjz+Iy7kU2lP/JXOxIA5iuxIxH7j3H9i7h5SILiw+3aqqBN+XrEdxikOMQSgQbcFhjGYarpYzTtplYZUY5UpSuL+DkKvX6YbjHWTvYe30AG6f09SMhkcbSk3cBp4K7EjEtfTPvcHVb+leflL6cMV/nWd1nTqOO/znqxxq+4D+6NrCVzfx3ZQ9JaQBurcM/d++08snAjUKyBx5DXrhmE/wAAAA=",
+            // 48x48 noisy multi-macroblock B_PRED RGB VP8 (exercises VP8_KF_BMODE_PROBS[9] & VP8_COEFF_UPDATE_PROBS)
+            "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",
         ];
-        for b64 in valid_vp8_b64 {
+        for (idx, b64) in valid_vp8_b64.iter().enumerate() {
             let bytes = STANDARD.decode(b64).unwrap();
             assert!(
                 prepare_typst_local_image(&bytes, Some("webp")).is_ok(),
-                "valid VP8 WebP must pass validation"
+                "valid VP8 WebP fixture #{idx} must pass validation"
             );
+            // Genuinely truncated partition/frame must fail
+            if bytes.len() > 24 {
+                assert!(
+                    prepare_typst_local_image(&bytes[..bytes.len() - 6], Some("webp")).is_err(),
+                    "truncated VP8 WebP fixture #{idx} must fail validation"
+                );
+            }
         }
 
         // Valid 16x16 VP8 keyframe header + 32 zero bytes in partition 0 + corrupt 0xFF*4 token partition
@@ -3771,6 +3829,12 @@ mod tests {
             br#"<!DOCTYPE svg [<!ENTITY foo "bar">]><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#.as_slice(),
             br#"<svg xmlns="http://www.w3.org/2000/svg"><text>&custom;</text></svg>"#.as_slice(),
             br#"<svg xmlns="http://www.w3.org/2000/svg"><text>&#99999999;</text></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&#xFFFE;</text></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&#xFFFF;</text></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10" data-x="&#1;"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10" data-x="&custom;"/></svg>"#.as_slice(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><text>\x01</text></svg>".as_slice(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><!-- \x1F --><rect width=\"10\" height=\"10\"/></svg>".as_slice(),
         ];
         for svg in bad_svgs {
             assert!(
@@ -3779,14 +3843,34 @@ mod tests {
                 String::from_utf8_lossy(svg)
             );
         }
+        for cp in 0u32..=0x1F {
+            if matches!(cp, 0x9 | 0xA | 0xD) {
+                continue;
+            }
+            let dec_svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&#{cp};</text></svg>"#
+            );
+            let hex_svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&#x{cp:X};</text></svg>"#
+            );
+            assert!(
+                prepare_typst_local_image(dec_svg.as_bytes(), Some("svg")).is_err(),
+                "SVG decimal char ref &#{cp}; must be rejected"
+            );
+            assert!(
+                prepare_typst_local_image(hex_svg.as_bytes(), Some("svg")).is_err(),
+                "SVG hex char ref &#x{cp:X}; must be rejected"
+            );
+        }
 
         let good_svgs = [
-            br#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>A &amp; B &lt; C &#65; &#x42;</text></svg>"#.as_slice(),
+            br#"<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>A &amp; B &lt; C &#65; &#x42; &#9; &#10; &#13; &#x1F600;</text></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10" data-t="&#9;"/></svg>"#.as_slice(),
         ];
         for svg in good_svgs {
             assert!(
                 prepare_typst_local_image(svg, Some("svg")).is_ok(),
-                "valid SVG with standard XML entities / plain PUBLIC DOCTYPE must pass"
+                "valid SVG with standard XML entities / plain PUBLIC DOCTYPE / XML 1.0 whitespace refs must pass"
             );
         }
     }

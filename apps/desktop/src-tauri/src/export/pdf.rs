@@ -810,4 +810,118 @@ mod tests {
         let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
         assert!(tail.contains("%%EOF"));
     }
+
+    #[tokio::test]
+    async fn export_pdf_accepts_solid_pillow_vp8_and_valid_char_ref_svg_and_degrades_xml10_ctrl_svg() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Valid Pillow solid 32x32, 48x48, 64x64 VP8 WebPs + valid &#9;/&#10;/&#13; SVG must compile cleanly with zero asset_skipped
+        let solid32 = STANDARD
+            .decode("UklGRjIAAABXRUJQVlA4ICYAAADQAgCdASogACAAPm00lkekIyIhKAgAgA2JaQAAPaOgAP77nMAAAA==")
+            .unwrap();
+        let solid48 = STANDARD
+            .decode("UklGRjYAAABXRUJQVlA4ICoAAAAwAwCdASowADAAPm02mEikIyKhI4gAgA2JaQAAG4G9Pg4AAP77nMAAAAA=")
+            .unwrap();
+        let solid64 = STANDARD
+            .decode("UklGRjoAAABXRUJQVlA4IC4AAACQAwCdASpAAEAAPm02mEkkIyKhIggAgA2JaQAAEDdTUAV4hbkAAP77nMAAAAAA")
+            .unwrap();
+        let solid32_path = data_dir.join("solid32.webp");
+        let solid48_path = data_dir.join("solid48.webp");
+        let solid64_path = data_dir.join("solid64.webp");
+        std::fs::write(&solid32_path, &solid32).unwrap();
+        std::fs::write(&solid48_path, &solid48).unwrap();
+        std::fs::write(&solid64_path, &solid64).unwrap();
+
+        let tab_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="green"/><text x="2" y="15">&#9;OK&#10;&#13;</text></svg>"#;
+        let tab_svg_path = data_dir.join("tab_ok.svg");
+        std::fs::write(&tab_svg_path, tab_svg).unwrap();
+
+        let ok_pdf = dir.path().join("solid_vp8_and_tab_svg.pdf");
+        let ok_md = format!(
+            "# Solid VP8 & Tab SVG\n\n![S32]({})\n\n![S48]({})\n\n![S64]({})\n\n![TabSvg]({})\n",
+            solid32_path.display(),
+            solid48_path.display(),
+            solid64_path.display(),
+            tab_svg_path.display(),
+        );
+        let ok_res = export_pdf(
+            "Solid VP8 & Tab SVG",
+            &ok_md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &ok_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must compile solid 32x32/48x48/64x64 VP8 WebPs and valid &#9; SVG");
+        assert!(
+            !ok_res.warnings.contains(&"asset_skipped".to_string()),
+            "valid solid VP8 WebPs and &#9; SVG must not be skipped: {:?}",
+            ok_res.warnings
+        );
+        let ok_bytes = std::fs::read(&ok_pdf).unwrap();
+        assert!(ok_bytes.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&ok_bytes[ok_bytes.len().saturating_sub(64)..]).contains("%%EOF"));
+
+        // 2. XML 1.0 disallowed control char refs (&#1;, &#x1F;, attribute &#1;) must degrade cleanly to asset_skipped
+        let ctrl1_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&#1;</text></svg>"#;
+        let ctrl1f_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><text>&#x1F;</text></svg>"#;
+        let ctrl_attr_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10" data-x="&#1;"/></svg>"#;
+        let ctrl1_path = data_dir.join("ctrl1.svg");
+        let ctrl1f_path = data_dir.join("ctrl1f.svg");
+        let ctrl_attr_path = data_dir.join("ctrl_attr.svg");
+        std::fs::write(&ctrl1_path, ctrl1_svg).unwrap();
+        std::fs::write(&ctrl1f_path, ctrl1f_svg).unwrap();
+        std::fs::write(&ctrl_attr_path, ctrl_attr_svg).unwrap();
+
+        let bad_md = format!(
+            concat!(
+                "# Disallowed XML 1.0 SVG Control Char Refs\n\n",
+                "Ctrl1: ![Ctrl1]({})\n\n",
+                "Ctrl1F: ![Ctrl1F]({})\n\n",
+                "CtrlAttr: ![CtrlAttr]({})\n\n",
+                "DataCtrl1: ![DataCtrl1](data:image/svg+xml;base64,{})\n",
+            ),
+            ctrl1_path.display(),
+            ctrl1f_path.display(),
+            ctrl_attr_path.display(),
+            STANDARD.encode(ctrl1_svg),
+        );
+        let bad_pdf = dir.path().join("ctrl_svg_degraded.pdf");
+        let bad_res = export_pdf(
+            "Ctrl SVG Degraded",
+            &bad_md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &bad_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must degrade SVGs with XML 1.0 control char refs cleanly");
+        assert!(bad_res.warnings.contains(&"asset_skipped".to_string()));
+        let bad_bytes = std::fs::read(&bad_pdf).unwrap();
+        assert!(bad_bytes.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&bad_bytes[bad_bytes.len().saturating_sub(64)..]).contains("%%EOF"));
+    }
 }
