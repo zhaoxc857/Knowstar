@@ -331,4 +331,86 @@ describe("SingleFilePage & HomePage Quick Import", () => {
       expect((screen.getByLabelText("当前操作的资料") as HTMLSelectElement).value).toBe("m_sf_2"),
     );
   });
+
+  it("invalidates all dependent learning caches when moving a standalone file to a course", async () => {
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    let standaloneFiles: Material[] = [
+      {
+        id: "m_move_cache",
+        courseId: "c_imp_move",
+        kind: "pdf",
+        title: "MoveCache.pdf",
+        filePath: "/docs/MoveCache.pdf",
+        sha256: "mc1",
+        pageCount: 2,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "material_list") return [...standaloneFiles];
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c_target",
+            title: "Target Course",
+            description: null,
+            isImplicit: false,
+            materialCount: 0,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "material_move_to_course") {
+        const { materialId, targetCourseId } = args as {
+          materialId: string;
+          targetCourseId: string;
+        };
+        standaloneFiles = standaloneFiles.filter((m) => m.id !== materialId);
+        return { id: materialId, courseId: targetCourseId };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
+    await screen.findByText("MoveCache.pdf");
+
+    invalidateSpy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "移入" }));
+
+    const expectedKeys = [
+      "materials",
+      "material",
+      "courses",
+      "knowledgePoints",
+      "artifacts",
+      "artifact",
+      "questions",
+      "question",
+      "attempts",
+      "mistakes",
+      "reviewDueCards",
+      "flashcards",
+      "knowledgeGraph",
+      "prereqCheck",
+      "plans",
+      "planSchedule",
+      "planDailyTasks",
+      "todayTasks",
+      "tutorSessions",
+      "tutorSession",
+    ];
+    await waitFor(() => {
+      for (const key of expectedKeys) {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [key] });
+      }
+    });
+  });
 });

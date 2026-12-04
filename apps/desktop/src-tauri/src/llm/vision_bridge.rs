@@ -684,9 +684,30 @@ mod tests {
     use crate::sidecar::DocBlock;
 
     fn test_gateway() -> LlmGateway {
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
         LlmGateway::with_transport(
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(client)),
             RetryConfig::no_retry(),
+            5,
+        )
+    }
+
+    fn resilient_test_gateway() -> LlmGateway {
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        LlmGateway::with_transport(
+            Arc::new(DirectHttpTransport::new(client)),
+            RetryConfig {
+                max_retries: 2,
+                base_delay: std::time::Duration::from_millis(5),
+                max_delay: std::time::Duration::from_millis(20),
+                jitter_ratio: 0.0,
+            },
             5,
         )
     }
@@ -1533,10 +1554,15 @@ mod tests {
         .unwrap();
 
         let db = Mutex::new(conn);
-        let llm = test_gateway();
+        let llm = resilient_test_gateway();
         let outcome = enrich_doctree_with_vision(&llm, &db, &secrets, &mut doctree, true, |_, _| {}).await;
         assert!(outcome.vision_used);
         assert!(outcome.warnings.iter().any(|(c, _)| c == "vision_truncated"));
+        assert!(
+            !outcome.warnings.iter().any(|(c, _)| c == "vision_failed"),
+            "unexpected vision_failed warnings: {:?}",
+            outcome.warnings
+        );
         assert_eq!(server.received_requests().await.unwrap().len(), MAX_VISION_IMAGES);
     }
 }

@@ -1,10 +1,11 @@
 pub mod import;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -594,6 +595,40 @@ pub fn recover_interrupted_imports(conn: &Connection) -> AppResult<usize> {
     Ok(stale.len())
 }
 
+fn update_course_id_batched(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    ids: &[String],
+    target_course_id: &str,
+    now: i64,
+) -> AppResult<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let prefix = match table {
+        "knowledge_point" => "UPDATE knowledge_point SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "artifact" => "UPDATE artifact SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "question" => "UPDATE question SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "mistake" => "UPDATE mistake SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "flashcard" => "UPDATE flashcard SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "review_card" => "UPDATE review_card SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "plan_daily_task" => "UPDATE plan_daily_task SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        other => return Err(AppError::db(format!("Unsupported course migration table: {other}"))),
+    };
+    for batch in ids.chunks(400) {
+        let placeholders: Vec<String> = (0..batch.len()).map(|i| format!("?{}", i + 3)).collect();
+        let sql = format!("{prefix}{})", placeholders.join(", "));
+        let mut bind: Vec<SqlValue> = Vec::with_capacity(batch.len() + 2);
+        bind.push(SqlValue::Text(target_course_id.to_string()));
+        bind.push(SqlValue::Integer(now));
+        for id in batch {
+            bind.push(SqlValue::Text(id.clone()));
+        }
+        tx.execute(&sql, params_from_iter(bind))?;
+    }
+    Ok(())
+}
+
 pub fn material_move_to_course(
     conn: &mut Connection,
     material_id: &str,
@@ -610,6 +645,14 @@ pub fn material_move_to_course(
     let now = now_millis();
     let tx = conn.transaction()?;
 
+    let src_implicit: Option<i64> = tx
+        .query_row(
+            "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
+            [&source_course_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+
     tx.execute(
         "UPDATE material SET course_id = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
         params![target_course_id, now, material_id],
@@ -619,29 +662,404 @@ pub fn material_move_to_course(
         params![target_course_id, now],
     )?;
 
-    let src_implicit: Option<i64> = tx
-        .query_row(
-            "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
-            [&source_course_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if src_implicit == Some(1) {
-        let remaining: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM material WHERE course_id = ?1 AND deleted_at IS NULL",
-            [&source_course_id],
-            |r| r.get(0),
+    let remaining: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM material WHERE course_id = ?1 AND deleted_at IS NULL",
+        [&source_course_id],
+        |r| r.get(0),
+    )?;
+    let is_sole_implicit = src_implicit == Some(1) && remaining == 0;
+
+    // 1. Sections belonging to the moved material.
+    let moved_section_set: HashSet<String> = {
+        let mut stmt = tx.prepare("SELECT id FROM section WHERE material_id = ?1")?;
+        let rows = stmt.query_map([material_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<HashSet<_>, _>>()?
+    };
+
+    // 2. Knowledge points belonging exclusively to the moved material (or sole implicit course).
+    let mut moved_kp_ids: Vec<String> = Vec::new();
+    let mut moved_kp_set: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, material_id, section_id
+             FROM knowledge_point
+             WHERE deleted_at IS NULL
+               AND (material_id = ?1 OR course_id = ?2)",
         )?;
-        if remaining == 0 {
-            tx.execute(
-                "UPDATE study_plan SET course_id = NULL, updated_at = ?2 WHERE course_id = ?1 AND deleted_at IS NULL",
-                params![&source_course_id, now],
-            )?;
-            tx.execute(
-                "UPDATE course SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
-                params![&source_course_id, now],
-            )?;
+        let rows = stmt.query_map(params![material_id, &source_course_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, kp_mat_id, kp_sec_id) = row?;
+            let should_move = kp_mat_id.as_deref() == Some(material_id)
+                || (kp_mat_id.is_none()
+                    && (is_sole_implicit
+                        || kp_sec_id
+                            .as_ref()
+                            .is_some_and(|sid| moved_section_set.contains(sid))));
+            if should_move && moved_kp_set.insert(id.clone()) {
+                moved_kp_ids.push(id);
+            }
         }
+    }
+
+    // 3. Artifacts belonging exclusively to the moved material (or its sections / sole implicit course).
+    let mut moved_artifact_ids: Vec<String> = Vec::new();
+    {
+        let mut art_stmt = tx.prepare(
+            "SELECT id, material_id
+             FROM artifact
+             WHERE deleted_at IS NULL
+               AND (
+                 (material_id = ?1 AND course_id IS NOT NULL)
+                 OR (course_id = ?2 AND material_id IS NULL)
+               )",
+        )?;
+        let mut sec_stmt = tx.prepare(
+            "SELECT s.material_id
+             FROM artifact_section ars
+             JOIN section s ON s.id = ars.section_id
+             WHERE ars.artifact_id = ?1",
+        )?;
+        let rows = art_stmt.query_map(params![material_id, &source_course_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        for row in rows {
+            let (aid, a_mat_id) = row?;
+            let should_move = if a_mat_id.as_deref() == Some(material_id) || is_sole_implicit {
+                true
+            } else {
+                let sec_mats: Vec<String> = sec_stmt
+                    .query_map([&aid], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                !sec_mats.is_empty() && sec_mats.iter().all(|m| m == material_id)
+            };
+            if should_move {
+                moved_artifact_ids.push(aid);
+            }
+        }
+    }
+
+    // 4. Questions belonging exclusively to the moved material / moved KPs.
+    let mut moved_question_ids: Vec<String> = Vec::new();
+    let mut moved_question_set: HashSet<String> = HashSet::new();
+    {
+        let mut q_stmt = tx.prepare(
+            "SELECT id, material_id, section_id
+             FROM question
+             WHERE deleted_at IS NULL
+               AND (material_id = ?1 OR course_id = ?2)",
+        )?;
+        let mut qk_stmt = tx.prepare(
+            "SELECT qk.kp_id, kp.course_id, kp.deleted_at
+             FROM question_kp qk
+             LEFT JOIN knowledge_point kp ON kp.id = qk.kp_id
+             WHERE qk.question_id = ?1",
+        )?;
+        let rows = q_stmt.query_map(params![material_id, &source_course_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (qid, q_mat_id, q_sec_id) = row?;
+            let should_move = if q_mat_id.as_deref() == Some(material_id) {
+                true
+            } else if q_mat_id.is_none() {
+                if is_sole_implicit
+                    || q_sec_id
+                        .as_ref()
+                        .is_some_and(|sid| moved_section_set.contains(sid))
+                {
+                    true
+                } else {
+                    let mut has_moved_kp = false;
+                    let mut has_staying_kp = false;
+                    let qk_rows = qk_stmt.query_map([&qid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    })?;
+                    for qk_row in qk_rows {
+                        let (kid, kcid, kdel) = qk_row?;
+                        if moved_kp_set.contains(&kid) {
+                            has_moved_kp = true;
+                        } else if kdel.is_none()
+                            && kcid.as_deref() == Some(source_course_id.as_str())
+                        {
+                            has_staying_kp = true;
+                        }
+                    }
+                    has_moved_kp && !has_staying_kp
+                }
+            } else {
+                false
+            };
+            if should_move && moved_question_set.insert(qid.clone()) {
+                moved_question_ids.push(qid);
+            }
+        }
+    }
+
+    // 5. Mistakes tied to moved questions, moved KPs (when question_id IS NULL), or sole implicit course.
+    let mut moved_mistake_ids: Vec<String> = Vec::new();
+    let mut moved_mistake_set: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, question_id, kp_id
+             FROM mistake
+             WHERE deleted_at IS NULL AND course_id = ?1",
+        )?;
+        let rows = stmt.query_map([&source_course_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (mid, qid_opt, kid_opt) = row?;
+            let should_move = is_sole_implicit
+                || qid_opt
+                    .as_ref()
+                    .is_some_and(|qid| moved_question_set.contains(qid))
+                || (qid_opt.is_none()
+                    && kid_opt
+                        .as_ref()
+                        .is_some_and(|kid| moved_kp_set.contains(kid)));
+            if should_move && moved_mistake_set.insert(mid.clone()) {
+                moved_mistake_ids.push(mid);
+            }
+        }
+    }
+
+    // 5b. Variant questions linked to moved mistakes via mistake_variant (without staying KPs in source course).
+    if !moved_mistake_set.is_empty() {
+        let mut mv_stmt = tx.prepare(
+            "SELECT mv.mistake_id, q.id
+             FROM mistake_variant mv
+             JOIN question q ON q.id = mv.question_id
+             WHERE q.deleted_at IS NULL
+               AND q.course_id = ?1
+               AND q.material_id IS NULL",
+        )?;
+        let mut qk_stmt = tx.prepare(
+            "SELECT qk.kp_id, kp.course_id, kp.deleted_at
+             FROM question_kp qk
+             LEFT JOIN knowledge_point kp ON kp.id = qk.kp_id
+             WHERE qk.question_id = ?1",
+        )?;
+        let rows = mv_stmt.query_map([&source_course_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (mistake_id, qid) = row?;
+            if !moved_mistake_set.contains(&mistake_id) || moved_question_set.contains(&qid) {
+                continue;
+            }
+            let mut has_staying_kp = false;
+            let qk_rows = qk_stmt.query_map([&qid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            for qk_row in qk_rows {
+                let (kid, kcid, kdel) = qk_row?;
+                if !moved_kp_set.contains(&kid)
+                    && kdel.is_none()
+                    && kcid.as_deref() == Some(source_course_id.as_str())
+                {
+                    has_staying_kp = true;
+                    break;
+                }
+            }
+            if !has_staying_kp && moved_question_set.insert(qid.clone()) {
+                moved_question_ids.push(qid);
+            }
+        }
+    }
+
+    // 6. Flashcards tied to moved KPs, material-scoped tasks (when kp_id IS NULL), or sole implicit course.
+    let mut moved_flashcard_ids: Vec<String> = Vec::new();
+    let mut moved_flashcard_set: HashSet<String> = HashSet::new();
+    {
+        let mut task_scope_cache: HashMap<String, bool> = HashMap::new();
+        let mut fc_stmt = tx.prepare(
+            "SELECT id, kp_id, source_task_id
+             FROM flashcard
+             WHERE deleted_at IS NULL AND course_id = ?1",
+        )?;
+        let mut task_stmt = tx.prepare(
+            "SELECT scope_kind, scope_id
+             FROM task
+             WHERE id = ?1 AND deleted_at IS NULL",
+        )?;
+        let rows = fc_stmt.query_map([&source_course_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (fc_id, kp_opt, task_opt) = row?;
+            let should_move = if is_sole_implicit
+                || kp_opt.as_ref().is_some_and(|kid| moved_kp_set.contains(kid))
+            {
+                true
+            } else if kp_opt.is_none()
+                && let Some(tid) = task_opt.as_deref()
+            {
+                if let Some(&cached) = task_scope_cache.get(tid) {
+                    cached
+                } else {
+                    let matched = task_stmt
+                        .query_row([tid], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })
+                        .optional()?
+                        .is_some_and(|(sk, sid)| {
+                            (sk == "material" && sid == material_id)
+                                || (sk == "section" && moved_section_set.contains(&sid))
+                        });
+                    task_scope_cache.insert(tid.to_string(), matched);
+                    matched
+                }
+            } else {
+                false
+            };
+            if should_move && moved_flashcard_set.insert(fc_id.clone()) {
+                moved_flashcard_ids.push(fc_id);
+            }
+        }
+    }
+
+    // 7. Review cards tied to moved KPs, moved flashcards, or sole implicit course.
+    let mut moved_review_card_ids: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, flashcard_id, kp_id
+             FROM review_card
+             WHERE deleted_at IS NULL AND course_id = ?1",
+        )?;
+        let rows = stmt.query_map([&source_course_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (rc_id, fc_opt, kp_opt) = row?;
+            let should_move = is_sole_implicit
+                || kp_opt.as_ref().is_some_and(|kid| moved_kp_set.contains(kid))
+                || fc_opt
+                    .as_ref()
+                    .is_some_and(|fid| moved_flashcard_set.contains(fid));
+            if should_move {
+                moved_review_card_ids.push(rc_id);
+            }
+        }
+    }
+
+    // 8. Plan daily tasks tied to moved KPs, exclusive material plans (kp_id IS NULL), or sole implicit course.
+    let mut moved_plan_task_ids: Vec<String> = Vec::new();
+    {
+        let mut plan_exclusive_cache: HashMap<String, bool> = HashMap::new();
+        let mut t_stmt = tx.prepare(
+            "SELECT id, plan_id, kp_id
+             FROM plan_daily_task
+             WHERE deleted_at IS NULL AND course_id = ?1",
+        )?;
+        let mut pm_has_moved_stmt = tx.prepare(
+            "SELECT EXISTS(SELECT 1 FROM plan_material WHERE plan_id = ?1 AND material_id = ?2)",
+        )?;
+        let mut pm_has_other_src_stmt = tx.prepare(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM plan_material pm
+                JOIN material m ON m.id = pm.material_id
+                WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND m.course_id = ?2
+             )",
+        )?;
+        let rows = t_stmt.query_map([&source_course_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (tid, pid, kp_opt) = row?;
+            let should_move = if is_sole_implicit
+                || kp_opt.as_ref().is_some_and(|kid| moved_kp_set.contains(kid))
+            {
+                true
+            } else if kp_opt.is_none() {
+                if let Some(&cached) = plan_exclusive_cache.get(&pid) {
+                    cached
+                } else {
+                    let has_moved: bool = pm_has_moved_stmt
+                        .query_row(params![&pid, material_id], |r| r.get(0))?;
+                    let has_other_src: bool = pm_has_other_src_stmt
+                        .query_row(params![&pid, &source_course_id], |r| r.get(0))?;
+                    let exclusive = has_moved && !has_other_src;
+                    plan_exclusive_cache.insert(pid, exclusive);
+                    exclusive
+                }
+            } else {
+                false
+            };
+            if should_move {
+                moved_plan_task_ids.push(tid);
+            }
+        }
+    }
+
+    update_course_id_batched(&tx, "knowledge_point", &moved_kp_ids, target_course_id, now)?;
+    update_course_id_batched(&tx, "artifact", &moved_artifact_ids, target_course_id, now)?;
+    update_course_id_batched(&tx, "question", &moved_question_ids, target_course_id, now)?;
+    update_course_id_batched(&tx, "mistake", &moved_mistake_ids, target_course_id, now)?;
+    update_course_id_batched(&tx, "flashcard", &moved_flashcard_ids, target_course_id, now)?;
+    update_course_id_batched(
+        &tx,
+        "review_card",
+        &moved_review_card_ids,
+        target_course_id,
+        now,
+    )?;
+    update_course_id_batched(
+        &tx,
+        "plan_daily_task",
+        &moved_plan_task_ids,
+        target_course_id,
+        now,
+    )?;
+
+    if is_sole_implicit {
+        tx.execute(
+            "UPDATE study_plan SET course_id = NULL, updated_at = ?2 WHERE course_id = ?1 AND deleted_at IS NULL",
+            params![&source_course_id, now],
+        )?;
+        let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        tx.execute(
+            "UPDATE tutor_session SET scope_id = ?2, updated_at = ?3 WHERE scope_type = 'course' AND scope_id = ?1",
+            params![&source_course_id, target_course_id, now_iso],
+        )?;
+        tx.execute(
+            "UPDATE course SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![&source_course_id, now],
+        )?;
     }
 
     tx.commit()?;
@@ -1228,5 +1646,553 @@ mod tests {
 
         let err_dir = material_read_bytes(&conn, dir.path(), &m_dir).unwrap_err();
         assert_eq!(err_dir.code, "file_not_found");
+    }
+
+    #[test]
+    fn move_standalone_material_to_course_migrates_all_learning_data() {
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+        let now_iso = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        let c_impl = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at) VALUES (?1, 'Standalone', 1, ?2, ?2)",
+            params![&c_impl, now],
+        )
+        .unwrap();
+        let target = course_create(&conn, "Target Course", Some("Explicit")).unwrap();
+
+        let m_sf = Uuid::now_v7().to_string();
+        let sec_sf = Uuid::now_v7().to_string();
+        let ch_sf = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pdf', 'Standalone.pdf', '/tmp/sf.pdf', 'sha-sf', 5, 'ready', ?3, ?3)",
+            params![&m_sf, &c_impl, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES (?1, ?2, NULL, 0, 1, 'Intro', 1, 5)",
+            params![&sec_sf, &m_sf],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+             VALUES (?1, ?2, ?3, 0, 'Standalone chunk text', 1, 2, 10)",
+            params![&ch_sf, &sec_sf, &m_sf],
+        )
+        .unwrap();
+
+        let kp_sf = Uuid::now_v7().to_string();
+        let kp_deleted = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'Eigenvalues', 'Summary', 2, 3, ?5, ?5)",
+            params![&kp_sf, &c_impl, &m_sf, &sec_sf, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, created_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, 'Deleted KP', 'Deleted', 1, 1, ?5, ?5, ?5)",
+            params![&kp_deleted, &c_impl, &m_sf, &sec_sf, now],
+        )
+        .unwrap();
+
+        let art_sf = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'ks.learn.guide', 'learn', 'markdown', 'Guide', 'Body', 'en-US', ?4, ?4)",
+            params![&art_sf, &c_impl, &m_sf, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_section (artifact_id, section_id, ord) VALUES (?1, ?2, 0)",
+            params![&art_sf, &sec_sf],
+        )
+        .unwrap();
+
+        let q_sf = Uuid::now_v7().to_string();
+        let q_manual = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, section_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'ai', 'short_answer', 'basic', 'Define eigenvalue', '[]', 'Av=lv', ?5, ?5)",
+            params![&q_sf, &c_impl, &m_sf, &sec_sf, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight) VALUES (?1, ?2, 1.0)",
+            params![&q_sf, &kp_sf],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, section_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES (?1, ?2, NULL, NULL, 'manual', 'short_answer', 'basic', 'Manual photo Q', '[]', 'Ans', ?3, ?3)",
+            params![&q_manual, &c_impl, now],
+        )
+        .unwrap();
+
+        let mistake_sf = Uuid::now_v7().to_string();
+        let mistake_no_q = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', 'knowledge_gap', 'Define eigenvalue', ?5, ?5)",
+            params![&mistake_sf, &c_impl, &q_sf, &kp_sf, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES (?1, ?2, NULL, ?3, 'open', 'knowledge_gap', 'No question mistake', ?4, ?4)",
+            params![&mistake_no_q, &c_impl, &kp_sf, now],
+        )
+        .unwrap();
+
+        let fc_sf = Uuid::now_v7().to_string();
+        let rc_sf = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'Front', 'Back', '[]', ?4, ?4)",
+            params![&fc_sf, &c_impl, &kp_sf, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, due_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'Front', 'Back', 'new', ?5, ?5, ?5)",
+            params![&rc_sf, &c_impl, &fc_sf, &kp_sf, now],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Standalone Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(c_impl.clone()),
+                material_ids: vec![m_sf.clone()],
+            },
+        )
+        .unwrap();
+        let pdt_sf = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO plan_daily_task (id, plan_id, course_id, kp_id, stage, title, scheduled_date, ord, completed, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'learn', 'Learn Eigenvalues', '2026-12-04', 0, 0, ?5, ?5)",
+            params![&pdt_sf, &plan.id, &c_impl, &kp_sf, now],
+        )
+        .unwrap();
+
+        let tutor_sess_id = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO tutor_session (id, title, scope_type, scope_id, created_at, updated_at)
+             VALUES (?1, 'Implicit Course Tutor', 'course', ?2, ?3, ?3)",
+            params![&tutor_sess_id, &c_impl, &now_iso],
+        )
+        .unwrap();
+
+        // Execute move from implicit standalone course to explicit target course
+        let moved = material_move_to_course(&mut conn, &m_sf, &target.id).unwrap();
+        assert_eq!(moved.course_id, target.id);
+
+        // Verify implicit course was soft-deleted
+        let c_impl_del: Option<i64> = conn
+            .query_row("SELECT deleted_at FROM course WHERE id = ?1", [&c_impl], |r| r.get(0))
+            .unwrap();
+        assert!(c_impl_del.is_some());
+
+        // Soft-deleted KP must NOT be resurrected or migrated
+        let kp_del_after: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT course_id, deleted_at FROM knowledge_point WHERE id = ?1",
+                [&kp_deleted],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kp_del_after.0, c_impl);
+        assert!(kp_del_after.1.is_some());
+
+        // Verify 100% visibility across all read/detail endpoints
+        let kps_mat = crate::tasks::knowledge_points_list(&conn, None, Some(&m_sf)).unwrap();
+        assert_eq!(kps_mat.len(), 1);
+        assert_eq!(kps_mat[0].course_id, target.id);
+        let kps_course = crate::tasks::knowledge_points_list(&conn, Some(&target.id), None).unwrap();
+        assert_eq!(kps_course.len(), 1);
+
+        let arts = crate::tasks::artifacts_list(&conn, Some(&target.id), Some(&m_sf), None, None).unwrap();
+        assert_eq!(arts.len(), 1);
+        let art_detail = crate::tasks::artifact_get(&conn, &art_sf).unwrap();
+        assert_eq!(art_detail.summary.course_id.as_deref(), Some(target.id.as_str()));
+
+        let qs = crate::learning::questions_list_filtered(
+            &conn,
+            &crate::learning::QuestionListFilter {
+                course_id: Some(target.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(qs.len(), 2);
+        let q_detail = crate::learning::question_get(&conn, &q_sf).unwrap();
+        assert_eq!(q_detail.course_id, target.id);
+
+        let mistakes = crate::learning::mistakes_list(
+            &conn,
+            &crate::learning::MistakeListFilter {
+                course_id: Some(target.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mistakes.len(), 2);
+        let m_detail = crate::learning::mistake_get(&conn, &mistake_sf).unwrap();
+        assert_eq!(m_detail.course_id, target.id);
+
+        let fcs = crate::learning::flashcards_list(&conn, Some(&target.id), None).unwrap();
+        assert_eq!(fcs.len(), 1);
+        assert_eq!(fcs[0].id, fc_sf);
+
+        let due = crate::learning::review_due_cards(&conn, Some(&target.id), None, None, Some(true)).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, rc_sf);
+
+        let graph = crate::learning::knowledge_graph_get(&conn, &target.id).unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.nodes[0].id, kp_sf);
+
+        let prereq = crate::learning::preview_prereq_check(&conn, Some(&target.id), Some(&m_sf), None, None).unwrap();
+        assert_eq!(prereq.target_kp_count, 1);
+
+        let tasks = crate::learning::plan_daily_tasks_list(&conn, &plan.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].course_id.as_deref(), Some(target.id.as_str()));
+
+        let tutor_sessions = crate::tutor::tutor_session_list(&conn, Some("course"), Some(&target.id)).unwrap();
+        assert_eq!(tutor_sessions.len(), 1);
+        assert_eq!(tutor_sessions[0].id, tutor_sess_id);
+    }
+
+    #[test]
+    fn move_explicit_course_material_preserves_shared_and_survives_source_delete() {
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+
+        let c1 = course_create(&conn, "Course 1", None).unwrap();
+        let c2 = course_create(&conn, "Course 2", None).unwrap();
+
+        let m1 = Uuid::now_v7().to_string();
+        let m2 = Uuid::now_v7().to_string();
+        let sec1 = Uuid::now_v7().to_string();
+        let sec2 = Uuid::now_v7().to_string();
+        for (mid, sid, title, sha) in [(&m1, &sec1, "M1.pdf", "s1"), (&m2, &sec2, "M2.pdf", "s2")] {
+            conn.execute(
+                "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+                 VALUES (?1, ?2, 'pdf', ?3, '/tmp/m.pdf', ?4, 3, 'ready', ?5, ?5)",
+                params![mid, &c1.id, title, sha, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+                 VALUES (?1, ?2, NULL, 0, 1, 'Sec', 1, 3)",
+                params![sid, mid],
+            )
+            .unwrap();
+        }
+
+        let kp1 = Uuid::now_v7().to_string();
+        let kp2 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'KP1', 'S1', 2, 2, ?5, ?5)",
+            params![&kp1, &c1.id, &m1, &sec1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'KP2', 'S2', 2, 2, ?5, ?5)",
+            params![&kp2, &c1.id, &m2, &sec2, now],
+        )
+        .unwrap();
+
+        // Artifacts: M1 direct, M1 section-only (material_id NULL), M2 direct
+        let art_m1 = Uuid::now_v7().to_string();
+        let art_m1_sec = Uuid::now_v7().to_string();
+        let art_m2 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'ks.learn.guide', 'learn', 'markdown', 'Art M1', 'B1', 'en-US', ?4, ?4)",
+            params![&art_m1, &c1.id, &m1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 'ks.learn.guide', 'learn', 'markdown', 'Art M1 Sec', 'B1s', 'en-US', ?3, ?3)",
+            params![&art_m1_sec, &c1.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact_section (artifact_id, section_id, ord) VALUES (?1, ?2, 0)",
+            params![&art_m1_sec, &sec1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, material_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'ks.learn.guide', 'learn', 'markdown', 'Art M2', 'B2', 'en-US', ?4, ?4)",
+            params![&art_m2, &c1.id, &m2, now],
+        )
+        .unwrap();
+
+        // Questions: Q_m1 (material_id=M1), Q_kp1 (material_id NULL, kp1 only), Q_shared (material_id NULL, kp1+kp2), Q_m2 (material_id=M2)
+        let q_m1 = Uuid::now_v7().to_string();
+        let q_kp1 = Uuid::now_v7().to_string();
+        let q_shared = Uuid::now_v7().to_string();
+        let q_m2 = Uuid::now_v7().to_string();
+        for (qid, mid_opt, stem) in [
+            (&q_m1, Some(m1.as_str()), "Q M1"),
+            (&q_kp1, None, "Q KP1 only"),
+            (&q_shared, None, "Q Shared"),
+            (&q_m2, Some(m2.as_str()), "Q M2"),
+        ] {
+            conn.execute(
+                "INSERT INTO question (id, course_id, material_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'ai', 'short_answer', 'basic', ?4, '[]', 'Ans', ?5, ?5)",
+                params![qid, &c1.id, mid_opt, stem, now],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO question_kp (question_id, kp_id) VALUES (?1, ?2)", params![&q_m1, &kp1]).unwrap();
+        conn.execute("INSERT INTO question_kp (question_id, kp_id) VALUES (?1, ?2)", params![&q_kp1, &kp1]).unwrap();
+        conn.execute("INSERT INTO question_kp (question_id, kp_id) VALUES (?1, ?2)", params![&q_shared, &kp1]).unwrap();
+        conn.execute("INSERT INTO question_kp (question_id, kp_id) VALUES (?1, ?2)", params![&q_shared, &kp2]).unwrap();
+        conn.execute("INSERT INTO question_kp (question_id, kp_id) VALUES (?1, ?2)", params![&q_m2, &kp2]).unwrap();
+
+        // Mistakes + variant
+        let ms_m1 = Uuid::now_v7().to_string();
+        let ms_shared = Uuid::now_v7().to_string();
+        let q_var1 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', 'knowledge_gap', 'Q M1', ?5, ?5)",
+            params![&ms_m1, &c1.id, &q_m1, &kp1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', 'knowledge_gap', 'Q Shared', ?5, ?5)",
+            params![&ms_shared, &c1.id, &q_shared, &kp1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 'variant', 'short_answer', 'basic', 'Variant for M1', '[]', 'Ans', ?3, ?3)",
+            params![&q_var1, &c1.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake_variant (mistake_id, question_id, created_at) VALUES (?1, ?2, ?3)",
+            params![&ms_m1, &q_var1, now],
+        )
+        .unwrap();
+
+        // Task-scoped no-KP flashcard for M1 + KP-linked flashcards + review cards
+        let task_m1 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO task (id, kind, skill_id, scope_kind, scope_id, title, status, created_at, updated_at)
+             VALUES (?1, 'skill', 'ks.review.flashcards', 'material', ?2, 'FC task', 'completed', ?3, ?3)",
+            params![&task_m1, &m1, now],
+        )
+        .unwrap();
+        let fc_m1 = Uuid::now_v7().to_string();
+        let fc_m1_task = Uuid::now_v7().to_string();
+        let fc_m2 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'F1', 'B1', '[]', ?4, ?4)",
+            params![&fc_m1, &c1.id, &kp1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at)
+             VALUES (?1, ?2, NULL, 'F1t', 'B1t', '[]', ?3, ?4, ?4)",
+            params![&fc_m1_task, &c1.id, &task_m1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'F2', 'B2', '[]', ?4, ?4)",
+            params![&fc_m2, &c1.id, &kp2, now],
+        )
+        .unwrap();
+
+        let rc_m1 = Uuid::now_v7().to_string();
+        let rc_m1_task = Uuid::now_v7().to_string();
+        let rc_m2 = Uuid::now_v7().to_string();
+        for (rc_id, fc_id, kp_opt, front) in [
+            (&rc_m1, &fc_m1, Some(kp1.as_str()), "F1"),
+            (&rc_m1_task, &fc_m1_task, None, "F1t"),
+            (&rc_m2, &fc_m2, Some(kp2.as_str()), "F2"),
+        ] {
+            conn.execute(
+                "INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, due_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'Back', 'new', ?6, ?6, ?6)",
+                params![rc_id, &c1.id, fc_id, kp_opt, front, now],
+            )
+            .unwrap();
+        }
+
+        // Plan daily tasks for M1 and M2
+        let plan_both = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Both Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(c1.id.clone()),
+                material_ids: vec![m1.clone(), m2.clone()],
+            },
+        )
+        .unwrap();
+        let pdt1 = Uuid::now_v7().to_string();
+        let pdt2 = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO plan_daily_task (id, plan_id, course_id, kp_id, stage, title, scheduled_date, ord, completed, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'learn', 'Task 1', '2026-12-04', 0, 0, ?5, ?5)",
+            params![&pdt1, &plan_both.id, &c1.id, &kp1, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO plan_daily_task (id, plan_id, course_id, kp_id, stage, title, scheduled_date, ord, completed, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'learn', 'Task 2', '2026-12-04', 1, 0, ?5, ?5)",
+            params![&pdt2, &plan_both.id, &c1.id, &kp2, now],
+        )
+        .unwrap();
+
+        // Same-course move is a safe no-op
+        let noop = material_move_to_course(&mut conn, &m1, &c1.id).unwrap();
+        assert_eq!(noop.course_id, c1.id);
+
+        // Move M1 from C1 -> C2
+        let moved = material_move_to_course(&mut conn, &m1, &c2.id).unwrap();
+        assert_eq!(moved.course_id, c2.id);
+
+        // Verify C2 has M1's exclusive entities, while C1 retains M2 + shared entities
+        assert_eq!(crate::tasks::knowledge_points_list(&conn, Some(&c2.id), None).unwrap().len(), 1);
+        assert_eq!(crate::tasks::knowledge_points_list(&conn, Some(&c1.id), None).unwrap().len(), 1);
+
+        assert_eq!(crate::tasks::artifacts_list(&conn, Some(&c2.id), None, None, None).unwrap().len(), 2);
+        assert_eq!(crate::tasks::artifacts_list(&conn, Some(&c1.id), None, None, None).unwrap().len(), 1);
+
+        let c2_qs = crate::learning::questions_list_filtered(
+            &conn,
+            &crate::learning::QuestionListFilter {
+                course_id: Some(c2.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c2_qs.len(), 3); // q_m1, q_kp1, q_var1
+        let c1_qs = crate::learning::questions_list_filtered(
+            &conn,
+            &crate::learning::QuestionListFilter {
+                course_id: Some(c1.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c1_qs.len(), 2); // q_shared, q_m2
+
+        let c2_ms = crate::learning::mistakes_list(
+            &conn,
+            &crate::learning::MistakeListFilter {
+                course_id: Some(c2.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c2_ms.len(), 1);
+        assert_eq!(c2_ms[0].id, ms_m1);
+        let c1_ms = crate::learning::mistakes_list(
+            &conn,
+            &crate::learning::MistakeListFilter {
+                course_id: Some(c1.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c1_ms.len(), 1);
+        assert_eq!(c1_ms[0].id, ms_shared);
+
+        assert_eq!(crate::learning::flashcards_list(&conn, Some(&c2.id), None).unwrap().len(), 2);
+        assert_eq!(crate::learning::flashcards_list(&conn, Some(&c1.id), None).unwrap().len(), 1);
+        assert_eq!(crate::learning::review_due_cards(&conn, Some(&c2.id), None, None, Some(true)).unwrap().len(), 2);
+        assert_eq!(crate::learning::review_due_cards(&conn, Some(&c1.id), None, None, Some(true)).unwrap().len(), 1);
+
+        // Now delete C1 and verify M1's entities in C2 survive 100%
+        course_delete(&mut conn, &c1.id).unwrap();
+
+        assert_eq!(crate::tasks::knowledge_points_list(&conn, None, Some(&m1)).unwrap().len(), 1);
+        assert_eq!(crate::tasks::artifacts_list(&conn, Some(&c2.id), None, None, None).unwrap().len(), 2);
+        assert!(crate::tasks::artifact_get(&conn, &art_m1).is_ok());
+        assert!(crate::tasks::artifact_get(&conn, &art_m1_sec).is_ok());
+        assert_eq!(
+            crate::learning::questions_list_filtered(
+                &conn,
+                &crate::learning::QuestionListFilter {
+                    course_id: Some(c2.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .len(),
+            3
+        );
+        assert!(crate::learning::question_get(&conn, &q_m1).is_ok());
+        assert!(crate::learning::question_get(&conn, &q_kp1).is_ok());
+        assert!(crate::learning::question_get(&conn, &q_var1).is_ok());
+        assert_eq!(
+            crate::learning::mistakes_list(
+                &conn,
+                &crate::learning::MistakeListFilter {
+                    course_id: Some(c2.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(crate::learning::mistake_get(&conn, &ms_m1).is_ok());
+        assert_eq!(crate::learning::flashcards_list(&conn, Some(&c2.id), None).unwrap().len(), 2);
+        assert_eq!(crate::learning::review_due_cards(&conn, Some(&c2.id), None, None, Some(true)).unwrap().len(), 2);
+        assert_eq!(crate::learning::knowledge_graph_get(&conn, &c2.id).unwrap().nodes.len(), 1);
+        assert_eq!(
+            crate::learning::preview_prereq_check(&conn, Some(&c2.id), Some(&m1), None, None)
+                .unwrap()
+                .target_kp_count,
+            1
+        );
+        // Only pdt1 survives on plan_both (pdt2 was in C1 and linked to M2)
+        let surviving_tasks = crate::learning::plan_daily_tasks_list(&conn, &plan_both.id).unwrap();
+        assert_eq!(surviving_tasks.len(), 1);
+        assert_eq!(surviving_tasks[0].id, pdt1);
+        assert_eq!(surviving_tasks[0].course_id.as_deref(), Some(c2.id.as_str()));
+    }
+
+    #[test]
+    fn move_material_with_empty_kps_and_sections_succeeds() {
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+        let c1 = course_create(&conn, "C1", None).unwrap();
+        let c2 = course_create(&conn, "C2", None).unwrap();
+        let m_empty = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'txt', 'Empty.txt', '/tmp/e.txt', 'sha-e', 1, 'ready', ?3, ?3)",
+            params![&m_empty, &c1.id, now],
+        )
+        .unwrap();
+
+        let moved = material_move_to_course(&mut conn, &m_empty, &c2.id).unwrap();
+        assert_eq!(moved.course_id, c2.id);
     }
 }

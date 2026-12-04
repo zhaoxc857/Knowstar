@@ -362,4 +362,98 @@ describe("CoursesPage & CourseDetailPage", () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
     );
   });
+
+  it("invalidates all dependent learning caches when moving a material between courses", async () => {
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    let c1Materials = [
+      {
+        id: "m_move",
+        courseId: "c1",
+        kind: "pdf",
+        title: "MovedDoc.pdf",
+        filePath: "/docs/moved.pdf",
+        sha256: "mv1",
+        pageCount: 5,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c1",
+            title: "Course 1",
+            description: null,
+            isImplicit: false,
+            materialCount: c1Materials.length,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+          {
+            id: "c2",
+            title: "Course 2",
+            description: null,
+            isImplicit: false,
+            materialCount: 0,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "material_list") return [...c1Materials];
+      if (cmd === "material_move_to_course") {
+        const { materialId, targetCourseId } = args as {
+          materialId: string;
+          targetCourseId: string;
+        };
+        c1Materials = c1Materials.filter((m) => m.id !== materialId);
+        return { id: materialId, courseId: targetCourseId };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<CourseDetailPage />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+    await screen.findByText("MovedDoc.pdf");
+
+    invalidateSpy.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "移入课程" }));
+
+    const expectedKeys = [
+      "materials",
+      "material",
+      "courses",
+      "knowledgePoints",
+      "artifacts",
+      "artifact",
+      "questions",
+      "question",
+      "attempts",
+      "mistakes",
+      "reviewDueCards",
+      "flashcards",
+      "knowledgeGraph",
+      "prereqCheck",
+      "plans",
+      "planSchedule",
+      "planDailyTasks",
+      "todayTasks",
+      "tutorSessions",
+      "tutorSession",
+    ];
+    await waitFor(() => {
+      for (const key of expectedKeys) {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [key] });
+      }
+    });
+  });
 });
