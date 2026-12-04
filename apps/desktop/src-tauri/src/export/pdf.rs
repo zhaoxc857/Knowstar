@@ -531,4 +531,146 @@ mod tests {
         let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
         assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
     }
+
+    #[tokio::test]
+    async fn export_pdf_supports_animated_webp_and_degrades_unsafe_svg_ref_images_and_corrupt_bitstreams() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Valid animated WebP (VP8X + ANIM + ANMF) must compile cleanly without asset_skipped
+        let anim_webp_bytes = STANDARD
+            .decode("UklGRsoAAABXRUJQVlA4WAoAAAACAAAAAwAAAwAAQU5JTQYAAAAAAAAAAABBTk1GSgAAAAAAAAAAAAMAAAMAAGQAAAJWUDggMgAAADABAJ0BKgQABAABQCYloAADcAD+8ut///mwP/bz/wR6Af//0uD//pcH//S4P/SkAAAAQU5NRkwAAAAAAAAAAAADAAADAABkAAAAVlA4IDQAAAA0AQCdASoEAAQAAAAmJaAAA3AA/ukiH//3nz//ufP/+58/6M///yn7//I4//8jj/5QIAAA")
+            .unwrap();
+        let anim_webp_path = data_dir.join("anim.webp");
+        std::fs::write(&anim_webp_path, &anim_webp_bytes).unwrap();
+
+        let anim_pdf = dir.path().join("anim_webp.pdf");
+        let anim_md = format!("# Animated WebP\n\n![Anim]({})\n", anim_webp_path.display());
+        let anim_res = export_pdf(
+            "Animated WebP",
+            &anim_md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &anim_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must compile valid animated WebP");
+        assert!(
+            !anim_res.warnings.contains(&"asset_skipped".to_string()),
+            "valid animated WebP must not be skipped: {:?}",
+            anim_res.warnings
+        );
+        let anim_out_bytes = std::fs::read(&anim_pdf).unwrap();
+        assert!(anim_out_bytes.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&anim_out_bytes[anim_out_bytes.len().saturating_sub(64)..]).contains("%%EOF"));
+
+        // 2. Unsafe SVGs, reference-style bypasses, HTML missing asset, and header-valid corrupt JPEG/GIF/WebP
+        let svg_http = data_dir.join("http_ref.svg");
+        let svg_xlink = data_dir.join("xlink_ref.svg");
+        let svg_fe = data_dir.join("fe_ref.svg");
+        let svg_style = data_dir.join("style_url.svg");
+        std::fs::write(&svg_http, br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://127.0.0.1/x.png"/></svg>"#).unwrap();
+        std::fs::write(&svg_xlink, br#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="missing.png"/></svg>"#).unwrap();
+        std::fs::write(&svg_fe, br#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="f"><feImage href="missing.png"/></filter></svg>"#).unwrap();
+        std::fs::write(&svg_style, br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url(http://x/y)}</style><rect width="10" height="10"/></svg>"#).unwrap();
+
+        let corrupt_jpg = data_dir.join("corrupt.jpg");
+        let corrupt_gif = data_dir.join("corrupt.gif");
+        let corrupt_webp = data_dir.join("corrupt.webp");
+        std::fs::write(
+            &corrupt_jpg,
+            [
+                0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 2, 0, 2, 1, 1, 0x11, 0,
+                0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0, 0x12, 0x34, 0x56, 0x78,
+                0xFF, 0xD9,
+            ],
+        )
+        .unwrap();
+        std::fs::write(
+            &corrupt_gif,
+            [
+                b'G', b'I', b'F', b'8', b'9', b'a', 2, 0, 2, 0, 0x00, 0, 0,
+                0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x02, 0xFF, 0xFF, 0x00, 0x3B,
+            ],
+        )
+        .unwrap();
+        let mut corrupt_webp_bytes = Vec::new();
+        corrupt_webp_bytes.extend_from_slice(b"RIFF");
+        corrupt_webp_bytes.extend_from_slice(&20u32.to_le_bytes());
+        corrupt_webp_bytes.extend_from_slice(b"WEBP");
+        corrupt_webp_bytes.extend_from_slice(b"VP8L");
+        corrupt_webp_bytes.extend_from_slice(&8u32.to_le_bytes());
+        corrupt_webp_bytes.extend_from_slice(&[0x2F, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
+        std::fs::write(&corrupt_webp, &corrupt_webp_bytes).unwrap();
+
+        let evil_ref_svg_b64 = STANDARD.encode(
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://127.0.0.1:9/x.png"/></svg>"#,
+        );
+
+        let hardened_md = format!(
+            concat!(
+                "# Hardened Export Regression\n\n",
+                "SVG HTTP: ![SvgHttp]({})\n\n",
+                "SVG XLink: ![SvgXlink]({})\n\n",
+                "SVG FeImage: ![SvgFe]({})\n\n",
+                "SVG Style: ![SvgStyle]({})\n\n",
+                "Corrupt JPG: ![BadJpg]({})\n\n",
+                "Corrupt GIF: ![BadGif]({})\n\n",
+                "Corrupt WebP: ![BadWebp]({})\n\n",
+                "Ref Missing Asset: ![RefMiss][r]\n\n",
+                "Ref Malicious SVG: ![RefSvg][s]\n\n",
+                "HTML Missing Asset: <img src=\"assets/nonexistent.png\" alt=\"HtmlMiss\"/>\n\n",
+                "[r]: assets/nonexistent.png\n",
+                "[s]: data:image/svg+xml;base64,{}\n",
+            ),
+            svg_http.display(),
+            svg_xlink.display(),
+            svg_fe.display(),
+            svg_style.display(),
+            corrupt_jpg.display(),
+            corrupt_gif.display(),
+            corrupt_webp.display(),
+            evil_ref_svg_b64,
+        );
+
+        let hardened_pdf = dir.path().join("hardened.pdf");
+        let res = export_pdf(
+            "Hardened Export",
+            &hardened_md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &hardened_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must degrade unsafe SVGs, ref-style bypasses, and corrupt bitstreams cleanly");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
+        let bytes = std::fs::read(&hardened_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
+    }
 }

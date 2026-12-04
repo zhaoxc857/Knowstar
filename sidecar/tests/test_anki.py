@@ -264,3 +264,50 @@ def test_render_card_html_preserves_fenced_and_inline_code_while_stripping_prose
     assert "Prose explanation [p.2]." in rendered
     assert "Sources: [[cite:ck_6]]" not in rendered
 
+
+def test_render_card_html_preserves_4space_indented_code_blocks_and_fences() -> None:
+    from ks_sidecar.anki import _render_card_html, _strip_raw_cite_tokens
+
+    indented_code = (
+        "Text [[cite:ck_0|p.1]] .\n\n"
+        "    def f(x) :\n"
+        "        return '[[cite:ck_1|p.2]]'\n\n"
+        "        # after blank line\n\n"
+        "Closing prose [[cite:ck_2|p.3]] and a : b\n"
+    )
+    cleaned_indented = _strip_raw_cite_tokens(indented_code)
+    assert "Text [p.1]." in cleaned_indented
+    assert "    def f(x) :\n        return '[[cite:ck_1|p.2]]'" in cleaned_indented
+    assert "        # after blank line" in cleaned_indented
+    assert "Closing prose [p.3] and a: b" in cleaned_indented
+
+    rendered_indented = _render_card_html(indented_code)
+    assert "<pre><code>def f(x) :" in rendered_indented
+    assert "[[cite:ck_1|p.2]]" in rendered_indented
+    assert "Closing prose [p.3] and a: b" in rendered_indented
+
+    # A 4-space indented ``` is an indented code block per CommonMark, NOT a fence,
+    # so subsequent unindented prose must still have [[cite:...]] stripped.
+    four_space_backticks = (
+        "    ```\n"
+        "    def f(): pass\n\n"
+        "Later prose [[cite:ck_1|p.2]] and foo : bar\n"
+    )
+    rendered_4sp = _render_card_html(four_space_backticks)
+    assert "<pre><code>```\ndef f(): pass" in rendered_4sp
+    assert "Later prose [p.2] and foo: bar" in rendered_4sp
+    assert "[[cite:ck_1|p.2]]" not in rendered_4sp
+
+    # A 3-space indented fence IS a valid CommonMark fenced code block.
+    three_space_fence = (
+        "   ```python\n"
+        "   x = '[[cite:ck_9|p.4]]'\n"
+        "   ```\n\n"
+        "After fence [[cite:ck_10|p.5]]\n"
+    )
+    rendered_3sp = _render_card_html(three_space_fence)
+    assert "[[cite:ck_9|p.4]]" in rendered_3sp
+    assert "After fence [p.5]" in rendered_3sp
+    assert "[[cite:ck_10|p.5]]" not in rendered_3sp
+
+

@@ -98,58 +98,132 @@ def _find_closing_backtick_run(text: str, start: int, tick_count: int) -> int | 
     return None
 
 
+def _leading_indent_cols(line: str) -> tuple[int, str]:
+    cols = 0
+    for idx, ch in enumerate(line):
+        if ch == " ":
+            cols += 1
+        elif ch == "\t":
+            cols += 4 - (cols % 4)
+        else:
+            return cols, line[idx:]
+    return cols, ""
+
+
+def _is_atx_heading_or_thematic_break(cols: int, rest: str) -> bool:
+    if cols > 3:
+        return False
+    stripped = rest.rstrip("\r\n")
+    if not stripped:
+        return False
+    if stripped.startswith("#"):
+        hashes = 0
+        while hashes < len(stripped) and stripped[hashes] == "#":
+            hashes += 1
+        if 1 <= hashes <= 6 and (hashes == len(stripped) or stripped[hashes] in (" ", "\t")):
+            return True
+    non_ws = stripped.replace(" ", "").replace("\t", "")
+    if len(non_ws) >= 3 and len(set(non_ws)) == 1 and non_ws[0] in ("-", "_", "*"):
+        return True
+    return False
+
+
 def _strip_raw_cite_tokens(raw: str) -> str:
     lines = raw.splitlines(keepends=True)
     segments: list[tuple[bool, str]] = []
     prose_buf: list[str] = []
     fence_buf: list[str] = []
+    indented_buf: list[str] = []
+    indented_blank_buf: list[str] = []
     in_fence: tuple[str, int] | None = None
+    in_indented = False
+    can_start_indented = True
 
     for line in lines:
-        stripped = line.lstrip(" ")
+        cols, after_ws = _leading_indent_cols(line)
+        is_blank = after_ws.strip("\r\n") == ""
+
         if in_fence is not None:
             fence_buf.append(line)
             fc, flen = in_fence
-            content = line.rstrip("\r\n").lstrip(" ")
-            run = 0
-            while run < len(content) and content[run] == fc:
-                run += 1
-            if run >= flen and content[run:].strip() == "":
-                segments.append((True, "".join(fence_buf)))
-                fence_buf.clear()
-                in_fence = None
+            if cols <= 3:
+                content = after_ws.rstrip("\r\n")
+                run = 0
+                while run < len(content) and content[run] == fc:
+                    run += 1
+                if run >= flen and content[run:].strip(" \t") == "":
+                    segments.append((True, "".join(fence_buf)))
+                    fence_buf.clear()
+                    in_fence = None
+                    can_start_indented = True
             continue
 
-        first = stripped[:1]
-        if first in ("`", "~"):
-            content = stripped.rstrip("\r\n")
-            run = 0
-            while run < len(content) and content[run] == first:
-                run += 1
-            info = content[run:]
-            if run >= 3 and (first == "~" or "`" not in info):
-                if prose_buf:
-                    segments.append((False, "".join(prose_buf)))
-                    prose_buf.clear()
-                in_fence = (first, run)
-                fence_buf.append(line)
+        if in_indented:
+            if is_blank:
+                indented_blank_buf.append(line)
                 continue
+            if cols >= 4:
+                if indented_blank_buf:
+                    indented_buf.extend(indented_blank_buf)
+                    indented_blank_buf.clear()
+                indented_buf.append(line)
+                continue
+            segments.append((True, "".join(indented_buf)))
+            indented_buf.clear()
+            in_indented = False
+            if indented_blank_buf:
+                prose_buf.extend(indented_blank_buf)
+                indented_blank_buf.clear()
+                can_start_indented = True
+
+        if not is_blank and cols >= 4 and can_start_indented:
+            if prose_buf:
+                segments.append((False, "".join(prose_buf)))
+                prose_buf.clear()
+            in_indented = True
+            indented_buf.append(line)
+            continue
+
+        if cols <= 3 and not is_blank:
+            first = after_ws[:1]
+            if first in ("`", "~"):
+                content = after_ws.rstrip("\r\n")
+                run = 0
+                while run < len(content) and content[run] == first:
+                    run += 1
+                info = content[run:]
+                if run >= 3 and (first == "~" or "`" not in info):
+                    if prose_buf:
+                        segments.append((False, "".join(prose_buf)))
+                        prose_buf.clear()
+                    in_fence = (first, run)
+                    fence_buf.append(line)
+                    can_start_indented = False
+                    continue
 
         prose_buf.append(line)
+        if is_blank or _is_atx_heading_or_thematic_break(cols, after_ws):
+            can_start_indented = True
+        else:
+            can_start_indented = False
 
     if fence_buf:
         segments.append((True, "".join(fence_buf)))
+    if indented_buf:
+        segments.append((True, "".join(indented_buf)))
+    if indented_blank_buf:
+        prose_buf.extend(indented_blank_buf)
     if prose_buf:
         segments.append((False, "".join(prose_buf)))
 
     rendered_parts: list[str] = []
-    for is_fence, seg in segments:
-        if is_fence:
+    for is_code, seg in segments:
+        if is_code:
             rendered_parts.append(seg)
         else:
             rendered_parts.append(_clean_prose_or_multiline_inline(seg))
 
-    return "".join(rendered_parts).strip()
+    return "".join(rendered_parts).lstrip("\r\n").rstrip()
 
 
 def _clean_prose_or_multiline_inline(segment: str) -> str:

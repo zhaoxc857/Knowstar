@@ -292,7 +292,11 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
         return Err("invalid JPEG SOI".to_string());
     }
     let mut i = 2usize;
-    let mut saw_sof = false;
+    let mut sof: Option<JpegSof> = None;
+    let mut has_dqt = false;
+    let mut dc_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
+    let mut ac_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
+    let mut restart_interval: u16 = 0;
     let mut saw_sos = false;
 
     while i < bytes.len() {
@@ -309,7 +313,7 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
         i += 1;
 
         if marker == 0xD9 {
-            return if saw_sof && saw_sos {
+            return if sof.is_some() && saw_sos {
                 Ok(())
             } else {
                 Err("JPEG ended before SOF/SOS".to_string())
@@ -327,49 +331,524 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
         }
         let payload = &bytes[i + 2..i + seg_len];
 
-        if matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        ) {
-            if payload.len() < 6 {
-                return Err("truncated JPEG SOF segment".to_string());
+        match marker {
+            0xDB => {
+                parse_jpeg_dqt(payload)?;
+                has_dqt = true;
             }
-            let precision = payload[0];
-            let height = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
-            let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
-            let components = usize::from(payload[5]);
-            if !matches!(precision, 8 | 12 | 16)
-                || !matches!(components, 1 | 3 | 4)
-                || payload.len() != 6 + components * 3
-            {
-                return Err("invalid JPEG SOF parameters".to_string());
+            0xC4 => {
+                parse_jpeg_dht(payload, &mut dc_tables, &mut ac_tables)?;
             }
-            check_dimensions(width, height)?;
-            saw_sof = true;
+            0xDD => {
+                if payload.len() != 2 {
+                    return Err("invalid JPEG DRI length".to_string());
+                }
+                restart_interval = u16::from_be_bytes([payload[0], payload[1]]);
+            }
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                sof = Some(parse_jpeg_sof(marker, payload)?);
+            }
+            0xDA => {
+                let sof_info = sof
+                    .as_ref()
+                    .ok_or_else(|| "JPEG SOS before SOF".to_string())?;
+                let scan_components = parse_jpeg_sos(payload, sof_info)?;
+                let ecs_start = i + seg_len;
+                let ecs_end = validate_jpeg_scan(
+                    bytes,
+                    ecs_start,
+                    sof_info,
+                    &scan_components,
+                    has_dqt,
+                    &dc_tables,
+                    &ac_tables,
+                    restart_interval,
+                )?;
+                saw_sos = true;
+                i = ecs_end;
+                continue;
+            }
+            _ => {}
         }
 
         i += seg_len;
+    }
 
-        if marker == 0xDA {
-            saw_sos = true;
-            // Scan entropy-coded stream until next marker (not 0x00 or RST0..RST7).
-            while i < bytes.len() {
-                if bytes[i] == 0xFF {
-                    if i + 1 >= bytes.len() {
-                        return Err("truncated JPEG entropy stream".to_string());
-                    }
-                    let next = bytes[i + 1];
-                    if next == 0x00 || (0xD0..=0xD7).contains(&next) {
-                        i += 2;
-                        continue;
-                    }
-                    break;
-                }
-                i += 1;
+    Err("JPEG missing EOI marker".to_string())
+}
+
+#[derive(Clone)]
+struct JpegComponentSpec {
+    id: u8,
+    h_samp: u8,
+    v_samp: u8,
+}
+
+struct JpegSof {
+    marker: u8,
+    precision: u8,
+    width: u32,
+    height: u32,
+    max_h: u8,
+    max_v: u8,
+    components: Vec<JpegComponentSpec>,
+}
+
+struct JpegSosComp {
+    comp_idx: usize,
+    dc_id: usize,
+    ac_id: usize,
+}
+
+struct JpegSosHeader {
+    comps: Vec<JpegSosComp>,
+    ss: u8,
+    se: u8,
+    ah: u8,
+    al: u8,
+}
+
+#[derive(Clone)]
+struct JpegHuffTable {
+    mincode: [i32; 17],
+    maxcode: [i32; 17],
+    valptr: [usize; 17],
+    huffval: Vec<u8>,
+}
+
+impl JpegHuffTable {
+    fn from_bits_and_vals(bits: &[u8; 16], huffval: Vec<u8>) -> Result<Self, String> {
+        let mut space: i32 = 1;
+        for &count in bits {
+            space = space
+                .checked_mul(2)
+                .ok_or_else(|| "JPEG Huffman overflow".to_string())?;
+            space -= i32::from(count);
+            if space < 0 {
+                return Err("JPEG Huffman table violates Kraft inequality".to_string());
+            }
+        }
+        let mut mincode = [0i32; 17];
+        let mut maxcode = [-1i32; 17];
+        let mut valptr = [0usize; 17];
+        let mut code: i32 = 0;
+        let mut idx = 0usize;
+        for len in 1..=16 {
+            let count = usize::from(bits[len - 1]);
+            if count > 0 {
+                valptr[len] = idx;
+                mincode[len] = code;
+                idx += count;
+                code += count as i32;
+                maxcode[len] = code - 1;
+            } else {
+                maxcode[len] = -1;
+            }
+            code <<= 1;
+        }
+        Ok(Self {
+            mincode,
+            maxcode,
+            valptr,
+            huffval,
+        })
+    }
+
+    fn decode(&self, reader: &mut JpegBitReader<'_>) -> Result<u8, String> {
+        let mut code: i32 = 0;
+        for len in 1..=16 {
+            let bit = reader.read_bit()?;
+            code = (code << 1) | i32::from(bit);
+            if self.maxcode[len] >= 0 && code <= self.maxcode[len] {
+                let offset = self.valptr[len] + (code - self.mincode[len]) as usize;
+                return self
+                    .huffval
+                    .get(offset)
+                    .copied()
+                    .ok_or_else(|| "JPEG Huffman symbol index out of range".to_string());
+            }
+        }
+        Err("invalid JPEG Huffman code".to_string())
+    }
+}
+
+struct JpegBitReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bits_left: u8,
+}
+
+impl<'a> JpegBitReader<'a> {
+    fn new(bytes: &'a [u8], start: usize) -> Self {
+        Self {
+            bytes,
+            pos: start,
+            bit_buf: 0,
+            bits_left: 0,
+        }
+    }
+
+    fn fill_byte(&mut self) -> Result<(), String> {
+        if self.pos >= self.bytes.len() {
+            return Err("truncated JPEG entropy stream".to_string());
+        }
+        let b = self.bytes[self.pos];
+        if b == 0xFF {
+            if self.pos + 1 >= self.bytes.len() {
+                return Err("truncated JPEG marker in entropy stream".to_string());
+            }
+            let next = self.bytes[self.pos + 1];
+            if next == 0x00 {
+                self.pos += 2;
+            } else {
+                return Err("unexpected marker in JPEG entropy stream".to_string());
+            }
+        } else {
+            self.pos += 1;
+        }
+        self.bit_buf = (self.bit_buf << 8) | u32::from(b);
+        self.bits_left += 8;
+        Ok(())
+    }
+
+    fn read_bit(&mut self) -> Result<u8, String> {
+        if self.bits_left == 0 {
+            self.fill_byte()?;
+        }
+        self.bits_left -= 1;
+        Ok(((self.bit_buf >> self.bits_left) & 1) as u8)
+    }
+
+    fn skip_bits(&mut self, mut n: u8) -> Result<(), String> {
+        while n > 0 {
+            if self.bits_left == 0 {
+                self.fill_byte()?;
+            }
+            let take = n.min(self.bits_left);
+            self.bits_left -= take;
+            n -= take;
+        }
+        Ok(())
+    }
+
+    fn reset_at_restart(&mut self, expected_rst: u8) -> Result<(), String> {
+        self.bits_left = 0;
+        self.bit_buf = 0;
+        // Skip optional 0xFF padding before restart marker
+        while self.pos < self.bytes.len()
+            && self.bytes[self.pos] == 0xFF
+            && self.bytes.get(self.pos + 1) == Some(&0xFF)
+        {
+            self.pos += 1;
+        }
+        if self.pos + 1 >= self.bytes.len() || self.bytes[self.pos] != 0xFF {
+            return Err("missing JPEG restart marker".to_string());
+        }
+        let marker = self.bytes[self.pos + 1];
+        if marker != expected_rst {
+            return Err("unexpected JPEG restart marker sequence".to_string());
+        }
+        self.pos += 2;
+        Ok(())
+    }
+}
+
+fn parse_jpeg_dqt(payload: &[u8]) -> Result<(), String> {
+    let mut off = 0usize;
+    if payload.is_empty() {
+        return Err("empty JPEG DQT segment".to_string());
+    }
+    while off < payload.len() {
+        let info = payload[off];
+        off += 1;
+        let pq = info >> 4;
+        let tq = info & 0x0F;
+        if pq > 1 || tq > 3 {
+            return Err("invalid JPEG DQT precision or table id".to_string());
+        }
+        let table_bytes = if pq == 0 { 64 } else { 128 };
+        if off + table_bytes > payload.len() {
+            return Err("truncated JPEG DQT table".to_string());
+        }
+        off += table_bytes;
+    }
+    Ok(())
+}
+
+fn parse_jpeg_dht(
+    payload: &[u8],
+    dc_tables: &mut [Option<JpegHuffTable>; 4],
+    ac_tables: &mut [Option<JpegHuffTable>; 4],
+) -> Result<(), String> {
+    let mut off = 0usize;
+    if payload.is_empty() {
+        return Err("empty JPEG DHT segment".to_string());
+    }
+    while off < payload.len() {
+        if off + 17 > payload.len() {
+            return Err("truncated JPEG DHT header".to_string());
+        }
+        let tc_th = payload[off];
+        off += 1;
+        let tc = tc_th >> 4;
+        let th = usize::from(tc_th & 0x0F);
+        if tc > 1 || th > 3 {
+            return Err("invalid JPEG DHT class or id".to_string());
+        }
+        let mut bits = [0u8; 16];
+        bits.copy_from_slice(&payload[off..off + 16]);
+        off += 16;
+        let total_syms: usize = bits.iter().map(|&b| usize::from(b)).sum();
+        if total_syms > 256 || off + total_syms > payload.len() {
+            return Err("invalid or truncated JPEG DHT symbol table".to_string());
+        }
+        let huffval = payload[off..off + total_syms].to_vec();
+        off += total_syms;
+        let table = JpegHuffTable::from_bits_and_vals(&bits, huffval)?;
+        if tc == 0 {
+            dc_tables[th] = Some(table);
+        } else {
+            ac_tables[th] = Some(table);
+        }
+    }
+    Ok(())
+}
+
+fn parse_jpeg_sof(marker: u8, payload: &[u8]) -> Result<JpegSof, String> {
+    if payload.len() < 6 {
+        return Err("truncated JPEG SOF segment".to_string());
+    }
+    let precision = payload[0];
+    let height = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
+    let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
+    let comp_count = usize::from(payload[5]);
+    if !matches!(precision, 8 | 12 | 16)
+        || !matches!(comp_count, 1 | 3 | 4)
+        || payload.len() != 6 + comp_count * 3
+    {
+        return Err("invalid JPEG SOF parameters".to_string());
+    }
+    check_dimensions(width, height)?;
+    let mut components = Vec::with_capacity(comp_count);
+    let mut max_h = 1u8;
+    let mut max_v = 1u8;
+    for c in 0..comp_count {
+        let base = 6 + c * 3;
+        let id = payload[base];
+        let hv = payload[base + 1];
+        let tq = payload[base + 2];
+        let h_samp = hv >> 4;
+        let v_samp = hv & 0x0F;
+        if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) || tq > 3 {
+            return Err("invalid JPEG SOF component sampling or quantizer".to_string());
+        }
+        if components.iter().any(|prev: &JpegComponentSpec| prev.id == id) {
+            return Err("duplicate JPEG component id".to_string());
+        }
+        max_h = max_h.max(h_samp);
+        max_v = max_v.max(v_samp);
+        components.push(JpegComponentSpec { id, h_samp, v_samp });
+    }
+    Ok(JpegSof {
+        marker,
+        precision,
+        width,
+        height,
+        max_h,
+        max_v,
+        components,
+    })
+}
+
+fn parse_jpeg_sos(payload: &[u8], sof: &JpegSof) -> Result<JpegSosHeader, String> {
+    if payload.is_empty() {
+        return Err("empty JPEG SOS segment".to_string());
+    }
+    let ns = usize::from(payload[0]);
+    if !(1..=4).contains(&ns)
+        || ns > sof.components.len()
+        || payload.len() != 1 + ns * 2 + 3
+    {
+        return Err("invalid JPEG SOS component count or length".to_string());
+    }
+    let mut comps = Vec::with_capacity(ns);
+    for k in 0..ns {
+        let cs = payload[1 + k * 2];
+        let td_ta = payload[1 + k * 2 + 1];
+        let dc_id = usize::from(td_ta >> 4);
+        let ac_id = usize::from(td_ta & 0x0F);
+        if dc_id > 3 || ac_id > 3 {
+            return Err("invalid JPEG SOS Huffman table selector".to_string());
+        }
+        let comp_idx = sof
+            .components
+            .iter()
+            .position(|c| c.id == cs)
+            .ok_or_else(|| "JPEG SOS references unknown component".to_string())?;
+        comps.push(JpegSosComp {
+            comp_idx,
+            dc_id,
+            ac_id,
+        });
+    }
+    let tail = &payload[1 + ns * 2..];
+    let ss = tail[0];
+    let se = tail[1];
+    let ah = tail[2] >> 4;
+    let al = tail[2] & 0x0F;
+    if ss > se || se > 63 || ah > 13 || al > 13 {
+        return Err("invalid JPEG SOS spectral selection".to_string());
+    }
+    Ok(JpegSosHeader {
+        comps,
+        ss,
+        se,
+        ah,
+        al,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_jpeg_scan(
+    bytes: &[u8],
+    ecs_start: usize,
+    sof: &JpegSof,
+    sos: &JpegSosHeader,
+    has_dqt: bool,
+    dc_tables: &[Option<JpegHuffTable>; 4],
+    ac_tables: &[Option<JpegHuffTable>; 4],
+    restart_interval: u16,
+) -> Result<usize, String> {
+    let is_huffman_dct = matches!(sof.marker, 0xC0..=0xC2);
+    if is_huffman_dct {
+        if !has_dqt {
+            return Err("JPEG DCT scan missing DQT table".to_string());
+        }
+        for c in &sos.comps {
+            if sos.ss == 0 && sos.ah == 0 && dc_tables[c.dc_id].is_none() {
+                return Err("JPEG scan missing DC Huffman table".to_string());
+            }
+            if sos.se > 0 && sos.ah == 0 && ac_tables[c.ac_id].is_none() {
+                return Err("JPEG scan missing AC Huffman table".to_string());
             }
         }
     }
 
+    if matches!(sof.marker, 0xC0 | 0xC1) {
+        if sos.ss != 0 || sos.se != 63 || sos.ah != 0 || sos.al != 0 {
+            return Err("invalid sequential JPEG SOS spectral range".to_string());
+        }
+        let max_dc_cat = if sof.precision <= 8 { 11 } else { 15 };
+        let max_ac_size = if sof.precision <= 8 { 10 } else { 14 };
+        let total_mcus = if sos.comps.len() == 1 {
+            let spec = &sof.components[sos.comps[0].comp_idx];
+            let cw = (sof.width * u32::from(spec.h_samp)).div_ceil(u32::from(sof.max_h));
+            let ch = (sof.height * u32::from(spec.v_samp)).div_ceil(u32::from(sof.max_v));
+            (cw.div_ceil(8) as usize).saturating_mul(ch.div_ceil(8) as usize)
+        } else {
+            let mcu_w = 8 * u32::from(sof.max_h);
+            let mcu_h = 8 * u32::from(sof.max_v);
+            (sof.width.div_ceil(mcu_w) as usize).saturating_mul(sof.height.div_ceil(mcu_h) as usize)
+        };
+
+        let mut reader = JpegBitReader::new(bytes, ecs_start);
+        let rst_int = usize::from(restart_interval);
+        let mut rst_seq = 0u8;
+
+        for mcu_idx in 0..total_mcus {
+            if rst_int > 0 && mcu_idx > 0 && mcu_idx % rst_int == 0 {
+                reader.reset_at_restart(0xD0 + (rst_seq & 7))?;
+                rst_seq = rst_seq.wrapping_add(1);
+            }
+            for sc in &sos.comps {
+                let dc_tbl = dc_tables[sc.dc_id]
+                    .as_ref()
+                    .ok_or_else(|| "missing JPEG DC Huffman table".to_string())?;
+                let ac_tbl = ac_tables[sc.ac_id]
+                    .as_ref()
+                    .ok_or_else(|| "missing JPEG AC Huffman table".to_string())?;
+                let blocks = if sos.comps.len() == 1 {
+                    1usize
+                } else {
+                    let spec = &sof.components[sc.comp_idx];
+                    usize::from(spec.h_samp) * usize::from(spec.v_samp)
+                };
+                for _ in 0..blocks {
+                    let dc_cat = dc_tbl.decode(&mut reader)?;
+                    if dc_cat > max_dc_cat {
+                        return Err("invalid JPEG DC Huffman category".to_string());
+                    }
+                    reader.skip_bits(dc_cat)?;
+
+                    let mut k = 1usize;
+                    while k < 64 {
+                        let rs = ac_tbl.decode(&mut reader)?;
+                        if rs == 0x00 {
+                            break;
+                        }
+                        if rs == 0xF0 {
+                            k += 16;
+                            if k > 64 {
+                                return Err("JPEG AC ZRL exceeds 64 coefficients".to_string());
+                            }
+                            continue;
+                        }
+                        let run = usize::from(rs >> 4);
+                        let size = rs & 0x0F;
+                        if size == 0 || size > max_ac_size {
+                            return Err("invalid JPEG AC Huffman symbol".to_string());
+                        }
+                        k += run + 1;
+                        if k > 64 {
+                            return Err("JPEG AC coefficient overflow".to_string());
+                        }
+                        reader.skip_bits(size)?;
+                    }
+                }
+            }
+        }
+
+        let mut i = reader.pos;
+        while i < bytes.len() {
+            if bytes[i] == 0xFF {
+                if i + 1 >= bytes.len() {
+                    return Err("truncated JPEG entropy stream".to_string());
+                }
+                let next = bytes[i + 1];
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    i += 2;
+                    continue;
+                }
+                return Ok(i);
+            }
+            i += 1;
+        }
+        return Err("JPEG missing EOI after scan".to_string());
+    }
+
+    // Progressive / other SOF: scan byte-stuffed entropy stream to next marker
+    let mut i = ecs_start;
+    if i >= bytes.len() {
+        return Err("empty JPEG entropy stream".to_string());
+    }
+    while i < bytes.len() {
+        if bytes[i] == 0xFF {
+            if i + 1 >= bytes.len() {
+                return Err("truncated JPEG entropy stream".to_string());
+            }
+            let next = bytes[i + 1];
+            if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                i += 2;
+                continue;
+            }
+            if i == ecs_start {
+                return Err("empty JPEG scan payload".to_string());
+            }
+            return Ok(i);
+        }
+        i += 1;
+    }
     Err("JPEG missing EOI marker".to_string())
 }
 
@@ -431,7 +910,10 @@ fn validate_gif(bytes: &[u8]) -> Result<(), String> {
                     return Err("invalid GIF LZW code size".to_string());
                 }
                 i += 1;
-                i = skip_gif_subblocks(bytes, i)?;
+                let expected_pixels = (img_w as usize)
+                    .checked_mul(img_h as usize)
+                    .ok_or_else(|| "GIF pixel count overflow".to_string())?;
+                i = validate_gif_lzw_subblocks(bytes, i, min_code_size, expected_pixels)?;
                 saw_frame = true;
             }
             _ => return Err("invalid GIF block introducer".to_string()),
@@ -439,6 +921,139 @@ fn validate_gif(bytes: &[u8]) -> Result<(), String> {
     }
 
     Err("GIF missing trailer".to_string())
+}
+
+fn validate_gif_lzw_subblocks(
+    bytes: &[u8],
+    start: usize,
+    min_code_size: u8,
+    expected_pixels: usize,
+) -> Result<usize, String> {
+    let mut i = start;
+    let mut sub_len = 0usize;
+    let mut sub_pos = 0usize;
+
+    let mut bit_buf: u32 = 0;
+    let mut bit_count: u8 = 0;
+
+    let read_code = |width: u8,
+                     pos: &mut usize,
+                     sub_len: &mut usize,
+                     sub_pos: &mut usize,
+                     bit_buf: &mut u32,
+                     bit_count: &mut u8|
+     -> Result<Option<u16>, String> {
+        while *bit_count < width {
+            if *sub_pos >= *sub_len {
+                if *pos >= bytes.len() {
+                    return Err("truncated GIF sub-block".to_string());
+                }
+                let len = usize::from(bytes[*pos]);
+                *pos += 1;
+                if len == 0 {
+                    return Ok(None);
+                }
+                if *pos + len > bytes.len() {
+                    return Err("GIF sub-block extends past EOF".to_string());
+                }
+                *sub_len = len;
+                *sub_pos = 0;
+            }
+            let b = bytes[*pos + *sub_pos];
+            *sub_pos += 1;
+            if *sub_pos == *sub_len {
+                *pos += *sub_len;
+                *sub_len = 0;
+                *sub_pos = 0;
+            }
+            *bit_buf |= u32::from(b) << *bit_count;
+            *bit_count += 8;
+        }
+        let mask = (1u32 << width) - 1;
+        let code = (*bit_buf & mask) as u16;
+        *bit_buf >>= width;
+        *bit_count -= width;
+        Ok(Some(code))
+    };
+
+    let clear_code = 1u16 << min_code_size;
+    let eoi_code = clear_code + 1;
+    let mut code_size = min_code_size + 1;
+    let mut next_code = eoi_code + 1;
+    let mut old_code: Option<u16> = None;
+    let mut code_len = [1usize; 4096];
+    let mut decoded_pixels = 0usize;
+    let mut saw_eoi = false;
+
+    while let Some(code) = read_code(
+        code_size,
+        &mut i,
+        &mut sub_len,
+        &mut sub_pos,
+        &mut bit_buf,
+        &mut bit_count,
+    )? {
+        if code == clear_code {
+            code_size = min_code_size + 1;
+            next_code = eoi_code + 1;
+            old_code = None;
+            continue;
+        }
+        if code == eoi_code {
+            saw_eoi = true;
+            break;
+        }
+        let entry_len = if code < next_code {
+            if code < clear_code {
+                1usize
+            } else {
+                code_len[usize::from(code)]
+            }
+        } else if code == next_code {
+            let prev = old_code.ok_or_else(|| "invalid initial GIF LZW code".to_string())?;
+            let prev_len = if prev < clear_code {
+                1usize
+            } else {
+                code_len[usize::from(prev)]
+            };
+            prev_len + 1
+        } else {
+            return Err("corrupt GIF LZW code".to_string());
+        };
+
+        decoded_pixels = decoded_pixels.saturating_add(entry_len);
+        if let Some(prev) = old_code
+            && next_code < 4096
+        {
+            let prev_len = if prev < clear_code {
+                1usize
+            } else {
+                code_len[usize::from(prev)]
+            };
+            code_len[usize::from(next_code)] = prev_len + 1;
+            next_code += 1;
+            if next_code == (1u16 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+        old_code = Some(code);
+        if decoded_pixels >= expected_pixels {
+            break;
+        }
+    }
+
+    if decoded_pixels < expected_pixels && !saw_eoi {
+        return Err("truncated GIF LZW stream".to_string());
+    }
+    if decoded_pixels < expected_pixels {
+        return Err("GIF LZW stream decoded fewer pixels than frame dimensions".to_string());
+    }
+
+    // Advance past any remaining bytes in the current sub-block and trailing sub-blocks to block terminator
+    if sub_len > 0 {
+        i += sub_len;
+    }
+    skip_gif_subblocks(bytes, i)
 }
 
 fn skip_gif_subblocks(bytes: &[u8], mut i: usize) -> Result<usize, String> {
@@ -472,6 +1087,10 @@ fn validate_webp(bytes: &[u8]) -> Result<(), String> {
 
     let mut i = 12usize;
     let mut saw_image = false;
+    let mut is_animated = false;
+    let mut saw_anim = false;
+    let mut canvas_dims: Option<(u32, u32)> = None;
+
     while i + 8 <= riff_end {
         let fourcc = &bytes[i..i + 4];
         let chunk_len =
@@ -485,26 +1104,15 @@ fn validate_webp(bytes: &[u8]) -> Result<(), String> {
 
         match fourcc {
             b"VP8 " => {
-                if payload.len() < 10 || payload[3..6] != [0x9D, 0x01, 0x2A] {
-                    return Err("invalid WebP VP8 keyframe".to_string());
-                }
-                let w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
-                let h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
-                check_dimensions(w, h)?;
+                validate_vp8_frame(payload, None)?;
                 saw_image = true;
             }
             b"VP8L" => {
-                if payload.len() < 5 || payload[0] != 0x2F {
-                    return Err("invalid WebP VP8L header".to_string());
-                }
-                let b0 = u32::from(payload[1]);
-                let b1 = u32::from(payload[2]);
-                let b2 = u32::from(payload[3]);
-                let b3 = u32::from(payload[4]);
-                let w = (b0 | ((b1 & 0x3F) << 8)) + 1;
-                let h = ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10)) + 1;
-                check_dimensions(w, h)?;
+                validate_vp8l_frame(payload, None)?;
                 saw_image = true;
+            }
+            b"ALPH" => {
+                validate_webp_alph(payload, canvas_dims)?;
             }
             b"VP8X" => {
                 if payload.len() != 10 {
@@ -519,6 +1127,68 @@ fn validate_webp(bytes: &[u8]) -> Result<(), String> {
                     | (u32::from(payload[9]) << 16))
                     + 1;
                 check_dimensions(w, h)?;
+                canvas_dims = Some((w, h));
+                is_animated = (payload[0] & 0x02) != 0;
+            }
+            b"ANIM" => {
+                if payload.len() != 6 {
+                    return Err("invalid WebP ANIM chunk size".to_string());
+                }
+                saw_anim = true;
+            }
+            b"ANMF" => {
+                if payload.len() < 16 {
+                    return Err("invalid WebP ANMF chunk size".to_string());
+                }
+                let fw = (u32::from(payload[6])
+                    | (u32::from(payload[7]) << 8)
+                    | (u32::from(payload[8]) << 16))
+                    + 1;
+                let fh = (u32::from(payload[9])
+                    | (u32::from(payload[10]) << 8)
+                    | (u32::from(payload[11]) << 16))
+                    + 1;
+                check_dimensions(fw, fh)?;
+                let frame_data = &payload[16..];
+                let mut j = 0usize;
+                let mut frame_saw_image = false;
+                while j + 8 <= frame_data.len() {
+                    let sub_fourcc = &frame_data[j..j + 4];
+                    let sub_len = u32::from_le_bytes([
+                        frame_data[j + 4],
+                        frame_data[j + 5],
+                        frame_data[j + 6],
+                        frame_data[j + 7],
+                    ]) as usize;
+                    let sub_start = j + 8;
+                    let sub_end = sub_start
+                        .checked_add(sub_len)
+                        .filter(|&end| end <= frame_data.len())
+                        .ok_or_else(|| "truncated WebP ANMF sub-chunk".to_string())?;
+                    let sub_payload = &frame_data[sub_start..sub_end];
+                    match sub_fourcc {
+                        b"VP8 " => {
+                            validate_vp8_frame(sub_payload, Some((fw, fh)))?;
+                            frame_saw_image = true;
+                        }
+                        b"VP8L" => {
+                            validate_vp8l_frame(sub_payload, Some((fw, fh)))?;
+                            frame_saw_image = true;
+                        }
+                        b"ALPH" => {
+                            validate_webp_alph(sub_payload, Some((fw, fh)))?;
+                        }
+                        _ => {}
+                    }
+                    let sub_padded = sub_len + (sub_len & 1);
+                    j = sub_start
+                        .checked_add(sub_padded)
+                        .ok_or_else(|| "WebP ANMF sub-chunk offset overflow".to_string())?;
+                }
+                if !frame_saw_image {
+                    return Err("WebP ANMF frame missing VP8/VP8L chunk".to_string());
+                }
+                saw_image = true;
             }
             _ => {}
         }
@@ -529,11 +1199,592 @@ fn validate_webp(bytes: &[u8]) -> Result<(), String> {
             .ok_or_else(|| "WebP chunk offset overflow".to_string())?;
     }
 
+    if is_animated && !saw_anim {
+        return Err("animated WebP VP8X missing ANIM chunk".to_string());
+    }
     if saw_image {
         Ok(())
     } else {
         Err("WebP missing VP8/VP8L image chunk".to_string())
     }
+}
+
+struct Vp8BoolDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    value: u32,
+    bit_count: i32,
+}
+
+impl<'a> Vp8BoolDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 2 {
+            return Err("truncated VP8 boolean partition".to_string());
+        }
+        let value = (u32::from(data[0]) << 8) | u32::from(data[1]);
+        Ok(Self {
+            data,
+            pos: 2,
+            range: 255,
+            value,
+            bit_count: 0,
+        })
+    }
+
+    fn read_bool(&mut self, prob: u8) -> Result<u8, String> {
+        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
+        let bigsplit = split << 8;
+        let bit = if self.value >= bigsplit {
+            self.range -= split;
+            self.value -= bigsplit;
+            1u8
+        } else {
+            self.range = split;
+            0u8
+        };
+        while self.range < 128 {
+            self.range <<= 1;
+            self.value <<= 1;
+            self.bit_count += 1;
+            if self.bit_count == 8 {
+                if self.pos >= self.data.len() {
+                    return Err("truncated VP8 frame header".to_string());
+                }
+                self.value |= u32::from(self.data[self.pos]);
+                self.pos += 1;
+                self.bit_count = 0;
+            }
+        }
+        Ok(bit)
+    }
+
+    fn read_literal(&mut self, n: u8) -> Result<u32, String> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | u32::from(self.read_bool(128)?);
+        }
+        Ok(v)
+    }
+}
+
+fn validate_vp8_frame(payload: &[u8], expected_dims: Option<(u32, u32)>) -> Result<(), String> {
+    if payload.len() < 10 || payload[3..6] != [0x9D, 0x01, 0x2A] {
+        return Err("invalid WebP VP8 keyframe".to_string());
+    }
+    let frame_tag = u32::from_le_bytes([payload[0], payload[1], payload[2], 0]);
+    if (frame_tag & 1) != 0 {
+        return Err("WebP VP8 frame is not a keyframe".to_string());
+    }
+    let first_part_len = (frame_tag >> 5) as usize;
+    let w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+    let h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+    check_dimensions(w, h)?;
+    if let Some((ew, eh)) = expected_dims
+        && (w != ew || h != eh)
+    {
+        return Err("WebP VP8 frame dimensions do not match ANMF".to_string());
+    }
+    let part0_end = 10usize
+        .checked_add(first_part_len)
+        .filter(|&end| first_part_len > 0 && end < payload.len())
+        .ok_or_else(|| "truncated WebP VP8 first partition".to_string())?;
+
+    let mut dec = Vp8BoolDecoder::new(&payload[10..part0_end])?;
+    let color_space = dec.read_literal(1)?;
+    if color_space != 0 {
+        return Err("unsupported WebP VP8 color space".to_string());
+    }
+    let _clamping = dec.read_literal(1)?;
+    if dec.read_literal(1)? == 1 {
+        let update_map = dec.read_literal(1)?;
+        let update_data = dec.read_literal(1)?;
+        if update_data == 1 {
+            let _mode = dec.read_literal(1)?;
+            for _ in 0..4 {
+                if dec.read_literal(1)? == 1 {
+                    let _ = dec.read_literal(8)?;
+                }
+            }
+            for _ in 0..4 {
+                if dec.read_literal(1)? == 1 {
+                    let _ = dec.read_literal(7)?;
+                }
+            }
+        }
+        if update_map == 1 {
+            for _ in 0..3 {
+                if dec.read_literal(1)? == 1 {
+                    let _ = dec.read_literal(8)?;
+                }
+            }
+        }
+    }
+    let _filter_type = dec.read_literal(1)?;
+    let _loop_filter_level = dec.read_literal(6)?;
+    let _sharpness = dec.read_literal(3)?;
+    if dec.read_literal(1)? == 1 && dec.read_literal(1)? == 1 {
+        for _ in 0..8 {
+            if dec.read_literal(1)? == 1 {
+                let _ = dec.read_literal(7)?;
+            }
+        }
+    }
+    let n_part = 1usize << dec.read_literal(2)?;
+    let size_table_bytes = (n_part - 1) * 3;
+    let mut off = part0_end
+        .checked_add(size_table_bytes)
+        .filter(|&end| end <= payload.len())
+        .ok_or_else(|| "truncated WebP VP8 DCT partition table".to_string())?;
+    for p in 0..(n_part - 1) {
+        let b = &payload[part0_end + p * 3..part0_end + p * 3 + 3];
+        let p_size = (u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)) as usize;
+        off = off
+            .checked_add(p_size)
+            .filter(|&end| end < payload.len())
+            .ok_or_else(|| "truncated WebP VP8 DCT partition".to_string())?;
+    }
+    if off >= payload.len() {
+        return Err("missing WebP VP8 final DCT partition".to_string());
+    }
+    Ok(())
+}
+
+fn validate_webp_alph(payload: &[u8], dims: Option<(u32, u32)>) -> Result<(), String> {
+    if payload.is_empty() {
+        return Err("empty WebP ALPH chunk".to_string());
+    }
+    let compression = payload[0] & 0x03;
+    if compression > 1 {
+        return Err("unsupported WebP ALPH compression".to_string());
+    }
+    if let Some((w, h)) = dims {
+        if compression == 0 {
+            let expected = (w as usize).saturating_mul(h as usize);
+            if payload.len() < 1 + expected {
+                return Err("truncated raw WebP ALPH payload".to_string());
+            }
+        } else {
+            let mut reader = Vp8lBitReader::new(&payload[1..]);
+            validate_vp8l_stream(&mut reader, w, h, true)?;
+        }
+    }
+    Ok(())
+}
+
+struct Vp8lBitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    bit_buf: u64,
+    bit_count: u8,
+}
+
+impl<'a> Vp8lBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte_pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u8) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        while self.bit_count < n {
+            if self.byte_pos >= self.data.len() {
+                return Err("truncated WebP VP8L bitstream".to_string());
+            }
+            self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_count;
+            self.byte_pos += 1;
+            self.bit_count += 8;
+        }
+        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
+        self.bit_buf >>= n;
+        self.bit_count -= n;
+        Ok(val)
+    }
+}
+
+enum Vp8lHuffTree {
+    Single(u16),
+    Table {
+        nodes: Vec<(i32, i32)>, // (left, right): >=0 child node index, <0 means !(symbol)
+    },
+}
+
+impl Vp8lHuffTree {
+    fn from_code_lengths(lengths: &[u8]) -> Result<Self, String> {
+        let mut nonzero: Vec<(u16, u8)> = Vec::new();
+        let mut max_len = 0u8;
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 15 {
+                return Err("VP8L Huffman code length > 15".to_string());
+            }
+            if len > 0 {
+                nonzero.push((sym as u16, len));
+                max_len = max_len.max(len);
+            }
+        }
+        if nonzero.is_empty() {
+            return Err("empty VP8L Huffman tree".to_string());
+        }
+        if nonzero.len() == 1 {
+            return Ok(Self::Single(nonzero[0].0));
+        }
+        let mut space: i64 = 1i64 << max_len;
+        let mut bl_count = [0u32; 16];
+        for &(_, len) in &nonzero {
+            bl_count[usize::from(len)] += 1;
+            space -= 1i64 << (max_len - len);
+        }
+        if space != 0 {
+            return Err("VP8L Huffman tree is incomplete or oversubscribed".to_string());
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=usize::from(max_len) {
+            code = (code + bl_count[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        let mut nodes = vec![(-1i32, -1i32)];
+        // Build binary prefix tree using sentinel EMPTY = i32::MIN
+        nodes[0] = (i32::MIN, i32::MIN);
+        for &(sym, len) in &nonzero {
+            let c = next_code[usize::from(len)];
+            next_code[usize::from(len)] += 1;
+            let mut cur = 0usize;
+            for step in (0..usize::from(len)).rev() {
+                let bit = ((c >> step) & 1) as usize;
+                let child = if bit == 0 { nodes[cur].0 } else { nodes[cur].1 };
+                if step == 0 {
+                    if child != i32::MIN {
+                        return Err("VP8L Huffman prefix collision".to_string());
+                    }
+                    let leaf = !(i32::from(sym));
+                    if bit == 0 {
+                        nodes[cur].0 = leaf;
+                    } else {
+                        nodes[cur].1 = leaf;
+                    }
+                } else if child == i32::MIN {
+                    let next_idx = nodes.len() as i32;
+                    nodes.push((i32::MIN, i32::MIN));
+                    if bit == 0 {
+                        nodes[cur].0 = next_idx;
+                    } else {
+                        nodes[cur].1 = next_idx;
+                    }
+                    cur = next_idx as usize;
+                } else if child < 0 {
+                    return Err("VP8L Huffman prefix collision".to_string());
+                } else {
+                    cur = child as usize;
+                }
+            }
+        }
+        Ok(Self::Table { nodes })
+    }
+
+    fn decode(&self, reader: &mut Vp8lBitReader<'_>) -> Result<u16, String> {
+        match self {
+            Self::Single(sym) => Ok(*sym),
+            Self::Table { nodes } => {
+                let mut cur = 0usize;
+                loop {
+                    let bit = reader.read_bits(1)?;
+                    let next = if bit == 0 { nodes[cur].0 } else { nodes[cur].1 };
+                    if next == i32::MIN {
+                        return Err("invalid VP8L Huffman code".to_string());
+                    }
+                    if next < 0 {
+                        return Ok((!next) as u16);
+                    }
+                    cur = next as usize;
+                }
+            }
+        }
+    }
+}
+
+fn read_vp8l_huffman_code(
+    reader: &mut Vp8lBitReader<'_>,
+    alphabet_size: usize,
+) -> Result<Vp8lHuffTree, String> {
+    const K_CODE_LENGTH_ORDER: [usize; 19] = [
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    let simple = reader.read_bits(1)?;
+    if simple == 1 {
+        let num_symbols = reader.read_bits(1)? + 1;
+        let is_first_8bits = reader.read_bits(1)?;
+        let sym0 = reader.read_bits(if is_first_8bits == 1 { 8 } else { 1 })? as usize;
+        if sym0 >= alphabet_size {
+            return Err("VP8L simple Huffman symbol out of range".to_string());
+        }
+        if num_symbols == 1 {
+            return Ok(Vp8lHuffTree::Single(sym0 as u16));
+        }
+        let sym1 = reader.read_bits(8)? as usize;
+        if sym1 >= alphabet_size {
+            return Err("VP8L simple Huffman second symbol out of range".to_string());
+        }
+        let mut lengths = vec![0u8; alphabet_size];
+        lengths[sym0] = 1;
+        lengths[sym1] = 1;
+        return Vp8lHuffTree::from_code_lengths(&lengths);
+    }
+
+    let num_code_lengths = (reader.read_bits(4)? + 4) as usize;
+    let mut cl_lengths = [0u8; 19];
+    for &order_idx in K_CODE_LENGTH_ORDER.iter().take(num_code_lengths) {
+        cl_lengths[order_idx] = reader.read_bits(3)? as u8;
+    }
+    let cl_tree = Vp8lHuffTree::from_code_lengths(&cl_lengths)?;
+
+    let max_symbol = if reader.read_bits(1)? == 1 {
+        let length_nbits = (2 + 2 * reader.read_bits(3)?) as u8;
+        let ms = (2 + reader.read_bits(length_nbits)?) as usize;
+        if ms > alphabet_size {
+            return Err("VP8L max_symbol exceeds alphabet size".to_string());
+        }
+        ms
+    } else {
+        alphabet_size
+    };
+
+    let mut lengths = vec![0u8; alphabet_size];
+    let mut i = 0usize;
+    let mut prev_nonzero = 8u8;
+    while i < max_symbol {
+        let sym = cl_tree.decode(reader)?;
+        match sym {
+            0..=15 => {
+                lengths[i] = sym as u8;
+                if sym > 0 {
+                    prev_nonzero = sym as u8;
+                }
+                i += 1;
+            }
+            16 => {
+                let repeat = (3 + reader.read_bits(2)?) as usize;
+                if i + repeat > max_symbol {
+                    return Err("VP8L Huffman repeat code exceeds max_symbol".to_string());
+                }
+                for l in &mut lengths[i..i + repeat] {
+                    *l = prev_nonzero;
+                }
+                i += repeat;
+            }
+            17 | 18 => {
+                let repeat = if sym == 17 {
+                    (3 + reader.read_bits(3)?) as usize
+                } else {
+                    (11 + reader.read_bits(7)?) as usize
+                };
+                if i + repeat > max_symbol {
+                    return Err("VP8L Huffman zero-repeat exceeds max_symbol".to_string());
+                }
+                i += repeat;
+            }
+            _ => return Err("invalid VP8L code length symbol".to_string()),
+        }
+    }
+    Vp8lHuffTree::from_code_lengths(&lengths)
+}
+
+fn read_vp8l_prefix_val(reader: &mut Vp8lBitReader<'_>, prefix_code: usize) -> Result<usize, String> {
+    if prefix_code < 4 {
+        return Ok(prefix_code + 1);
+    }
+    let extra_bits = ((prefix_code - 2) >> 1) as u8;
+    let offset = (2 + (prefix_code & 1)) << extra_bits;
+    let extra = reader.read_bits(extra_bits)? as usize;
+    Ok(offset + extra + 1)
+}
+
+fn validate_vp8l_frame(payload: &[u8], expected_dims: Option<(u32, u32)>) -> Result<(), String> {
+    if payload.len() < 5 || payload[0] != 0x2F {
+        return Err("invalid WebP VP8L header".to_string());
+    }
+    let version = (payload[4] >> 5) & 0x07;
+    if version != 0 {
+        return Err("unsupported WebP VP8L version".to_string());
+    }
+    let b0 = u32::from(payload[1]);
+    let b1 = u32::from(payload[2]);
+    let b2 = u32::from(payload[3]);
+    let b3 = u32::from(payload[4]);
+    let w = (b0 | ((b1 & 0x3F) << 8)) + 1;
+    let h = ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10)) + 1;
+    check_dimensions(w, h)?;
+    if let Some((ew, eh)) = expected_dims
+        && (w != ew || h != eh)
+    {
+        return Err("WebP VP8L frame dimensions do not match ANMF".to_string());
+    }
+    let mut reader = Vp8lBitReader::new(&payload[5..]);
+    validate_vp8l_stream(&mut reader, w, h, true)?;
+    Ok(())
+}
+
+fn validate_vp8l_stream(
+    reader: &mut Vp8lBitReader<'_>,
+    width: u32,
+    height: u32,
+    is_top_level: bool,
+) -> Result<Option<Vec<u16>>, String> {
+    let mut cur_w = width;
+    if is_top_level {
+        let mut seen_transforms = 0u8;
+        while reader.read_bits(1)? == 1 {
+            let transform_type = reader.read_bits(2)?;
+            if seen_transforms & (1 << transform_type) != 0 {
+                return Err("duplicate WebP VP8L transform".to_string());
+            }
+            seen_transforms |= 1 << transform_type;
+            match transform_type {
+                0 | 1 => {
+                    let size_bits = reader.read_bits(3)? + 2;
+                    let bw = cur_w.div_ceil(1 << size_bits);
+                    let bh = height.div_ceil(1 << size_bits);
+                    let _ = validate_vp8l_stream(reader, bw, bh, false)?;
+                }
+                2 => {}
+                3 => {
+                    let color_table_size = reader.read_bits(8)? + 1;
+                    let _ = validate_vp8l_stream(reader, color_table_size, 1, false)?;
+                    let width_bits = if color_table_size <= 2 {
+                        3
+                    } else if color_table_size <= 4 {
+                        2
+                    } else if color_table_size <= 16 {
+                        1
+                    } else {
+                        0
+                    };
+                    cur_w = cur_w.div_ceil(1 << width_bits);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let color_cache_size = if reader.read_bits(1)? == 1 {
+        let bits = reader.read_bits(4)?;
+        if !(1..=11).contains(&bits) {
+            return Err("invalid WebP VP8L color cache bits".to_string());
+        }
+        1usize << bits
+    } else {
+        0usize
+    };
+
+    let (meta_bits, meta_w, meta_groups, num_groups) =
+        if is_top_level && reader.read_bits(1)? == 1 {
+            let h_bits = reader.read_bits(3)? + 2;
+            let mw = cur_w.div_ceil(1 << h_bits);
+            let mh = height.div_ceil(1 << h_bits);
+            let groups = validate_vp8l_stream(reader, mw, mh, false)?
+                .ok_or_else(|| "missing VP8L meta-Huffman map".to_string())?;
+            let max_g = groups.iter().copied().max().unwrap_or(0) as usize;
+            (h_bits, mw, Some(groups), max_g + 1)
+        } else {
+            (0, 0, None, 1usize)
+        };
+
+    let mut groups = Vec::with_capacity(num_groups);
+    for _ in 0..num_groups {
+        let green = read_vp8l_huffman_code(reader, 256 + 24 + color_cache_size)?;
+        let red = read_vp8l_huffman_code(reader, 256)?;
+        let blue = read_vp8l_huffman_code(reader, 256)?;
+        let alpha = read_vp8l_huffman_code(reader, 256)?;
+        let dist = read_vp8l_huffman_code(reader, 40)?;
+        groups.push([green, red, blue, alpha, dist]);
+    }
+
+    let total_pixels = (cur_w as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "VP8L pixel count overflow".to_string())?;
+    let mut meta_out = if is_top_level {
+        None
+    } else {
+        Some(vec![0u16; total_pixels])
+    };
+    let mut pixels = 0usize;
+
+    while pixels < total_pixels {
+        let group_idx = if let Some(ref map) = meta_groups {
+            let x = (pixels as u32) % cur_w;
+            let y = (pixels as u32) / cur_w;
+            let mx = (x >> meta_bits) as usize;
+            let my = (y >> meta_bits) as usize;
+            usize::from(map[my * (meta_w as usize) + mx])
+        } else {
+            0
+        };
+        let trees = &groups[group_idx];
+        let g = trees[0].decode(reader)?;
+        if g < 256 {
+            let r = trees[1].decode(reader)?;
+            let _b = trees[2].decode(reader)?;
+            let _a = trees[3].decode(reader)?;
+            if let Some(ref mut out) = meta_out {
+                out[pixels] = (r << 8) | g;
+            }
+            pixels += 1;
+        } else if g < 256 + 24 {
+            let copy_len = read_vp8l_prefix_val(reader, usize::from(g - 256))?;
+            let dist_sym = trees[4].decode(reader)?;
+            let dist_code = read_vp8l_prefix_val(reader, usize::from(dist_sym))?;
+            let dist = vp8l_distance_from_code(dist_code, cur_w as usize);
+            if dist == 0 || dist > pixels || pixels + copy_len > total_pixels {
+                return Err("invalid WebP VP8L LZ77 back-reference".to_string());
+            }
+            if let Some(ref mut out) = meta_out {
+                for k in 0..copy_len {
+                    out[pixels + k] = out[pixels + k - dist];
+                }
+            }
+            pixels += copy_len;
+        } else {
+            let cache_idx = usize::from(g) - (256 + 24);
+            if cache_idx >= color_cache_size {
+                return Err("VP8L color cache index out of range".to_string());
+            }
+            pixels += 1;
+        }
+    }
+
+    Ok(meta_out)
+}
+
+fn vp8l_distance_from_code(dist_code: usize, width: usize) -> usize {
+    const DISTANCE_MAP: [(i32, i32); 120] = [
+        (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
+        (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
+        (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
+        (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4),
+        (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+        (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2),
+        (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
+        (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2),
+        (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3),
+        (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+        (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2),
+        (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5),
+        (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6),
+        (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
+        (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+    ];
+    if dist_code > 120 {
+        return dist_code - 120;
+    }
+    let (dx, dy) = DISTANCE_MAP[dist_code - 1];
+    let dist = dy * (width as i32) + dx;
+    if dist < 1 { 1 } else { dist as usize }
 }
 
 fn validate_svg(bytes: &[u8]) -> Result<(), String> {
@@ -548,30 +1799,56 @@ fn validate_svg(bytes: &[u8]) -> Result<(), String> {
 
     let mut root_name: Option<String> = None;
     let mut depth = 0usize;
+    let mut style_depth = 0usize;
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = e.local_name().as_ref().to_string();
+                let local_q = e.local_name();
+                let local: &str = local_q.as_ref();
                 if depth == 0 {
                     if root_name.is_some() {
                         return Err("SVG has multiple root elements".to_string());
                     }
-                    root_name = Some(name);
+                    root_name = Some(local.to_ascii_lowercase());
+                }
+                validate_svg_element_attrs(local, e.attributes())?;
+                if local.eq_ignore_ascii_case("style") {
+                    style_depth += 1;
                 }
                 depth += 1;
             }
             Ok(Event::Empty(e)) => {
-                let name = e.local_name().as_ref().to_string();
+                let local_q = e.local_name();
+                let local: &str = local_q.as_ref();
                 if depth == 0 {
                     if root_name.is_some() {
                         return Err("SVG has multiple root elements".to_string());
                     }
-                    root_name = Some(name);
+                    root_name = Some(local.to_ascii_lowercase());
+                }
+                validate_svg_element_attrs(local, e.attributes())?;
+            }
+            Ok(Event::Text(e)) => {
+                if style_depth > 0 {
+                    let css = quick_xml::escape::unescape(e.as_ref())
+                        .map_err(|err| format!("invalid SVG <style> text: {err}"))?;
+                    validate_svg_css_urls(&css)?;
                 }
             }
-            Ok(Event::End(_)) => {
+            Ok(Event::CData(e)) => {
+                if style_depth > 0 {
+                    let css: &str = e.as_ref();
+                    validate_svg_css_urls(css)?;
+                }
+            }
+            Ok(Event::End(e)) => {
                 if depth == 0 {
                     return Err("unmatched closing XML tag in SVG".to_string());
+                }
+                let local_q = e.local_name();
+                let local: &str = local_q.as_ref();
+                if local.eq_ignore_ascii_case("style") && style_depth > 0 {
+                    style_depth -= 1;
                 }
                 depth -= 1;
             }
@@ -589,6 +1866,151 @@ fn validate_svg(bytes: &[u8]) -> Result<(), String> {
         Some(other) => Err(format!("expected <svg> root element, got <{other}>")),
         None => Err("SVG has no root element".to_string()),
     }
+}
+
+fn validate_svg_element_attrs(
+    local_name: &str,
+    attrs: quick_xml::events::attributes::Attributes<'_>,
+) -> Result<(), String> {
+    let is_image = local_name.eq_ignore_ascii_case("image");
+    let is_fe_image = local_name.eq_ignore_ascii_case("feimage");
+    let is_use = local_name.eq_ignore_ascii_case("use");
+
+    for attr_res in attrs {
+        let attr = attr_res.map_err(|e| format!("invalid SVG XML attribute: {e}"))?;
+        let key_q = attr.key.local_name();
+        let key_local: &str = key_q.as_ref();
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|e| format!("invalid SVG attribute value: {e}"))?;
+
+        if key_local.eq_ignore_ascii_case("style") {
+            validate_svg_css_urls(&val)?;
+        } else if key_local.eq_ignore_ascii_case("href") {
+            if is_image || is_fe_image {
+                validate_svg_image_href(&val, is_fe_image)?;
+            } else if is_use {
+                validate_svg_use_href(&val)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_svg_image_href(raw: &str, allow_fragment: bool) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if allow_fragment
+        && let Some(frag) = trimmed.strip_prefix('#')
+    {
+        if !frag.is_empty() && !frag.chars().any(char::is_whitespace) {
+            return Ok(());
+        }
+        return Err("invalid SVG <feImage> fragment reference".to_string());
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let rest = &trimmed[5..];
+        let meta = rest.split(',').next().unwrap_or("");
+        let mime = meta
+            .split(';')
+            .next()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        ) {
+            process_typst_data_uri(trimmed)?;
+            return Ok(());
+        }
+        return Err(format!("disallowed SVG embedded image MIME: {mime}"));
+    }
+    Err("SVG external or local <image>/<feImage> href is not allowed".to_string())
+}
+
+fn validate_svg_use_href(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(frag) = trimmed.strip_prefix('#')
+        && !frag.is_empty()
+        && !frag.chars().any(char::is_whitespace)
+    {
+        return Ok(());
+    }
+    Err("SVG external <use> href is not allowed".to_string())
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 2..].find("*/") {
+            rest = &rest[start + 2 + end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn validate_svg_css_urls(css: &str) -> Result<(), String> {
+    let stripped = strip_css_comments(css);
+    let lower = stripped.to_ascii_lowercase();
+    if lower.contains("@import") {
+        return Err("SVG CSS @import is not allowed".to_string());
+    }
+    let bytes = stripped.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("url(") {
+        let start = pos + rel + 4;
+        let mut i = start;
+        let mut quote: Option<u8> = None;
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'\'' || b == b'"' {
+                quote = Some(b);
+            } else if b == b')' {
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return Err("unclosed CSS url() in SVG".to_string());
+        }
+        let mut arg = stripped[start..i].trim();
+        if ((arg.starts_with('"') && arg.ends_with('"'))
+            || (arg.starts_with('\'') && arg.ends_with('\'')))
+            && arg.len() >= 2
+        {
+            arg = arg[1..arg.len() - 1].trim();
+        }
+        if !arg.starts_with('#') || arg.len() < 2 || arg[1..].chars().any(char::is_whitespace) {
+            return Err("SVG CSS url() external or non-fragment reference is not allowed".to_string());
+        }
+        pos = i + 1;
+        if pos >= lower_bytes.len() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -1206,10 +2628,14 @@ fn decode_tiff_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                 }
                 5 => decode_tiff_lzw(compressed, expected_len)?,
                 8 | 32946 => {
-                    let mut dec = ZlibDecoder::new(compressed);
+                    let limit = u64::try_from(expected_len.saturating_add(1)).unwrap_or(u64::MAX);
+                    let mut dec = ZlibDecoder::new(compressed).take(limit);
                     let mut buf = Vec::with_capacity(expected_len);
                     dec.read_to_end(&mut buf)
                         .map_err(|e| format!("TIFF deflate decode failed: {e}"))?;
+                    if buf.len() > expected_len {
+                        return Err("decompressed TIFF strip exceeds expected length".to_string());
+                    }
                     buf
                 }
                 32773 => decode_packbits(compressed, expected_len)?,
@@ -1593,5 +3019,163 @@ mod tests {
             // Corrupt truncated variant must fail
             assert!(prepare_typst_local_image(&bytes[..bytes.len() / 2], Some(ext)).is_err());
         }
+    }
+
+    #[test]
+    fn tiff_deflate_bomb_is_bounded_and_rejected_fast() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        use std::time::Instant;
+
+        // 16 MiB of zeros compressed into a small zlib stream on a 1x1 RGBA (expected_len = 4) TIFF
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; 64 * 1024];
+        for _ in 0..256 {
+            enc.write_all(&zeros).unwrap();
+        }
+        let compressed = enc.finish().unwrap();
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II\x2A\x00");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&9u16.to_le_bytes());
+        let mut push_tag = |tag: u16, ty: u16, count: u32, val: u32| {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            if ty == 3 && count == 1 {
+                tiff.extend_from_slice(&(val as u16).to_le_bytes());
+                tiff.extend_from_slice(&0u16.to_le_bytes());
+            } else {
+                tiff.extend_from_slice(&val.to_le_bytes());
+            }
+        };
+        let bps_off = 8u32 + 2 + 9 * 12 + 4;
+        let strip_off = bps_off + 8;
+        push_tag(256, 4, 1, 1); // ImageWidth = 1
+        push_tag(257, 4, 1, 1); // ImageLength = 1
+        push_tag(258, 3, 4, bps_off); // BitsPerSample = [8,8,8,8]
+        push_tag(259, 3, 1, 8); // Compression = Deflate (8)
+        push_tag(262, 3, 1, 2); // Photometric = RGB
+        push_tag(273, 4, 1, strip_off);
+        push_tag(277, 3, 1, 4); // SamplesPerPixel = 4
+        push_tag(278, 4, 1, 1);
+        push_tag(279, 4, 1, compressed.len() as u32);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&[8, 0, 8, 0, 8, 0, 8, 0]);
+        tiff.extend_from_slice(&compressed);
+
+        let start = Instant::now();
+        let res = prepare_typst_local_image(&tiff, Some("tiff"));
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "16 MiB deflate bomb on 1x1 TIFF must be rejected");
+        assert!(
+            elapsed.as_millis() < 100,
+            "bounded TIFF deflate rejection took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn validate_webp_accepts_animated_and_lossless_and_lossy_alpha() {
+        let fixtures = [
+            // Valid VP8L lossless 8x8
+            "UklGRh4AAABXRUJQVlA4TBEAAAAvB8ABAAdQiirUo/+BiOh/AAA=",
+            // Valid animated lossy WebP (VP8X + ANIM + 2x ANMF/VP8)
+            "UklGRsoAAABXRUJQVlA4WAoAAAACAAAAAwAAAwAAQU5JTQYAAAAAAAAAAABBTk1GSgAAAAAAAAAAAAMAAAMAAGQAAAJWUDggMgAAADABAJ0BKgQABAABQCYloAADcAD+8ut///mwP/bz/wR6Af//0uD//pcH//S4P/SkAAAAQU5NRkwAAAAAAAAAAAADAAADAABkAAAAVlA4IDQAAAA0AQCdASoEAAQAAAAmJaAAA3AA/ukiH//3nz//ufP/+58/6M///yn7//I4//8jj/5QIAAA",
+            // Valid animated lossless WebP (VP8X + ANIM + 2x ANMF/VP8L)
+            "UklGRoQAAABXRUJQVlA4WAoAAAASAAAAAwAAAwAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAAJWUDhMDwAAAC8DwAAQBxD9jwIGIqL/AQBBTk1GKAAAAAAAAAAAAAMAAAMAAGQAAABWUDhMDwAAAC8DwAAAB9D/iP4HIqL/AQA=",
+            // Valid lossy+alpha WebP (VP8X + ALPH + VP8)
+            "UklGRlQAAABXRUJQVlA4WAoAAAAQAAAABwAABwAAQUxQSAoAAAABB1DAiAhERP8DVlA4ICQAAABQAQCdASoIAAgAAUAmJQBOgC6gAP77LkvF3YjjJ4dVU9ffoAA=",
+        ];
+        for b64 in fixtures {
+            let bytes = STANDARD.decode(b64).unwrap();
+            let res = prepare_typst_local_image(&bytes, Some("webp"));
+            assert!(res.is_ok(), "valid WebP rejected: {res:?}");
+        }
+    }
+
+    #[test]
+    fn validate_jpeg_gif_webp_reject_header_valid_corrupt_bitstreams() {
+        // Valid progressive JPEG, grayscale JPEG, and animated GIF must still pass
+        let valid_cases = [
+            ("jpg", "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUAQEAAAAAAAAAAAAAAAAAAAAE/9oADAMBAAIQAxAAAAGGGF//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAEFAh//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/AX//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/AX//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAY/Ah//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/IR//2gAMAwEAAgADAAAAEPP/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EH//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EH//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/EB//2Q=="),
+            ("jpg", "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAQABABAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AOIooor/2Q=="),
+            ("gif", "R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBCgABACwAAAAABAAEAIEA/wAAAAAAAAAAAAAICQABCBxIsCCAgAA7"),
+        ];
+        for (ext, b64) in valid_cases {
+            let bytes = STANDARD.decode(b64).unwrap();
+            assert!(
+                prepare_typst_local_image(&bytes, Some(ext)).is_ok(),
+                "valid {ext} fixture must pass"
+            );
+        }
+
+        // 1. Corrupt JPEG: SOI + SOF0 + SOS + garbage + EOI (missing DQT/DHT & invalid bitstream)
+        let corrupt_jpg: &[u8] = &[
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 8, 0, 2, 0, 2, 1, 1, 0x11, 0, // SOF0 2x2 1-comp
+            0xFF, 0xDA, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0, // SOS
+            0x12, 0x34, 0x56, 0x78, // garbage
+            0xFF, 0xD9, // EOI
+        ];
+        assert!(prepare_typst_local_image(corrupt_jpg, Some("jpg")).is_err());
+
+        // 2. Corrupt GIF: GIF89a + 0x2C + invalid LZW stream + 0x3B
+        let corrupt_gif: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a',
+            2, 0, 2, 0, 0x00, 0, 0, // 2x2, no GCT
+            0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, // 2x2 image descriptor
+            0x02, // LZW min code size = 2
+            0x02, 0xFF, 0xFF, // invalid LZW sub-block (out-of-range codes)
+            0x00, // sub-block terminator
+            0x3B, // trailer
+        ];
+        assert!(prepare_typst_local_image(corrupt_gif, Some("gif")).is_err());
+
+        // 3. Corrupt WebP: RIFF/WEBP + VP8L 0x2F + garbage payload
+        let mut corrupt_webp = Vec::new();
+        corrupt_webp.extend_from_slice(b"RIFF");
+        corrupt_webp.extend_from_slice(&20u32.to_le_bytes());
+        corrupt_webp.extend_from_slice(b"WEBP");
+        corrupt_webp.extend_from_slice(b"VP8L");
+        corrupt_webp.extend_from_slice(&8u32.to_le_bytes());
+        corrupt_webp.extend_from_slice(&[0x2F, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
+        assert!(prepare_typst_local_image(&corrupt_webp, Some("webp")).is_err());
+    }
+
+    #[test]
+    fn validate_svg_rejects_external_or_unsafe_image_and_style_urls_and_allows_safe() {
+        let unsafe_svgs = [
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://127.0.0.1/x.png"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="missing.png"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><filter id="f"><feImage href="missing.png"/></filter></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><svg:image xmlns:svg="http://www.w3.org/2000/svg" href="file:///etc/passwd"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url(http://127.0.0.1/y)}</style><rect width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url('https://evil.example/a.svg')" width="10" height="10"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>"#.as_slice(),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA"/></svg>"#.as_slice(),
+        ];
+        for svg in unsafe_svgs {
+            assert!(
+                prepare_typst_local_image(svg, Some("svg")).is_err(),
+                "unsafe SVG must be rejected: {}",
+                String::from_utf8_lossy(svg)
+            );
+        }
+
+        let safe_png_b64 = STANDARD.encode(VALID_1X1_PNG);
+        let safe_svg = format!(
+            concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">"#,
+                r#"<defs><linearGradient id="grad"><stop offset="0" stop-color="red"/></linearGradient></defs>"#,
+                r#"<style>rect {{ fill: url(#grad); }}</style>"#,
+                r#"<rect style="stroke: url('#grad')" width="10" height="10"/>"#,
+                r#"<image href="data:image/png;base64,{}" width="4" height="4"/>"#,
+                r#"</svg>"#,
+            ),
+            safe_png_b64
+        );
+        assert!(prepare_typst_local_image(safe_svg.as_bytes(), Some("svg")).is_ok());
     }
 }

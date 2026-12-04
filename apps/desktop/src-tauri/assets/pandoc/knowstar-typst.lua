@@ -13,7 +13,6 @@ local TYPST_DATA_PREFIXES = {
   "data:image/jpg",
   "data:image/gif",
   "data:image/webp",
-  "data:image/svg+xml",
 }
 
 local function is_typst_safe_data_uri(lower)
@@ -57,7 +56,14 @@ function Image(el)
     and not src:find("..", 1, true)
     and not lower:match("%.bmp$")
     and not lower:match("%.tiff?$")
-  if is_staged_asset or is_typst_safe_data_uri(lower) then
+  if is_staged_asset then
+    local f = io.open(src, "rb")
+    if f ~= nil then
+      f:close()
+      return nil
+    end
+  end
+  if is_typst_safe_data_uri(lower) then
     return nil
   end
   io.stderr:write("[WARNING] asset_skipped\n")

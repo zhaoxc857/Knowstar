@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use crate::tasks::ResolvedChunk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +105,7 @@ struct Scanner<'a> {
     warnings: BTreeSet<String>,
     assets_by_canonical: HashMap<PathBuf, String>,
     assets: Vec<CollectedAsset>,
+    ref_defs: HashMap<String, String>,
 }
 
 fn is_mermaid_first_line(trimmed: &str) -> bool {
@@ -668,6 +672,7 @@ impl<'a> Scanner<'a> {
             warnings: BTreeSet::new(),
             assets_by_canonical: HashMap::new(),
             assets: Vec::new(),
+            ref_defs: HashMap::new(),
         }
     }
 
@@ -678,6 +683,7 @@ impl<'a> Scanner<'a> {
     fn process(&mut self, input: &str) -> String {
         let normalized = normalize_knowstar_markdown(input);
         let lines: Vec<&str> = normalized.split('\n').collect();
+        self.ref_defs = collect_markdown_ref_defs(&lines);
         let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
 
         let mut i = 0;
@@ -1186,14 +1192,22 @@ impl<'a> Scanner<'a> {
                 continue;
             }
 
-            // 5. Markdown image ![alt](target)
-            if line[idx..].starts_with("![")
-                && let Some((alt, raw_dest, consumed)) = parse_md_image(&line[idx..])
-            {
-                let rewritten = self.handle_image(&alt, &raw_dest);
-                out.push_str(&rewritten);
-                idx += consumed;
-                continue;
+            // 5. Markdown image ![alt](target) or reference image ![alt][ref] / ![alt][] / ![alt]
+            if line[idx..].starts_with("![") {
+                if let Some((alt, raw_dest, consumed)) = parse_md_image(&line[idx..]) {
+                    let rewritten = self.handle_image(&alt, &raw_dest);
+                    out.push_str(&rewritten);
+                    idx += consumed;
+                    continue;
+                }
+                if let Some((alt, raw_dest, consumed)) =
+                    parse_md_ref_image(&line[idx..], &self.ref_defs)
+                {
+                    let rewritten = self.handle_image(&alt, &raw_dest);
+                    out.push_str(&rewritten);
+                    idx += consumed;
+                    continue;
+                }
             }
 
             let ch = line[idx..].chars().next().unwrap();
@@ -1280,6 +1294,24 @@ impl<'a> Scanner<'a> {
                 PreprocessTarget::PandocTypst => {
                     match super::image_util::process_typst_data_uri(path_token) {
                         Ok(rewritten_uri) => {
+                            if let Some(b64_svg) =
+                                rewritten_uri.strip_prefix("data:image/svg+xml;base64,")
+                                && let Ok(svg_bytes) = STANDARD.decode(b64_svg)
+                            {
+                                let next_idx = self.assets.len() + 1;
+                                let rel = format!("assets/{next_idx}_inline.svg");
+                                self.assets.push(CollectedAsset {
+                                    original_ref: "data:image/svg+xml".to_string(),
+                                    source_path: PathBuf::from(&rel),
+                                    archive_rel_path: rel.clone(),
+                                    transcoded_bytes: Some(svg_bytes),
+                                });
+                                return if let Some(title) = title_suffix {
+                                    format!("![{alt}]({rel} {title})")
+                                } else {
+                                    format!("![{alt}]({rel})")
+                                };
+                            }
                             if let Some(title) = title_suffix {
                                 format!("![{alt}]({rewritten_uri} {title})")
                             } else {
@@ -1597,6 +1629,184 @@ fn parse_md_image(slice: &str) -> Option<(String, String, usize)> {
         j += 1;
     }
     None
+}
+
+fn normalize_ref_label(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn parse_ref_def_line(line: &str) -> Option<(String, String)> {
+    let mut trimmed = line;
+    let leading_spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    trimmed = &trimmed[leading_spaces..];
+    while let Some(rest) = strip_blockquote_prefix(trimmed) {
+        trimmed = rest.trim_start();
+    }
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            return None;
+        }
+        if bytes[i] == b']' {
+            break;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b']' || bytes.get(i + 1) != Some(&b':') {
+        return None;
+    }
+    let label = normalize_ref_label(&trimmed[1..i]);
+    if label.is_empty() {
+        return None;
+    }
+    let dest_part = trimmed[i + 2..].trim();
+    Some((label, dest_part.to_string()))
+}
+
+fn collect_markdown_ref_defs(lines: &[&str]) -> HashMap<String, String> {
+    let mut defs = HashMap::new();
+    let mut i = 0usize;
+    let mut prev_blank = true;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed_start = line.trim_start();
+        if let Some((fence_ch, fence_len, _)) = parse_fence_open(trimmed_start) {
+            i += 1;
+            while i < lines.len() {
+                if is_fence_close(lines[i].trim_start(), fence_ch, fence_len) {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_blank = false;
+            continue;
+        }
+        if let Some(after_open) = trimmed_start.strip_prefix("$$") {
+            let open_end = line.len() - after_open.len();
+            if find_closing_math(line, open_end, 2).is_none() {
+                i += 1;
+                while i < lines.len() {
+                    if find_closing_math(lines[i], 0, 2).is_some() {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                prev_blank = false;
+                continue;
+            }
+        }
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+            i += 1;
+            while i < lines.len()
+                && (lines[i].trim().is_empty()
+                    || lines[i].starts_with("    ")
+                    || lines[i].starts_with('\t'))
+            {
+                i += 1;
+            }
+            prev_blank = false;
+            continue;
+        }
+
+        if let Some((label, mut dest)) = parse_ref_def_line(line) {
+            if dest.is_empty()
+                && i + 1 < lines.len()
+                && !lines[i + 1].trim().is_empty()
+            {
+                dest = lines[i + 1].trim().to_string();
+            }
+            if !dest.is_empty() {
+                defs.entry(label).or_insert(dest);
+            }
+        }
+
+        prev_blank = line.trim().is_empty();
+        i += 1;
+    }
+    defs
+}
+
+fn parse_md_ref_image(
+    slice: &str,
+    ref_defs: &HashMap<String, String>,
+) -> Option<(String, String, usize)> {
+    let bytes = slice.as_bytes();
+    if bytes.len() < 3 || !slice.starts_with("![") {
+        return None;
+    }
+    let mut i = 2usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 || i >= bytes.len() {
+        return None;
+    }
+    let alt = &slice[2..i];
+    match bytes.get(i + 1) {
+        Some(b'(') => None,
+        Some(b'[') => {
+            let mut k = i + 2;
+            while k < bytes.len() {
+                if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                    k += 2;
+                    continue;
+                }
+                if bytes[k] == b'[' {
+                    return None;
+                }
+                if bytes[k] == b']' {
+                    break;
+                }
+                k += 1;
+            }
+            if k >= bytes.len() || bytes[k] != b']' {
+                return None;
+            }
+            let raw_label = &slice[i + 2..k];
+            let effective = if raw_label.trim().is_empty() {
+                alt
+            } else {
+                raw_label
+            };
+            let key = normalize_ref_label(effective);
+            let dest = ref_defs.get(&key)?.clone();
+            Some((alt.to_string(), dest, k + 1))
+        }
+        _ => {
+            let key = normalize_ref_label(alt);
+            let dest = ref_defs.get(&key)?.clone();
+            Some((alt.to_string(), dest, i + 1))
+        }
+    }
 }
 
 fn split_image_dest_and_title(dest: &str) -> (&str, Option<&str>) {
@@ -2331,5 +2541,62 @@ mod tests {
         ));
         assert!(repaired.contains("```python\n\tlet x = 1\n\tand y = 2\n\tbad = \"\x0crac\"\n```"));
         assert!(repaired.contains("~~~sh\n\tand z = 3\n~~~"));
+    }
+
+    #[test]
+    fn preprocess_validates_reference_style_images_and_preserves_reference_links() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let bmp_path = data_dir.join("ref_bmp.bmp");
+        std::fs::write(&bmp_path, super::super::image_util::test_helpers::sample_2x2_bmp())
+            .unwrap();
+
+        let bad_svg = STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="http://127.0.0.1:9/x.png"/></svg>"#);
+        let good_svg = STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#);
+
+        let md = format!(
+            concat!(
+                "Missing asset: ![MissingRef][miss]\n\n",
+                "Bad SVG ref: ![BadSvg][badsvg]\n\n",
+                "Good SVG ref: ![GoodSvg][goodsvg]\n\n",
+                "Local BMP ref: ![LocalBmp][bmpref]\n\n",
+                "Collapsed ref: ![bmpref][]\n\n",
+                "Normal ref link: [Visit Docs][docs]\n\n",
+                "[miss]: assets/nonexistent.png\n",
+                "[badsvg]: data:image/svg+xml;base64,{}\n",
+                "[goodsvg]: data:image/svg+xml;base64,{}\n",
+                "[bmpref]: {}\n",
+                "[docs]: https://example.com/docs\n",
+            ),
+            bad_svg,
+            good_svg,
+            bmp_path.display(),
+        );
+
+        let out = preprocess_knowstar_doc(
+            &md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            PreprocessTarget::PandocTypst,
+            Some(&data_dir),
+        );
+
+        assert!(out.warnings.contains(&"asset_skipped".to_string()));
+        assert!(out.markdown.contains("Missing asset: [MissingRef]"));
+        assert!(out.markdown.contains("Bad SVG ref: [BadSvg]"));
+        assert!(!out.markdown.contains("![MissingRef]"));
+        assert!(!out.markdown.contains("![BadSvg]"));
+        assert!(!out.markdown.contains("![GoodSvg][goodsvg]"));
+        assert!(out.markdown.contains("Normal ref link: [Visit Docs][docs]"));
+        assert!(out.markdown.contains("[docs]: https://example.com/docs"));
+        // Valid SVG and transcoded BMP must both be staged in assets/
+        assert_eq!(out.assets.len(), 2);
+        assert!(out.assets.iter().any(|a| a.archive_rel_path.ends_with("_inline.svg")));
+        assert!(out.assets.iter().any(|a| a.archive_rel_path.ends_with(".png")));
     }
 }
