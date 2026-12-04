@@ -14,6 +14,7 @@ use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc};
 use super::{ExportFormat, ExportResult};
 
 const REFERENCE_DOCX_BYTES: &[u8] = include_bytes!("../../assets/reference.docx");
+const KNOWSTAR_DOCX_LUA: &str = include_str!("../../assets/pandoc/knowstar-docx.lua");
 const PANDOC_FROM_FORMAT: &str =
     "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
@@ -43,6 +44,7 @@ pub async fn export_docx(
     let temp = tempdir()
         .map_err(|e| AppError::export_failed(format!("Failed to create temp directory: {e}")))?;
     let input_md = temp.path().join("input.md");
+    let lua_filter = temp.path().join("knowstar-docx.lua");
     let ref_docx = temp.path().join("reference.docx");
     let temp_out = temp.path().join("output.docx");
 
@@ -64,6 +66,8 @@ pub async fn export_docx(
 
     std::fs::write(&input_md, preprocessed.markdown.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write staging Markdown: {e}")))?;
+    std::fs::write(&lua_filter, KNOWSTAR_DOCX_LUA.as_bytes())
+        .map_err(|e| AppError::export_failed(format!("Failed to write DOCX Lua filter: {e}")))?;
     std::fs::write(&ref_docx, REFERENCE_DOCX_BYTES)
         .map_err(|e| AppError::export_failed(format!("Failed to write reference.docx: {e}")))?;
 
@@ -72,6 +76,8 @@ pub async fn export_docx(
         .arg(&input_md)
         .arg(format!("--from={PANDOC_FROM_FORMAT}"))
         .arg("--to=docx")
+        .arg("--lua-filter")
+        .arg(&lua_filter)
         .arg(format!("--reference-doc={}", ref_docx.display()))
         .arg("--resource-path")
         .arg(temp.path())
@@ -99,8 +105,15 @@ pub async fn export_docx(
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     for line in stderr_str.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("[WARNING]") && !warnings.iter().any(|w| w == trimmed) {
-            warnings.push(trimmed.to_string());
+        if let Some(rest) = trimmed.strip_prefix("[WARNING]") {
+            let msg = if rest.trim() == "asset_skipped" {
+                "asset_skipped"
+            } else {
+                trimmed
+            };
+            if !warnings.iter().any(|w| w == msg) {
+                warnings.push(msg.to_string());
+            }
         }
     }
 
@@ -435,6 +448,74 @@ mod tests {
             "word/document.xml must contain escaped literal XML text, got: {doc_xml}"
         );
         assert_xml_tags_balanced(&doc_xml);
+    }
+
+    #[tokio::test]
+    async fn export_docx_blocks_outbound_http_and_anchor_images() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("pandoc must be available locally to run real DOCX SSRF test");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((_stream, _addr)) = listener.accept() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let out_docx = dir.path().join("no_ssrf.docx");
+        let md = format!(
+            concat!(
+                "# Remote Image Guard\n\n",
+                "See ![probe](http://127.0.0.1:{port}/ssrf-probe.png)\n\n",
+                "Ref ![refprobe][r]\n\n",
+                "HTML <img src=\"http://127.0.0.1:{port}/html-probe.png\" alt=\"h\">\n\n",
+                "Anchor ![pic](#anchor)\n\n",
+                "[r]: http://127.0.0.1:{port}/ref-probe.png\n",
+            ),
+            port = port
+        );
+
+        let res = export_docx(
+            &md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_docx,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_docx must succeed without outbound HTTP fetches");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "Pandoc made outbound HTTP request(s)");
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
+        assert_eq!(res.format, ExportFormat::Docx);
+        assert!(res.bytes_written > 1000);
     }
 
     fn assert_xml_tags_balanced(xml: &str) {

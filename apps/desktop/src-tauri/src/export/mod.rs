@@ -1,6 +1,7 @@
 pub mod anki;
 pub mod discovery;
 pub mod docx;
+pub mod image_util;
 pub mod markdown;
 pub mod mindmap;
 pub mod pdf;

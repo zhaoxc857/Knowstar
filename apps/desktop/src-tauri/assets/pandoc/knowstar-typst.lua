@@ -7,6 +7,27 @@ local CALLOUT_MAP = {
   CalloutCaution = "caution",
 }
 
+local TYPST_DATA_PREFIXES = {
+  "data:image/png",
+  "data:image/jpeg",
+  "data:image/jpg",
+  "data:image/gif",
+  "data:image/webp",
+  "data:image/svg+xml",
+}
+
+local function is_typst_safe_data_uri(lower)
+  for _, prefix in ipairs(TYPST_DATA_PREFIXES) do
+    if lower:sub(1, #prefix) == prefix then
+      local next_ch = lower:sub(#prefix + 1, #prefix + 1)
+      if next_ch == ";" or next_ch == "," then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 function Div(el)
   local style = el.attributes["custom-style"]
   if style == nil then
@@ -25,4 +46,24 @@ function Div(el)
   end
   table.insert(out, pandoc.RawBlock("typst", "]"))
   return out
+end
+
+-- Degrade any reference-style or unvalidated non-local/unsupported image destinations
+-- before Typst compilation so they cannot fail with network/file/format errors.
+function Image(el)
+  local src = el.src or ""
+  local lower = string.lower(src)
+  local is_staged_asset = src:match("^assets/[^/%.][^/]*$") ~= nil
+    and not src:find("..", 1, true)
+    and not lower:match("%.bmp$")
+    and not lower:match("%.tiff?$")
+  if is_staged_asset or is_typst_safe_data_uri(lower) then
+    return nil
+  end
+  io.stderr:write("[WARNING] asset_skipped\n")
+  local alt = pandoc.utils.stringify(el.caption)
+  if alt == "" then
+    return {}
+  end
+  return pandoc.Str("[" .. alt .. "]")
 end

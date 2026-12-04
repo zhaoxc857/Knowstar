@@ -67,18 +67,125 @@ def _sanitize_tag(raw: str) -> str:
 
 _CITE_TOKEN_RE = re.compile(r"\[\[cite:[^\]\n|]+(?:\|([^\]\n]*))?\]\]")
 _EMPTY_SOURCES_LINE_RE = re.compile(r"(?m)^[ \t]*(?:Sources|依据)\s*[:：]\s*$")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"[ \t]+([.,;:!?])")
+
+
+def _replace_cite_match(match: re.Match[str]) -> str:
+    label = (match.group(1) or "").strip()
+    return f"[{label}]" if label else ""
+
+
+def _clean_prose_segment(segment: str) -> str:
+    cleaned = _CITE_TOKEN_RE.sub(_replace_cite_match, segment)
+    cleaned = _EMPTY_SOURCES_LINE_RE.sub("", cleaned)
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+def _find_closing_backtick_run(text: str, start: int, tick_count: int) -> int | None:
+    n = len(text)
+    i = start
+    while i < n:
+        if text[i] == "`":
+            run = 0
+            while i + run < n and text[i + run] == "`":
+                run += 1
+            if run == tick_count:
+                return i + run
+            i += run
+        else:
+            i += 1
+    return None
 
 
 def _strip_raw_cite_tokens(raw: str) -> str:
-    def _replace_cite(match: re.Match[str]) -> str:
-        label = (match.group(1) or "").strip()
-        return f"[{label}]" if label else ""
+    lines = raw.splitlines(keepends=True)
+    segments: list[tuple[bool, str]] = []
+    prose_buf: list[str] = []
+    fence_buf: list[str] = []
+    in_fence: tuple[str, int] | None = None
 
-    cleaned = _CITE_TOKEN_RE.sub(_replace_cite, raw)
-    cleaned = _EMPTY_SOURCES_LINE_RE.sub("", cleaned)
-    cleaned = re.sub(r"[ \t]+([.,;:!?])", r"\1", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
+    for line in lines:
+        stripped = line.lstrip(" ")
+        if in_fence is not None:
+            fence_buf.append(line)
+            fc, flen = in_fence
+            content = line.rstrip("\r\n").lstrip(" ")
+            run = 0
+            while run < len(content) and content[run] == fc:
+                run += 1
+            if run >= flen and content[run:].strip() == "":
+                segments.append((True, "".join(fence_buf)))
+                fence_buf.clear()
+                in_fence = None
+            continue
+
+        first = stripped[:1]
+        if first in ("`", "~"):
+            content = stripped.rstrip("\r\n")
+            run = 0
+            while run < len(content) and content[run] == first:
+                run += 1
+            info = content[run:]
+            if run >= 3 and (first == "~" or "`" not in info):
+                if prose_buf:
+                    segments.append((False, "".join(prose_buf)))
+                    prose_buf.clear()
+                in_fence = (first, run)
+                fence_buf.append(line)
+                continue
+
+        prose_buf.append(line)
+
+    if fence_buf:
+        segments.append((True, "".join(fence_buf)))
+    if prose_buf:
+        segments.append((False, "".join(prose_buf)))
+
+    rendered_parts: list[str] = []
+    for is_fence, seg in segments:
+        if is_fence:
+            rendered_parts.append(seg)
+        else:
+            rendered_parts.append(_clean_prose_or_multiline_inline(seg))
+
+    return "".join(rendered_parts).strip()
+
+
+def _clean_prose_or_multiline_inline(segment: str) -> str:
+    parts: list[tuple[bool, str]] = []
+    prose_start = 0
+    i = 0
+    n = len(segment)
+    while i < n:
+        if segment[i] == "`":
+            run = 0
+            while i + run < n and segment[i + run] == "`":
+                run += 1
+            close_end = _find_closing_backtick_run(segment, i + run, run)
+            if close_end is not None and "\n\n" not in segment[i:close_end] and "\r\n\r\n" not in segment[i:close_end]:
+                if i > prose_start:
+                    parts.append((False, segment[prose_start:i]))
+                parts.append((True, segment[i:close_end]))
+                i = close_end
+                prose_start = i
+                continue
+            i += run
+        else:
+            i += 1
+    if prose_start < n:
+        parts.append((False, segment[prose_start:n]))
+
+    out: list[str] = []
+    for is_code, text in parts:
+        if is_code:
+            out.append(text)
+        else:
+            out.append(_clean_prose_segment(text))
+    combined = "".join(out)
+    # Collapse any triple+ newlines formed when an empty Sources: line was removed adjacent to code.
+    # Only touch runs outside inline code spans (already joined; inline code spans had no \n\n).
+    return combined
 
 
 def _render_card_html(raw: str) -> str:

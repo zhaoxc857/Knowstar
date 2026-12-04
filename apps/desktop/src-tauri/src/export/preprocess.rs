@@ -16,6 +16,7 @@ pub struct CollectedAsset {
     pub original_ref: String,
     pub source_path: PathBuf,
     pub archive_rel_path: String,
+    pub transcoded_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1250,10 +1251,48 @@ impl<'a> Scanner<'a> {
 
         if lower.starts_with("http://")
             || lower.starts_with("https://")
-            || lower.starts_with("data:")
             || path_token.starts_with('#')
         {
-            return format!("![{alt}]({dest_trimmed})");
+            return match self.target {
+                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                    format!("![{alt}]({dest_trimmed})")
+                }
+                PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
+                    self.add_warning("asset_skipped");
+                    fallback_image_text(alt)
+                }
+            };
+        }
+
+        if lower.starts_with("data:") {
+            return match self.target {
+                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                    format!("![{alt}]({dest_trimmed})")
+                }
+                PreprocessTarget::PandocDocx => {
+                    if lower.starts_with("data:image/") {
+                        format!("![{alt}]({dest_trimmed})")
+                    } else {
+                        self.add_warning("asset_skipped");
+                        fallback_image_text(alt)
+                    }
+                }
+                PreprocessTarget::PandocTypst => {
+                    match super::image_util::process_typst_data_uri(path_token) {
+                        Ok(rewritten_uri) => {
+                            if let Some(title) = title_suffix {
+                                format!("![{alt}]({rewritten_uri} {title})")
+                            } else {
+                                format!("![{alt}]({rewritten_uri})")
+                            }
+                        }
+                        Err(_) => {
+                            self.add_warning("asset_skipped");
+                            fallback_image_text(alt)
+                        }
+                    }
+                }
+            };
         }
 
         let candidate_path = parse_local_path_token(path_token);
@@ -1287,12 +1326,41 @@ impl<'a> Scanner<'a> {
             existing.clone()
         } else {
             let next_idx = self.assets.len() + 1;
-            let file_name = canonical_src
+            let base_file_name = canonical_src
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(sanitize_asset_filename)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("image_{next_idx}.png"));
+
+            let (file_name, transcoded_bytes) = if self.target == PreprocessTarget::PandocTypst {
+                let Ok(raw_bytes) = std::fs::read(&canonical_src) else {
+                    self.add_warning("asset_skipped");
+                    return fallback_image_text(alt);
+                };
+                let ext_hint = canonical_src.extension().and_then(|e| e.to_str());
+                let Ok(prepared) = super::image_util::prepare_typst_local_image(&raw_bytes, ext_hint)
+                else {
+                    self.add_warning("asset_skipped");
+                    return fallback_image_text(alt);
+                };
+                let current_ext = Path::new(&base_file_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                let adjusted_name = if current_ext.as_deref() == Some(prepared.ext) {
+                    base_file_name
+                } else {
+                    Path::new(&base_file_name)
+                        .with_extension(prepared.ext)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                (adjusted_name, prepared.transcoded_png)
+            } else {
+                (base_file_name, None)
+            };
+
             let rel = format!("assets/{next_idx}_{file_name}");
             self.assets_by_canonical
                 .insert(canonical_src.clone(), rel.clone());
@@ -1300,6 +1368,7 @@ impl<'a> Scanner<'a> {
                 original_ref: path_token.to_string(),
                 source_path: canonical_src.clone(),
                 archive_rel_path: rel.clone(),
+                transcoded_bytes,
             });
             rel
         };
@@ -1950,9 +2019,16 @@ mod tests {
 
     #[test]
     fn preprocess_markdown_strips_verbatim_prefix_and_pandoc_uses_rel_path() {
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
         let root = tempdir().unwrap();
         let img = root.path().join("diagram.png");
-        std::fs::write(&img, b"PNGDATA").unwrap();
+        std::fs::write(&img, VALID_1X1_PNG).unwrap();
         let md = format!("![Diagram]({})\n", img.display());
 
         let md_out = preprocess_knowstar_doc(
@@ -1981,6 +2057,7 @@ mod tests {
     #[test]
     fn preprocess_unresolvable_missing_and_directory_images_fallback_to_alt() {
         let data_dir = tempdir().unwrap();
+        let valid_data_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
         let md = format!(
             concat!(
                 "![MissingWin](C:\\nonexistent\\missing.png)\n",
@@ -1990,9 +2067,12 @@ mod tests {
                 "![Dir]({})\n",
                 "![](C:\\nonexistent\\empty_alt.png)\n",
                 "![Remote](https://example.com/a.png)\n",
-                "![Inline](data:image/png;base64,AAAA)\n",
+                "![Anchor](#anchor)\n",
+                "![InlineInvalid](data:image/png;base64,AAAA)\n",
+                "![InlineValid]({})\n",
             ),
-            data_dir.path().display()
+            data_dir.path().display(),
+            valid_data_png,
         );
 
         for root in [Some(data_dir.path()), None] {
@@ -2021,8 +2101,29 @@ mod tests {
                 assert!(!out.markdown.contains("secret.png"));
                 assert!(!out.markdown.contains("empty_alt.png"));
                 assert!(!out.markdown.contains("![Dir]"));
-                assert!(out.markdown.contains("![Remote](https://example.com/a.png)"));
-                assert!(out.markdown.contains("![Inline](data:image/png;base64,AAAA)"));
+                assert!(out.markdown.contains(&format!("![InlineValid]({valid_data_png})")));
+                match target {
+                    PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                        assert!(out.markdown.contains("![Remote](https://example.com/a.png)"));
+                        assert!(out.markdown.contains("![Anchor](#anchor)"));
+                        assert!(out.markdown.contains("![InlineInvalid](data:image/png;base64,AAAA)"));
+                    }
+                    PreprocessTarget::PandocDocx => {
+                        assert!(!out.markdown.contains("https://example.com/a.png"));
+                        assert!(out.markdown.contains("[Remote]"));
+                        assert!(!out.markdown.contains("(#anchor)"));
+                        assert!(out.markdown.contains("[Anchor]"));
+                        assert!(out.markdown.contains("![InlineInvalid](data:image/png;base64,AAAA)"));
+                    }
+                    PreprocessTarget::PandocTypst => {
+                        assert!(!out.markdown.contains("https://example.com/a.png"));
+                        assert!(out.markdown.contains("[Remote]"));
+                        assert!(!out.markdown.contains("(#anchor)"));
+                        assert!(out.markdown.contains("[Anchor]"));
+                        assert!(!out.markdown.contains("data:image/png;base64,AAAA"));
+                        assert!(out.markdown.contains("[InlineInvalid]"));
+                    }
+                }
             }
         }
     }

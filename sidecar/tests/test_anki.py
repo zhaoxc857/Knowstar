@@ -228,3 +228,39 @@ def test_export_anki_strips_raw_cite_tokens_and_renders_tables(tmp_path: Path) -
                 assert "Sources:" not in rows[1][0]
             finally:
                 conn.close()
+
+
+def test_render_card_html_preserves_fenced_and_inline_code_while_stripping_prose_citations() -> None:
+    from ks_sidecar.anki import _render_card_html, _strip_raw_cite_tokens
+
+    raw = (
+        "Prose explanation [[cite:ck_1|p.2]] .\n\n"
+        "Inline example `def f(x) : [[cite:ck_2|p.5]]` and ``nested `a : b` [[cite:ck_3]]`` here [[cite:ck_4]].\n\n"
+        "```python\n"
+        "def f(x) :\n"
+        "    return \"[[cite:ck_1|p.2]]\"\n"
+        "\n\n\n"
+        "Sources:\n"
+        "```\n\n"
+        "~~~rust\n"
+        "fn g(y : i32) { /* [[cite:ck_5|p.9]] */ }\n"
+        "~~~\n\n"
+        "Sources: [[cite:ck_6]]\n"
+    )
+
+    cleaned = _strip_raw_cite_tokens(raw)
+    assert "Prose explanation [p.2]." in cleaned
+    assert "`def f(x) : [[cite:ck_2|p.5]]`" in cleaned
+    assert "``nested `a : b` [[cite:ck_3]]``" in cleaned
+    assert "here." in cleaned
+    assert 'def f(x) :\n    return "[[cite:ck_1|p.2]]"\n\n\n\nSources:\n' in cleaned
+    assert "fn g(y : i32) { /* [[cite:ck_5|p.9]] */ }" in cleaned
+    assert not cleaned.endswith("Sources:")
+
+    rendered = _render_card_html(raw)
+    assert "def f(x) :" in rendered
+    assert 'return &quot;[[cite:ck_1|p.2]]&quot;' in rendered
+    assert "<code>def f(x) : [[cite:ck_2|p.5]]</code>" in rendered
+    assert "Prose explanation [p.2]." in rendered
+    assert "Sources: [[cite:ck_6]]" not in rendered
+

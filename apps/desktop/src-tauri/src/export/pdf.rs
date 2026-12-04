@@ -67,12 +67,21 @@ pub async fn export_pdf(
                 AppError::export_failed(format!("Failed to stage PDF asset dir: {e}"))
             })?;
         }
-        std::fs::copy(&asset.source_path, &dest).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to copy asset {} for PDF export: {e}",
-                asset.source_path.display()
-            ))
-        })?;
+        if let Some(ref bytes) = asset.transcoded_bytes {
+            std::fs::write(&dest, bytes).map_err(|e| {
+                AppError::export_failed(format!(
+                    "Failed to write transcoded asset {} for PDF export: {e}",
+                    asset.source_path.display()
+                ))
+            })?;
+        } else {
+            std::fs::copy(&asset.source_path, &dest).map_err(|e| {
+                AppError::export_failed(format!(
+                    "Failed to copy asset {} for PDF export: {e}",
+                    asset.source_path.display()
+                ))
+            })?;
+        }
     }
 
     std::fs::write(&input_md, preprocessed.markdown.as_bytes())
@@ -117,8 +126,15 @@ pub async fn export_pdf(
     let pandoc_stderr = String::from_utf8_lossy(&pandoc_out.stderr);
     for line in pandoc_stderr.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("[WARNING]") && !warnings.iter().any(|w| w == trimmed) {
-            warnings.push(trimmed.to_string());
+        if let Some(rest) = trimmed.strip_prefix("[WARNING]") {
+            let msg = if rest.trim() == "asset_skipped" {
+                "asset_skipped"
+            } else {
+                trimmed
+            };
+            if !warnings.iter().any(|w| w == msg) {
+                warnings.push(msg.to_string());
+            }
         }
     }
 
@@ -435,6 +451,80 @@ mod tests {
         .expect("export_pdf must treat {=typst} blocks as literal code without executing Typst directives");
 
         assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.bytes_written > 1000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"), "PDF must end with %%EOF");
+    }
+
+    #[tokio::test]
+    async fn export_pdf_transcodes_bmp_tiff_and_degrades_corrupt_and_remote_images() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let bmp_bytes = super::super::image_util::test_helpers::sample_2x2_bmp();
+        let tiff_bytes = super::super::image_util::test_helpers::sample_2x2_tiff();
+        let bmp_path = data_dir.join("photo.bmp");
+        let tiff_path = data_dir.join("scan.tiff");
+        let bad_png_path = data_dir.join("corrupt.png");
+        std::fs::write(&bmp_path, &bmp_bytes).unwrap();
+        std::fs::write(&tiff_path, &tiff_bytes).unwrap();
+        std::fs::write(&bad_png_path, b"not-a-valid-png-payload").unwrap();
+
+        let data_bmp = format!("data:image/bmp;base64,{}", STANDARD.encode(&bmp_bytes));
+        let data_tiff = format!("data:image/tiff;base64,{}", STANDARD.encode(&tiff_bytes));
+
+        let md = format!(
+            concat!(
+                "# Mixed Image Formats\n\n",
+                "Local BMP: ![LocalBmp]({})\n\n",
+                "Local TIFF: ![LocalTiff]({})\n\n",
+                "Corrupt PNG: ![BadPng]({})\n\n",
+                "Inline BMP: ![DataBmp]({})\n\n",
+                "Inline TIFF: ![DataTiff]({})\n\n",
+                "Remote HTTP: ![RemotePic](https://example.com/a.png)\n\n",
+                "Anchor: ![AnchorPic](#anchor)\n\n",
+                "Ref Remote: ![RefPic][extref]\n\n",
+                "[extref]: https://example.com/ref.png\n",
+            ),
+            bmp_path.display(),
+            tiff_path.display(),
+            bad_png_path.display(),
+            data_bmp,
+            data_tiff,
+        );
+
+        let out_pdf = dir.path().join("mixed_images.pdf");
+        let res = export_pdf(
+            "Mixed Images",
+            &md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            Some(&data_dir),
+        )
+        .await
+        .expect("export_pdf must transcode BMP/TIFF and degrade corrupt/remote/anchor images");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
         assert!(res.bytes_written > 1000);
         let bytes = std::fs::read(&out_pdf).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "PDF must start with %PDF-");

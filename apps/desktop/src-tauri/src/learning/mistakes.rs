@@ -2325,4 +2325,95 @@ mod tests {
         let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
         assert!(tail.contains("%%EOF"));
     }
+
+    #[tokio::test]
+    async fn mistake_export_pdf_handles_bmp_tiff_and_corrupt_mistake_photos() {
+        use crate::export::discovery::{resolve_pandoc, resolve_typst};
+        use crate::settings::{AppSettings, Theme, set_settings};
+
+        let settings = AppSettings {
+            ui_lang: "en-US".to_string(),
+            output_lang: Some("en-US".to_string()),
+            theme: Theme::Light,
+            roles: HashMap::new(),
+            pandoc_path: None,
+            typst_path: None,
+        };
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real mistake PDF test");
+        }
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let mistakes_dir = data_dir.join("mistakes");
+        std::fs::create_dir_all(&mistakes_dir).unwrap();
+
+        let bmp_path = mistakes_dir.join("m1.bmp");
+        let tiff_path = mistakes_dir.join("m2.tiff");
+        let corrupt_png_path = mistakes_dir.join("m3.png");
+        std::fs::write(&bmp_path, crate::export::image_util::test_helpers::sample_2x2_bmp()).unwrap();
+        std::fs::write(&tiff_path, crate::export::image_util::test_helpers::sample_2x2_tiff()).unwrap();
+        std::fs::write(&corrupt_png_path, b"CORRUPT_PNG").unwrap();
+
+        let conn = open_db(&data_dir.join("mistakes_img_pdf.db")).unwrap();
+        let course = course_create(&conn, "Photo Formats Course", None).unwrap();
+        let now = now_millis();
+        set_settings(&conn, &settings).unwrap();
+
+        for (id, img, stem) in [
+            ("m_bmp", &bmp_path, "BMP mistake photo"),
+            ("m_tiff", &tiff_path, "TIFF mistake photo"),
+            ("m_bad", &corrupt_png_path, "Corrupt PNG mistake photo"),
+        ] {
+            conn.execute(
+                "INSERT INTO mistake (id, course_id, status, error_type, source_image_path, stem, created_at, updated_at)
+                 VALUES (?1, ?2, 'open', 'knowledge_gap', ?3, ?4, ?5, ?5)",
+                params![id, course.id, img.to_string_lossy().as_ref(), stem, now],
+            )
+            .unwrap();
+        }
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        let out_pdf = dir.path().join("mistakes_photos.pdf");
+        let res = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Pdf,
+                output_path: out_pdf.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Mistake Photos PDF".to_string()),
+            },
+        )
+        .await
+        .expect("mistake_export(Pdf) must succeed on BMP, TIFF, and corrupt PNG photos");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
+        assert!(res.bytes_written > 2000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]);
+        assert!(tail.contains("%%EOF"));
+    }
 }
