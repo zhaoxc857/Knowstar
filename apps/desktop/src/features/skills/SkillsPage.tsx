@@ -4,15 +4,22 @@ import {
   Check,
   Copy,
   Download,
+  ExternalLink,
   FileUp,
+  GitCommitHorizontal,
+  Info,
+  Loader2,
   Pencil,
   Plus,
   Puzzle,
+  Scale,
   Search,
+  Star,
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
+import { formatSkillStars } from "@/components/SkillAddonSelector";
 import { EmptyState, PageHeader } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,11 +34,12 @@ import { Input, Select } from "@/components/ui/form";
 import { SkillEditorModal } from "@/features/skills/SkillEditorModal";
 import { SkillImportModal } from "@/features/skills/SkillImportModal";
 import { useErrorText } from "@/lib/errors";
+import { isSafeGitHubUrl, openExternalGitHubUrl } from "@/lib/external";
 import { api, type SkillDetail, type SkillStepDef, type SkillView } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 type InspectorTab = "overview" | "prompts" | "yaml";
-type SourceFilter = "all" | "builtin" | "custom";
+type SourceFilter = "all" | "builtin" | "community" | "custom";
 
 function localizedText(map: Record<string, string>, lang: string, fallback: string): string {
   return map[lang] ?? map["en-US"] ?? map["zh-CN"] ?? Object.values(map)[0] ?? fallback;
@@ -103,26 +111,65 @@ export function SkillsPage() {
     queryFn: async () => (await api.skillList()) ?? [],
   });
 
+  const allSkills = useMemo(() => skillsQuery.data ?? [], [skillsQuery.data]);
+
+  const sourceCounts = useMemo(() => {
+    let builtin = 0;
+    let community = 0;
+    let custom = 0;
+    for (const s of allSkills) {
+      if (s.source === "builtin") builtin += 1;
+      else if (s.source === "community") community += 1;
+      else if (s.source === "custom" || s.source === "skill_md") custom += 1;
+    }
+    return {
+      all: allSkills.length,
+      builtin,
+      community,
+      custom,
+    };
+  }, [allSkills]);
+
+  const communitySkills = useMemo(
+    () => allSkills.filter((s) => s.source === "community"),
+    [allSkills],
+  );
+  const enabledCommunityCount = useMemo(
+    () => communitySkills.filter((s) => s.enabled).length,
+    [communitySkills],
+  );
+
   const filteredSkills = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return (skillsQuery.data ?? []).filter((skill) => {
+    return allSkills.filter((skill) => {
       if (stageFilter !== "all" && skill.stage !== stageFilter) return false;
       if (sourceFilter === "builtin" && skill.source !== "builtin") return false;
-      if (sourceFilter === "custom" && skill.source === "builtin") return false;
+      if (sourceFilter === "community" && skill.source !== "community") return false;
+      if (sourceFilter === "custom" && skill.source !== "custom" && skill.source !== "skill_md") {
+        return false;
+      }
       if (!q) return true;
       const zhName = (skill.name["zh-CN"] ?? "").toLowerCase();
       const enName = (skill.name["en-US"] ?? "").toLowerCase();
       const zhDesc = (skill.description["zh-CN"] ?? "").toLowerCase();
       const enDesc = (skill.description["en-US"] ?? "").toLowerCase();
+      const repo = (skill.attribution?.repo ?? "").toLowerCase();
+      const author = (skill.attribution?.author ?? "").toLowerCase();
+      const category = (skill.attribution?.category ?? "").toLowerCase();
+      const license = (skill.attribution?.license ?? "").toLowerCase();
       return (
         skill.id.toLowerCase().includes(q) ||
         zhName.includes(q) ||
         enName.includes(q) ||
         zhDesc.includes(q) ||
-        enDesc.includes(q)
+        enDesc.includes(q) ||
+        repo.includes(q) ||
+        author.includes(q) ||
+        category.includes(q) ||
+        license.includes(q)
       );
     });
-  }, [search, skillsQuery.data, sourceFilter, stageFilter]);
+  }, [allSkills, search, sourceFilter, stageFilter]);
 
   useEffect(() => {
     if (filteredSkills.length === 0) {
@@ -152,6 +199,35 @@ export function SkillsPage() {
     },
     onError: (err) => {
       setActionError(errorText(err));
+    },
+  });
+
+  const bulkCommunityMutation = useMutation({
+    mutationFn: async (enabled: boolean) => {
+      const targets = communitySkills.filter((s) => s.enabled !== enabled);
+      if (targets.length === 0) return;
+      const results = await Promise.allSettled(
+        targets.map((s) => api.skillToggle(s.id, enabled)),
+      );
+      const firstRejected = results.find(
+        (r): r is PromiseRejectedResult => r.status === "rejected",
+      );
+      if (firstRejected) {
+        throw firstRejected.reason;
+      }
+    },
+    onSuccess: async () => {
+      setActionError(null);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["skills"] }),
+        selectedSlug
+          ? qc.invalidateQueries({ queryKey: ["skill", selectedSlug] })
+          : Promise.resolve(),
+      ]);
+    },
+    onError: async (err) => {
+      setActionError(errorText(err));
+      await qc.invalidateQueries({ queryKey: ["skills"] });
     },
   });
 
@@ -235,44 +311,149 @@ export function SkillsPage() {
         }
       />
 
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="relative min-w-[220px] flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            data-testid="skills-search-input"
-            className="pl-9"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("skills.searchPlaceholder")}
-          />
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div
+            role="tablist"
+            aria-label={t("skills.allSources")}
+            className="inline-flex flex-wrap items-center rounded-lg border border-border bg-muted/35 p-1 text-xs"
+          >
+            {(
+              [
+                { value: "all", label: t("skills.sources.all"), count: sourceCounts.all },
+                { value: "builtin", label: t("skills.sources.builtin"), count: sourceCounts.builtin },
+                {
+                  value: "community",
+                  label: t("skills.sources.community"),
+                  count: sourceCounts.community,
+                },
+                {
+                  value: "custom",
+                  label: t("skills.sources.customShort"),
+                  count: sourceCounts.custom,
+                },
+              ] as const
+            ).map((tab) => {
+              const active = sourceFilter === tab.value;
+              return (
+                <button
+                  key={tab.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`skills-source-tab-${tab.value}`}
+                  onClick={() => setSourceFilter(tab.value)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors",
+                    active
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span>{tab.label}</span>
+                  <span
+                    className={cn(
+                      "rounded-full px-1.5 py-0 text-[10px] tabular-nums",
+                      active ? "bg-primary/15 text-primary" : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {communitySkills.length > 0 && (
+            <div
+              data-testid="skills-community-bulk-controls"
+              className="flex flex-wrap items-center gap-2 text-xs"
+            >
+              <span className="text-muted-foreground">
+                {t("skills.communityBulk.summary", {
+                  enabled: enabledCommunityCount,
+                  total: communitySkills.length,
+                })}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="skills-community-enable-all"
+                disabled={
+                  bulkCommunityMutation.isPending ||
+                  enabledCommunityCount === communitySkills.length
+                }
+                onClick={() => bulkCommunityMutation.mutate(true)}
+                className="h-7 px-2.5 text-xs"
+              >
+                {bulkCommunityMutation.isPending && bulkCommunityMutation.variables === true && (
+                  <Loader2 className="size-3 animate-spin" />
+                )}
+                {bulkCommunityMutation.isPending && bulkCommunityMutation.variables === true
+                  ? t("skills.communityBulk.updating")
+                  : t("skills.communityBulk.enableAll")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="skills-community-disable-all"
+                disabled={bulkCommunityMutation.isPending || enabledCommunityCount === 0}
+                onClick={() => bulkCommunityMutation.mutate(false)}
+                className="h-7 px-2.5 text-xs"
+              >
+                {bulkCommunityMutation.isPending && bulkCommunityMutation.variables === false && (
+                  <Loader2 className="size-3 animate-spin" />
+                )}
+                {bulkCommunityMutation.isPending && bulkCommunityMutation.variables === false
+                  ? t("skills.communityBulk.updating")
+                  : t("skills.communityBulk.disableAll")}
+              </Button>
+            </div>
+          )}
         </div>
 
-        <Select
-          data-testid="skills-stage-filter"
-          className="w-40"
-          value={stageFilter}
-          onChange={(e) => setStageFilter(e.target.value)}
-          aria-label={t("skills.allStages")}
-        >
-          <option value="all">{t("skills.allStages")}</option>
-          {(["preview", "learn", "practice", "mistakes", "review", "any"] as const).map((st) => (
-            <option key={st} value={st}>
-              {t(`skills.stages.${st}`)}
-            </option>
-          ))}
-        </Select>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative min-w-[220px] flex-1">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              data-testid="skills-search-input"
+              className="pl-9"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t("skills.searchPlaceholder")}
+            />
+          </div>
 
-        <Select
-          data-testid="skills-source-filter"
-          className="w-40"
-          value={sourceFilter}
-          onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
-          aria-label={t("skills.allSources")}
-        >
-          <option value="all">{t("skills.sources.all")}</option>
-          <option value="builtin">{t("skills.sources.builtin")}</option>
-          <option value="custom">{t("skills.sources.custom")}</option>
-        </Select>
+          <Select
+            data-testid="skills-stage-filter"
+            className="w-40"
+            value={stageFilter}
+            onChange={(e) => setStageFilter(e.target.value)}
+            aria-label={t("skills.allStages")}
+          >
+            <option value="all">{t("skills.allStages")}</option>
+            {(["preview", "learn", "practice", "mistakes", "review", "any"] as const).map((st) => (
+              <option key={st} value={st}>
+                {t(`skills.stages.${st}`)}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            data-testid="skills-source-filter"
+            className="w-44"
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
+            aria-label={t("skills.allSources")}
+          >
+            <option value="all">{t("skills.sources.all")}</option>
+            <option value="builtin">{t("skills.sources.builtin")}</option>
+            <option value="community">{t("skills.sources.community")}</option>
+            <option value="custom">{t("skills.sources.custom")}</option>
+          </Select>
+        </div>
       </div>
 
       {(skillsQuery.error || actionError) && (
@@ -303,6 +484,8 @@ export function SkillsPage() {
               const title = localizedText(skill.name, i18n.language, skill.id);
               const desc = localizedText(skill.description, i18n.language, "");
               const isBuiltin = skill.source === "builtin";
+              const isCommunity = skill.source === "community";
+              const attr = skill.attribution;
               return (
                 <div
                   key={skill.id}
@@ -338,7 +521,7 @@ export function SkillsPage() {
                       aria-checked={skill.enabled}
                       aria-label={t("skills.toggleAria", { name: title })}
                       data-testid={`skill-toggle-${skill.id}`}
-                      disabled={toggleMutation.isPending}
+                      disabled={toggleMutation.isPending || bulkCommunityMutation.isPending}
                       onClick={(e) => {
                         e.stopPropagation();
                         toggleMutation.mutate({
@@ -367,15 +550,42 @@ export function SkillsPage() {
                         "text-[10px]",
                         isBuiltin
                           ? "bg-muted text-muted-foreground"
-                          : "border-primary/40 bg-primary/10 text-primary",
+                          : isCommunity
+                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                            : "border-primary/40 bg-primary/10 text-primary",
                       )}
                     >
                       {isBuiltin
                         ? t("skills.builtinBadge")
-                        : skill.source === "skill_md"
-                          ? t("skills.importedBadge")
-                          : t("skills.customBadge")}
+                        : isCommunity
+                          ? t("skills.communityBadge")
+                          : skill.source === "skill_md"
+                            ? t("skills.importedBadge")
+                            : t("skills.customBadge")}
                     </Badge>
+                    {isCommunity && attr && (
+                      <>
+                        <Badge
+                          data-testid={`skill-stars-${skill.id}`}
+                          className="gap-0.5 border-amber-500/40 bg-amber-500/10 text-[10px] tabular-nums text-amber-800 dark:text-amber-300"
+                        >
+                          ★ {formatSkillStars(attr.stars)}
+                        </Badge>
+                        <Badge
+                          data-testid={`skill-license-${skill.id}`}
+                          className="bg-background font-mono text-[10px] text-muted-foreground"
+                        >
+                          {attr.license}
+                        </Badge>
+                        {attr.category && (
+                          <Badge className="bg-background text-[10px] text-muted-foreground">
+                            {t(`skills.categories.${attr.category}`, {
+                              defaultValue: attr.category,
+                            })}
+                          </Badge>
+                        )}
+                      </>
+                    )}
                     <Badge className="bg-background text-[10px]">
                       {t(`skills.stages.${skill.stage}`, { defaultValue: skill.stage })}
                     </Badge>
@@ -431,7 +641,7 @@ export function SkillsPage() {
                         {t("skills.actions.duplicate")}
                       </Button>
 
-                      {detail.source !== "builtin" && (
+                      {detail.source !== "builtin" && detail.source !== "community" && (
                         <Button
                           type="button"
                           variant="outline"
@@ -472,7 +682,7 @@ export function SkillsPage() {
                           : t("skills.actions.copyMd")}
                       </Button>
 
-                      {detail.source !== "builtin" && (
+                      {detail.source !== "builtin" && detail.source !== "community" && (
                         <Button
                           type="button"
                           variant="destructive"
@@ -491,6 +701,136 @@ export function SkillsPage() {
                     <p className="mt-2 rounded-md bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
                       {t("skills.readonlyBuiltinHint")}
                     </p>
+                  )}
+
+                  {detail.source === "community" && (
+                    <div className="mt-2 space-y-2.5">
+                      <p className="rounded-md bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
+                        {t("skills.readonlyCommunityHint")}
+                      </p>
+
+                      {detail.attribution && (
+                        <div
+                          data-testid="skill-attribution-card"
+                          className="space-y-2.5 rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-foreground">
+                                {t("skills.attribution.title")}
+                              </span>
+                              {isSafeGitHubUrl(detail.attribution.repoUrl) ? (
+                                <a
+                                  href={detail.attribution.repoUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  data-testid="skill-attribution-repo-link"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    void openExternalGitHubUrl(detail.attribution!.repoUrl);
+                                  }}
+                                  className="inline-flex items-center gap-1 font-mono font-medium text-primary hover:underline"
+                                >
+                                  {detail.attribution.repo}
+                                  <ExternalLink className="size-3" />
+                                </a>
+                              ) : (
+                                <span className="font-mono text-muted-foreground">
+                                  {detail.attribution.repo}
+                                </span>
+                              )}
+                            </div>
+
+                            {isSafeGitHubUrl(detail.attribution.url) && (
+                              <a
+                                href={detail.attribution.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid="skill-attribution-file-link"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  void openExternalGitHubUrl(detail.attribution!.url);
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                              >
+                                {t("skills.attribution.sourceFile")}
+                                <ExternalLink className="size-3" />
+                              </a>
+                            )}
+                          </div>
+
+                          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                            <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                              <Star className="size-3.5 shrink-0 fill-amber-500 text-amber-500" />
+                              <span className="font-medium tabular-nums">
+                                {detail.attribution.stars.toLocaleString()}
+                              </span>
+                              <span className="truncate text-[11px] text-muted-foreground">
+                                ({t("skills.attribution.verifiedAt", {
+                                  date: detail.attribution.starsVerifiedAt,
+                                })})
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                              <Scale className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="text-muted-foreground">
+                                {t("skills.attribution.license")}:
+                              </span>
+                              <span className="font-mono font-medium">
+                                {detail.attribution.license}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                              <GitCommitHorizontal className="size-3.5 shrink-0 text-muted-foreground" />
+                              <span className="text-muted-foreground">
+                                {t("skills.attribution.commit")}:
+                              </span>
+                              <span
+                                className="font-mono font-medium"
+                                title={detail.attribution.commitSha}
+                              >
+                                {detail.attribution.commitSha.slice(0, 8)}
+                              </span>
+                            </div>
+
+                            <div className="truncate rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                              <span className="text-muted-foreground">
+                                {t("skills.attribution.author")}:{" "}
+                              </span>
+                              <span className="font-medium">{detail.attribution.author}</span>
+                            </div>
+
+                            <div className="truncate rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                              <span className="text-muted-foreground">
+                                {t("skills.attribution.category")}:{" "}
+                              </span>
+                              <span className="font-medium">
+                                {t(`skills.categories.${detail.attribution.category}`, {
+                                  defaultValue: detail.attribution.category,
+                                })}
+                              </span>
+                            </div>
+                          </div>
+
+                          {detail.attribution.adaptedNote && (
+                            <div
+                              data-testid="skill-adapted-note"
+                              className="flex items-start gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-200"
+                            >
+                              <Info className="mt-0.5 size-3.5 shrink-0" />
+                              <div>
+                                <span className="font-semibold">
+                                  {t("skills.attribution.adaptedTitle")}:{" "}
+                                </span>
+                                <span>{detail.attribution.adaptedNote}</span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   )}
 
                   <div className="mt-3 grid gap-2 text-xs sm:grid-cols-4">

@@ -16,6 +16,7 @@ import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { DocRenderer } from "@/components/DocRenderer";
 import { ExportModal } from "@/components/ExportModal";
+import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -81,6 +82,7 @@ export function ReviewPanel({
   const effectiveOutLang = i18n.language.startsWith("zh") ? "zh-CN" : "en-US";
 
   const [subTab, setSubTab] = useState<ReviewSubTab>("flashcards");
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [showBack, setShowBack] = useState(false);
   const [ankiFormat, setAnkiFormat] = useState<AnkiExportFormat>("apkg");
   const [ankiResult, setAnkiResult] = useState<ExportAnkiResult | null>(null);
@@ -156,6 +158,7 @@ export function ReviewPanel({
           scopeKind,
           scopeId,
           outLang: effectiveOutLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
@@ -173,6 +176,7 @@ export function ReviewPanel({
           scopeId,
           detail: "standard",
           outLang: effectiveOutLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
@@ -276,6 +280,16 @@ export function ReviewPanel({
         >
           {actionError}
         </div>
+      )}
+
+      {subTab !== "graph" && (
+        <SkillAddonSelector
+          stage="review"
+          scopeKind={scopeKind}
+          selectedIds={addonSkillIds}
+          onChange={setAddonSkillIds}
+          compact
+        />
       )}
 
       {/* Sub-tab 1: FSRS Flashcard Reviewer & Anki Export */}

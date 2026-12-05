@@ -12,7 +12,7 @@ use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
 use crate::tutor::citations::{normalize_tutor_citations, resolve_and_serialize_citations};
-use crate::tutor::context::{BuildTutorContextParams, build_tutor_context};
+use crate::tutor::context::{BuildTutorContextParams, build_tutor_context_with_addons};
 use crate::tutor::repo::{
     InsertTutorMessageParams, delete_message, get_session, insert_message,
     maybe_auto_title_session, normalize_opt, now_iso, touch_session_updated,
@@ -77,7 +77,7 @@ pub async fn tutor_send_with_emitter(
     let stream_id = Uuid::now_v7().to_string();
 
     // Synchronous validation, provider resolution, and message persistence before spawning
-    let (session, provider_id, model, provider, out_lang, context_window) = {
+    let (session, provider_id, model, provider, out_lang, context_window, addon_guidance) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let session = get_session(&conn, &input.session_id)?;
         validate_focus_overrides(
@@ -87,6 +87,17 @@ pub async fn tutor_send_with_emitter(
             focus_mistake_id.as_deref(),
             focus_artifact_id.as_deref(),
         )?;
+        let addon_guidance = match input.addon_skill_ids.as_deref() {
+            Some(ids) if !ids.is_empty() => {
+                let resolved = crate::skills::resolve_addon_skill_guidance(&conn, None, ids)?;
+                if resolved.guidance.is_empty() {
+                    None
+                } else {
+                    Some(resolved.guidance)
+                }
+            }
+            _ => None,
+        };
 
         let explicit_provider =
             normalize_opt(input.provider_id.as_deref()).or_else(|| session.provider_id.clone());
@@ -147,7 +158,15 @@ pub async fn tutor_send_with_emitter(
         )?;
         maybe_auto_title_session(&conn, &session, trimmed_content, &now_assistant)?;
 
-        (session, provider_id, model, provider, out_lang, context_window)
+        (
+            session,
+            provider_id,
+            model,
+            provider,
+            out_lang,
+            context_window,
+            addon_guidance,
+        )
     };
 
     let cancel = CancellationToken::new();
@@ -191,7 +210,7 @@ pub async fn tutor_send_with_emitter(
                 }));
                 return;
             }
-            res = build_tutor_context(
+            res = build_tutor_context_with_addons(
                 &state,
                 BuildTutorContextParams {
                     session: &session,
@@ -206,6 +225,7 @@ pub async fn tutor_send_with_emitter(
                     out_lang: &out_lang,
                     exclude_msg_ids: &exclude_ids,
                 },
+                addon_guidance.as_deref(),
             ) => res,
         };
 

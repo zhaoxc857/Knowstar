@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { ConfirmModal } from "@/components/ConfirmModal";
+import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
@@ -26,6 +27,7 @@ export function TutorDrawer() {
   const [isNewDraft, setIsNewDraft] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
 
   const stream = useTutorStream();
 
@@ -213,6 +215,7 @@ export function TutorDrawer() {
       mistakeId: context.mistakeId ?? null,
       artifactId: context.artifactId ?? null,
       role: "main",
+      ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
     });
   }
 
@@ -391,6 +394,21 @@ export function TutorDrawer() {
           onCancel={stream.cancelStream}
           onNavigateCitation={handleNavigateCitation}
           onBeforeNavigateSettings={closeTutor}
+          composerExtra={
+            <SkillAddonSelector
+              stage="tutor"
+              scopeKind={
+                context.scopeType === "course" ||
+                context.scopeType === "plan" ||
+                context.scopeType === "material"
+                  ? context.scopeType
+                  : undefined
+              }
+              selectedIds={addonSkillIds}
+              onChange={setAddonSkillIds}
+              compact
+            />
+          }
         />
 
         <ConfirmModal

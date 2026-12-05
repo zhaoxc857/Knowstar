@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, ChevronUp, FileUp, FolderOpen, RotateCcw, SlidersHorizontal, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -196,6 +197,7 @@ export function QuestionGeneratorCard({
     "calculation",
   ]);
   const [selectedKpIds, setSelectedKpIds] = useState<string[]>([]);
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [outLang, setOutLang] = useState<string>("@ui");
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
@@ -278,6 +280,7 @@ export function QuestionGeneratorCard({
               }
             : null,
           outLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       );
@@ -557,6 +560,14 @@ export function QuestionGeneratorCard({
               </div>
             </div>
           )}
+
+          <SkillAddonSelector
+            stage="practice"
+            scopeKind={scopeKind}
+            selectedIds={addonSkillIds}
+            onChange={setAddonSkillIds}
+            compact
+          />
 
           {genError && (
             <div

@@ -71,6 +71,7 @@ pub fn run() {
                 log::warn!("Recovered {recovered_tasks} interrupted task(s) on startup");
             }
             skills::seed_builtin_skills(&conn)?;
+            skills::seed_community_skills(&conn)?;
 
             let resource_dir = app.path().resource_dir().ok();
             let http = reqwest::Client::builder()

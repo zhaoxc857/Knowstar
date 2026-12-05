@@ -629,4 +629,127 @@ describe("GenerationPanel", () => {
     fireEvent.click(screen.getByTestId("start-generation-btn"));
     expect(startedReqs).toHaveLength(0);
   });
+
+  it("renders community star badge on standalone skill card, passes addonSkillIds to estimate and start when selected, and omits when empty", async () => {
+    const communityObsidian: SkillView = {
+      id: "community.obsidian-markdown",
+      version: "1.0.0",
+      source: "community",
+      stage: "any",
+      scope: ["section", "material", "course", "plan"],
+      name: { "zh-CN": "Obsidian 笔记", "en-US": "Obsidian Markdown" },
+      description: { "zh-CN": "双链与 Callout", "en-US": "Wikilinks and callouts" },
+      params: {},
+      enabled: true,
+      outputType: "document",
+      attribution: {
+        repo: "obsidianmd/obsidian-skills",
+        repoUrl: "https://github.com/obsidianmd/obsidian-skills",
+        url: "https://github.com/obsidianmd/obsidian-skills/blob/9c9560a870fd490b0e1a847f2c8401a50e2d931d/plugins/obsidian/skills/obsidian-markdown/SKILL.md",
+        stars: 56284,
+        starsVerifiedAt: "2026-12-05",
+        license: "MIT",
+        author: "Obsidian",
+        commitSha: "9c9560a870fd490b0e1a847f2c8401a50e2d931d",
+        category: "notes",
+        path: "plugins/obsidian/skills/obsidian-markdown/SKILL.md",
+        adaptedNote: null,
+      },
+    };
+
+    const estimateCalls: RunSkillRequest[] = [];
+    const startedReqs: RunSkillRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "skill_list") return [...SKILLS, communityObsidian];
+      if (cmd === "material_get") return DETAIL_M1;
+      if (cmd === "skill_estimate_cost") {
+        const { req } = args as { req: RunSkillRequest };
+        estimateCalls.push(req);
+        const hasAddon = Boolean(req.addonSkillIds && req.addonSkillIds.length > 0);
+        return {
+          promptTokens: hasAddon ? 7500 : 6000,
+          completionTokens: 2000,
+          estimatedCostCny: hasAddon ? 0.022 : 0.018,
+          currency: "CNY",
+          stepCount: 2,
+          roleUsed: "main",
+          modelUsed: "deepseek-chat",
+          isDeepseekPricing: true,
+        } satisfies CostEstimate;
+      }
+      if (cmd === "task_start_skill") {
+        const { req } = args as { req: RunSkillRequest };
+        startedReqs.push(req);
+        return {
+          id: `t_${startedReqs.length}`,
+          kind: "skill",
+          skillId: req.skillId,
+          scopeKind: req.scopeKind,
+          scopeId: req.scopeId,
+          title: "Generated",
+          status: "running",
+          totalSteps: 2,
+          completedSteps: 0,
+          progressPct: 0,
+          actualPromptTokens: 0,
+          actualCompletionTokens: 0,
+          actualCostCny: 0,
+          errorCode: null,
+          errorMessage: null,
+          artifactId: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        } satisfies TaskView;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS} />,
+      { route: "/courses/c1", path: "/courses/:courseId" },
+    );
+
+    // Standalone community skill card renders community badge + star count
+    await screen.findByTestId("skill-option-community.obsidian-markdown");
+    expect(
+      screen.getByTestId("skill-community-badge-community.obsidian-markdown"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("skill-stars-community.obsidian-markdown").textContent).toContain(
+      "56.3k",
+    );
+
+    // Initial cost estimate omits addonSkillIds when empty
+    await waitFor(() => expect(estimateCalls.length).toBeGreaterThanOrEqual(1));
+    expect("addonSkillIds" in estimateCalls[estimateCalls.length - 1]).toBe(false);
+
+    // Start without addons -> omits addonSkillIds
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(startedReqs).toHaveLength(1));
+    expect("addonSkillIds" in startedReqs[0]).toBe(false);
+
+    // Select addon skill chip -> updates cost estimate and passes addonSkillIds to task_start_skill
+    fireEvent.click(await screen.findByTestId("skill-addon-chip-community.obsidian-markdown"));
+    await waitFor(() =>
+      expect(estimateCalls[estimateCalls.length - 1].addonSkillIds).toEqual([
+        "community.obsidian-markdown",
+      ]),
+    );
+
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(startedReqs).toHaveLength(2));
+    expect(startedReqs[1].addonSkillIds).toEqual(["community.obsidian-markdown"]);
+
+    // Selecting the community skill as the primary standalone skill prunes it from addonSkillIds
+    fireEvent.click(screen.getByTestId("skill-option-community.obsidian-markdown"));
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("skill-addon-chip-community.obsidian-markdown"),
+      ).not.toBeInTheDocument(),
+    );
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(startedReqs).toHaveLength(3));
+    expect(startedReqs[2].skillId).toBe("community.obsidian-markdown");
+    expect("addonSkillIds" in startedReqs[2]).toBe(false);
+  });
 });

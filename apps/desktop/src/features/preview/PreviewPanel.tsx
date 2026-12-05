@@ -4,6 +4,7 @@ import { AlertTriangle, BookOpen, ExternalLink, FileCheck2, Play, Sparkles } fro
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { DocRenderer } from "@/components/DocRenderer";
+import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { EmptyState } from "@/components/common";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -39,6 +40,7 @@ export function PreviewPanel({
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
   const [outLang, setOutLang] = useState("@ui");
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [selectedArtifactId, setSelectedArtifactId] = useState<string>("");
   const [startingSkill, setStartingSkill] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function PreviewPanel({
           scopeKind,
           scopeId,
           outLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       );
@@ -177,6 +180,14 @@ export function PreviewPanel({
           {actionError}
         </div>
       )}
+
+      <SkillAddonSelector
+        stage="preview"
+        scopeKind={scopeKind}
+        selectedIds={addonSkillIds}
+        onChange={setAddonSkillIds}
+        compact
+      />
 
       <div className="grid gap-4 md:grid-cols-2">
         <Card>
@@ -245,6 +256,7 @@ export function PreviewPanel({
         planId={planId}
         hasReadyMaterials={hasReadyMaterials}
         outLang={outLang}
+        addonSkillIds={addonSkillIds}
       />
 
       {previewArtifactsQuery.isLoading ? (

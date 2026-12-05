@@ -74,6 +74,8 @@ pub struct TutorSendInput {
     pub mistake_id: Option<String>,
     pub artifact_id: Option<String>,
     pub top_k: Option<u32>,
+    #[serde(default)]
+    pub addon_skill_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

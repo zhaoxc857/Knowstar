@@ -70,6 +70,7 @@ function toSummary(detail: SkillDetail): SkillView {
     params: detail.params,
     enabled: detail.enabled,
     outputType: detail.outputType,
+    ...(detail.attribution !== undefined ? { attribution: detail.attribution } : {}),
   };
 }
 
@@ -466,5 +467,189 @@ describe("SkillsPage", () => {
     expect(savedInputs).toHaveLength(1);
     expect(savedInputs[0].outputType).toBe("flashcards");
     expect(savedInputs[0].promptTemplates["prompts/main.en-US.md.j2"]).toContain("flashcards_v1");
+  });
+
+  it("filters community skills via tabs and select, renders attribution inspector, hides edit/delete, bulk toggles, and duplicates community.* -> custom.*", async () => {
+    const communityObsidian: SkillDetail = {
+      ...CUSTOM_DETAIL,
+      id: "community.obsidian-markdown",
+      source: "community",
+      stage: "any",
+      enabled: false,
+      name: { "zh-CN": "Obsidian 笔记规范", "en-US": "Obsidian Markdown" },
+      description: {
+        "zh-CN": "使用 Obsidian 双链与 Callout 语法",
+        "en-US": "Wikilinks, callouts, and YAML properties",
+      },
+      definitionYaml: "id: community.obsidian-markdown\nversion: '1.0.0'\nname:\n  zh-CN: Obsidian 笔记规范\n  en-US: Obsidian Markdown\n",
+      attribution: {
+        repo: "obsidianmd/obsidian-skills",
+        repoUrl: "https://github.com/obsidianmd/obsidian-skills",
+        url: "https://github.com/obsidianmd/obsidian-skills/blob/9c9560a870fd490b0e1a847f2c8401a50e2d931d/plugins/obsidian/skills/obsidian-markdown/SKILL.md",
+        stars: 56284,
+        starsVerifiedAt: "2026-12-05",
+        license: "MIT",
+        author: "Obsidian",
+        commitSha: "9c9560a870fd490b0e1a847f2c8401a50e2d931d",
+        category: "notes",
+        path: "plugins/obsidian/skills/obsidian-markdown/SKILL.md",
+        adaptedNote: "Adapted for pure-prompt execution inside KnowStar RAG pipeline.",
+      },
+    };
+    const communityNudge: SkillDetail = {
+      ...CUSTOM_DETAIL,
+      id: "community.discernment-nudge",
+      source: "community",
+      stage: "any",
+      enabled: false,
+      name: { "zh-CN": "思辨追问", "en-US": "Discernment Nudge" },
+      description: {
+        "zh-CN": "生成 2-3 个反思问题",
+        "en-US": "Generate 2-3 reflection questions",
+      },
+      definitionYaml: "id: community.discernment-nudge\nversion: '1.0.0'\n",
+      attribution: {
+        repo: "anthropics/skills",
+        repoUrl: "https://github.com/anthropics/skills",
+        url: "https://github.com/anthropics/skills/blob/c82f95bc9d46711013adb11f692bcd915f559ce0/skills/discernment-nudge/SKILL.md",
+        stars: 204489,
+        starsVerifiedAt: "2026-12-05",
+        license: "Apache-2.0",
+        author: "Anthropic",
+        commitSha: "c82f95bc9d46711013adb11f692bcd915f559ce0",
+        category: "reflection",
+        path: "skills/discernment-nudge/SKILL.md",
+        adaptedNote: null,
+      },
+    };
+    const importedSkill: SkillDetail = {
+      ...CUSTOM_DETAIL,
+      id: "custom.imported-md",
+      source: "skill_md",
+      name: { "zh-CN": "导入技能", "en-US": "Imported Skill" },
+    };
+
+    store.set(communityObsidian.id, communityObsidian);
+    store.set(communityNudge.id, communityNudge);
+    store.set(importedSkill.id, importedSkill);
+
+    const toggledCalls: Array<{ slug: string; enabled: boolean }> = [];
+    const openedUrls: string[] = [];
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") {
+        return Array.from(store.values()).map(toSummary);
+      }
+      if (cmd === "skill_get") {
+        return store.get(String(a.slug))!;
+      }
+      if (cmd === "skill_toggle") {
+        const slug = String(a.slug);
+        const enabled = Boolean(a.enabled);
+        toggledCalls.push({ slug, enabled });
+        const cur = store.get(slug)!;
+        const next = { ...cur, enabled };
+        store.set(slug, next);
+        return toSummary(next);
+      }
+      if (cmd === "plugin:opener|open_url") {
+        openedUrls.push(String(a.url));
+        return undefined;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+
+    await screen.findByTestId("skill-card-community.obsidian-markdown");
+
+    // Star and SPDX license badges appear on community cards
+    expect(screen.getByTestId("skill-stars-community.obsidian-markdown").textContent).toContain(
+      "56.3k",
+    );
+    expect(screen.getByTestId("skill-license-community.obsidian-markdown").textContent).toBe("MIT");
+    expect(screen.getByTestId("skill-stars-community.discernment-nudge").textContent).toContain(
+      "204.5k",
+    );
+    expect(screen.getByTestId("skill-license-community.discernment-nudge").textContent).toBe(
+      "Apache-2.0",
+    );
+
+    // Custom filter includes custom + skill_md, excludes community + builtin
+    fireEvent.click(screen.getByTestId("skills-source-tab-custom"));
+    expect((screen.getByTestId("skills-source-filter") as HTMLSelectElement).value).toBe("custom");
+    expect(screen.getByTestId("skill-card-custom.formula-sheet")).toBeInTheDocument();
+    expect(screen.getByTestId("skill-card-custom.imported-md")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-card-community.obsidian-markdown")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("skill-card-ks.learn.lecture-notes")).not.toBeInTheDocument();
+
+    // Select filter syncs with community tab
+    fireEvent.change(screen.getByTestId("skills-source-filter"), {
+      target: { value: "community" },
+    });
+    expect(screen.getByTestId("skills-source-tab-community")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByTestId("skill-card-community.obsidian-markdown")).toBeInTheDocument();
+    expect(screen.getByTestId("skill-card-community.discernment-nudge")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-card-custom.formula-sheet")).not.toBeInTheDocument();
+
+    // Inspector attribution card & read-only protection (no Edit/Delete)
+    const attrCard = await screen.findByTestId("skill-attribution-card");
+    expect(attrCard.textContent).toContain("obsidianmd/obsidian-skills");
+    expect(attrCard.textContent).toContain("56,284");
+    expect(attrCard.textContent).toContain("2026-12-05");
+    expect(attrCard.textContent).toContain("MIT");
+    expect(attrCard.textContent).toContain("Obsidian");
+    expect(attrCard.textContent).toContain("9c9560a8");
+    expect(screen.getByTestId("skill-adapted-note").textContent).toContain("pure-prompt");
+
+    expect(screen.queryByTestId("skill-edit-btn")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("skill-delete-community.obsidian-markdown"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("skill-duplicate-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("skill-export-md-btn")).toBeInTheDocument();
+    expect(screen.getByTestId("skill-copy-md-btn")).toBeInTheDocument();
+
+    // Clicking GitHub link opens via opener plugin
+    fireEvent.click(screen.getByTestId("skill-attribution-repo-link"));
+    await waitFor(() => {
+      expect(openedUrls).toEqual(["https://github.com/obsidianmd/obsidian-skills"]);
+    });
+
+    // Bulk enable all & disable all community skills
+    fireEvent.click(screen.getByTestId("skills-community-enable-all"));
+    await waitFor(() => {
+      expect(screen.getByTestId("skill-toggle-community.obsidian-markdown")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      expect(screen.getByTestId("skill-toggle-community.discernment-nudge")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    });
+    expect(toggledCalls).toHaveLength(2);
+
+    fireEvent.click(screen.getByTestId("skills-community-disable-all"));
+    await waitFor(() => {
+      expect(screen.getByTestId("skill-toggle-community.obsidian-markdown")).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+      expect(screen.getByTestId("skill-toggle-community.discernment-nudge")).toHaveAttribute(
+        "aria-checked",
+        "false",
+      );
+    });
+    expect(toggledCalls).toHaveLength(4);
+
+    // Duplicate community skill maps community.* -> custom.*
+    fireEvent.click(screen.getByTestId("skill-duplicate-btn"));
+    const slugInput = (await screen.findByTestId("skill-editor-slug")) as HTMLInputElement;
+    expect(slugInput.value).toBe("custom.obsidian-markdown-custom");
   });
 });

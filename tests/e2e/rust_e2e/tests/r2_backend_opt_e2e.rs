@@ -628,6 +628,7 @@ async fn t1_r2_06_3_practice_generate_kp_and_section_scoping() {
             out_lang: Some("en-US".to_string()),
             custom_prompt: None,
             title: None,
+            addon_skill_ids: None,
         },
         noop_emitter(),
     )

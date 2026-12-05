@@ -406,6 +406,7 @@ async fn mistakes_classify_variants_update_and_export_flow() {
         Arc::clone(&state),
         mistake_id.clone(),
         Some("en-US".to_string()),
+        None,
         noop_emitter(),
     )
     .await
@@ -465,6 +466,7 @@ async fn mistakes_classify_variants_update_and_export_flow() {
         Some(1),
         Some("intermediate".to_string()),
         Some("en-US".to_string()),
+        None,
         None,
         noop_emitter(),
     )

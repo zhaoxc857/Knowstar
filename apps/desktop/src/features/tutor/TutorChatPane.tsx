@@ -43,6 +43,7 @@ export interface TutorChatPaneProps {
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
   onBeforeNavigateSettings?: () => void;
   headerExtra?: ReactNode;
+  composerExtra?: ReactNode;
   className?: string;
 }
 
@@ -214,6 +215,7 @@ export function TutorChatPane({
   onNavigateCitation,
   onBeforeNavigateSettings,
   headerExtra,
+  composerExtra,
   className,
 }: TutorChatPaneProps) {
   const { t } = useTranslation();
@@ -335,6 +337,7 @@ export function TutorChatPane({
             </Link>
           </div>
         )}
+        {composerExtra && <div className="mb-2">{composerExtra}</div>}
         <div className="flex items-end gap-2">
           <Textarea
             rows={2}

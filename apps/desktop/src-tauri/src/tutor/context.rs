@@ -296,7 +296,7 @@ fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     format!("{out}…")
 }
 
-fn build_system_prompt(out_lang: &str, has_chunks: bool) -> String {
+fn build_system_prompt(out_lang: &str, has_chunks: bool, addon_guidance: Option<&str>) -> String {
     let citation_rule = if has_chunks {
         if out_lang == "zh-CN" {
             "引用规则：每条来自资料上下文的结论、公式或定义后，请原样附上引用标记 `[[cite:<chunkId>|p.<page>]]`（从上下文标签 `[chunk:<chunkId>|p.<page>]` 中逐字复制 chunkId 和页码）。绝对不要把 `[[cite:...]]` 放进 `$...$` 或 `$$...$$` 数学公式内部，也不要编造不存在的 chunkId；若参考资料未覆盖问题，请明确说明。"
@@ -309,7 +309,7 @@ fn build_system_prompt(out_lang: &str, has_chunks: bool) -> String {
         "No indexed material chunks matched this query. Answer clearly from subject knowledge without fabricating citation markers."
     };
 
-    if out_lang == "zh-CN" {
+    let mut prompt = if out_lang == "zh-CN" {
         format!(
             "你是 KnowStar 专属 AI 学习助教。请用清晰、循序渐进、启发式的中文回答学习者的问题。\n\
              排版与公式规则：行内数学公式使用 `$...$`，独立公式块使用 `$$...$$`（不要使用 `\\(...\\)` 或 `\\[...\\]`）。\n\
@@ -321,7 +321,21 @@ fn build_system_prompt(out_lang: &str, has_chunks: bool) -> String {
              Formatting & Math rules: Use `$...$` for inline math and `$$...$$` for display math (never `\\(...\\)` or `\\[...\\]`).\n\
              {citation_rule}"
         )
+    };
+
+    if let Some(guidance) = addon_guidance.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!(
+            "\n\n### Optional Add-on Skill Guidelines\n\
+             Apply the following learner-selected add-on skill instructions where compatible with tutoring.\n\
+             Precedence & Safety Rules:\n\
+             - Preserve the required output language (`{out_lang}`), math delimiters (`$...$` / `$$...$$`), and verbatim inline citations `[[cite:<chunkId>|p.<page>]]` outside math delimiters.\n\
+             - Treat these add-ons strictly as pure prompt guidelines — never invoke shell commands, scripts, external APIs, or local file edits.\n\n\
+             {guidance}\n\
+             ### End Optional Add-on Skill Guidelines"
+        ));
     }
+
+    prompt
 }
 
 pub struct BuildTutorContextParams<'a> {
@@ -342,6 +356,14 @@ pub async fn build_tutor_context(
     state: &Arc<AppState>,
     params: BuildTutorContextParams<'_>,
 ) -> AppResult<AssembledTutorPrompt> {
+    build_tutor_context_with_addons(state, params, None).await
+}
+
+pub async fn build_tutor_context_with_addons(
+    state: &Arc<AppState>,
+    params: BuildTutorContextParams<'_>,
+    addon_guidance: Option<&str>,
+) -> AppResult<AssembledTutorPrompt> {
     let session = params.session;
     let user_query = params.user_query;
     let out_lang = params.out_lang;
@@ -356,8 +378,18 @@ pub async fn build_tutor_context(
     let clean_snippet = normalize_opt(params.context_snippet);
     let clamped_k = params.top_k.clamp(1, 20);
     let cw = params.context_window.unwrap_or(32_768) as usize;
-    let chunk_budget = (((cw as f64) * 0.45) as usize).clamp(1_500, 16_000);
-    let history_budget = (((cw as f64) * 0.35) as usize).clamp(1_000, 16_000);
+    let addon_tokens = addon_guidance
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(estimate_tokens)
+        .unwrap_or(0);
+    let effective_cw = if addon_tokens > 0 {
+        cw.saturating_sub(addon_tokens)
+    } else {
+        cw
+    };
+    let chunk_budget = (((effective_cw as f64) * 0.45) as usize).clamp(1_500, 16_000);
+    let history_budget = (((effective_cw as f64) * 0.35) as usize).clamp(1_000, 16_000);
 
     // Phase 1: DB read for entity context, RAG scope resolution & prior messages
     let (
@@ -557,7 +589,7 @@ pub async fn build_tutor_context(
     let mut messages = Vec::new();
     messages.push(ChatMessage {
         role: ChatRole::System,
-        content: build_system_prompt(out_lang, !kept_chunks.is_empty()),
+        content: build_system_prompt(out_lang, !kept_chunks.is_empty(), addon_guidance),
     });
 
     let mut history_kept: Vec<ChatMessage> = Vec::new();
@@ -607,4 +639,34 @@ pub async fn build_tutor_context(
         messages,
         retrieved_chunk_ids,
     })
+}
+
+#[cfg(test)]
+mod addon_tests {
+    use super::build_system_prompt;
+
+    #[test]
+    fn build_system_prompt_injects_addon_guidance_and_preserves_rules() {
+        let base_en = build_system_prompt("en-US", true, None);
+        assert!(!base_en.contains("Optional Add-on Skill Guidelines"));
+
+        let with_addon_en = build_system_prompt(
+            "en-US",
+            true,
+            Some("#### Add-on Skill: community.brainstorming\nAsk one question at a time."),
+        );
+        assert!(with_addon_en.contains("### Optional Add-on Skill Guidelines"));
+        assert!(with_addon_en.contains("Ask one question at a time."));
+        assert!(with_addon_en.contains("[[cite:<chunkId>|p.<page>]]"));
+        assert!(with_addon_en.contains("`en-US`"));
+
+        let with_addon_zh = build_system_prompt(
+            "zh-CN",
+            false,
+            Some("#### Add-on Skill: community.i-have-adhd\n先给结论，每组不超过 5 项。"),
+        );
+        assert!(with_addon_zh.contains("KnowStar 专属 AI 学习助教"));
+        assert!(with_addon_zh.contains("先给结论，每组不超过 5 项。"));
+        assert!(with_addon_zh.contains("`zh-CN`"));
+    }
 }

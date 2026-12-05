@@ -17,12 +17,17 @@ use knowstar_lib::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settin
 use knowstar_lib::sidecar::SidecarManager;
 use knowstar_lib::skills::template::{build_jinja_env, render_named_template, split_system_user_messages};
 use knowstar_lib::skills::{
-    SaveCustomSkillInput, get_skill_bundle, seed_builtin_skills, skill_delete_custom, skill_get,
-    skill_import_md, skill_list, skill_save_custom, skill_toggle,
+    SaveCustomSkillInput, get_skill_bundle, seed_builtin_skills, seed_community_skills,
+    skill_delete_custom, skill_get, skill_import_md, skill_list, skill_save_custom, skill_toggle,
 };
 use knowstar_lib::state::AppState;
+use knowstar_lib::tasks::runner::run_skill_task_to_completion_with_params;
 use knowstar_lib::tasks::{
     RunSkillRequest, TaskStatus, artifact_get, noop_emitter, run_skill_task_to_completion,
+};
+use knowstar_lib::tutor::{
+    CreateTutorSessionInput, TutorSendInput, TutorStreamEvent, tutor_send_with_emitter,
+    tutor_session_create, tutor_session_get,
 };
 use rusqlite::params;
 use tempfile::tempdir;
@@ -705,4 +710,237 @@ fn t2_m5_03_1_skill_md_malformed_frontmatter_and_marker_isolation() {
     assert!(msgs[0].content.contains("KnowStar Output Rules:"));
     assert!(!msgs[1].content.contains("KnowStar Output Rules:"));
     assert!(msgs[1].content.contains("[chunk:chk_1|p.1] Safe context."));
+}
+
+#[tokio::test]
+async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
+    let (_dir, state) = setup_m5_state();
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let (_course_id, mat_id, chunk_id) = seed_material_with_chunk(&state);
+
+    {
+        let conn = state.db.lock().unwrap();
+        seed_community_skills(&conn).unwrap();
+        let all = skill_list(&conn).unwrap();
+        let community: Vec<_> = all.iter().filter(|s| s.source == "community").collect();
+        assert_eq!(community.len(), 10, "Expected 10 curated community skills");
+        assert!(community.iter().all(|s| !s.enabled));
+        assert!(community.iter().all(|s| s.attribution.is_some()));
+
+        // Disabled community skill cannot be used as add-on (fail-fast)
+        assert_eq!(
+            skill_delete_custom(&conn, "community.obsidian-markdown")
+                .unwrap_err()
+                .code,
+            "skill_invalid"
+        );
+    }
+
+    let disabled_addon_err = run_skill_task_to_completion_with_params(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.learn.lecture-notes".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id.clone(),
+            section_ids: None,
+            detail: Some("brief".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        serde_json::json!({ "addonSkillIds": ["community.obsidian-markdown"] }),
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(disabled_addon_err.code, "skill_invalid");
+
+    // Enable obsidian-markdown & discernment-nudge and verify idempotent re-seed preserves enabled
+    {
+        let conn = state.db.lock().unwrap();
+        let toggled = skill_toggle(&conn, "community.obsidian-markdown", true).unwrap();
+        assert!(toggled.enabled);
+        assert_eq!(
+            toggled.attribution.as_ref().unwrap().repo,
+            "obsidianmd/obsidian-skills"
+        );
+        skill_toggle(&conn, "community.discernment-nudge", true).unwrap();
+        seed_community_skills(&conn).unwrap();
+        assert!(skill_get(&conn, "community.obsidian-markdown").unwrap().enabled);
+        assert!(!skill_get(&conn, "community.humanizer").unwrap().enabled);
+    }
+
+    // 1. Run builtin lecture-notes with two community add-on skills
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&format!(
+            "# Notes\n\n> [!note]\n> Taylor expansion [[cite:{chunk_id}|p.2]]."
+        ))))
+        .mount(&server)
+        .await;
+
+    let tv = run_skill_task_to_completion_with_params(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.learn.lecture-notes".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id.clone(),
+            section_ids: None,
+            detail: Some("brief".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: Some("Notes With Addons".to_string()),
+        },
+        serde_json::json!({
+            "addonSkillIds": [
+                "community.obsidian-markdown",
+                "community.discernment-nudge",
+                "community.obsidian-markdown"
+            ]
+        }),
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tv.status, TaskStatus::Completed);
+    let aid = tv.artifact_id.expect("expected artifact_id");
+
+    {
+        let conn = state.db.lock().unwrap();
+        let _art = artifact_get(&conn, &aid).unwrap();
+        let meta_raw: String = conn
+            .query_row(
+                "SELECT metadata_json FROM artifact WHERE id = ?1",
+                [&aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(
+            meta["addonSkillIds"],
+            serde_json::json!([
+                "community.obsidian-markdown",
+                "community.discernment-nudge"
+            ])
+        );
+    }
+
+    let reqs = server.received_requests().await.unwrap();
+    assert!(!reqs.is_empty());
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let sys_content = body["messages"][0]["content"].as_str().unwrap_or("");
+    assert_eq!(body["messages"][0]["role"].as_str(), Some("system"));
+    assert!(sys_content.contains("### Optional Add-on Skill Guidelines"));
+    assert!(sys_content.contains("#### Add-on Skill: community.obsidian-markdown"));
+    assert!(sys_content.contains("#### Add-on Skill: community.discernment-nudge"));
+    assert!(sys_content.contains("Override the passive auto-skip carve-out"));
+
+    // 2. Run a community skill standalone once enabled
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&format!(
+            "---\ntags: [calculus]\n---\n\n[[Taylor Series]] [[cite:{chunk_id}|p.2]]."
+        ))))
+        .mount(&server)
+        .await;
+
+    let standalone_tv = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "community.obsidian-markdown".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: mat_id,
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(standalone_tv.status, TaskStatus::Completed);
+
+    // 3. Tutor send rejects disabled addon fast (no orphaned messages) & injects enabled addon
+    let sess = {
+        let conn = state.db.lock().unwrap();
+        tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                title: Some("Addon Tutor".to_string()),
+                scope_type: Some("global".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let tutor_disabled_err = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: sess.id.clone(),
+            content: "Help me scope an essay".to_string(),
+            addon_skill_ids: Some(vec!["community.brainstorming".to_string()]),
+            ..Default::default()
+        },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(tutor_disabled_err.code, "skill_invalid");
+    {
+        let conn = state.db.lock().unwrap();
+        assert_eq!(tutor_session_get(&conn, &sess.id).unwrap().messages.len(), 0);
+        skill_toggle(&conn, "community.brainstorming", true).unwrap();
+    }
+
+    server.reset().await;
+    let sse_body = concat!(
+        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"What is your core question?\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"cmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&server)
+        .await;
+
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let done_clone = Arc::clone(&done_notify);
+    let _ack = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: sess.id.clone(),
+            content: "Help me brainstorm a thesis topic".to_string(),
+            out_lang: Some("en-US".to_string()),
+            addon_skill_ids: Some(vec!["community.brainstorming".to_string()]),
+            ..Default::default()
+        },
+        Arc::new(move |ev| {
+            if matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_)) {
+                done_clone.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), done_notify.notified())
+        .await
+        .expect("tutor stream should finish");
+
+    let tutor_reqs = server.received_requests().await.unwrap();
+    assert_eq!(tutor_reqs.len(), 1);
+    let tutor_body: serde_json::Value = serde_json::from_slice(&tutor_reqs[0].body).unwrap();
+    let tutor_sys = tutor_body["messages"][0]["content"].as_str().unwrap_or("");
+    assert_eq!(tutor_body["messages"][0]["role"].as_str(), Some("system"));
+    assert!(tutor_sys.contains("### Optional Add-on Skill Guidelines"));
+    assert!(tutor_sys.contains("#### Add-on Skill: community.brainstorming"));
 }

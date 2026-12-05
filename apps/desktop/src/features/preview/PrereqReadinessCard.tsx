@@ -18,6 +18,7 @@ export interface PrereqReadinessCardProps {
   planId?: string | null;
   hasReadyMaterials: boolean;
   outLang: string;
+  addonSkillIds?: string[];
 }
 
 export function PrereqReadinessCard({
@@ -28,6 +29,7 @@ export function PrereqReadinessCard({
   planId,
   hasReadyMaterials,
   outLang,
+  addonSkillIds,
 }: PrereqReadinessCardProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -72,6 +74,7 @@ export function PrereqReadinessCard({
             ? t("preview.prereq.remediatePrompt", { title: item.kpTitle })
             : null,
           title: item ? `${t("preview.prereq.title")} — ${item.kpTitle}` : null,
+          ...(addonSkillIds && addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       );

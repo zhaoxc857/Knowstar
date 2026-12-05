@@ -754,6 +754,7 @@ async fn cross_course_plan_practice_generate_and_import_exam_questions_are_visib
             out_lang: Some("en-US".to_string()),
             custom_prompt: None,
             title: None,
+            addon_skill_ids: None,
         },
         noop_emitter(),
     )

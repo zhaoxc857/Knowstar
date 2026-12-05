@@ -275,13 +275,61 @@
     "customBadge": "自定义",
     "importedBadge": "SKILL.md",
     "builtinBadge": "内置",
-    "searchPlaceholder": "搜索 Skill ID、名称或描述…",
+    "communityBadge": "社区精选",
+    "searchPlaceholder": "搜索 Skill ID、名称、仓库或描述…",
     "allStages": "全部阶段",
     "allSources": "全部来源",
     "sources": {
       "all": "全部",
       "builtin": "内置",
-      "custom": "自定义 / 导入"
+      "community": "社区精选",
+      "custom": "自定义 / 导入",
+      "customShort": "自定义"
+    },
+    "communityBulk": {
+      "summary": "社区精选：已启用 {{enabled}} / {{total}}",
+      "enableAll": "全部启用",
+      "disableAll": "全部停用",
+      "updating": "更新中…"
+    },
+    "categories": {
+      "notes": "笔记规范",
+      "writing-polish": "写作润色",
+      "academic": "学术写作",
+      "critical-thinking": "批判性思维",
+      "diagrams": "图表绘制",
+      "reflection": "思辨追问",
+      "accessibility": "专注友好",
+      "tutor-socratic": "苏格拉底引导",
+      "slides": "演示文稿"
+    },
+    "attribution": {
+      "title": "GitHub 来源与开源署名",
+      "repo": "上游仓库",
+      "stars": "Stars",
+      "verifiedAt": "核验于 {{date}}",
+      "license": "开源协议",
+      "author": "作者",
+      "commit": "固定提交",
+      "category": "分类",
+      "sourceFile": "查看上游 SKILL.md",
+      "adaptedTitle": "KnowStar 适配说明"
+    },
+    "addons": {
+      "label": "叠加 Skill 增强（可选）",
+      "compactLabel": "Skill 增强",
+      "selectedCount": "已选 {{count}}/{{max}}",
+      "maxReached": "最多同时叠加 {{max}} 个 Skill",
+      "clear": "清空",
+      "browseMore": "社区/自定义 Skill ({{count}})",
+      "popoverTitle": "添加社区 / 自定义 Skill",
+      "popoverDesc": "一键启用并叠加到本次生成，最多同时选择 {{max}} 个。",
+      "interactiveSection": "交互式引导（建议用于 AI 助教）",
+      "disabledSection": "未启用的 Skill（点击一键启用并选用）",
+      "bestForTutor": "适合 AI 助教",
+      "selectAction": "选用",
+      "enableAndSelect": "启用并选用",
+      "enabling": "启用中…"
     },
     "stages": {
       "preview": "预习",
@@ -303,6 +351,7 @@
     "toggleAria": "切换 {{name}} 启用状态",
     "selectPrompt": "从左侧选择一个 Skill 查看详情、步骤管线与 Prompt 模板。",
     "readonlyBuiltinHint": "内置 Skill 不可直接覆盖或删除；你可以禁用它或复制为自定义 Skill 后再修改。",
+    "readonlyCommunityHint": "社区精选 Skill 来源于 GitHub 开源项目，默认关闭且不可直接修改或删除；你可以按需启用、作为叠加 Skill 使用，或复制为自定义 Skill 二次编辑。",
     "actions": {
       "duplicate": "复制为自定义",
       "edit": "编辑",

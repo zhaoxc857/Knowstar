@@ -340,16 +340,24 @@ export const api = {
   mistakeVariantsList: (mistakeId: string) =>
     invoke<QuestionView[]>("mistake_variants_list", { mistakeId }),
   mistakeClassify: (
-    params: { mistakeId: string; outLang?: string | null },
+    params: {
+      mistakeId: string;
+      outLang?: string | null;
+      addonSkillIds?: string[] | null;
+    },
     onEvent: (e: TaskEvent) => void,
   ) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    return invoke<TaskView>("mistake_classify", {
+    const payload: Record<string, unknown> = {
       mistakeId: params.mistakeId,
       outLang: params.outLang ?? null,
       onEvent: channel,
-    });
+    };
+    if (params.addonSkillIds && params.addonSkillIds.length > 0) {
+      payload.addonSkillIds = params.addonSkillIds;
+    }
+    return invoke<TaskView>("mistake_classify", payload);
   },
   mistakeGenerateVariants: (
     params: {
@@ -358,19 +366,24 @@ export const api = {
       difficulty?: QuestionDifficulty | null;
       outLang?: string | null;
       customPrompt?: string | null;
+      addonSkillIds?: string[] | null;
     },
     onEvent: (e: TaskEvent) => void,
   ) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    return invoke<TaskView>("mistake_generate_variants", {
+    const payload: Record<string, unknown> = {
       mistakeId: params.mistakeId,
       count: params.count ?? null,
       difficulty: params.difficulty ?? null,
       outLang: params.outLang ?? null,
       customPrompt: params.customPrompt ?? null,
       onEvent: channel,
-    });
+    };
+    if (params.addonSkillIds && params.addonSkillIds.length > 0) {
+      payload.addonSkillIds = params.addonSkillIds;
+    }
+    return invoke<TaskView>("mistake_generate_variants", payload);
   },
   mistakeExport: (req: MistakeExportRequest) =>
     invoke<ExportResult>("mistake_export", { req }),
@@ -641,11 +654,26 @@ export type TaskStepStatus =
 
 export type SkillStage = LearningStage | "any";
 export type SkillScope = "section" | "material" | "course" | "plan" | "mistake";
+export type SkillSource = "builtin" | "community" | "custom" | "skill_md";
+
+export interface SkillAttribution {
+  repo: string;
+  repoUrl: string;
+  url: string;
+  stars: number;
+  starsVerifiedAt: string;
+  license: string;
+  author: string;
+  commitSha: string;
+  category: string;
+  path: string;
+  adaptedNote: string | null;
+}
 
 export interface SkillView {
   id: string;
   version: string;
-  source: string;
+  source: SkillSource | string;
   stage: string;
   scope: string[];
   name: Record<string, string>;
@@ -653,6 +681,7 @@ export interface SkillView {
   params: Record<string, unknown>;
   enabled: boolean;
   outputType: string;
+  attribution?: SkillAttribution | null;
 }
 
 export type SkillSummary = SkillView;
@@ -709,6 +738,7 @@ export interface RunSkillRequest {
   outLang?: string | null;
   customPrompt?: string | null;
   title?: string | null;
+  addonSkillIds?: string[] | null;
 }
 
 export interface CostEstimate {
@@ -991,6 +1021,7 @@ export interface PracticeGenerateRequest {
   outLang?: string | null;
   customPrompt?: string | null;
   title?: string | null;
+  addonSkillIds?: string[] | null;
 }
 
 export interface PracticeImportExamRequest {
@@ -1275,6 +1306,7 @@ export interface TutorSendInput {
   mistakeId?: string | null;
   artifactId?: string | null;
   topK?: number | null;
+  addonSkillIds?: string[] | null;
 }
 
 export interface TutorSendResult {

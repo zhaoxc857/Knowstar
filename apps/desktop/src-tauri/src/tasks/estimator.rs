@@ -7,11 +7,30 @@ use crate::settings::{self, ModelRole};
 use crate::skills::executor::{
     plan_section_batches, resolve_role_target, resolve_scope_context_with_options,
 };
-use crate::skills::loader::{StepKind, get_skill_bundle};
+use crate::skills::loader::{SkillStepDef, StepKind, get_skill_bundle, resolve_addon_skill_guidance};
 use crate::skills::template::resolve_out_lang;
 use crate::tasks::types::{CostEstimate, RunSkillRequest};
 
-pub fn estimate_skill_cost(conn: &Connection, secrets: &dyn crate::secrets::SecretStore, req: &RunSkillRequest) -> AppResult<CostEstimate> {
+fn skill_has_fact_check_step(steps: &[SkillStepDef]) -> bool {
+    steps.iter().any(|s| {
+        s.id == "fact_check" || (s.step_use == StepKind::Map && skill_has_fact_check_step(&s.steps))
+    })
+}
+
+pub fn estimate_skill_cost(
+    conn: &Connection,
+    secrets: &dyn crate::secrets::SecretStore,
+    req: &RunSkillRequest,
+) -> AppResult<CostEstimate> {
+    estimate_skill_cost_with_addons(conn, secrets, req, None)
+}
+
+pub fn estimate_skill_cost_with_addons(
+    conn: &Connection,
+    secrets: &dyn crate::secrets::SecretStore,
+    req: &RunSkillRequest,
+    addon_skill_ids: Option<&[String]>,
+) -> AppResult<CostEstimate> {
     let skill = get_skill_bundle(conn, &req.skill_id)?;
     if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
         return Err(AppError::invalid_input(format!(
@@ -19,6 +38,22 @@ pub fn estimate_skill_cost(conn: &Connection, secrets: &dyn crate::secrets::Secr
             skill.definition.id, req.scope_kind
         )));
     }
+
+    let addon_tokens_per_call: u64 = match addon_skill_ids {
+        Some(ids) if !ids.is_empty() => {
+            let resolved =
+                resolve_addon_skill_guidance(conn, Some(&skill.definition.id), ids)?;
+            if resolved.est_tokens == 0
+                || skill.definition.id == "ks.practice.grade-subjective"
+            {
+                0
+            } else {
+                // Include ~80 tokens for the system wrapper header & precedence rules.
+                resolved.est_tokens + 80
+            }
+        }
+        _ => 0,
+    };
 
     let app_settings = settings::get_settings(conn)?;
     let _out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
@@ -60,7 +95,9 @@ pub fn estimate_skill_cost(conn: &Connection, secrets: &dyn crate::secrets::Secr
         let batch_count = batches.len().max(1);
         let reduce_calls = usize::from(batch_count > 1);
         let llm_calls = batch_count + reduce_calls;
-        let prompt = content_tokens + (llm_calls as u64) * 350;
+        let prompt = content_tokens
+            + (llm_calls as u64) * 350
+            + (batch_count as u64) * addon_tokens_per_call;
         let completion = ((content_tokens as f64) * 0.30).ceil() as u64 + (batch_count as u64) * 200;
         (batch_count * 2 + 2, prompt, completion)
     } else {
@@ -72,8 +109,14 @@ pub fn estimate_skill_cost(conn: &Connection, secrets: &dyn crate::secrets::Secr
             "deep" => (1.50, 900, 2),
             _ => (0.75, 500, 1),
         };
+        let addon_passes = if is_deep && skill_has_fact_check_step(&skill.definition.steps) {
+            1
+        } else {
+            passes
+        };
         let prompt = content_tokens * passes
             + (chapters as u64) * 450 * passes
+            + (chapters as u64) * addon_passes * addon_tokens_per_call
             + if is_deep {
                 ((content_tokens as f64) * 0.75).ceil() as u64
             } else {
@@ -247,5 +290,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(est.step_count, 10);
+
+        // Verify addon tokens are counted once enabled, and disabled addons are rejected fast
+        crate::skills::seed_community_skills(&conn).unwrap();
+        let req = RunSkillRequest {
+            skill_id: "ks.learn.lecture-notes".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: "m_est".to_string(),
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        };
+        let addons = vec!["community.obsidian-markdown".to_string()];
+        let err = estimate_skill_cost_with_addons(&conn, &secrets, &req, Some(&addons)).unwrap_err();
+        assert_eq!(err.code, "skill_invalid");
+
+        crate::skills::skill_toggle(&conn, "community.obsidian-markdown", true).unwrap();
+        let base_est = estimate_skill_cost(&conn, &secrets, &req).unwrap();
+        let addon_est =
+            estimate_skill_cost_with_addons(&conn, &secrets, &req, Some(&addons)).unwrap();
+        assert!(
+            addon_est.prompt_tokens > base_est.prompt_tokens,
+            "expected addon prompt tokens ({}) > base ({})",
+            addon_est.prompt_tokens,
+            base_est.prompt_tokens
+        );
     }
 }

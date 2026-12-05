@@ -74,6 +74,8 @@ pub struct PracticeGenerateRequest {
     pub custom_prompt: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub addon_skill_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,7 +594,7 @@ pub async fn practice_generate(
         resolved_matrix.effective_question_types.clone()
     };
 
-    let extra_params = serde_json::json!({
+    let mut extra_params = serde_json::json!({
         "difficulty": difficulty,
         "count": count,
         "questionTypes": effective_types,
@@ -604,6 +606,18 @@ pub async fn practice_generate(
         "typeAllocation": resolved_matrix.type_allocation,
         "focusWeights": resolved_matrix.focus_weights,
     });
+    let normalized_addons = crate::skills::normalize_addon_skill_ids(
+        req.addon_skill_ids.as_deref(),
+        Some("ks.practice.generate"),
+    );
+    if !normalized_addons.is_empty()
+        && let Some(obj) = extra_params.as_object_mut()
+    {
+        obj.insert(
+            "addonSkillIds".to_string(),
+            serde_json::json!(normalized_addons),
+        );
+    }
 
     let skill_req = RunSkillRequest {
         skill_id: "ks.practice.generate".to_string(),

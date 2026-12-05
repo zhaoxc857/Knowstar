@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
+import { formatSkillStars, SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -72,6 +73,7 @@ export function GenerationPanel({
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
   const [selectedSkillId, setSelectedSkillId] = useState<string>("");
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [detailTier, setDetailTier] = useState<string>("standard");
   const [outLang, setOutLang] = useState<string>("@ui");
   const [customTitle, setCustomTitle] = useState("");
@@ -191,6 +193,8 @@ export function GenerationPanel({
     if (!selectedSkill || readyMaterials.length === 0) return null;
     if (!selectAllChapters && effectiveSelectedSectionIds.length === 0) return null;
 
+    const effectiveAddonIds = addonSkillIds.filter((id) => id !== selectedSkill.id);
+
     return {
       skillId: selectedSkill.id,
       scopeKind,
@@ -200,8 +204,10 @@ export function GenerationPanel({
       outLang,
       customPrompt: customPrompt.trim() || null,
       title: customTitle.trim() || null,
+      ...(effectiveAddonIds.length > 0 ? { addonSkillIds: effectiveAddonIds } : {}),
     };
   }, [
+    addonSkillIds,
     customPrompt,
     customTitle,
     detailTier,
@@ -360,7 +366,24 @@ export function GenerationPanel({
                         <span className="text-sm font-medium text-foreground">
                           {getLocalizedSkillText(skill.name, i18n.language, skill.id)}
                         </span>
-                        {skill.source !== "builtin" && (
+                        {skill.source === "community" ? (
+                          <div className="flex shrink-0 items-center gap-1">
+                            <Badge
+                              data-testid={`skill-community-badge-${skill.id}`}
+                              className="border-indigo-500/40 bg-indigo-500/10 text-[10px] text-indigo-700 dark:text-indigo-300"
+                            >
+                              {t("skills.communityBadge")}
+                            </Badge>
+                            {skill.attribution && (
+                              <Badge
+                                data-testid={`skill-stars-${skill.id}`}
+                                className="border-amber-500/40 bg-amber-500/10 text-[10px] tabular-nums text-amber-800 dark:text-amber-300"
+                              >
+                                ★ {formatSkillStars(skill.attribution.stars)}
+                              </Badge>
+                            )}
+                          </div>
+                        ) : skill.source !== "builtin" ? (
                           <Badge
                             data-testid={`skill-custom-badge-${skill.id}`}
                             className="shrink-0 border-primary/40 bg-primary/10 text-[10px] text-primary"
@@ -369,7 +392,7 @@ export function GenerationPanel({
                               ? t("skills.importedBadge")
                               : t("skills.customBadge")}
                           </Badge>
-                        )}
+                        ) : null}
                       </div>
                       <div className="mt-1 text-xs text-muted-foreground">
                         {getLocalizedSkillText(skill.description, i18n.language, "")}
@@ -380,6 +403,14 @@ export function GenerationPanel({
               </div>
             )}
           </div>
+
+          <SkillAddonSelector
+            stage="learn"
+            scopeKind={scopeKind}
+            excludeSkillId={selectedSkillId || null}
+            selectedIds={addonSkillIds}
+            onChange={setAddonSkillIds}
+          />
 
           <div className="grid gap-4 sm:grid-cols-2">
             {detailValues && (

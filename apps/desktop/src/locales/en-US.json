@@ -275,13 +275,61 @@
     "customBadge": "Custom",
     "importedBadge": "SKILL.md",
     "builtinBadge": "Built-in",
-    "searchPlaceholder": "Search skill ID, name, or description…",
+    "communityBadge": "Community",
+    "searchPlaceholder": "Search skill ID, name, repo, or description…",
     "allStages": "All stages",
     "allSources": "All sources",
     "sources": {
       "all": "All",
       "builtin": "Built-in",
-      "custom": "Custom / Imported"
+      "community": "Community",
+      "custom": "Custom / Imported",
+      "customShort": "Custom"
+    },
+    "communityBulk": {
+      "summary": "Community: {{enabled}} / {{total}} enabled",
+      "enableAll": "Enable all",
+      "disableAll": "Disable all",
+      "updating": "Updating…"
+    },
+    "categories": {
+      "notes": "Notes",
+      "writing-polish": "Writing Polish",
+      "academic": "Academic",
+      "critical-thinking": "Critical Thinking",
+      "diagrams": "Diagrams",
+      "reflection": "Reflection",
+      "accessibility": "Focus & Clarity",
+      "tutor-socratic": "Socratic Guide",
+      "slides": "Slides"
+    },
+    "attribution": {
+      "title": "GitHub Attribution",
+      "repo": "Repository",
+      "stars": "Stars",
+      "verifiedAt": "Verified {{date}}",
+      "license": "License",
+      "author": "Author",
+      "commit": "Pinned commit",
+      "category": "Category",
+      "sourceFile": "View upstream SKILL.md",
+      "adaptedTitle": "KnowStar Adaptation Note"
+    },
+    "addons": {
+      "label": "Add-on skills (optional)",
+      "compactLabel": "Add-ons",
+      "selectedCount": "{{count}}/{{max}} selected",
+      "maxReached": "Up to {{max}} add-on skills at once",
+      "clear": "Clear",
+      "browseMore": "Add-on Skills ({{count}})",
+      "popoverTitle": "Add community or custom skills",
+      "popoverDesc": "Enable and attach skills to this run in one click (up to {{max}}).",
+      "interactiveSection": "Interactive skills (recommended for AI Tutor)",
+      "disabledSection": "Disabled skills (1-click enable & attach)",
+      "bestForTutor": "Best for Tutor",
+      "selectAction": "Select",
+      "enableAndSelect": "Enable & attach",
+      "enabling": "Enabling…"
     },
     "stages": {
       "preview": "Preview",
@@ -303,6 +351,7 @@
     "toggleAria": "Toggle {{name}}",
     "selectPrompt": "Select a skill on the left to inspect its metadata, step pipeline, and prompt templates.",
     "readonlyBuiltinHint": "Built-in skills cannot be overwritten or deleted. You can toggle availability or duplicate one as a custom skill.",
+    "readonlyCommunityHint": "Curated community skills come from open-source GitHub repositories, are disabled by default, and are read-only. Enable them directly, attach them as add-ons, or duplicate one as a custom skill.",
     "actions": {
       "duplicate": "Duplicate as Custom",
       "edit": "Edit",

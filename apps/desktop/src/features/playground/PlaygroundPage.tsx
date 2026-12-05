@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
+import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
@@ -47,6 +48,7 @@ export function PlaygroundPage() {
   const [draftScopeTargetId, setDraftScopeTargetId] = useState<string>("");
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
 
   const stream = useTutorStream();
   const modelRef = settings?.roles[role];
@@ -220,6 +222,7 @@ export function PlaygroundPage() {
       role,
       providerId: modelRef.providerId,
       modelId: modelRef.model,
+      ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
     });
   }
 
@@ -382,6 +385,15 @@ export function PlaygroundPage() {
             onSend={handleSend}
             onCancel={stream.cancelStream}
             onNavigateCitation={handleNavigateCitation}
+            composerExtra={
+              <SkillAddonSelector
+                stage="tutor"
+                scopeKind={draftScopeType === "global" ? undefined : draftScopeType}
+                selectedIds={addonSkillIds}
+                onChange={setAddonSkillIds}
+                compact
+              />
+            }
           />
         </Card>
       </div>

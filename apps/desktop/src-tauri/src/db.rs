@@ -13,6 +13,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (4, include_str!("../migrations/0004_m3.sql")),
     (5, include_str!("../migrations/0005_m4_tutor.sql")),
     (6, include_str!("../migrations/0006_m5_skills.sql")),
+    (7, include_str!("../migrations/0007_community_skills.sql")),
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -86,7 +87,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -148,7 +149,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 6);
+        assert_eq!(version_after, 7);
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {
@@ -306,21 +307,27 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("upgrading v5 -> v6 should succeed");
-        let ver_v6: i32 = conn
+        run_migrations(&mut conn).expect("upgrading v5 -> v7 should succeed");
+        let ver_v7: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_v6, 6);
+        assert_eq!(ver_v7, 7);
 
-        let (slug, pt_json, skill_md): (String, String, Option<String>) = conn
+        let (slug, pt_json, skill_md, attribution_json): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = conn
             .query_row(
-                "SELECT slug, prompt_templates_json, skill_md FROM skill WHERE id = 'row_v5_1'",
+                "SELECT slug, prompt_templates_json, skill_md, attribution_json FROM skill WHERE id = 'row_v5_1'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
         assert_eq!(slug, "custom.v5-legacy");
         assert_eq!(pt_json, "{}");
         assert!(skill_md.is_none());
+        assert!(attribution_json.is_none());
     }
 }

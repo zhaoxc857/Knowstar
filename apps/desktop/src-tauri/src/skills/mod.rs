@@ -1,11 +1,15 @@
+pub mod community;
 pub mod executor;
 pub mod loader;
 pub mod registry;
 pub mod template;
 
 pub use loader::{
-    LoadedSkill, SaveCustomSkillInput, SkillDefinition, SkillDetail, SkillOutputDef, SkillParamDef,
-    SkillStepDef, SkillStepOutput, SkillView, StepKind, get_skill_bundle,
-    parse_and_validate_skill_yaml, seed_builtin_skills, skill_delete_custom, skill_get,
-    skill_import_md, skill_list, skill_save_custom, skill_toggle, validate_skill_templates,
+    LoadedSkill, MAX_ADDON_CHARS_PER_SKILL, MAX_ADDON_CHARS_TOTAL, MAX_ADDON_SKILLS,
+    ResolvedAddonGuidance, SaveCustomSkillInput, SkillAttribution, SkillDefinition, SkillDetail,
+    SkillOutputDef, SkillParamDef, SkillStepDef, SkillStepOutput, SkillView, StepKind,
+    extract_addon_ids_from_extra_params, get_skill_bundle, normalize_addon_skill_ids,
+    parse_and_validate_skill_yaml, resolve_addon_skill_guidance, seed_builtin_skills,
+    seed_community_skills, skill_delete_custom, skill_get, skill_import_md, skill_list,
+    skill_save_custom, skill_toggle, validate_skill_templates,
 };

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{Emitter, State};
 use tokio_util::sync::CancellationToken;
@@ -524,25 +524,53 @@ pub fn skill_delete_custom(state: State<'_, Arc<AppState>>, slug: String) -> App
     skills::skill_delete_custom(&conn, &slug)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSkillCommandInput {
+    #[serde(flatten)]
+    pub base: RunSkillRequest,
+    #[serde(default)]
+    pub addon_skill_ids: Option<Vec<String>>,
+}
+
 #[tauri::command]
 pub fn skill_estimate_cost(
     state: State<'_, Arc<AppState>>,
-    req: RunSkillRequest,
+    req: RunSkillCommandInput,
 ) -> AppResult<CostEstimate> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    tasks::estimate_skill_cost(&conn, state.secrets.as_ref(), &req)
+    crate::tasks::estimator::estimate_skill_cost_with_addons(
+        &conn,
+        state.secrets.as_ref(),
+        &req.base,
+        req.addon_skill_ids.as_deref(),
+    )
 }
 
 #[tauri::command]
 pub async fn task_start_skill(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
-    req: RunSkillRequest,
+    req: RunSkillCommandInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    tasks::start_skill_task_bg(state_arc, req, emit).await
+    let addon_ids = skills::normalize_addon_skill_ids(
+        req.addon_skill_ids.as_deref(),
+        Some(&req.base.skill_id),
+    );
+    if addon_ids.is_empty() {
+        tasks::start_skill_task_bg(state_arc, req.base, emit).await
+    } else {
+        crate::tasks::runner::start_skill_task_bg_with_params(
+            state_arc,
+            req.base,
+            serde_json::json!({ "addonSkillIds": addon_ids }),
+            emit,
+        )
+        .await
+    }
 }
 
 #[tauri::command]
@@ -851,11 +879,12 @@ pub async fn mistake_classify(
     state: State<'_, Arc<AppState>>,
     mistake_id: String,
     out_lang: Option<String>,
+    addon_skill_ids: Option<Vec<String>>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    learning::mistake_classify(state_arc, mistake_id, out_lang, emit).await
+    learning::mistake_classify(state_arc, mistake_id, out_lang, addon_skill_ids, emit).await
 }
 
 #[tauri::command]
@@ -868,6 +897,7 @@ pub async fn mistake_generate_variants(
     difficulty: Option<String>,
     out_lang: Option<String>,
     custom_prompt: Option<String>,
+    addon_skill_ids: Option<Vec<String>>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
     let state_arc = Arc::clone(state.inner());
@@ -879,6 +909,7 @@ pub async fn mistake_generate_variants(
         difficulty,
         out_lang,
         custom_prompt,
+        addon_skill_ids,
         emit,
     )
     .await

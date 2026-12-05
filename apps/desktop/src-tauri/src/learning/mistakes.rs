@@ -1079,6 +1079,7 @@ pub async fn mistake_classify(
     state: Arc<AppState>,
     mistake_id: String,
     out_lang: Option<String>,
+    addon_skill_ids: Option<Vec<String>>,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
     let trimmed = mistake_id.trim().to_string();
@@ -1096,15 +1097,23 @@ pub async fn mistake_classify(
         custom_prompt: None,
         title: None,
     };
-    start_skill_task_bg_with_params(
-        state,
-        req,
-        serde_json::json!({ "mistakeId": trimmed }),
-        emit,
-    )
-    .await
+    let mut extra_params = serde_json::json!({ "mistakeId": trimmed });
+    let normalized_addons = crate::skills::normalize_addon_skill_ids(
+        addon_skill_ids.as_deref(),
+        Some("ks.mistakes.classify"),
+    );
+    if !normalized_addons.is_empty()
+        && let Some(obj) = extra_params.as_object_mut()
+    {
+        obj.insert(
+            "addonSkillIds".to_string(),
+            serde_json::json!(normalized_addons),
+        );
+    }
+    start_skill_task_bg_with_params(state, req, extra_params, emit).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn mistake_generate_variants(
     state: Arc<AppState>,
     mistake_id: String,
@@ -1112,6 +1121,7 @@ pub async fn mistake_generate_variants(
     difficulty: Option<String>,
     out_lang: Option<String>,
     custom_prompt: Option<String>,
+    addon_skill_ids: Option<Vec<String>>,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
     let trimmed = mistake_id.trim().to_string();
@@ -1137,17 +1147,24 @@ pub async fn mistake_generate_variants(
         custom_prompt,
         title: None,
     };
-    start_skill_task_bg_with_params(
-        state,
-        req,
-        serde_json::json!({
-            "mistakeId": trimmed,
-            "count": count_val,
-            "difficulty": diff_val,
-        }),
-        emit,
-    )
-    .await
+    let mut extra_params = serde_json::json!({
+        "mistakeId": trimmed,
+        "count": count_val,
+        "difficulty": diff_val,
+    });
+    let normalized_addons = crate::skills::normalize_addon_skill_ids(
+        addon_skill_ids.as_deref(),
+        Some("ks.mistakes.variant"),
+    );
+    if !normalized_addons.is_empty()
+        && let Some(obj) = extra_params.as_object_mut()
+    {
+        obj.insert(
+            "addonSkillIds".to_string(),
+            serde_json::json!(normalized_addons),
+        );
+    }
+    start_skill_task_bg_with_params(state, req, extra_params, emit).await
 }
 
 pub async fn mistake_export(

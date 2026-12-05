@@ -273,7 +273,7 @@ export function SkillEditorModal({
 
   const initialSuggestedId =
     mode === "duplicate" && initialSkill
-      ? `${initialSkill.id.replace(/^ks\./, "custom.")}-custom`
+      ? `${initialSkill.id.replace(/^(?:ks|community)\./, "custom.")}-custom`
       : mode === "edit" && initialSkill
         ? initialSkill.id
         : "";

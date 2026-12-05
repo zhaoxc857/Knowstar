@@ -6,8 +6,14 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::rag::chunker::estimate_tokens;
+use crate::skills::community::{COMMUNITY_SKILLS, is_community_slug};
 use crate::skills::registry::{BUILTIN_SKILLS, builtin_templates_map};
 use crate::skills::template::{build_jinja_env, render_inline_template};
+
+pub const MAX_ADDON_SKILLS: usize = 4;
+pub const MAX_ADDON_CHARS_PER_SKILL: usize = 4_000;
+pub const MAX_ADDON_CHARS_TOTAL: usize = 12_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +107,22 @@ pub struct SkillDefinition {
     pub output: SkillOutputDef,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillAttribution {
+    pub repo: String,
+    pub repo_url: String,
+    pub url: String,
+    pub stars: u64,
+    pub stars_verified_at: String,
+    pub license: String,
+    pub author: String,
+    pub commit_sha: String,
+    pub category: String,
+    pub path: String,
+    pub adapted_note: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillView {
@@ -114,6 +136,8 @@ pub struct SkillView {
     pub params: serde_json::Value,
     pub enabled: bool,
     pub output_type: String,
+    #[serde(default)]
+    pub attribution: Option<SkillAttribution>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +153,8 @@ pub struct SkillDetail {
     pub params: serde_json::Value,
     pub enabled: bool,
     pub output_type: String,
+    #[serde(default)]
+    pub attribution: Option<SkillAttribution>,
     pub definition_yaml: String,
     pub steps: Vec<SkillStepDef>,
     pub output: SkillOutputDef,
@@ -175,6 +201,67 @@ pub struct LoadedSkill {
     pub definition: SkillDefinition,
     pub source: String,
     pub templates: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAddonGuidance {
+    pub skill_ids: Vec<String>,
+    pub guidance: String,
+    pub est_tokens: u64,
+}
+
+fn parse_attribution_json(raw: Option<&str>) -> Option<SkillAttribution> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<SkillAttribution>(s).ok())
+}
+
+fn default_document_output_rules() -> &'static str {
+    "KnowStar Output Rules:\n\
+     - Write the response in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
+     - Ground factual claims in the provided source context and attach inline citations `[[cite:<chunkId>|p.<page>]]` outside math delimiters, copied verbatim from `[chunk:<chunkId>|p.<page>]`.\n\
+     - Format inline math with `$...$` and display math with blank-line-separated `$$...$$` (never `\\(...\\)` or `\\[...\\]`)."
+}
+
+fn neutralize_prompt_markers(input: &str) -> String {
+    input
+        .replace("<!-- KS_USER -->", "<!-- USER -->")
+        .replace("<!-- KS_SYSTEM -->", "<!-- SYSTEM -->")
+}
+
+fn wrap_skill_md_prompt_template(body: &str, output_rules: &str) -> String {
+    let neutralized_body = neutralize_prompt_markers(body.trim());
+    let safe_body = escape_jinja_endraw(&neutralized_body);
+    format!(
+        "<!-- KS_SYSTEM -->\n\
+         {{% raw %}}{safe_body}{{% endraw %}}\n\n\
+         {output_rules}\n\n\
+         <!-- KS_USER -->\n\
+         Source context:\n\
+         {{{{ ctx.output.formattedContext }}}}\n\n\
+         {{% if custom_prompt %}}\n\
+         Additional user instructions:\n\
+         {{{{ custom_prompt }}}}\n\
+         {{% endif %}}\n"
+    )
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if input.char_indices().nth(max_chars).is_none() {
+        return input.to_string();
+    }
+    let cut_idx = input
+        .char_indices()
+        .nth(max_chars.saturating_sub(1))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let mut out = String::with_capacity(cut_idx + '…'.len_utf8());
+    out.push_str(&input[..cut_idx]);
+    out.push('…');
+    out
 }
 
 fn is_generic_skill_stem(stem: &str) -> bool {
@@ -504,12 +591,178 @@ pub fn seed_builtin_skills(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
+pub fn seed_community_skills(conn: &Connection) -> AppResult<()> {
+    let now = now_millis();
+    for asset in COMMUNITY_SKILLS {
+        let (_fm, raw_body) = parse_skill_md_frontmatter(asset.skill_md)?;
+        let adapted_body = format!(
+            "KnowStar Runtime Adaptation: {}\n\n{}",
+            asset.adapted_note.trim(),
+            raw_body.trim()
+        );
+        let template_content =
+            wrap_skill_md_prompt_template(&adapted_body, default_document_output_rules());
+        let mut templates = HashMap::new();
+        templates.insert("prompts/skill.md.j2".to_string(), template_content);
+
+        let mut params_map = HashMap::new();
+        params_map.insert(
+            "out_lang".to_string(),
+            SkillParamDef {
+                param_type: "lang".to_string(),
+                values: Vec::new(),
+                default: Some(serde_json::Value::String("@ui".to_string())),
+                optional: false,
+            },
+        );
+        params_map.insert(
+            "custom_prompt".to_string(),
+            SkillParamDef {
+                param_type: "text".to_string(),
+                values: Vec::new(),
+                default: None,
+                optional: true,
+            },
+        );
+
+        let name = HashMap::from([
+            ("zh-CN".to_string(), asset.name_zh.to_string()),
+            ("en-US".to_string(), asset.name_en.to_string()),
+        ]);
+        let description = HashMap::from([
+            ("zh-CN".to_string(), asset.description_zh.to_string()),
+            ("en-US".to_string(), asset.description_en.to_string()),
+        ]);
+        let scope: Vec<String> = asset.scope.iter().map(|s| (*s).to_string()).collect();
+
+        let def = SkillDefinition {
+            id: asset.slug.to_string(),
+            version: asset.version.to_string(),
+            name,
+            description,
+            stage: asset.stage.to_string(),
+            scope,
+            params: params_map,
+            steps: vec![
+                SkillStepDef {
+                    id: "ctx".to_string(),
+                    step_use: StepKind::Retrieve,
+                    role: None,
+                    prompt: None,
+                    when: None,
+                    with: serde_json::json!({
+                        "top_k": 24,
+                        "include_neighbors": true
+                    }),
+                    output: None,
+                    over: None,
+                    steps: Vec::new(),
+                },
+                SkillStepDef {
+                    id: "run".to_string(),
+                    step_use: StepKind::Llm,
+                    role: Some("main".to_string()),
+                    prompt: Some("prompts/skill.md.j2".to_string()),
+                    when: None,
+                    with: serde_json::Value::Null,
+                    output: Some(SkillStepOutput {
+                        format: "ks-markdown".to_string(),
+                        schema: None,
+                    }),
+                    over: None,
+                    steps: Vec::new(),
+                },
+            ],
+            output: SkillOutputDef {
+                output_type: asset.output_type.to_string(),
+                from: "{{ run.output }}".to_string(),
+            },
+        };
+
+        let definition_yaml = serde_yaml_ng::to_string(&def).map_err(|e| {
+            AppError::skill_invalid(format!(
+                "Failed to serialize community skill '{}' definition: {e}",
+                asset.slug
+            ))
+        })?;
+        let validated = parse_and_validate_skill_yaml(&definition_yaml)?;
+        validate_skill_templates(&validated, &templates)?;
+
+        let scope_json = serde_json::to_string(&validated.scope)?;
+        let name_json = serde_json::to_string(&validated.name)?;
+        let description_json = serde_json::to_string(&validated.description)?;
+        let templates_json = serde_json::to_string(&templates)?;
+        let attribution_json = serde_json::to_string(&asset.to_attribution())?;
+
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM skill WHERE slug = ?1",
+                [&validated.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        match existing_id {
+            Some(row_id) => {
+                conn.execute(
+                    "UPDATE skill
+                     SET version = ?1, source = 'community', stage = ?2, scope_json = ?3,
+                         name_json = ?4, description_json = ?5, definition_yaml = ?6,
+                         prompt_templates_json = ?7, skill_md = ?8, attribution_json = ?9,
+                         enabled = CASE WHEN deleted_at IS NOT NULL THEN 0 ELSE enabled END,
+                         deleted_at = NULL, updated_at = ?10
+                     WHERE id = ?11",
+                    params![
+                        validated.version,
+                        validated.stage,
+                        scope_json,
+                        name_json,
+                        description_json,
+                        definition_yaml,
+                        templates_json,
+                        asset.skill_md,
+                        attribution_json,
+                        now,
+                        row_id
+                    ],
+                )?;
+            }
+            None => {
+                let row_id = Uuid::now_v7().to_string();
+                conn.execute(
+                    "INSERT INTO skill (
+                        id, slug, version, source, stage, scope_json,
+                        name_json, description_json, definition_yaml,
+                        prompt_templates_json, skill_md, attribution_json, enabled,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, 'community', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?12)",
+                    params![
+                        row_id,
+                        validated.id,
+                        validated.version,
+                        validated.stage,
+                        scope_json,
+                        name_json,
+                        description_json,
+                        definition_yaml,
+                        templates_json,
+                        asset.skill_md,
+                        attribution_json,
+                        now
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
     let mut stmt = conn.prepare(
-        "SELECT slug, source, definition_yaml, enabled
+        "SELECT slug, source, definition_yaml, enabled, attribution_json
          FROM skill
          WHERE deleted_at IS NULL
-         ORDER BY CASE source WHEN 'builtin' THEN 0 ELSE 1 END ASC, slug ASC",
+         ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'community' THEN 1 ELSE 2 END ASC, slug ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -517,14 +770,16 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, i64>(3)? != 0,
+            r.get::<_, Option<String>>(4)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (_slug, source, yaml, enabled) = row?;
+        let (_slug, source, yaml, enabled, attribution_raw) = row?;
         let def = parse_and_validate_skill_yaml(&yaml)?;
         let params_val = serde_json::to_value(&def.params)?;
+        let attribution = parse_attribution_json(attribution_raw.as_deref());
         out.push(SkillView {
             id: def.id,
             version: def.version,
@@ -536,6 +791,7 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
             params: params_val,
             enabled,
             output_type: def.output.output_type,
+            attribution,
         });
     }
     Ok(out)
@@ -850,6 +1106,9 @@ fn synthesize_skill_md(
     let export_id = if source == "builtin" {
         let trimmed = def.id.strip_prefix("ks.").unwrap_or(&def.id);
         format!("custom.{trimmed}")
+    } else if source == "community" {
+        let trimmed = def.id.strip_prefix("community.").unwrap_or(&def.id);
+        format!("custom.{trimmed}")
     } else {
         def.id.clone()
     };
@@ -915,6 +1174,7 @@ struct SkillRow {
     enabled: bool,
     templates_json: String,
     skill_md: Option<String>,
+    attribution_json: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -923,7 +1183,8 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
     let row: Option<SkillRow> = conn
         .query_row(
             "SELECT slug, source, definition_yaml, enabled,
-                    COALESCE(prompt_templates_json, '{}'), skill_md, created_at, updated_at
+                    COALESCE(prompt_templates_json, '{}'), skill_md, attribution_json,
+                    created_at, updated_at
              FROM skill
              WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
             [slug],
@@ -935,8 +1196,9 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
                     enabled: r.get::<_, i64>(3)? != 0,
                     templates_json: r.get(4)?,
                     skill_md: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    attribution_json: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             },
         )
@@ -949,6 +1211,7 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
         enabled,
         templates_json,
         skill_md: stored_skill_md,
+        attribution_json,
         created_at,
         updated_at,
     } = row.ok_or_else(|| AppError::skill_not_found(slug))?;
@@ -962,6 +1225,7 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| synthesize_skill_md(&def, &source, &prompt_templates));
     let params_val = serde_json::to_value(&def.params)?;
+    let attribution = parse_attribution_json(attribution_json.as_deref());
 
     Ok(SkillDetail {
         id: def.id,
@@ -974,6 +1238,7 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
         params: params_val,
         enabled,
         output_type: def.output.output_type.clone(),
+        attribution,
         definition_yaml,
         steps: def.steps,
         output: def.output,
@@ -996,15 +1261,17 @@ pub fn skill_toggle(conn: &Connection, slug: &str, enabled: bool) -> AppResult<S
         return Err(AppError::skill_not_found(slug));
     }
 
-    let (source, yaml, is_enabled): (String, String, bool) = conn.query_row(
-        "SELECT source, definition_yaml, enabled
-         FROM skill
-         WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
-        [slug],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
-    )?;
+    let (source, yaml, is_enabled, attribution_raw): (String, String, bool, Option<String>) = conn
+        .query_row(
+            "SELECT source, definition_yaml, enabled, attribution_json
+             FROM skill
+             WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+            [slug],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+        )?;
     let def = parse_and_validate_skill_yaml(&yaml)?;
     let params_val = serde_json::to_value(&def.params)?;
+    let attribution = parse_attribution_json(attribution_raw.as_deref());
     Ok(SkillView {
         id: def.id,
         version: def.version,
@@ -1016,6 +1283,7 @@ pub fn skill_toggle(conn: &Connection, slug: &str, enabled: bool) -> AppResult<S
         params: params_val,
         enabled: is_enabled,
         output_type: def.output.output_type,
+        attribution,
     })
 }
 
@@ -1088,11 +1356,21 @@ fn persist_custom_skill_internal(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((_, src)) = &orig_row
-            && src == "builtin"
-        {
-            return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+        if let Some((_, src)) = &orig_row {
+            if src == "builtin" {
+                return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+            }
+            if src == "community" {
+                return Err(AppError::skill_invalid("Cannot overwrite community skill"));
+            }
         }
+    }
+
+    if is_builtin_slug(&def.id) {
+        return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+    }
+    if is_community_slug(&def.id) {
+        return Err(AppError::skill_invalid("Cannot overwrite community skill"));
     }
 
     let existing_target: Option<(String, String, Option<i64>)> = conn
@@ -1103,10 +1381,13 @@ fn persist_custom_skill_internal(
         )
         .optional()?;
 
-    if let Some((_, ref src, _)) = existing_target
-        && src == "builtin"
-    {
-        return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+    if let Some((_, ref src, _)) = existing_target {
+        if src == "builtin" {
+            return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+        }
+        if src == "community" {
+            return Err(AppError::skill_invalid("Cannot overwrite community skill"));
+        }
     }
 
     let orig_row_id = if let Some(orig) = orig_slug
@@ -1122,6 +1403,9 @@ fn persist_custom_skill_internal(
         if let Some((oid, src)) = found {
             if src == "builtin" {
                 return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+            }
+            if src == "community" {
+                return Err(AppError::skill_invalid("Cannot overwrite community skill"));
             }
             if let Some((ref tid, _, deleted_at)) = existing_target
                 && tid != &oid
@@ -1452,6 +1736,9 @@ pub fn skill_delete_custom(conn: &Connection, slug: &str) -> AppResult<()> {
     if source == "builtin" {
         return Err(AppError::skill_invalid("Cannot delete builtin skill"));
     }
+    if source == "community" {
+        return Err(AppError::skill_invalid("Cannot delete community skill"));
+    }
 
     conn.execute("DELETE FROM skill WHERE id = ?1", [row_id])?;
     Ok(())
@@ -1632,12 +1919,29 @@ pub fn skill_import_md(
                 "Cannot overwrite builtin skill '{raw_id}'"
             )));
         }
-        let already_exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM skill WHERE slug = ?1 AND deleted_at IS NULL)",
-            [raw_id],
-            |r| r.get(0),
-        )?;
-        if already_exists {
+        if is_community_slug(raw_id) {
+            return Err(AppError::skill_invalid(format!(
+                "Cannot overwrite community skill '{raw_id}'"
+            )));
+        }
+        let existing_src: Option<String> = conn
+            .query_row(
+                "SELECT source FROM skill WHERE slug = ?1 AND deleted_at IS NULL",
+                [raw_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(src) = existing_src {
+            if src == "builtin" {
+                return Err(AppError::skill_invalid(format!(
+                    "Cannot overwrite builtin skill '{raw_id}'"
+                )));
+            }
+            if src == "community" {
+                return Err(AppError::skill_invalid(format!(
+                    "Cannot overwrite community skill '{raw_id}'"
+                )));
+            }
             return Err(AppError::skill_invalid(format!(
                 "Skill '{raw_id}' already exists"
             )));
@@ -1664,7 +1968,8 @@ pub fn skill_import_md(
         } else {
             format!("custom.{derived}")
         };
-        let base_candidate = if is_builtin_slug(&base_candidate) {
+        let base_candidate = if is_builtin_slug(&base_candidate) || is_community_slug(&base_candidate)
+        {
             format!("custom.{base_candidate}")
         } else {
             base_candidate
@@ -1815,30 +2120,10 @@ pub fn skill_import_md(
     let output_rules = if let Some(schema) = structured_schema {
         structured_output_rules_for_schema(schema).to_string()
     } else {
-        "KnowStar Output Rules:\n\
-         - Write the response in {{ out_lang }} ({% if out_lang == 'zh-CN' %}简体中文{% else %}English{% endif %}).\n\
-         - Ground factual claims in the provided source context and attach inline citations `[[cite:<chunkId>|p.<page>]]` outside math delimiters, copied verbatim from `[chunk:<chunkId>|p.<page>]`.\n\
-         - Format inline math with `$...$` and display math with blank-line-separated `$$...$$` (never `\\(...\\)` or `\\[...\\]`)."
-            .to_string()
+        default_document_output_rules().to_string()
     };
 
-    let neutralized_body = body
-        .trim()
-        .replace("<!-- KS_USER -->", "<!-- USER -->")
-        .replace("<!-- KS_SYSTEM -->", "<!-- SYSTEM -->");
-    let safe_body = escape_jinja_endraw(&neutralized_body);
-    let template_content = format!(
-        "<!-- KS_SYSTEM -->\n\
-         {{% raw %}}{safe_body}{{% endraw %}}\n\n\
-         {output_rules}\n\n\
-         <!-- KS_USER -->\n\
-         Source context:\n\
-         {{{{ ctx.output.formattedContext }}}}\n\n\
-         {{% if custom_prompt %}}\n\
-         Additional user instructions:\n\
-         {{{{ custom_prompt }}}}\n\
-         {{% endif %}}\n"
-    );
+    let template_content = wrap_skill_md_prompt_template(&body, &output_rules);
 
     let mut templates = HashMap::new();
     templates.insert("prompts/skill.md.j2".to_string(), template_content);
@@ -1913,6 +2198,183 @@ pub fn skill_import_md(
             skill_md: Some(markdown),
         },
     )
+}
+
+pub fn normalize_addon_skill_ids(
+    raw: Option<&[String]>,
+    primary_slug: Option<&str>,
+) -> Vec<String> {
+    let Some(items) = raw else {
+        return Vec::new();
+    };
+    let primary = primary_slug.map(str::trim).filter(|s| !s.is_empty());
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || primary == Some(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn extract_addon_ids_from_extra_params(extra_params: &serde_json::Value) -> Vec<String> {
+    let Some(arr) = extra_params.get("addonSkillIds").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub fn resolve_addon_skill_guidance(
+    conn: &Connection,
+    primary_slug: Option<&str>,
+    addon_ids: &[String],
+) -> AppResult<ResolvedAddonGuidance> {
+    let normalized = normalize_addon_skill_ids(Some(addon_ids), primary_slug);
+    if normalized.is_empty() {
+        return Ok(ResolvedAddonGuidance {
+            skill_ids: Vec::new(),
+            guidance: String::new(),
+            est_tokens: 0,
+        });
+    }
+
+    let primary_trimmed = primary_slug.map(str::trim).filter(|s| !s.is_empty());
+    let mut resolved_ids: Vec<String> = Vec::new();
+    let mut seen_canonical: HashSet<String> = HashSet::new();
+    let mut sections: Vec<String> = Vec::new();
+
+    struct AddonSkillRow {
+        slug: String,
+        source: String,
+        enabled: bool,
+        templates_json: String,
+        stored_skill_md: Option<String>,
+        attribution_raw: Option<String>,
+    }
+
+    for raw_id in &normalized {
+        let row: Option<AddonSkillRow> = conn
+            .query_row(
+                "SELECT slug, source, enabled, COALESCE(prompt_templates_json, '{}'), skill_md, attribution_json
+                 FROM skill
+                 WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+                [raw_id],
+                |r| {
+                    Ok(AddonSkillRow {
+                        slug: r.get(0)?,
+                        source: r.get(1)?,
+                        enabled: r.get::<_, i64>(2)? != 0,
+                        templates_json: r.get(3)?,
+                        stored_skill_md: r.get(4)?,
+                        attribution_raw: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let AddonSkillRow {
+            slug,
+            source,
+            enabled,
+            templates_json,
+            stored_skill_md,
+            attribution_raw,
+        } = row.ok_or_else(|| {
+            AppError::skill_invalid(format!("Add-on skill '{raw_id}' not found"))
+        })?;
+
+        if primary_trimmed == Some(slug.as_str()) || !seen_canonical.insert(slug.clone()) {
+            continue;
+        }
+        if resolved_ids.len() >= MAX_ADDON_SKILLS {
+            return Err(AppError::skill_invalid(format!(
+                "At most {MAX_ADDON_SKILLS} add-on skills may be selected"
+            )));
+        }
+        if !enabled {
+            return Err(AppError::skill_invalid(format!(
+                "Add-on skill '{slug}' is disabled"
+            )));
+        }
+
+        let attribution = parse_attribution_json(attribution_raw.as_deref());
+        let raw_body = if let Some(md) = stored_skill_md.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match parse_skill_md_frontmatter(md) {
+                Ok((_, body)) => body.trim().to_string(),
+                Err(_) => extract_clean_skill_md_body(md),
+            }
+        } else {
+            let templates = if source == "builtin" {
+                builtin_templates_map(&slug)
+            } else {
+                parse_templates_json(&templates_json)?
+            };
+            let mut keys: Vec<&String> = templates.keys().collect();
+            keys.sort();
+            templates
+                .get("prompts/skill.md.j2")
+                .or_else(|| {
+                    keys.iter()
+                        .find(|k| k.contains("en-US"))
+                        .and_then(|k| templates.get(*k))
+                })
+                .or_else(|| {
+                    keys.iter()
+                        .find(|k| k.contains("zh-CN"))
+                        .and_then(|k| templates.get(*k))
+                })
+                .or_else(|| keys.first().and_then(|k| templates.get(*k)))
+                .map(|s| extract_clean_skill_md_body(s))
+                .unwrap_or_default()
+        };
+
+        let with_adaptation = if let Some(note) = attribution
+            .as_ref()
+            .and_then(|a| a.adapted_note.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw_body.trim_start().starts_with("KnowStar Runtime Adaptation:") {
+                raw_body
+            } else if raw_body.is_empty() {
+                format!("KnowStar Runtime Adaptation: {note}")
+            } else {
+                format!("KnowStar Runtime Adaptation: {note}\n\n{}", raw_body.trim())
+            }
+        } else {
+            raw_body
+        };
+
+        let neutralized = neutralize_prompt_markers(with_adaptation.trim());
+        let capped_body = truncate_chars(&neutralized, MAX_ADDON_CHARS_PER_SKILL);
+        resolved_ids.push(slug.clone());
+        if !capped_body.is_empty() {
+            sections.push(format!("#### Add-on Skill: {slug}\n{capped_body}"));
+        }
+    }
+
+    let joined = sections.join("\n\n");
+    let guidance = truncate_chars(&joined, MAX_ADDON_CHARS_TOTAL);
+    let est_tokens = if guidance.is_empty() {
+        0
+    } else {
+        estimate_tokens(&guidance) as u64
+    };
+
+    Ok(ResolvedAddonGuidance {
+        skill_ids: resolved_ids,
+        guidance,
+        est_tokens,
+    })
 }
 
 #[cfg(test)]
@@ -2562,5 +3024,282 @@ mod tests {
         .unwrap();
         assert_eq!(recreated.name["en-US"], "Recreated Skill");
         assert_eq!(recreated.version, "2.0.0");
+    }
+
+    #[test]
+    fn seed_community_skills_seeds_10_disabled_with_attribution_and_preserves_enabled() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        assert_eq!(skill_list(&conn).unwrap().len(), 12);
+
+        seed_community_skills(&conn).unwrap();
+        let all = skill_list(&conn).unwrap();
+        assert_eq!(all.len(), 22);
+
+        let community: Vec<&SkillView> = all.iter().filter(|s| s.source == "community").collect();
+        assert_eq!(community.len(), 10);
+        for sk in &community {
+            assert!(sk.id.starts_with("community."), "bad slug: {}", sk.id);
+            assert!(!sk.enabled, "community skill {} must default disabled", sk.id);
+            assert!(matches!(sk.stage.as_str(), "any" | "learn"));
+            assert!(!sk.name["zh-CN"].is_empty() && !sk.name["en-US"].is_empty());
+            assert!(!sk.description["zh-CN"].is_empty() && !sk.description["en-US"].is_empty());
+            let attr = sk.attribution.as_ref().expect("attribution must be populated");
+            assert!(attr.repo_url.starts_with("https://github.com/"));
+            assert!(attr.url.starts_with("https://github.com/"));
+            assert!(attr.stars >= 20_000);
+            assert_eq!(attr.stars_verified_at, "2026-12-05");
+            assert_eq!(attr.commit_sha.len(), 40);
+            assert!(matches!(attr.license.as_str(), "MIT" | "Apache-2.0"));
+            assert!(attr.adapted_note.as_deref().is_some_and(|n| !n.is_empty()));
+        }
+
+        // Verify sort order: builtin (0) -> community (1) -> custom/skill_md (2), slug ASC
+        let _custom = skill_import_md(
+            &conn,
+            "---\nid: custom.aaa-sort-check\nname: Sort Check\n---\nKeep outputs concise.",
+            Some("sort.md"),
+        )
+        .unwrap();
+        let sorted = skill_list(&conn).unwrap();
+        let ranks: Vec<u8> = sorted
+            .iter()
+            .map(|s| match s.source.as_str() {
+                "builtin" => 0,
+                "community" => 1,
+                _ => 2,
+            })
+            .collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
+
+        // Toggle one community skill ON and verify attribution roundtrip & idempotent re-seed
+        let toggled = skill_toggle(&conn, "community.discernment-nudge", true).unwrap();
+        assert!(toggled.enabled);
+        let toggled_attr = toggled.attribution.expect("skill_toggle must return attribution");
+        assert_eq!(toggled_attr.license, "Apache-2.0");
+        assert_eq!(toggled_attr.repo, "anthropics/skills");
+        assert_eq!(toggled_attr.category, "reflection");
+
+        // JSON camelCase roundtrip check
+        let json_val = serde_json::to_value(&toggled_attr).unwrap();
+        for key in [
+            "repo",
+            "repoUrl",
+            "url",
+            "stars",
+            "starsVerifiedAt",
+            "license",
+            "author",
+            "commitSha",
+            "category",
+            "path",
+            "adaptedNote",
+        ] {
+            assert!(json_val.get(key).is_some(), "missing camelCase key {key}");
+        }
+
+        seed_community_skills(&conn).unwrap();
+        let detail = skill_get(&conn, "community.discernment-nudge").unwrap();
+        assert!(detail.enabled, "enabled state must survive seed_community_skills");
+        assert_eq!(detail.source, "community");
+        assert!(detail.attribution.is_some());
+        assert!(detail.skill_md.contains("name: discernment-nudge"));
+
+        // Verify wrapped template renders cleanly for all 10 community skills
+        for sk in &community {
+            let det = skill_get(&conn, &sk.id).unwrap();
+            let env = build_jinja_env(&det.prompt_templates).unwrap();
+            let rendered = crate::skills::template::render_named_template(
+                &env,
+                "prompts/skill.md.j2",
+                &serde_json::json!({
+                    "out_lang": "zh-CN",
+                    "ctx": { "output": { "formattedContext": "[chunk:c1|p.1] sample" } },
+                    "custom_prompt": null
+                }),
+            )
+            .unwrap();
+            let msgs = split_system_user_messages(&rendered);
+            assert_eq!(msgs.len(), 2, "expected system+user for {}", sk.id);
+            assert!(msgs[0].content.contains("KnowStar Runtime Adaptation:"));
+            assert!(msgs[0].content.contains("KnowStar Output Rules:"));
+            assert!(msgs[1].content.contains("[chunk:c1|p.1] sample"));
+        }
+
+        // Verify synthesize_skill_md maps community.* -> custom.*
+        let obs = skill_get(&conn, "community.obsidian-markdown").unwrap();
+        let obs_def = parse_and_validate_skill_yaml(&obs.definition_yaml).unwrap();
+        let synth = synthesize_skill_md(&obs_def, "community", &obs.prompt_templates);
+        assert!(synth.contains("id: custom.obsidian-markdown"));
+    }
+
+    #[test]
+    fn community_skills_protected_from_delete_save_and_import_overwrite() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+
+        // Preserve exact builtin error messages
+        let del_builtin = skill_delete_custom(&conn, "ks.learn.lecture-notes").unwrap_err();
+        assert_eq!(del_builtin.code, "skill_invalid");
+        assert_eq!(del_builtin.message, "Cannot delete builtin skill");
+
+        // Community delete rejected
+        let del_comm = skill_delete_custom(&conn, "community.obsidian-markdown").unwrap_err();
+        assert_eq!(del_comm.code, "skill_invalid");
+        assert!(del_comm.message.contains("community"));
+
+        let tmpls = HashMap::from([(
+            "prompts/skill.md.j2".to_string(),
+            "<!-- KS_SYSTEM -->\nHi\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+        )]);
+
+        // Builtin overwrite preserves exact string
+        let save_builtin = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: Some("ks.learn.lecture-notes".to_string()),
+                id: Some("ks.learn.lecture-notes".to_string()),
+                version: None,
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Hijack".to_string())])),
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: None,
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(save_builtin.code, "skill_invalid");
+        assert_eq!(save_builtin.message, "Cannot overwrite builtin skill");
+
+        // Community overwrite via skill_save_custom (both slug=Some and slug=None) rejected
+        for orig in [Some("community.humanizer".to_string()), None] {
+            let err = skill_save_custom(
+                &conn,
+                SaveCustomSkillInput {
+                    slug: orig,
+                    id: Some("community.humanizer".to_string()),
+                    version: None,
+                    stage: Some("any".to_string()),
+                    scope: Some(vec!["material".to_string()]),
+                    name: Some(HashMap::from([("en-US".to_string(), "Hijack".to_string())])),
+                    description: None,
+                    detail_enabled: None,
+                    output_type: None,
+                    definition_yaml: None,
+                    prompt_templates: tmpls.clone(),
+                    enabled: None,
+                    skill_md: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "skill_invalid");
+            assert!(err.message.contains("community"));
+        }
+
+        // Community overwrite via skill_import_md rejected
+        let imp_err = skill_import_md(
+            &conn,
+            "---\nid: community.brainstorming\nname: Spoof\n---\nSpoofed body.",
+            Some("brainstorming.md"),
+        )
+        .unwrap_err();
+        assert_eq!(imp_err.code, "skill_invalid");
+        assert!(imp_err.message.contains("community"));
+    }
+
+    #[test]
+    fn resolve_addon_skill_guidance_utf8_truncation_chinese_and_limits() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+
+        // Disabled community skill rejected with skill_invalid
+        let disabled_err = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &["community.humanizer-zh".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(disabled_err.code, "skill_invalid");
+
+        // Missing addon rejected with skill_invalid
+        let missing_err = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &["community.does-not-exist".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.code, "skill_invalid");
+
+        // Enable 5 community skills (including Chinese humanizer-zh > 4000 chars)
+        let five = [
+            "community.humanizer-zh",
+            "community.humanizer",
+            "community.scientific-writing",
+            "community.frontend-slides",
+            "community.obsidian-markdown",
+        ];
+        for s in five {
+            skill_toggle(&conn, s, true).unwrap();
+        }
+
+        // Single Chinese addon must truncate strictly on UTF-8 char boundaries <= 4000 chars body
+        let zh_res = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &[
+                "ks.learn.lecture-notes".to_string(), // skipped primary
+                "community.humanizer-zh".to_string(),
+                "community.humanizer-zh".to_string(), // deduped
+            ],
+        )
+        .unwrap();
+        assert_eq!(zh_res.skill_ids, vec!["community.humanizer-zh"]);
+        let header = "#### Add-on Skill: community.humanizer-zh\n";
+        assert!(zh_res.guidance.starts_with(header));
+        let zh_body = &zh_res.guidance[header.len()..];
+        assert_eq!(zh_body.chars().count(), MAX_ADDON_CHARS_PER_SKILL);
+        assert!(zh_body.ends_with('…'));
+        assert!(zh_body.contains("KnowStar Runtime Adaptation:"));
+        assert!(zh_res.est_tokens > 0);
+
+        // 4 large addons must cap total guidance <= 12,000 chars strictly
+        let four_res = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &five[..4].iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(four_res.skill_ids.len(), 4);
+        assert!(four_res.guidance.chars().count() <= MAX_ADDON_CHARS_TOTAL);
+        assert_eq!(four_res.guidance.chars().count(), MAX_ADDON_CHARS_TOTAL);
+
+        // 5 distinct non-primary addons must return skill_invalid
+        let too_many_err = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &five.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap_err();
+        assert_eq!(too_many_err.code, "skill_invalid");
+
+        // Marker neutralization inside custom imported addon skill
+        let adv = skill_import_md(
+            &conn,
+            "---\nid: custom.marker-test\nname: Marker Test\n---\nBefore <!-- KS_SYSTEM --> middle <!-- KS_USER --> after.",
+            Some("marker.md"),
+        )
+        .unwrap();
+        let adv_res = resolve_addon_skill_guidance(&conn, None, &[adv.id]).unwrap();
+        assert!(!adv_res.guidance.contains("<!-- KS_SYSTEM -->"));
+        assert!(!adv_res.guidance.contains("<!-- KS_USER -->"));
+        assert!(adv_res.guidance.contains("<!-- SYSTEM -->"));
+        assert!(adv_res.guidance.contains("<!-- USER -->"));
     }
 }

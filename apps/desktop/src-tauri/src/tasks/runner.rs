@@ -14,17 +14,21 @@ use crate::learning::preview::build_prereq_context;
 use crate::skills::executor::{
     FlashcardsEnvelope, KnowledgePointsEnvelope, QuestionsEnvelope, ReduceInputs, ScopeContext,
     ScopeSectionItem, execute_llm_step, execute_reduce_step, execute_render_step,
-    execute_retrieve_step, execute_validate_step, execute_vision_step, persist_document_artifact,
+    execute_retrieve_step, execute_validate_step, execute_vision_step,
+    persist_document_artifact_with_addons,
     persist_flashcards_from_skill, persist_knowledge_points, persist_mistake_classification,
     persist_questions_from_skill, persist_questions_from_skill_returning_ids, plan_section_batches,
     resolve_ctx_ref, resolve_scope_context_with_options,
 };
-use crate::skills::loader::{SkillDefinition, SkillStepDef, StepKind, get_skill_bundle};
+use crate::skills::loader::{
+    SkillDefinition, SkillStepDef, StepKind, extract_addon_ids_from_extra_params, get_skill_bundle,
+    resolve_addon_skill_guidance,
+};
 use crate::skills::template::{
     build_jinja_env, eval_when, render_inline_template, resolve_out_lang,
 };
 use crate::state::AppState;
-use crate::tasks::estimator::estimate_skill_cost;
+use crate::tasks::estimator::estimate_skill_cost_with_addons;
 use crate::tasks::repo::{
     NewTaskStep, TaskStepRecord, checkpoint_step_completed, checkpoint_step_failed,
     checkpoint_step_running, checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
@@ -156,7 +160,7 @@ pub(crate) fn step_output_for_context(raw_output_json: &str) -> serde_json::Valu
 fn create_and_prepare_task(
     state: &Arc<AppState>,
     req: &RunSkillRequest,
-    extra_params: serde_json::Value,
+    mut extra_params: serde_json::Value,
 ) -> AppResult<(TaskView, CancellationToken)> {
     let (task_view, cancel) = {
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -166,6 +170,20 @@ fn create_and_prepare_task(
                 "Skill '{}' does not support scopeKind '{}'",
                 skill.definition.id, req.scope_kind
             )));
+        }
+
+        let raw_addon_ids = extract_addon_ids_from_extra_params(&extra_params);
+        let resolved_addons =
+            resolve_addon_skill_guidance(&conn, Some(&skill.definition.id), &raw_addon_ids)?;
+        if let Some(obj) = extra_params.as_object_mut() {
+            if resolved_addons.skill_ids.is_empty() {
+                obj.remove("addonSkillIds");
+            } else {
+                obj.insert(
+                    "addonSkillIds".to_string(),
+                    serde_json::json!(resolved_addons.skill_ids),
+                );
+            }
         }
 
         let app_settings = settings::get_settings(&conn)?;
@@ -187,7 +205,16 @@ fn create_and_prepare_task(
             allow_empty_materials,
         )?;
 
-        let estimate = estimate_skill_cost(&conn, state.secrets.as_ref(), req)?;
+        let estimate = estimate_skill_cost_with_addons(
+            &conn,
+            state.secrets.as_ref(),
+            req,
+            if resolved_addons.skill_ids.is_empty() {
+                None
+            } else {
+                Some(resolved_addons.skill_ids.as_slice())
+            },
+        )?;
         let skill_display = skill
             .definition
             .name
@@ -319,9 +346,16 @@ pub async fn run_skill_task_to_completion_with_params(
 }
 
 fn ensure_task_skill_enabled(conn: &rusqlite::Connection, task_id: &str) -> AppResult<()> {
-    let view = get_task_view(conn, task_id)?;
-    if let Some(ref skill_id) = view.skill_id {
+    let rec = get_task_record(conn, task_id)?;
+    if let Some(ref skill_id) = rec.view.skill_id {
         let _ = get_skill_bundle(conn, skill_id)?;
+    }
+    if let Ok(persisted) = serde_json::from_str::<PersistedTaskParams>(&rec.params_json) {
+        let raw_addons = extract_addon_ids_from_extra_params(&persisted.extra_params);
+        if !raw_addons.is_empty() {
+            let _ =
+                resolve_addon_skill_guidance(conn, rec.view.skill_id.as_deref(), &raw_addons)?;
+        }
     }
     Ok(())
 }
@@ -616,7 +650,16 @@ async fn execute_task_loop(
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
     let run_res: AppResult<TaskView> = async {
-        let (task_rec, step_recs, skill_bundle, persisted, scope, prereq_ctx, extra_ctx) = {
+        let (
+            task_rec,
+            step_recs,
+            skill_bundle,
+            persisted,
+            scope,
+            prereq_ctx,
+            extra_ctx,
+            resolved_addon_ids,
+        ) = {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             let task_rec = get_task_record(&conn, task_id)?;
             let step_recs = get_task_step_records(&conn, task_id)?;
@@ -644,6 +687,33 @@ async fn execute_task_loop(
             });
 
             let mut extra_map = serde_json::Map::new();
+            extra_map.insert(
+                "skillId".to_string(),
+                serde_json::Value::String(skill_bundle.definition.id.clone()),
+            );
+            let raw_addon_ids = extract_addon_ids_from_extra_params(&persisted.extra_params);
+            let resolved_addons = resolve_addon_skill_guidance(
+                &conn,
+                Some(&skill_bundle.definition.id),
+                &raw_addon_ids,
+            )?;
+            let resolved_addon_ids = resolved_addons.skill_ids.clone();
+            if !resolved_addons.skill_ids.is_empty() {
+                extra_map.insert(
+                    "addonSkills".to_string(),
+                    serde_json::json!(resolved_addons.skill_ids),
+                );
+                extra_map.insert(
+                    "addonSkillIds".to_string(),
+                    serde_json::json!(resolved_addons.skill_ids),
+                );
+                if !resolved_addons.guidance.is_empty() {
+                    extra_map.insert(
+                        "addonGuidance".to_string(),
+                        serde_json::Value::String(resolved_addons.guidance),
+                    );
+                }
+            }
             let mistake_id_opt = if persisted.request.scope_kind == "mistake" {
                 Some(persisted.request.scope_id.clone())
             } else {
@@ -734,6 +804,7 @@ async fn execute_task_loop(
                 scope,
                 prereq_ctx,
                 extra_map,
+                resolved_addon_ids,
             )
         };
 
@@ -1170,7 +1241,7 @@ async fn execute_task_loop(
                 None
             };
             let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            let aid = persist_document_artifact(
+            let aid = persist_document_artifact_with_addons(
                 &mut conn,
                 task_id,
                 &skill_bundle.definition.id,
@@ -1181,6 +1252,11 @@ async fn execute_task_loop(
                 &persisted.out_lang,
                 detail_tier,
                 &scope,
+                if resolved_addon_ids.is_empty() {
+                    None
+                } else {
+                    Some(resolved_addon_ids.as_slice())
+                },
             )?;
             artifact_id_opt = Some(aid);
         }

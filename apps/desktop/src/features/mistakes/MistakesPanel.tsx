@@ -15,6 +15,7 @@ import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { DocRenderer } from "@/components/DocRenderer";
 import { ExportDialog } from "@/components/ExportModal";
+import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -94,6 +95,7 @@ export function MistakesPanel({
 
   const [statusFilter, setStatusFilter] = useState<MistakeStatus | "">("");
   const [errorTypeFilter, setErrorTypeFilter] = useState<MistakeErrorType | "">("");
+  const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
 
   // Photo/OCR capture state
   const [imagePath, setImagePath] = useState("");
@@ -196,6 +198,7 @@ export function MistakesPanel({
           scopeKind,
           scopeId,
           outLang: effectiveOutLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
@@ -212,6 +215,7 @@ export function MistakesPanel({
         {
           mistakeId,
           outLang: effectiveOutLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
@@ -230,6 +234,7 @@ export function MistakesPanel({
           count: 2,
           difficulty: "intermediate",
           outLang: effectiveOutLang,
+          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
@@ -310,6 +315,14 @@ export function MistakesPanel({
           </Button>
         </div>
       </div>
+
+      <SkillAddonSelector
+        stage="mistakes"
+        scopeKind={scopeKind}
+        selectedIds={addonSkillIds}
+        onChange={setAddonSkillIds}
+        compact
+      />
 
       {/* Photo / OCR Capture Card */}
       <Card data-testid="mistake-photo-upload-card">
