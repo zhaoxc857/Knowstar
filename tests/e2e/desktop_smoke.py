@@ -333,6 +333,43 @@ def _is_knowstar_related(proc: Dict[str, Any]) -> bool:
     return False
 
 
+_CORE_RUNTIME_NAMES = frozenset(
+    {
+        "knowstar.exe",
+        "ks-sidecar.exe",
+        "msedgewebview2.exe",
+        "uv.exe",
+        "python.exe",
+        "pythonw.exe",
+        "conhost.exe",
+        "cmd.exe",
+        "powershell.exe",
+        "typst.exe",
+        "pandoc.exe",
+    }
+)
+
+_IGNORED_HOST_DAEMON_NAMES = frozenset(
+    {
+        "chatterflycloud.exe",
+        "fytool.exe",
+    }
+)
+
+
+def _is_ignored_host_daemon(proc: Dict[str, Any]) -> bool:
+    """Return True for third-party host IME/TSF helper daemons spawned inside WebView2."""
+    if _is_knowstar_related(proc):
+        return False
+    name = str(proc.get("Name", "")).lower()
+    if name in _CORE_RUNTIME_NAMES:
+        return False
+    if name in _IGNORED_HOST_DAEMON_NAMES:
+        return True
+    cmdline = str(proc.get("CommandLine") or "").lower()
+    return "\\chatterfly\\" in cmdline
+
+
 def list_knowstar_related_processes() -> List[Dict[str, Any]]:
     """Return active knowstar.exe, ks-sidecar.exe, or python ks_sidecar processes."""
     return [p for p in list_all_processes() if _is_knowstar_related(p)]
@@ -380,6 +417,8 @@ def _collect_descendant_pids(
     while stack:
         cur_pid, cur_ms = stack.pop()
         for child in children_by_ppid.get(cur_pid, []):
+            if _is_ignored_host_daemon(child):
+                continue
             child_pid_raw = child.get("ProcessId")
             if child_pid_raw is None:
                 continue
@@ -439,6 +478,8 @@ def _find_orphan_processes(
 
     orphans: List[Dict[str, Any]] = []
     for p in procs:
+        if _is_ignored_host_daemon(p):
+            continue
         pid = p.get("ProcessId")
         ppid = p.get("ParentProcessId")
         if pid is None:
@@ -713,7 +754,7 @@ def _build_desktop_artifacts(release: bool) -> None:
     cargo_exe = shutil.which("cargo") or "cargo"
     cargo_cmd = [cargo_exe, "build", "--manifest-path", str(SRC_TAURI_DIR / "Cargo.toml")]
     if release:
-        cargo_cmd.append("--release")
+        cargo_cmd.extend(["--release", "--features", "tauri/custom-protocol"])
     rs_proc = subprocess.run(
         cargo_cmd,
         cwd=str(REPO_ROOT),
@@ -838,7 +879,7 @@ function send(method, params = {}) {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error(`CDP timeout on ${method}`));
-    }, 20000);
+    }, 35000);
     pending.set(id, { resolve, reject, timer });
     ws.send(JSON.stringify({ id, method, params }));
   });
