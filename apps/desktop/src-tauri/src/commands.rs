@@ -7,15 +7,20 @@ use tauri::{Emitter, State};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::diagnostics::{self, DiagnosticsExportResult};
 use crate::error::{AppError, AppResult};
 use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
 use crate::export::mindmap::{ExportMindmapRequest, ExportMindmapResult};
+use crate::interactive::{
+    self, CreateInteractiveArtifactInput, InteractiveRepairResult, InteractiveTemplateDetail,
+    InteractiveTemplateView, SandboxRuntimeError, SaveInteractiveTemplateInput,
+};
 use crate::learning::{
-    self, AttemptAppealRequest, AttemptView, ExamImportResult, FlashcardView, KnowledgeGraph,
-    MistakeCreateFromImageRequest, MistakeCreateFromImageResult, MistakeExportRequest,
-    MistakeListFilter, MistakeUpdateStatusRequest, MistakeView, PlanDailyTaskView,
-    PracticeGenerateRequest, PracticeImportExamRequest, PrereqCheckReport, QuestionListFilter,
-    QuestionSubmitRequest, QuestionView, ReviewCardView, ReviewSubmitResult,
+    self, AttemptAppealRequest, AttemptView, CreateFlashcardInput, ExamImportResult,
+    FlashcardView, KnowledgeGraph, MistakeCreateFromImageRequest, MistakeCreateFromImageResult,
+    MistakeExportRequest, MistakeListFilter, MistakeUpdateStatusRequest, MistakeView,
+    PlanDailyTaskView, PracticeGenerateRequest, PracticeImportExamRequest, PrereqCheckReport,
+    QuestionListFilter, QuestionSubmitRequest, QuestionView, ReviewCardView, ReviewSubmitResult,
 };
 use crate::llm::openai_compat::{self, DeepSeekBalance};
 use crate::llm::outline;
@@ -28,16 +33,21 @@ use crate::providers::{self, ProviderInput, ProviderKind, ProviderView, TestResu
 use crate::rag::search::{self, SearchHit};
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::SidecarInfo;
-use crate::skills::{self, SaveCustomSkillInput, SkillDetail, SkillView};
+use crate::skills::{
+    self, SaveCustomSkillInput, SkillDetail, SkillPackageExportResult, SkillPackageImportResult,
+    SkillView,
+};
 use crate::state::AppState;
 use crate::tasks::{
     self, ArtifactDetail, ArtifactSummary, CostEstimate, KnowledgePointView, ResolvedChunk,
     RunSkillRequest, TaskDetailView, TaskEmitter, TaskEvent, TaskView,
 };
+use crate::tutor::repo::{TutorSaveToNoteInput, save_tutor_to_note};
 use crate::tutor::{
     self, CreateTutorSessionInput, TutorEmitter, TutorSendAck, TutorSendInput, TutorSession,
     TutorSessionDetail, TutorStreamEvent,
 };
+use crate::updater::{self, UpdateCheckResult};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1099,4 +1109,111 @@ pub async fn tutor_send(
 #[tauri::command]
 pub fn tutor_cancel(state: State<'_, Arc<AppState>>, stream_id: String) -> AppResult<()> {
     tutor::tutor_cancel(state.inner(), &stream_id)
+}
+
+// M4-B: Interactive Templates, Sandbox Repair, Tutor Notes & Quick Flashcards
+
+#[tauri::command]
+pub fn interactive_template_list(
+    state: State<'_, Arc<AppState>>,
+) -> AppResult<Vec<InteractiveTemplateView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    interactive::list_templates(&conn)
+}
+
+#[tauri::command]
+pub fn interactive_template_get(
+    state: State<'_, Arc<AppState>>,
+    id_or_slug: String,
+) -> AppResult<InteractiveTemplateDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    interactive::get_template(&conn, &id_or_slug)
+}
+
+#[tauri::command]
+pub fn interactive_template_save(
+    state: State<'_, Arc<AppState>>,
+    input: SaveInteractiveTemplateInput,
+) -> AppResult<InteractiveTemplateDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    interactive::save_template(&conn, input)
+}
+
+#[tauri::command]
+pub fn interactive_template_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    interactive::delete_template(&conn, &id)
+}
+
+#[tauri::command]
+pub async fn interactive_artifact_create(
+    state: State<'_, Arc<AppState>>,
+    input: CreateInteractiveArtifactInput,
+) -> AppResult<ArtifactDetail> {
+    interactive::create_interactive_artifact(state.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn interactive_artifact_repair(
+    state: State<'_, Arc<AppState>>,
+    artifact_id: String,
+    error_report: SandboxRuntimeError,
+) -> AppResult<InteractiveRepairResult> {
+    interactive::repair_interactive_artifact(state.inner(), &artifact_id, error_report).await
+}
+
+#[tauri::command]
+pub fn tutor_save_to_note(
+    state: State<'_, Arc<AppState>>,
+    input: TutorSaveToNoteInput,
+) -> AppResult<ArtifactDetail> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    save_tutor_to_note(&conn, input)
+}
+
+#[tauri::command]
+pub fn flashcard_create(
+    state: State<'_, Arc<AppState>>,
+    input: CreateFlashcardInput,
+) -> AppResult<FlashcardView> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    learning::create_flashcard(&mut conn, input)
+}
+
+// M5-B: .ksskill Packaging
+
+#[tauri::command]
+pub fn skill_export_ksskill(
+    state: State<'_, Arc<AppState>>,
+    slug: String,
+    output_path: String,
+) -> AppResult<SkillPackageExportResult> {
+    skills::export_ksskill(state.inner(), &slug, &output_path)
+}
+
+#[tauri::command]
+pub fn skill_import_ksskill(
+    state: State<'_, Arc<AppState>>,
+    archive_path: String,
+) -> AppResult<SkillPackageImportResult> {
+    skills::import_ksskill(state.inner(), &archive_path)
+}
+
+// M6-B: Diagnostics & Updater
+
+#[tauri::command]
+pub async fn diagnostics_export_bundle(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    output_path: String,
+) -> AppResult<DiagnosticsExportResult> {
+    diagnostics::export_diagnostics_bundle(&app, state.inner(), &output_path).await
+}
+
+#[tauri::command]
+pub async fn app_check_update(
+    app: tauri::AppHandle,
+    _state: State<'_, Arc<AppState>>,
+) -> AppResult<UpdateCheckResult> {
+    updater::check_for_updates(&app).await
 }

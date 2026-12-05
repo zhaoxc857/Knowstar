@@ -1,0 +1,204 @@
+import { useCallback, useEffect, useState, type RefObject } from "react";
+import { BookmarkPlus, HelpCircle, Lightbulb, MessageSquare, Sparkles } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { cn } from "@/lib/utils";
+
+export type SelectionActionType =
+  | "explain"
+  | "example"
+  | "quiz"
+  | "followUp"
+  | "addFlashcard";
+
+export interface SelectionActionMenuProps {
+  containerRef: RefObject<HTMLElement | null>;
+  disabled?: boolean;
+  onAction: (action: SelectionActionType, selectedText: string) => void;
+  className?: string;
+}
+
+interface MenuState {
+  text: string;
+  top: number;
+  left: number;
+}
+
+function isNodeInsideContainer(node: Node | null, container: HTMLElement): boolean {
+  if (!node) return false;
+  return container === node || container.contains(node);
+}
+
+export function SelectionActionMenu({
+  containerRef,
+  disabled = false,
+  onAction,
+  className,
+}: SelectionActionMenuProps) {
+  const { t } = useTranslation();
+  const [menu, setMenu] = useState<MenuState | null>(null);
+
+  const updateSelectionMenu = useCallback(() => {
+    if (disabled || typeof window === "undefined") {
+      setMenu(null);
+      return;
+    }
+
+    const container = containerRef.current;
+    if (!container) {
+      setMenu(null);
+      return;
+    }
+
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      setMenu(null);
+      return;
+    }
+
+    const text = selection.toString().trim();
+    if (!text) {
+      setMenu(null);
+      return;
+    }
+
+    const range = selection.getRangeAt(0);
+    const anchorIn = isNodeInsideContainer(selection.anchorNode, container);
+    const focusIn = isNodeInsideContainer(selection.focusNode, container);
+    if (!anchorIn || !focusIn) {
+      setMenu(null);
+      return;
+    }
+
+    const rect = range.getBoundingClientRect();
+    const containerRect = container.getBoundingClientRect();
+    const hasRect = rect.width > 0 || rect.height > 0 || rect.top > 0 || rect.left > 0;
+    const anchorTop = hasRect ? rect.top : containerRect.top + 48;
+    const anchorLeft = hasRect ? rect.left + rect.width / 2 : containerRect.left + 180;
+
+    const maxWidth = typeof window !== "undefined" ? window.innerWidth : 1024;
+    const maxHeight = typeof window !== "undefined" ? window.innerHeight : 768;
+    const clampedLeft = Math.min(Math.max(180, anchorLeft), Math.max(180, maxWidth - 180));
+    const top = anchorTop > 64 ? anchorTop - 48 : Math.min(maxHeight - 56, (hasRect ? rect.bottom : anchorTop) + 8);
+
+    setMenu({
+      text,
+      top,
+      left: clampedLeft,
+    });
+  }, [containerRef, disabled]);
+
+  useEffect(() => {
+    if (disabled) {
+      setMenu(null);
+      return;
+    }
+
+    const container = containerRef.current;
+    if (!container) return;
+
+    const handleMouseUp = () => {
+      window.setTimeout(updateSelectionMenu, 0);
+    };
+    const handleKeyUp = () => {
+      updateSelectionMenu();
+    };
+    const handleSelectionChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setMenu(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenu(null);
+      }
+    };
+
+    container.addEventListener("mouseup", handleMouseUp);
+    container.addEventListener("keyup", handleKeyUp);
+    document.addEventListener("selectionchange", handleSelectionChange);
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("scroll", updateSelectionMenu, true);
+
+    return () => {
+      container.removeEventListener("mouseup", handleMouseUp);
+      container.removeEventListener("keyup", handleKeyUp);
+      document.removeEventListener("selectionchange", handleSelectionChange);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("scroll", updateSelectionMenu, true);
+    };
+  }, [containerRef, disabled, updateSelectionMenu]);
+
+  if (!menu) return null;
+
+  const handleTrigger = (action: SelectionActionType) => {
+    const selectedText = menu.text;
+    setMenu(null);
+    onAction(action, selectedText);
+  };
+
+  return (
+    <div
+      role="toolbar"
+      aria-label={t("tutor.selectionLabel")}
+      data-testid="selection-action-menu"
+      style={{
+        top: `${menu.top}px`,
+        left: `${menu.left}px`,
+        transform: "translateX(-50%)",
+      }}
+      className={cn(
+        "fixed z-50 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card/95 p-1 shadow-lg backdrop-blur-sm",
+        className,
+      )}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      <button
+        type="button"
+        data-testid="selection-action-explain"
+        onClick={() => handleTrigger("explain")}
+        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+      >
+        <Sparkles className="size-3.5 text-primary" />
+        {t("reader.selection.explain")}
+      </button>
+      <button
+        type="button"
+        data-testid="selection-action-example"
+        onClick={() => handleTrigger("example")}
+        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+      >
+        <Lightbulb className="size-3.5 text-amber-500" />
+        {t("reader.selection.example")}
+      </button>
+      <button
+        type="button"
+        data-testid="selection-action-quiz"
+        onClick={() => handleTrigger("quiz")}
+        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+      >
+        <HelpCircle className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+        {t("reader.selection.quiz")}
+      </button>
+      <button
+        type="button"
+        data-testid="selection-action-followup"
+        onClick={() => handleTrigger("followUp")}
+        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+      >
+        <MessageSquare className="size-3.5 text-primary" />
+        {t("reader.selection.followUp")}
+      </button>
+      <div className="mx-0.5 h-4 w-px bg-border" />
+      <button
+        type="button"
+        data-testid="selection-action-flashcard"
+        onClick={() => handleTrigger("addFlashcard")}
+        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
+      >
+        <BookmarkPlus className="size-3.5" />
+        {t("reader.selection.addFlashcard")}
+      </button>
+    </div>
+  );
+}

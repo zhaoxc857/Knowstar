@@ -33,7 +33,10 @@ import { useTranslation } from "react-i18next";
 import { api, type ResolvedChunk } from "@/lib/ipc";
 import { useDocumentDark } from "@/lib/useDocumentDark";
 import { cn } from "@/lib/utils";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { CitationLink } from "./CitationLink";
+import { FlashcardQuickModal } from "./FlashcardQuickModal";
+import { SelectionActionMenu, type SelectionActionType } from "./SelectionActionMenu";
 import {
   normalizeKnowStarMarkdown,
   remarkGitHubCallouts,
@@ -41,6 +44,14 @@ import {
   remarkQuestionDirectives,
   type CalloutKind,
 } from "./docPlugins";
+
+export interface DocSelectionContext {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  artifactId?: string | null;
+  label?: string | null;
+}
 
 export interface DocRendererProps {
   content: string;
@@ -50,6 +61,32 @@ export interface DocRendererProps {
   theme?: "light" | "dark";
   className?: string;
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
+  enableSelectionMenu?: boolean;
+  selectionContext?: DocSelectionContext;
+}
+
+function buildSelectionPrompt(
+  action: Exclude<SelectionActionType, "addFlashcard">,
+  selectedText: string,
+  lang: string,
+): string {
+  const isZh = lang.toLowerCase().startsWith("zh");
+  switch (action) {
+    case "explain":
+      return isZh
+        ? `请详细解释以下选中内容：\n\n"${selectedText}"`
+        : `Please explain the following selection in detail:\n\n"${selectedText}"`;
+    case "example":
+      return isZh
+        ? `请针对以下内容举 1-2 个具体例子帮助理解：\n\n"${selectedText}"`
+        : `Please give 1-2 concrete examples for the following selection:\n\n"${selectedText}"`;
+    case "quiz":
+      return isZh
+        ? `请基于以下内容出一道练习题（包含参考答案与解析）：\n\n"${selectedText}"`
+        : `Please create a practice question (with answer and explanation) based on:\n\n"${selectedText}"`;
+    case "followUp":
+      return "";
+  }
 }
 
 const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
@@ -719,9 +756,14 @@ export function DocRenderer({
   theme,
   className,
   onNavigateCitation,
+  enableSelectionMenu = false,
+  selectionContext,
 }: DocRendererProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const isDark = useDocumentDark(theme);
+  const openTutor = useTutorDrawerStore((s) => s.openTutor);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
 
   const normalizedContent = useMemo(() => normalizeKnowStarMarkdown(content), [content]);
 
@@ -873,9 +915,40 @@ export function DocRenderer({
     [autoResolveCitations, effectiveCitations, onNavigateCitation, resolving],
   );
 
+  const handleSelectionAction = useCallback(
+    (action: SelectionActionType, selectedText: string) => {
+      if (action === "addFlashcard") {
+        setFlashcardSeed({ front: selectedText, back: "" });
+        return;
+      }
+      const ctx = selectionContext;
+      const scopeType = ctx?.planId
+        ? "plan"
+        : ctx?.courseId
+          ? "course"
+          : ctx?.materialId
+            ? "material"
+            : "global";
+      const scopeId = ctx?.planId ?? ctx?.courseId ?? ctx?.materialId ?? null;
+      openTutor(
+        {
+          scopeType,
+          scopeId,
+          materialId: ctx?.materialId ?? null,
+          artifactId: ctx?.artifactId ?? null,
+          selectionText: selectedText,
+          label: ctx?.label ?? null,
+        },
+        { draftPrompt: buildSelectionPrompt(action, selectedText, i18n.language) },
+      );
+    },
+    [i18n.language, openTutor, selectionContext],
+  );
+
   return (
     <DocCitationContext.Provider value={citationCtx}>
       <div
+        ref={containerRef}
         className={cn("ks-prose", inline && "ks-prose-inline", className)}
         data-testid="doc-renderer"
       >
@@ -884,6 +957,23 @@ export function DocRenderer({
           remarkPlugins={remarkPlugins}
           components={components}
         />
+        {enableSelectionMenu && !inline && (
+          <>
+            <SelectionActionMenu
+              containerRef={containerRef}
+              onAction={handleSelectionAction}
+            />
+            <FlashcardQuickModal
+              isOpen={Boolean(flashcardSeed)}
+              onClose={() => setFlashcardSeed(null)}
+              initialFront={flashcardSeed?.front ?? ""}
+              initialBack={flashcardSeed?.back ?? ""}
+              courseId={selectionContext?.courseId ?? null}
+              materialId={selectionContext?.materialId ?? null}
+              planId={selectionContext?.planId ?? null}
+            />
+          </>
+        )}
       </div>
     </DocCitationContext.Provider>
   );

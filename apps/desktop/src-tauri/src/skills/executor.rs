@@ -2496,7 +2496,11 @@ pub fn persist_document_artifact_with_addons(
 ) -> AppResult<String> {
     let now = now_millis();
     let artifact_id = Uuid::now_v7().to_string();
-    let normalized_md = crate::export::preprocess::normalize_knowstar_markdown(content_md);
+    let normalized_md = if output_type == "interactive_html" {
+        content_md.to_string()
+    } else {
+        crate::export::preprocess::normalize_knowstar_markdown(content_md)
+    };
     let cited_ids = extract_citation_chunk_ids(&normalized_md);
     let mut meta = serde_json::json!({
         "citedChunkIds": cited_ids,

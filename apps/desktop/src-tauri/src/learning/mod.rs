@@ -33,8 +33,8 @@ pub use preview::{
     preview_prereq_check,
 };
 pub use review::{
-    FlashcardView, ReviewCardView, ReviewSubmitResult, flashcards_list, review_due_cards,
-    review_submit_rating,
+    CreateFlashcardInput, FlashcardView, ReviewCardView, ReviewSubmitResult, create_flashcard,
+    flashcards_list, review_due_cards, review_submit_rating,
 };
 pub use scheduler::{
     PlanDailyTaskView, home_today_tasks, plan_daily_task_update_status, plan_daily_tasks_list,

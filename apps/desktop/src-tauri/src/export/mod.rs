@@ -1,6 +1,7 @@
 pub mod anki;
 pub mod discovery;
 pub mod docx;
+pub mod html;
 pub mod image_util;
 pub mod markdown;
 pub mod mindmap;
@@ -24,6 +25,7 @@ pub enum ExportFormat {
     MarkdownZip,
     Docx,
     Pdf,
+    Html,
 }
 
 fn default_true() -> bool {
@@ -217,6 +219,30 @@ pub async fn export_artifact(
                 Some(&state.data_dir),
             )
             .await
+        }
+        ExportFormat::Html => {
+            if artifacts.len() == 1 && artifacts[0].summary.output_type == "interactive_html" {
+                html::export_interactive_html(&artifacts[0].content_md, &output_path, artifact_count)
+            } else if artifacts.len() > 1
+                && artifacts
+                    .iter()
+                    .any(|a| a.summary.output_type == "interactive_html")
+            {
+                Err(AppError::invalid_input(
+                    "Interactive HTML artifacts must be exported individually",
+                ))
+            } else {
+                html::export_markdown_html(
+                    &doc_title,
+                    &combined_md,
+                    &merged_citations,
+                    req.include_citations,
+                    &out_lang,
+                    &output_path,
+                    artifact_count,
+                    Some(&state.data_dir),
+                )
+            }
         }
     }
 }
@@ -522,5 +548,37 @@ mod tests {
             }
             assert_eq!(media.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn export_artifact_rejects_multi_artifact_html_containing_interactive_html() {
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        seed_artifact(&state, "art_doc", "Notes", "# Doc");
+        {
+            let conn = state.db.lock().unwrap();
+            let now = now_millis();
+            let course = course_create(&conn, "Interactive Course", None).unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, skill_id, stage, output_type, title, out_lang, detail_tier, content_md, metadata_json, created_at, updated_at)
+                 VALUES ('art_int', ?1, 'interactive.custom', 'learn', 'interactive_html', 'Sim', 'en-US', NULL, '<html><body>hi</body></html>', '{}', ?2, ?2)",
+                params![course.id, now],
+            )
+            .unwrap();
+        }
+
+        let err = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_doc".to_string(), "art_int".to_string()],
+                format: ExportFormat::Html,
+                output_path: dir.path().join("combined.html").to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
     }
 }

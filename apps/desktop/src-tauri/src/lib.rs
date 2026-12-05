@@ -1,7 +1,9 @@
 pub mod commands;
 pub mod db;
+pub mod diagnostics;
 pub mod error;
 pub mod export;
+pub mod interactive;
 pub mod learning;
 pub mod llm;
 pub mod materials;
@@ -14,6 +16,7 @@ pub mod skills;
 pub mod state;
 pub mod tasks;
 pub mod tutor;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -57,6 +60,7 @@ pub fn run() {
                 _ => app.path().app_data_dir()?,
             };
             std::fs::create_dir_all(&data_dir)?;
+            diagnostics::install_panic_hook(data_dir.clone());
 
             let db_path = data_dir.join("knowstar.db");
             let conn = db::open_db(&db_path)?;
@@ -71,6 +75,7 @@ pub fn run() {
                 log::warn!("Recovered {recovered_tasks} interrupted task(s) on startup");
             }
             skills::seed_builtin_skills(&conn)?;
+            interactive::seed_builtin_templates(&conn)?;
             skills::seed_community_skills(&conn)?;
 
             let resource_dir = app.path().resource_dir().ok();
@@ -97,7 +102,12 @@ pub fn run() {
             });
 
             app.manage(state);
+            updater::register_updater_if_configured(app.handle())?;
             Ok(())
+        })
+        .register_uri_scheme_protocol("ks-sandbox", |ctx, req| {
+            let state = ctx.app_handle().state::<Arc<AppState>>();
+            interactive::handle_ks_sandbox_request(state.inner(), &req.uri().to_string())
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -186,6 +196,18 @@ pub fn run() {
             commands::tutor_session_delete,
             commands::tutor_send,
             commands::tutor_cancel,
+            commands::interactive_template_list,
+            commands::interactive_template_get,
+            commands::interactive_template_save,
+            commands::interactive_template_delete,
+            commands::interactive_artifact_create,
+            commands::interactive_artifact_repair,
+            commands::tutor_save_to_note,
+            commands::flashcard_create,
+            commands::skill_export_ksskill,
+            commands::skill_import_ksskill,
+            commands::diagnostics_export_bundle,
+            commands::app_check_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

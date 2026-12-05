@@ -1,6 +1,7 @@
 pub mod citations;
 pub mod context;
 pub mod repo;
+pub mod smart_skill;
 pub mod stream;
 pub mod types;
 
@@ -9,6 +10,10 @@ mod tests;
 
 pub use repo::{
     tutor_session_create, tutor_session_delete, tutor_session_get, tutor_session_list,
+};
+pub use smart_skill::{
+    SmartSkillCandidate, compute_auto_cap, keyword_fallback_select, load_smart_skill_catalog,
+    persist_auto_selected_skills, select_smart_skills,
 };
 pub use stream::{tutor_cancel, tutor_send_with_emitter};
 pub use types::{

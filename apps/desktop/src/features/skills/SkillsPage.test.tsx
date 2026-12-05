@@ -1,3 +1,4 @@
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -651,5 +652,60 @@ describe("SkillsPage", () => {
     fireEvent.click(screen.getByTestId("skill-duplicate-btn"));
     const slugInput = (await screen.findByTestId("skill-editor-slug")) as HTMLInputElement;
     expect(slugInput.value).toBe("custom.obsidian-markdown-custom");
+  });
+
+  it("imports .ksskill package with disabled-script warning banner and exports .ksskill", async () => {
+    const importedSkill: SkillDetail = {
+      ...CUSTOM_DETAIL,
+      id: "custom.pkg-skill",
+      name: { "zh-CN": "打包技能", "en-US": "Packaged Skill" },
+    };
+    const exportCalls: Array<{ slug: string; outputPath: string }> = [];
+
+    vi.mocked(open).mockResolvedValue("C:\\tmp\\demo.ksskill");
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\out.ksskill");
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") return Array.from(store.values()).map(toSummary);
+      if (cmd === "skill_get") return store.get(String(a.slug))!;
+      if (cmd === "skill_import_ksskill") {
+        store.set(importedSkill.id, importedSkill);
+        return {
+          skill: importedSkill,
+          warnings: ["附带脚本已默认禁用"],
+          skippedScripts: ["scripts/helper.py"],
+        };
+      }
+      if (cmd === "skill_export_ksskill") {
+        exportCalls.push({ slug: String(a.slug), outputPath: String(a.outputPath) });
+        return {
+          outputPath: String(a.outputPath),
+          slug: String(a.slug),
+          bytesWritten: 2048,
+          fileCount: 4,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    await screen.findByTestId("skill-card-ks.learn.lecture-notes");
+
+    // Export .ksskill
+    fireEvent.click(await screen.findByTestId("skill-export-ksskill-btn"));
+    await waitFor(() => expect(exportCalls).toHaveLength(1));
+    expect(exportCalls[0]).toEqual({
+      slug: "ks.learn.lecture-notes",
+      outputPath: "C:\\tmp\\out.ksskill",
+    });
+
+    // Import .ksskill -> keeps modal open to show disabled-script warning
+    fireEvent.click(screen.getByTestId("skills-import-btn"));
+    fireEvent.click(await screen.findByTestId("skill-import-ksskill-btn"));
+
+    const warnBanner = await screen.findByTestId("skill-import-warnings");
+    expect(warnBanner).toHaveTextContent("附带脚本已默认禁用");
+    expect(warnBanner).toHaveTextContent("scripts/helper.py");
   });
 });

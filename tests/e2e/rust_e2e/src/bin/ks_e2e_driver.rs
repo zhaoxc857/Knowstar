@@ -532,6 +532,7 @@ mod driver_impl {
                             roles,
                             pandoc_path: None,
                             typst_path: None,
+                            onboarding_completed: false,
                         },
                     )
                     .map_err(|e| e.to_string())?;

@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://knowstar.dev/schemas/interactive/flashcards.schema.json",
+  "title": "FlashcardsTemplateData",
+  "description": "Data schema for KnowStar interactive flashcards template",
+  "type": "object",
+  "required": ["title", "cards"],
+  "properties": {
+    "title": { "type": "string", "minLength": 1 },
+    "subtitle": { "type": "string" },
+    "cards": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["front", "back"],
+        "properties": {
+          "id": { "type": "string" },
+          "front": { "type": "string", "minLength": 1 },
+          "back": { "type": "string", "minLength": 1 },
+          "hint": { "type": "string" },
+          "category": { "type": "string" },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

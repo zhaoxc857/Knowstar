@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::export::{ExportFormat, ExportResult, docx, markdown, pdf};
+use crate::export::{ExportFormat, ExportResult, docx, html, markdown, pdf};
 use crate::learning::practice::{QuestionView, question_get};
 use crate::llm::vision_bridge::analyze_mistake_image_with_sidecar;
 use crate::settings::get_settings;
@@ -1518,6 +1518,16 @@ pub async fn mistake_export(
             )
             .await
         }
+        ExportFormat::Html => html::export_markdown_html(
+            &doc_title,
+            &mistakes,
+            &citation_map,
+            req.include_citations,
+            &out_lang,
+            &output_path,
+            1,
+            Some(&state.data_dir),
+        ),
     }
 }
 
@@ -2173,6 +2183,7 @@ mod tests {
                 roles: HashMap::new(),
                 pandoc_path: None,
                 typst_path: None,
+                ..AppSettings::default()
             },
         )
         .unwrap();
@@ -2278,6 +2289,7 @@ mod tests {
             roles: HashMap::new(),
             pandoc_path: None,
             typst_path: None,
+            ..AppSettings::default()
         };
         if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
             if std::env::var_os("CI").is_some() {
@@ -2362,6 +2374,7 @@ mod tests {
             roles: HashMap::new(),
             pandoc_path: None,
             typst_path: None,
+            ..AppSettings::default()
         };
         if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
             if std::env::var_os("CI").is_some() {

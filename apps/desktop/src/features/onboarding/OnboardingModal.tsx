@@ -1,0 +1,615 @@
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  CheckCircle2,
+  FileUp,
+  Languages,
+  Loader2,
+  Sparkles,
+  Wand2,
+  X,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { SETTINGS_KEY, useSettings } from "@/app/useSettings";
+import { Button } from "@/components/ui/button";
+import { Input, Label } from "@/components/ui/form";
+import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
+import { useErrorText } from "@/lib/errors";
+import {
+  api,
+  DEEPSEEK_BASE_URL,
+  type AppSettings,
+  type ImportEvent,
+  type Material,
+  type ProviderKind,
+  type ProviderView,
+  type Theme,
+} from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+
+export const OPEN_ONBOARDING_EVENT = "knowstar:open-onboarding";
+
+export function dispatchOpenOnboarding(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
+  }
+}
+
+export interface OnboardingModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+const THEMES: Theme[] = ["system", "light", "dark"];
+
+export function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const errorText = useErrorText();
+  const { settings, update } = useSettings();
+
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [finishing, setFinishing] = useState(false);
+
+  // Step 2: Model API setup
+  const [preset, setPreset] = useState<"deepseek" | "custom">("deepseek");
+  const [providerName, setProviderName] = useState("DeepSeek");
+  const [baseUrl, setBaseUrl] = useState(DEEPSEEK_BASE_URL);
+  const [apiKey, setApiKey] = useState("");
+  const [modelId, setModelId] = useState("deepseek-chat");
+  const [testingModel, setTestingModel] = useState(false);
+  const [modelSuccess, setModelSuccess] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+
+  // Step 3: Material import
+  const [importingMaterial, setImportingMaterial] = useState(false);
+  const [importedMaterial, setImportedMaterial] = useState<Material | null>(null);
+  const [importProgress, setImportProgress] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const lastUpsertedProviderRef = useRef<ProviderView | null>(null);
+
+  const providersQuery = useQuery({
+    queryKey: ["providers"],
+    queryFn: async () => (await api.providersList()) ?? [],
+    enabled: isOpen,
+  });
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setStep(1);
+    setModelSuccess(null);
+    setModelError(null);
+    setImportedMaterial(null);
+    setImportError(null);
+    setImportProgress(null);
+    lastUpsertedProviderRef.current = null;
+  }, [isOpen]);
+
+  const isBusy = finishing || testingModel || importingMaterial;
+
+  const completeAndClose = async () => {
+    if (finishing) return;
+    setFinishing(true);
+    try {
+      const base = qc.getQueryData<AppSettings>(SETTINGS_KEY) ?? settings;
+      if (base && base.onboardingCompleted !== true) {
+        const next: AppSettings = { ...base, onboardingCompleted: true };
+        qc.setQueryData(SETTINGS_KEY, next);
+        await api.settingsSet(next);
+        void qc.invalidateQueries({ queryKey: SETTINGS_KEY });
+      }
+    } catch {
+      // Non-blocking: close modal even if persisting fails
+    } finally {
+      setFinishing(false);
+      onClose();
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isBusy) {
+        void completeAndClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, isBusy]);
+
+  if (!isOpen) return null;
+
+  const selectPreset = (nextPreset: "deepseek" | "custom") => {
+    setPreset(nextPreset);
+    setModelError(null);
+    setModelSuccess(null);
+    if (nextPreset === "deepseek") {
+      setProviderName("DeepSeek");
+      setBaseUrl(DEEPSEEK_BASE_URL);
+      setModelId("deepseek-chat");
+    } else {
+      setProviderName((cur) => (cur === "DeepSeek" ? "OpenAI Compatible" : cur));
+      setBaseUrl((cur) => (cur === DEEPSEEK_BASE_URL ? "" : cur));
+      setModelId((cur) => (cur === "deepseek-chat" ? "" : cur));
+    }
+  };
+
+  const handleSaveAndTestModel = async () => {
+    if (testingModel) return;
+    setModelError(null);
+    setModelSuccess(null);
+
+    const trimmedName = providerName.trim();
+    const trimmedUrl = baseUrl.trim();
+    const trimmedKey = apiKey.trim();
+    const trimmedModel = modelId.trim();
+    const kind: ProviderKind = preset === "deepseek" ? "deepseek" : "openai_compatible";
+
+    const existing =
+      (providersQuery.data ?? []).find(
+        (p) => p.kind === kind && p.baseUrl === trimmedUrl,
+      ) ??
+      (lastUpsertedProviderRef.current &&
+      lastUpsertedProviderRef.current.kind === kind &&
+      lastUpsertedProviderRef.current.baseUrl === trimmedUrl
+        ? lastUpsertedProviderRef.current
+        : undefined);
+
+    if (!trimmedName || !trimmedUrl || (!trimmedKey && !existing?.hasKey) || !trimmedModel) {
+      setModelError(t("errors.invalid_input"));
+      return;
+    }
+
+    setTestingModel(true);
+    try {
+      const saved = await api.providerUpsert({
+        id: existing?.id,
+        name: trimmedName,
+        kind,
+        baseUrl: trimmedUrl,
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+      });
+      lastUpsertedProviderRef.current = saved;
+      qc.setQueryData<ProviderView[]>(["providers"], (prev) => {
+        const list = prev ?? [];
+        const idx = list.findIndex((p) => p.id === saved.id);
+        return idx >= 0 ? list.map((p, i) => (i === idx ? saved : p)) : [...list, saved];
+      });
+      await qc.invalidateQueries({ queryKey: ["providers"] });
+      const testRes = await api.providerTest(saved.id);
+      const base = qc.getQueryData<AppSettings>(SETTINGS_KEY) ?? settings;
+      if (base) {
+        const next: AppSettings = {
+          ...base,
+          roles: {
+            ...base.roles,
+            main: { providerId: saved.id, model: trimmedModel },
+          },
+        };
+        qc.setQueryData(SETTINGS_KEY, next);
+        await api.settingsSet(next);
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["providers"] }),
+        qc.invalidateQueries({ queryKey: SETTINGS_KEY }),
+      ]);
+      setApiKey("");
+      setModelSuccess(t("onboarding.testSuccess", { latency: testRes.latencyMs }));
+    } catch (err) {
+      setModelError(errorText(err));
+    } finally {
+      setTestingModel(false);
+    }
+  };
+
+  const handleImportFirstMaterial = async () => {
+    if (importingMaterial) return;
+    setImportError(null);
+    setImportProgress(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: t("import.fileFilterName"),
+            extensions: ["pdf", "pptx", "docx", "epub", "md", "txt", "ppt", "doc"],
+          },
+        ],
+      });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked !== "string" || !picked.trim()) return;
+
+      setImportingMaterial(true);
+      const mat = await api.materialImport(
+        { path: picked.trim(), courseId: null, enableVision: false },
+        (ev: ImportEvent) => {
+          if (ev.type === "progress") {
+            setImportProgress(
+              t("import.progress", { stage: ev.stage, done: ev.done, total: ev.total }),
+            );
+          } else if (ev.type === "ready") {
+            setImportedMaterial(ev.material);
+          }
+        },
+      );
+      setImportedMaterial(mat);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["materials"] }),
+        qc.invalidateQueries({ queryKey: ["courses"] }),
+      ]);
+    } catch (err) {
+      setImportError(errorText(err));
+    } finally {
+      setImportingMaterial(false);
+      setImportProgress(null);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+      data-testid="onboarding-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isBusy) {
+          void completeAndClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="onboarding-modal-title"
+        data-testid="onboarding-modal"
+        className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-border px-6 py-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Sparkles className="size-4 text-primary" />
+              <h2 id="onboarding-modal-title" className="text-base font-semibold text-foreground">
+                {t("onboarding.title")}
+              </h2>
+              <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                {t("onboarding.stepIndicator", { current: step, total: 3 })}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">{t("onboarding.subtitle")}</p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-testid="onboarding-close-btn"
+            disabled={isBusy}
+            aria-label={t("common.close")}
+            onClick={() => void completeAndClose()}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+
+        {/* Step progress bar */}
+        <div className="grid grid-cols-3 gap-1 border-b border-border bg-muted/30 px-6 py-2">
+          {([1, 2, 3] as const).map((s) => (
+            <div
+              key={s}
+              className={cn(
+                "h-1.5 rounded-full transition-colors",
+                s <= step ? "bg-primary" : "bg-muted",
+              )}
+            />
+          ))}
+        </div>
+
+        <div className="flex-1 space-y-4 overflow-y-auto p-6">
+          {step === 1 && (
+            <div className="space-y-4" data-testid="onboarding-step-1">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <Languages className="size-4 text-primary" />
+                  {t("onboarding.step1Title")}
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">{t("onboarding.step1Desc")}</p>
+              </div>
+
+              <div className="space-y-2">
+                <Label>{t("settings.general.uiLang")}</Label>
+                <div className="grid grid-cols-2 gap-2">
+                  {SUPPORTED_LANGS.map((lang) => {
+                    const active = settings?.uiLang === lang;
+                    return (
+                      <button
+                        key={lang}
+                        type="button"
+                        data-testid={`onboarding-lang-${lang}`}
+                        onClick={() => update({ uiLang: lang as Lang })}
+                        className={cn(
+                          "rounded-lg border px-3 py-2.5 text-left text-sm font-medium transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-border bg-background hover:bg-accent",
+                        )}
+                      >
+                        {LANG_LABELS[lang]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label>{t("settings.general.theme")}</Label>
+                <div className="grid grid-cols-3 gap-2">
+                  {THEMES.map((th) => {
+                    const active = settings?.theme === th;
+                    return (
+                      <button
+                        key={th}
+                        type="button"
+                        data-testid={`onboarding-theme-${th}`}
+                        onClick={() => update({ theme: th })}
+                        className={cn(
+                          "rounded-lg border px-3 py-2 text-center text-xs font-medium transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-border bg-background hover:bg-accent",
+                        )}
+                      >
+                        {t(`settings.general.themes.${th}`)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="space-y-4" data-testid="onboarding-step-2">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <Wand2 className="size-4 text-primary" />
+                  {t("onboarding.step2Title")}
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">{t("onboarding.step2Desc")}</p>
+              </div>
+
+              <div className="flex gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={preset === "deepseek" ? "default" : "outline"}
+                  data-testid="onboarding-preset-deepseek"
+                  onClick={() => selectPreset("deepseek")}
+                >
+                  {t("onboarding.presetDeepseek")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={preset === "custom" ? "default" : "outline"}
+                  data-testid="onboarding-preset-custom"
+                  onClick={() => selectPreset("custom")}
+                >
+                  {t("onboarding.presetCustom")}
+                </Button>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="onboarding-provider-name">{t("onboarding.providerName")}</Label>
+                  <Input
+                    id="onboarding-provider-name"
+                    data-testid="onboarding-provider-name"
+                    value={providerName}
+                    onChange={(e) => setProviderName(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="onboarding-model-id">{t("onboarding.modelId")}</Label>
+                  <Input
+                    id="onboarding-model-id"
+                    data-testid="onboarding-model-id"
+                    value={modelId}
+                    onChange={(e) => setModelId(e.target.value)}
+                    placeholder="deepseek-chat"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="onboarding-base-url">{t("onboarding.baseUrl")}</Label>
+                <Input
+                  id="onboarding-base-url"
+                  data-testid="onboarding-base-url"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  placeholder={DEEPSEEK_BASE_URL}
+                />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="onboarding-api-key">{t("onboarding.apiKey")}</Label>
+                <Input
+                  id="onboarding-api-key"
+                  type="password"
+                  data-testid="onboarding-api-key"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={t("onboarding.apiKeyPlaceholder")}
+                />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="onboarding-test-save-btn"
+                  disabled={testingModel}
+                  onClick={() => void handleSaveAndTestModel()}
+                >
+                  {testingModel && <Loader2 className="size-3.5 animate-spin" />}
+                  {testingModel ? t("onboarding.testing") : t("onboarding.testAndSave")}
+                </Button>
+              </div>
+
+              {modelSuccess && (
+                <div
+                  role="status"
+                  data-testid="onboarding-test-success"
+                  className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+                >
+                  <CheckCircle2 className="size-4 shrink-0" />
+                  <span>{modelSuccess}</span>
+                </div>
+              )}
+
+              {modelError && (
+                <div
+                  role="alert"
+                  data-testid="onboarding-error"
+                  className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+                >
+                  {modelError}
+                </div>
+              )}
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="space-y-4" data-testid="onboarding-step-3">
+              <div>
+                <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <FileUp className="size-4 text-primary" />
+                  {t("onboarding.step3Title")}
+                </h3>
+                <p className="mt-0.5 text-xs text-muted-foreground">{t("onboarding.step3Desc")}</p>
+              </div>
+
+              <div className="rounded-lg border border-dashed border-border bg-muted/20 p-5 text-center">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="onboarding-import-btn"
+                  disabled={importingMaterial}
+                  onClick={() => void handleImportFirstMaterial()}
+                >
+                  {importingMaterial ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <FileUp className="size-4" />
+                  )}
+                  {importingMaterial ? t("import.importing") : t("onboarding.importMaterial")}
+                </Button>
+                {importProgress && (
+                  <p className="mt-2 text-xs text-muted-foreground">{importProgress}</p>
+                )}
+              </div>
+
+              {importedMaterial && (
+                <div
+                  role="status"
+                  data-testid="onboarding-import-success"
+                  className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+                >
+                  <CheckCircle2 className="size-4 shrink-0" />
+                  <span>{t("onboarding.importSuccess", { title: importedMaterial.title })}</span>
+                </div>
+              )}
+
+              {importError && (
+                <div
+                  role="alert"
+                  data-testid="onboarding-import-error"
+                  className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+                >
+                  {importError}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-muted/20 px-6 py-3">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="onboarding-skip-btn"
+            disabled={isBusy}
+            onClick={() => void completeAndClose()}
+          >
+            {t("onboarding.skipAll")}
+          </Button>
+
+          <div className="flex items-center gap-2">
+            {step > 1 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="onboarding-prev-btn"
+                disabled={isBusy}
+                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+              >
+                {t("onboarding.prev")}
+              </Button>
+            )}
+
+            {step === 1 && (
+              <Button
+                type="button"
+                size="sm"
+                data-testid="onboarding-next-btn"
+                disabled={isBusy}
+                onClick={() => setStep(2)}
+              >
+                {t("onboarding.next")}
+              </Button>
+            )}
+
+            {step === 2 && (
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="onboarding-skip-model-btn"
+                  disabled={isBusy}
+                  onClick={() => setStep(3)}
+                >
+                  {t("onboarding.skipModel")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="onboarding-next-btn"
+                  disabled={isBusy}
+                  onClick={() => setStep(3)}
+                >
+                  {t("onboarding.next")}
+                </Button>
+              </>
+            )}
+
+            {step === 3 && (
+              <Button
+                type="button"
+                size="sm"
+                data-testid="onboarding-finish-btn"
+                disabled={isBusy}
+                onClick={() => void completeAndClose()}
+              >
+                {finishing && <Loader2 className="size-3.5 animate-spin" />}
+                {importedMaterial ? t("onboarding.finish") : t("onboarding.skipAndFinish")}
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   BookOpen,
   CalendarCheck,
@@ -17,6 +18,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useSettings } from "@/app/useSettings";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { TaskDrawer } from "@/components/TaskDrawer";
+import { OnboardingModal, OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { TutorDrawer } from "@/features/tutor/TutorDrawer";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/ipc";
@@ -37,6 +39,33 @@ export function AppShell() {
   const { settings, update, resolvedTheme } = useSettings();
   const isReader = Boolean(useMatch("/reader/*"));
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
+  const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
+  const [autoOnboardingActive, setAutoOnboardingActive] = useState(false);
+  const [dismissedAutoOnboarding, setDismissedAutoOnboarding] = useState(false);
+
+  const providersQuery = useQuery({
+    queryKey: ["providers"],
+    queryFn: async () => (await api.providersList()) ?? [],
+  });
+
+  useEffect(() => {
+    const onOpenOnboarding = () => setManualOnboardingOpen(true);
+    window.addEventListener(OPEN_ONBOARDING_EVENT, onOpenOnboarding);
+    return () => window.removeEventListener(OPEN_ONBOARDING_EVENT, onOpenOnboarding);
+  }, []);
+
+  const shouldAutoOpenOnboarding =
+    settings?.onboardingCompleted === false &&
+    providersQuery.isSuccess &&
+    !providersQuery.data.some((p) => p.hasKey);
+
+  useEffect(() => {
+    if (shouldAutoOpenOnboarding && !dismissedAutoOnboarding) {
+      setAutoOnboardingActive(true);
+    }
+  }, [dismissedAutoOnboarding, shouldAutoOpenOnboarding]);
+
+  const onboardingOpen = manualOnboardingOpen || autoOnboardingActive;
 
   const tasksQuery = useQuery({
     queryKey: ["tasks"],
@@ -130,6 +159,14 @@ export function AppShell() {
       </main>
       <TaskDrawer />
       <TutorDrawer />
+      <OnboardingModal
+        isOpen={onboardingOpen}
+        onClose={() => {
+          setManualOnboardingOpen(false);
+          setAutoOnboardingActive(false);
+          setDismissedAutoOnboarding(true);
+        }}
+      />
     </div>
   );
 }

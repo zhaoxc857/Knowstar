@@ -25,6 +25,7 @@ export interface PendingTutorTurn {
   assistantContent: string;
   reasoning: string;
   citations: ResolvedChunk[];
+  autoSelectedSkillIds?: string[];
   error: string | null;
   done: boolean;
 }
@@ -225,11 +226,16 @@ export function useTutorStream() {
             ? payload.content
             : prev.assistantContent;
         const finalCitations = payload.citations ?? prev.citations;
+        const autoSelectedSkillIds =
+          payload.autoSelectedSkillIds && payload.autoSelectedSkillIds.length > 0
+            ? payload.autoSelectedSkillIds
+            : (prev.autoSelectedSkillIds ?? []);
 
         return {
           ...prev,
           assistantContent: finalContent,
           citations: finalCitations,
+          autoSelectedSkillIds,
           done: true,
         };
       });
@@ -242,6 +248,10 @@ export function useTutorStream() {
             ? payload.content
             : (existingMsg?.content ?? "");
         const finalCitations = payload.citations ?? existingMsg?.citations ?? [];
+        const autoSelectedSkillIds =
+          payload.autoSelectedSkillIds && payload.autoSelectedSkillIds.length > 0
+            ? payload.autoSelectedSkillIds
+            : existingMsg?.autoSelectedSkillIds;
 
         if (payload.cancelled && !finalContent.trim()) {
           return {
@@ -259,6 +269,7 @@ export function useTutorStream() {
                 citationsJson: JSON.stringify(finalCitations),
                 tokenIn: payload.usage?.promptTokens ?? m.tokenIn,
                 tokenOut: payload.usage?.completionTokens ?? m.tokenOut,
+                ...(autoSelectedSkillIds ? { autoSelectedSkillIds } : {}),
               }
             : m,
         );
@@ -275,6 +286,7 @@ export function useTutorStream() {
             tokenIn: payload.usage?.promptTokens ?? 0,
             tokenOut: payload.usage?.completionTokens ?? 0,
             createdAt: new Date().toISOString(),
+            ...(autoSelectedSkillIds ? { autoSelectedSkillIds } : {}),
           });
         }
         return {
@@ -400,6 +412,7 @@ export function useTutorStream() {
         assistantContent: "",
         reasoning: "",
         citations: [],
+        autoSelectedSkillIds: [],
         error: null,
         done: false,
       });

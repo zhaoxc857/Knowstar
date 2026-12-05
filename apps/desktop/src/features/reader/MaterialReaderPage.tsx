@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, PanelLeft, RefreshCw, Search, Sparkles, X } from "lucide-react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
+import { FlashcardQuickModal } from "@/components/FlashcardQuickModal";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
 import { SearchPanel } from "@/components/SearchPanel";
+import { SelectionActionMenu, type SelectionActionType } from "@/components/SelectionActionMenu";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
@@ -83,6 +85,30 @@ function parsePageParam(raw: string | null): { hasParam: boolean; valid: boolean
   return { hasParam: true, valid: true, page: parsed };
 }
 
+function buildReaderSelectionPrompt(
+  action: Exclude<SelectionActionType, "addFlashcard">,
+  selectedText: string,
+  lang: string,
+): string {
+  const isZh = lang.toLowerCase().startsWith("zh");
+  switch (action) {
+    case "explain":
+      return isZh
+        ? `请详细解释以下选中内容：\n\n"${selectedText}"`
+        : `Please explain the following selection in detail:\n\n"${selectedText}"`;
+    case "example":
+      return isZh
+        ? `请针对以下内容举 1-2 个具体例子帮助理解：\n\n"${selectedText}"`
+        : `Please give 1-2 concrete examples for the following selection:\n\n"${selectedText}"`;
+    case "quiz":
+      return isZh
+        ? `请基于以下内容出一道练习题（包含参考答案与解析）：\n\n"${selectedText}"`
+        : `Please create a practice question (with answer and explanation) based on:\n\n"${selectedText}"`;
+    case "followUp":
+      return "";
+  }
+}
+
 export function MaterialReaderPage() {
   const { materialId } = useParams<{ materialId: string }>();
   const [showOutline, setShowOutline] = useState(true);
@@ -119,9 +145,11 @@ function ReaderBody({
   const location = useLocation();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
+  const readerRegionRef = useRef<HTMLDivElement | null>(null);
+  const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
 
   const canGoBack =
     location.key !== "default" ||
@@ -441,6 +469,32 @@ function ReaderBody({
     }
   };
 
+  const handleSelectionAction = useCallback(
+    (action: SelectionActionType, selectedText: string) => {
+      if (action === "addFlashcard") {
+        setFlashcardSeed({ front: selectedText, back: "" });
+        return;
+      }
+      const mat = detailQuery.data?.material;
+      const secs = detailQuery.data?.sections ?? [];
+      if (!mat) return;
+      const deepest = findDeepestSection(secs, currentPage);
+      openTutor(
+        {
+          scopeType: "material",
+          scopeId: mat.id,
+          materialId: mat.id,
+          page: currentPage,
+          sectionTitle: deepest?.title ?? null,
+          selectionText: selectedText,
+          label: mat.title,
+        },
+        { draftPrompt: buildReaderSelectionPrompt(action, selectedText, i18n.language) },
+      );
+    },
+    [currentPage, detailQuery.data?.material, detailQuery.data?.sections, i18n.language, openTutor],
+  );
+
   if (detailQuery.isLoading) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
@@ -715,7 +769,7 @@ function ReaderBody({
           </div>
         )}
 
-        <div className="min-w-0 flex-1 overflow-hidden">
+        <div ref={readerRegionRef} className="relative min-w-0 flex-1 overflow-hidden">
           {material.parseStatus === "failed" ? (
             textContent?.trim() ? (
               <TextReader
@@ -766,6 +820,18 @@ function ReaderBody({
               onSelectSection={handleSelectSection}
             />
           )}
+          <SelectionActionMenu
+            containerRef={readerRegionRef}
+            onAction={handleSelectionAction}
+          />
+          <FlashcardQuickModal
+            isOpen={Boolean(flashcardSeed)}
+            onClose={() => setFlashcardSeed(null)}
+            initialFront={flashcardSeed?.front ?? ""}
+            initialBack={flashcardSeed?.back ?? ""}
+            courseId={material.courseId}
+            materialId={material.id}
+          />
         </div>
 
         {showSearch && (

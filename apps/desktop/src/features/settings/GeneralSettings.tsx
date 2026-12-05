@@ -1,7 +1,17 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { open } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, FolderOpen, RefreshCw, X, XCircle } from "lucide-react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Sparkles,
+  X,
+  XCircle,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,9 +23,10 @@ import {
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
+import { dispatchOpenOnboarding } from "@/features/onboarding/OnboardingModal";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
 import { useErrorText } from "@/lib/errors";
-import { api, type Theme } from "@/lib/ipc";
+import { api, type Theme, type UpdateCheckResult } from "@/lib/ipc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
@@ -25,6 +36,12 @@ export function GeneralSettings() {
   const { settings, error, update } = useSettings();
   const [pandocDraft, setPandocDraft] = useState<string | null>(null);
   const [typstDraft, setTypstDraft] = useState<string | null>(null);
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
+  const [diagnosticsSuccess, setDiagnosticsSuccess] = useState<string | null>(null);
+  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
 
   const toolsQuery = useQuery({
     queryKey: ["exportTools"],
@@ -74,6 +91,41 @@ export function GeneralSettings() {
         setTypstDraft(null);
         update({ typstPath: picked.trim() });
       }
+    }
+  };
+
+  const handleExportDiagnostics = async () => {
+    if (exportingDiagnostics) return;
+    setDiagnosticsError(null);
+    setDiagnosticsSuccess(null);
+    try {
+      const outputPath = await save({
+        defaultPath: "knowstar-diagnostics.zip",
+        filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+      });
+      if (typeof outputPath !== "string" || !outputPath.trim()) return;
+      setExportingDiagnostics(true);
+      const res = await api.diagnosticsExportBundle(outputPath.trim());
+      setDiagnosticsSuccess(t("settings.exportDiagnosticsSuccess", { path: res.outputPath }));
+    } catch (err) {
+      setDiagnosticsError(errorText(err));
+    } finally {
+      setExportingDiagnostics(false);
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    if (checkingUpdates) return;
+    setCheckingUpdates(true);
+    setUpdateResult(null);
+    setUpdateErrorMsg(null);
+    try {
+      const res = await api.appCheckUpdate();
+      setUpdateResult(res);
+    } catch (err) {
+      setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
+    } finally {
+      setCheckingUpdates(false);
     }
   };
 
@@ -280,6 +332,123 @@ export function GeneralSettings() {
             </div>
           )}
         </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Sparkles className="size-4 text-primary" />
+              {t("settings.reopenOnboarding")}
+            </CardTitle>
+            <CardDescription>{t("settings.reopenOnboardingDesc")}</CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="settings-reopen-onboarding"
+            onClick={() => dispatchOpenOnboarding()}
+          >
+            <RotateCcw className="size-3.5" />
+            {t("settings.reopenOnboarding")}
+          </Button>
+        </CardHeader>
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <CardTitle className="text-base">{t("settings.diagnosticsTitle")}</CardTitle>
+            <CardDescription>{t("settings.diagnosticsDesc")}</CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="settings-export-diagnostics"
+            disabled={exportingDiagnostics}
+            onClick={() => void handleExportDiagnostics()}
+          >
+            {exportingDiagnostics ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Download className="size-3.5" />
+            )}
+            {exportingDiagnostics
+              ? t("settings.exportingDiagnostics")
+              : t("settings.exportDiagnostics")}
+          </Button>
+        </CardHeader>
+        {(diagnosticsSuccess || diagnosticsError) && (
+          <CardContent>
+            {diagnosticsSuccess && (
+              <div
+                role="status"
+                data-testid="settings-diagnostics-success"
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+              >
+                {diagnosticsSuccess}
+              </div>
+            )}
+            {diagnosticsError && (
+              <div
+                role="alert"
+                data-testid="settings-diagnostics-error"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+              >
+                {diagnosticsError}
+              </div>
+            )}
+          </CardContent>
+        )}
+      </Card>
+
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <CardTitle className="text-base">{t("settings.updaterTitle")}</CardTitle>
+            <CardDescription>{t("settings.updaterDesc")}</CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="settings-check-updates"
+            disabled={checkingUpdates}
+            onClick={() => void handleCheckUpdates()}
+          >
+            {checkingUpdates ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="size-3.5" />
+            )}
+            {checkingUpdates ? t("settings.checkingUpdates") : t("settings.checkUpdates")}
+          </Button>
+        </CardHeader>
+        {(updateResult || updateErrorMsg) && (
+          <CardContent>
+            <div
+              role={updateResult?.status === "error" || updateErrorMsg ? "alert" : "status"}
+              data-testid="settings-update-status"
+              className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-foreground"
+            >
+              {updateErrorMsg
+                ? updateErrorMsg
+                : updateResult?.status === "unconfigured"
+                  ? t("settings.updateUnconfigured")
+                  : updateResult?.status === "up_to_date"
+                    ? t("settings.updateUpToDate", { version: updateResult.currentVersion })
+                    : updateResult?.status === "available"
+                      ? t("settings.updateAvailable", {
+                          version: updateResult.latestVersion ?? updateResult.currentVersion,
+                        })
+                      : t("settings.updateError", {
+                          message: updateResult?.message ?? t("errors.unknown"),
+                        })}
+            </div>
+          </CardContent>
+        )}
       </Card>
     </div>
   );

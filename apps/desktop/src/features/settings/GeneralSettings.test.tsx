@@ -1,7 +1,8 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import i18n from "@/i18n";
 import type { AppSettings, ExportToolsStatus } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
@@ -103,5 +104,80 @@ describe("GeneralSettings", () => {
     });
     expect(screen.getByText("License: AGPL-3.0")).toBeInTheDocument();
     expect(screen.getByText("© KnowStar contributors")).toBeInTheDocument();
+  });
+
+  it("exports diagnostics bundle, checks updates with unconfigured fallback, and dispatches reopen onboarding event", async () => {
+    const settings: AppSettings = {
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "light",
+      roles: {},
+      onboardingCompleted: true,
+    };
+    const diagCalls: string[] = [];
+    vi.mocked(save).mockResolvedValue("C:\\exports\\knowstar-diagnostics.zip");
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "export_check_tools") {
+        return {
+          pandocAvailable: true,
+          pandocPath: "pandoc",
+          pandocVersion: "3.1",
+          typstAvailable: true,
+          typstPath: "typst",
+          typstVersion: "0.11",
+          fontsAvailable: true,
+          cjkFonts: ["Noto Sans SC"],
+        };
+      }
+      if (cmd === "diagnostics_export_bundle") {
+        const out = String((args as { outputPath: string }).outputPath);
+        diagCalls.push(out);
+        return {
+          outputPath: out,
+          bytesWritten: 4096,
+          logFileCount: 2,
+          crashLogCount: 1,
+        };
+      }
+      if (cmd === "app_check_update") {
+        return {
+          status: "unconfigured",
+          currentVersion: "0.1.0",
+          latestVersion: null,
+          notes: null,
+          message: "Online updates are not enabled in this build",
+        };
+      }
+      return undefined;
+    });
+
+    const reopenListener = vi.fn();
+    window.addEventListener(OPEN_ONBOARDING_EVENT, reopenListener);
+
+    renderWithProviders(<GeneralSettings />);
+
+    fireEvent.click(await screen.findByTestId("settings-reopen-onboarding"));
+    expect(reopenListener).toHaveBeenCalledTimes(1);
+    window.removeEventListener(OPEN_ONBOARDING_EVENT, reopenListener);
+
+    fireEvent.click(screen.getByTestId("settings-export-diagnostics"));
+    await waitFor(() => expect(diagCalls).toEqual(["C:\\exports\\knowstar-diagnostics.zip"]));
+    expect(await screen.findByTestId("settings-diagnostics-success")).toHaveTextContent(
+      "C:\\exports\\knowstar-diagnostics.zip",
+    );
+
+    fireEvent.click(screen.getByTestId("settings-check-updates"));
+    expect(await screen.findByTestId("settings-update-status")).toHaveTextContent(
+      "当前构建未启用在线更新",
+    );
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    expect(screen.getByTestId("settings-update-status")).toHaveTextContent(
+      "Online updates are not enabled in this build",
+    );
   });
 });

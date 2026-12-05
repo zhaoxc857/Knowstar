@@ -232,6 +232,7 @@ fn configure_mock_roles(
             roles,
             pandoc_path: None,
             typst_path: None,
+            onboarding_completed: false,
         },
     )
     .unwrap();

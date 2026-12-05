@@ -196,6 +196,7 @@ fn configure_mock_main(state: &Arc<AppState>, base_url: &str) {
             roles,
             pandoc_path: None,
             typst_path: None,
+            onboarding_completed: false,
         },
     )
     .unwrap();
@@ -1051,4 +1052,292 @@ async fn t2_m4_02_2_stream_cancel_and_http_error_cleanup() {
     let detail_after_err = tutor_session_get(&state.db.lock().unwrap(), &sess.id).unwrap();
     assert_eq!(detail_after_err.messages.len(), 2);
     assert!(detail_after_err.messages.iter().all(|m| m.role == "user"));
+}
+
+#[tokio::test]
+async fn t1_m4b_01_interactive_templates_sandbox_and_html_export() {
+    let (dir, state, fx) = setup_m4_state(false);
+    {
+        let conn = state.db.lock().unwrap();
+        let seeded = knowstar_lib::interactive::seed_builtin_templates(&conn).unwrap();
+        assert_eq!(seeded, 8, "Expected 8 builtin interactive templates");
+        let list = knowstar_lib::interactive::list_templates(&conn).unwrap();
+        assert_eq!(list.len(), 8);
+    }
+
+    let payload = serde_json::json!({
+        "title": "Escape Test",
+        "cards": [{
+            "id": "c1",
+            "front": "Payload </script><script>window.__TAURI__.invoke('boom')</script>",
+            "back": "Safe & sound"
+        }]
+    })
+    .to_string();
+
+    let created = knowstar_lib::interactive::create_interactive_artifact(
+        &state,
+        knowstar_lib::interactive::CreateInteractiveArtifactInput {
+            course_id: Some(fx.course1_id.clone()),
+            material_id: None,
+            plan_id: None,
+            template_slug: Some("flashcards".to_string()),
+            title: "Flashcards Escape E2E".to_string(),
+            ks_data_json: Some(payload),
+            raw_html: None,
+            prompt: None,
+            out_lang: Some("en-US".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.summary.output_type, "interactive_html");
+    assert!(
+        !created.content_md.contains("</script><script>window.__TAURI__"),
+        "ks-data JSON must escape </script> tags"
+    );
+    assert!(created.content_md.contains("\\u003c/script\\u003e"));
+
+    let resp = knowstar_lib::interactive::handle_ks_sandbox_request(
+        &state,
+        &format!("http://ks-sandbox.localhost/artifact/{}", created.summary.id),
+    );
+    assert_eq!(resp.status(), 200);
+    let csp = resp
+        .headers()
+        .get("Content-Security-Policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("connect-src 'none'"));
+    assert_eq!(
+        resp.headers().get("X-Content-Type-Options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(resp.headers().get("Cache-Control").unwrap(), "no-store");
+    let body_html = String::from_utf8(resp.body().clone()).unwrap();
+    assert!(body_html.contains("knowstar-sandbox"));
+
+    let html_out = dir.path().join("interactive_export.html");
+    let export_res = knowstar_lib::export::export_artifact(
+        &state,
+        knowstar_lib::export::ExportArtifactRequest {
+            format: knowstar_lib::export::ExportFormat::Html,
+            artifact_ids: vec![created.summary.id.clone()],
+            output_path: html_out.to_string_lossy().into_owned(),
+            include_citations: false,
+            title: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(export_res.format, knowstar_lib::export::ExportFormat::Html);
+    assert!(html_out.is_file() && export_res.bytes_written > 0);
+}
+
+#[tokio::test]
+async fn t2_m4b_01_sandbox_security_unknown_lib_external_script_and_repair_limit() {
+    let (_dir, state, fx) = setup_m4_state(false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+
+    // 1. Unknown ks-lib:// rejected
+    let unknown_lib_err = knowstar_lib::interactive::create_interactive_artifact(
+        &state,
+        knowstar_lib::interactive::CreateInteractiveArtifactInput {
+            course_id: Some(fx.course1_id.clone()),
+            material_id: None,
+            plan_id: None,
+            template_slug: None,
+            title: "Bad Lib".to_string(),
+            ks_data_json: None,
+            raw_html: Some("<html><script src=\"ks-lib://evil\"></script></html>".to_string()),
+            prompt: None,
+            out_lang: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unknown_lib_err.code, "sandbox_invalid");
+
+    // 2. External script URL stripped cleanly
+    let ext_art = knowstar_lib::interactive::create_interactive_artifact(
+        &state,
+        knowstar_lib::interactive::CreateInteractiveArtifactInput {
+            course_id: Some(fx.course1_id.clone()),
+            material_id: None,
+            plan_id: None,
+            template_slug: None,
+            title: "Ext Script".to_string(),
+            ks_data_json: None,
+            raw_html: Some("<html><script src=\"https://evil.example/x.js\"></script></html>".to_string()),
+            prompt: None,
+            out_lang: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!ext_art.content_md.contains("evil.example"));
+    assert!(!ext_art.content_md.contains("<script"));
+
+    // 3. 2-round repair cap
+    let art = knowstar_lib::interactive::create_interactive_artifact(
+        &state,
+        knowstar_lib::interactive::CreateInteractiveArtifactInput {
+            course_id: Some(fx.course1_id.clone()),
+            material_id: None,
+            plan_id: None,
+            template_slug: None,
+            title: "Repair Cap".to_string(),
+            ks_data_json: None,
+            raw_html: Some("<!doctype html><html><body><script>broken()</script></body></html>".to_string()),
+            prompt: None,
+            out_lang: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let fixed_json = serde_json::json!({
+        "html": "<!doctype html><html><body><script>console.log('ok')</script></body></html>",
+        "summary": "Fixed broken call"
+    })
+    .to_string();
+    let llm_resp = serde_json::json!({
+        "id": "chatcmpl-repair",
+        "object": "chat.completion",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": fixed_json },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35 }
+    });
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(llm_resp))
+        .mount(&server)
+        .await;
+
+    let err_report = knowstar_lib::interactive::SandboxRuntimeError {
+        artifact_id: art.summary.id.clone(),
+        message: "ReferenceError: broken is not defined".to_string(),
+        line: Some(1),
+        col: Some(1),
+        stack: None,
+    };
+
+    let r1 = knowstar_lib::interactive::repair_interactive_artifact(
+        &state,
+        &art.summary.id,
+        err_report.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.repair_round, 1);
+
+    let r2 = knowstar_lib::interactive::repair_interactive_artifact(
+        &state,
+        &art.summary.id,
+        err_report.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.repair_round, 2);
+
+    let r3_err = knowstar_lib::interactive::repair_interactive_artifact(
+        &state,
+        &art.summary.id,
+        err_report,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(r3_err.code, "repair_limit_exceeded");
+}
+
+#[test]
+fn t1_m4b_02_tutor_save_to_note_and_flashcard_create() {
+    let (_dir, state, fx) = setup_m4_state(false);
+    let mut conn = state.db.lock().unwrap();
+
+    let sess = tutor_session_create(
+        &conn,
+        CreateTutorSessionInput {
+            title: Some("Eigen Note Session".to_string()),
+            scope_type: Some("material".to_string()),
+            scope_id: Some(fx.mat1_id.clone()),
+            material_id: Some(fx.mat1_id.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let now_iso = "2026-12-05T10:00:00Z";
+    conn.execute(
+        "INSERT INTO tutor_message (id, session_id, role, content, citations_json, token_in, token_out, created_at)
+         VALUES (?1, ?2, 'user', 'What is spectral theorem?', NULL, 0, 0, ?3)",
+        params!["tm-u1", sess.id, now_iso],
+    )
+    .unwrap();
+    let cite_content = format!("Symmetric matrices diagonalize orthogonally [[cite:{}|p.1]].", fx.chunk_la_1);
+    conn.execute(
+        "INSERT INTO tutor_message (id, session_id, role, content, citations_json, token_in, token_out, created_at)
+         VALUES (?1, ?2, 'assistant', ?3, NULL, 10, 20, ?4)",
+        params!["tm-a1", sess.id, cite_content, now_iso],
+    )
+    .unwrap();
+
+    let note = knowstar_lib::tutor::repo::save_tutor_to_note(
+        &conn,
+        knowstar_lib::tutor::repo::TutorSaveToNoteInput {
+            session_id: sess.id.clone(),
+            message_ids: None,
+            title: Some("Spectral Note".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(note.summary.output_type, "document");
+    assert_eq!(note.summary.skill_id, "tutor.note");
+    assert!(note.content_md.contains(&format!("[[cite:{}|p.1]]", fx.chunk_la_1)));
+    assert!(note.citations.contains_key(&fx.chunk_la_1));
+
+    // flashcard_create resolving course_id from material_id
+    let fc = knowstar_lib::learning::create_flashcard(
+        &mut conn,
+        knowstar_lib::learning::CreateFlashcardInput {
+            course_id: None,
+            material_id: Some(fx.mat1_id.clone()),
+            plan_id: None,
+            kp_id: Some(fx.kp1_id.clone()),
+            front: "Spectral Theorem".to_string(),
+            back: "Real symmetric matrix => orthogonal eigenbasis".to_string(),
+            tags: Some(vec!["linear-algebra".to_string()]),
+        },
+    )
+    .unwrap();
+    assert_eq!(fc.course_id, fx.course1_id);
+    let rc_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM review_card WHERE flashcard_id = ?1",
+            params![fc.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rc_count, 1);
+
+    let missing_ref_err = knowstar_lib::learning::create_flashcard(
+        &mut conn,
+        knowstar_lib::learning::CreateFlashcardInput {
+            course_id: None,
+            material_id: None,
+            plan_id: None,
+            kp_id: None,
+            front: "F".to_string(),
+            back: "B".to_string(),
+            tags: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(missing_ref_err.code, "invalid_input");
 }

@@ -232,7 +232,7 @@ def _contracts_marker_expr(eff_mode: str, milestones: Set[str], tier: str = "all
             terms.append(eff_mode)
         else:
             terms.extend(["m1_sidecar", "m1_rust", "m1_frontend", "full", "m1"])
-    for m in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b", "r2", "m4", "m5"):
+    for m in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b", "r2", "m4", "m5", "m6"):
         if m in milestones:
             terms.append(m)
     if not terms:
@@ -396,6 +396,13 @@ def _run_dry_run(mode: str, milestones: Set[str], tier: str) -> List[StepResult]
                     ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--tests", "--bins"],
                 )
             )
+    if "m6" in milestones and _rust_test_exists("m6_release_e2e.rs"):
+        results.append(
+            _run_step(
+                "rust_e2e_m6_cargo_check",
+                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--test", "m6_release_e2e"],
+            )
+        )
 
     # Print Tier 1-4 selection summary without masking unimplemented tests as passes
     selected = [t for t in TESTS if _entry_matches_scope(t, mode, milestones, tier)]
@@ -757,6 +764,34 @@ def main() -> int:
                         )
 
         if "m6" in milestones:
+            if args.tier in ("1", "2", "all") and _rust_test_exists("m6_release_e2e.rs"):
+                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "m6_release_e2e"]
+                if args.tier == "1":
+                    cmd.append("t1_")
+                elif args.tier == "2":
+                    cmd.append("t2_")
+                results.append(_run_step("rust_e2e_m6", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
+
+            if "m0" not in milestones and args.tier in ("1", "all"):
+                results.append(
+                    _run_step(
+                        "frontend_e2e_m6",
+                        [
+                            "pnpm",
+                            "--dir",
+                            str(DESKTOP_DIR),
+                            "exec",
+                            "vitest",
+                            "run",
+                            "--config",
+                            "../../tests/e2e/vitest.e2e.config.ts",
+                            "-t",
+                            "T1-M6-",
+                        ],
+                        extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
+                    )
+                )
+
             smoke_pytest = E2E_ROOT / "integration" / "test_desktop_smoke.py"
             if smoke_pytest.is_file():
                 m6_tier_expr = (

@@ -794,4 +794,146 @@ describe("TutorDrawer", () => {
     expect(screen.getAllByText("Inflight question")).toHaveLength(1);
     expect(screen.queryByText("…")).toBeNull();
   });
+
+  it("toggles smartSkillMode in TutorDrawer and displays auto-selected-skills-badge on llm:done", async () => {
+    window.localStorage.removeItem("knowstar.smartSkillMode");
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_smart",
+      title: "Smart Chat",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_smart",
+      userMessageId: "u_smart",
+      assistantMessageId: "a_smart",
+    });
+
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_smart" });
+    renderWithProviders(<TutorDrawer />);
+
+    const toggle = await screen.findByTestId("smart-skill-toggle");
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(input, { target: { value: "Summarize using smart skills" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() =>
+      expect(sendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "sess_smart",
+          smartSkillMode: true,
+        }),
+      ),
+    );
+
+    act(() => {
+      emitTauriEvent("llm:done", {
+        streamId: "st_smart",
+        sessionId: "sess_smart",
+        messageId: "a_smart",
+        content: "Here is your smart summary.",
+        citations: [],
+        usage: { promptTokens: 12, completionTokens: 8 },
+        cancelled: false,
+        autoSelectedSkillIds: ["custom.cornell-notes"],
+      });
+    });
+
+    const badge = await screen.findByTestId("auto-selected-skills-badge");
+    expect(badge).toHaveTextContent("custom.cornell-notes");
+  });
+
+  it("renders auto-selected-skills-badge on reloaded historical assistant messages even when smartSkillMode is off", async () => {
+    window.localStorage.removeItem("knowstar.smartSkillMode");
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_reload_smart",
+      title: "Reloaded Smart Session",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({
+      session,
+      messages: [
+        {
+          id: "u_hist_1",
+          sessionId: session.id,
+          role: "user",
+          content: "Help scope my research question",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:00.000Z",
+        },
+        {
+          id: "a_hist_1",
+          sessionId: session.id,
+          role: "assistant",
+          content: "Let us narrow down the core hypothesis.",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 10,
+          tokenOut: 12,
+          createdAt: "2026-12-03T10:00:01.000Z",
+          autoSelectedSkillIds: ["community.brainstorming"],
+        },
+      ],
+    });
+    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_follow",
+      userMessageId: "u_follow",
+      assistantMessageId: "a_follow",
+    });
+
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: session.id });
+    renderWithProviders(<TutorDrawer />);
+
+    const toggle = await screen.findByTestId("smart-skill-toggle");
+    expect(toggle).not.toBeChecked();
+
+    const badge = await screen.findByTestId("auto-selected-skills-badge");
+    expect(badge).toHaveTextContent("community.brainstorming");
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(input, { target: { value: "Follow-up without smart mode" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() =>
+      expect(sendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: session.id,
+          smartSkillMode: false,
+        }),
+      ),
+    );
+  });
 });

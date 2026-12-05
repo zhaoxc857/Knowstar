@@ -317,4 +317,56 @@ describe("PlaygroundPage", () => {
     const banner = await screen.findByTestId("playground-error-banner");
     expect(banner).toBeInTheDocument();
   });
+
+  it("supports smart-skill-toggle in PlaygroundPage and renders auto-selected-skills-badge", async () => {
+    window.localStorage.removeItem("knowstar.smartSkillMode");
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const s1 = makeSession("s_smart_pg", "Smart PG");
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([s1]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: s1, messages: [] });
+    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_pg_smart",
+      userMessageId: "u_pg_smart",
+      assistantMessageId: "a_pg_smart",
+    });
+
+    renderWithProviders(<PlaygroundPage />, {
+      route: "/playground?sessionId=s_smart_pg",
+      path: "/playground",
+    });
+
+    const toggle = await screen.findByTestId("smart-skill-toggle");
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+
+    const textarea = await screen.findByPlaceholderText(/Ask something|输入问题/);
+    fireEvent.change(textarea, { target: { value: "Explain Bayes rule" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() =>
+      expect(sendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          sessionId: "s_smart_pg",
+          smartSkillMode: true,
+        }),
+      ),
+    );
+
+    act(() => {
+      emitTauriEvent("llm:done", {
+        streamId: "st_pg_smart",
+        sessionId: "s_smart_pg",
+        messageId: "a_pg_smart",
+        content: "Bayes rule relates P(A|B) and P(B|A).",
+        citations: [],
+        usage: { promptTokens: 9, completionTokens: 7 },
+        cancelled: false,
+        autoSelectedSkillIds: ["community.feynman-explainer"],
+      });
+    });
+
+    expect(await screen.findByTestId("auto-selected-skills-badge")).toHaveTextContent(
+      "community.feynman-explainer",
+    );
+  });
 });

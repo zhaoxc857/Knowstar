@@ -7,6 +7,7 @@ import { initI18n } from "@/i18n";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import {
   emitMockTauriEvent,
+  mockDialogSave,
   mockInvoke,
   mockState,
   resetMockState,
@@ -1138,5 +1139,131 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     const drawer = await screen.findByTestId("tutor-drawer");
     expect(within(drawer).getByText("AI Tutor")).toBeInTheDocument();
     expect(document.documentElement.classList.contains("dark")).toBe(true);
+  });
+
+  it("T1-M4-03-6: InteractiveStudioModal creates interactive artifact, SandboxFrame enforces isolation, and ArtifactDetailPage repairs & exports HTML", async () => {
+    const { course } = seedTutorBase("en-US");
+    await initI18n("en-US");
+    await renderApp(`/courses/${course.id}?tab=artifacts`);
+
+    fireEvent.click(await screen.findByTestId("artifacts-create-interactive-btn"));
+    expect(await screen.findByTestId("interactive-studio-modal")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("interactive-title-input"), {
+      target: { value: "E2E Matrix Cards" },
+    });
+    fireEvent.change(screen.getByTestId("interactive-prompt-input"), {
+      target: { value: "Generate 3 cards" },
+    });
+    fireEvent.click(screen.getByTestId("interactive-generate-btn"));
+
+    const iframe = (await screen.findByTestId("sandbox-frame")) as HTMLIFrameElement;
+    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(iframe.hasAttribute("srcdoc")).toBe(false);
+
+    const frameWin = {} as Window;
+    Object.defineProperty(iframe, "contentWindow", { value: frameWin, configurable: true });
+    fireEvent(
+      window,
+      new MessageEvent("message", {
+        source: frameWin,
+        origin: "null",
+        data: {
+          source: "knowstar-sandbox",
+          type: "runtime-error",
+          artifactId: mockState.artifacts.at(-1)!.summary.id,
+          message: "Mock runtime error",
+        },
+      }),
+    );
+    expect(await screen.findByTestId("interactive-repair-banner")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("interactive-repair-btn"));
+    expect(await screen.findByTestId("interactive-repair-summary")).toHaveTextContent("1 / 2");
+
+    fireEvent.click(screen.getByTestId("artifact-save-template-btn"));
+    await screen.findByTestId("save-template-modal");
+    fireEvent.click(screen.getByTestId("save-template-submit"));
+    expect(await screen.findByTestId("artifact-template-saved-banner")).toBeInTheDocument();
+
+    mockDialogSave.mockResolvedValueOnce("C:\\exports\\interactive-cards.html");
+    fireEvent.click(screen.getByTestId("artifact-export-btn"));
+    expect(await screen.findByTestId("export-format-html")).toBeInTheDocument();
+    expect(screen.queryByTestId("export-format-markdown")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("export-submit-btn"));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "export_artifact",
+        expect.objectContaining({
+          req: expect.objectContaining({
+            format: "html",
+            outputPath: "C:\\exports\\interactive-cards.html",
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("T1-M4-03-7: TutorChatPane saves conversation to note preserving citations", async () => {
+    const { mat, chunk, nowIso } = seedTutorBase("en-US");
+    mockState.tutorSessions = [
+      {
+        id: "sess-note-e2e",
+        title: "Spectral Note Chat",
+        scopeType: "material",
+        scopeId: mat.id,
+        materialId: mat.id,
+        kpId: null,
+        mistakeId: null,
+        artifactId: null,
+        providerId: "prov-ds",
+        modelId: "deepseek-chat",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    ];
+    mockState.tutorMessages = {
+      "sess-note-e2e": [
+        {
+          id: "msg-u1",
+          sessionId: "sess-note-e2e",
+          role: "user",
+          content: "Summarize spectral theorem",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: nowIso,
+        },
+        {
+          id: "msg-a1",
+          sessionId: "sess-note-e2e",
+          role: "assistant",
+          content: `Key fact [[cite:${chunk.chunkId}|p.5]].`,
+          citations: [chunk],
+          citationsJson: JSON.stringify([chunk]),
+          contextSnippet: null,
+          tokenIn: 5,
+          tokenOut: 10,
+          createdAt: nowIso,
+        },
+      ],
+    };
+
+    await initI18n("en-US");
+    await renderApp("/playground?sessionId=sess-note-e2e");
+
+    fireEvent.click(await screen.findByTestId("tutor-save-to-note-btn"));
+    const openBtn = await screen.findByTestId("tutor-open-saved-note-btn");
+    fireEvent.click(openBtn);
+    const detailPage = await screen.findByTestId("artifact-detail-page");
+    expect(within(detailPage).getByText(/Key fact/)).toBeInTheDocument();
+    const citeTrigger = within(detailPage).getByTestId("citation-link-trigger");
+    expect(citeTrigger).toHaveAttribute("data-chunk-id", chunk.chunkId);
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "tutor_save_to_note",
+      expect.objectContaining({ input: expect.objectContaining({ sessionId: "sess-note-e2e" }) }),
+    );
   });
 });

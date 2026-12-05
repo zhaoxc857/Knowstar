@@ -15,19 +15,51 @@ import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { TutorChatPane, type QuickPromptItem } from "./TutorChatPane";
 import { useTutorStream } from "./useTutorStream";
 
+const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
+
+function loadSmartSkillMode(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      window.localStorage?.getItem(SMART_SKILL_STORAGE_KEY) === "true"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function persistSmartSkillMode(enabled: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(SMART_SKILL_STORAGE_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 export function TutorDrawer() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const navigate = useNavigate();
   const errorText = useErrorText();
 
-  const { isOpen, context, selectedSessionId, closeTutor, setContext, selectSession } =
-    useTutorDrawerStore();
+  const {
+    isOpen,
+    context,
+    selectedSessionId,
+    draftPrompt,
+    closeTutor,
+    setContext,
+    selectSession,
+    setDraftPrompt,
+  } = useTutorDrawerStore();
 
   const [isNewDraft, setIsNewDraft] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
+  const [smartSkillMode, setSmartSkillMode] = useState<boolean>(loadSmartSkillMode);
 
   const stream = useTutorStream();
 
@@ -160,6 +192,17 @@ export function TutorDrawer() {
     return items;
   }, [context.artifactId, context.materialId, context.mistakeId, context.page, context.selectionText, t]);
 
+  useEffect(() => {
+    if (isOpen) {
+      setSmartSkillMode(loadSmartSkillMode());
+    }
+  }, [isOpen]);
+
+  const handleSmartSkillModeChange = (enabled: boolean) => {
+    setSmartSkillMode(enabled);
+    persistSmartSkillMode(enabled);
+  };
+
   if (!isOpen) return null;
 
   const mainModel = settingsQuery.data?.roles.main;
@@ -215,6 +258,7 @@ export function TutorDrawer() {
       mistakeId: context.mistakeId ?? null,
       artifactId: context.artifactId ?? null,
       role: "main",
+      smartSkillMode,
       ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
     });
   }
@@ -390,6 +434,11 @@ export function TutorDrawer() {
           hasModel={Boolean(mainModel)}
           modelLabel={mainModel?.model ?? null}
           quickPrompts={quickPrompts}
+          smartSkillMode={smartSkillMode}
+          onSmartSkillModeChange={handleSmartSkillModeChange}
+          draftPrompt={draftPrompt}
+          onDraftPromptConsumed={() => setDraftPrompt("")}
+          onBeforeNavigateArtifact={closeTutor}
           onSend={handleSend}
           onCancel={stream.cancelStream}
           onNavigateCitation={handleNavigateCitation}

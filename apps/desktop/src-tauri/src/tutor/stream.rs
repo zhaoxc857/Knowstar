@@ -18,6 +18,10 @@ use crate::tutor::repo::{
     maybe_auto_title_session, normalize_opt, now_iso, touch_session_updated,
     update_assistant_message, validate_focus_overrides,
 };
+use crate::tutor::smart_skill::{
+    SmartSkillSelectRequest, persist_auto_selected_skills, resolve_merged_addon_guidance,
+    select_smart_skills,
+};
 use crate::tutor::types::{
     LlmDeltaPayload, LlmDonePayload, LlmErrorPayload, TutorEmitter, TutorSendAck, TutorSendInput,
     TutorStreamEvent,
@@ -76,8 +80,23 @@ pub async fn tutor_send_with_emitter(
     let assistant_msg_id = Uuid::now_v7().to_string();
     let stream_id = Uuid::now_v7().to_string();
 
+    let smart_skill_enabled = input.smart_skill_mode.unwrap_or(false);
+    let manual_skill_ids =
+        crate::skills::normalize_addon_skill_ids(input.addon_skill_ids.as_deref(), None);
+
     // Synchronous validation, provider resolution, and message persistence before spawning
-    let (session, provider_id, model, provider, out_lang, context_window, addon_guidance) = {
+    let (
+        session,
+        provider_id,
+        model,
+        provider,
+        router_provider_id,
+        router_model,
+        router_provider,
+        out_lang,
+        context_window,
+        manual_addon_guidance,
+    ) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let session = get_session(&conn, &input.session_id)?;
         validate_focus_overrides(
@@ -87,22 +106,23 @@ pub async fn tutor_send_with_emitter(
             focus_mistake_id.as_deref(),
             focus_artifact_id.as_deref(),
         )?;
-        let addon_guidance = match input.addon_skill_ids.as_deref() {
-            Some(ids) if !ids.is_empty() => {
-                let resolved = crate::skills::resolve_addon_skill_guidance(&conn, None, ids)?;
-                if resolved.guidance.is_empty() {
-                    None
-                } else {
-                    Some(resolved.guidance)
-                }
+        let manual_addon_guidance = if !manual_skill_ids.is_empty() {
+            let resolved =
+                crate::skills::resolve_addon_skill_guidance(&conn, None, &manual_skill_ids)?;
+            if resolved.guidance.is_empty() {
+                None
+            } else {
+                Some(resolved.guidance)
             }
-            _ => None,
+        } else {
+            None
         };
 
         let explicit_provider =
             normalize_opt(input.provider_id.as_deref()).or_else(|| session.provider_id.clone());
         let explicit_model =
             normalize_opt(input.model_id.as_deref()).or_else(|| session.model_id.clone());
+        let has_explicit_target = explicit_provider.is_some() && explicit_model.is_some();
 
         let (provider_id, model, cfg, caps) = match (explicit_provider, explicit_model) {
             (Some(pid), Some(mid)) => {
@@ -129,6 +149,20 @@ pub async fn tutor_send_with_emitter(
 
         let provider = state.llm.provider_for(&cfg, caps);
         let context_window = provider.capabilities(&model).context_window;
+
+        let (router_provider_id, router_model, router_provider) =
+            if !smart_skill_enabled || (!has_explicit_target && role == ModelRole::Main) {
+                (provider_id.clone(), model.clone(), Arc::clone(&provider))
+            } else if let Ok(main_target) =
+                resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Main)
+            {
+                let rp = state
+                    .llm
+                    .provider_for(&main_target.config, main_target.model_caps);
+                (main_target.config.id, main_target.model, rp)
+            } else {
+                (provider_id.clone(), model.clone(), Arc::clone(&provider))
+            };
 
         let now_user = now_iso();
         insert_message(
@@ -163,9 +197,12 @@ pub async fn tutor_send_with_emitter(
             provider_id,
             model,
             provider,
+            router_provider_id,
+            router_model,
+            router_provider,
             out_lang,
             context_window,
-            addon_guidance,
+            manual_addon_guidance,
         )
     };
 
@@ -191,6 +228,80 @@ pub async fn tutor_send_with_emitter(
             stream_id: stream_id.clone(),
         };
 
+        let mut auto_selected_skill_ids: Vec<String> = Vec::new();
+        let mut effective_addon_guidance = manual_addon_guidance;
+
+        if smart_skill_enabled {
+            let selected_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    if let Ok(conn) = state.db.lock() {
+                        let _ = delete_message(&conn, &assistant_msg_id);
+                        let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                    }
+                    emitter(TutorStreamEvent::Done(LlmDonePayload {
+                        stream_id: stream_id.clone(),
+                        session_id: session.id.clone(),
+                        message_id: assistant_msg_id.clone(),
+                        content: String::new(),
+                        citations: Vec::new(),
+                        usage: None,
+                        cancelled: true,
+                        auto_selected_skill_ids: Vec::new(),
+                    }));
+                    return;
+                }
+                res = select_smart_skills(SmartSkillSelectRequest {
+                    state: &state,
+                    manual_skill_ids: &manual_skill_ids,
+                    user_query: &user_query,
+                    context_snippet: clean_snippet.as_deref(),
+                    out_lang: &out_lang,
+                    provider_id: &router_provider_id,
+                    provider: Arc::clone(&router_provider),
+                    model: &router_model,
+                    cancel: cancel.clone(),
+                }) => res,
+            };
+
+            match selected_res {
+                Ok(selected) if !selected.is_empty() => {
+                    if let Ok(conn) = state.db.lock() {
+                        let (applied_auto, resolved_guidance) = resolve_merged_addon_guidance(
+                            &conn,
+                            &manual_skill_ids,
+                            &selected,
+                        );
+                        auto_selected_skill_ids = applied_auto;
+                        if resolved_guidance.is_some() {
+                            effective_addon_guidance = resolved_guidance;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) if err.code == "cancelled" => {
+                    if let Ok(conn) = state.db.lock() {
+                        let _ = delete_message(&conn, &assistant_msg_id);
+                        let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                    }
+                    emitter(TutorStreamEvent::Done(LlmDonePayload {
+                        stream_id: stream_id.clone(),
+                        session_id: session.id.clone(),
+                        message_id: assistant_msg_id.clone(),
+                        content: String::new(),
+                        citations: Vec::new(),
+                        usage: None,
+                        cancelled: true,
+                        auto_selected_skill_ids: Vec::new(),
+                    }));
+                    return;
+                }
+                Err(err) => {
+                    log::warn!("Smart skill selection skipped due to error: {err}");
+                }
+            }
+        }
+
         let exclude_ids = [user_msg_id.as_str(), assistant_msg_id.as_str()];
         let assembled = tokio::select! {
             biased;
@@ -207,6 +318,7 @@ pub async fn tutor_send_with_emitter(
                     citations: Vec::new(),
                     usage: None,
                     cancelled: true,
+                    auto_selected_skill_ids,
                 }));
                 return;
             }
@@ -225,7 +337,7 @@ pub async fn tutor_send_with_emitter(
                     out_lang: &out_lang,
                     exclude_msg_ids: &exclude_ids,
                 },
-                addon_guidance.as_deref(),
+                effective_addon_guidance.as_deref(),
             ) => res,
         };
 
@@ -333,6 +445,11 @@ pub async fn tutor_send_with_emitter(
                         token_in,
                         token_out,
                     );
+                    let _ = persist_auto_selected_skills(
+                        &conn,
+                        &assistant_msg_id,
+                        &auto_selected_skill_ids,
+                    );
                 }
                 if let Some(ref u) = usage {
                     let _ = providers::record_usage(&conn, &provider_id, &model, role, u);
@@ -348,6 +465,7 @@ pub async fn tutor_send_with_emitter(
                 citations: resolved_citations,
                 usage,
                 cancelled: true,
+                auto_selected_skill_ids,
             }));
             return;
         }
@@ -369,6 +487,11 @@ pub async fn tutor_send_with_emitter(
                                 Some(&cjson),
                                 0,
                                 0,
+                            );
+                            let _ = persist_auto_selected_skills(
+                                &conn,
+                                &assistant_msg_id,
+                                &auto_selected_skill_ids,
                             );
                         }
                     }
@@ -398,6 +521,11 @@ pub async fn tutor_send_with_emitter(
                         token_in,
                         token_out,
                     );
+                    let _ = persist_auto_selected_skills(
+                        &conn,
+                        &assistant_msg_id,
+                        &auto_selected_skill_ids,
+                    );
                     if let Some(ref u) = usage
                         && let Err(err) =
                             providers::record_usage(&conn, &provider_id, &model, role, u)
@@ -418,6 +546,7 @@ pub async fn tutor_send_with_emitter(
                     citations: resolved_citations,
                     usage,
                     cancelled: false,
+                    auto_selected_skill_ids,
                 }));
             }
             Err(err) => {
@@ -435,6 +564,11 @@ pub async fn tutor_send_with_emitter(
                             Some(&cjson),
                             0,
                             0,
+                        );
+                        let _ = persist_auto_selected_skills(
+                            &conn,
+                            &assistant_msg_id,
+                            &auto_selected_skill_ids,
                         );
                     }
                 }

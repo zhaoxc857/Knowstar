@@ -1,6 +1,7 @@
 pub mod community;
 pub mod executor;
 pub mod loader;
+pub mod package;
 pub mod registry;
 pub mod template;
 
@@ -12,4 +13,8 @@ pub use loader::{
     parse_and_validate_skill_yaml, resolve_addon_skill_guidance, seed_builtin_skills,
     seed_community_skills, skill_delete_custom, skill_get, skill_import_md, skill_list,
     skill_save_custom, skill_toggle, validate_skill_templates,
+};
+pub use package::{
+    SkillPackageExportResult, SkillPackageImportResult, SkillPackageManifest, export_ksskill,
+    export_ksskill_from_conn, import_ksskill, import_ksskill_to_conn,
 };

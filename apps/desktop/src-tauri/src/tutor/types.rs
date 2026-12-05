@@ -50,6 +50,8 @@ pub struct TutorMessage {
     pub token_in: u64,
     pub token_out: u64,
     pub created_at: String,
+    #[serde(default)]
+    pub auto_selected_skill_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -76,6 +78,8 @@ pub struct TutorSendInput {
     pub top_k: Option<u32>,
     #[serde(default)]
     pub addon_skill_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub smart_skill_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -106,6 +110,8 @@ pub struct LlmDonePayload {
     pub citations: Vec<ResolvedChunk>,
     pub usage: Option<Usage>,
     pub cancelled: bool,
+    #[serde(default)]
+    pub auto_selected_skill_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

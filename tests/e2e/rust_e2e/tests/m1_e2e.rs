@@ -150,6 +150,7 @@ fn configure_vision_roles(
             roles,
             pandoc_path: None,
             typst_path: None,
+            onboarding_completed: false,
         },
     )
     .unwrap();
@@ -653,6 +654,7 @@ async fn t1_m1_05_1_direct_vision_when_main_has_vision_cap() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -765,6 +767,7 @@ async fn t1_m1_05_2_vision_role_bridge_when_main_lacks_vision() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -861,6 +864,7 @@ async fn t1_m1_05_4_enable_vision_false_makes_zero_http_calls() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -932,6 +936,7 @@ async fn t2_m1_05_1_missing_api_key_falls_back_gracefully() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -1008,6 +1013,7 @@ async fn t2_m1_05_2_http_500_from_vision_endpoint_does_not_fail_import() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -1107,6 +1113,7 @@ async fn t2_m1_05_4_more_than_10_images_processed_cleanly() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -1216,6 +1223,7 @@ async fn t2_m1_05_5_dedup_reimport_skips_second_vision_call() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();

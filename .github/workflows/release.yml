@@ -8,6 +8,13 @@ on:
 permissions:
   contents: write
 
+env:
+  # Primary updater manifest endpoint (OSS / COS / R2 CDN): set vars.UPDATER_PRIMARY_URL in repository variables.
+  # Example: https://cdn.example.com/knowstar/releases/latest.json
+  UPDATER_PRIMARY_URL: ${{ vars.UPDATER_PRIMARY_URL || '' }}
+  # Fallback updater manifest endpoint via GitHub Releases.
+  UPDATER_FALLBACK_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+
 jobs:
   release:
     name: Build (${{ matrix.platform }})
@@ -32,20 +39,138 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: pnpm install --frozen-lockfile
+
+      - name: Import macOS signing certificate (conditional)
+        if: startsWith(matrix.platform, 'macos-') && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != ''
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'knowstar-ci-keychain' }}
+        run: |
+          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+
       - name: Test and build Python sidecar
         working-directory: sidecar
+        shell: bash
+        env:
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
         run: |
           uv sync
           uv run pytest
           uv run python build.py
+
+      - name: Configure Windows Authenticode signing (conditional)
+        id: windows_sign_config
+        if: matrix.platform == 'windows-latest' && secrets.WINDOWS_CODESIGN_PFX != ''
+        shell: pwsh
+        env:
+          WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
+          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) {
+            throw "signtool.exe not found under Windows Kits 10"
+          }
+          $signArgs = @("sign", "/f", $pfxPath)
+          if ($env:WINDOWS_CODESIGN_PASSWORD) {
+            $signArgs += @("/p", $env:WINDOWS_CODESIGN_PASSWORD)
+          }
+          $signArgs += @("/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "%1")
+          $signConf = Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json"
+          $cfg = @{
+            bundle = @{
+              windows = @{
+                signCommand = @{
+                  cmd = $signtool.FullName
+                  args = $signArgs
+                }
+              }
+            }
+          }
+          [IO.File]::WriteAllText($signConf, ($cfg | ConvertTo-Json -Depth 6))
+          "config_path=$signConf" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Configure conditional Tauri updater artifacts
+        id: updater_config
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY || vars.TAURI_UPDATER_PUBKEY }}
+          WIN_SIGN_CONF: ${{ steps.windows_sign_config.outputs.config_path }}
+        run: |
+          BASE_ARGS="--config src-tauri/tauri.release.conf.json"
+          if [ -n "${WIN_SIGN_CONF:-}" ]; then
+            BASE_ARGS="$BASE_ARGS --config $WIN_SIGN_CONF"
+          fi
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+            UPDATER_CONF="$RUNNER_TEMP/tauri.updater.conf.json"
+            node -e '
+              const fs = require("fs");
+              const endpoints = [];
+              if (process.env.UPDATER_PRIMARY_URL) endpoints.push(process.env.UPDATER_PRIMARY_URL);
+              endpoints.push(process.env.UPDATER_FALLBACK_URL);
+              const cfg = {
+                bundle: { createUpdaterArtifacts: true },
+                plugins: {
+                  updater: {
+                    pubkey: process.env.TAURI_UPDATER_PUBKEY,
+                    endpoints,
+                  },
+                },
+              };
+              fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2));
+            ' "$UPDATER_CONF"
+            echo "args=$BASE_ARGS --config $UPDATER_CONF" >> "$GITHUB_OUTPUT"
+            echo "Updater signing enabled with ${UPDATER_CONF}"
+          else
+            echo "args=$BASE_ARGS" >> "$GITHUB_OUTPUT"
+            echo "TAURI_SIGNING_PRIVATE_KEY or updater pubkey not set; building unsigned updater-disabled release"
+          fi
+
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/desktop
-          args: --config src-tauri/tauri.release.conf.json
+          args: ${{ steps.updater_config.outputs.args }}
+          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.TAURI_SIGNING_PUBLIC_KEY != '' || vars.TAURI_UPDATER_PUBKEY != '') }}
           tagName: ${{ github.ref_name }}
           releaseName: "KnowStar ${{ github.ref_name }}"
           releaseBody: "See the assets to download and install KnowStar."
           releaseDraft: true
           prerelease: false
+
+      - name: Cleanup temporary Windows signing files
+        if: always() && matrix.platform == 'windows-latest' && secrets.WINDOWS_CODESIGN_PFX != ''
+        shell: pwsh
+        run: |
+          Remove-Item (Join-Path $env:RUNNER_TEMP "codesign.pfx") -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json") -Force -ErrorAction SilentlyContinue
+
+      - name: Windows SignPath notice (conditional)
+        if: matrix.platform == 'windows-latest' && secrets.WINDOWS_CODESIGN_PFX == '' && secrets.SIGNPATH_API_TOKEN != ''
+        shell: pwsh
+        env:
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'knowstar' }}
+        run: |
+          $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
+          Write-Host "SignPath token configured for project '$($env:SIGNPATH_PROJECT_SLUG)'; submit $nsisDir artifacts via SignPath CLI/API."
+

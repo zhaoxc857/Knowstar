@@ -1,11 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Bot, Quote, Send, Square, User } from "lucide-react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Bot, CheckCircle2, ExternalLink, NotebookPen, Quote, Send, Sparkles, Square, User } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { DocRenderer } from "@/components/DocRenderer";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/form";
-import type { ResolvedChunk, TutorMessage, Usage } from "@/lib/ipc";
+import { useErrorText } from "@/lib/errors";
+import { api, type ArtifactDetail, type ResolvedChunk, type TutorMessage, type Usage } from "@/lib/ipc";
 import { CitationList } from "./CitationList";
 import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
 import type { PendingTutorTurn } from "./useTutorStream";
@@ -17,6 +19,7 @@ export interface DisplayTutorTurn {
   contextSnippet?: string | null;
   reasoning?: string | null;
   citations: ResolvedChunk[];
+  autoSelectedSkillIds?: string[];
   error?: string | null;
   isStreaming?: boolean;
 }
@@ -38,6 +41,11 @@ export interface TutorChatPaneProps {
   emptyTitle?: string;
   emptyDesc?: string;
   quickPrompts?: QuickPromptItem[];
+  smartSkillMode?: boolean;
+  onSmartSkillModeChange?: (enabled: boolean) => void;
+  draftPrompt?: string;
+  onDraftPromptConsumed?: () => void;
+  onBeforeNavigateArtifact?: () => void;
   onSend: (text: string) => Promise<void>;
   onCancel: () => void | Promise<void>;
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
@@ -81,6 +89,10 @@ function mergeDisplayTurns(
         usePendingContent && activePending.citations.length > 0
           ? activePending.citations
           : msgCitations;
+      const autoSelectedSkillIds =
+        activePending.autoSelectedSkillIds && activePending.autoSelectedSkillIds.length > 0
+          ? activePending.autoSelectedSkillIds
+          : m.autoSelectedSkillIds;
       base.push({
         id: m.id,
         role: m.role,
@@ -88,6 +100,7 @@ function mergeDisplayTurns(
         contextSnippet: m.contextSnippet,
         reasoning: activePending.reasoning || null,
         citations,
+        autoSelectedSkillIds,
         error: activePending.error,
         isStreaming: !activePending.done,
       });
@@ -105,6 +118,7 @@ function mergeDisplayTurns(
       content: m.content,
       contextSnippet: m.contextSnippet,
       citations: msgCitations,
+      autoSelectedSkillIds: m.autoSelectedSkillIds,
     });
   }
 
@@ -130,6 +144,7 @@ function mergeDisplayTurns(
       content: activePending.assistantContent,
       reasoning: activePending.reasoning || null,
       citations: activePending.citations,
+      autoSelectedSkillIds: activePending.autoSelectedSkillIds,
       error: activePending.error,
       isStreaming: !activePending.done,
     });
@@ -140,9 +155,15 @@ function mergeDisplayTurns(
 
 const TutorTurnRow = memo(function TutorTurnRow({
   turn,
+  canSaveTurn,
+  isSavingTurn,
+  onSaveTurnNote,
   onNavigateCitation,
 }: {
   turn: DisplayTutorTurn;
+  canSaveTurn: boolean;
+  isSavingTurn: boolean;
+  onSaveTurnNote?: (messageId: string) => void;
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
 }) {
   const { t } = useTranslation();
@@ -151,6 +172,7 @@ const TutorTurnRow = memo(function TutorTurnRow({
     [turn.content, turn.role],
   );
   const citationMap = useMemo(() => toCitationMap(turn.citations), [turn.citations]);
+  const autoSkills = turn.autoSelectedSkillIds ?? [];
 
   return (
     <div className="flex gap-3" data-testid={`tutor-turn-${turn.role}`}>
@@ -166,6 +188,19 @@ const TutorTurnRow = memo(function TutorTurnRow({
           <div className="mb-1.5 flex items-start gap-1.5 rounded-md border border-border/70 bg-muted/50 px-2.5 py-1.5 text-xs text-muted-foreground">
             <Quote className="mt-0.5 size-3 shrink-0 text-primary" />
             <span className="line-clamp-2">{turn.contextSnippet}</span>
+          </div>
+        )}
+        {turn.role === "assistant" && autoSkills.length > 0 && (
+          <div
+            data-testid="auto-selected-skills-badge"
+            className="mb-1.5 inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary"
+          >
+            <Sparkles className="size-3 shrink-0" />
+            <span>
+              {t("tutor.autoSelectedSkills", {
+                skills: autoSkills.join(", "),
+              })}
+            </span>
           </div>
         )}
         {turn.reasoning && (
@@ -188,7 +223,25 @@ const TutorTurnRow = memo(function TutorTurnRow({
               onNavigateCitation={onNavigateCitation}
             />
             {!turn.isStreaming && (
-              <CitationList citations={turn.citations} onNavigate={onNavigateCitation} />
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <CitationList citations={turn.citations} onNavigate={onNavigateCitation} />
+                </div>
+                {canSaveTurn && onSaveTurnNote && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid={`tutor-save-turn-note-btn-${turn.id}`}
+                    disabled={isSavingTurn}
+                    onClick={() => onSaveTurnNote(turn.id)}
+                    className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    <NotebookPen className="size-3.5" />
+                    {t("tutor.saveToNote")}
+                  </Button>
+                )}
+              </div>
             )}
           </>
         )}
@@ -210,6 +263,11 @@ export function TutorChatPane({
   emptyTitle,
   emptyDesc,
   quickPrompts,
+  smartSkillMode,
+  onSmartSkillModeChange,
+  draftPrompt,
+  onDraftPromptConsumed,
+  onBeforeNavigateArtifact,
   onSend,
   onCancel,
   onNavigateCitation,
@@ -219,7 +277,11 @@ export function TutorChatPane({
   className,
 }: TutorChatPaneProps) {
   const { t } = useTranslation();
+  const errorText = useErrorText();
+  const qc = useQueryClient();
   const [input, setInput] = useState("");
+  const [savedNoteArtifact, setSavedNoteArtifact] = useState<ArtifactDetail | null>(null);
+  const [saveNoteError, setSaveNoteError] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
   const shouldAutoScrollRef = useRef(true);
@@ -228,6 +290,35 @@ export function TutorChatPane({
     () => mergeDisplayTurns(messages, pendingTurn, sessionId),
     [messages, pendingTurn, sessionId],
   );
+
+  useEffect(() => {
+    setSavedNoteArtifact(null);
+    setSaveNoteError(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (draftPrompt && draftPrompt.trim()) {
+      setInput(draftPrompt);
+      onDraftPromptConsumed?.();
+    }
+  }, [draftPrompt, onDraftPromptConsumed]);
+
+  const saveNoteMutation = useMutation({
+    mutationFn: (messageIds?: string[]) =>
+      api.tutorSaveToNote({
+        sessionId: sessionId!,
+        messageIds: messageIds ?? null,
+      }),
+    onMutate: () => {
+      setSaveNoteError(null);
+      setSavedNoteArtifact(null);
+    },
+    onSuccess: async (detail) => {
+      setSavedNoteArtifact(detail);
+      await qc.invalidateQueries({ queryKey: ["artifacts"] });
+    },
+    onError: (err) => setSaveNoteError(errorText(err)),
+  });
 
   useEffect(() => {
     if (turns.length === 0 || !shouldAutoScrollRef.current) return;
@@ -313,6 +404,15 @@ export function TutorChatPane({
               <TutorTurnRow
                 key={turn.id}
                 turn={turn}
+                canSaveTurn={
+                  Boolean(sessionId) &&
+                  turn.role === "assistant" &&
+                  !turn.isStreaming &&
+                  !turn.error &&
+                  !turn.id.startsWith("pending-")
+                }
+                isSavingTurn={saveNoteMutation.isPending}
+                onSaveTurnNote={(msgId) => saveNoteMutation.mutate([msgId])}
                 onNavigateCitation={onNavigateCitation}
               />
             ))}
@@ -337,7 +437,74 @@ export function TutorChatPane({
             </Link>
           </div>
         )}
-        {composerExtra && <div className="mb-2">{composerExtra}</div>}
+        {saveNoteError && (
+          <div
+            role="alert"
+            data-testid="tutor-save-note-error"
+            className="mb-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            {saveNoteError}
+          </div>
+        )}
+        {savedNoteArtifact && (
+          <div
+            role="status"
+            data-testid="tutor-saved-note-banner"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <CheckCircle2 className="size-3.5 shrink-0" />
+              <span className="truncate font-medium">
+                {t("tutor.saveToNoteSuccess")}: {savedNoteArtifact.summary.title}
+              </span>
+            </div>
+            <Link
+              to={`/artifacts/${savedNoteArtifact.summary.id}`}
+              data-testid="tutor-open-saved-note-btn"
+              onClick={onBeforeNavigateArtifact}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <ExternalLink className="size-3.5" />
+              {t("tutor.openNote")}
+            </Link>
+          </div>
+        )}
+        {(composerExtra || onSmartSkillModeChange || (sessionId && turns.length > 0)) && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">{composerExtra}</div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onSmartSkillModeChange && (
+                <label
+                  title={t("tutor.smartSkillHint")}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+                >
+                  <input
+                    type="checkbox"
+                    data-testid="smart-skill-toggle"
+                    checked={Boolean(smartSkillMode)}
+                    onChange={(e) => onSmartSkillModeChange(e.target.checked)}
+                    className="size-3.5 rounded border-input accent-primary"
+                  />
+                  <Sparkles className="size-3 text-primary" />
+                  <span>{t("tutor.smartSkillMode")}</span>
+                </label>
+              )}
+              {sessionId && turns.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="tutor-save-to-note-btn"
+                  disabled={isStreaming || saveNoteMutation.isPending}
+                  onClick={() => saveNoteMutation.mutate(undefined)}
+                >
+                  <NotebookPen className="size-3.5" />
+                  {saveNoteMutation.isPending ? t("tutor.savingNote") : t("tutor.saveToNote")}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
         <div className="flex items-end gap-2">
           <Textarea
             rows={2}

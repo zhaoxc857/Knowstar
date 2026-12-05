@@ -31,6 +31,7 @@ export interface AppSettings {
   /** Optional custom path overrides for export binaries (`null`/undefined = auto-detect) */
   pandocPath?: string | null;
   typstPath?: string | null;
+  onboardingCompleted?: boolean;
 }
 
 export interface ModelCaps {
@@ -457,7 +458,50 @@ export const api = {
     invoke<void>("tutor_session_delete", { sessionId }),
   tutorSend: (input: TutorSendInput) => invoke<TutorSendResult>("tutor_send", { input }),
   tutorCancel: (streamId: string) => invoke<void>("tutor_cancel", { streamId }),
+
+  // M4-B: Interactive Templates, Sandbox Repair, Tutor Notes & Quick Flashcards
+  interactiveTemplateList: () =>
+    invoke<InteractiveTemplateView[]>("interactive_template_list"),
+  interactiveTemplateGet: (idOrSlug: string) =>
+    invoke<InteractiveTemplateDetail>("interactive_template_get", { idOrSlug }),
+  interactiveTemplateSave: (input: SaveInteractiveTemplateInput) =>
+    invoke<InteractiveTemplateDetail>("interactive_template_save", { input }),
+  interactiveTemplateDelete: (id: string) =>
+    invoke<void>("interactive_template_delete", { id }),
+  interactiveArtifactCreate: (input: CreateInteractiveArtifactInput) =>
+    invoke<ArtifactDetail>("interactive_artifact_create", { input }),
+  interactiveArtifactRepair: (artifactId: string, errorReport: SandboxRuntimeError) =>
+    invoke<InteractiveRepairResult>("interactive_artifact_repair", { artifactId, errorReport }),
+  tutorSaveToNote: (input: TutorSaveToNoteInput) =>
+    invoke<ArtifactDetail>("tutor_save_to_note", { input }),
+  flashcardCreate: (input: CreateFlashcardInput) =>
+    invoke<FlashcardView>("flashcard_create", { input }),
+
+  // M5-B: .ksskill Packaging
+  skillExportKsskill: (slug: string, outputPath: string) =>
+    invoke<SkillPackageExportResult>("skill_export_ksskill", { slug, outputPath }),
+  skillImportKsskill: (archivePath: string) =>
+    invoke<SkillPackageImportResult>("skill_import_ksskill", { archivePath }),
+
+  // M6-B: Diagnostics & Updater
+  diagnosticsExportBundle: (outputPath: string) =>
+    invoke<DiagnosticsExportResult>("diagnostics_export_bundle", { outputPath }),
+  appCheckUpdate: () => invoke<UpdateCheckResult>("app_check_update"),
 };
+
+export function getSandboxArtifactUrl(artifactId: string): string {
+  const encodedId = encodeURIComponent(artifactId);
+  const isWindows =
+    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const isHttpTauriLocalhost =
+    typeof window !== "undefined" &&
+    window.location?.protocol === "http:" &&
+    window.location?.hostname === "tauri.localhost";
+  if (isWindows || isHttpTauriLocalhost) {
+    return `http://ks-sandbox.localhost/artifact/${encodedId}`;
+  }
+  return `ks-sandbox://localhost/artifact/${encodedId}`;
+}
 
 export async function listenLlmEvents(handlers: {
   onDelta?: (payload: LlmDeltaPayload) => void;
@@ -878,7 +922,7 @@ export type TaskEvent =
   | { type: "failed"; task: TaskView; code: string; message: string }
   | { type: "cancelled"; task: TaskView };
 
-export type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf";
+export type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf" | "html";
 
 export interface ExportArtifactRequest {
   format: ExportFormat;
@@ -1274,6 +1318,7 @@ export interface TutorMessage {
   tokenIn: number;
   tokenOut: number;
   createdAt: string;
+  autoSelectedSkillIds?: string[];
 }
 
 export interface CreateTutorSessionInput {
@@ -1307,6 +1352,7 @@ export interface TutorSendInput {
   artifactId?: string | null;
   topK?: number | null;
   addonSkillIds?: string[] | null;
+  smartSkillMode?: boolean | null;
 }
 
 export interface TutorSendResult {
@@ -1331,6 +1377,7 @@ export interface LlmDonePayload {
   citations: ResolvedChunk[];
   usage: Usage | null;
   cancelled: boolean;
+  autoSelectedSkillIds?: string[];
 }
 
 export interface LlmErrorPayload {
@@ -1339,4 +1386,107 @@ export interface LlmErrorPayload {
   messageId: string;
   code: string;
   message: string;
+}
+
+// M4-B: Interactive HTML Templates, Sandbox Repair, Tutor Notes & Quick Flashcards
+
+export interface InteractiveTemplateView {
+  id: string;
+  slug: string;
+  name: Record<string, string>;
+  description: Record<string, string>;
+  category: string;
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface InteractiveTemplateDetail extends InteractiveTemplateView {
+  htmlTemplate: string;
+  jsonSchema: string;
+}
+
+export interface SaveInteractiveTemplateInput {
+  id?: string | null;
+  slug?: string | null;
+  name: Record<string, string>;
+  description?: Record<string, string> | null;
+  category: string;
+  htmlTemplate: string;
+  jsonSchema?: string | null;
+}
+
+export interface CreateInteractiveArtifactInput {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  templateSlug?: string | null;
+  title: string;
+  ksDataJson?: string | null;
+  rawHtml?: string | null;
+  prompt?: string | null;
+  outLang?: string | null;
+}
+
+export interface SandboxRuntimeError {
+  artifactId: string;
+  message: string;
+  line?: number | null;
+  col?: number | null;
+  stack?: string | null;
+}
+
+export interface InteractiveRepairResult {
+  artifact: ArtifactDetail;
+  repairRound: number;
+  maxRounds: number;
+  repairedSummary: string;
+}
+
+export interface TutorSaveToNoteInput {
+  sessionId: string;
+  messageIds?: string[] | null;
+  title?: string | null;
+}
+
+export interface CreateFlashcardInput {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  kpId?: string | null;
+  front: string;
+  back: string;
+  tags?: string[] | null;
+}
+
+// M5-B: .ksskill Package DTOs
+
+export interface SkillPackageExportResult {
+  outputPath: string;
+  slug: string;
+  bytesWritten: number;
+  fileCount: number;
+}
+
+export interface SkillPackageImportResult {
+  skill: SkillDetail;
+  warnings: string[];
+  skippedScripts: string[];
+}
+
+// M6-B: Diagnostics & Updater DTOs
+
+export interface DiagnosticsExportResult {
+  outputPath: string;
+  bytesWritten: number;
+  logFileCount: number;
+  crashLogCount: number;
+}
+
+export interface UpdateCheckResult {
+  status: "unconfigured" | "up_to_date" | "available" | "error" | string;
+  currentVersion: string;
+  latestVersion: string | null;
+  notes: string | null;
+  message: string | null;
 }

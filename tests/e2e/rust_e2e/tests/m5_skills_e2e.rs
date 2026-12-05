@@ -110,6 +110,7 @@ fn configure_mock_main(state: &Arc<AppState>, base_url: &str) {
             roles,
             pandoc_path: None,
             typst_path: None,
+            onboarding_completed: false,
         },
     )
     .unwrap();
@@ -943,4 +944,452 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
     assert_eq!(tutor_body["messages"][0]["role"].as_str(), Some("system"));
     assert!(tutor_sys.contains("### Optional Add-on Skill Guidelines"));
     assert!(tutor_sys.contains("#### Add-on Skill: community.brainstorming"));
+}
+
+#[test]
+fn t1_m5b_01_ksskill_export_import_roundtrip_and_script_skip() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let (dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    // 1. Save custom skill -> export .ksskill -> delete -> import .ksskill roundtrip
+    let mut name = HashMap::new();
+    name.insert("zh-CN".to_string(), "打包测试技能".to_string());
+    name.insert("en-US".to_string(), "Pack Test Skill".to_string());
+    let mut desc = HashMap::new();
+    desc.insert("zh-CN".to_string(), "测试打包".to_string());
+    desc.insert("en-US".to_string(), "Test packaging".to_string());
+    let mut prompts = HashMap::new();
+    prompts.insert(
+        "prompts/main.zh-CN.md.j2".to_string(),
+        "<!-- SYSTEM -->\n助手\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+    );
+    prompts.insert(
+        "prompts/main.en-US.md.j2".to_string(),
+        "<!-- SYSTEM -->\nHelper\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+    );
+
+    let saved = skill_save_custom(
+        &conn,
+        SaveCustomSkillInput {
+            slug: None,
+            id: Some("custom.pack-roundtrip".to_string()),
+            version: Some("1.0.0".to_string()),
+            stage: Some("learn".to_string()),
+            scope: Some(vec!["course".to_string()]),
+            name: Some(name),
+            description: Some(desc),
+            detail_enabled: Some(false),
+            output_type: Some("document".to_string()),
+            definition_yaml: None,
+            prompt_templates: prompts,
+            enabled: Some(true),
+            skill_md: None,
+        },
+    )
+    .unwrap();
+
+    let pkg_path = dir.path().join("roundtrip.ksskill");
+    let exp = knowstar_lib::skills::export_ksskill_from_conn(&conn, &saved.id, &pkg_path).unwrap();
+    assert!(exp.bytes_written > 0 && exp.file_count >= 2);
+    skill_delete_custom(&conn, &saved.id).unwrap();
+
+    let imp = knowstar_lib::skills::import_ksskill_to_conn(&conn, &pkg_path).unwrap();
+    assert_eq!(imp.skill.id, "custom.pack-roundtrip");
+    assert!(imp.skipped_scripts.is_empty());
+
+    // 2. Archive containing executable script skips it and returns "附带脚本已默认禁用"
+    let script_pkg = dir.path().join("with_script.ksskill");
+    {
+        let f = std::fs::File::create(&script_pkg).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("manifest.json", opts).unwrap();
+        zw.write_all(
+            br#"{"formatVersion":1,"slug":"custom.scripted","version":"1.0.0","name":{"en-US":"Scripted"},"description":{"en-US":"Desc"},"stage":"learn","scope":["course"],"outputType":"document"}"#,
+        )
+        .unwrap();
+        zw.start_file("SKILL.md", opts).unwrap();
+        zw.write_all(b"---\nid: custom.scripted\nname: Scripted\n---\n\nPrompt body").unwrap();
+        zw.start_file("scripts/run.py", opts).unwrap();
+        zw.write_all(b"print('unsafe')").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let imp_script = knowstar_lib::skills::import_ksskill_to_conn(&conn, &script_pkg).unwrap();
+    assert_eq!(imp_script.skipped_scripts, vec!["scripts/run.py".to_string()]);
+    assert!(
+        imp_script
+            .warnings
+            .iter()
+            .any(|w| w.contains("附带脚本已默认禁用")),
+        "Expected disabled-scripts warning, got {:?}",
+        imp_script.warnings
+    );
+}
+
+#[test]
+fn t2_m5b_01_ksskill_zip_slip_size_and_entry_limits() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let (dir, state) = setup_m5_state();
+    let conn = state.db.lock().unwrap();
+
+    // 1. Zip-slip entry rejected
+    let slip_pkg = dir.path().join("slip.ksskill");
+    {
+        let f = std::fs::File::create(&slip_pkg).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("../escape.txt", opts).unwrap();
+        zw.write_all(b"escape").unwrap();
+        zw.finish().unwrap();
+    }
+    let slip_err = knowstar_lib::skills::import_ksskill_to_conn(&conn, &slip_pkg).unwrap_err();
+    assert_eq!(slip_err.code, "package_invalid");
+
+    // 2. >64 entries rejected
+    let many_pkg = dir.path().join("many.ksskill");
+    {
+        let f = std::fs::File::create(&many_pkg).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for i in 0..66 {
+            zw.start_file(format!("files/f{i}.txt"), opts).unwrap();
+            zw.write_all(b"x").unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let many_err = knowstar_lib::skills::import_ksskill_to_conn(&conn, &many_pkg).unwrap_err();
+    assert_eq!(many_err.code, "package_invalid");
+
+    // 3. >10 MB uncompressed zip-bomb rejected even when compressed archive is small
+    let bomb_pkg = dir.path().join("bomb.ksskill");
+    {
+        let f = std::fs::File::create(&bomb_pkg).unwrap();
+        let mut zw = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        zw.start_file("manifest.json", opts).unwrap();
+        zw.write_all(
+            br#"{"formatVersion":1,"slug":"custom.bomb","version":"1.0.0","name":{"en-US":"Bomb"},"description":{"en-US":"Bomb"},"stage":"learn","scope":["course"],"outputType":"document"}"#,
+        )
+        .unwrap();
+        zw.start_file("SKILL.md", opts).unwrap();
+        zw.write_all(b"---\nid: custom.bomb\nname: Bomb\n---\n\nBody").unwrap();
+        zw.start_file("prompts/huge.md.j2", opts).unwrap();
+        zw.write_all(&vec![b'A'; 11 * 1024 * 1024]).unwrap();
+        zw.finish().unwrap();
+    }
+    assert!(std::fs::metadata(&bomb_pkg).unwrap().len() < 1024 * 1024);
+    let bomb_err = knowstar_lib::skills::import_ksskill_to_conn(&conn, &bomb_pkg).unwrap_err();
+    assert_eq!(bomb_err.code, "package_invalid");
+}
+
+#[tokio::test]
+async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
+    assert_eq!(knowstar_lib::tutor::compute_auto_cap(0), 2);
+    assert_eq!(knowstar_lib::tutor::compute_auto_cap(3), 1);
+    assert_eq!(knowstar_lib::tutor::compute_auto_cap(4), 0);
+
+    let (_dir, state) = setup_m5_state();
+    {
+        let conn = state.db.lock().unwrap();
+        seed_community_skills(&conn).unwrap();
+        skill_toggle(&conn, "community.brainstorming", true).unwrap();
+    }
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+
+    // 1st POST: non-streaming smart skill router returning JSON
+    let router_resp = openai_chat_json(r#"{"selectedSlugs":["community.brainstorming"]}"#);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(router_resp))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // 2nd POST: streaming tutor response
+    let sse_body = concat!(
+        "data: {\"id\":\"cmpl-smart\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Feynman explanation ready.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"cmpl-smart\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&server)
+        .await;
+
+    let sess = {
+        let conn = state.db.lock().unwrap();
+        tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                title: Some("Smart Skill E2E".to_string()),
+                scope_type: Some("global".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<TutorStreamEvent>::new()));
+    let ev_clone = Arc::clone(&events);
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let done_clone = Arc::clone(&done_notify);
+
+    tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: sess.id.clone(),
+            content: "Explain entropy intuitively".to_string(),
+            out_lang: Some("en-US".to_string()),
+            smart_skill_mode: Some(true),
+            ..Default::default()
+        },
+        Arc::new(move |ev| {
+            let is_done = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
+            ev_clone.lock().unwrap().push(ev);
+            if is_done {
+                done_clone.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), done_notify.notified())
+        .await
+        .unwrap();
+
+    let evs = events.lock().unwrap().clone();
+    let done_payload = evs
+        .iter()
+        .find_map(|e| match e {
+            TutorStreamEvent::Done(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("Expected Done event");
+    assert_eq!(
+        done_payload.auto_selected_skill_ids,
+        vec!["community.brainstorming".to_string()]
+    );
+
+    let conn = state.db.lock().unwrap();
+    let detail = tutor_session_get(&conn, &sess.id).unwrap();
+    let last_msg = detail.messages.last().unwrap();
+    assert_eq!(
+        last_msg.auto_selected_skill_ids,
+        vec!["community.brainstorming".to_string()]
+    );
+    drop(conn);
+
+    // 2. Manual addon_skill_ids + smart_skill_mode: true caps auto-selection to (4 - manual)
+    {
+        let conn = state.db.lock().unwrap();
+        for slug in [
+            "community.humanizer",
+            "community.i-have-adhd",
+            "community.discernment-nudge",
+            "community.obsidian-markdown",
+        ] {
+            skill_toggle(&conn, slug, true).unwrap();
+        }
+    }
+
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(
+            r#"{"selectedSlugs":["community.brainstorming","community.discernment-nudge"]}"#,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&server)
+        .await;
+
+    let cap_events = Arc::new(std::sync::Mutex::new(Vec::<TutorStreamEvent>::new()));
+    let cap_ev_clone = Arc::clone(&cap_events);
+    let cap_done = Arc::new(tokio::sync::Notify::new());
+    let cap_done_clone = Arc::clone(&cap_done);
+
+    tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: sess.id.clone(),
+            content: "Help brainstorm with 3 manual addons".to_string(),
+            out_lang: Some("en-US".to_string()),
+            addon_skill_ids: Some(vec![
+                "community.humanizer".to_string(),
+                "community.i-have-adhd".to_string(),
+                "community.obsidian-markdown".to_string(),
+            ]),
+            smart_skill_mode: Some(true),
+            ..Default::default()
+        },
+        Arc::new(move |ev| {
+            let is_done = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
+            cap_ev_clone.lock().unwrap().push(ev);
+            if is_done {
+                cap_done_clone.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), cap_done.notified())
+        .await
+        .unwrap();
+
+    let cap_done_payload = cap_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            TutorStreamEvent::Done(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("Expected Done event for capped smart selection");
+    assert_eq!(
+        cap_done_payload.auto_selected_skill_ids,
+        vec!["community.brainstorming".to_string()]
+    );
+
+    // 3. Invalid router JSON falls back to keyword selection
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json("not valid json")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&server)
+        .await;
+
+    let fb_events = Arc::new(std::sync::Mutex::new(Vec::<TutorStreamEvent>::new()));
+    let fb_ev_clone = Arc::clone(&fb_events);
+    let fb_done = Arc::new(tokio::sync::Notify::new());
+    let fb_done_clone = Arc::clone(&fb_done);
+
+    tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: sess.id.clone(),
+            content: "Use brainstorming and socratic scoping".to_string(),
+            out_lang: Some("en-US".to_string()),
+            smart_skill_mode: Some(true),
+            ..Default::default()
+        },
+        Arc::new(move |ev| {
+            let is_done = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
+            fb_ev_clone.lock().unwrap().push(ev);
+            if is_done {
+                fb_done_clone.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), fb_done.notified())
+        .await
+        .unwrap();
+
+    let fb_done_payload = fb_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            TutorStreamEvent::Done(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("Expected Done event for fallback smart selection");
+    assert!(!fb_done_payload.cancelled);
+    assert!(
+        fb_done_payload
+            .auto_selected_skill_ids
+            .contains(&"community.brainstorming".to_string()),
+        "Expected keyword fallback to pick community.brainstorming, got {:?}",
+        fb_done_payload.auto_selected_skill_ids
+    );
+
+    // 4. Cancellation during slow smart-skill router emits cancelled Done cleanly
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(3))
+                .set_body_json(openai_chat_json(r#"{"selectedSlugs":[]}"#)),
+        )
+        .mount(&server)
+        .await;
+
+    let cancel_events = Arc::new(std::sync::Mutex::new(Vec::<TutorStreamEvent>::new()));
+    let cancel_ev_clone = Arc::clone(&cancel_events);
+    let cancel_done = Arc::new(tokio::sync::Notify::new());
+    let cancel_done_clone = Arc::clone(&cancel_done);
+
+    let cancel_ack = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: sess.id.clone(),
+            content: "Cancel while smart router is running".to_string(),
+            out_lang: Some("en-US".to_string()),
+            smart_skill_mode: Some(true),
+            ..Default::default()
+        },
+        Arc::new(move |ev| {
+            let is_done = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
+            cancel_ev_clone.lock().unwrap().push(ev);
+            if is_done {
+                cancel_done_clone.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    knowstar_lib::tutor::tutor_cancel(&state, &cancel_ack.stream_id).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), cancel_done.notified())
+        .await
+        .unwrap();
+
+    let cancel_done_payload = cancel_events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            TutorStreamEvent::Done(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("Expected cancelled Done event");
+    assert!(cancel_done_payload.cancelled);
+    assert!(cancel_done_payload.auto_selected_skill_ids.is_empty());
 }

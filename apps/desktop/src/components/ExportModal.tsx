@@ -51,6 +51,7 @@ export interface ExportDialogProps {
   submitLabel?: string;
   disabledSubmit?: boolean;
   sessionKey?: string;
+  availableFormats?: readonly ExportFormat[];
   testIds?: ExportDialogTestIds;
   onExport: (params: {
     format: ExportFormat;
@@ -63,6 +64,7 @@ export interface ExportModalProps {
   isOpen: boolean;
   onClose: () => void;
   artifacts: ArtifactSummary[];
+  availableFormats?: readonly ExportFormat[];
 }
 
 const FORMAT_OPTIONS: readonly ExportFormat[] = [
@@ -70,6 +72,7 @@ const FORMAT_OPTIONS: readonly ExportFormat[] = [
   "markdown_zip",
   "docx",
   "pdf",
+  "html",
 ] as const;
 
 const FORMAT_EXTENSIONS: Record<ExportFormat, string> = {
@@ -77,6 +80,7 @@ const FORMAT_EXTENSIONS: Record<ExportFormat, string> = {
   markdown_zip: "zip",
   docx: "docx",
   pdf: "pdf",
+  html: "html",
 };
 
 function sanitizeFilename(raw: string): string {
@@ -94,8 +98,8 @@ function sanitizeFilename(raw: string): string {
 
 function replaceKnownExtension(path: string, nextExt: string): string {
   if (!path.trim()) return path;
-  if (/\.(md|zip|docx|pdf)$/i.test(path.trim())) {
-    return path.trim().replace(/\.(md|zip|docx|pdf)$/i, `.${nextExt}`);
+  if (/\.(md|zip|docx|pdf|html)$/i.test(path.trim())) {
+    return path.trim().replace(/\.(md|zip|docx|pdf|html)$/i, `.${nextExt}`);
   }
   return path;
 }
@@ -116,7 +120,12 @@ export function ExportDialog({
   return <ExportDialogInner key={sessionKey ?? "default"} onClose={onClose} {...rest} />;
 }
 
-export function ExportModal({ isOpen, onClose, artifacts }: ExportModalProps) {
+export function ExportModal({
+  isOpen,
+  onClose,
+  artifacts,
+  availableFormats,
+}: ExportModalProps) {
   const { t } = useTranslation();
   const baseName =
     artifacts.length === 1
@@ -131,11 +140,12 @@ export function ExportModal({ isOpen, onClose, artifacts }: ExportModalProps) {
     <ExportDialog
       isOpen={isOpen}
       onClose={onClose}
-      sessionKey={artifacts.map((a) => a.id).join(",")}
+      sessionKey={`${artifacts.map((a) => a.id).join(",")}:${(availableFormats ?? FORMAT_OPTIONS).join(",")}`}
       title={t("export.title")}
       subtitle={subtitle}
       defaultFileNameBase={baseName}
       disabledSubmit={artifacts.length === 0}
+      availableFormats={availableFormats}
       onExport={({ format, outputPath, includeCitations }) =>
         api.exportArtifact({
           format,
@@ -155,6 +165,7 @@ function ExportDialogInner({
   defaultFileNameBase,
   submitLabel,
   disabledSubmit = false,
+  availableFormats,
   testIds,
   onExport,
 }: Omit<ExportDialogProps, "isOpen" | "sessionKey">) {
@@ -164,7 +175,11 @@ function ExportDialogInner({
   const pathInputId = useId();
   const citationsInputId = useId();
 
-  const [format, setFormat] = useState<ExportFormat>("markdown");
+  const formatOptions =
+    availableFormats && availableFormats.length > 0 ? availableFormats : FORMAT_OPTIONS;
+  const [format, setFormat] = useState<ExportFormat>(() =>
+    formatOptions.includes("markdown") ? "markdown" : formatOptions[0],
+  );
   const [includeCitations, setIncludeCitations] = useState(true);
   const [outputPath, setOutputPath] = useState("");
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
@@ -232,6 +247,8 @@ function ExportDialogInner({
         return { name: t("export.filters.docx"), extensions: ["docx"] };
       case "pdf":
         return { name: t("export.filters.pdf"), extensions: ["pdf"] };
+      case "html":
+        return { name: t("export.filters.html"), extensions: ["html"] };
     }
   };
 
@@ -347,7 +364,7 @@ function ExportDialogInner({
           <div className="space-y-2">
             <Label>{t("export.formatLabel")}</Label>
             <div className="grid gap-2 sm:grid-cols-2" role="radiogroup">
-              {FORMAT_OPTIONS.map((fmt) => {
+              {formatOptions.map((fmt) => {
                 const selected = format === fmt;
                 const badgeExt = `.${FORMAT_EXTENSIONS[fmt]}`;
                 return (

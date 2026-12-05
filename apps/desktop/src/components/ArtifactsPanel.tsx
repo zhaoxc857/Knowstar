@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, ExternalLink, FileCode2, Trash2 } from "lucide-react";
+import { Download, ExternalLink, FileCode2, Sparkles, Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { ExportModal } from "@/components/ExportModal";
+import { InteractiveStudioModal } from "@/components/InteractiveStudioModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
@@ -29,6 +30,7 @@ export function ArtifactsPanel({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [exportTargets, setExportTargets] = useState<ArtifactSummary[] | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ArtifactSummary | null>(null);
+  const [studioOpen, setStudioOpen] = useState(false);
 
   const effectiveCourseId = planId || materialId ? null : (courseId ?? null);
 
@@ -75,6 +77,12 @@ export function ArtifactsPanel({
   const validSelectedIds = selectedIds.filter((id) =>
     artifacts.some((a) => a.id === id),
   );
+  const selectedArtifacts = artifacts.filter((a) =>
+    validSelectedIds.includes(a.id),
+  );
+  const hasMultiInteractive =
+    selectedArtifacts.length > 1 &&
+    selectedArtifacts.some((a) => a.outputType === "interactive_html");
   const allSelected =
     artifacts.length > 0 && validSelectedIds.length === artifacts.length;
   const dateFmt = new Intl.DateTimeFormat(i18n.language, {
@@ -98,6 +106,19 @@ export function ArtifactsPanel({
 
   return (
     <div className="space-y-4" data-testid="artifacts-panel">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          data-testid="artifacts-create-interactive-btn"
+          onClick={() => setStudioOpen(true)}
+        >
+          <Sparkles className="size-3.5 text-primary" />
+          {t("interactive.studio")}
+        </Button>
+      </div>
+
       {actionError && (
         <div
           role="alert"
@@ -125,21 +146,32 @@ export function ArtifactsPanel({
             >
               {allSelected ? t("export.deselectAll") : t("export.selectAll")}
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="artifacts-export-selected-btn"
-              disabled={validSelectedIds.length === 0}
-              onClick={() =>
-                setExportTargets(
-                  artifacts.filter((a) => validSelectedIds.includes(a.id)),
-                )
-              }
-            >
-              <Download className="size-3.5" />
-              {t("export.exportSelected", { count: validSelectedIds.length })}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {hasMultiInteractive && (
+                <span
+                  data-testid="artifacts-multi-interactive-hint"
+                  className="text-xs text-amber-600 dark:text-amber-400"
+                >
+                  {t("artifacts.interactiveBatchHint", {
+                    defaultValue: "Interactive HTML artifacts can only be exported individually.",
+                  })}
+                </span>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="artifacts-export-selected-btn"
+                disabled={validSelectedIds.length === 0 || hasMultiInteractive}
+                onClick={() => {
+                  if (hasMultiInteractive) return;
+                  setExportTargets(selectedArtifacts);
+                }}
+              >
+                <Download className="size-3.5" />
+                {t("export.exportSelected", { count: validSelectedIds.length })}
+              </Button>
+            </div>
           </div>
 
           {artifacts.map((art: ArtifactSummary) => {
@@ -164,6 +196,14 @@ export function ArtifactsPanel({
                       </CardTitle>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <Badge className="bg-muted">{art.skillId}</Badge>
+                        {art.outputType === "interactive_html" && (
+                          <Badge
+                            data-testid={`artifact-interactive-badge-${art.id}`}
+                            className="border-primary/40 bg-primary/10 text-primary"
+                          >
+                            {t("interactive.badge")}
+                          </Badge>
+                        )}
                         {art.detailTier && (
                           <Badge className="border-primary/40 bg-primary/10 text-primary">
                             {t(`generate.detailTiers.${art.detailTier}`, {
@@ -219,6 +259,21 @@ export function ArtifactsPanel({
         isOpen={Boolean(exportTargets && exportTargets.length > 0)}
         onClose={() => setExportTargets(null)}
         artifacts={exportTargets ?? []}
+        availableFormats={
+          exportTargets &&
+          exportTargets.length === 1 &&
+          exportTargets[0].outputType === "interactive_html"
+            ? ["html"]
+            : undefined
+        }
+      />
+
+      <InteractiveStudioModal
+        isOpen={studioOpen}
+        onClose={() => setStudioOpen(false)}
+        courseId={effectiveCourseId ?? undefined}
+        materialId={materialId}
+        planId={planId}
       />
 
       <ConfirmModal

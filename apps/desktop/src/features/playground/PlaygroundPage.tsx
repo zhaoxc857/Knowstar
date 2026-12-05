@@ -22,6 +22,7 @@ import {
   type TutorSession,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
 const PLAYGROUND_SCOPES: readonly ("global" | "course" | "plan" | "material")[] = [
@@ -30,6 +31,31 @@ const PLAYGROUND_SCOPES: readonly ("global" | "course" | "plan" | "material")[] 
   "plan",
   "material",
 ] as const;
+
+const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
+const SMART_SKILL_EVENT = "knowstar:smart-skill-mode";
+
+function loadSmartSkillMode(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      window.localStorage?.getItem(SMART_SKILL_STORAGE_KEY) === "true"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function persistSmartSkillMode(enabled: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(SMART_SKILL_STORAGE_KEY, enabled ? "true" : "false");
+      window.dispatchEvent(new CustomEvent(SMART_SKILL_EVENT, { detail: enabled }));
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 export function PlaygroundPage() {
   const { t } = useTranslation();
@@ -49,6 +75,37 @@ export function PlaygroundPage() {
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
+  const [smartSkillMode, setSmartSkillMode] = useState<boolean>(loadSmartSkillMode);
+  const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
+
+  useEffect(() => {
+    setSmartSkillMode(loadSmartSkillMode());
+  }, [tutorDrawerOpen]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFromStorage = () => {
+      setSmartSkillMode(loadSmartSkillMode());
+    };
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === SMART_SKILL_STORAGE_KEY) {
+        syncFromStorage();
+      }
+    };
+    window.addEventListener("storage", handleStorage);
+    window.addEventListener("focus", syncFromStorage);
+    window.addEventListener(SMART_SKILL_EVENT, syncFromStorage);
+    return () => {
+      window.removeEventListener("storage", handleStorage);
+      window.removeEventListener("focus", syncFromStorage);
+      window.removeEventListener(SMART_SKILL_EVENT, syncFromStorage);
+    };
+  }, []);
+
+  const handleSmartSkillModeChange = (enabled: boolean) => {
+    setSmartSkillMode(enabled);
+    persistSmartSkillMode(enabled);
+  };
 
   const stream = useTutorStream();
   const modelRef = settings?.roles[role];
@@ -222,6 +279,7 @@ export function PlaygroundPage() {
       role,
       providerId: modelRef.providerId,
       modelId: modelRef.model,
+      smartSkillMode,
       ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
     });
   }
@@ -382,6 +440,8 @@ export function PlaygroundPage() {
             hasModel={Boolean(modelRef)}
             modelLabel={modelRef?.model ?? null}
             placeholder={t("playground.placeholder")}
+            smartSkillMode={smartSkillMode}
+            onSmartSkillModeChange={handleSmartSkillModeChange}
             onSend={handleSend}
             onCancel={stream.cancelStream}
             onNavigateCitation={handleNavigateCitation}

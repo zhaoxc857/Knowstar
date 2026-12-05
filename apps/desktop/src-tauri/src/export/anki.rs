@@ -967,6 +967,7 @@ mod tests {
                 roles: HashMap::new(),
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -1160,6 +1161,7 @@ mod tests {
                 roles: HashMap::new(),
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();

@@ -1,0 +1,915 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppError, AppResult};
+use crate::llm::{ChatMessage, ChatProvider, ChatRole, TextCompletionRequest};
+use crate::providers;
+use crate::settings::ModelRole;
+use crate::skills::{
+    MAX_ADDON_SKILLS, normalize_addon_skill_ids, resolve_addon_skill_guidance,
+};
+use crate::state::AppState;
+
+pub const MAX_AUTO_SKILLS: usize = 2;
+const ROUTER_TIMEOUT: Duration = Duration::from_secs(8);
+const ROUTER_MAX_TOKENS: u32 = 160;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartSkillCandidate {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+struct CatalogEntry {
+    candidate: SmartSkillCandidate,
+    search_corpus: String,
+}
+
+pub struct SmartSkillSelectRequest<'a> {
+    pub state: &'a Arc<AppState>,
+    pub manual_skill_ids: &'a [String],
+    pub user_query: &'a str,
+    pub context_snippet: Option<&'a str>,
+    pub out_lang: &'a str,
+    pub provider_id: &'a str,
+    pub provider: Arc<dyn ChatProvider>,
+    pub model: &'a str,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RouterResponse {
+    #[serde(default, alias = "selected_slugs", alias = "skills", alias = "selected")]
+    selected_slugs: Option<Vec<String>>,
+}
+
+pub fn compute_auto_cap(manual_count: usize) -> usize {
+    MAX_ADDON_SKILLS
+        .saturating_sub(manual_count)
+        .min(MAX_AUTO_SKILLS)
+}
+
+fn pick_localized_text(json_str: &str, out_lang: &str) -> String {
+    let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json_str) else {
+        return String::new();
+    };
+    map.get(out_lang)
+        .or_else(|| map.get("en-US"))
+        .or_else(|| map.get("zh-CN"))
+        .or_else(|| map.values().next())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn collect_all_localized_values(json_str: &str) -> String {
+    let Ok(map) = serde_json::from_str::<HashMap<String, String>>(json_str) else {
+        return String::new();
+    };
+    let mut vals: Vec<&str> = map.values().map(String::as_str).collect();
+    vals.sort_unstable();
+    vals.join(" ")
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let head: String = input.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+fn load_catalog_entries(
+    conn: &Connection,
+    manual_ids: &[String],
+    out_lang: &str,
+) -> AppResult<Vec<CatalogEntry>> {
+    let manual_set: HashSet<&str> = manual_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Progressive disclosure: fetch ONLY metadata (id, slug, name_json, description_json).
+    // Never load definition_yaml, prompt_templates_json, or skill_md during routing.
+    let mut stmt = conn.prepare(
+        "SELECT id, slug, name_json, description_json
+         FROM skill
+         WHERE deleted_at IS NULL
+           AND enabled = 1
+           AND source IN ('community', 'custom', 'skill_md')
+           AND stage IN ('tutor', 'any')
+         ORDER BY CASE source WHEN 'community' THEN 0 ELSE 1 END ASC, slug ASC",
+    )?;
+
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+
+    let mut entries = Vec::new();
+    for row in rows {
+        let (row_id, slug, name_json, description_json) = row?;
+        if manual_set.contains(slug.trim()) || manual_set.contains(row_id.trim()) {
+            continue;
+        }
+        let name = pick_localized_text(&name_json, out_lang);
+        let description = pick_localized_text(&description_json, out_lang);
+        let all_names = collect_all_localized_values(&name_json);
+        let all_descs = collect_all_localized_values(&description_json);
+        let search_corpus = format!("{slug} {all_names} {all_descs}");
+        entries.push(CatalogEntry {
+            candidate: SmartSkillCandidate {
+                slug,
+                name,
+                description,
+            },
+            search_corpus,
+        });
+    }
+
+    Ok(entries)
+}
+
+pub fn load_smart_skill_catalog(
+    conn: &Connection,
+    manual_ids: &[String],
+    out_lang: &str,
+) -> AppResult<Vec<SmartSkillCandidate>> {
+    Ok(load_catalog_entries(conn, manual_ids, out_lang)?
+        .into_iter()
+        .map(|e| e.candidate)
+        .collect())
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn is_ascii_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "be"
+            | "by"
+            | "can"
+            | "do"
+            | "for"
+            | "from"
+            | "help"
+            | "how"
+            | "in"
+            | "is"
+            | "it"
+            | "me"
+            | "my"
+            | "of"
+            | "on"
+            | "or"
+            | "please"
+            | "that"
+            | "the"
+            | "this"
+            | "to"
+            | "use"
+            | "what"
+            | "with"
+            | "you"
+    )
+}
+
+fn extract_keywords(text: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut HashSet<String>| {
+        if buf.len() >= 2 && !is_ascii_stopword(buf) {
+            out.insert(buf.clone());
+        }
+        buf.clear();
+    };
+    let flush_cjk = |buf: &mut Vec<char>, out: &mut HashSet<String>| {
+        if buf.len() == 1 {
+            out.insert(buf[0].to_string());
+        } else if buf.len() >= 2 {
+            for win in buf.windows(2) {
+                let mut bigram = String::with_capacity(6);
+                bigram.push(win[0]);
+                bigram.push(win[1]);
+                out.insert(bigram);
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_buf, &mut tokens);
+            ascii_buf.push(ch.to_ascii_lowercase());
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_buf.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_buf, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_buf, &mut tokens);
+
+    tokens
+}
+
+fn score_candidate(query_tokens: &HashSet<String>, entry: &CatalogEntry) -> usize {
+    if query_tokens.is_empty() {
+        return 0;
+    }
+    let header_text = format!("{} {}", entry.candidate.slug, entry.candidate.name);
+    let header_tokens = extract_keywords(&header_text);
+    let body_tokens = extract_keywords(&entry.search_corpus);
+
+    let mut score = 0usize;
+    for tok in query_tokens {
+        if header_tokens.contains(tok) {
+            score += 3;
+        } else if body_tokens.contains(tok) {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn keyword_fallback_select_entries(
+    entries: &[CatalogEntry],
+    user_query: &str,
+    context_snippet: Option<&str>,
+    auto_cap: usize,
+) -> Vec<String> {
+    if auto_cap == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let combined_query = match context_snippet.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(snip) => {
+            let head = truncate_chars(snip, 240);
+            format!("{user_query}\n{head}")
+        }
+        None => user_query.to_string(),
+    };
+    let query_tokens = extract_keywords(&combined_query);
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<(usize, &str)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let s = score_candidate(&query_tokens, entry);
+            if s > 0 {
+                Some((s, entry.candidate.slug.as_str()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(auto_cap)
+        .map(|(_, slug)| slug.to_string())
+        .collect()
+}
+
+pub fn keyword_fallback_select(
+    candidates: &[SmartSkillCandidate],
+    user_query: &str,
+    context_snippet: Option<&str>,
+    auto_cap: usize,
+) -> Vec<String> {
+    let entries: Vec<CatalogEntry> = candidates
+        .iter()
+        .map(|c| CatalogEntry {
+            search_corpus: format!("{} {} {}", c.slug, c.name, c.description),
+            candidate: c.clone(),
+        })
+        .collect();
+    keyword_fallback_select_entries(&entries, user_query, context_snippet, auto_cap)
+}
+
+fn build_router_messages(
+    candidates: &[SmartSkillCandidate],
+    user_query: &str,
+    context_snippet: Option<&str>,
+    auto_cap: usize,
+) -> Vec<ChatMessage> {
+    let compact_catalog: Vec<serde_json::Value> = candidates
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "slug": c.slug,
+                "name": truncate_chars(&c.name, 80),
+                "description": truncate_chars(&c.description, 220),
+            })
+        })
+        .collect();
+    let catalog_json = serde_json::to_string(&compact_catalog).unwrap_or_else(|_| "[]".to_string());
+
+    let system = format!(
+        "You are a fast skill router for an AI tutor. Given a learner's message and a skill summary catalog (slug, name, description), select 0 to {auto_cap} most relevant skills.\n\
+         Rules:\n\
+         - Return ONLY valid JSON matching {{\"selectedSlugs\": [\"slug1\", ...]}}.\n\
+         - Return {{\"selectedSlugs\": []}} if no skill is clearly beneficial.\n\
+         - Only choose slugs that exist verbatim in the catalog.\n\
+         - Select at most {auto_cap} slug(s)."
+    );
+
+    let snippet_block = context_snippet
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nContext snippet:\n{}", truncate_chars(s, 300)))
+        .unwrap_or_default();
+
+    let user = format!(
+        "Skill catalog:\n{catalog_json}\n\nLearner message:\n{}{snippet_block}",
+        truncate_chars(user_query.trim(), 600)
+    );
+
+    vec![
+        ChatMessage {
+            role: ChatRole::System,
+            content: system,
+        },
+        ChatMessage {
+            role: ChatRole::User,
+            content: user,
+        },
+    ]
+}
+
+fn parse_router_response(
+    raw: &str,
+    candidates: &[SmartSkillCandidate],
+    auto_cap: usize,
+) -> Option<Vec<String>> {
+    if auto_cap == 0 {
+        return Some(Vec::new());
+    }
+    let valid_slugs: HashSet<&str> = candidates.iter().map(|c| c.slug.as_str()).collect();
+    let extracted = crate::llm::repair::extract_json_str(raw);
+    let val: serde_json::Value = serde_json::from_str(extracted).ok()?;
+
+    let raw_list: Vec<String> = match val {
+        serde_json::Value::Object(_) => {
+            let parsed: RouterResponse = serde_json::from_value(val).ok()?;
+            parsed.selected_slugs?
+        }
+        serde_json::Value::Array(items) => {
+            let mut list = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str()?;
+                list.push(s.to_string());
+            }
+            list
+        }
+        _ => return None,
+    };
+
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for slug in raw_list {
+        let trimmed = slug.trim();
+        if valid_slugs.contains(trimmed) && seen.insert(trimmed.to_string()) {
+            selected.push(trimmed.to_string());
+            if selected.len() >= auto_cap {
+                break;
+            }
+        }
+    }
+    Some(selected)
+}
+
+pub async fn select_smart_skills(req: SmartSkillSelectRequest<'_>) -> AppResult<Vec<String>> {
+    if req.cancel.is_cancelled() {
+        return Err(AppError::cancelled("Cancelled"));
+    }
+
+    let normalized_manual = normalize_addon_skill_ids(Some(req.manual_skill_ids), None);
+    let auto_cap = compute_auto_cap(normalized_manual.len());
+    if auto_cap == 0 {
+        return Ok(Vec::new());
+    }
+
+    let entries = {
+        let conn = req
+            .state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        load_catalog_entries(&conn, &normalized_manual, req.out_lang)?
+    };
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let candidates: Vec<SmartSkillCandidate> =
+        entries.iter().map(|e| e.candidate.clone()).collect();
+    let messages = build_router_messages(&candidates, req.user_query, req.context_snippet, auto_cap);
+    let json_mode = req.provider.capabilities(req.model).json;
+
+    let call_fut = req.provider.complete_text(
+        TextCompletionRequest {
+            model: req.model.to_string(),
+            messages,
+            json_mode,
+            temperature: Some(0.0),
+            max_tokens: Some(ROUTER_MAX_TOKENS),
+        },
+        req.cancel.clone(),
+    );
+
+    let timed_res = tokio::time::timeout(ROUTER_TIMEOUT, call_fut).await;
+    if req.cancel.is_cancelled() {
+        return Err(AppError::cancelled("Cancelled"));
+    }
+
+    match timed_res {
+        Ok(Ok(resp)) => {
+            if let Some(ref u) = resp.usage
+                && (u.prompt_tokens > 0 || u.completion_tokens > 0)
+                && let Ok(conn) = req.state.db.lock()
+            {
+                let _ = providers::record_usage(
+                    &conn,
+                    req.provider_id,
+                    req.model,
+                    ModelRole::Main,
+                    u,
+                );
+            }
+            if let Some(selected) = parse_router_response(&resp.content, &candidates, auto_cap) {
+                Ok(selected)
+            } else {
+                log::warn!("Smart skill router returned invalid JSON; using keyword fallback");
+                Ok(keyword_fallback_select_entries(
+                    &entries,
+                    req.user_query,
+                    req.context_snippet,
+                    auto_cap,
+                ))
+            }
+        }
+        Ok(Err(err)) => {
+            if err.code == "cancelled" || req.cancel.is_cancelled() {
+                return Err(AppError::cancelled("Cancelled"));
+            }
+            log::warn!("Smart skill router LLM call failed ({err}); using keyword fallback");
+            Ok(keyword_fallback_select_entries(
+                &entries,
+                req.user_query,
+                req.context_snippet,
+                auto_cap,
+            ))
+        }
+        Err(_) => {
+            log::warn!("Smart skill router timed out; using keyword fallback");
+            Ok(keyword_fallback_select_entries(
+                &entries,
+                req.user_query,
+                req.context_snippet,
+                auto_cap,
+            ))
+        }
+    }
+}
+
+pub fn merge_manual_and_auto_skill_ids(
+    manual_ids: &[String],
+    auto_ids: &[String],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for id in manual_ids.iter().chain(auto_ids.iter()) {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            merged.push(trimmed.to_string());
+            if merged.len() >= MAX_ADDON_SKILLS {
+                break;
+            }
+        }
+    }
+    merged
+}
+
+pub fn resolve_merged_addon_guidance(
+    conn: &Connection,
+    manual_ids: &[String],
+    auto_ids: &[String],
+) -> (Vec<String>, Option<String>) {
+    let manual_set: HashSet<&str> = manual_ids.iter().map(|s| s.trim()).collect();
+    let mut candidate_auto: Vec<String> = auto_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !manual_set.contains(s.as_str()))
+        .collect();
+
+    loop {
+        let merged = merge_manual_and_auto_skill_ids(manual_ids, &candidate_auto);
+        match resolve_addon_skill_guidance(conn, None, &merged) {
+            Ok(resolved) => {
+                let applied_auto: Vec<String> = resolved
+                    .skill_ids
+                    .iter()
+                    .filter(|id| !manual_set.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                let guidance = if resolved.guidance.trim().is_empty() {
+                    None
+                } else {
+                    Some(resolved.guidance)
+                };
+                return (applied_auto, guidance);
+            }
+            Err(_) if !candidate_auto.is_empty() => {
+                candidate_auto.pop();
+            }
+            Err(_) => {
+                return (Vec::new(), None);
+            }
+        }
+    }
+}
+
+pub fn persist_auto_selected_skills(
+    conn: &Connection,
+    message_id: &str,
+    skill_ids: &[String],
+) -> AppResult<()> {
+    if skill_ids.is_empty() {
+        return Ok(());
+    }
+    let has_col: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tutor_message') WHERE name = 'auto_selected_skills_json')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_col {
+        return Ok(());
+    }
+    let json = serde_json::to_string(skill_ids)?;
+    conn.execute(
+        "UPDATE tutor_message SET auto_selected_skills_json = ?1 WHERE id = ?2",
+        params![json, message_id],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_memory;
+    use crate::llm::gateway::{LlmGateway, RetryConfig};
+    use crate::llm::transport::DirectHttpTransport;
+    use crate::llm::ModelCaps;
+    use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+    use crate::secrets::MemoryStore;
+    use crate::sidecar::{
+        DocTree, EmbedParams, EmbedResponse, OcrParams, OcrResponse, ParseParams, SidecarClient,
+        SidecarInfo, SidecarProgress,
+    };
+    use crate::skills::{
+        SaveCustomSkillInput, seed_builtin_skills, seed_community_skills, skill_import_md,
+        skill_save_custom, skill_toggle,
+    };
+    use futures_util::future::BoxFuture;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct DummySidecar;
+    impl SidecarClient for DummySidecar {
+        fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+            unreachable!()
+        }
+        fn parse(
+            &self,
+            _params: ParseParams,
+            _tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+        ) -> BoxFuture<'_, AppResult<DocTree>> {
+            unreachable!()
+        }
+        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+            unreachable!()
+        }
+        fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+            unreachable!()
+        }
+        fn export_anki(
+            &self,
+            _params: crate::sidecar::ExportAnkiParams,
+        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+            unreachable!()
+        }
+    }
+
+    fn build_test_state(conn: Connection, data_dir: &std::path::Path) -> Arc<AppState> {
+        let http = reqwest::Client::new();
+        let gateway = LlmGateway::with_transport(
+            Arc::new(DirectHttpTransport::new(http.clone())),
+            RetryConfig::no_retry(),
+            2,
+        );
+        Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http,
+            llm: Arc::new(gateway),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(DummySidecar),
+            data_dir: data_dir.to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        })
+    }
+
+    #[test]
+    fn auto_cap_respects_manual_skill_count() {
+        assert_eq!(compute_auto_cap(0), 2);
+        assert_eq!(compute_auto_cap(1), 2);
+        assert_eq!(compute_auto_cap(2), 2);
+        assert_eq!(compute_auto_cap(3), 1);
+        assert_eq!(compute_auto_cap(4), 0);
+        assert_eq!(compute_auto_cap(5), 0);
+    }
+
+    #[test]
+    fn catalog_excludes_disabled_builtin_non_tutor_and_prompt_bodies() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+
+        // Initially all community skills are disabled
+        let empty = load_smart_skill_catalog(&conn, &[], "en-US").unwrap();
+        assert!(empty.is_empty());
+
+        // Enable one 'any' skill and one 'learn' skill
+        skill_toggle(&conn, "community.brainstorming", true).unwrap();
+        skill_toggle(&conn, "community.frontend-slides", true).unwrap();
+
+        // Import custom 'any' skill with a unique secret token inside its prompt body
+        let secret_body = "SECRET_PROMPT_BODY_TOKEN_DO_NOT_LEAK";
+        let _imported = skill_import_md(
+            &conn,
+            &format!(
+                "---\nid: custom.tutor-helper\nname: Tutor Helper\ndescription: Helps guide derivations\nstage: any\n---\n\n{secret_body}\n"
+            ),
+            None,
+        )
+        .unwrap();
+
+        // Save custom 'learn'-only skill (must be excluded from tutor routing)
+        skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.learn-only".to_string()),
+                version: None,
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Learn Only".to_string())])),
+                description: Some(HashMap::from([("en-US".to_string(), "Learn stage only".to_string())])),
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: HashMap::from([
+                    ("prompts/main.zh-CN.md.j2".to_string(), "zh".to_string()),
+                    ("prompts/main.en-US.md.j2".to_string(), "en".to_string()),
+                ]),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+
+        let catalog = load_smart_skill_catalog(&conn, &[], "en-US").unwrap();
+        let slugs: Vec<&str> = catalog.iter().map(|c| c.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["community.brainstorming", "custom.tutor-helper"]);
+
+        // Ensure prompt body never appears in catalog or router prompt messages
+        let router_msgs = build_router_messages(&catalog, "Help me derive", None, 2);
+        let serialized_msgs = serde_json::to_string(&router_msgs).unwrap();
+        assert!(!serialized_msgs.contains(secret_body));
+
+        // Manual skill IDs are excluded from catalog
+        let filtered =
+            load_smart_skill_catalog(&conn, &["community.brainstorming".to_string()], "en-US")
+                .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].slug, "custom.tutor-helper");
+    }
+
+    #[test]
+    fn keyword_fallback_returns_at_most_cap_relevant_ids() {
+        let candidates = vec![
+            SmartSkillCandidate {
+                slug: "community.brainstorming".to_string(),
+                name: "Brainstorming (Socratic Scoping)".to_string(),
+                description: "Socratic one-question-at-a-time scoping and trade-offs.".to_string(),
+            },
+            SmartSkillCandidate {
+                slug: "community.humanizer".to_string(),
+                name: "Humanizer (English Prose Polish)".to_string(),
+                description: "Polish English prose and remove AI-sounding phrasing.".to_string(),
+            },
+            SmartSkillCandidate {
+                slug: "community.i-have-adhd".to_string(),
+                name: "ADHD-Friendly Output".to_string(),
+                description: "Short micro-steps and answer-first framing for focus.".to_string(),
+            },
+            SmartSkillCandidate {
+                slug: "community.discernment-nudge".to_string(),
+                name: "Discernment Nudge".to_string(),
+                description: "Append follow-up reflection questions to verify reasoning.".to_string(),
+            },
+        ];
+
+        let picked = keyword_fallback_select(
+            &candidates,
+            "Use socratic brainstorming and reflection questions to verify reasoning",
+            None,
+            2,
+        );
+        assert!(!picked.is_empty());
+        assert!(picked.len() <= 2);
+        assert!(picked.contains(&"community.brainstorming".to_string()));
+
+        // Capped at 1 when auto_cap = 1
+        let picked_one = keyword_fallback_select(
+            &candidates,
+            "socratic brainstorming polish prose reflection",
+            None,
+            1,
+        );
+        assert_eq!(picked_one.len(), 1);
+
+        // Unrelated query returns empty
+        let none = keyword_fallback_select(&candidates, "zzzzqqqqxxxx", None, 2);
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_smart_skills_uses_llm_json_and_falls_back_on_invalid_json() {
+        let tmp = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+        skill_toggle(&conn, "community.brainstorming", true).unwrap();
+        skill_toggle(&conn, "community.humanizer", true).unwrap();
+        skill_toggle(&conn, "community.i-have-adhd", true).unwrap();
+
+        let server = MockServer::start().await;
+        let state = build_test_state(conn, tmp.path());
+        let prov = {
+            let db = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &db,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "MockRouter".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server.uri(),
+                    api_key: Some("sk-router-test".to_string()),
+                },
+            )
+            .unwrap();
+            set_model_caps(
+                &db,
+                &prov.id,
+                "mock-router",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: Some(16_000),
+                },
+            )
+            .unwrap();
+            prov
+        };
+
+        let cfg = providers::get_provider_config(
+            &state.db.lock().unwrap(),
+            state.secrets.as_ref(),
+            &prov.id,
+        )
+        .unwrap();
+        let caps = providers::load_model_caps_map(&state.db.lock().unwrap(), &prov.id).unwrap();
+        let provider = state.llm.provider_for(&cfg, caps);
+
+        // 1. Valid LLM JSON selects up to auto_cap and ignores hallucinated slugs
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"selectedSlugs\": [\"nonexistent.skill\", \"community.i-have-adhd\", \"community.brainstorming\", \"community.humanizer\"]}"
+                    }
+                }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+            })))
+            .mount(&server)
+            .await;
+
+        let selected = select_smart_skills(SmartSkillSelectRequest {
+            state: &state,
+            manual_skill_ids: &[],
+            user_query: "Help me study in small steps",
+            context_snippet: None,
+            out_lang: "en-US",
+            provider_id: &prov.id,
+            provider: Arc::clone(&provider),
+            model: "mock-router",
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            selected,
+            vec!["community.i-have-adhd", "community.brainstorming"]
+        );
+
+        // 2. Manual count == 4 skips routing completely (zero HTTP calls)
+        server.reset().await;
+        let skipped = select_smart_skills(SmartSkillSelectRequest {
+            state: &state,
+            manual_skill_ids: &[
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "d".to_string(),
+            ],
+            user_query: "Socratic brainstorming",
+            context_snippet: None,
+            out_lang: "en-US",
+            provider_id: &prov.id,
+            provider: Arc::clone(&provider),
+            model: "mock-router",
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+        assert!(skipped.is_empty());
+
+        // 3. Invalid JSON triggers deterministic keyword fallback
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": { "content": "not valid json at all!" }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let fallback = select_smart_skills(SmartSkillSelectRequest {
+            state: &state,
+            manual_skill_ids: &[],
+            user_query: "Let's do socratic brainstorming on this thesis",
+            context_snippet: None,
+            out_lang: "en-US",
+            provider_id: &prov.id,
+            provider: Arc::clone(&provider),
+            model: "mock-router",
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(fallback, vec!["community.brainstorming"]);
+    }
+}

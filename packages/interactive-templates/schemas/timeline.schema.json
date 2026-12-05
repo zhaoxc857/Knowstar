@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://knowstar.dev/schemas/interactive/timeline.schema.json",
+  "title": "TimelineTemplateData",
+  "description": "Data schema for KnowStar interactive timeline template",
+  "type": "object",
+  "required": ["title", "events"],
+  "properties": {
+    "title": { "type": "string", "minLength": 1 },
+    "subtitle": { "type": "string" },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "label"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "label": { "type": "string", "minLength": 1 },
+          "color": { "type": "string" }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["date", "title", "summary"],
+        "properties": {
+          "id": { "type": "string" },
+          "date": { "type": "string", "minLength": 1 },
+          "title": { "type": "string", "minLength": 1 },
+          "stage": { "type": "string" },
+          "summary": { "type": "string", "minLength": 1 },
+          "details": { "type": "string" },
+          "impact": { "type": "string" },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

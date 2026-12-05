@@ -46,6 +46,23 @@ pub struct ReviewSubmitResult {
     pub state_after: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFlashcardInput {
+    #[serde(default)]
+    pub course_id: Option<String>,
+    #[serde(default)]
+    pub material_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub kp_id: Option<String>,
+    pub front: String,
+    pub back: String,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FlashcardView {
@@ -520,6 +537,192 @@ pub fn flashcards_list(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
+fn resolve_course_id_for_flashcard(
+    conn: &Connection,
+    course_id: Option<&str>,
+    material_id: Option<&str>,
+    plan_id: Option<&str>,
+    kp_id: Option<&str>,
+) -> AppResult<String> {
+    if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+            [cid],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(AppError::course_not_found(cid));
+        }
+        return Ok(cid.to_string());
+    }
+
+    if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let cid: Option<String> = conn
+            .query_row(
+                "SELECT m.course_id
+                 FROM material m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                [mid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return cid.ok_or_else(|| AppError::material_not_found(mid));
+    }
+
+    if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let plan_row: Option<Option<String>> = conn
+            .query_row(
+                "SELECT sp.course_id
+                 FROM study_plan sp
+                 LEFT JOIN course c ON c.id = sp.course_id
+                 WHERE sp.id = ?1
+                   AND sp.deleted_at IS NULL
+                   AND (sp.course_id IS NULL OR c.deleted_at IS NULL)",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(direct_cid) = plan_row else {
+            return Err(AppError::plan_not_found(pid));
+        };
+        if let Some(cid) = direct_cid {
+            return Ok(cid);
+        }
+        let pm_cid: Option<String> = conn
+            .query_row(
+                "SELECT m.course_id
+                 FROM plan_material pm
+                 JOIN material m ON m.id = pm.material_id
+                 JOIN course c ON c.id = m.course_id
+                 WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+                 LIMIT 1",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cid) = pm_cid {
+            return Ok(cid);
+        }
+        return Err(AppError::invalid_input(format!(
+            "Study plan '{pid}' has no associated course"
+        )));
+    }
+
+    if let Some(kid) = kp_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let cid: Option<String> = conn
+            .query_row(
+                "SELECT kp.course_id
+                 FROM knowledge_point kp
+                 JOIN course c ON c.id = kp.course_id
+                 LEFT JOIN material m ON m.id = kp.material_id
+                 WHERE kp.id = ?1
+                   AND kp.deleted_at IS NULL
+                   AND c.deleted_at IS NULL
+                   AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
+                [kid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        return cid.ok_or_else(|| {
+            AppError::invalid_input(format!("Knowledge point not found: {kid}"))
+        });
+    }
+
+    Err(AppError::invalid_input(
+        "A valid courseId, materialId, planId, or kpId is required to create a flashcard",
+    ))
+}
+
+pub fn create_flashcard(
+    conn: &mut Connection,
+    input: CreateFlashcardInput,
+) -> AppResult<FlashcardView> {
+    let front = input.front.trim().to_string();
+    let back = input.back.trim().to_string();
+    if front.is_empty() {
+        return Err(AppError::invalid_input("Flashcard front cannot be empty"));
+    }
+    if back.is_empty() {
+        return Err(AppError::invalid_input("Flashcard back cannot be empty"));
+    }
+
+    let course_id = resolve_course_id_for_flashcard(
+        conn,
+        input.course_id.as_deref(),
+        input.material_id.as_deref(),
+        input.plan_id.as_deref(),
+        input.kp_id.as_deref(),
+    )?;
+
+    let (kp_id, kp_title): (Option<String>, Option<String>) =
+        if let Some(kid) = input.kp_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let title: Option<String> = conn
+                .query_row(
+                    "SELECT kp.title
+                     FROM knowledge_point kp
+                     JOIN course c ON c.id = kp.course_id
+                     LEFT JOIN material m ON m.id = kp.material_id
+                     WHERE kp.id = ?1
+                       AND kp.course_id = ?2
+                       AND kp.deleted_at IS NULL
+                       AND c.deleted_at IS NULL
+                       AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
+                    params![kid, &course_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let kp_title = title.ok_or_else(|| {
+                AppError::invalid_input(format!("Knowledge point not found: {kid}"))
+            })?;
+            (Some(kid.to_string()), Some(kp_title))
+        } else {
+            (None, None)
+        };
+
+    let mut tags: Vec<String> = input
+        .tags
+        .unwrap_or_default()
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tags.is_empty() {
+        tags.push("manual".to_string());
+    }
+    let tags_json = serde_json::to_string(&tags)?;
+
+    let fc_id = Uuid::now_v7().to_string();
+    let rc_id = Uuid::now_v7().to_string();
+    let now = now_millis();
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+        params![&fc_id, &course_id, &kp_id, &front, &back, &tags_json, now],
+    )?;
+    tx.execute(
+        "INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'new', 0, 0, 0.0, 0.0, ?7, ?7, ?7)",
+        params![&rc_id, &course_id, &fc_id, &kp_id, &front, &back, now],
+    )?;
+    tx.commit()?;
+
+    Ok(FlashcardView {
+        id: fc_id,
+        course_id,
+        kp_id,
+        kp_title,
+        front,
+        back,
+        tags,
+        source_task_id: None,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::tempdir;
@@ -721,5 +924,148 @@ mod tests {
         let rated = review_submit_rating(&mut conn, "rc_soft", 3).unwrap();
         assert_eq!(rated.card.kp_id, None);
         assert_eq!(rated.card.kp_title, None);
+    }
+
+    #[test]
+    fn create_flashcard_resolves_course_from_course_material_or_plan_and_creates_review_card() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("create_fc.db")).unwrap();
+        let course = course_create(&conn, "Linear Algebra", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_fc1', ?1, 'pdf', 'Ch1.pdf', 'ch1.pdf', 'abc', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Exam Prep".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: None,
+                material_ids: vec!["mat_fc1".to_string()],
+            },
+        )
+        .unwrap();
+
+        // Rejects empty front/back or missing scope
+        let err_empty = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: Some(course.id.clone()),
+                material_id: None,
+                plan_id: None,
+                kp_id: None,
+                front: "   ".to_string(),
+                back: "Answer".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.code, "invalid_input");
+
+        let err_no_scope = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: None,
+                plan_id: None,
+                kp_id: None,
+                front: "Q".to_string(),
+                back: "A".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_no_scope.code, "invalid_input");
+
+        // Resolves via material_id and via plan_id
+        let fc1 = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: Some("mat_fc1".to_string()),
+                plan_id: None,
+                kp_id: None,
+                front: "What is rank?".to_string(),
+                back: "Dimension of column space.".to_string(),
+                tags: Some(vec!["algebra".to_string()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(fc1.course_id, course.id);
+        assert_eq!(fc1.tags, vec!["algebra"]);
+
+        let fc2 = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: None,
+                plan_id: Some(plan.id.clone()),
+                kp_id: None,
+                front: "What is trace?".to_string(),
+                back: "Sum of diagonal entries.".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(fc2.course_id, course.id);
+        assert_eq!(fc2.tags, vec!["manual"]);
+
+        let due = review_due_cards(&conn, Some(&course.id), None, None, Some(true)).unwrap();
+        assert_eq!(due.len(), 2);
+        assert!(due.iter().all(|c| c.state == "new"));
+    }
+
+    #[test]
+    fn create_flashcard_enforces_kp_course_match_and_infers_course_from_kp() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("create_fc_kp.db")).unwrap();
+        let c1 = course_create(&conn, "Course One", None).unwrap();
+        let c2 = course_create(&conn, "Course Two", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('kp_c1', ?1, NULL, 'KP C1', 'S1', ?2, ?2)",
+            params![c1.id, now],
+        )
+        .unwrap();
+
+        // Cross-course kp_id must be rejected
+        let cross_err = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: Some(c2.id.clone()),
+                material_id: None,
+                plan_id: None,
+                kp_id: Some("kp_c1".to_string()),
+                front: "Q".to_string(),
+                back: "A".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cross_err.code, "invalid_input");
+
+        // Infer course_id from kp_id when course_id/material_id/plan_id are all absent
+        let fc = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: None,
+                plan_id: None,
+                kp_id: Some("kp_c1".to_string()),
+                front: "Q2".to_string(),
+                back: "A2".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(fc.course_id, c1.id);
+        assert_eq!(fc.kp_id.as_deref(), Some("kp_c1"));
+        assert_eq!(fc.kp_title.as_deref(), Some("KP C1"));
     }
 }

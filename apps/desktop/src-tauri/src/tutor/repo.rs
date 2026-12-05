@@ -3,11 +3,12 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::learning;
 use crate::materials;
 use crate::settings;
-use crate::tasks::{self, ResolvedChunk};
+use crate::tasks::{self, ArtifactDetail, ResolvedChunk};
 use crate::tutor::types::{
     CreateTutorSessionInput, TutorMessage, TutorSession, TutorSessionDetail,
 };
@@ -307,11 +308,20 @@ fn parse_citations_json(raw: Option<&str>) -> Vec<ResolvedChunk> {
         .unwrap_or_default()
 }
 
+fn parse_auto_selected_skills_json(raw: Option<&str>) -> Vec<String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+}
+
 fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<TutorMessage> {
     let citations_json: Option<String> = r.get(4)?;
     let citations = parse_citations_json(citations_json.as_deref());
     let token_in: i64 = r.get(6)?;
     let token_out: i64 = r.get(7)?;
+    let auto_skills_json: Option<String> = r.get(9)?;
+    let auto_selected_skill_ids = parse_auto_selected_skills_json(auto_skills_json.as_deref());
     Ok(TutorMessage {
         id: r.get(0)?,
         session_id: r.get(1)?,
@@ -323,6 +333,7 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<TutorMessage> {
         token_in: token_in.max(0) as u64,
         token_out: token_out.max(0) as u64,
         created_at: r.get(8)?,
+        auto_selected_skill_ids,
     })
 }
 
@@ -423,7 +434,7 @@ pub fn tutor_session_get(conn: &Connection, session_id: &str) -> AppResult<Tutor
     let session = get_session(conn, session_id)?;
     let mut stmt = conn.prepare(
         "SELECT id, session_id, role, content, citations_json, context_snippet,
-                token_in, token_out, created_at
+                token_in, token_out, created_at, auto_selected_skills_json
          FROM tutor_message
          WHERE session_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -555,4 +566,397 @@ pub fn load_prior_messages(
                 && !m.content.trim().is_empty()
         })
         .collect())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TutorSaveToNoteInput {
+    pub session_id: String,
+    #[serde(default)]
+    pub message_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+fn resolve_tutor_note_scope(
+    conn: &Connection,
+    session: &TutorSession,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut material_id = session.material_id.clone().or_else(|| {
+        if session.scope_type == "material" {
+            session.scope_id.clone()
+        } else {
+            None
+        }
+    });
+    let mut plan_id = if session.scope_type == "plan" {
+        session.scope_id.clone()
+    } else {
+        None
+    };
+    let mut course_id = if session.scope_type == "course" {
+        session.scope_id.clone()
+    } else {
+        None
+    };
+
+    if let Some(ref aid) = session.artifact_id
+        && let Ok(art) = tasks::artifact_get(conn, aid)
+    {
+        if course_id.is_none() {
+            course_id = art.summary.course_id;
+        }
+        if material_id.is_none() {
+            material_id = art.summary.material_id;
+        }
+        if plan_id.is_none() {
+            plan_id = art.summary.plan_id;
+        }
+    }
+
+    if let Some(ref mid) = material_id.clone() {
+        if let Ok((mat, _)) = materials::get_material(conn, mid) {
+            if course_id.is_none() {
+                course_id = Some(mat.course_id);
+            }
+        } else {
+            material_id = None;
+        }
+    }
+
+    if let Some(ref pid) = plan_id.clone() {
+        let plan_cid: Option<Option<String>> = conn
+            .query_row(
+                "SELECT sp.course_id
+                 FROM study_plan sp
+                 LEFT JOIN course c ON c.id = sp.course_id
+                 WHERE sp.id = ?1
+                   AND sp.deleted_at IS NULL
+                   AND (sp.course_id IS NULL OR c.deleted_at IS NULL)",
+                [pid],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        match plan_cid {
+            Some(maybe_cid) => {
+                if course_id.is_none() {
+                    course_id = maybe_cid.or_else(|| {
+                        conn.query_row(
+                            "SELECT m.course_id
+                             FROM plan_material pm
+                             JOIN material m ON m.id = pm.material_id
+                             JOIN course c ON c.id = m.course_id
+                             WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+                             LIMIT 1",
+                            [pid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .unwrap_or(None)
+                    });
+                }
+            }
+            None => {
+                plan_id = None;
+            }
+        }
+    }
+
+    if course_id.is_none()
+        && let Some(ref kid) = session.kp_id
+    {
+        course_id = conn
+            .query_row(
+                "SELECT kp.course_id
+                 FROM knowledge_point kp
+                 JOIN course c ON c.id = kp.course_id
+                 WHERE kp.id = ?1 AND kp.deleted_at IS NULL AND c.deleted_at IS NULL",
+                [kid],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+    }
+
+    if course_id.is_none()
+        && let Some(ref msid) = session.mistake_id
+    {
+        course_id = conn
+            .query_row(
+                "SELECT m.course_id
+                 FROM mistake m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                [msid],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+    }
+
+    if let Some(ref cid) = course_id.clone()
+        && materials::get_course(conn, cid).is_err()
+    {
+        course_id = None;
+    }
+
+    (course_id, material_id, plan_id)
+}
+
+pub fn save_tutor_to_note(
+    conn: &Connection,
+    input: TutorSaveToNoteInput,
+) -> AppResult<ArtifactDetail> {
+    let detail = tutor_session_get(conn, &input.session_id)?;
+    let filter_ids: Option<std::collections::HashSet<String>> = input.message_ids.as_ref().and_then(|ids| {
+        let set: std::collections::HashSet<String> = ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if set.is_empty() { None } else { Some(set) }
+    });
+
+    let selected: Vec<&TutorMessage> = detail
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role != "system"
+                && !m.content.trim().is_empty()
+                && filter_ids
+                    .as_ref()
+                    .is_none_or(|set| set.contains(m.id.as_str()))
+        })
+        .collect();
+
+    if selected.is_empty() {
+        return Err(AppError::invalid_input(
+            if filter_ids.is_some() {
+                "No matching tutor messages found to save"
+            } else {
+                "Tutor session has no messages to save"
+            },
+        ));
+    }
+
+    let app_settings = settings::get_settings(conn)?;
+    let out_lang = app_settings
+        .output_lang
+        .unwrap_or_else(|| app_settings.ui_lang.clone());
+    let is_zh = out_lang.to_ascii_lowercase().starts_with("zh");
+
+    let doc_title = normalize_opt(input.title.as_deref())
+        .or_else(|| normalize_opt(Some(&detail.session.title)))
+        .unwrap_or_else(|| {
+            if is_zh {
+                "助教学习笔记".to_string()
+            } else {
+                "Tutor Study Note".to_string()
+            }
+        });
+
+    let mut content_md = format!("# {doc_title}\n\n");
+    let mut saved_message_ids = Vec::with_capacity(selected.len());
+
+    for msg in &selected {
+        saved_message_ids.push(msg.id.clone());
+        let role_heading = match msg.role.as_str() {
+            "user" => {
+                if is_zh {
+                    "用户提问"
+                } else {
+                    "Question"
+                }
+            }
+            "assistant" => {
+                if is_zh {
+                    "AI 助教解答"
+                } else {
+                    "AI Tutor"
+                }
+            }
+            other => other,
+        };
+        content_md.push_str(&format!("### {role_heading}\n\n"));
+
+        if let Some(ref snippet) = msg.context_snippet
+            && !snippet.trim().is_empty()
+        {
+            for line in snippet.trim().lines() {
+                if line.trim().is_empty() {
+                    content_md.push_str(">\n");
+                } else {
+                    content_md.push_str(&format!("> {line}\n"));
+                }
+            }
+            content_md.push('\n');
+        }
+
+        content_md.push_str(msg.content.trim());
+        content_md.push_str("\n\n");
+    }
+
+    let (course_id, material_id, plan_id) = resolve_tutor_note_scope(conn, &detail.session);
+    let cited_ids = tasks::repo::extract_citation_chunk_ids(&content_md);
+    let metadata_json = serde_json::to_string(&serde_json::json!({
+        "sessionId": detail.session.id,
+        "messageIds": saved_message_ids,
+        "citedChunkIds": cited_ids,
+        "citationCount": cited_ids.len(),
+    }))?;
+
+    let artifact_id = Uuid::now_v7().to_string();
+    let now = now_millis();
+
+    conn.execute(
+        "INSERT INTO artifact (
+            id, course_id, material_id, plan_id, task_id, skill_id, stage,
+            output_type, title, content_md, out_lang, detail_tier, metadata_json,
+            created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, NULL, 'tutor.note', 'learn', 'document', ?5, ?6, ?7, NULL, ?8, ?9, ?9)",
+        params![
+            &artifact_id,
+            &course_id,
+            &material_id,
+            &plan_id,
+            &doc_title,
+            &content_md,
+            &out_lang,
+            &metadata_json,
+            now,
+        ],
+    )?;
+
+    tasks::artifact_get(conn, &artifact_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::*;
+    use crate::db::open_memory;
+    use crate::materials::course_create;
+
+    fn open_v8_memory() -> Connection {
+        let conn = open_memory().unwrap();
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        if ver < 8 {
+            conn.execute_batch(include_str!(
+                "../../migrations/0008_interactive_and_skills.sql"
+            ))
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn save_tutor_to_note_preserves_citations_and_maps_auto_skills() {
+        let conn = open_v8_memory();
+        let course = course_create(&conn, "Algorithms", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_t1', ?1, 'pdf', 'CLRS.pdf', 'clrs.pdf', 'sha', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_t1', 'mat_t1', NULL, 0, 1, 'Sorting', 10, 20)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, material_id, section_id, ord, text, token_count, page_start, page_end)
+             VALUES ('ck_t1', 'mat_t1', 'sec_t1', 0, 'Merge sort runs in O(n log n) time.', 10, 12, 12)",
+            [],
+        )
+        .unwrap();
+
+        let session = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                title: Some("Sorting Help".to_string()),
+                scope_type: Some("material".to_string()),
+                scope_id: Some("mat_t1".to_string()),
+                material_id: Some("mat_t1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: "m_sys",
+                session_id: &session.id,
+                role: "system",
+                content: "internal system prompt",
+                citations_json: None,
+                context_snippet: None,
+                created_at: "2026-01-01T00:00:00.000Z",
+            },
+        )
+        .unwrap();
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: "m_u1",
+                session_id: &session.id,
+                role: "user",
+                content: "Why is merge sort O(n log n)?",
+                citations_json: None,
+                context_snippet: Some("Merge sort recurrence"),
+                created_at: "2026-01-01T00:00:01.000Z",
+            },
+        )
+        .unwrap();
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: "m_a1",
+                session_id: &session.id,
+                role: "assistant",
+                content: "By Master Theorem [[cite:ck_t1|p.12]].",
+                citations_json: None,
+                context_snippet: None,
+                created_at: "2026-01-01T00:00:02.000Z",
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tutor_message SET auto_selected_skills_json = ?1 WHERE id = 'm_a1'",
+            [r#"["community.brainstorming"]"#],
+        )
+        .unwrap();
+
+        let detail = tutor_session_get(&conn, &session.id).unwrap();
+        assert_eq!(
+            detail.messages[2].auto_selected_skill_ids,
+            vec!["community.brainstorming".to_string()]
+        );
+
+        let note = save_tutor_to_note(
+            &conn,
+            TutorSaveToNoteInput {
+                session_id: session.id,
+                message_ids: None,
+                title: Some("Merge Sort Notes".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(note.summary.output_type, "document");
+        assert_eq!(note.summary.skill_id, "tutor.note");
+        assert_eq!(note.summary.course_id.as_deref(), Some(course.id.as_str()));
+        assert_eq!(note.summary.material_id.as_deref(), Some("mat_t1"));
+        assert!(!note.content_md.contains("internal system prompt"));
+        assert!(note.content_md.contains("[[cite:ck_t1|p.12]]"));
+        assert!(note.citations.contains_key("ck_t1"));
+    }
 }

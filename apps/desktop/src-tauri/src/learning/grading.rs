@@ -1156,6 +1156,7 @@ mod tests {
                     roles,
                     pandoc_path: None,
                     typst_path: None,
+                    onboarding_completed: false,
                 },
             )
             .unwrap();
@@ -1389,6 +1390,7 @@ mod tests {
                     roles,
                     pandoc_path: None,
                     typst_path: None,
+                    onboarding_completed: false,
                 },
             )
             .unwrap();

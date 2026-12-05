@@ -245,7 +245,24 @@
     "totalPagesSlash": "/ {{total}}",
     "activeCitation": "Jumped to citation (p. {{start}}–{{end}}): {{title}}",
     "citationMissing": "The referenced citation source is unavailable or has been deleted.",
-    "citationHighlight": "Cited passage"
+    "citationHighlight": "Cited passage",
+    "selection": {
+      "explain": "Explain",
+      "example": "Give Example",
+      "quiz": "Quiz Me",
+      "followUp": "Follow Up",
+      "addFlashcard": "Add Flashcard",
+      "flashcardTitle": "Quick Flashcard",
+      "front": "Front (Prompt / Concept)",
+      "back": "Back (Answer / Explanation)",
+      "tags": "Tags (comma-separated, optional)",
+      "tagsPlaceholder": "e.g. key-formula, theorem",
+      "course": "Course",
+      "selectCourse": "Select a course…",
+      "save": "Save Flashcard",
+      "cancel": "Cancel",
+      "savedSuccess": "Saved to FSRS flashcards"
+    }
   },
   "quota": {
     "title": "Model quota",
@@ -271,6 +288,13 @@
     "emptyDesc": "Try adjusting your filters, creating a custom skill, or importing a SKILL.md file.",
     "create": "New Custom Skill",
     "importMd": "Import SKILL.md",
+    "exportKsskill": "Export .ksskill",
+    "exportKsskillSuccess": "Exported skill package: {{path}}",
+    "importKsskillBtn": "Import .ksskill",
+    "importFolderBtn": "Choose Skill Folder",
+    "importKsskillSuccess": "Imported skill: {{name}}",
+    "scriptsDisabledWarning": "Bundled scripts are disabled by default; only prompts and metadata were imported.",
+    "skippedScriptsLabel": "Skipped script files: {{scripts}}",
     "manageLink": "Manage skills",
     "customBadge": "Custom",
     "importedBadge": "SKILL.md",
@@ -467,6 +491,15 @@
     "selectionLabel": "Selected excerpt",
     "clearSelection": "Remove excerpt",
     "pageBadge": "p. {{page}}",
+    "saveToNote": "Save to Note",
+    "saveToNoteTitle": "Save Tutor Conversation as Note",
+    "saveToNotePlaceholder": "Optional note title…",
+    "saveToNoteSuccess": "Saved as study note",
+    "savingNote": "Saving…",
+    "openNote": "Open Note",
+    "smartSkillMode": "Smart Skill Selection",
+    "smartSkillHint": "Automatically selects and injects 0–2 relevant community or custom skills.",
+    "autoSelectedSkills": "Auto-applied: {{skills}}",
     "quickPrompts": {
       "summarizePage": "Summarize the key ideas on this page simply",
       "explainSelection": "Explain this selected passage and its derivation in detail",
@@ -533,7 +566,22 @@
       "sidecarOk": "Running: v{{version}} (Python {{python}})",
       "license": "License: AGPL-3.0",
       "copyright": "© KnowStar contributors"
-    }
+    },
+    "reopenOnboarding": "Reopen Onboarding Wizard",
+    "reopenOnboardingDesc": "Run the 3-step initial setup guide again.",
+    "diagnosticsTitle": "Diagnostics & Crash Logs",
+    "diagnosticsDesc": "Export redacted application logs, crash reports, and system summary (.zip) for troubleshooting.",
+    "exportDiagnostics": "Export Diagnostics",
+    "exportingDiagnostics": "Exporting…",
+    "exportDiagnosticsSuccess": "Diagnostics bundle exported: {{path}}",
+    "updaterTitle": "App Updates",
+    "updaterDesc": "Check if a newer KnowStar release is available.",
+    "checkUpdates": "Check for Updates",
+    "checkingUpdates": "Checking…",
+    "updateUnconfigured": "Online updates are not enabled in this build",
+    "updateUpToDate": "You are on the latest version (v{{version}})",
+    "updateAvailable": "New version available: v{{version}}",
+    "updateError": "Update check failed: {{message}}"
   },
   "errors": {
     "provider_not_found": "Provider not found",
@@ -573,6 +621,10 @@
     "plan_task_not_found": "Daily plan task not found",
     "tutor_session_not_found": "Tutor session not found",
     "stream_not_found": "Active stream not found",
+    "template_not_found": "Interactive template not found",
+    "sandbox_invalid": "Interactive HTML contains unsafe or unsupported script references",
+    "repair_limit_exceeded": "Maximum automatic repair rounds (2) exceeded",
+    "package_invalid": "Invalid skill package or security policy violation",
     "unknown": "Unknown error"
   },
   "doc": {
@@ -710,7 +762,8 @@
     "view": "Open document",
     "deleteConfirm": "Delete artifact \"{{title}}\"?",
     "notFound": "Study artifact not found",
-    "citationCount": "{{count}} citations"
+    "citationCount": "{{count}} citations",
+    "interactiveBatchHint": "Interactive HTML artifacts can only be exported individually."
   },
   "export": {
     "action": "Export",
@@ -726,19 +779,22 @@
       "markdown": "Markdown (.md)",
       "markdown_zip": "Markdown Bundle (.zip)",
       "docx": "Word Document (.docx)",
-      "pdf": "PDF Document (.pdf)"
+      "pdf": "PDF Document (.pdf)",
+      "html": "Standalone HTML (.html)"
     },
     "formatDesc": {
       "markdown": "Clean Markdown with readable page citations and reference table",
       "markdown_zip": "ZIP archive with Markdown and bundled images",
       "docx": "Native Word OMML equations and styled callouts via Pandoc",
-      "pdf": "Typeset PDF with CJK & math support via Pandoc + Typst"
+      "pdf": "Typeset PDF with CJK & math support via Pandoc + Typst",
+      "html": "Self-contained offline HTML file readable in any browser"
     },
     "filters": {
       "markdown": "Markdown file",
       "markdownZip": "Markdown ZIP archive",
       "docx": "Word document",
-      "pdf": "PDF document"
+      "pdf": "PDF document",
+      "html": "HTML document"
     },
     "includeCitations": "Include citations & reference appendix",
     "includeCitationsDesc": "Convert [[cite:...]] markers into readable page labels with a source table; uncheck for plain prose.",
@@ -1089,5 +1145,69 @@
       "selectArtifact": "Select cram sheet",
       "openFull": "Open full view"
     }
+  },
+  "interactive": {
+    "studio": "Interactive Studio",
+    "studioDesc": "Build interactive flashcards, quizzes, and visualizations from offline templates or custom HTML.",
+    "templates": "Templates",
+    "freeHtml": "Free HTML",
+    "generate": "Generate Interactive Artifact",
+    "generating": "Generating…",
+    "saving": "Saving…",
+    "saveAsTemplate": "Save as Template",
+    "saveTemplateTitle": "Save as Custom Interactive Template",
+    "templateNameZh": "Chinese Name",
+    "templateNameEn": "English Name",
+    "templateCategory": "Category",
+    "templateSaved": "Saved as custom template",
+    "templateDeleted": "Deleted custom template",
+    "deleteTemplate": "Delete Template",
+    "deleteTemplateConfirm": "Delete custom template \"{{name}}\"?",
+    "customTemplates": "Custom Templates",
+    "builtinTemplates": "Built-in Templates",
+    "noCustomTemplates": "No custom templates saved yet.",
+    "emptyTemplates": "No interactive templates available.",
+    "titleLabel": "Title",
+    "titlePlaceholder": "e.g. Eigenvalue Interactive Flashcards",
+    "promptLabel": "Topic / Generation Instructions",
+    "promptPlaceholder": "Describe the concepts, quiz focus, or visualization parameters…",
+    "htmlLabel": "HTML Source (supports ks-lib://katex|chart|d3|mermaid|matter)",
+    "htmlPlaceholder": "<!doctype html><html>...</html>",
+    "repairBanner": "Sandbox detected a runtime error",
+    "repairAction": "AI Repair",
+    "repairing": "Repairing…",
+    "repairRounds": "Repair round {{round}} / {{max}}",
+    "repairExhausted": "Maximum repair rounds ({{max}}) reached. Edit the HTML manually or regenerate.",
+    "runtimeError": "Runtime error: {{message}}",
+    "badge": "Interactive HTML"
+  },
+  "onboarding": {
+    "title": "Quick Initial Setup",
+    "subtitle": "Configure language & theme, model API connectivity, and your first study material in 3 steps.",
+    "stepIndicator": "Step {{current}} of {{total}}",
+    "step1Title": "Language & Theme",
+    "step1Desc": "Choose your preferred interface language and appearance theme.",
+    "step2Title": "Configure Model API",
+    "step2Desc": "Enter your DeepSeek or OpenAI-compatible API key and test connectivity.",
+    "presetDeepseek": "DeepSeek Preset",
+    "presetCustom": "Custom Endpoint",
+    "providerName": "Provider Name",
+    "baseUrl": "API Base URL",
+    "apiKey": "API Key",
+    "apiKeyPlaceholder": "Enter sk-... key (stored only in OS keychain)",
+    "modelId": "Main Model ID",
+    "testAndSave": "Save & Test Connection",
+    "testing": "Testing…",
+    "testSuccess": "Connected ({{latency}} ms) and assigned as Main model",
+    "skipModel": "Skip for now",
+    "step3Title": "Import First Material",
+    "step3Desc": "Pick a PDF, PPTX, DOCX, or Markdown file to get started, or skip and import from Home.",
+    "importMaterial": "Choose File & Import",
+    "importSuccess": "Material imported: {{title}}",
+    "skipAndFinish": "Skip & Go Home",
+    "prev": "Back",
+    "next": "Next",
+    "finish": "Finish Setup",
+    "skipAll": "Skip Setup"
   }
 }

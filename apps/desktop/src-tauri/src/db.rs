@@ -14,6 +14,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (5, include_str!("../migrations/0005_m4_tutor.sql")),
     (6, include_str!("../migrations/0006_m5_skills.sql")),
     (7, include_str!("../migrations/0007_community_skills.sql")),
+    (8, include_str!("../migrations/0008_interactive_and_skills.sql")),
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -87,7 +88,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -128,6 +129,7 @@ mod tests {
             "plan_daily_task",
             "tutor_session",
             "tutor_message",
+            "interactive_template",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -149,7 +151,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 7);
+        assert_eq!(version_after, 8);
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {
@@ -174,6 +176,19 @@ mod tests {
                 .unwrap();
             assert_eq!(has_col, 1, "missing skill.{col}");
         }
+
+        // Verify tutor_message M5-B column exists
+        let has_auto_skills_col: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tutor_message') WHERE name = 'auto_selected_skills_json'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            has_auto_skills_col, 1,
+            "missing tutor_message.auto_selected_skills_json"
+        );
     }
 
     #[test]
@@ -307,11 +322,11 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("upgrading v5 -> v7 should succeed");
-        let ver_v7: i32 = conn
+        run_migrations(&mut conn).expect("upgrading v5 -> v8 should succeed");
+        let ver_v8: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_v7, 7);
+        assert_eq!(ver_v8, 8);
 
         let (slug, pt_json, skill_md, attribution_json): (
             String,

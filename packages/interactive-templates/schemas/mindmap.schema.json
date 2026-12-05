@@ -1,0 +1,30 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://knowstar.dev/schemas/interactive/mindmap.schema.json",
+  "title": "MindmapTemplateData",
+  "description": "Data schema for KnowStar interactive mindmap template",
+  "type": "object",
+  "required": ["title", "root"],
+  "properties": {
+    "title": { "type": "string", "minLength": 1 },
+    "subtitle": { "type": "string" },
+    "root": { "$ref": "#/definitions/mindmapNode" }
+  },
+  "definitions": {
+    "mindmapNode": {
+      "type": "object",
+      "required": ["label"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string", "minLength": 1 },
+        "note": { "type": "string" },
+        "color": { "type": "string" },
+        "collapsed": { "type": "boolean" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/mindmapNode" }
+        }
+      }
+    }
+  }
+}

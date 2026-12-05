@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -30,6 +30,49 @@ const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 2.5;
 const ZOOM_STEP = 0.25;
 
+const PDF_TEXT_LAYER_CSS = `
+.ks-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  text-align: initial;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  pointer-events: auto;
+  z-index: 1;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, var(--scale-factor, 1)) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.ks-pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+.ks-pdf-text-layer > :not(.markedContent),
+.ks-pdf-text-layer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.ks-pdf-text-layer .markedContent {
+  display: contents;
+}
+.ks-pdf-text-layer ::selection {
+  background: rgba(59, 130, 246, 0.28);
+  color: transparent;
+}
+`;
+
 export function PdfViewer({
   materialId,
   page,
@@ -43,6 +86,7 @@ export function PdfViewer({
   const errorText = useErrorText();
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pdfDoc, setPdfDoc] = useState<PdfDocumentProxy | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
@@ -107,10 +151,11 @@ export function PdfViewer({
 
     let cancelled = false;
     let renderTask: PdfRenderTask | null = null;
+    let textLayer: { render: () => Promise<void>; cancel: () => void } | null = null;
 
     pdfDoc
       .getPage(safePage)
-      .then((pdfPage) => {
+      .then(async (pdfPage) => {
         if (cancelled) return;
         const viewport = pdfPage.getViewport({ scale: zoom });
         const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
@@ -129,7 +174,28 @@ export function PdfViewer({
           viewport,
           transform,
         });
-        return renderTask.promise;
+        await renderTask.promise;
+
+        if (!cancelled && typeof pdfPage.getTextContent === "function" && textLayerRef.current) {
+          const textEl = textLayerRef.current;
+          textEl.replaceChildren();
+          textEl.style.setProperty("--scale-factor", String(zoom));
+          textEl.style.setProperty("--total-scale-factor", String(zoom));
+          const [textContent, pdfjs] = await Promise.all([
+            pdfPage.getTextContent(),
+            import("pdfjs-dist/legacy/build/pdf.mjs"),
+          ]);
+          if (cancelled) return;
+          const TextLayerCtor = pdfjs.TextLayer;
+          if (typeof TextLayerCtor === "function") {
+            textLayer = new TextLayerCtor({
+              textContentSource: textContent,
+              container: textEl,
+              viewport,
+            });
+            await textLayer.render();
+          }
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return;
@@ -137,7 +203,8 @@ export function PdfViewer({
           typeof err === "object" &&
           err !== null &&
           "name" in err &&
-          (err as { name: string }).name === "RenderingCancelledException"
+          ((err as { name: string }).name === "RenderingCancelledException" ||
+            (err as { name: string }).name === "AbortException")
         ) {
           return;
         }
@@ -147,6 +214,7 @@ export function PdfViewer({
     return () => {
       cancelled = true;
       renderTask?.cancel();
+      textLayer?.cancel();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pdfDoc, safePage, zoom]);
@@ -175,6 +243,7 @@ export function PdfViewer({
 
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="pdf-viewer">
+      <style>{PDF_TEXT_LAYER_CSS}</style>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
         <div className="flex items-center gap-1.5">
           <Button
@@ -272,6 +341,17 @@ export function PdfViewer({
                 ref={canvasRef}
                 data-testid="pdf-canvas"
                 className="block rounded border border-border bg-white shadow-sm"
+              />
+              <div
+                ref={textLayerRef}
+                data-testid="pdf-text-layer"
+                className="textLayer ks-pdf-text-layer pointer-events-auto absolute inset-0 select-text"
+                style={
+                  {
+                    "--scale-factor": zoom,
+                    "--total-scale-factor": zoom,
+                  } as CSSProperties
+                }
               />
               {highlightRects.length > 0 && (
                 <div

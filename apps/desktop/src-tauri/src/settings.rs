@@ -53,6 +53,8 @@ pub struct AppSettings {
     pub pandoc_path: Option<String>,
     #[serde(default)]
     pub typst_path: Option<String>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -64,6 +66,7 @@ impl Default for AppSettings {
             roles: HashMap::new(),
             pandoc_path: None,
             typst_path: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -122,6 +125,7 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
         roles: settings.roles.clone(),
         pandoc_path: normalize_optional_path(settings.pandoc_path.as_deref()),
         typst_path: normalize_optional_path(settings.typst_path.as_deref()),
+        onboarding_completed: settings.onboarding_completed,
     };
 
     let json = serde_json::to_string(&normalized)?;
@@ -159,6 +163,7 @@ mod tests {
         assert_eq!(defaults.output_lang, None);
         assert_eq!(defaults.theme, Theme::System);
         assert!(defaults.roles.is_empty());
+        assert!(!defaults.onboarding_completed);
 
         let mut roles = HashMap::new();
         roles.insert(
@@ -183,6 +188,7 @@ mod tests {
             roles,
             pandoc_path: Some("  /custom/pandoc  ".to_string()),
             typst_path: Some("   ".to_string()),
+            onboarding_completed: true,
         };
         set_settings(&conn, &updated).unwrap();
 
@@ -193,6 +199,14 @@ mod tests {
         assert_eq!(reloaded.roles, updated.roles);
         assert_eq!(reloaded.pandoc_path, Some("/custom/pandoc".to_string()));
         assert_eq!(reloaded.typst_path, None);
+        assert!(reloaded.onboarding_completed);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_onboarding_completed_to_false() {
+        let legacy_json = r#"{"uiLang":"zh-CN","outputLang":null,"theme":"light","roles":{}}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.onboarding_completed);
     }
 
     #[test]

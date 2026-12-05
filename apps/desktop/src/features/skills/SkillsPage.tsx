@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { save } from "@tauri-apps/plugin-dialog";
 import {
   Check,
   Copy,
@@ -9,6 +10,7 @@ import {
   GitCommitHorizontal,
   Info,
   Loader2,
+  Package,
   Pencil,
   Plus,
   Puzzle,
@@ -98,6 +100,8 @@ export function SkillsPage() {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [exportingKsskill, setExportingKsskill] = useState(false);
+  const [exportKsskillSuccess, setExportKsskillSuccess] = useState<string | null>(null);
 
   const [editorState, setEditorState] = useState<{
     mode: "create" | "edit" | "duplicate";
@@ -187,6 +191,10 @@ export function SkillsPage() {
     enabled: Boolean(selectedSlug),
   });
 
+  useEffect(() => {
+    setExportKsskillSuccess(null);
+  }, [selectedSlug]);
+
   const toggleMutation = useMutation({
     mutationFn: ({ slug, enabled }: { slug: string; enabled: boolean }) =>
       api.skillToggle(slug, enabled),
@@ -247,15 +255,37 @@ export function SkillsPage() {
     },
   });
 
-  const handleSavedOrImported = async (detail: SkillDetail) => {
+  const handleSavedOrImported = async (detail: SkillDetail, opts?: { keepOpen?: boolean }) => {
     setEditorState(null);
-    setShowImport(false);
+    if (!opts?.keepOpen) {
+      setShowImport(false);
+    }
     setActionError(null);
     setSelectedSlug(detail.id);
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["skills"] }),
       qc.invalidateQueries({ queryKey: ["skill", detail.id] }),
     ]);
+  };
+
+  const handleExportKsskill = async (skillDetail: SkillDetail) => {
+    if (exportingKsskill) return;
+    setActionError(null);
+    setExportKsskillSuccess(null);
+    try {
+      const outputPath = await save({
+        defaultPath: `${skillDetail.id}.ksskill`,
+        filters: [{ name: "KnowStar Skill Package", extensions: ["ksskill"] }],
+      });
+      if (typeof outputPath !== "string" || !outputPath.trim()) return;
+      setExportingKsskill(true);
+      const res = await api.skillExportKsskill(skillDetail.id, outputPath.trim());
+      setExportKsskillSuccess(t("skills.exportKsskillSuccess", { path: res.outputPath }));
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setExportingKsskill(false);
+    }
   };
 
   const handleExportMd = (detail: SkillDetail) => {
@@ -466,6 +496,16 @@ export function SkillsPage() {
         </div>
       )}
 
+      {exportKsskillSuccess && (
+        <div
+          role="status"
+          data-testid="skill-export-ksskill-success"
+          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+        >
+          {exportKsskillSuccess}
+        </div>
+      )}
+
       {skillsQuery.isLoading ? (
         <div className="py-12 text-center text-sm text-muted-foreground">
           {t("common.loading")}
@@ -663,6 +703,22 @@ export function SkillsPage() {
                       >
                         <Download className="size-3.5" />
                         {t("skills.actions.exportMd")}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid="skill-export-ksskill-btn"
+                        disabled={exportingKsskill}
+                        onClick={() => void handleExportKsskill(detail)}
+                      >
+                        {exportingKsskill ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Package className="size-3.5" />
+                        )}
+                        {t("skills.exportKsskill")}
                       </Button>
 
                       <Button
@@ -980,7 +1036,7 @@ export function SkillsPage() {
       {showImport && (
         <SkillImportModal
           onClose={() => setShowImport(false)}
-          onImported={(imported) => void handleSavedOrImported(imported)}
+          onImported={(imported, opts) => void handleSavedOrImported(imported, opts)}
         />
       )}
 

@@ -6,6 +6,8 @@ import { router } from "@/app/router";
 import { initI18n } from "@/i18n";
 import {
   mockCreateObjectURL,
+  mockDialogOpen,
+  mockDialogSave,
   mockInvoke,
   mockRevokeObjectURL,
   mockState,
@@ -770,5 +772,49 @@ describe("M5 Skills Manager & SKILL.md Frontend E2E (M5-01, M5-02, M5-03)", () =
       await screen.findByText("Three-level lecture notes, knowledge points, and a contextual AI tutor"),
     ).toBeInTheDocument();
     expect(document.documentElement.classList.contains("dark")).toBe(true);
+  });
+
+  it("T1-M5-03-6: SkillsPage exports .ksskill and SkillImportModal imports .ksskill with script-disabled warning", async () => {
+    seedSkillsBase("zh-CN");
+    mockDialogSave.mockResolvedValue("C:\\tmp\\lecture-notes.ksskill");
+    mockDialogOpen.mockResolvedValue("C:\\tmp\\scripted.ksskill");
+    mockState.ksskillImportConfig = {
+      slug: "custom.e2e-ksskill",
+      warnings: ["附带脚本已默认禁用"],
+      skippedScripts: ["scripts/helper.py"],
+    };
+
+    await initI18n("zh-CN");
+    await renderApp("/skills");
+
+    fireEvent.click(await screen.findByTestId("skill-export-ksskill-btn"));
+    await waitFor(() => expect(mockState.ksskillExports).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId("skills-import-btn"));
+    fireEvent.click(await screen.findByTestId("skill-import-ksskill-btn"));
+
+    const warn = await screen.findByTestId("skill-import-warnings");
+    expect(warn).toHaveTextContent("附带脚本已默认禁用");
+    expect(warn).toHaveTextContent("scripts/helper.py");
+  });
+
+  it("T1-M5-02-6: PlaygroundPage toggles smart-skill-toggle and renders auto-selected-skills-badge", async () => {
+    seedSkillsBase("en-US");
+    window.localStorage.removeItem("knowstar.smartSkillMode");
+    mockState.tutorAutoSelectedSkills = ["custom.smart-helper"];
+
+    await initI18n("en-US");
+    await renderApp("/playground");
+
+    const toggle = await screen.findByTestId("smart-skill-toggle");
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+
+    const textarea = await screen.findByPlaceholderText(/Ask something/i);
+    fireEvent.change(textarea, { target: { value: "Explain DP memoization" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    const badge = await screen.findByTestId("auto-selected-skills-badge");
+    expect(badge).toHaveTextContent("custom.smart-helper");
   });
 });

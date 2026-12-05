@@ -346,6 +346,7 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -624,6 +625,7 @@ async fn t3_12_model_caps_override_enables_direct_vision() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();
@@ -746,6 +748,7 @@ async fn t3_15_m0_playground_and_m1_import_db_coexistence() {
                 roles,
                 pandoc_path: None,
                 typst_path: None,
+                onboarding_completed: false,
             },
         )
         .unwrap();

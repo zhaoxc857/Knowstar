@@ -6,6 +6,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { normalizeKnowStarMarkdown } from "@/components/docPlugins";
+import { SelectionActionMenu, type SelectionActionType } from "@/components/SelectionActionMenu";
 import type { MaterialKind, SectionNode } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { findDeepestSection } from "./OutlineSidebar";
@@ -37,6 +38,8 @@ interface TextReaderProps {
   activeCitation?: TextCitationHighlight | null;
   scrollNonce?: number;
   onSelectSection?: (section: SectionNode) => void;
+  enableSelectionMenu?: boolean;
+  onSelectionAction?: (action: SelectionActionType, selectedText: string) => void;
 }
 
 function normalizeHeading(text: string): string {
@@ -82,6 +85,8 @@ export function TextReader({
   activeCitation = null,
   scrollNonce = 0,
   onSelectSection,
+  enableSelectionMenu = false,
+  onSelectionAction,
 }: TextReaderProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -209,11 +214,11 @@ export function TextReader({
 
         {textContent?.trim() ? (
           kind === "txt" ? (
-            <pre className="whitespace-pre-wrap rounded-xl border border-border bg-card p-6 font-mono text-sm leading-7">
+            <pre className="select-text whitespace-pre-wrap rounded-xl border border-border bg-card p-6 font-mono text-sm leading-7">
               {renderHighlightedPre(textContent, activeCitation?.snippet)}
             </pre>
           ) : (
-            <div className="ks-prose rounded-xl border border-border bg-card p-6">
+            <div className="ks-prose select-text rounded-xl border border-border bg-card p-6">
               <ReactMarkdown
                 remarkPlugins={TEXT_READER_REMARK_PLUGINS}
                 rehypePlugins={TEXT_READER_REHYPE_PLUGINS}
@@ -245,6 +250,12 @@ export function TextReader({
           </div>
         )}
       </div>
+      {enableSelectionMenu && onSelectionAction && (
+        <SelectionActionMenu
+          containerRef={containerRef}
+          onAction={onSelectionAction}
+        />
+      )}
     </div>
   );
 }

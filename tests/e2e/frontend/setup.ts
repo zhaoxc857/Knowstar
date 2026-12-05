@@ -212,6 +212,20 @@ export interface MockTutorMessage {
   tokenIn: number;
   tokenOut: number;
   createdAt: string;
+  autoSelectedSkillIds?: string[];
+}
+
+export interface MockInteractiveTemplate {
+  id: string;
+  slug: string;
+  name: Record<string, string>;
+  description: Record<string, string>;
+  category: string;
+  source: string;
+  htmlTemplate: string;
+  jsonSchema: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface MockCostEstimate {
@@ -320,7 +334,7 @@ export interface MockArtifactDetail {
   metadataJson: string;
 }
 
-export type MockExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf";
+export type MockExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf" | "html";
 
 export interface MockExportArtifactRequest {
   format: MockExportFormat;
@@ -499,6 +513,7 @@ export interface MockState {
     roles: Record<string, { providerId: string; model: string }>;
     pandocPath?: string | null;
     typstPath?: string | null;
+    onboardingCompleted?: boolean;
   };
   providers: Array<{
     id: string;
@@ -550,6 +565,44 @@ export interface MockState {
   tutorAutoStream: boolean;
   tutorStreamText: string;
   tutorErrorCode: string | null;
+  tutorAutoSelectedSkills: string[];
+  interactiveTemplates: MockInteractiveTemplate[];
+  ksskillExports: Array<{ slug: string; outputPath: string }>;
+  ksskillImportConfig: { warnings?: string[]; skippedScripts?: string[]; slug?: string } | null;
+  diagnosticsExports: Array<{ outputPath: string }>;
+  updateCheckResult: {
+    status: string;
+    currentVersion: string;
+    latestVersion: string | null;
+    notes: string | null;
+    message: string | null;
+  };
+}
+
+function makeBuiltinInteractiveTemplates(): MockInteractiveTemplate[] {
+  const now = 1_700_000_000_000;
+  const specs: Array<[string, string, string, string]> = [
+    ["flashcards", "study", "交互式闪卡", "Interactive Flashcards"],
+    ["quiz", "practice", "交互式测验", "Interactive Quiz"],
+    ["concept-map", "visual", "概念关系图", "Concept Map"],
+    ["timeline", "visual", "时间线", "Timeline"],
+    ["step-derivation", "math", "分步推导", "Step Derivation"],
+    ["param-explorer", "math", "参数探索器", "Parameter Explorer"],
+    ["comparison-table", "analysis", "对比矩阵", "Comparison Table"],
+    ["mindmap", "visual", "思维导图", "Mind Map"],
+  ];
+  return specs.map(([slug, category, nameZh, nameEn]) => ({
+    id: `tpl-${slug}`,
+    slug,
+    name: { "zh-CN": nameZh, "en-US": nameEn },
+    description: { "zh-CN": `${nameZh}模板`, "en-US": `${nameEn} template` },
+    category,
+    source: "builtin",
+    htmlTemplate: `<!doctype html><html><body><div id="app">${nameEn}</div><script type="application/json" id="ks-data">{}</script></body></html>`,
+    jsonSchema: '{"type":"object"}',
+    createdAt: now,
+    updatedAt: now,
+  }));
 }
 
 export function createInitialMockState(): MockState {
@@ -559,6 +612,7 @@ export function createInitialMockState(): MockState {
       outputLang: null,
       theme: "light",
       roles: {},
+      onboardingCompleted: true,
     },
     providers: [],
     courses: [],
@@ -603,6 +657,18 @@ export function createInitialMockState(): MockState {
     tutorAutoStream: true,
     tutorStreamText: "Mock response ready.",
     tutorErrorCode: null,
+    tutorAutoSelectedSkills: [],
+    interactiveTemplates: makeBuiltinInteractiveTemplates(),
+    ksskillExports: [],
+    ksskillImportConfig: null,
+    diagnosticsExports: [],
+    updateCheckResult: {
+      status: "unconfigured",
+      currentVersion: "0.1.0",
+      latestVersion: null,
+      notes: null,
+      message: "Online updates are not enabled in this build",
+    },
   };
 }
 
@@ -2812,6 +2878,8 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
         content: string;
         contextSnippet?: string | null;
         role?: string | null;
+        addonSkillIds?: string[] | null;
+        smartSkillMode?: boolean | null;
       };
       const session = mockState.tutorSessions.find((s) => s.id === input.sessionId);
       if (!session) throw { code: "tutor_session_not_found", message: String(input.sessionId) };
@@ -2828,6 +2896,12 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       const userMessageId = nextId("tmsg-u");
       const assistantMessageId = nextId("tmsg-a");
       const streamId = nextId("stream");
+      const manualCount = input.addonSkillIds?.length ?? 0;
+      const autoCap = Math.min(2, Math.max(0, 4 - manualCount));
+      const autoSelectedSkillIds =
+        input.smartSkillMode && mockState.tutorAutoSelectedSkills.length > 0
+          ? mockState.tutorAutoSelectedSkills.slice(0, autoCap)
+          : [];
       const list = mockState.tutorMessages[session.id] ?? [];
       list.push({
         id: userMessageId,
@@ -2852,6 +2926,7 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
         tokenIn: 0,
         tokenOut: 0,
         createdAt: nowIso,
+        autoSelectedSkillIds,
       };
       list.push(assistantMsg);
       mockState.tutorMessages[session.id] = list;
@@ -2891,6 +2966,7 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
             citations: [],
             usage: { promptTokens: 5, completionTokens: 4 },
             cancelled: false,
+            autoSelectedSkillIds,
           });
         });
       }
@@ -2898,6 +2974,330 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     }
     case "tutor_cancel":
       return undefined;
+
+    // M4-B: Interactive Templates, Sandbox Repair, Tutor Notes & Quick Flashcards
+    case "interactive_template_list":
+      return structuredClone(
+        mockState.interactiveTemplates.map((tpl) => ({
+          id: tpl.id,
+          slug: tpl.slug,
+          name: tpl.name,
+          description: tpl.description,
+          category: tpl.category,
+          source: tpl.source,
+          createdAt: tpl.createdAt,
+          updatedAt: tpl.updatedAt,
+        })),
+      );
+    case "interactive_template_get": {
+      const idOrSlug = String(args.idOrSlug ?? "");
+      const found = mockState.interactiveTemplates.find(
+        (tpl) => tpl.id === idOrSlug || tpl.slug === idOrSlug,
+      );
+      if (!found) throw { code: "template_not_found", message: idOrSlug };
+      return structuredClone(found);
+    }
+    case "interactive_template_save": {
+      const input = (args.input ?? {}) as {
+        id?: string | null;
+        slug?: string | null;
+        name: Record<string, string>;
+        description?: Record<string, string> | null;
+        category: string;
+        htmlTemplate: string;
+        jsonSchema?: string | null;
+      };
+      const now = Date.now();
+      const slug = input.slug?.trim() || nextId("custom-tpl");
+      const existing = input.id
+        ? mockState.interactiveTemplates.find((tpl) => tpl.id === input.id)
+        : mockState.interactiveTemplates.find((tpl) => tpl.slug === slug);
+      if (existing) {
+        if (existing.source === "builtin") {
+          throw { code: "invalid_input", message: "Cannot overwrite builtin template" };
+        }
+        existing.name = { ...input.name };
+        existing.description = { ...(input.description ?? existing.description) };
+        existing.category = input.category;
+        existing.htmlTemplate = input.htmlTemplate;
+        existing.jsonSchema = input.jsonSchema ?? existing.jsonSchema;
+        existing.updatedAt = now;
+        return structuredClone(existing);
+      }
+      const created: MockInteractiveTemplate = {
+        id: nextId("tpl"),
+        slug,
+        name: { ...input.name },
+        description: { ...(input.description ?? {}) },
+        category: input.category || "custom",
+        source: "custom",
+        htmlTemplate: input.htmlTemplate,
+        jsonSchema: input.jsonSchema ?? '{"type":"object"}',
+        createdAt: now,
+        updatedAt: now,
+      };
+      mockState.interactiveTemplates.push(created);
+      return structuredClone(created);
+    }
+    case "interactive_template_delete": {
+      const id = String(args.id ?? "");
+      const found = mockState.interactiveTemplates.find((tpl) => tpl.id === id);
+      if (!found) throw { code: "template_not_found", message: id };
+      if (found.source === "builtin") {
+        throw { code: "invalid_input", message: "Cannot delete builtin template" };
+      }
+      mockState.interactiveTemplates = mockState.interactiveTemplates.filter((tpl) => tpl.id !== id);
+      return undefined;
+    }
+    case "interactive_artifact_create": {
+      const input = (args.input ?? {}) as {
+        courseId?: string | null;
+        materialId?: string | null;
+        planId?: string | null;
+        templateSlug?: string | null;
+        title: string;
+        ksDataJson?: string | null;
+        rawHtml?: string | null;
+        prompt?: string | null;
+        outLang?: string | null;
+      };
+      if (input.rawHtml && /https?:\/\/[^\s"'<>]+/i.test(input.rawHtml) && /<script/i.test(input.rawHtml)) {
+        throw { code: "sandbox_invalid", message: "External script URLs are forbidden" };
+      }
+      if (input.rawHtml && /ks-lib:\/\/(?!katex|chart|d3|mermaid|matter)[a-z0-9_-]+/i.test(input.rawHtml)) {
+        throw { code: "sandbox_invalid", message: "Unknown ks-lib:// dependency" };
+      }
+      const now = Date.now();
+      const artId = nextId("art-int");
+      const html = input.rawHtml?.trim()
+        ? input.rawHtml
+        : `<!doctype html><html><body><div id="app">${input.title}</div><script type="application/json" id="ks-data">${input.ksDataJson ?? "{}"}</script></body></html>`;
+      const detail: MockArtifactDetail = {
+        summary: {
+          id: artId,
+          courseId: input.courseId ?? null,
+          materialId: input.materialId ?? null,
+          planId: input.planId ?? null,
+          taskId: null,
+          skillId: input.templateSlug ? `interactive.${input.templateSlug}` : "interactive.custom",
+          stage: "learn",
+          outputType: "interactive_html",
+          title: input.title,
+          outLang: input.outLang ?? mockState.settings.uiLang,
+          detailTier: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        contentMd: html,
+        sectionIds: [],
+        citations: {},
+        metadataJson: JSON.stringify({
+          templateSlug: input.templateSlug ?? null,
+          repairRounds: 0,
+          lastRuntimeError: null,
+          citedChunkIds: [],
+          citationCount: 0,
+        }),
+      };
+      mockState.artifacts.push(detail);
+      return structuredClone(detail);
+    }
+    case "interactive_artifact_repair": {
+      const artifactId = String(args.artifactId ?? "");
+      const art = mockState.artifacts.find(
+        (a) => a.summary.id === artifactId && !mockState.deletedArtifactIds.includes(a.summary.id),
+      );
+      if (!art) throw { code: "artifact_not_found", message: artifactId };
+      let meta: Record<string, unknown> = {};
+      try {
+        meta = JSON.parse(art.metadataJson || "{}") as Record<string, unknown>;
+      } catch {
+        meta = {};
+      }
+      const currentRounds = typeof meta.repairRounds === "number" ? meta.repairRounds : 0;
+      if (currentRounds >= 2) {
+        throw { code: "repair_limit_exceeded", message: "Maximum repair rounds (2) exceeded" };
+      }
+      const nextRound = currentRounds + 1;
+      meta.repairRounds = nextRound;
+      art.metadataJson = JSON.stringify(meta);
+      art.summary.updatedAt = Date.now();
+      return {
+        artifact: structuredClone(art),
+        repairRound: nextRound,
+        maxRounds: 2,
+        repairedSummary: "Repaired runtime error cleanly",
+      };
+    }
+    case "tutor_save_to_note": {
+      const input = (args.input ?? {}) as {
+        sessionId: string;
+        messageIds?: string[] | null;
+        title?: string | null;
+      };
+      const session = mockState.tutorSessions.find((s) => s.id === input.sessionId);
+      if (!session) throw { code: "tutor_session_not_found", message: input.sessionId };
+      const allMsgs = (mockState.tutorMessages[session.id] ?? []).filter((m) => m.role !== "system");
+      const picked =
+        input.messageIds && input.messageIds.length > 0
+          ? allMsgs.filter((m) => input.messageIds!.includes(m.id))
+          : allMsgs;
+      const body = picked.map((m) => `### ${m.role}\n\n${m.content}`).join("\n\n");
+      const now = Date.now();
+      const artId = nextId("art-note");
+      const citations: Record<string, MockResolvedChunk> = {};
+      for (const m of picked) {
+        for (const c of m.citations ?? []) {
+          citations[c.chunkId] = c;
+        }
+      }
+      const detail: MockArtifactDetail = {
+        summary: {
+          id: artId,
+          courseId: session.scopeType === "course" ? session.scopeId : null,
+          materialId: session.materialId,
+          planId: session.scopeType === "plan" ? session.scopeId : null,
+          taskId: null,
+          skillId: "tutor.note",
+          stage: "learn",
+          outputType: "document",
+          title: input.title?.trim() || `${session.title} Note`,
+          outLang: mockState.settings.outputLang ?? mockState.settings.uiLang,
+          detailTier: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        contentMd: body || "# Tutor Note",
+        sectionIds: [],
+        citations,
+        metadataJson: "{}",
+      };
+      mockState.artifacts.push(detail);
+      return structuredClone(detail);
+    }
+    case "flashcard_create": {
+      const input = (args.input ?? {}) as {
+        courseId?: string | null;
+        materialId?: string | null;
+        planId?: string | null;
+        kpId?: string | null;
+        front: string;
+        back: string;
+        tags?: string[] | null;
+      };
+      if (!input.front?.trim() || !input.back?.trim()) {
+        throw { code: "invalid_input", message: "front and back are required" };
+      }
+      let resolvedCourseId = input.courseId ?? null;
+      if (!resolvedCourseId && input.materialId) {
+        resolvedCourseId = mockState.materials.find((m) => m.id === input.materialId)?.courseId ?? null;
+      }
+      if (!resolvedCourseId && input.planId) {
+        resolvedCourseId = mockState.plans.find((p) => p.id === input.planId)?.courseId ?? null;
+      }
+      if (!resolvedCourseId) {
+        throw { code: "invalid_input", message: "Unable to resolve courseId" };
+      }
+      const now = Date.now();
+      const fc: MockFlashcard = {
+        id: nextId("fc"),
+        courseId: resolvedCourseId,
+        kpId: input.kpId ?? null,
+        kpTitle: null,
+        front: input.front.trim(),
+        back: input.back.trim(),
+        tags: [...(input.tags ?? [])],
+        sourceTaskId: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (mockState.flashcards) {
+        mockState.flashcards.push(fc);
+      } else {
+        mockState.flashcards = [fc];
+      }
+      mockState.reviewCards.push({
+        id: nextId("rc"),
+        courseId: resolvedCourseId,
+        flashcardId: fc.id,
+        kpId: fc.kpId,
+        front: fc.front,
+        back: fc.back,
+        tags: fc.tags,
+        state: "new",
+        reps: 0,
+        lapses: 0,
+        stability: 1,
+        difficulty: 5,
+        dueAt: now,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return structuredClone(fc);
+    }
+
+    // M5-B: .ksskill Packaging
+    case "skill_export_ksskill": {
+      const slug = String(args.slug ?? "");
+      const outputPath = String(args.outputPath ?? "");
+      const found = mockState.skills.find((s) => s.id === slug);
+      if (!found) throw { code: "skill_not_found", message: slug };
+      mockState.ksskillExports.push({ slug, outputPath });
+      return {
+        outputPath,
+        slug,
+        bytesWritten: 2048,
+        fileCount: 4,
+      };
+    }
+    case "skill_import_ksskill": {
+      const archivePath = String(args.archivePath ?? "");
+      if (!archivePath.trim()) {
+        throw { code: "package_invalid", message: "archivePath cannot be empty" };
+      }
+      const cfg = mockState.ksskillImportConfig;
+      const slug = cfg?.slug ?? `custom.ksskill-${seq++}`;
+      const now = Date.now();
+      const skill: MockSkill = {
+        id: slug,
+        version: "1.0.0",
+        source: "custom",
+        stage: "learn",
+        scope: ["course", "material"],
+        name: { "zh-CN": slug, "en-US": slug },
+        description: { "zh-CN": "Imported .ksskill", "en-US": "Imported .ksskill" },
+        params: {},
+        enabled: true,
+        outputType: "document",
+      };
+      const detail = synthesizeSkillDetail(skill);
+      detail.createdAt = now;
+      detail.updatedAt = now;
+      mockState.skills.push(skill);
+      mockState.skillDetails[slug] = detail;
+      return {
+        skill: structuredClone(detail),
+        warnings: cfg?.warnings ?? [],
+        skippedScripts: cfg?.skippedScripts ?? [],
+      };
+    }
+
+    // M6-B: Diagnostics & Updater
+    case "diagnostics_export_bundle": {
+      const outputPath = String(args.outputPath ?? "");
+      if (!outputPath.trim()) {
+        throw { code: "invalid_input", message: "outputPath cannot be empty" };
+      }
+      mockState.diagnosticsExports.push({ outputPath });
+      return {
+        outputPath,
+        bytesWritten: 4096,
+        logFileCount: 2,
+        crashLogCount: 1,
+      };
+    }
+    case "app_check_update":
+      return structuredClone(mockState.updateCheckResult);
     default:
       throw { code: "unknown", message: `Unmocked IPC command: ${cmd}` };
   }
@@ -2945,6 +3345,8 @@ afterEach(() => {
   mockState.tutorErrorCode = null;
   mockState.tutorAutoStream = true;
   mockState.tutorStreamText = "Mock response ready.";
+  mockState.tutorAutoSelectedSkills = [];
+  mockState.ksskillImportConfig = null;
   useTutorDrawerStore.setState({
     isOpen: false,
     selectedSessionId: null,

@@ -175,6 +175,28 @@ impl AppError {
             format!("Tutor session not found: {id}"),
         )
     }
+
+    pub fn template_not_found(id: &str) -> Self {
+        Self::new("template_not_found", format!("Template not found: {id}"))
+    }
+
+    pub fn sandbox_invalid(reason: impl std::fmt::Display) -> Self {
+        Self::new("sandbox_invalid", format!("Invalid sandbox HTML: {reason}"))
+    }
+
+    pub fn repair_limit_exceeded() -> Self {
+        Self::new(
+            "repair_limit_exceeded",
+            "Maximum repair rounds (2) exceeded",
+        )
+    }
+
+    pub fn package_invalid(reason: impl std::fmt::Display) -> Self {
+        Self::new(
+            "package_invalid",
+            format!("Invalid skill package: {reason}"),
+        )
+    }
 }
 
 impl fmt::Display for AppError {

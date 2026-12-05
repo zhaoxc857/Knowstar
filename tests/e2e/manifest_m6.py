@@ -145,4 +145,37 @@ M6_TESTS: List[TestEntry] = [
         "Live Windows desktop bundle verifies models dir and export binaries cleanly",
         milestone="m6",
     ),
+    # -----------------------------------------------------------------------
+    # M6-B: Onboarding, Diagnostics Bundle, Redaction & Updater Fallback
+    # -----------------------------------------------------------------------
+    TestEntry(
+        "T1-M6-06",
+        "M6-01",
+        1,
+        "frontend",
+        "frontend/m0_baseline.test.tsx",
+        "T1-M6-06:",
+        "OnboardingModal 3-step flow, reopen from GeneralSettings, diagnostics export, and updater fallback",
+        milestone="m6",
+    ),
+    TestEntry(
+        "T1-M6-07",
+        "M6-01",
+        1,
+        "rust",
+        "rust_e2e/tests/m6_release_e2e.rs",
+        "t1_m6b_01_diagnostics_redaction_rotation_zip_and_updater_fallback",
+        "Panic/log secret redaction, 20MB rotation, diagnostics zip, onboarding_completed, and updater fallback",
+        milestone="m6",
+    ),
+    TestEntry(
+        "T1-M6-08",
+        "M6-01",
+        1,
+        "contracts",
+        "contracts/test_m4b_m5b_m6b_contracts.py",
+        "test_m4b_m5b_m6b_migration_ipc_and_dto_parity",
+        "Migration 0008, 12 new IPC commands, DTO parity, error codes, and updater safety contracts",
+        milestone="m6",
+    ),
 ]
