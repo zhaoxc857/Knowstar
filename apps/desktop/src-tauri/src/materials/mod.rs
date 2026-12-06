@@ -337,6 +337,12 @@ pub fn course_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
         params![id, now],
     )?;
     tx.execute(
+        "UPDATE paper SET material_id = NULL, updated_at = ?2
+         WHERE material_id IN (SELECT id FROM material WHERE course_id = ?1)
+           AND deleted_at IS NULL",
+        params![id, now],
+    )?;
+    tx.execute(
         "UPDATE material SET deleted_at = ?2, updated_at = ?2 WHERE course_id = ?1 AND deleted_at IS NULL",
         params![id, now],
     )?;
@@ -528,6 +534,10 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     tx.execute("DELETE FROM chunk_vec WHERE material_id = ?1", [id])?;
     tx.execute("DELETE FROM chunk WHERE material_id = ?1", [id])?;
     tx.execute("DELETE FROM plan_material WHERE material_id = ?1", [id])?;
+    tx.execute(
+        "UPDATE paper SET material_id = NULL, updated_at = ?2 WHERE material_id = ?1 AND deleted_at IS NULL",
+        params![id, now],
+    )?;
     tx.execute(
         "UPDATE material SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
         params![id, now],

@@ -104,7 +104,13 @@ fn resolve_eligible_material_ids(
     course_id: Option<&str>,
     material_id: Option<&str>,
     plan_id: Option<&str>,
+    material_ids: Option<&[String]>,
 ) -> AppResult<Vec<String>> {
+    if let Some(mids) = material_ids
+        && mids.iter().all(|s| s.trim().is_empty())
+    {
+        return Ok(Vec::new());
+    }
     let mut sql = String::from(
         "SELECT m.id
          FROM material m
@@ -132,6 +138,22 @@ fn resolve_eligible_material_ids(
         );
         bind.push(SqlValue::Text(pid.to_string()));
     }
+    if let Some(mids) = material_ids {
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = mids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+            .collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; unique.len()].join(", ");
+        sql.push_str(&format!(" AND m.id IN ({placeholders})"));
+        for mid in unique {
+            bind.push(SqlValue::Text(mid));
+        }
+    }
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
     let mut ids = Vec::new();
@@ -147,9 +169,10 @@ fn lexical_fallback_chunk_ids(
     course_id: Option<&str>,
     material_id: Option<&str>,
     plan_id: Option<&str>,
+    material_ids: Option<&[String]>,
     limit: usize,
 ) -> AppResult<Vec<String>> {
-    let eligible = resolve_eligible_material_ids(conn, course_id, material_id, plan_id)?;
+    let eligible = resolve_eligible_material_ids(conn, course_id, material_id, plan_id, material_ids)?;
     if eligible.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -396,6 +419,7 @@ pub async fn build_tutor_context_with_addons(
         rag_course_id,
         rag_material_id,
         rag_plan_id,
+        rag_material_ids,
         entity_sections,
         priority_chunk_ids,
         prior_messages,
@@ -408,12 +432,92 @@ pub async fn build_tutor_context_with_addons(
         let mut rag_course_id: Option<String> = None;
         let mut rag_material_id: Option<String> = eff_material_id.clone();
         let mut rag_plan_id: Option<String> = None;
+        let mut rag_material_ids: Option<Vec<String>> = None;
 
         if rag_material_id.is_none() {
             match session.scope_type.as_str() {
                 "course" => rag_course_id = session.scope_id.clone(),
                 "plan" => rag_plan_id = session.scope_id.clone(),
                 _ => {}
+            }
+        }
+
+        if session.scope_type == "paper"
+            && let Some(ref pid) = session.scope_id
+            && let Ok(paper) = crate::research::research_paper_get(&conn, pid)
+        {
+            if rag_material_id.is_none() {
+                rag_material_id = paper.material_id.clone();
+            }
+            if rag_material_id.is_none() {
+                rag_material_ids = Some(Vec::new());
+            }
+            let mut lines = vec![format!("### [Paper Metadata]\n- Title: {}", paper.title)];
+            if !paper.authors.is_empty() {
+                lines.push(format!("- Authors: {}", paper.authors.join(", ")));
+            }
+            if let Some(y) = paper.year {
+                lines.push(format!("- Year: {y}"));
+            }
+            if let Some(ref v) = paper.venue {
+                lines.push(format!("- Venue: {v}"));
+            }
+            if let Some(ref d) = paper.doi {
+                lines.push(format!("- DOI: {d}"));
+            }
+            if let Some(ref ab) = paper.abstract_text {
+                lines.push(format!("- Abstract: {}", ab.trim()));
+            }
+            entity_sections.push(lines.join("\n"));
+        } else if session.scope_type == "research_project"
+            && let Some(ref proj_id) = session.scope_id
+        {
+            let mut stmt = conn.prepare(
+                "SELECT p.id, p.title, p.year, p.material_id
+                 FROM research_project_paper rpp
+                 JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
+                 WHERE rpp.project_id = ?1
+                 ORDER BY rpp.added_at ASC",
+            )?;
+            let rows = stmt.query_map([proj_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i32>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            let mut proj_mat_ids = Vec::new();
+            let mut summary_lines = vec!["### [Research Project Papers]".to_string()];
+            for r in rows.flatten() {
+                let (_pid, ptitle, pyear, mat_opt) = r;
+                if let Some(mid) = mat_opt {
+                    let ready: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM material m
+                                JOIN course c ON c.id = m.course_id
+                                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
+                             )",
+                            [&mid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    if ready {
+                        proj_mat_ids.push(mid);
+                    }
+                }
+                if let Some(y) = pyear {
+                    summary_lines.push(format!("- {ptitle} ({y})"));
+                } else {
+                    summary_lines.push(format!("- {ptitle}"));
+                }
+            }
+            if rag_material_id.is_none() {
+                rag_material_ids = Some(proj_mat_ids);
+            }
+            if summary_lines.len() > 1 {
+                entity_sections.push(summary_lines.join("\n"));
             }
         }
 
@@ -494,6 +598,7 @@ pub async fn build_tutor_context_with_addons(
             rag_course_id,
             rag_material_id,
             rag_plan_id,
+            rag_material_ids,
             entity_sections,
             priority_chunk_ids,
             prior_messages,
@@ -509,12 +614,13 @@ pub async fn build_tutor_context_with_addons(
         None => user_query.trim().to_string(),
     };
 
-    let rag_result = search::rag_search(
+    let rag_result = search::rag_search_materials(
         state,
         rag_query.clone(),
         rag_course_id.clone(),
         rag_material_id.clone(),
         rag_plan_id.clone(),
+        rag_material_ids.clone(),
         Some(clamped_k),
     )
     .await;
@@ -530,6 +636,7 @@ pub async fn build_tutor_context_with_addons(
                 rag_course_id.as_deref(),
                 rag_material_id.as_deref(),
                 rag_plan_id.as_deref(),
+                rag_material_ids.as_deref(),
                 clamped_k as usize,
             )?
         }

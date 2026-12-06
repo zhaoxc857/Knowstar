@@ -43,6 +43,14 @@ impl CommunitySkillAsset {
 }
 
 const DEFAULT_SCOPE: &[&str] = &["section", "material", "course", "plan"];
+const RESEARCH_AND_STUDY_SCOPE: &[&str] = &[
+    "section",
+    "material",
+    "course",
+    "plan",
+    "paper",
+    "research_project",
+];
 const STARS_VERIFIED_DATE: &str = "2026-12-05";
 
 pub const COMMUNITY_SKILLS: &[CommunitySkillAsset] = &[
@@ -304,6 +312,58 @@ pub const COMMUNITY_SKILLS: &[CommunitySkillAsset] = &[
         skill_md: include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../skills/community/frontend-slides/SKILL.md"
+        )),
+    },
+    CommunitySkillAsset {
+        slug: "community.literature-review",
+        version: "1.11",
+        stage: "any",
+        scope: RESEARCH_AND_STUDY_SCOPE,
+        name_zh: "系统性文献综述 (Literature Review)",
+        name_en: "Systematic Literature Review",
+        description_zh: "遵循系统性综述方法论（主题综合、证据对比、研究空白识别与严格引证），基于检索上下文生成高质量学术文献综述。",
+        description_en: "Conduct systematic, scoping, and narrative literature reviews with thematic synthesis, evidence comparison, gap identification, and verified citations.",
+        output_type: "document",
+        repo: "K-Dense-AI/scientific-agent-skills",
+        repo_url: "https://github.com/K-Dense-AI/scientific-agent-skills",
+        url: "https://github.com/K-Dense-AI/scientific-agent-skills/blob/4c84072e38c381581b8217a314211d24cc20a4d3/skills/literature-review/SKILL.md",
+        stars: 59_598,
+        stars_verified_at: STARS_VERIFIED_DATE,
+        license: "MIT",
+        author: "K-Dense Inc.",
+        commit_sha: "4c84072e38c381581b8217a314211d24cc20a4d3",
+        category: "research",
+        path: "skills/literature-review/SKILL.md",
+        adapted_note: "Runs in pure RAG prompt mode with no shell, file, or external-script execution. Disable optional `scripts/*.py` (`search_databases.py`, `verify_citations.py`, `generate_pdf.py`, `generate_schematic.py`), `parallel-cli`, and relative `references/*.md` / `assets/*.md` file reads; ground all claims directly in KnowStar's retrieved chunks (`[[cite:<chunkId>|p.<page>]]`).",
+        skill_md: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../skills/community/literature-review/SKILL.md"
+        )),
+    },
+    CommunitySkillAsset {
+        slug: "community.research-paper-writing",
+        version: "1.0.0",
+        stage: "any",
+        scope: RESEARCH_AND_STUDY_SCOPE,
+        name_zh: "学术论文写作与审稿自查",
+        name_en: "Research Paper Writing",
+        description_zh: "面向 ML/CV/NLP 科研论文的结构优化、单段单义改写、主张-证据对齐校验与对抗式自我审稿。",
+        description_en: "Improve academic paper structure, paragraph flow (one message per paragraph), claim-evidence alignment, and adversarial self-review for ML/CV/NLP papers.",
+        output_type: "document",
+        repo: "Master-cai/Research-Paper-Writing-Skills",
+        repo_url: "https://github.com/Master-cai/Research-Paper-Writing-Skills",
+        url: "https://github.com/Master-cai/Research-Paper-Writing-Skills/blob/77e7c2c1ba06f7d71844873147665437a03aac1b/research-paper-writing/SKILL.md",
+        stars: 8_820,
+        stars_verified_at: STARS_VERIFIED_DATE,
+        license: "MIT",
+        author: "Xudong Cai (@Master-cai)",
+        commit_sha: "77e7c2c1ba06f7d71844873147665437a03aac1b",
+        category: "research",
+        path: "research-paper-writing/SKILL.md",
+        adapted_note: "Runs in pure RAG prompt mode with no shell, file, or external-script execution. Ignore relative links to external `references/*.md` files and rely solely on the embedded principles and KnowStar retrieved context (`[[cite:<chunkId>|p.<page>]]`).",
+        skill_md: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../skills/community/research-paper-writing/SKILL.md"
         )),
     },
 ];

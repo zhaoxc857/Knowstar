@@ -5,7 +5,7 @@ use crate::error::{AppError, AppResult};
 use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::{
-    plan_section_batches, resolve_role_target, resolve_scope_context_with_options,
+    plan_section_batches, resolve_role_target, resolve_scope_context_with_options_and_papers,
 };
 use crate::skills::loader::{SkillStepDef, StepKind, get_skill_bundle, resolve_addon_skill_guidance};
 use crate::skills::template::resolve_out_lang;
@@ -30,6 +30,16 @@ pub fn estimate_skill_cost_with_addons(
     secrets: &dyn crate::secrets::SecretStore,
     req: &RunSkillRequest,
     addon_skill_ids: Option<&[String]>,
+) -> AppResult<CostEstimate> {
+    estimate_skill_cost_with_addons_and_papers(conn, secrets, req, addon_skill_ids, None)
+}
+
+pub fn estimate_skill_cost_with_addons_and_papers(
+    conn: &Connection,
+    secrets: &dyn crate::secrets::SecretStore,
+    req: &RunSkillRequest,
+    addon_skill_ids: Option<&[String]>,
+    paper_ids: Option<&[String]>,
 ) -> AppResult<CostEstimate> {
     let skill = get_skill_bundle(conn, &req.skill_id)?;
     if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
@@ -59,14 +69,24 @@ pub fn estimate_skill_cost_with_addons(
     let _out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
     let detail = crate::tasks::runner::resolve_detail_param(&skill.definition, req)?;
 
-    let allow_empty_materials = matches!(skill.definition.stage.as_str(), "mistakes" | "review");
-    let scope = resolve_scope_context_with_options(
+    let allow_empty_materials =
+        matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research");
+    let scope = resolve_scope_context_with_options_and_papers(
         conn,
         &req.scope_kind,
         &req.scope_id,
         req.section_ids.as_deref(),
         allow_empty_materials,
+        paper_ids,
     )?;
+    if skill.definition.id == "ks.research.compare-matrix"
+        && !(2..=12).contains(&scope.paper_ids.len())
+    {
+        return Err(AppError::invalid_input(format!(
+            "ks.research.compare-matrix requires 2 to 12 selected papers (got {})",
+            scope.paper_ids.len()
+        )));
+    }
 
     let main_target = resolve_role_target(conn, secrets, ModelRole::Main)?;
     let reasoner_target = if detail == "deep" {

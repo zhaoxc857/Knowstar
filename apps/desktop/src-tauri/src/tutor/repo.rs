@@ -63,6 +63,8 @@ pub fn normalize_scope_type(raw: Option<&str>) -> AppResult<String> {
         Some("kp") => Ok("kp".to_string()),
         Some("mistake") => Ok("mistake".to_string()),
         Some("artifact") => Ok("artifact".to_string()),
+        Some("paper") => Ok("paper".to_string()),
+        Some("research_project") => Ok("research_project".to_string()),
         Some(other) => Err(AppError::invalid_input(format!(
             "Unsupported tutor scopeType: {other}"
         ))),
@@ -190,6 +192,25 @@ pub fn validate_session_scope_and_refs(
             scope_id = Some(art.summary.id.clone());
             artifact_id = Some(art.summary.id);
             derived_title = Some(art.summary.title);
+        }
+        "paper" => {
+            let pid = scope_id
+                .as_deref()
+                .ok_or_else(|| AppError::invalid_input("scopeId is required for paper scope"))?;
+            let paper = crate::research::research_paper_get(conn, pid)?;
+            scope_id = Some(paper.id.clone());
+            if material_id.is_none() {
+                material_id = paper.material_id.clone();
+            }
+            derived_title = Some(paper.title);
+        }
+        "research_project" => {
+            let proj_id = scope_id.as_deref().ok_or_else(|| {
+                AppError::invalid_input("scopeId is required for research_project scope")
+            })?;
+            let proj = crate::research::research_project_get(conn, proj_id)?;
+            scope_id = Some(proj.id.clone());
+            derived_title = Some(proj.title);
         }
         _ => {}
     }

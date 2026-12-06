@@ -24,13 +24,16 @@ m3 = ["m3_a", "m3_b"]
 r2 = ["m2", "m3"]
 m4 = ["m2", "m3"]
 m5 = ["m2"]
+research = ["m5"]
 
 [dependencies]
+futures-util = "0.3"
 knowstar = { path = "../../../apps/desktop/src-tauri" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 tokio-util = "0.7"

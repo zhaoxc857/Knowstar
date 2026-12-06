@@ -2,7 +2,7 @@
 
 KnowStar is licensed under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (see repository root `LICENSE`).
 
-This directory bundles 10 curated, opt-in (default `enabled = false`) community agent skills from canonical upstream GitHub repositories. Each `skills/community/<name>/SKILL.md` file is stored **byte-for-byte verbatim** from the pinned 40-character commit SHA listed below. All 10 skills carry **MIT** or **Apache-2.0** licenses verified compatible with `AGPL-3.0-only` on **2026-12-05 UTC** (GitHub star counts are snapshots verified on `2026-12-05`).
+This directory bundles 12 curated, opt-in (default `enabled = false`) community agent skills from canonical upstream GitHub repositories. Each `skills/community/<name>/SKILL.md` file is stored **byte-for-byte verbatim** from the pinned 40-character commit SHA listed below. All 12 skills carry **MIT** or **Apache-2.0** licenses verified compatible with `AGPL-3.0-only` on **2026-12-05 UTC** (GitHub star counts are snapshots verified on `2026-12-05`).
 
 ---
 
@@ -34,6 +34,8 @@ The full text of the Apache License, Version 2.0 (copied verbatim from `anthropi
 | 8 | `community.i-have-adhd` | [ayghri/i-have-adhd](https://github.com/ayghri/i-have-adhd) (`main`) | 64,429 | `MIT` | `f53642f735fc59f0b869111816cdb9b2ee958820` | `skills/i-have-adhd/SKILL.md` | Copyright (c) 2026 Ayoub Ghriss | 7,201 B — `88955c019bbb1419ff4b49dbb1f80a867467de6233d7865af2e06a7d7b76c7d3` |
 | 9 | `community.brainstorming` | [obra/superpowers](https://github.com/obra/superpowers) (`main`) | 332,962 | `MIT` | `22f0b463e7a5e579904dd6211a520321035526f7` | `skills/brainstorming/SKILL.md` | Copyright (c) 2025 Jesse Vincent | 15,190 B — `2c9ca71f94886f9ca9f4aef055f7cafb3e1a9bdf3aeebf8f4cb547c69405d207` |
 | 10 | `community.frontend-slides` | [zarazhangrui/frontend-slides](https://github.com/zarazhangrui/frontend-slides) (`main`) | 33,795 | `MIT` | `9906a34d640d2111f724544cbc50f7f130569ae1` | `SKILL.md` | Copyright (c) 2025 Zara Zhang | 28,187 B — `832994fe1dfcce2aa7ceca9a1b7b708eca94becef242713999855f4e946cf4d5` |
+| 11 | `community.literature-review` | [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills) (`main`) | 59,598 | `MIT` | `4c84072e38c381581b8217a314211d24cc20a4d3` | `skills/literature-review/SKILL.md` | Copyright (c) 2025 K-Dense Inc. | 12,869 B — `16a9e85bcdcb9bb859e1646bf836e51b22900445ba2e367d8d75be05b5a5cba8` |
+| 12 | `community.research-paper-writing` | [Master-cai/Research-Paper-Writing-Skills](https://github.com/Master-cai/Research-Paper-Writing-Skills) (`main`) | 8,820 | `MIT` | `77e7c2c1ba06f7d71844873147665437a03aac1b` | `research-paper-writing/SKILL.md` | Copyright (c) 2026 Master-cai (Xudong Cai) | 4,834 B — `62ef11c06f2796c74e55ab24908ed31bafebfa0f1b736499d1615ac374cf7f6d` |
 
 \* `K-Dense-AI/scientific-agent-skills` carries a root `LICENSE.md` (`MIT`), while `skills/markdown-mermaid-writing/SKILL.md` declares per-skill `license: Apache-2.0` in its frontmatter with original authorship attributed to Clayton Young / Superior Byte Works, LLC (`@borealBytes`) at `https://github.com/SuperiorByteWorks-LLC/agent-project` and K-Dense Team (`K-Dense Inc.`). KnowStar honors the more explicit per-skill `Apache-2.0` terms and preserves full upstream attribution.
 
@@ -43,7 +45,7 @@ The full text of the Apache License, Version 2.0 (copied verbatim from `anthropi
 
 ### MIT-Licensed Components
 
-The following 8 skills (7 canonical repositories) are licensed under the MIT License:
+The following 10 skills (8 canonical repositories) are licensed under the MIT License:
 
 1. **`obsidian-markdown`** — `https://github.com/obsidianmd/obsidian-skills` (`LICENSE` at `9c9560a870fd490b0e1a847f2c8401a50e2d931d`)
    - Copyright (c) 2026 Steph Ango (`@kepano`)
@@ -61,6 +63,10 @@ The following 8 skills (7 canonical repositories) are licensed under the MIT Lic
    - Copyright (c) 2025 Jesse Vincent
 8. **`frontend-slides`** — `https://github.com/zarazhangrui/frontend-slides` (`LICENSE` at `9906a34d640d2111f724544cbc50f7f130569ae1`)
    - Copyright (c) 2025 Zara Zhang
+9. **`literature-review`** — `https://github.com/K-Dense-AI/scientific-agent-skills` (`LICENSE.md` at `4c84072e38c381581b8217a314211d24cc20a4d3`)
+   - Copyright (c) 2025 K-Dense Inc.
+10. **`research-paper-writing`** — `https://github.com/Master-cai/Research-Paper-Writing-Skills` (`LICENSE` at `77e7c2c1ba06f7d71844873147665437a03aac1b`)
+   - Copyright (c) 2026 Master-cai (Xudong Cai)
 
 #### MIT License Text
 

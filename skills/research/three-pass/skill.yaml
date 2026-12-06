@@ -1,0 +1,41 @@
+id: ks.research.three-pass
+version: "1.0.0"
+name:
+  zh-CN: Keshav 三遍精读法
+  en-US: Keshav Three-Pass Deep Reading
+description:
+  zh-CN: 按 Keshav 三遍精读法拆解论文（类别与贡献、图表与方法脉络、虚拟复现与批判性验证），附原文页码引用与 Mermaid 流程图。
+  en-US: Analyze a paper using Keshav's three-pass method (5 Cs overview, figures/methods, virtual re-implementation & critique) with inline citations and Mermaid diagrams.
+stage: research
+scope:
+  - paper
+  - material
+params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 48
+      include_neighbors: true
+  - id: read
+    use: llm
+    role: main
+    prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ read.output }}"

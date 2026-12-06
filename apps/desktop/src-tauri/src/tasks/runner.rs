@@ -6,19 +6,21 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::settings;
 use crate::learning::mastery::build_mastery_summary_sorted;
 use crate::learning::mistakes::{MistakeListFilter, mistake_get, mistakes_list};
 use crate::learning::preview::build_prereq_context;
+use crate::research::{PaperTldrCard, PaperView, ReproChecklistItem, research_paper_get, research_paper_get_by_material};
+use crate::settings;
 use crate::skills::executor::{
     FlashcardsEnvelope, KnowledgePointsEnvelope, QuestionsEnvelope, ReduceInputs, ScopeContext,
     ScopeSectionItem, execute_llm_step, execute_reduce_step, execute_render_step,
     execute_retrieve_step, execute_validate_step, execute_vision_step,
-    persist_document_artifact_with_addons,
-    persist_flashcards_from_skill, persist_knowledge_points, persist_mistake_classification,
-    persist_questions_from_skill, persist_questions_from_skill_returning_ids, plan_section_batches,
-    resolve_ctx_ref, resolve_scope_context_with_options,
+    persist_document_artifact_with_options, persist_flashcards_from_skill,
+    persist_knowledge_points, persist_mistake_classification, persist_questions_from_skill,
+    persist_questions_from_skill_returning_ids, plan_section_batches, resolve_ctx_ref,
+    resolve_scope_context_with_options_and_papers,
 };
 use crate::skills::loader::{
     SkillDefinition, SkillStepDef, StepKind, extract_addon_ids_from_extra_params, get_skill_bundle,
@@ -28,7 +30,7 @@ use crate::skills::template::{
     build_jinja_env, eval_when, render_inline_template, resolve_out_lang,
 };
 use crate::state::AppState;
-use crate::tasks::estimator::estimate_skill_cost_with_addons;
+use crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers;
 use crate::tasks::repo::{
     NewTaskStep, TaskStepRecord, checkpoint_step_completed, checkpoint_step_failed,
     checkpoint_step_running, checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
@@ -157,6 +159,214 @@ pub(crate) fn step_output_for_context(raw_output_json: &str) -> serde_json::Valu
     }
 }
 
+fn extract_paper_ids_from_extra_params(extra: &serde_json::Value) -> Option<Vec<String>> {
+    let arr = extra.get("paperIds")?.as_array()?;
+    let ids: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ids.is_empty() { None } else { Some(ids) }
+}
+
+fn format_single_paper_context(p: &PaperView) -> String {
+    let mut lines = vec![format!("Title: {}", p.title)];
+    if !p.authors.is_empty() {
+        lines.push(format!("Authors: {}", p.authors.join(", ")));
+    }
+    if let Some(y) = p.year {
+        lines.push(format!("Year: {y}"));
+    }
+    if let Some(ref v) = p.venue {
+        lines.push(format!("Venue: {v}"));
+    }
+    if let Some(ref d) = p.doi {
+        lines.push(format!("DOI: {d}"));
+    }
+    if let Some(ref a) = p.arxiv_id {
+        lines.push(format!("arXiv: {a}"));
+    }
+    lines.push(format!(
+        "PDF Indexed: {}",
+        if p.material_id.is_some() { "yes" } else { "no (metadata-only)" }
+    ));
+    if let Some(ref ab) = p.abstract_text {
+        lines.push(format!("Abstract: {}", ab.trim()));
+    }
+    lines.join("\n")
+}
+
+fn format_multi_papers_context(papers: &[PaperView]) -> String {
+    papers
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| format!("[P{}]\n{}", idx + 1, format_single_paper_context(p)))
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+fn extract_last_fenced_json(md: &str) -> Option<String> {
+    let mut blocks = Vec::new();
+    let mut rest = md;
+    while let Some(pos) = rest.find("```") {
+        let after = &rest[pos + 3..];
+        let Some(nl) = after.find('\n') else {
+            break;
+        };
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body_start = &after[nl + 1..];
+        let Some(end_pos) = body_start.find("```") else {
+            break;
+        };
+        let body = body_start[..end_pos].trim();
+        if (lang == "json" || lang.is_empty()) && (body.starts_with('{') || body.starts_with('[')) {
+            blocks.push(body.to_string());
+        }
+        rest = &body_start[end_pos + 3..];
+    }
+    blocks.pop()
+}
+
+fn parse_quick_card_from_md(md: &str, now: i64) -> Option<PaperTldrCard> {
+    if let Some(json_str) = extract_last_fenced_json(md)
+        && let Ok(mut card) = serde_json::from_str::<PaperTldrCard>(&json_str)
+    {
+        if card.generated_at == 0 {
+            card.generated_at = now;
+        }
+        return Some(card);
+    }
+
+    // Fallback: parse Markdown `##` sections
+    let mut sections: HashMap<String, String> = HashMap::new();
+    let mut cur_heading = String::new();
+    let mut cur_buf = Vec::new();
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            if !cur_heading.is_empty() {
+                sections.insert(cur_heading.clone(), cur_buf.join("\n").trim().to_string());
+            }
+            cur_heading = h.trim().to_lowercase();
+            cur_buf.clear();
+        } else if !cur_heading.is_empty() {
+            cur_buf.push(line);
+        }
+    }
+    if !cur_heading.is_empty() {
+        sections.insert(cur_heading, cur_buf.join("\n").trim().to_string());
+    }
+    if sections.is_empty() {
+        return None;
+    }
+
+    let get_sec = |keys: &[&str]| -> String {
+        for (h, body) in &sections {
+            if keys.iter().any(|k| h.contains(k)) {
+                return body.clone();
+            }
+        }
+        String::new()
+    };
+    let to_list = |body: String| -> Vec<String> {
+        if body.trim().is_empty() {
+            return Vec::new();
+        }
+        let bullets: Vec<String> = body
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| {
+                l.strip_prefix("- ")
+                    .or_else(|| l.strip_prefix("* "))
+                    .map(str::trim)
+            })
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if bullets.is_empty() {
+            vec![body]
+        } else {
+            bullets
+        }
+    };
+
+    Some(PaperTldrCard {
+        research_question: get_sec(&["research question", "研究问题"]),
+        core_hypothesis: get_sec(&["core hypothesis", "核心假设"]),
+        methodology: get_sec(&["methodology", "研究方法", "方法"]),
+        datasets_and_baselines: to_list(get_sec(&["datasets", "baselines", "数据集", "基线"])),
+        key_findings: to_list(get_sec(&["key findings", "findings", "核心结论", "主要发现"])),
+        novelty: to_list(get_sec(&["novelty", "创新点"])),
+        limitations: to_list(get_sec(&["limitations", "局限性"])),
+        code_and_data_links: to_list(get_sec(&["code", "data links", "代码", "数据链接"])),
+        generated_at: now,
+    })
+}
+
+fn parse_repro_checklist_from_md(md: &str) -> Option<Vec<ReproChecklistItem>> {
+    if let Some(json_str) = extract_last_fenced_json(md)
+        && let Ok(mut items) = serde_json::from_str::<Vec<ReproChecklistItem>>(&json_str)
+        && !items.is_empty()
+    {
+        for (idx, item) in items.iter_mut().enumerate() {
+            if item.id.trim().is_empty() {
+                item.id = format!("repro-{}", idx + 1);
+            }
+            if item.status.trim().is_empty() {
+                item.status = if item.checked {
+                    "present".to_string()
+                } else {
+                    "missing".to_string()
+                };
+            }
+            if item.status == "present" {
+                item.checked = true;
+            }
+        }
+        return Some(items);
+    }
+
+    // Fallback: parse `- [x]` / `- [ ]` lines grouped by headings
+    let mut category = "General".to_string();
+    let mut items = Vec::new();
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(h) = trimmed.strip_prefix("### ").or_else(|| trimmed.strip_prefix("## ")) {
+            let clean = h.trim();
+            if !clean.is_empty() {
+                category = clean.to_string();
+            }
+            continue;
+        }
+        let (checked, text) = if let Some(rest) = trimmed
+            .strip_prefix("- [x] ")
+            .or_else(|| trimmed.strip_prefix("- [X] "))
+        {
+            (true, rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            (false, rest.trim())
+        } else {
+            continue;
+        };
+        if !text.is_empty() {
+            items.push(ReproChecklistItem {
+                id: format!("repro-{}", items.len() + 1),
+                category: category.clone(),
+                item: text.to_string(),
+                status: if checked {
+                    "present".to_string()
+                } else {
+                    "missing".to_string()
+                },
+                checked,
+                evidence_citation: None,
+            });
+        }
+    }
+    if items.is_empty() { None } else { Some(items) }
+}
+
 fn create_and_prepare_task(
     state: &Arc<AppState>,
     req: &RunSkillRequest,
@@ -196,16 +406,19 @@ fn create_and_prepare_task(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
-        let allow_empty_materials = matches!(skill.definition.stage.as_str(), "mistakes" | "review");
-        let scope = resolve_scope_context_with_options(
+        let paper_ids_param = extract_paper_ids_from_extra_params(&extra_params);
+        let allow_empty_materials =
+            matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research");
+        let scope = resolve_scope_context_with_options_and_papers(
             &conn,
             &req.scope_kind,
             &req.scope_id,
             req.section_ids.as_deref(),
             allow_empty_materials,
+            paper_ids_param.as_deref(),
         )?;
 
-        let estimate = estimate_skill_cost_with_addons(
+        let estimate = estimate_skill_cost_with_addons_and_papers(
             &conn,
             state.secrets.as_ref(),
             req,
@@ -214,6 +427,7 @@ fn create_and_prepare_task(
             } else {
                 Some(resolved_addons.skill_ids.as_slice())
             },
+            paper_ids_param.as_deref(),
         )?;
         let skill_display = skill
             .definition
@@ -670,14 +884,18 @@ async fn execute_task_loop(
                 .ok_or_else(|| AppError::skill_invalid("Task missing skill_id"))?;
             let skill_bundle = get_skill_bundle(&conn, &skill_slug)?;
             let persisted: PersistedTaskParams = serde_json::from_str(&task_rec.params_json)?;
-            let allow_empty_materials =
-                matches!(skill_bundle.definition.stage.as_str(), "mistakes" | "review");
-            let scope = resolve_scope_context_with_options(
+            let paper_ids_param = extract_paper_ids_from_extra_params(&persisted.extra_params);
+            let allow_empty_materials = matches!(
+                skill_bundle.definition.stage.as_str(),
+                "mistakes" | "review" | "research"
+            );
+            let scope = resolve_scope_context_with_options_and_papers(
                 &conn,
                 &persisted.request.scope_kind,
                 &persisted.request.scope_id,
                 persisted.request.section_ids.as_deref(),
                 allow_empty_materials,
+                paper_ids_param.as_deref(),
             )?;
             let prereq_ctx = build_prereq_context(&conn, &scope).unwrap_or_else(|_| {
                 crate::learning::preview::PrereqContextSummary {
@@ -792,6 +1010,64 @@ async fn execute_task_loop(
                     extra_map.insert(
                         "openMistakes".to_string(),
                         serde_json::to_value(capped).unwrap_or_default(),
+                    );
+                }
+            }
+
+            if skill_bundle.definition.stage == "research"
+                || matches!(
+                    persisted.request.scope_kind.as_str(),
+                    "paper" | "research_project"
+                )
+            {
+                let explicit_paper_id = persisted
+                    .extra_params
+                    .get("paperId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+
+                let resolved_single_paper_id = if persisted.request.scope_kind == "paper" {
+                    Some(persisted.request.scope_id.clone())
+                } else if let Some(pid) = explicit_paper_id {
+                    Some(pid)
+                } else if let Some(ref mid) = scope.material_id {
+                    research_paper_get_by_material(&conn, mid)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.id)
+                } else {
+                    None
+                };
+
+                if let Some(ref pid) = resolved_single_paper_id
+                    && let Ok(paper) = research_paper_get(&conn, pid)
+                {
+                    extra_map.insert(
+                        "resolvedPaperId".to_string(),
+                        serde_json::Value::String(paper.id.clone()),
+                    );
+                    extra_map.insert(
+                        "paperContext".to_string(),
+                        serde_json::Value::String(format_single_paper_context(&paper)),
+                    );
+                }
+
+                if persisted.request.scope_kind == "research_project" {
+                    let mut proj_papers = Vec::new();
+                    for pid in &scope.paper_ids {
+                        if let Ok(p) = research_paper_get(&conn, pid) {
+                            proj_papers.push(p);
+                        }
+                    }
+                    extra_map.insert(
+                        "paperCount".to_string(),
+                        serde_json::Value::from(proj_papers.len()),
+                    );
+                    extra_map.insert(
+                        "papersContext".to_string(),
+                        serde_json::Value::String(format_multi_papers_context(&proj_papers)),
                     );
                 }
             }
@@ -1241,7 +1517,11 @@ async fn execute_task_loop(
                 None
             };
             let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            let aid = persist_document_artifact_with_addons(
+            let resolved_paper_id = extra_ctx
+                .get("resolvedPaperId")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let aid = persist_document_artifact_with_options(
                 &mut conn,
                 task_id,
                 &skill_bundle.definition.id,
@@ -1257,7 +1537,35 @@ async fn execute_task_loop(
                 } else {
                     Some(resolved_addon_ids.as_slice())
                 },
+                scope.research_project_id.as_deref(),
+                resolved_paper_id.as_deref(),
+                if scope.paper_ids.is_empty() {
+                    None
+                } else {
+                    Some(scope.paper_ids.as_slice())
+                },
             )?;
+            if let Some(ref pid) = resolved_paper_id {
+                let now = now_millis();
+                if skill_bundle.definition.id == "ks.research.quick-card" {
+                    if let Some(card) = parse_quick_card_from_md(&content_md, now)
+                        && let Ok(card_json) = serde_json::to_string(&card)
+                    {
+                        let _ = conn.execute(
+                            "UPDATE paper SET tldr_json = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                            rusqlite::params![card_json, now, pid],
+                        );
+                    }
+                } else if skill_bundle.definition.id == "ks.research.repro-checklist"
+                    && let Some(items) = parse_repro_checklist_from_md(&content_md)
+                    && let Ok(items_json) = serde_json::to_string(&items)
+                {
+                    let _ = conn.execute(
+                        "UPDATE paper SET repro_checklist_json = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                        rusqlite::params![items_json, now, pid],
+                    );
+                }
+            }
             artifact_id_opt = Some(aid);
         }
 

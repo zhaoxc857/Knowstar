@@ -4,6 +4,7 @@ import {
   CalendarCheck,
   FileText,
   FlaskConical,
+  GraduationCap,
   Home,
   Languages,
   ListChecks,
@@ -30,6 +31,7 @@ const NAV = [
   { to: "/courses", key: "courses", icon: BookOpen },
   { to: "/files", key: "files", icon: FileText },
   { to: "/plans", key: "plans", icon: CalendarCheck },
+  { to: "/research", key: "research", icon: GraduationCap },
   { to: "/skills", key: "skills", icon: Puzzle },
   { to: "/playground", key: "playground", icon: FlaskConical },
 ] as const;

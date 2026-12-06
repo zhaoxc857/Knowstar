@@ -1,0 +1,40 @@
+id: ks.research.literature-review
+version: "1.0.0"
+name:
+  zh-CN: 主题式文献综述生成
+  en-US: Thematic Literature Review
+description:
+  zh-CN: 围绕课题研究问题生成带 [Author, Year] 与 [[cite:chunkId|p.N]] 双重溯源的主题式文献综述，并按 GB/T 7714、APA 或 BibTeX 格式附带参考文献。
+  en-US: Synthesize a thematic literature review with [Author, Year] and [[cite:chunkId|p.N]] dual attribution plus a formatted bibliography in GB/T 7714, APA, or BibTeX.
+stage: research
+scope:
+  - research_project
+params:
+  citation_style:
+    type: enum
+    values:
+      - gbt7714
+      - apa
+      - bibtex
+    default: gbt7714
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 48
+      include_neighbors: true
+  - id: review
+    use: llm
+    role: main
+    prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ review.output }}"

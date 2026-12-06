@@ -15,6 +15,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (6, include_str!("../migrations/0006_m5_skills.sql")),
     (7, include_str!("../migrations/0007_community_skills.sql")),
     (8, include_str!("../migrations/0008_interactive_and_skills.sql")),
+    (9, include_str!("../migrations/0009_research_hub.sql")),
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -88,7 +89,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -130,6 +131,11 @@ mod tests {
             "tutor_session",
             "tutor_message",
             "interactive_template",
+            "research_project",
+            "paper",
+            "research_project_paper",
+            "paper_citation_edge",
+            "paper_note",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -151,7 +157,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 8);
+        assert_eq!(version_after, 9);
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {
@@ -322,11 +328,11 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("upgrading v5 -> v8 should succeed");
-        let ver_v8: i32 = conn
+        run_migrations(&mut conn).expect("upgrading v5 -> v9 should succeed");
+        let ver_v9: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_v8, 8);
+        assert_eq!(ver_v9, 9);
 
         let (slug, pt_json, skill_md, attribution_json): (
             String,
@@ -344,5 +350,50 @@ mod tests {
         assert_eq!(pt_json, "{}");
         assert!(skill_md.is_none());
         assert!(attribution_json.is_none());
+    }
+
+    #[test]
+    fn upgrade_v8_to_v9_creates_research_hub_tables() {
+        ensure_sqlite_vec();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+        for &(version, sql) in &MIGRATIONS[..8] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(sql).unwrap();
+            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.commit().unwrap();
+        }
+        let ver_v8: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v8, 8);
+
+        run_migrations(&mut conn).expect("upgrading v8 -> v9 should succeed");
+        let ver_v9: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v9, 9);
+
+        for table in [
+            "research_project",
+            "paper",
+            "research_project_paper",
+            "paper_citation_edge",
+            "paper_note",
+        ] {
+            let exists: i32 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "missing upgraded table {table}");
+        }
     }
 }

@@ -9,6 +9,8 @@ import { PlanDetailPage } from "@/features/plans/PlanDetailPage";
 import { PlansPage } from "@/features/plans/PlansPage";
 import { PlaygroundPage } from "@/features/playground/PlaygroundPage";
 import { MaterialReaderPage } from "@/features/reader/MaterialReaderPage";
+import { ResearchPage } from "@/features/research/ResearchPage";
+import { ResearchProjectPage } from "@/features/research/ResearchProjectPage";
 import { SettingsPage } from "@/features/settings/SettingsPage";
 import { SingleFilePage } from "@/features/singlefile/SingleFilePage";
 
@@ -24,6 +26,8 @@ export const router = createHashRouter([
       { path: "files", element: <SingleFilePage /> },
       { path: "plans", element: <PlansPage /> },
       { path: "plans/:planId", element: <PlanDetailPage /> },
+      { path: "research", element: <ResearchPage /> },
+      { path: "research/:projectId", element: <ResearchProjectPage /> },
       { path: "artifacts/:artifactId", element: <ArtifactDetailPage /> },
       { path: "reader/:materialId", element: <MaterialReaderPage /> },
       { path: "skills", element: <SkillsPage /> },

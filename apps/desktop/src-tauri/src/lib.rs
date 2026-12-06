@@ -9,6 +9,7 @@ pub mod llm;
 pub mod materials;
 pub mod providers;
 pub mod rag;
+pub mod research;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
@@ -77,6 +78,7 @@ pub fn run() {
             skills::seed_builtin_skills(&conn)?;
             interactive::seed_builtin_templates(&conn)?;
             skills::seed_community_skills(&conn)?;
+            skills::seed_research_skills(&conn)?;
 
             let resource_dir = app.path().resource_dir().ok();
             let http = reqwest::Client::builder()
@@ -208,6 +210,35 @@ pub fn run() {
             commands::skill_import_ksskill,
             commands::diagnostics_export_bundle,
             commands::app_check_update,
+            commands::research_project_list,
+            commands::research_project_upsert,
+            commands::research_project_delete,
+            commands::research_project_add_paper,
+            commands::research_project_remove_paper,
+            commands::research_paper_list,
+            commands::research_paper_get,
+            commands::research_paper_get_by_material,
+            commands::research_paper_create,
+            commands::research_paper_update,
+            commands::research_paper_delete,
+            commands::research_paper_link_material,
+            commands::research_paper_search,
+            commands::research_paper_ingest_pdf,
+            commands::research_paper_import_local_pdf,
+            commands::research_paper_import_by_identifier,
+            commands::research_paper_import_bib,
+            commands::research_zotero_scan_import,
+            commands::research_citations_export,
+            commands::research_note_list,
+            commands::research_note_upsert,
+            commands::research_note_delete,
+            commands::research_note_export_md,
+            commands::research_citation_graph_get,
+            commands::research_citation_graph_fetch,
+            commands::research_artifacts_list,
+            commands::research_compare_matrix_export_csv,
+            commands::research_s2_key_status,
+            commands::research_s2_key_set,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

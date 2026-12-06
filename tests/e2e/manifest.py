@@ -17,6 +17,7 @@ R2_FEATURES = [f"R2-{i:02d}" for i in range(2, 11)]
 M4_FEATURES = [f"M4-{i:02d}" for i in range(1, 4)]
 M5_FEATURES = [f"M5-{i:02d}" for i in range(1, 4)]
 M6_FEATURES = ["M6-01"]
+RH_FEATURES = [f"RH-{i:02d}" for i in range(1, 6)]
 ALL_KNOWN_FEATURES = (
     set(M0_FEATURES)
     | set(M1_FEATURES)
@@ -26,9 +27,10 @@ ALL_KNOWN_FEATURES = (
     | set(M4_FEATURES)
     | set(M5_FEATURES)
     | set(M6_FEATURES)
+    | set(RH_FEATURES)
 )
 
-VALID_MILESTONES = {"m0", "m1", "m2a", "m2b", "m2c", "m2d", "m2", "m3a", "m3b", "m3", "r2", "m4", "m5", "m6"}
+VALID_MILESTONES = {"m0", "m1", "m2a", "m2b", "m2c", "m2d", "m2", "m3a", "m3b", "m3", "r2", "m4", "m5", "m6", "research"}
 SUBMILESTONE_FEATURES: Dict[str, List[str]] = {
     "m0": M0_FEATURES,
     "m1": M1_FEATURES,
@@ -44,6 +46,7 @@ SUBMILESTONE_FEATURES: Dict[str, List[str]] = {
     "m4": M4_FEATURES,
     "m5": M5_FEATURES,
     "m6": M6_FEATURES,
+    "research": RH_FEATURES,
 }
 
 _SINGLE_FEATURE_TO_MILESTONE: Dict[str, str] = {
@@ -54,6 +57,7 @@ _SINGLE_FEATURE_TO_MILESTONE: Dict[str, str] = {
     **{f: "m4" for f in M4_FEATURES},
     **{f: "m5" for f in M5_FEATURES},
     **{f: "m6" for f in M6_FEATURES},
+    **{f: "research" for f in RH_FEATURES},
 }
 
 
@@ -63,6 +67,8 @@ def _infer_milestone(feature: str, tier: int) -> str:
         return ""
     if tier in (1, 2) and len(tokens) == 1:
         return _SINGLE_FEATURE_TO_MILESTONE.get(tokens[0], "")
+    if any(tok.startswith("RH-") for tok in tokens):
+        return "research"
     if any(tok.startswith("M6-") for tok in tokens):
         return "m6"
     if any(tok.startswith("M5-") for tok in tokens):
@@ -346,6 +352,7 @@ if __package__:
     from .manifest_m5 import M5_TESTS
     from .manifest_m6 import M6_TESTS
     from .manifest_r2 import R2_TESTS
+    from .manifest_research import RESEARCH_TESTS
 else:
     from manifest_m2 import M2_TESTS
     from manifest_m3 import M3_TESTS
@@ -353,8 +360,9 @@ else:
     from manifest_m5 import M5_TESTS
     from manifest_m6 import M6_TESTS
     from manifest_r2 import R2_TESTS
+    from manifest_research import RESEARCH_TESTS
 
-TESTS: List[TestEntry] = [*M0_M1_TESTS, *M2_TESTS, *M3_TESTS, *R2_TESTS, *M4_TESTS, *M5_TESTS, *M6_TESTS]
+TESTS: List[TestEntry] = [*M0_M1_TESTS, *M2_TESTS, *M3_TESTS, *R2_TESTS, *M4_TESTS, *M5_TESTS, *M6_TESTS, *RESEARCH_TESTS]
 ALL_TESTS: List[TestEntry] = TESTS
 
 
@@ -549,6 +557,15 @@ def validate_manifest(
         if m6_t4_count < 2:
             errors.append(f"M6 Tier 4 count {m6_t4_count} < 2")
 
+    rh_t1_by_feat = Counter(e.feature for e in RESEARCH_TESTS if e.tier == 1)
+    rh_t2_by_feat = Counter(e.feature for e in RESEARCH_TESTS if e.tier == 2)
+    if RESEARCH_TESTS and (milestones is None or "research" in req_ms):
+        for feat in RH_FEATURES:
+            if rh_t1_by_feat[feat] < 1:
+                errors.append(f"Research feature {feat} has 0 Tier 1 tests")
+            if rh_t2_by_feat[feat] < 1:
+                errors.append(f"Research feature {feat} has 0 Tier 2 tests")
+
     summary = {
         "total": len(TESTS),
         "tier1": sum(1 for e in TESTS if e.tier == 1),
@@ -585,6 +602,9 @@ def validate_manifest(
         "m6_tier2": sum(1 for e in M6_TESTS if e.tier == 2),
         "m6_tier3": m6_t3_count,
         "m6_tier4": m6_t4_count,
+        "research_total": len(RESEARCH_TESTS),
+        "research_tier1": sum(1 for e in RESEARCH_TESTS if e.tier == 1),
+        "research_tier2": sum(1 for e in RESEARCH_TESTS if e.tier == 2),
     }
     return len(errors) == 0, errors, summary
 

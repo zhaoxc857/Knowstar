@@ -1,0 +1,721 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  BookmarkPlus,
+  Download,
+  ExternalLink,
+  Loader2,
+  Network,
+  RefreshCw,
+  RotateCcw,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { useNavigate } from "react-router";
+import { EmptyState } from "@/components/common";
+import { Button } from "@/components/ui/button";
+import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input, Label, Select } from "@/components/ui/form";
+import { useErrorText } from "@/lib/errors";
+import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
+import {
+  api,
+  type CitationEdgeKind,
+  type CitationGraphNode,
+  type CitationGraphNodeStatus,
+  type PaperIngestEvent,
+} from "@/lib/ipc";
+import { useDocumentDark } from "@/lib/useDocumentDark";
+
+export interface CitationGraphViewProps {
+  projectId?: string | null;
+  paperId?: string | null;
+}
+
+const LIGHT_STATUS_COLORS: Record<
+  CitationGraphNodeStatus,
+  { fill: string; stroke: string; badgeClass: string }
+> = {
+  finished: {
+    fill: "#ecfdf5",
+    stroke: "#10b981",
+    badgeClass: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
+  in_library_pdf: {
+    fill: "#eff6ff",
+    stroke: "#3b82f6",
+    badgeClass: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+  },
+  metadata_only: {
+    fill: "#fffbeb",
+    stroke: "#f59e0b",
+    badgeClass: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+  },
+  recommended: {
+    fill: "#f5f3ff",
+    stroke: "#8b5cf6",
+    badgeClass: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+  },
+};
+
+const DARK_STATUS_COLORS: Record<
+  CitationGraphNodeStatus,
+  { fill: string; stroke: string; badgeClass: string }
+> = {
+  finished: {
+    fill: "#0f3328",
+    stroke: "#34d399",
+    badgeClass: LIGHT_STATUS_COLORS.finished.badgeClass,
+  },
+  in_library_pdf: {
+    fill: "#172554",
+    stroke: "#60a5fa",
+    badgeClass: LIGHT_STATUS_COLORS.in_library_pdf.badgeClass,
+  },
+  metadata_only: {
+    fill: "#3b2810",
+    stroke: "#fbbf24",
+    badgeClass: LIGHT_STATUS_COLORS.metadata_only.badgeClass,
+  },
+  recommended: {
+    fill: "#2e1065",
+    stroke: "#a78bfa",
+    badgeClass: LIGHT_STATUS_COLORS.recommended.badgeClass,
+  },
+};
+
+interface PositionedNode {
+  node: CitationGraphNode;
+  x: number;
+  y: number;
+  layer: number;
+}
+
+export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps) {
+  const { t, i18n } = useTranslation();
+  const errorText = useErrorText();
+  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const isDark = useDocumentDark();
+
+  const statusColors = isDark ? DARK_STATUS_COLORS : LIGHT_STATUS_COLORS;
+  const edgeStroke = isDark ? "#64748b" : "#94a3b8";
+  const edgeHighlight = isDark ? "#818cf8" : "#4f46e5";
+  const textPrimary = isDark ? "#f1f5f9" : "#0f172a";
+  const textSecondary = isDark ? "#cbd5e1" : "#475569";
+
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [yearMin, setYearMin] = useState("");
+  const [yearMax, setYearMax] = useState("");
+  const [minCitations, setMinCitations] = useState("");
+  const [hopFilter, setHopFilter] = useState<"all" | "1">("all");
+  const [edgeKindFilter, setEdgeKindFilter] = useState<"all" | CitationEdgeKind>("all");
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [ingestProgress, setIngestProgress] = useState<string | null>(null);
+
+  const graphQuery = useQuery({
+    queryKey: ["citationGraph", { projectId: projectId ?? null, paperId: paperId ?? null }],
+    queryFn: () =>
+      api.researchCitationGraphGet({
+        projectId: projectId ?? null,
+        paperId: paperId ?? null,
+      }),
+    enabled: Boolean(projectId || paperId),
+  });
+
+  const fetchMutation = useMutation({
+    mutationFn: () =>
+      api.researchCitationGraphFetch({
+        projectId: projectId ?? null,
+        paperId: paperId ?? null,
+        forceRefresh: true,
+      }),
+    onMutate: () => setActionError(null),
+    onSuccess: (data) => {
+      qc.setQueryData(
+        ["citationGraph", { projectId: projectId ?? null, paperId: paperId ?? null }],
+        data,
+      );
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const bookmarkMutation = useMutation({
+    mutationFn: async (node: CitationGraphNode) => {
+      const created = await api.researchPaperCreate({
+        projectId: projectId ?? null,
+        role: "related",
+        title: node.title,
+        authors: node.authors,
+        abstractText: node.abstractText,
+        year: node.year,
+        doi: node.doi,
+        arxivId: node.arxivId,
+        url: node.url,
+        pdfUrl: node.pdfUrl,
+        isOpenAccess: Boolean(node.pdfUrl),
+        citationCount: node.citationCount,
+      });
+      return created;
+    },
+    onMutate: () => setActionError(null),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
+        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+      ]);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const ingestRecommendedMutation = useMutation({
+    mutationFn: async (node: CitationGraphNode) => {
+      let targetPaperId = node.paperId;
+      if (!targetPaperId) {
+        const created = await api.researchPaperCreate({
+          projectId: projectId ?? null,
+          role: "related",
+          title: node.title,
+          authors: node.authors,
+          abstractText: node.abstractText,
+          year: node.year,
+          doi: node.doi,
+          arxivId: node.arxivId,
+          url: node.url,
+          pdfUrl: node.pdfUrl,
+          isOpenAccess: Boolean(node.pdfUrl),
+          citationCount: node.citationCount,
+        });
+        targetPaperId = created.id;
+      }
+      return api.researchPaperIngestPdf(
+        { paperId: targetPaperId, pdfUrl: node.pdfUrl ?? null },
+        (ev: PaperIngestEvent) => {
+          if (ev.type === "downloading") {
+            if (ev.totalBytes && ev.totalBytes > 0) {
+              const pct = Math.min(100, Math.round((ev.bytesReceived / ev.totalBytes) * 100));
+              setIngestProgress(t("research.search.downloadingProgress", { pct }));
+            } else {
+              setIngestProgress(
+                t("research.search.downloadingBytes", {
+                  kb: Math.max(1, Math.round(ev.bytesReceived / 1024)),
+                }),
+              );
+            }
+          } else if (ev.type === "importing") {
+            setIngestProgress(
+              t("research.search.importingStage", {
+                stage: ev.stage,
+                done: ev.done,
+                total: ev.total,
+              }),
+            );
+          }
+        },
+      );
+    },
+    onMutate: () => {
+      setActionError(null);
+      setIngestProgress(null);
+    },
+    onSuccess: async () => {
+      setIngestProgress(null);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
+        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+      ]);
+    },
+    onError: (err) => {
+      setIngestProgress(null);
+      setActionError(errorText(err));
+    },
+  });
+
+  const rawGraph = graphQuery.data;
+  const { visibleNodes, visibleEdges } = useMemo(() => {
+    const allNodes = rawGraph?.nodes ?? [];
+    const allEdges = rawGraph?.edges ?? [];
+
+    const yMin = yearMin.trim() ? Number.parseInt(yearMin.trim(), 10) : null;
+    const yMax = yearMax.trim() ? Number.parseInt(yearMax.trim(), 10) : null;
+    const cMin = minCitations.trim() ? Number.parseInt(minCitations.trim(), 10) : null;
+
+    const filteredEdges =
+      edgeKindFilter === "all"
+        ? allEdges
+        : allEdges.filter((e) => e.edgeKind === edgeKindFilter);
+
+    const edgeConnectedNodeIds = new Set<string>();
+    if (edgeKindFilter !== "all") {
+      for (const e of filteredEdges) {
+        edgeConnectedNodeIds.add(e.sourceNodeId);
+        edgeConnectedNodeIds.add(e.targetNodeId);
+      }
+    }
+
+    const filteredNodes = allNodes.filter((n) => {
+      if (hopFilter === "1" && n.hop > 1) return false;
+      if (n.hop > 0) {
+        if (yMin !== null && !Number.isNaN(yMin) && (n.year === null || n.year < yMin)) {
+          return false;
+        }
+        if (yMax !== null && !Number.isNaN(yMax) && (n.year === null || n.year > yMax)) {
+          return false;
+        }
+        if (cMin !== null && !Number.isNaN(cMin) && n.citationCount < cMin) {
+          return false;
+        }
+        if (edgeKindFilter !== "all" && !edgeConnectedNodeIds.has(n.nodeId)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const nodeSet = new Set(filteredNodes.map((n) => n.nodeId));
+    const finalEdges = filteredEdges.filter(
+      (e) => nodeSet.has(e.sourceNodeId) && nodeSet.has(e.targetNodeId),
+    );
+    return { visibleNodes: filteredNodes, visibleEdges: finalEdges };
+  }, [edgeKindFilter, hopFilter, minCitations, rawGraph, yearMax, yearMin]);
+
+  const layout = useMemo(() => {
+    if (visibleNodes.length === 0) {
+      return {
+        positions: [] as PositionedNode[],
+        posById: new Map<string, PositionedNode>(),
+        width: 680,
+        height: 260,
+      };
+    }
+
+    const byLayer = new Map<number, CitationGraphNode[]>();
+    const minHop = Math.min(...visibleNodes.map((n) => n.hop));
+    let maxLayer = 0;
+    for (const n of visibleNodes) {
+      const layer = Math.max(0, n.hop - minHop);
+      maxLayer = Math.max(maxLayer, layer);
+      const bucket = byLayer.get(layer) ?? [];
+      bucket.push(n);
+      byLayer.set(layer, bucket);
+    }
+
+    const nodeW = 200;
+    const nodeH = 64;
+    const colGap = 72;
+    const rowGap = 22;
+    const padX = 28;
+    const padY = 28;
+
+    let maxRows = 1;
+    for (const bucket of byLayer.values()) {
+      maxRows = Math.max(maxRows, bucket.length);
+    }
+
+    const positions: PositionedNode[] = [];
+    const posById = new Map<string, PositionedNode>();
+    for (let layer = 0; layer <= maxLayer; layer += 1) {
+      const bucket = byLayer.get(layer) ?? [];
+      for (let r = 0; r < bucket.length; r += 1) {
+        const node = bucket[r];
+        const x = padX + layer * (nodeW + colGap);
+        const y = padY + r * (nodeH + rowGap);
+        const item = { node, x, y, layer };
+        positions.push(item);
+        posById.set(node.nodeId, item);
+      }
+    }
+
+    const width = Math.max(680, padX * 2 + (maxLayer + 1) * nodeW + maxLayer * colGap);
+    const height = Math.max(260, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
+    return { positions, posById, width, height };
+  }, [visibleNodes]);
+
+  const selectedNode = useMemo(
+    () =>
+      visibleNodes.find((n) => n.nodeId === selectedNodeId) ??
+      visibleNodes.find((n) => n.status === "recommended") ??
+      visibleNodes[0] ??
+      null,
+    [selectedNodeId, visibleNodes],
+  );
+
+  const dateFmt = useMemo(
+    () =>
+      new Intl.DateTimeFormat(i18n.language, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
+    [i18n.language],
+  );
+
+  return (
+    <div className="space-y-4" data-testid="citation-graph-view">
+      {/* Header & Refresh */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 className="text-base font-semibold">{t("research.graph.title")}</h3>
+          <p className="text-xs text-muted-foreground">{t("research.graph.desc")}</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {rawGraph?.cachedAt ? (
+            <span className="text-xs text-muted-foreground" data-testid="citation-graph-cached-at">
+              {t("research.graph.cachedAt", {
+                time: dateFmt.format(new Date(rawGraph.cachedAt)),
+              })}
+            </span>
+          ) : null}
+          <Button
+            type="button"
+            size="sm"
+            data-testid="citation-graph-fetch-btn"
+            disabled={fetchMutation.isPending || (!projectId && !paperId)}
+            onClick={() => fetchMutation.mutate()}
+          >
+            {fetchMutation.isPending ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="size-3.5" />
+            )}
+            {fetchMutation.isPending
+              ? t("research.graph.fetching")
+              : t("research.graph.fetchBtn")}
+          </Button>
+        </div>
+      </div>
+
+      {/* Filters & Legend */}
+      <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-border bg-card/50 p-3 text-xs">
+        <div className="flex flex-wrap items-end gap-2.5">
+          <div className="space-y-1">
+            <Label className="text-[11px]">{t("research.graph.yearMin")}</Label>
+            <Input
+              type="number"
+              data-testid="citation-graph-year-min"
+              value={yearMin}
+              onChange={(e) => setYearMin(e.target.value)}
+              placeholder="2018"
+              className="h-8 w-24 text-xs"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-[11px]">{t("research.graph.yearMax")}</Label>
+            <Input
+              type="number"
+              data-testid="citation-graph-year-max"
+              value={yearMax}
+              onChange={(e) => setYearMax(e.target.value)}
+              placeholder="2026"
+              className="h-8 w-24 text-xs"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-[11px]">{t("research.graph.minCitations")}</Label>
+            <Input
+              type="number"
+              min={0}
+              data-testid="citation-graph-min-citations"
+              value={minCitations}
+              onChange={(e) => setMinCitations(e.target.value)}
+              placeholder="0"
+              className="h-8 w-24 text-xs"
+            />
+          </div>
+          <Select
+            data-testid="citation-graph-hop-filter"
+            value={hopFilter}
+            onChange={(e) => setHopFilter(e.target.value as "all" | "1")}
+            className="h-8 w-32 text-xs"
+          >
+            <option value="all">{t("research.graph.hops.all")}</option>
+            <option value="1">{t("research.graph.hops.one")}</option>
+          </Select>
+          <Select
+            data-testid="citation-graph-edge-filter"
+            value={edgeKindFilter}
+            onChange={(e) => setEdgeKindFilter(e.target.value as "all" | CitationEdgeKind)}
+            className="h-8 w-36 text-xs"
+          >
+            <option value="all">{t("research.graph.edgeKinds.all")}</option>
+            <option value="cites">{t("research.graph.edgeKinds.cites")}</option>
+            <option value="cited_by">{t("research.graph.edgeKinds.cited_by")}</option>
+          </Select>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(["finished", "in_library_pdf", "metadata_only", "recommended"] as const).map(
+              (st) => (
+                <Badge key={st} className={statusColors[st].badgeClass}>
+                  {t(`research.graph.statuses.${st}`)}
+                </Badge>
+              ),
+            )}
+          </div>
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-label={t("review.graph.zoomOut")}
+              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
+            >
+              <ZoomOut className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-label={t("review.graph.zoomReset")}
+              onClick={() => setZoom(1)}
+            >
+              <RotateCcw className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              aria-label={t("review.graph.zoomIn")}
+              onClick={() => setZoom((z) => Math.min(2.0, Number((z + 0.15).toFixed(2))))}
+            >
+              <ZoomIn className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          data-testid="citation-graph-error"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
+          {actionError}
+        </div>
+      )}
+
+      {ingestProgress && (
+        <div className="flex items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-primary">
+          <Loader2 className="size-3.5 animate-spin" />
+          <span>{ingestProgress}</span>
+        </div>
+      )}
+
+      {graphQuery.isLoading ? (
+        <div className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
+      ) : graphQuery.error ? (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          {errorText(graphQuery.error)}
+        </div>
+      ) : visibleNodes.length === 0 ? (
+        <EmptyState
+          icon={Network}
+          title={t("research.graph.empty")}
+          description={t("research.graph.emptyDesc")}
+        />
+      ) : (
+        <div className="grid gap-4 lg:grid-cols-3">
+          <div className="overflow-auto rounded-xl border border-border bg-card p-3 lg:col-span-2">
+            <svg
+              width={Math.round(layout.width * zoom)}
+              height={Math.round(layout.height * zoom)}
+              viewBox={`0 0 ${layout.width} ${layout.height}`}
+              className="block min-w-full"
+              data-testid="citation-graph-svg"
+            >
+              <defs>
+                <marker
+                  id="ks-cg-arrow"
+                  markerWidth="8"
+                  markerHeight="8"
+                  refX="7"
+                  refY="4"
+                  orient="auto"
+                >
+                  <path d="M 0 1 L 7 4 L 0 7 z" fill={edgeStroke} />
+                </marker>
+              </defs>
+
+              {visibleEdges.map((edge) => {
+                const from = layout.posById.get(edge.sourceNodeId);
+                const to = layout.posById.get(edge.targetNodeId);
+                if (!from || !to) return null;
+                const x1 = from.x + 200;
+                const y1 = from.y + 32;
+                const x2 = to.x;
+                const y2 = to.y + 32;
+                const mx = (x1 + x2) / 2;
+                const highlighted =
+                  selectedNode &&
+                  (edge.sourceNodeId === selectedNode.nodeId ||
+                    edge.targetNodeId === selectedNode.nodeId);
+                return (
+                  <path
+                    key={edge.id}
+                    d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                    fill="none"
+                    stroke={highlighted ? edgeHighlight : edgeStroke}
+                    strokeWidth={highlighted ? 2.2 : 1.4}
+                    strokeDasharray={edge.edgeKind === "cited_by" ? "4 3" : undefined}
+                    markerEnd="url(#ks-cg-arrow)"
+                  />
+                );
+              })}
+
+              {layout.positions.map(({ node, x, y }) => {
+                const palette = statusColors[node.status] ?? statusColors.recommended;
+                const isSelected = selectedNode?.nodeId === node.nodeId;
+                const label =
+                  node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title;
+                const sub = `${node.year ?? "—"} · ${t("research.search.citationsCount", {
+                  count: node.citationCount,
+                })}`;
+                return (
+                  <g
+                    key={node.nodeId}
+                    role="button"
+                    tabIndex={0}
+                    data-testid={`cg-node-${node.nodeId}`}
+                    data-status={node.status}
+                    onClick={() => setSelectedNodeId(node.nodeId)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedNodeId(node.nodeId);
+                      }
+                    }}
+                    className="cursor-pointer focus:outline-none"
+                  >
+                    <rect
+                      x={x}
+                      y={y}
+                      width={200}
+                      height={64}
+                      rx={10}
+                      fill={palette.fill}
+                      stroke={palette.stroke}
+                      strokeWidth={isSelected ? 3 : 1.5}
+                    />
+                    <text x={x + 12} y={y + 26} fontSize={13} fontWeight={600} fill={textPrimary}>
+                      {label}
+                    </text>
+                    <text x={x + 12} y={y + 46} fontSize={11} fill={textSecondary}>
+                      {sub}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          {selectedNode && (
+            <Card data-testid="citation-graph-node-detail">
+              <CardHeader className="pb-3">
+                <div className="flex items-start justify-between gap-2">
+                  <CardTitle className="text-sm leading-snug">{selectedNode.title}</CardTitle>
+                  <Badge className={statusColors[selectedNode.status].badgeClass}>
+                    {t(`research.graph.statuses.${selectedNode.status}`)}
+                  </Badge>
+                </div>
+                <CardDescription className="text-xs">
+                  {[
+                    selectedNode.authors.slice(0, 3).join(", "),
+                    selectedNode.year ? String(selectedNode.year) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-3 text-xs">
+                <div className="flex flex-wrap gap-1.5">
+                  <Badge className="bg-muted">
+                    {t("research.search.citationsCount", {
+                      count: selectedNode.citationCount,
+                    })}
+                  </Badge>
+                  {selectedNode.doi && (
+                    <Badge className="bg-muted font-mono text-[10px]">
+                      DOI: {selectedNode.doi}
+                    </Badge>
+                  )}
+                </div>
+
+                {selectedNode.abstractText && (
+                  <p className="line-clamp-6 leading-5 text-muted-foreground">
+                    {selectedNode.abstractText}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {selectedNode.status === "recommended" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="cg-bookmark-node-btn"
+                      disabled={bookmarkMutation.isPending}
+                      onClick={() => bookmarkMutation.mutate(selectedNode)}
+                    >
+                      <BookmarkPlus className="size-3.5" />
+                      {t("research.graph.bookmarkToProject")}
+                    </Button>
+                  )}
+
+                  {selectedNode.pdfUrl &&
+                    (selectedNode.status === "recommended" ||
+                      selectedNode.status === "metadata_only") && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="cg-ingest-node-btn"
+                        disabled={ingestRecommendedMutation.isPending}
+                        onClick={() => ingestRecommendedMutation.mutate(selectedNode)}
+                      >
+                        {ingestRecommendedMutation.isPending ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Download className="size-3.5" />
+                        )}
+                        {t("research.graph.downloadAndIngest")}
+                      </Button>
+                    )}
+
+                  {isSafePaperUrl(selectedNode.url) && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void openExternalPaperUrl(selectedNode.url!)}
+                    >
+                      <ExternalLink className="size-3.5" />
+                      {t("research.search.openExternal")}
+                    </Button>
+                  )}
+
+                  {selectedNode.paperId && selectedNode.status === "in_library_pdf" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => navigate(`/research`)}
+                    >
+                      {t("research.graph.openInLibrary")}
+                    </Button>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

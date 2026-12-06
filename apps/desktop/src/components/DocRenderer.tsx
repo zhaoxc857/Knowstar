@@ -66,7 +66,7 @@ export interface DocRendererProps {
 }
 
 function buildSelectionPrompt(
-  action: Exclude<SelectionActionType, "addFlashcard">,
+  action: Exclude<SelectionActionType, "addFlashcard" | "saveResearchNote">,
   selectedText: string,
   lang: string,
 ): string {
@@ -84,6 +84,14 @@ function buildSelectionPrompt(
       return isZh
         ? `请基于以下内容出一道练习题（包含参考答案与解析）：\n\n"${selectedText}"`
         : `Please create a practice question (with answer and explanation) based on:\n\n"${selectedText}"`;
+    case "translateAcademic":
+      return isZh
+        ? `请将以下学术论文片段精准翻译为中文，保留关键英文专业术语（括注原文）和数学符号/公式：\n\n"${selectedText}"`
+        : `Please provide a precise academic translation of the following passage, preserving technical terms and mathematical symbols:\n\n"${selectedText}"`;
+    case "explainFormula":
+      return isZh
+        ? `请逐符号拆解并解释以下数学公式或核心概念的含义、假设与直观理解：\n\n"${selectedText}"`
+        : `Please break down every symbol, assumption, and intuition in the following equation or concept:\n\n"${selectedText}"`;
     case "followUp":
       return "";
   }
@@ -917,7 +925,7 @@ export function DocRenderer({
 
   const handleSelectionAction = useCallback(
     (action: SelectionActionType, selectedText: string) => {
-      if (action === "addFlashcard") {
+      if (action === "addFlashcard" || action === "saveResearchNote") {
         setFlashcardSeed({ front: selectedText, back: "" });
         return;
       }

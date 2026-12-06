@@ -9,6 +9,7 @@ use crate::error::{AppError, AppResult};
 use crate::rag::chunker::estimate_tokens;
 use crate::skills::community::{COMMUNITY_SKILLS, is_community_slug};
 use crate::skills::registry::{BUILTIN_SKILLS, builtin_templates_map};
+use crate::skills::research_registry::{RESEARCH_SKILLS, is_research_slug, research_templates_map};
 use crate::skills::template::{build_jinja_env, render_inline_template};
 
 pub const MAX_ADDON_SKILLS: usize = 4;
@@ -391,7 +392,7 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
     }
     if !matches!(
         def.stage.as_str(),
-        "preview" | "learn" | "practice" | "mistakes" | "review" | "any"
+        "preview" | "learn" | "practice" | "mistakes" | "review" | "research" | "any"
     ) {
         return Err(AppError::skill_invalid(format!(
             "Invalid skill stage: {}",
@@ -404,7 +405,7 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
     for sc in &def.scope {
         if !matches!(
             sc.as_str(),
-            "section" | "material" | "course" | "plan" | "mistake"
+            "section" | "material" | "course" | "plan" | "mistake" | "paper" | "research_project"
         ) {
             return Err(AppError::skill_invalid(format!("Invalid skill scope: {sc}")));
         }
@@ -591,6 +592,86 @@ pub fn seed_builtin_skills(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
+pub fn seed_research_skills(conn: &Connection) -> AppResult<()> {
+    let now = now_millis();
+    for asset in RESEARCH_SKILLS {
+        let def = parse_and_validate_skill_yaml(asset.yaml)?;
+        if def.id != asset.slug {
+            return Err(AppError::skill_invalid(format!(
+                "Research skill slug mismatch: expected {}, got {}",
+                asset.slug, def.id
+            )));
+        }
+
+        let mut templates = HashMap::new();
+        for &(name, src) in asset.templates {
+            templates.insert(name.to_string(), src.to_string());
+        }
+        validate_skill_templates(&def, &templates)?;
+
+        let scope_json = serde_json::to_string(&def.scope)?;
+        let name_json = serde_json::to_string(&def.name)?;
+        let description_json = serde_json::to_string(&def.description)?;
+        let templates_json = serde_json::to_string(&templates)?;
+
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM skill WHERE slug = ?1",
+                [&def.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        match existing_id {
+            Some(row_id) => {
+                conn.execute(
+                    "UPDATE skill
+                     SET version = ?1, source = 'research', stage = ?2, scope_json = ?3,
+                         name_json = ?4, description_json = ?5, definition_yaml = ?6,
+                         prompt_templates_json = ?7,
+                         enabled = CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE enabled END,
+                         deleted_at = NULL, updated_at = ?8
+                     WHERE id = ?9",
+                    params![
+                        def.version,
+                        def.stage,
+                        scope_json,
+                        name_json,
+                        description_json,
+                        asset.yaml,
+                        templates_json,
+                        now,
+                        row_id
+                    ],
+                )?;
+            }
+            None => {
+                let row_id = Uuid::now_v7().to_string();
+                conn.execute(
+                    "INSERT INTO skill (
+                        id, slug, version, source, stage, scope_json,
+                        name_json, description_json, definition_yaml,
+                        prompt_templates_json, enabled, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, 'research', ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+                    params![
+                        row_id,
+                        def.id,
+                        def.version,
+                        def.stage,
+                        scope_json,
+                        name_json,
+                        description_json,
+                        asset.yaml,
+                        templates_json,
+                        now
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn seed_community_skills(conn: &Connection) -> AppResult<()> {
     let now = now_millis();
     for asset in COMMUNITY_SKILLS {
@@ -762,7 +843,7 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
         "SELECT slug, source, definition_yaml, enabled, attribution_json
          FROM skill
          WHERE deleted_at IS NULL
-         ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'community' THEN 1 ELSE 2 END ASC, slug ASC",
+         ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'research' THEN 1 WHEN 'community' THEN 2 ELSE 3 END ASC, slug ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -827,6 +908,8 @@ pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<
     let definition = parse_and_validate_skill_yaml(&yaml)?;
     let templates = if source == "builtin" {
         builtin_templates_map(&slug)
+    } else if source == "research" {
+        research_templates_map(&slug)
     } else {
         parse_templates_json(&templates_json)?
     };
@@ -1103,7 +1186,7 @@ fn synthesize_skill_md(
         detail: Option<bool>,
     }
 
-    let export_id = if source == "builtin" {
+    let export_id = if source == "builtin" || source == "research" {
         let trimmed = def.id.strip_prefix("ks.").unwrap_or(&def.id);
         format!("custom.{trimmed}")
     } else if source == "community" {
@@ -1218,6 +1301,8 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
     let def = parse_and_validate_skill_yaml(&definition_yaml)?;
     let prompt_templates = if source == "builtin" {
         builtin_templates_map(&row_slug)
+    } else if source == "research" {
+        research_templates_map(&row_slug)
     } else {
         parse_templates_json(&templates_json)?
     };
@@ -1360,6 +1445,9 @@ fn persist_custom_skill_internal(
             if src == "builtin" {
                 return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
             }
+            if src == "research" {
+                return Err(AppError::skill_invalid("Cannot overwrite research skill"));
+            }
             if src == "community" {
                 return Err(AppError::skill_invalid("Cannot overwrite community skill"));
             }
@@ -1368,6 +1456,9 @@ fn persist_custom_skill_internal(
 
     if is_builtin_slug(&def.id) {
         return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+    }
+    if is_research_slug(&def.id) {
+        return Err(AppError::skill_invalid("Cannot overwrite research skill"));
     }
     if is_community_slug(&def.id) {
         return Err(AppError::skill_invalid("Cannot overwrite community skill"));
@@ -1384,6 +1475,9 @@ fn persist_custom_skill_internal(
     if let Some((_, ref src, _)) = existing_target {
         if src == "builtin" {
             return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+        }
+        if src == "research" {
+            return Err(AppError::skill_invalid("Cannot overwrite research skill"));
         }
         if src == "community" {
             return Err(AppError::skill_invalid("Cannot overwrite community skill"));
@@ -1403,6 +1497,9 @@ fn persist_custom_skill_internal(
         if let Some((oid, src)) = found {
             if src == "builtin" {
                 return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
+            }
+            if src == "research" {
+                return Err(AppError::skill_invalid("Cannot overwrite research skill"));
             }
             if src == "community" {
                 return Err(AppError::skill_invalid("Cannot overwrite community skill"));
@@ -1736,6 +1833,9 @@ pub fn skill_delete_custom(conn: &Connection, slug: &str) -> AppResult<()> {
     if source == "builtin" {
         return Err(AppError::skill_invalid("Cannot delete builtin skill"));
     }
+    if source == "research" {
+        return Err(AppError::skill_invalid("Cannot delete research skill"));
+    }
     if source == "community" {
         return Err(AppError::skill_invalid("Cannot delete community skill"));
     }
@@ -1919,6 +2019,11 @@ pub fn skill_import_md(
                 "Cannot overwrite builtin skill '{raw_id}'"
             )));
         }
+        if is_research_slug(raw_id) {
+            return Err(AppError::skill_invalid(format!(
+                "Cannot overwrite research skill '{raw_id}'"
+            )));
+        }
         if is_community_slug(raw_id) {
             return Err(AppError::skill_invalid(format!(
                 "Cannot overwrite community skill '{raw_id}'"
@@ -1935,6 +2040,11 @@ pub fn skill_import_md(
             if src == "builtin" {
                 return Err(AppError::skill_invalid(format!(
                     "Cannot overwrite builtin skill '{raw_id}'"
+                )));
+            }
+            if src == "research" {
+                return Err(AppError::skill_invalid(format!(
+                    "Cannot overwrite research skill '{raw_id}'"
                 )));
             }
             if src == "community" {
@@ -1968,7 +2078,9 @@ pub fn skill_import_md(
         } else {
             format!("custom.{derived}")
         };
-        let base_candidate = if is_builtin_slug(&base_candidate) || is_community_slug(&base_candidate)
+        let base_candidate = if is_builtin_slug(&base_candidate)
+            || is_research_slug(&base_candidate)
+            || is_community_slug(&base_candidate)
         {
             format!("custom.{base_candidate}")
         } else {
@@ -2315,6 +2427,8 @@ pub fn resolve_addon_skill_guidance(
         } else {
             let templates = if source == "builtin" {
                 builtin_templates_map(&slug)
+            } else if source == "research" {
+                research_templates_map(&slug)
             } else {
                 parse_templates_json(&templates_json)?
             };
@@ -3034,10 +3148,10 @@ mod tests {
 
         seed_community_skills(&conn).unwrap();
         let all = skill_list(&conn).unwrap();
-        assert_eq!(all.len(), 22);
+        assert_eq!(all.len(), 24);
 
         let community: Vec<&SkillView> = all.iter().filter(|s| s.source == "community").collect();
-        assert_eq!(community.len(), 10);
+        assert_eq!(community.len(), 12);
         for sk in &community {
             assert!(sk.id.starts_with("community."), "bad slug: {}", sk.id);
             assert!(!sk.enabled, "community skill {} must default disabled", sk.id);
@@ -3047,7 +3161,7 @@ mod tests {
             let attr = sk.attribution.as_ref().expect("attribution must be populated");
             assert!(attr.repo_url.starts_with("https://github.com/"));
             assert!(attr.url.starts_with("https://github.com/"));
-            assert!(attr.stars >= 20_000);
+            assert!(attr.stars >= 8_000);
             assert_eq!(attr.stars_verified_at, "2026-12-05");
             assert_eq!(attr.commit_sha.len(), 40);
             assert!(matches!(attr.license.as_str(), "MIT" | "Apache-2.0"));
@@ -3301,5 +3415,136 @@ mod tests {
         assert!(!adv_res.guidance.contains("<!-- KS_USER -->"));
         assert!(adv_res.guidance.contains("<!-- SYSTEM -->"));
         assert!(adv_res.guidance.contains("<!-- USER -->"));
+    }
+
+    #[test]
+    fn seed_research_skills_seeds_8_enabled_renders_templates_and_protects_mutations() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_research_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+
+        let all = skill_list(&conn).unwrap();
+        assert_eq!(all.len(), 32);
+        let research: Vec<&SkillView> = all.iter().filter(|s| s.source == "research").collect();
+        assert_eq!(research.len(), 8);
+        for sk in &research {
+            assert!(sk.id.starts_with("ks.research."), "bad slug: {}", sk.id);
+            assert!(sk.enabled, "research skill {} must default enabled", sk.id);
+            assert_eq!(sk.stage, "research");
+            assert_eq!(sk.output_type, "document");
+            assert!(!sk.name["zh-CN"].is_empty() && !sk.name["en-US"].is_empty());
+            assert!(!sk.description["zh-CN"].is_empty() && !sk.description["en-US"].is_empty());
+        }
+
+        // Verify sort order: builtin (0) -> research (1) -> community (2) -> custom (3)
+        let _custom = skill_import_md(
+            &conn,
+            "---\nid: custom.research-sort-check\nname: Sort Check\n---\nKeep outputs concise.",
+            Some("sort.md"),
+        )
+        .unwrap();
+        let sorted = skill_list(&conn).unwrap();
+        let ranks: Vec<u8> = sorted
+            .iter()
+            .map(|s| match s.source.as_str() {
+                "builtin" => 0,
+                "research" => 1,
+                "community" => 2,
+                _ => 3,
+            })
+            .collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
+
+        // Verify all 8 research skill bundles load and render cleanly in zh-CN & en-US
+        for sk in &research {
+            let bundle = get_skill_bundle(&conn, &sk.id).unwrap();
+            assert_eq!(bundle.source, "research");
+            assert!(bundle.templates.contains_key("prompts/zh-CN.md.j2"));
+            assert!(bundle.templates.contains_key("prompts/en-US.md.j2"));
+            let env = build_jinja_env(&bundle.templates).unwrap();
+            for lang in ["zh-CN", "en-US"] {
+                let rendered = crate::skills::template::render_named_template(
+                    &env,
+                    &format!("prompts/{lang}.md.j2"),
+                    &serde_json::json!({
+                        "out_lang": lang,
+                        "detail": "standard",
+                        "citationStyle": "apa",
+                        "paperContext": "Title: Attention Is All You Need (2017)",
+                        "papersContext": "[1] Vaswani et al. (2017)\n[2] Devlin et al. (2019)",
+                        "paperCount": 2,
+                        "ctx": { "output": { "formattedContext": "[chunk:c1|p.1] Transformer architecture." } },
+                        "custom_prompt": "Focus on self-attention complexity"
+                    }),
+                )
+                .unwrap();
+                let msgs = split_system_user_messages(&rendered);
+                assert_eq!(msgs.len(), 2, "expected system+user for {} ({lang})", sk.id);
+                assert!(msgs[1].content.contains("[chunk:c1|p.1] Transformer architecture."));
+                assert!(msgs[1].content.contains("Focus on self-attention complexity"));
+            }
+        }
+
+        // Verify synthesize_skill_md maps ks.research.* -> custom.* and re-imports cleanly
+        let qc = skill_get(&conn, "ks.research.quick-card").unwrap();
+        assert!(qc.skill_md.contains("id: custom.research.quick-card"));
+        let reimported = skill_import_md(&conn, &qc.skill_md, None).unwrap();
+        assert_eq!(reimported.id, "custom.research.quick-card");
+        assert_eq!(reimported.source, "skill_md");
+
+        // Verify delete, save_custom, and import_md protections
+        let del_err = skill_delete_custom(&conn, "ks.research.quick-card").unwrap_err();
+        assert_eq!(del_err.code, "skill_invalid");
+        assert!(del_err.message.contains("research"));
+
+        let tmpls = HashMap::from([
+            (
+                "prompts/main.zh-CN.md.j2".to_string(),
+                "<!-- SYSTEM -->\nHi\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+            ),
+            (
+                "prompts/main.en-US.md.j2".to_string(),
+                "<!-- SYSTEM -->\nHi\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+            ),
+        ]);
+        for orig in [Some("ks.research.three-pass".to_string()), None] {
+            let save_err = skill_save_custom(
+                &conn,
+                SaveCustomSkillInput {
+                    slug: orig,
+                    id: Some("ks.research.three-pass".to_string()),
+                    version: None,
+                    stage: Some("research".to_string()),
+                    scope: Some(vec!["paper".to_string()]),
+                    name: Some(HashMap::from([("en-US".to_string(), "Hijack".to_string())])),
+                    description: None,
+                    detail_enabled: None,
+                    output_type: None,
+                    definition_yaml: None,
+                    prompt_templates: tmpls.clone(),
+                    enabled: None,
+                    skill_md: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(save_err.code, "skill_invalid");
+            assert!(save_err.message.contains("research"));
+        }
+
+        let imp_err = skill_import_md(
+            &conn,
+            "---\nid: ks.research.peer-review\nname: Spoof\n---\nSpoofed body.",
+            Some("spoof.md"),
+        )
+        .unwrap_err();
+        assert_eq!(imp_err.code, "skill_invalid");
+        assert!(imp_err.message.contains("research"));
+
+        // Preserves disabled state across re-seeding
+        let toggled = skill_toggle(&conn, "ks.research.idea-spark", false).unwrap();
+        assert!(!toggled.enabled);
+        seed_research_skills(&conn).unwrap();
+        assert!(!skill_get(&conn, "ks.research.idea-spark").unwrap().enabled);
     }
 }

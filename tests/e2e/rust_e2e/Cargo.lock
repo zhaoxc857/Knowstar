@@ -2414,11 +2414,13 @@ dependencies = [
 name = "knowstar_e2e"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "knowstar",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-util",

@@ -720,6 +720,78 @@ pub fn artifacts_list(
     Ok(out)
 }
 
+pub fn research_artifacts_list(
+    conn: &Connection,
+    project_id: Option<&str>,
+    paper_id: Option<&str>,
+) -> AppResult<Vec<ArtifactSummary>> {
+    let mut sql = String::from(
+        "SELECT a.id, a.course_id, a.material_id, a.plan_id, a.task_id, a.skill_id, a.stage, a.output_type,
+                a.title, a.out_lang, a.detail_tier, a.created_at, a.updated_at
+         FROM artifact a
+         LEFT JOIN task t ON t.id = a.task_id
+         LEFT JOIN material m ON m.id = a.material_id
+         LEFT JOIN course mc ON mc.id = m.course_id
+         WHERE a.deleted_at IS NULL
+           AND a.stage = 'research'
+           AND (a.material_id IS NULL OR (m.deleted_at IS NULL AND mc.deleted_at IS NULL))",
+    );
+    let mut bind: Vec<SqlValue> = Vec::new();
+    if let Some(proj) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(
+            " AND (
+                 (t.scope_kind = 'research_project' AND t.scope_id = ?)
+                 OR json_extract(a.metadata_json, '$.researchProjectId') = ?
+                 OR EXISTS (
+                     SELECT 1 FROM research_project_paper rpp
+                     WHERE rpp.project_id = ?
+                       AND (
+                           (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
+                           OR json_extract(a.metadata_json, '$.paperId') = rpp.paper_id
+                           OR (
+                               json_type(a.metadata_json, '$.paperIds') = 'array'
+                               AND EXISTS (
+                                   SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
+                                   WHERE je.value = rpp.paper_id
+                               )
+                           )
+                       )
+                 )
+             )",
+        );
+        bind.push(SqlValue::Text(proj.to_string()));
+        bind.push(SqlValue::Text(proj.to_string()));
+        bind.push(SqlValue::Text(proj.to_string()));
+    }
+    if let Some(pid) = paper_id.map(str::trim).filter(|s| !s.is_empty()) {
+        sql.push_str(
+            " AND (
+                 (t.scope_kind = 'paper' AND t.scope_id = ?)
+                 OR json_extract(a.metadata_json, '$.paperId') = ?
+                 OR (
+                     json_type(a.metadata_json, '$.paperIds') = 'array'
+                     AND EXISTS (
+                         SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
+                         WHERE je.value = ?
+                     )
+                 )
+             )",
+        );
+        bind.push(SqlValue::Text(pid.to_string()));
+        bind.push(SqlValue::Text(pid.to_string()));
+        bind.push(SqlValue::Text(pid.to_string()));
+    }
+    sql.push_str(" ORDER BY a.created_at DESC, a.id DESC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), map_artifact_summary)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 pub fn extract_citation_chunk_ids(content_md: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
@@ -888,4 +960,74 @@ pub fn chunks_resolve(conn: &Connection, chunk_ids: &[String]) -> AppResult<Vec<
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod research_artifact_tests {
+    use super::*;
+    use crate::db::open_memory;
+    use crate::research::{
+        PaperCreateInput, ResearchProjectInput, research_paper_create, research_project_upsert,
+    };
+
+    #[test]
+    fn research_artifacts_list_includes_single_paper_artifacts_for_project() {
+        let mut conn = open_memory().unwrap();
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                title: "Proj A".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let paper = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                project_id: Some(proj.id.clone()),
+                title: "Paper One".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let other_paper = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Unlinked Paper".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO skill (id, slug, version, source, stage, scope_json, name_json, description_json, definition_yaml, enabled, created_at, updated_at)
+             VALUES ('sk1', 'ks.research.quick-card', '1.0.0', 'research', 'research', '[\"paper\"]', '{}', '{}', '', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task (id, kind, skill_id, scope_kind, scope_id, title, status, params_json, created_at, updated_at)
+             VALUES ('t_paper', 'skill', 'ks.research.quick-card', 'paper', ?1, 'Quick Card', 'completed', '{}', ?2, ?2),
+                    ('t_other', 'skill', 'ks.research.quick-card', 'paper', ?3, 'Other Card', 'completed', '{}', ?2, ?2)",
+            params![paper.id, now, other_paper.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact (id, task_id, skill_id, stage, output_type, title, content_md, out_lang, metadata_json, created_at, updated_at)
+             VALUES ('a_paper', 't_paper', 'ks.research.quick-card', 'research', 'document', 'Paper One Card', '# Card', 'en-US', '{}', ?1, ?1),
+                    ('a_other', 't_other', 'ks.research.quick-card', 'research', 'document', 'Other Card', '# Other', 'en-US', '{\"paperIds\":null}', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let by_proj = research_artifacts_list(&conn, Some(&proj.id), None).unwrap();
+        assert_eq!(by_proj.len(), 1);
+        assert_eq!(by_proj[0].id, "a_paper");
+
+        let by_paper = research_artifacts_list(&conn, None, Some(&paper.id)).unwrap();
+        assert_eq!(by_paper.len(), 1);
+        assert_eq!(by_paper[0].id, "a_paper");
+        let _ = &mut conn;
+    }
 }

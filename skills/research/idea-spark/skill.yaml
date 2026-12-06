@@ -1,0 +1,34 @@
+id: ks.research.idea-spark
+version: "1.0.0"
+name:
+  zh-CN: 研究空白与 Idea 衍生
+  en-US: Research Gap & Idea Spark
+description:
+  zh-CN: 从单篇或多篇论文的局限性与研究空白出发，推导 3–5 个可验证的后续研究 Idea 与最小可行验证实验方案。
+  en-US: Derive 3-5 concrete follow-up research ideas and minimal validation experiments grounded in paper limitations and cross-paper gaps.
+stage: research
+scope:
+  - research_project
+  - paper
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 44
+      include_neighbors: true
+  - id: ideas
+    use: llm
+    role: reasoner
+    prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ ideas.output }}"

@@ -969,11 +969,13 @@ ws.addEventListener("open", async () => {
     const exportCheckTools = await evaluate(`window.__TAURI_INTERNALS__.invoke("export_check_tools")`);
     const domSummary = await evaluate(`(() => {
       const root = document.querySelector("#root");
-      const navLinks = document.querySelectorAll("aside a, nav a, [role='navigation'] a");
+      const navLinks = Array.from(document.querySelectorAll("aside a, nav a, [role='navigation'] a"));
+      const navHrefs = navLinks.map((a) => a.getAttribute("href") || "");
       const text = (root?.innerText || "").trim();
       return {
         title: document.title || "",
         navLinksCount: navLinks.length,
+        hasResearchNavLink: navHrefs.some((h) => h.includes("/research")),
         hasMainContent: Boolean(document.querySelector("main") || text.length > 0),
         bodyTextLength: text.length,
       };

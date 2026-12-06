@@ -1,0 +1,33 @@
+id: ks.research.compare-matrix
+version: "1.0.0"
+name:
+  zh-CN: 多篇论文横向对比矩阵
+  en-US: Multi-Paper Comparison Matrix
+description:
+  zh-CN: 对 2–12 篇选定论文的方法、架构、数据集、核心指标、算力开销、优势与局限性生成结构化 Markdown 横向对比表与综合分析。
+  en-US: Generate a structured Markdown comparison matrix across 2–12 selected papers covering methods, datasets, metrics, compute cost, strengths, and limitations with inline citations.
+stage: research
+scope:
+  - research_project
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 48
+      include_neighbors: true
+  - id: matrix
+    use: llm
+    role: main
+    prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ matrix.output }}"

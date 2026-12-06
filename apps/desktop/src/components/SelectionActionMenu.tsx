@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useState, type RefObject } from "react";
-import { BookmarkPlus, HelpCircle, Lightbulb, MessageSquare, Sparkles } from "lucide-react";
+import {
+  BookmarkPlus,
+  FilePlus2,
+  HelpCircle,
+  Languages,
+  Lightbulb,
+  MessageSquare,
+  Sigma,
+  Sparkles,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
 
@@ -8,11 +17,15 @@ export type SelectionActionType =
   | "example"
   | "quiz"
   | "followUp"
-  | "addFlashcard";
+  | "addFlashcard"
+  | "translateAcademic"
+  | "explainFormula"
+  | "saveResearchNote";
 
 export interface SelectionActionMenuProps {
   containerRef: RefObject<HTMLElement | null>;
   disabled?: boolean;
+  enableResearchActions?: boolean;
   onAction: (action: SelectionActionType, selectedText: string) => void;
   className?: string;
 }
@@ -31,6 +44,7 @@ function isNodeInsideContainer(node: Node | null, container: HTMLElement): boole
 export function SelectionActionMenu({
   containerRef,
   disabled = false,
+  enableResearchActions = false,
   onAction,
   className,
 }: SelectionActionMenuProps) {
@@ -199,6 +213,38 @@ export function SelectionActionMenu({
         <BookmarkPlus className="size-3.5" />
         {t("reader.selection.addFlashcard")}
       </button>
+      {enableResearchActions && (
+        <>
+          <div className="mx-0.5 h-4 w-px bg-border" />
+          <button
+            type="button"
+            data-testid="selection-action-translate-academic"
+            onClick={() => handleTrigger("translateAcademic")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <Languages className="size-3.5 text-sky-600 dark:text-sky-400" />
+            {t("reader.selection.translateAcademic")}
+          </button>
+          <button
+            type="button"
+            data-testid="selection-action-explain-formula"
+            onClick={() => handleTrigger("explainFormula")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <Sigma className="size-3.5 text-violet-600 dark:text-violet-400" />
+            {t("reader.selection.explainFormula")}
+          </button>
+          <button
+            type="button"
+            data-testid="selection-action-save-note"
+            onClick={() => handleTrigger("saveResearchNote")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/10 dark:text-emerald-300"
+          >
+            <FilePlus2 className="size-3.5" />
+            {t("reader.selection.saveResearchNote")}
+          </button>
+        </>
+      )}
     </div>
   );
 }

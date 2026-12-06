@@ -1,10 +1,11 @@
 {
-  "app": { "name": "KnowStar", "tagline": "AI 全栈式学习助手" },
+  "app": { "name": "KnowStar", "tagline": "AI 学习与科研工作台" },
   "nav": {
     "home": "首页",
     "courses": "课程",
     "files": "单文件资料",
     "plans": "学习计划",
+    "research": "科研论文",
     "skills": "Skills",
     "playground": "模型试运行",
     "settings": "设置"
@@ -36,7 +37,12 @@
   },
   "home": {
     "welcome": "欢迎使用 KnowStar",
-    "subtitle": "导入课件或电子书，让 AI 为你生成从预习到复习的完整学习资料。",
+    "subtitle": "导入课件、电子书或学术论文，让 AI 为你生成学习资料，并完成文献检索、精读与综述。",
+    "research": {
+      "title": "科研论文工作台",
+      "desc": "多源检索 arXiv / OpenAlex / S2 / Crossref，一键下载 OA PDF、整理 BibTeX / Zotero 文献库，生成速读卡、对比矩阵与引文图谱。",
+      "action": "进入科研工作台"
+    },
     "setupTitle": "第一步：配置大模型",
     "setupDesc": "支持 DeepSeek、Anthropic、Gemini 及任意 OpenAI 兼容接口。API Key 仅保存在本机系统钥匙串中。",
     "setupAction": "去配置",
@@ -242,6 +248,10 @@
       "ocr_skipped_generic": "部分页面已跳过 OCR 识别"
     },
     "notFound": "找不到该资料",
+    "tabs": {
+      "search": "检索与引用",
+      "notes": "科研笔记"
+    },
     "totalPagesSlash": "/ {{total}} 页",
     "activeCitation": "已跳转到引用位置（第 {{start}}–{{end}} 页）：{{title}}",
     "citationMissing": "该引用对应的原文片段已不存在或资料已删除。",
@@ -252,6 +262,17 @@
       "quiz": "出一道题",
       "followUp": "追问助教",
       "addFlashcard": "加入闪卡",
+      "translateAcademic": "学术翻译",
+      "explainFormula": "拆解公式",
+      "saveResearchNote": "记科研笔记",
+      "noteModalTitle": "添加论文页码笔记",
+      "noteKindLabel": "笔记类型",
+      "notePageLabel": "页码",
+      "noteQuoteLabel": "引用原文片段（可选）",
+      "noteContentLabel": "笔记内容（支持 Markdown / KaTeX）",
+      "noteContentPlaceholder": "记录核心思路、方法细节、公式推导或批判性思考…",
+      "saveNoteAction": "保存笔记",
+      "noteSavedSuccess": "已保存到论文科研笔记",
       "flashcardTitle": "快速创建记忆闪卡",
       "front": "正面（问题 / 概念）",
       "back": "背面（解答 / 解析）",
@@ -299,6 +320,7 @@
     "customBadge": "自定义",
     "importedBadge": "SKILL.md",
     "builtinBadge": "内置",
+    "researchBadge": "科研内置",
     "communityBadge": "社区精选",
     "searchPlaceholder": "搜索 Skill ID、名称、仓库或描述…",
     "allStages": "全部阶段",
@@ -306,6 +328,7 @@
     "sources": {
       "all": "全部",
       "builtin": "内置",
+      "research": "科研内置",
       "community": "社区精选",
       "custom": "自定义 / 导入",
       "customShort": "自定义"
@@ -361,6 +384,7 @@
       "practice": "课后练习",
       "mistakes": "错题集",
       "review": "复习",
+      "research": "科研工作台",
       "any": "通用"
     },
     "scopes": {
@@ -368,13 +392,16 @@
       "material": "单份资料",
       "course": "课程",
       "plan": "学习计划",
-      "mistake": "错题"
+      "mistake": "错题",
+      "paper": "单篇论文",
+      "research_project": "科研课题"
     },
     "enabled": "已启用",
     "disabled": "已禁用",
     "toggleAria": "切换 {{name}} 启用状态",
     "selectPrompt": "从左侧选择一个 Skill 查看详情、步骤管线与 Prompt 模板。",
     "readonlyBuiltinHint": "内置 Skill 不可直接覆盖或删除；你可以禁用它或复制为自定义 Skill 后再修改。",
+    "readonlyResearchHint": "科研内置 Skill 为系统科研工作流，不可直接修改或删除；你可以启用/禁用或复制为自定义 Skill 后再修改。",
     "readonlyCommunityHint": "社区精选 Skill 来源于 GitHub 开源项目，默认关闭且不可直接修改或删除；你可以按需启用、作为叠加 Skill 使用，或复制为自定义 Skill 二次编辑。",
     "actions": {
       "duplicate": "复制为自定义",
@@ -472,7 +499,9 @@
       "material": "单份资料",
       "kp": "知识点",
       "mistake": "错题",
-      "artifact": "学习文档"
+      "artifact": "学习文档",
+      "paper": "论文",
+      "research_project": "科研课题"
     }
   },
   "tutor": {
@@ -625,6 +654,14 @@
     "sandbox_invalid": "交互式 HTML 包含不安全或不支持的脚本引用",
     "repair_limit_exceeded": "已达到自动修复最大轮次限制（2 轮）",
     "package_invalid": "Skill 安装包格式无效或存在安全限制",
+    "research_project_not_found": "找不到该科研课题",
+    "paper_not_found": "找不到该论文",
+    "paper_note_not_found": "找不到该论文笔记",
+    "ssrf_blocked": "已拦截不安全或内网 URL 地址",
+    "download_too_large": "下载文件超出大小限制（最大 100 MB）",
+    "invalid_pdf": "下载内容不是有效的 PDF 文件",
+    "bibtex_parse_failed": "参考文献格式解析失败",
+    "zotero_import_failed": "Zotero 导入失败",
     "unknown": "未知错误"
   },
   "doc": {
@@ -1209,5 +1246,310 @@
     "next": "下一步",
     "finish": "完成引导",
     "skipAll": "跳过引导"
+  },
+  "research": {
+    "title": "科研论文工作台",
+    "desc": "多源检索学术文献、管理本地论文库与科研课题、运行精读/对比/综述/审稿 Skills 并探索引文图谱。",
+    "tabs": {
+      "search": "论文检索",
+      "library": "文献库",
+      "projects": "科研课题"
+    },
+    "search": {
+      "queryPlaceholder": "输入论文标题、关键词、DOI（如 10.1145/...）或 arXiv ID（如 1706.03762）…",
+      "submit": "检索文献",
+      "searching": "正在检索…",
+      "providersLabel": "检索数据源",
+      "providers": {
+        "arxiv": "arXiv",
+        "openalex": "OpenAlex",
+        "semantic_scholar": "Semantic Scholar",
+        "crossref": "Crossref"
+      },
+      "yearFrom": "起始年份",
+      "yearTo": "截止年份",
+      "openAccessOnly": "仅看 OA 全文",
+      "sortBy": "排序",
+      "sortOptions": {
+        "relevance": "相关度",
+        "citations": "引用数",
+        "year": "发表年份"
+      },
+      "s2KeyBtn": "S2 API Key",
+      "s2KeyConfigured": "已配置",
+      "s2KeyUnconfigured": "可选",
+      "s2KeyTitle": "Semantic Scholar API Key（可选）",
+      "s2KeyDesc": "配置后可获得更高的 Semantic Scholar 并发配额；密钥仅保存在本机系统钥匙串中。",
+      "s2KeyPlaceholder": "输入 Semantic Scholar API Key…",
+      "s2KeyClear": "清除 Key",
+      "s2KeySaved": "Semantic Scholar API Key 已保存",
+      "s2KeyCleared": "Semantic Scholar API Key 已清除",
+      "idle": "输入关键词或研究主题，同时在 arXiv、OpenAlex、Semantic Scholar 与 Crossref 检索并自动去重。",
+      "empty": "未检索到匹配的论文，可尝试更换关键词或放宽年份/OA 条件。",
+      "citationsCount": "引用 {{count}}",
+      "referencesCount": "参考 {{count}}",
+      "openAccessBadge": "Open Access",
+      "inLibraryBadge": "已在文献库",
+      "bookmark": "收藏到文献库",
+      "bookmarking": "收藏中…",
+      "bookmarked": "已收藏",
+      "ingestPdf": "下载并解析 PDF",
+      "ingesting": "正在导入 PDF…",
+      "downloadingProgress": "正在下载 {{pct}}%",
+      "downloadingBytes": "已下载 {{kb}} KB",
+      "importingStage": "{{stage}} ({{done}}/{{total}})",
+      "openReader": "打开阅读器",
+      "openExternal": "打开原文链接",
+      "providerOk": "{{provider}} ({{count}})",
+      "providerFailed": "{{provider}} 不可用"
+    },
+    "library": {
+      "importBtn": "导入文献",
+      "exportCitations": "导出引用 ({{count}})",
+      "viewCard": "卡片视图",
+      "viewList": "列表视图",
+      "searchPlaceholder": "搜索标题、作者、摘要、DOI 或 arXiv ID…",
+      "allProjects": "全部课题",
+      "allStatuses": "全部阅读状态",
+      "tagPlaceholder": "按标签筛选…",
+      "hasPdfOnly": "仅看已入库 PDF",
+      "totalCount": "共 {{count}} 篇文献",
+      "selectAll": "全选当前页",
+      "deselectAll": "取消全选",
+      "empty": "文献库暂无论文",
+      "emptyDesc": "前往“论文检索”搜索收藏论文，或点击上方“导入文献”导入 DOI / arXiv / BibTeX / RIS / Zotero / 本地 PDF。",
+      "readStatusLabel": "阅读状态",
+      "readStatuses": {
+        "unread": "未读",
+        "skimming": "略读",
+        "reading": "精读中",
+        "finished": "已读完",
+        "revisit": "待重温"
+      },
+      "ratingAria": "评分 {{stars}} 星",
+      "notesCount": "{{count}} 条笔记",
+      "hasPdfBadge": "PDF 就绪",
+      "parseStatusBadge": "解析：{{status}}",
+      "metadataOnlyBadge": "仅元数据",
+      "attachLocalPdf": "关联本地 PDF",
+      "deleteConfirm": "确定从文献库删除论文“{{title}}”？关联笔记与科研课题链接也将移除。",
+      "exportModalTitle": "批量导出文献引用",
+      "exportModalDesc": "已选择 {{count}} 篇论文，请选择目标引文格式。",
+      "exportFormatLabel": "引文格式",
+      "exportFormats": {
+        "bibtex": "BibTeX (.bib)",
+        "ris": "RIS (.ris)",
+        "apa": "APA 7th",
+        "gbt7714": "GB/T 7714-2015"
+      },
+      "copyCitations": "复制引用文本",
+      "copiedCitations": "已复制",
+      "saveCitationsFile": "保存为文件"
+    },
+    "importModal": {
+      "title": "导入学术文献",
+      "tabs": {
+        "identifier": "DOI / arXiv",
+        "bib": "BibTeX / RIS",
+        "zotero": "Zotero 库",
+        "localPdf": "本地 PDF"
+      },
+      "targetProject": "归入科研课题（可选）",
+      "noProject": "仅加入全局文献库",
+      "identifierLabel": "DOI 或 arXiv 标识符",
+      "identifierPlaceholder": "例如 10.1145/3292500.3330919 或 1706.03762 或 https://arxiv.org/abs/1706.03762",
+      "downloadOaPdf": "若存在 Open Access PDF，自动下载并解析全文",
+      "identifierSubmit": "识别并导入",
+      "bibFileBtn": "选择 .bib / .ris 文件",
+      "bibContentLabel": "粘贴 BibTeX 或 RIS 内容",
+      "bibPlaceholder": "@article{vaswani2017attention,\n  title={Attention Is All You Need},\n  author={Vaswani, Ashish and others},\n  year={2017}\n}",
+      "bibFormatHint": "格式提示",
+      "bibFormats": {
+        "auto": "自动识别",
+        "bibtex": "BibTeX",
+        "ris": "RIS"
+      },
+      "bibImportPdfs": "同时导入 Better BibTeX / file 字段附带的本地 PDF",
+      "bibBaseDir": "附件基准目录（相对路径时使用，可选）",
+      "bibBaseDirPlaceholder": "例如 D:\\Papers\\Zotero",
+      "chooseDir": "选择目录",
+      "bibSubmit": "解析并批量导入",
+      "zoteroDirLabel": "Zotero 数据目录（包含 zotero.sqlite）",
+      "zoteroDirPlaceholder": "例如 C:\\Users\\name\\Zotero",
+      "zoteroCollection": "指定 Collection 名称（可选，留空导入全部）",
+      "zoteroCollectionPlaceholder": "例如 Transformer Survey",
+      "zoteroImportPdfs": "同时导入 Zotero storage 中的本地 PDF 附件",
+      "zoteroNotice": "KnowStar 会先创建只读数据库快照，不会锁定或修改正在运行的 Zotero。",
+      "zoteroSubmit": "扫描并导入 Zotero",
+      "localPdfLabel": "选择本地论文 PDF 文件",
+      "localPdfPlaceholder": "点击右侧选择本地 .pdf 文件…",
+      "choosePdf": "选择 PDF",
+      "localPdfSubmit": "导入并解析 PDF",
+      "importing": "正在导入…",
+      "summaryTitle": "批量导入完成",
+      "summaryStats": "新增 {{imported}} 篇 · 去重合并 {{deduplicated}} 篇 · 导入 PDF {{pdfs}} 份 · 跳过 {{skipped}} 篇",
+      "warningsTitle": "导入警告（{{count}}）"
+    },
+    "projects": {
+      "create": "新建科研课题",
+      "edit": "编辑科研课题",
+      "empty": "还没有科研课题",
+      "emptyDesc": "创建一个科研课题，围绕同一研究主题组织核心论文、对比矩阵、文献综述与引文图谱。",
+      "titleLabel": "课题名称",
+      "titlePlaceholder": "例如：大模型推理加速与 Speculative Decoding",
+      "fieldLabel": "研究领域（可选）",
+      "fieldPlaceholder": "例如：Natural Language Processing / Systems",
+      "descLabel": "课题描述与研究问题（可选）",
+      "descPlaceholder": "记录核心研究问题、基线关注点或调研范围…",
+      "tagsLabel": "标签（逗号分隔，可选）",
+      "tagsPlaceholder": "例如：LLM, Inference, Survey",
+      "statusLabel": "课题状态",
+      "statuses": {
+        "active": "进行中",
+        "completed": "已完成",
+        "archived": "已归档"
+      },
+      "paperProgress": "{{finished}} / {{total}} 篇已读完",
+      "openProject": "进入课题工作台",
+      "deleteConfirm": "确定删除科研课题“{{title}}”？文献库中的论文与笔记会保留。",
+      "backToHub": "返回科研工作台",
+      "notFound": "找不到该科研课题",
+      "statsPapers": "收录论文 {{count}} 篇",
+      "statsFinished": "已读完 {{count}} 篇",
+      "statsPdfs": "已入库 PDF {{count}} 份"
+    },
+    "workspace": {
+      "tabs": {
+        "papers": "课题论文",
+        "reading": "深度精读",
+        "synthesis": "对比与综述",
+        "review": "审稿 / 复现 / Idea",
+        "graph": "引文图谱"
+      },
+      "addPaper": "添加文献库论文",
+      "selectLibraryPaper": "从文献库选择论文加入本课题…",
+      "addRole": "论文角色",
+      "addAction": "加入课题",
+      "removeFromProject": "移出课题",
+      "noPapers": "该课题还没有论文",
+      "noPapersDesc": "从上方导入新论文，或从全局文献库添加已有论文到本课题。",
+      "roles": {
+        "core": "核心论文",
+        "baseline": "基线对比",
+        "survey": "综述参考",
+        "related": "相关工作"
+      },
+      "reading": {
+        "selectPaper": "选择要精读的论文",
+        "noSelection": "请先在课题中添加至少一篇论文。",
+        "quickCardBtn": "生成论文速读卡",
+        "threePassBtn": "运行 Keshav 三遍精读",
+        "bilingualBtn": "生成双语精读与公式拆解",
+        "detailLabel": "精读详细度",
+        "starting": "正在启动…",
+        "tldrTitle": "结构化论文速读卡 (TL;DR)",
+        "tldrEmpty": "尚未生成速读卡，点击“生成论文速读卡”即可自动提炼并持久化保存。",
+        "tldrFields": {
+          "researchQuestion": "研究问题",
+          "coreHypothesis": "核心假设",
+          "methodology": "方法框架",
+          "datasetsAndBaselines": "数据集与基线",
+          "keyFindings": "核心结论",
+          "novelty": "主要创新点",
+          "limitations": "局限性",
+          "codeAndDataLinks": "代码与数据链接"
+        },
+        "artifactsTitle": "已生成科研文档（{{count}}）",
+        "noArtifacts": "暂无科研文档，运行上方任意科研 Skill 后将在此展示。"
+      },
+      "synthesis": {
+        "selectPapersTitle": "选择参与对比 / 综述的论文（当前已选 {{count}} 篇）",
+        "selectAll": "全选",
+        "clearSelection": "清空",
+        "compareHint": "横向对比矩阵需选择 2–12 篇论文。",
+        "runCompare": "生成横向对比矩阵",
+        "citationStyleLabel": "综述参考文献格式",
+        "runReview": "生成主题式文献综述",
+        "compareTableTitle": "可交互对比矩阵",
+        "exportCsv": "导出 CSV",
+        "exportDoc": "导出 MD / DOCX / PDF",
+        "csvExported": "对比矩阵 CSV 已导出：{{path}}",
+        "switchBibPreview": "动态切换并导出选中论文参考文献"
+      },
+      "review": {
+        "selectPaper": "选择目标论文",
+        "peerReviewBtn": "生成顶会审稿报告",
+        "reproBtn": "运行实验复现性审计",
+        "ideaSparkBtn": "生成研究空白与 Idea",
+        "ideaScopeLabel": "Idea 衍生范围",
+        "ideaScopeProject": "基于整个课题（{{count}} 篇）",
+        "ideaScopePaper": "基于当前单篇论文",
+        "simulateRebuttal": "模拟 Rebuttal（AI 助教）",
+        "rebuttalPrompt": "请你扮演顶会审稿人 Reviewer #2 与 Rebuttal 策略顾问，结合当前审稿报告与论文原文，协助我逐条回应审稿意见并打磨 Rebuttal 回复。",
+        "reproTitle": "实验复现性核查清单",
+        "reproProgress": "已完成 {{done}} / {{total}} 项（{{pct}}%）",
+        "reproEmpty": "尚未生成复现性核查清单，点击“运行实验复现性审计”自动提取 8 大维度条目。",
+        "reproStatuses": {
+          "present": "已提供",
+          "partial": "部分缺失",
+          "missing": "缺失"
+        },
+        "addonsTitle": "推荐科研增强 Skill"
+      }
+    },
+    "notes": {
+      "title": "科研笔记与速读卡",
+      "addBtn": "新建页码笔记",
+      "exportMd": "导出笔记 (.md)",
+      "exportSuccess": "已导出科研笔记：{{path}}",
+      "allKinds": "全部类型",
+      "kinds": {
+        "insight": "核心洞见",
+        "method": "方法细节",
+        "question": "疑问待查",
+        "critique": "批判思考",
+        "equation": "公式推导",
+        "todo": "后续实验"
+      },
+      "empty": "暂无科研笔记",
+      "emptyDesc": "在阅读器中划词选择“记科研笔记”，或点击上方按钮记录页码级笔记。",
+      "pageLabel": "第 {{page}} 页",
+      "jumpToPage": "跳转到第 {{page}} 页",
+      "deleteConfirm": "确定删除这条科研笔记？",
+      "generateTldr": "生成速读卡",
+      "tldrSummary": "TL;DR 速读卡"
+    },
+    "graph": {
+      "title": "引文关系图谱",
+      "desc": "可视化课题或论文的参考文献（Cites）与施引文献（Cited By），快速发现并导入关键前序与后续工作。",
+      "fetchBtn": "联网获取 / 刷新引文",
+      "fetching": "正在获取引文…",
+      "cachedAt": "缓存时间：{{time}}",
+      "offlineNotice": "当前展示本地离线缓存图谱",
+      "empty": "暂无引文图谱数据",
+      "emptyDesc": "点击右上角“联网获取 / 刷新引文”，基于 OpenAlex / Semantic Scholar 构建本地可离线浏览的引文网络。",
+      "statuses": {
+        "finished": "已读完",
+        "in_library_pdf": "库中已有 PDF",
+        "metadata_only": "库中仅元数据",
+        "recommended": "推荐外部论文"
+      },
+      "edgeKinds": {
+        "all": "全部关系",
+        "cites": "引用 (Cites)",
+        "cited_by": "被引用 (Cited By)"
+      },
+      "hops": {
+        "all": "全部层级",
+        "one": "仅 1-hop"
+      },
+      "yearMin": "最早年份",
+      "yearMax": "最晚年份",
+      "minCitations": "最少引用数",
+      "bookmarkToProject": "收藏到本课题",
+      "downloadAndIngest": "下载 OA PDF 并解析",
+      "openInLibrary": "已在文献库中",
+      "noPdfAvailable": "暂无开放获取 PDF 链接"
+    }
   }
 }

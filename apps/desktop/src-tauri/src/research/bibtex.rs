@@ -1,0 +1,1102 @@
+use std::collections::HashMap;
+
+use rusqlite::Connection;
+
+use crate::error::{AppError, AppResult};
+use crate::research::library::{normalize_arxiv_id, normalize_doi, research_paper_get};
+use crate::research::types::{
+    CitationExportFormat, CitationExportInput, CitationExportResult, PaperCreateInput, PaperView,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedBibEntry {
+    pub entry_type: String,
+    pub citekey: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub year: Option<i32>,
+    pub venue: Option<String>,
+    pub doi: Option<String>,
+    pub arxiv_id: Option<String>,
+    pub url: Option<String>,
+    pub pdf_url: Option<String>,
+    pub abstract_text: Option<String>,
+    pub tags: Vec<String>,
+    pub attached_files: Vec<String>,
+    pub raw_entry: String,
+}
+
+impl ParsedBibEntry {
+    pub fn into_create_input(self, project_id: Option<String>) -> PaperCreateInput {
+        PaperCreateInput {
+            project_id,
+            role: None,
+            title: self.title,
+            authors: Some(self.authors),
+            abstract_text: self.abstract_text,
+            year: self.year,
+            venue: self.venue,
+            doi: self.doi,
+            arxiv_id: self.arxiv_id,
+            openalex_id: None,
+            s2_id: None,
+            url: self.url,
+            pdf_url: self.pdf_url.clone(),
+            is_open_access: Some(self.pdf_url.is_some()),
+            citation_count: Some(0),
+            reference_count: Some(0),
+            bibtex_raw: if self.raw_entry.trim().is_empty() {
+                None
+            } else {
+                Some(self.raw_entry)
+            },
+            tags: Some(self.tags),
+            source_provider: Some("bibtex".to_string()),
+        }
+    }
+}
+
+fn unescape_latex(raw: &str) -> String {
+    let mut s = raw.to_string();
+    let replacements = [
+        // Braced command after backslash: \"{o}, \'{e}, \`{a}, \^{o}, \~{n}, \c{c}
+        (r#"\"{a}"#, "ä"),
+        (r#"\"{e}"#, "ë"),
+        (r#"\"{i}"#, "ï"),
+        (r#"\"{o}"#, "ö"),
+        (r#"\"{u}"#, "ü"),
+        (r#"\"{A}"#, "Ä"),
+        (r#"\"{E}"#, "Ë"),
+        (r#"\"{I}"#, "Ï"),
+        (r#"\"{O}"#, "Ö"),
+        (r#"\"{U}"#, "Ü"),
+        (r#"\'{a}"#, "á"),
+        (r#"\'{e}"#, "é"),
+        (r#"\'{i}"#, "í"),
+        (r#"\'{o}"#, "ó"),
+        (r#"\'{u}"#, "ú"),
+        (r#"\'{A}"#, "Á"),
+        (r#"\'{E}"#, "É"),
+        (r#"\'{I}"#, "Í"),
+        (r#"\'{O}"#, "Ó"),
+        (r#"\'{U}"#, "Ú"),
+        (r#"\`{a}"#, "à"),
+        (r#"\`{e}"#, "è"),
+        (r#"\`{i}"#, "ì"),
+        (r#"\`{o}"#, "ò"),
+        (r#"\`{u}"#, "ù"),
+        (r#"\`{A}"#, "À"),
+        (r#"\`{E}"#, "È"),
+        (r#"\`{I}"#, "Ì"),
+        (r#"\`{O}"#, "Ò"),
+        (r#"\`{U}"#, "Ù"),
+        (r#"\^{a}"#, "â"),
+        (r#"\^{e}"#, "ê"),
+        (r#"\^{i}"#, "î"),
+        (r#"\^{o}"#, "ô"),
+        (r#"\^{u}"#, "û"),
+        (r#"\^{A}"#, "Â"),
+        (r#"\^{E}"#, "Ê"),
+        (r#"\^{I}"#, "Î"),
+        (r#"\^{O}"#, "Ô"),
+        (r#"\^{U}"#, "Û"),
+        (r#"\~{a}"#, "ã"),
+        (r#"\~{n}"#, "ñ"),
+        (r#"\~{o}"#, "õ"),
+        (r#"\~{A}"#, "Ã"),
+        (r#"\~{N}"#, "Ñ"),
+        (r#"\~{O}"#, "Õ"),
+        (r#"\c{c}"#, "ç"),
+        (r#"\c{C}"#, "Ç"),
+        // Outer-braced forms: {\"o}, {\'e}, {\^o}, {\~n}, {\`a}
+        (r#"{\"a}"#, "ä"),
+        (r#"{\"e}"#, "ë"),
+        (r#"{\"i}"#, "ï"),
+        (r#"{\"o}"#, "ö"),
+        (r#"{\"u}"#, "ü"),
+        (r#"{\"A}"#, "Ä"),
+        (r#"{\"E}"#, "Ë"),
+        (r#"{\"I}"#, "Ï"),
+        (r#"{\"O}"#, "Ö"),
+        (r#"{\"U}"#, "Ü"),
+        (r#"{\'a}"#, "á"),
+        (r#"{\'e}"#, "é"),
+        (r#"{\'i}"#, "í"),
+        (r#"{\'o}"#, "ó"),
+        (r#"{\'u}"#, "ú"),
+        (r#"{\`a}"#, "à"),
+        (r#"{\`e}"#, "è"),
+        (r#"{\^o}"#, "ô"),
+        (r#"{\~n}"#, "ñ"),
+        // Unbraced forms
+        (r#"\"a"#, "ä"),
+        (r#"\"e"#, "ë"),
+        (r#"\"i"#, "ï"),
+        (r#"\"o"#, "ö"),
+        (r#"\"u"#, "ü"),
+        (r#"\"A"#, "Ä"),
+        (r#"\"O"#, "Ö"),
+        (r#"\"U"#, "Ü"),
+        (r#"\'a"#, "á"),
+        (r#"\'e"#, "é"),
+        (r#"\'i"#, "í"),
+        (r#"\'o"#, "ó"),
+        (r#"\'u"#, "ú"),
+        (r#"\`a"#, "à"),
+        (r#"\`e"#, "è"),
+        (r#"\^o"#, "ô"),
+        (r#"\~n"#, "ñ"),
+        (r#"\&"#, "&"),
+        (r#"\%"#, "%"),
+        (r#"\_"#, "_"),
+        (r#"\$"#, "$"),
+        ("--", "–"),
+    ];
+    for (pat, rep) in replacements {
+        s = s.replace(pat, rep);
+    }
+    let mut cleaned = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch != '{' && ch != '}' {
+            cleaned.push(ch);
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_single_author(raw: &str) -> String {
+    let clean = unescape_latex(raw.trim());
+    if clean.is_empty() {
+        return String::new();
+    }
+    if let Some((last, first)) = clean.split_once(',') {
+        let f = first.trim();
+        let l = last.trim();
+        if f.is_empty() {
+            l.to_string()
+        } else if l.is_empty() {
+            f.to_string()
+        } else {
+            format!("{f} {l}")
+        }
+    } else {
+        clean
+    }
+}
+
+fn parse_bibtex_authors(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            current.push(ch);
+            current.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '{' {
+            brace_depth += 1;
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && brace_depth == 0 {
+            in_quotes = !in_quotes;
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && !in_quotes && ch.is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j + 3 <= chars.len()
+                && chars[j].eq_ignore_ascii_case(&'a')
+                && chars[j + 1].eq_ignore_ascii_case(&'n')
+                && chars[j + 2].eq_ignore_ascii_case(&'d')
+                && chars.get(j + 3).is_some_and(|c| c.is_whitespace())
+            {
+                parts.push(format_single_author(&current));
+                current.clear();
+                let mut k = j + 3;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        current.push(ch);
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        parts.push(format_single_author(&current));
+    }
+    parts.into_iter().filter(|a| !a.is_empty()).collect()
+}
+
+fn parse_year_str(raw: &str) -> Option<i32> {
+    let mut digits = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            if digits.len() == 4 {
+                if let Ok(y) = digits.parse::<i32>()
+                    && (1400..=2100).contains(&y)
+                {
+                    return Some(y);
+                }
+                digits.clear();
+            }
+        } else {
+            digits.clear();
+        }
+    }
+    None
+}
+
+fn parse_bibtex_file_field(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split(';') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Better BibTeX / JabRef formats:
+        // "Description:/path/to/file.pdf:PDF"
+        // ":C\:\\Users\\foo\\paper.pdf:PDF"
+        // "/path/to/file.pdf"
+        let unescaped = trimmed.replace(r"\:", ":").replace(r"\\", r"\");
+        let segments: Vec<&str> = trimmed.split(':').collect();
+        let candidate = if segments.len() >= 3 {
+            // Join middle segments in case Windows drive letter `C:` appears inside!
+            // e.g. `:C\:\foo\bar.pdf:PDF` or `desc:C:\foo\bar.pdf:PDF`
+            let middle = segments[1..segments.len() - 1].join(":");
+            middle.replace(r"\:", ":").replace(r"\\", r"\")
+        } else if segments.len() == 2 && segments[0].len() != 1 {
+            segments[1].replace(r"\:", ":").replace(r"\\", r"\")
+        } else {
+            unescaped
+        };
+        let cleaned = candidate.trim().to_string();
+        if !cleaned.is_empty() {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+fn skip_ws(chars: &[char], idx: &mut usize) {
+    while *idx < chars.len() && chars[*idx].is_whitespace() {
+        *idx += 1;
+    }
+}
+
+fn parse_bibtex_value(chars: &[char], idx: &mut usize) -> AppResult<String> {
+    skip_ws(chars, idx);
+    if *idx >= chars.len() {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    loop {
+        skip_ws(chars, idx);
+        if *idx >= chars.len() {
+            break;
+        }
+        let ch = chars[*idx];
+        if ch == '{' {
+            *idx += 1;
+            let mut depth = 1usize;
+            while *idx < chars.len() && depth > 0 {
+                let c = chars[*idx];
+                if c == '\\' && *idx + 1 < chars.len() {
+                    out.push(c);
+                    out.push(chars[*idx + 1]);
+                    *idx += 2;
+                    continue;
+                }
+                if c == '{' {
+                    depth += 1;
+                    out.push(c);
+                } else if c == '}' {
+                    depth -= 1;
+                    if depth > 0 {
+                        out.push(c);
+                    }
+                } else {
+                    out.push(c);
+                }
+                *idx += 1;
+            }
+            if depth != 0 {
+                return Err(AppError::bibtex_parse_failed("Unclosed '{' in BibTeX value"));
+            }
+        } else if ch == '"' {
+            *idx += 1;
+            let mut depth = 0usize;
+            let mut closed = false;
+            while *idx < chars.len() {
+                let c = chars[*idx];
+                if c == '\\' && *idx + 1 < chars.len() {
+                    out.push(c);
+                    out.push(chars[*idx + 1]);
+                    *idx += 2;
+                    continue;
+                }
+                if c == '{' {
+                    depth += 1;
+                    out.push(c);
+                } else if c == '}' {
+                    depth = depth.saturating_sub(1);
+                    out.push(c);
+                } else if c == '"' && depth == 0 {
+                    *idx += 1;
+                    closed = true;
+                    break;
+                } else {
+                    out.push(c);
+                }
+                *idx += 1;
+            }
+            if !closed {
+                return Err(AppError::bibtex_parse_failed("Unclosed '\"' in BibTeX value"));
+            }
+        } else {
+            while *idx < chars.len()
+                && chars[*idx] != ','
+                && chars[*idx] != '#'
+                && chars[*idx] != '}'
+                && chars[*idx] != ')'
+            {
+                out.push(chars[*idx]);
+                *idx += 1;
+            }
+        }
+
+        skip_ws(chars, idx);
+        if *idx < chars.len() && chars[*idx] == '#' {
+            *idx += 1;
+            continue;
+        }
+        break;
+    }
+    Ok(out.trim().to_string())
+}
+
+pub fn parse_bibtex(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut idx = 0usize;
+    let mut entries = Vec::new();
+
+    while idx < chars.len() {
+        while idx < chars.len() && chars[idx] != '@' {
+            idx += 1;
+        }
+        if idx >= chars.len() {
+            break;
+        }
+        let entry_start = idx;
+        idx += 1;
+        let type_start = idx;
+        while idx < chars.len() && (chars[idx].is_ascii_alphanumeric() || chars[idx] == '_' || chars[idx] == '-') {
+            idx += 1;
+        }
+        let entry_type: String = chars[type_start..idx]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        skip_ws(&chars, &mut idx);
+        if idx >= chars.len() || (chars[idx] != '{' && chars[idx] != '(') {
+            continue;
+        }
+        let close_delim = if chars[idx] == '{' { '}' } else { ')' };
+        idx += 1;
+
+        if matches!(entry_type.as_str(), "comment" | "preamble" | "string") {
+            let open_delim = if close_delim == '}' { '{' } else { '(' };
+            let mut depth = 1usize;
+            while idx < chars.len() && depth > 0 {
+                if chars[idx] == open_delim {
+                    depth += 1;
+                } else if chars[idx] == close_delim {
+                    depth -= 1;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+
+        skip_ws(&chars, &mut idx);
+        let key_start = idx;
+        while idx < chars.len() && chars[idx] != ',' && chars[idx] != close_delim {
+            idx += 1;
+        }
+        let citekey: String = chars[key_start..idx].iter().collect::<String>().trim().to_string();
+        if idx < chars.len() && chars[idx] == ',' {
+            idx += 1;
+        }
+
+        let mut fields: HashMap<String, String> = HashMap::new();
+        while idx < chars.len() {
+            skip_ws(&chars, &mut idx);
+            if idx >= chars.len() {
+                return Err(AppError::bibtex_parse_failed(format!(
+                    "Unexpected EOF inside @{entry_type}{{{citekey}}}"
+                )));
+            }
+            if chars[idx] == close_delim {
+                idx += 1;
+                break;
+            }
+            let name_start = idx;
+            while idx < chars.len()
+                && chars[idx] != '='
+                && chars[idx] != ','
+                && chars[idx] != close_delim
+            {
+                idx += 1;
+            }
+            let field_name: String = chars[name_start..idx]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_ascii_lowercase();
+            if idx >= chars.len() {
+                return Err(AppError::bibtex_parse_failed("Unexpected EOF in BibTeX field"));
+            }
+            if chars[idx] == close_delim {
+                idx += 1;
+                break;
+            }
+            if chars[idx] == ',' {
+                idx += 1;
+                continue;
+            }
+            idx += 1; // skip '='
+            let val = parse_bibtex_value(&chars, &mut idx)?;
+            if !field_name.is_empty() {
+                fields.insert(field_name, val);
+            }
+            skip_ws(&chars, &mut idx);
+            if idx < chars.len() && chars[idx] == ',' {
+                idx += 1;
+            }
+        }
+
+        let raw_entry: String = chars[entry_start..idx].iter().collect();
+        let title = fields
+            .get("title")
+            .map(|s| unescape_latex(s))
+            .unwrap_or_default();
+        if title.trim().is_empty() {
+            continue;
+        }
+        let authors = fields
+            .get("author")
+            .map(|s| parse_bibtex_authors(s))
+            .unwrap_or_default();
+        let year = fields
+            .get("year")
+            .or_else(|| fields.get("date"))
+            .and_then(|s| parse_year_str(s));
+        let venue = fields
+            .get("journal")
+            .or_else(|| fields.get("booktitle"))
+            .or_else(|| fields.get("publisher"))
+            .or_else(|| fields.get("school"))
+            .map(|s| unescape_latex(s))
+            .filter(|s| !s.is_empty());
+        let doi = normalize_doi(fields.get("doi").map(String::as_str));
+        let arxiv_id = normalize_arxiv_id(
+            fields
+                .get("eprint")
+                .or_else(|| fields.get("arxivid"))
+                .or_else(|| {
+                    fields.get("url").filter(|u| u.to_ascii_lowercase().contains("arxiv.org"))
+                })
+                .map(String::as_str),
+        );
+        let url = fields
+            .get("url")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+        let pdf_url = fields
+            .get("pdf")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                url.as_ref()
+                    .filter(|u| u.to_ascii_lowercase().ends_with(".pdf"))
+                    .cloned()
+            })
+            .or_else(|| {
+                arxiv_id
+                    .as_ref()
+                    .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
+            });
+        let abstract_text = fields
+            .get("abstract")
+            .map(|s| unescape_latex(s))
+            .filter(|s| !s.is_empty());
+        let tags = fields
+            .get("keywords")
+            .map(|k| {
+                k.split([',', ';'])
+                    .map(|t| unescape_latex(t.trim()))
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let attached_files = fields
+            .get("file")
+            .map(|f| parse_bibtex_file_field(f))
+            .unwrap_or_default();
+
+        entries.push(ParsedBibEntry {
+            entry_type,
+            citekey,
+            title,
+            authors,
+            year,
+            venue,
+            doi,
+            arxiv_id,
+            url,
+            pdf_url,
+            abstract_text,
+            tags,
+            attached_files,
+            raw_entry,
+        });
+    }
+
+    Ok(entries)
+}
+
+pub fn parse_ris(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
+    let mut entries = Vec::new();
+    let mut cur: Option<ParsedBibEntry> = None;
+    let mut last_tag: Option<String> = None;
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let (Some(tag_raw), Some("  -")) = (line.get(..2), line.get(2..5))
+            && (line.len() == 5 || line.get(5..6) == Some(" "))
+        {
+            let tag = tag_raw.to_ascii_uppercase();
+            let val = line.get(6..).unwrap_or("").trim();
+            last_tag = Some(tag.clone());
+            if tag == "TY" {
+                if let Some(prev) = cur.take()
+                    && !prev.title.trim().is_empty()
+                {
+                    entries.push(prev);
+                }
+                cur = Some(ParsedBibEntry {
+                    entry_type: val.to_ascii_lowercase(),
+                    ..Default::default()
+                });
+                continue;
+            }
+            if tag == "ER" {
+                if let Some(prev) = cur.take()
+                    && !prev.title.trim().is_empty()
+                {
+                    entries.push(prev);
+                }
+                last_tag = None;
+                continue;
+            }
+            let Some(ref mut entry) = cur else {
+                continue;
+            };
+            match tag.as_str() {
+                "TI" | "T1" => {
+                    if entry.title.is_empty() {
+                        entry.title = val.to_string();
+                    }
+                }
+                "AU" | "A1" => {
+                    let a = format_single_author(val);
+                    if !a.is_empty() {
+                        entry.authors.push(a);
+                    }
+                }
+                "PY" | "Y1" => {
+                    if entry.year.is_none() {
+                        entry.year = parse_year_str(val);
+                    }
+                }
+                "JO" | "JF" | "T2" => {
+                    if entry.venue.is_none() && !val.is_empty() {
+                        entry.venue = Some(val.to_string());
+                    }
+                }
+                "DO" => {
+                    if entry.doi.is_none() {
+                        entry.doi = normalize_doi(Some(val));
+                    }
+                }
+                "UR" => {
+                    if entry.url.is_none() && !val.is_empty() {
+                        entry.url = Some(val.to_string());
+                    }
+                    if entry.arxiv_id.is_none() && val.to_ascii_lowercase().contains("arxiv.org") {
+                        entry.arxiv_id = normalize_arxiv_id(Some(val));
+                    }
+                }
+                "AB" => {
+                    if !val.is_empty() {
+                        match entry.abstract_text {
+                            Some(ref mut ab) => {
+                                ab.push(' ');
+                                ab.push_str(val);
+                            }
+                            None => entry.abstract_text = Some(val.to_string()),
+                        }
+                    }
+                }
+                "KW" => {
+                    if !val.is_empty() {
+                        entry.tags.push(val.to_string());
+                    }
+                }
+                "L1" if !val.is_empty() => {
+                    if val.starts_with("https://") || val.starts_with("http://") {
+                        if entry.pdf_url.is_none() {
+                            entry.pdf_url = Some(val.to_string());
+                        }
+                    } else {
+                        entry.attached_files.push(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+        } else if let (Some(entry), Some(tag)) = (cur.as_mut(), last_tag.as_deref()) {
+            let cont = line.trim();
+            if !cont.is_empty() {
+                match tag {
+                    "AB" => {
+                        if let Some(ref mut ab) = entry.abstract_text {
+                            ab.push(' ');
+                            ab.push_str(cont);
+                        }
+                    }
+                    "TI" | "T1" => {
+                        entry.title.push(' ');
+                        entry.title.push_str(cont);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(prev) = cur.take()
+        && !prev.title.trim().is_empty()
+    {
+        entries.push(prev);
+    }
+
+    Ok(entries)
+}
+
+pub fn parse_bibliography(
+    content: &str,
+    format_hint: Option<&str>,
+) -> AppResult<Vec<ParsedBibEntry>> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bibtex_parse_failed("Input content is empty"));
+    }
+    let hint = format_hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "auto".to_string());
+
+    let entries = match hint.as_str() {
+        "ris" => parse_ris(trimmed)?,
+        "bibtex" | "bib" => parse_bibtex(trimmed)?,
+        _ => {
+            if trimmed.starts_with("TY  -") || trimmed.contains("\nTY  -") {
+                parse_ris(trimmed)?
+            } else if trimmed.contains('@') {
+                parse_bibtex(trimmed)?
+            } else {
+                let ris = parse_ris(trimmed)?;
+                if !ris.is_empty() {
+                    ris
+                } else {
+                    parse_bibtex(trimmed)?
+                }
+            }
+        }
+    };
+
+    if entries.is_empty() {
+        return Err(AppError::bibtex_parse_failed(
+            "No valid BibTeX or RIS entries found",
+        ));
+    }
+    Ok(entries)
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+fn split_name_parts(author: &str) -> (String, Vec<String>) {
+    let trimmed = author.trim();
+    if let Some((last, first)) = trimmed.split_once(',') {
+        let given: Vec<String> = first
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        return (last.trim().to_string(), given);
+    }
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        (String::new(), Vec::new())
+    } else if tokens.len() == 1 {
+        (tokens[0].clone(), Vec::new())
+    } else {
+        let last = tokens.last().cloned().unwrap_or_default();
+        let given = tokens[..tokens.len() - 1].to_vec();
+        (last, given)
+    }
+}
+
+fn make_citekey(paper: &PaperView) -> String {
+    let first_author_last = paper
+        .authors
+        .first()
+        .map(|a| {
+            let (last, _) = split_name_parts(a);
+            last.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "paper".to_string());
+    let year_part = paper
+        .year
+        .map(|y| y.to_string())
+        .unwrap_or_else(|| "nd".to_string());
+    let first_word = paper
+        .title
+        .split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .find(|w| w.len() >= 2 && !matches!(w.as_str(), "the" | "and" | "for" | "with" | "via"))
+        .unwrap_or_else(|| "work".to_string());
+    format!("{first_author_last}{year_part}{first_word}")
+}
+
+fn escape_bibtex_field(raw: &str) -> String {
+    raw.replace('{', "\\{").replace('}', "\\}")
+}
+
+pub fn format_bibtex(paper: &PaperView) -> String {
+    let key = make_citekey(paper);
+    let mut lines = vec![format!("@article{{{key},")];
+    lines.push(format!("  title = {{{}}},", escape_bibtex_field(&paper.title)));
+    if !paper.authors.is_empty() {
+        lines.push(format!(
+            "  author = {{{}}},",
+            escape_bibtex_field(&paper.authors.join(" and "))
+        ));
+    }
+    if let Some(year) = paper.year {
+        lines.push(format!("  year = {{{year}}},"));
+    }
+    if let Some(ref venue) = paper.venue {
+        lines.push(format!("  journal = {{{}}},", escape_bibtex_field(venue)));
+    }
+    if let Some(ref doi) = paper.doi {
+        lines.push(format!("  doi = {{{doi}}},"));
+    }
+    if let Some(ref arxiv) = paper.arxiv_id {
+        lines.push(format!("  eprint = {{{arxiv}}},"));
+        lines.push("  archivePrefix = {arXiv},".to_string());
+    }
+    if let Some(ref url) = paper.url {
+        lines.push(format!("  url = {{{url}}},"));
+    }
+    if let Some(ref abs) = paper.abstract_text {
+        lines.push(format!("  abstract = {{{}}},", escape_bibtex_field(abs)));
+    }
+    lines.push("}".to_string());
+    lines.join("\n")
+}
+
+pub fn format_ris(paper: &PaperView) -> String {
+    let mut lines = vec!["TY  - JOUR".to_string()];
+    lines.push(format!("TI  - {}", paper.title.trim()));
+    for a in &paper.authors {
+        lines.push(format!("AU  - {}", a.trim()));
+    }
+    if let Some(year) = paper.year {
+        lines.push(format!("PY  - {year}"));
+    }
+    if let Some(ref venue) = paper.venue {
+        lines.push(format!("JO  - {}", venue.trim()));
+    }
+    if let Some(ref doi) = paper.doi {
+        lines.push(format!("DO  - {}", doi.trim()));
+    }
+    if let Some(ref url) = paper.url {
+        lines.push(format!("UR  - {}", url.trim()));
+    }
+    if let Some(ref abs) = paper.abstract_text {
+        lines.push(format!("AB  - {}", abs.replace('\n', " ").trim()));
+    }
+    for t in &paper.tags {
+        lines.push(format!("KW  - {}", t.trim()));
+    }
+    lines.push("ER  -".to_string());
+    lines.join("\n")
+}
+
+fn format_apa_author(author: &str) -> String {
+    if contains_cjk(author) {
+        return author.trim().to_string();
+    }
+    let (last, given) = split_name_parts(author);
+    if given.is_empty() {
+        return last;
+    }
+    let initials: Vec<String> = given
+        .iter()
+        .filter_map(|g| g.chars().next())
+        .map(|c| format!("{}.", c.to_ascii_uppercase()))
+        .collect();
+    format!("{last}, {}", initials.join(" "))
+}
+
+pub fn format_apa7(paper: &PaperView) -> String {
+    let authors_str = match paper.authors.len() {
+        0 => "Unknown Author".to_string(),
+        1 => format_apa_author(&paper.authors[0]),
+        2 => format!(
+            "{}, & {}",
+            format_apa_author(&paper.authors[0]),
+            format_apa_author(&paper.authors[1])
+        ),
+        n if n <= 20 => {
+            let formatted: Vec<String> = paper.authors.iter().map(|a| format_apa_author(a)).collect();
+            let head = formatted[..n - 1].join(", ");
+            format!("{head}, & {}", formatted[n - 1])
+        }
+        n => {
+            let first19: Vec<String> = paper.authors[..19]
+                .iter()
+                .map(|a| format_apa_author(a))
+                .collect();
+            format!(
+                "{}, ... {}",
+                first19.join(", "),
+                format_apa_author(&paper.authors[n - 1])
+            )
+        }
+    };
+
+    let year_str = paper
+        .year
+        .map(|y| y.to_string())
+        .unwrap_or_else(|| "n.d.".to_string());
+    let title = paper.title.trim().trim_end_matches('.');
+    let mut out = format!("{authors_str} ({year_str}). {title}.");
+    if let Some(ref venue) = paper.venue {
+        out.push_str(&format!(" *{venue}*."));
+    }
+    if let Some(ref doi) = paper.doi {
+        out.push_str(&format!(" https://doi.org/{doi}"));
+    } else if let Some(ref url) = paper.url {
+        out.push_str(&format!(" {url}"));
+    }
+    out
+}
+
+fn format_gbt_author(author: &str) -> String {
+    if contains_cjk(author) {
+        return author.trim().to_string();
+    }
+    let (last, given) = split_name_parts(author);
+    if given.is_empty() {
+        return last.to_ascii_uppercase();
+    }
+    let initials: String = given
+        .iter()
+        .filter_map(|g| g.chars().next())
+        .map(|c| c.to_ascii_uppercase())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{} {initials}", last.to_ascii_uppercase())
+}
+
+pub fn format_gbt7714(paper: &PaperView) -> String {
+    let has_cjk = contains_cjk(&paper.title) || paper.authors.iter().any(|a| contains_cjk(a));
+    let authors_str = if paper.authors.is_empty() {
+        if has_cjk {
+            "佚名".to_string()
+        } else {
+            "Anonymous".to_string()
+        }
+    } else if paper.authors.len() <= 3 {
+        paper
+            .authors
+            .iter()
+            .map(|a| format_gbt_author(a))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let first3 = paper.authors[..3]
+            .iter()
+            .map(|a| format_gbt_author(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if has_cjk {
+            format!("{first3}, 等")
+        } else {
+            format!("{first3}, et al.")
+        }
+    };
+
+    let doc_type = if paper.url.is_some() || paper.doi.is_some() {
+        "[J/OL]"
+    } else {
+        "[J]"
+    };
+    let title = paper.title.trim().trim_end_matches('.');
+    let mut out = format!("{authors_str}. {title}{doc_type}.");
+    match (paper.venue.as_deref(), paper.year) {
+        (Some(v), Some(y)) => out.push_str(&format!(" {v}, {y}.")),
+        (Some(v), None) => out.push_str(&format!(" {v}.")),
+        (None, Some(y)) => out.push_str(&format!(" {y}.")),
+        (None, None) => {}
+    }
+    if let Some(ref doi) = paper.doi {
+        out.push_str(&format!(" DOI:{doi}."));
+    } else if let Some(ref url) = paper.url {
+        out.push_str(&format!(" {url}."));
+    }
+    out
+}
+
+pub fn research_citations_export(
+    conn: &Connection,
+    input: CitationExportInput,
+) -> AppResult<CitationExportResult> {
+    if input.paper_ids.is_empty() {
+        return Err(AppError::invalid_input("paperIds must not be empty"));
+    }
+    let mut formatted = Vec::with_capacity(input.paper_ids.len());
+    for pid in &input.paper_ids {
+        let paper = research_paper_get(conn, pid)?;
+        let item = match input.format {
+            CitationExportFormat::Bibtex => format_bibtex(&paper),
+            CitationExportFormat::Ris => format_ris(&paper),
+            CitationExportFormat::Apa => format_apa7(&paper),
+            CitationExportFormat::Gbt7714 => format_gbt7714(&paper),
+        };
+        formatted.push(item);
+    }
+
+    let content = match input.format {
+        CitationExportFormat::Bibtex | CitationExportFormat::Ris => formatted.join("\n\n"),
+        CitationExportFormat::Apa => formatted.join("\n"),
+        CitationExportFormat::Gbt7714 => formatted
+            .into_iter()
+            .enumerate()
+            .map(|(idx, line)| format!("[{}] {line}", idx + 1))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+
+    Ok(CitationExportResult {
+        format: input.format,
+        content,
+        count: input.paper_ids.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bibtex_and_ris_parse_and_format_roundtrip() {
+        let bib = r#"
+@inproceedings{vaswani2017attention,
+  title = {{Attention Is All You Need}},
+  author = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob},
+  booktitle = {Advances in Neural Information Processing Systems},
+  year = {2017},
+  doi = {10.5555/3295222.3295349},
+  eprint = {1706.03762},
+  keywords = {transformer, attention; deep learning},
+  file = {Full Text:/tmp/vaswani.pdf:PDF}
+}
+"#;
+        let parsed = parse_bibliography(bib, Some("auto")).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Attention Is All You Need");
+        assert_eq!(parsed[0].authors.len(), 4);
+        assert_eq!(parsed[0].authors[0], "Ashish Vaswani");
+        assert_eq!(parsed[0].year, Some(2017));
+        assert_eq!(parsed[0].arxiv_id.as_deref(), Some("1706.03762"));
+        assert_eq!(parsed[0].attached_files, vec!["/tmp/vaswani.pdf"]);
+
+        let ris = "TY  - JOUR\nTI  - Deep Residual Learning\nAU  - He, Kaiming\nAU  - Zhang, Xiangyu\nPY  - 2016/06/01\nJO  - CVPR\nDO  - 10.1109/CVPR.2016.90\nAB  - 第一行中文摘要\n第二行中文摘要继续\nER  -\n";
+        let ris_parsed = parse_bibliography(ris, Some("auto")).unwrap();
+        assert_eq!(ris_parsed.len(), 1);
+        assert_eq!(ris_parsed[0].title, "Deep Residual Learning");
+        assert_eq!(ris_parsed[0].year, Some(2016));
+        assert_eq!(ris_parsed[0].doi.as_deref(), Some("10.1109/cvpr.2016.90"));
+        assert_eq!(
+            ris_parsed[0].abstract_text.as_deref(),
+            Some("第一行中文摘要 第二行中文摘要继续")
+        );
+
+        let multiline_bib = r#"
+@article{schrodinger1935,
+  title = {Quantum Mechanics},
+  author = {Schr\"{o}dinger, Erwin and
+    Einstein, Albert},
+  year = {1935}
+}
+"#;
+        let ml_parsed = parse_bibliography(multiline_bib, Some("bibtex")).unwrap();
+        assert_eq!(ml_parsed.len(), 1);
+        assert_eq!(
+            ml_parsed[0].authors,
+            vec!["Erwin Schrödinger", "Albert Einstein"]
+        );
+    }
+}

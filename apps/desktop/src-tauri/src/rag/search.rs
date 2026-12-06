@@ -410,7 +410,19 @@ fn resolve_eligible_material_ids(
     course_id: Option<&str>,
     material_id: Option<&str>,
     plan_id: Option<&str>,
+    material_ids: Option<&[String]>,
 ) -> AppResult<Vec<String>> {
+    if let Some(mids) = material_ids {
+        let non_empty: Vec<String> = mids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+
     let mut sql = String::from(
         "SELECT m.id
          FROM material m
@@ -438,6 +450,22 @@ fn resolve_eligible_material_ids(
             )",
         );
         bind.push(SqlValue::Text(pid.to_string()));
+    }
+    if let Some(mids) = material_ids {
+        let mut seen = HashSet::new();
+        let unique: Vec<String> = mids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+            .collect();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = build_placeholders(unique.len());
+        sql.push_str(&format!(" AND m.id IN ({placeholders})"));
+        for mid in unique {
+            bind.push(SqlValue::Text(mid));
+        }
     }
 
     let mut stmt = conn.prepare(&sql)?;
@@ -1193,6 +1221,18 @@ pub async fn rag_search(
     plan_id: Option<String>,
     limit: Option<u32>,
 ) -> AppResult<Vec<SearchHit>> {
+    rag_search_materials(state, query, course_id, material_id, plan_id, None, limit).await
+}
+
+pub async fn rag_search_materials(
+    state: &Arc<AppState>,
+    query: String,
+    course_id: Option<String>,
+    material_id: Option<String>,
+    plan_id: Option<String>,
+    material_ids: Option<Vec<String>>,
+    limit: Option<u32>,
+) -> AppResult<Vec<SearchHit>> {
     let sanitized = sanitize_search_query(&query);
     if sanitized.is_empty() {
         return Ok(Vec::new());
@@ -1217,6 +1257,7 @@ pub async fn rag_search(
             course_id.as_deref(),
             material_id.as_deref(),
             plan_id.as_deref(),
+            material_ids.as_deref(),
         )?;
         if eligible_ids.is_empty() {
             return Ok(Vec::new());

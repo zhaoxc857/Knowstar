@@ -156,6 +156,27 @@ export function HomePage() {
         </Card>
       </div>
 
+      {/* Research Hub Quick Entry */}
+      <Card data-testid="home-research-hub-card">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 py-4">
+          <div className="min-w-0 space-y-1">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <GraduationCap className="size-5 text-primary" />
+              {t("home.research.title")}
+            </CardTitle>
+            <CardDescription>{t("home.research.desc")}</CardDescription>
+          </div>
+          <Link
+            to="/research"
+            data-testid="home-research-hub-link"
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            <ExternalLink className="size-3.5" />
+            {t("home.research.action")}
+          </Link>
+        </CardHeader>
+      </Card>
+
       {/* Today's Tasks Checklist Widget */}
       <Card data-testid="home-today-tasks-card">
         <CardHeader>

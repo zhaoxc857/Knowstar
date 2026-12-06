@@ -9,7 +9,7 @@ mod tests;
 pub use estimator::estimate_skill_cost;
 pub use repo::{
     artifact_delete, artifact_get, artifacts_list, chunks_resolve, knowledge_points_list,
-    recover_interrupted_tasks, task_get, task_list,
+    recover_interrupted_tasks, research_artifacts_list, task_get, task_list,
 };
 pub use runner::{
     cancel_task, resume_task_bg, resume_task_to_completion, retry_failed_task_bg,

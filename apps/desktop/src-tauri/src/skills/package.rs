@@ -14,6 +14,7 @@ use crate::skills::loader::{
     skill_save_custom, validate_skill_templates,
 };
 use crate::skills::registry::BUILTIN_SKILLS;
+use crate::skills::research_registry::is_research_slug;
 use crate::state::AppState;
 
 pub const KSSKILL_FORMAT_VERSION: u32 = 1;
@@ -215,7 +216,7 @@ fn validate_manifest(manifest: &SkillPackageManifest) -> AppResult<()> {
     }
     if !matches!(
         manifest.stage.as_str(),
-        "preview" | "learn" | "practice" | "mistakes" | "review" | "any"
+        "preview" | "learn" | "practice" | "mistakes" | "review" | "research" | "any"
     ) {
         return Err(package_invalid(format!(
             "manifest.json has invalid stage '{}'",
@@ -228,7 +229,7 @@ fn validate_manifest(manifest: &SkillPackageManifest) -> AppResult<()> {
     for sc in &manifest.scope {
         if !matches!(
             sc.as_str(),
-            "section" | "material" | "course" | "plan" | "mistake"
+            "section" | "material" | "course" | "plan" | "mistake" | "paper" | "research_project"
         ) {
             return Err(package_invalid(format!(
                 "manifest.json has invalid scope '{sc}'"
@@ -247,6 +248,11 @@ fn ensure_no_protected_slug_collision(conn: &Connection, slug: &str) -> AppResul
             "Cannot overwrite builtin skill '{slug}'"
         )));
     }
+    if is_research_slug(slug) {
+        return Err(package_invalid(format!(
+            "Cannot overwrite research skill '{slug}'"
+        )));
+    }
     if is_community_slug(slug) {
         return Err(package_invalid(format!(
             "Cannot overwrite community skill '{slug}'"
@@ -263,6 +269,11 @@ fn ensure_no_protected_slug_collision(conn: &Connection, slug: &str) -> AppResul
         if src == "builtin" {
             return Err(package_invalid(format!(
                 "Cannot overwrite builtin skill '{slug}'"
+            )));
+        }
+        if src == "research" {
+            return Err(package_invalid(format!(
+                "Cannot overwrite research skill '{slug}'"
             )));
         }
         if src == "community" {
@@ -792,7 +803,9 @@ pub fn import_ksskill(
 mod tests {
     use super::*;
     use crate::db::open_memory;
-    use crate::skills::loader::{seed_builtin_skills, seed_community_skills, skill_delete_custom};
+    use crate::skills::loader::{
+        seed_builtin_skills, seed_community_skills, seed_research_skills, skill_delete_custom,
+    };
     use tempfile::tempdir;
 
     fn write_test_zip(path: &Path, entries: &[(&str, &[u8], Option<u32>)]) {
@@ -1063,13 +1076,18 @@ mod tests {
     }
 
     #[test]
-    fn ksskill_rejects_builtin_and_community_slug_collisions() {
+    fn ksskill_rejects_builtin_research_and_community_slug_collisions() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
+        seed_research_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
         let dir = tempdir().unwrap();
 
-        for collision_slug in ["ks.learn.lecture-notes", "community.brainstorming"] {
+        for collision_slug in [
+            "ks.learn.lecture-notes",
+            "ks.research.quick-card",
+            "community.brainstorming",
+        ] {
             let pkg_path = dir.path().join(format!("{collision_slug}.ksskill"));
             let manifest = valid_manifest_json(collision_slug);
             let yaml = valid_skill_yaml(collision_slug);
@@ -1087,7 +1105,9 @@ mod tests {
             let err = import_ksskill_to_conn(&conn, &pkg_path).unwrap_err();
             assert_eq!(err.code, "package_invalid");
             assert!(
-                err.message.contains("builtin") || err.message.contains("community"),
+                err.message.contains("builtin")
+                    || err.message.contains("research")
+                    || err.message.contains("community"),
                 "unexpected error message: {}",
                 err.message
             );

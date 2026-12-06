@@ -1,0 +1,34 @@
+id: ks.research.peer-review
+version: "1.0.0"
+name:
+  zh-CN: 顶会风格审稿报告
+  en-US: Critical Peer Review Report
+description:
+  zh-CN: 按 NeurIPS/ICLR/ACL 顶会审稿标准输出 Summary、Strengths、Weaknesses、Questions for Authors 与 Soundness/Presentation/Contribution/Overall 1–5 评分（附原文引用）。
+  en-US: Generate a top-venue peer review with Summary, Strengths, Weaknesses, Questions for Authors, and 1–5 ratings grounded with inline citations.
+stage: research
+scope:
+  - paper
+  - material
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 44
+      include_neighbors: true
+  - id: review
+    use: llm
+    role: reasoner
+    prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ review.output }}"

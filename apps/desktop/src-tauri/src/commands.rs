@@ -31,6 +31,13 @@ use crate::materials::{
 };
 use crate::providers::{self, ProviderInput, ProviderKind, ProviderView, TestResult, UsageSummary};
 use crate::rag::search::{self, SearchHit};
+use crate::research::{
+    self, BatchPaperImportResult, BibImportInput, CitationExportInput, CitationExportResult,
+    CitationGraphFetchInput, CitationGraphViewData, PaperCreateInput, PaperIngestEvent,
+    PaperListFilter, PaperListResponse, PaperNoteUpsertInput, PaperNoteView, PaperSearchInput,
+    PaperSearchResponse, PaperUpdateInput, PaperView, ResearchProjectInput, ResearchProjectView,
+    S2ApiKeyStatus, ZoteroScanInput,
+};
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::SidecarInfo;
 use crate::skills::{
@@ -541,6 +548,12 @@ pub struct RunSkillCommandInput {
     pub base: RunSkillRequest,
     #[serde(default)]
     pub addon_skill_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub paper_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub paper_id: Option<String>,
+    #[serde(default)]
+    pub citation_style: Option<String>,
 }
 
 #[tauri::command]
@@ -549,11 +562,12 @@ pub fn skill_estimate_cost(
     req: RunSkillCommandInput,
 ) -> AppResult<CostEstimate> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    crate::tasks::estimator::estimate_skill_cost_with_addons(
+    crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers(
         &conn,
         state.secrets.as_ref(),
         &req.base,
         req.addon_skill_ids.as_deref(),
+        req.paper_ids.as_deref(),
     )
 }
 
@@ -570,13 +584,45 @@ pub async fn task_start_skill(
         req.addon_skill_ids.as_deref(),
         Some(&req.base.skill_id),
     );
-    if addon_ids.is_empty() {
+    let mut extra_map = serde_json::Map::new();
+    if !addon_ids.is_empty() {
+        extra_map.insert("addonSkillIds".to_string(), serde_json::json!(addon_ids));
+    }
+    if let Some(paper_ids) = req.paper_ids
+        && !paper_ids.is_empty()
+    {
+        extra_map.insert("paperIds".to_string(), serde_json::json!(paper_ids));
+    }
+    if let Some(paper_id) = req
+        .paper_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_map.insert(
+            "paperId".to_string(),
+            serde_json::Value::String(paper_id.to_string()),
+        );
+    }
+    if let Some(citation_style) = req
+        .citation_style
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra_map.insert(
+            "citationStyle".to_string(),
+            serde_json::Value::String(citation_style.to_string()),
+        );
+    }
+
+    if extra_map.is_empty() {
         tasks::start_skill_task_bg(state_arc, req.base, emit).await
     } else {
         crate::tasks::runner::start_skill_task_bg_with_params(
             state_arc,
             req.base,
-            serde_json::json!({ "addonSkillIds": addon_ids }),
+            serde_json::Value::Object(extra_map),
             emit,
         )
         .await
@@ -1216,4 +1262,324 @@ pub async fn app_check_update(
     _state: State<'_, Arc<AppState>>,
 ) -> AppResult<UpdateCheckResult> {
     updater::check_for_updates(&app).await
+}
+
+// R1-R5: Research Hub Commands
+
+#[tauri::command]
+pub fn research_project_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<ResearchProjectView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_project_list(&conn)
+}
+
+#[tauri::command]
+pub fn research_project_upsert(
+    state: State<'_, Arc<AppState>>,
+    input: ResearchProjectInput,
+) -> AppResult<ResearchProjectView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_project_upsert(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_project_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_project_delete(&mut conn, &id)
+}
+
+#[tauri::command]
+pub fn research_project_add_paper(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+    paper_id: String,
+    role: Option<String>,
+) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_project_add_paper(&conn, &project_id, &paper_id, role.as_deref())
+}
+
+#[tauri::command]
+pub fn research_project_remove_paper(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+    paper_id: String,
+) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_project_remove_paper(&conn, &project_id, &paper_id)
+}
+
+#[tauri::command]
+pub fn research_paper_list(
+    state: State<'_, Arc<AppState>>,
+    filter: Option<PaperListFilter>,
+) -> AppResult<PaperListResponse> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_list(&conn, filter)
+}
+
+#[tauri::command]
+pub fn research_paper_get(state: State<'_, Arc<AppState>>, id: String) -> AppResult<PaperView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_get(&conn, &id)
+}
+
+#[tauri::command]
+pub fn research_paper_get_by_material(
+    state: State<'_, Arc<AppState>>,
+    material_id: String,
+) -> AppResult<Option<PaperView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_get_by_material(&conn, &material_id)
+}
+
+#[tauri::command]
+pub fn research_paper_create(
+    state: State<'_, Arc<AppState>>,
+    input: PaperCreateInput,
+) -> AppResult<PaperView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_create(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_paper_update(
+    state: State<'_, Arc<AppState>>,
+    input: PaperUpdateInput,
+) -> AppResult<PaperView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_update(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_paper_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_delete(&mut conn, &id)
+}
+
+#[tauri::command]
+pub fn research_paper_link_material(
+    state: State<'_, Arc<AppState>>,
+    paper_id: String,
+    material_id: String,
+) -> AppResult<PaperView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_paper_link_material(&conn, &paper_id, &material_id)
+}
+
+#[tauri::command]
+pub async fn research_paper_search(
+    state: State<'_, Arc<AppState>>,
+    input: PaperSearchInput,
+) -> AppResult<PaperSearchResponse> {
+    research::research_paper_search(state.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn research_paper_ingest_pdf(
+    state: State<'_, Arc<AppState>>,
+    paper_id: String,
+    pdf_url: Option<String>,
+    enable_vision: Option<bool>,
+    on_event: Channel<PaperIngestEvent>,
+) -> AppResult<PaperView> {
+    research::research_paper_ingest_pdf(
+        state.inner(),
+        &paper_id,
+        pdf_url,
+        enable_vision,
+        move |ev| {
+            let _ = on_event.send(ev);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn research_paper_import_local_pdf(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    project_id: Option<String>,
+    paper_id: Option<String>,
+    enable_vision: Option<bool>,
+    on_event: Channel<PaperIngestEvent>,
+) -> AppResult<PaperView> {
+    let pdf_path = std::path::PathBuf::from(path.trim());
+    if !pdf_path.is_file() {
+        return Err(AppError::file_not_found(&path));
+    }
+    research::verify_pdf_magic_bytes(&pdf_path)?;
+
+    let target_paper_id = if let Some(pid) = paper_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let p = research::research_paper_get(&conn, pid)?;
+        if let Some(ref proj_id) = project_id
+            && !proj_id.trim().is_empty()
+        {
+            research::research_project_add_paper(&conn, proj_id.trim(), &p.id, None)?;
+        }
+        p.id
+    } else {
+        let fallback_title = pdf_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled Paper")
+            .to_string();
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let created = research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                project_id,
+                title: fallback_title,
+                is_open_access: Some(true),
+                source_provider: Some("local".to_string()),
+                ..Default::default()
+            },
+        )?;
+        created.id
+    };
+
+    research::ingest_local_pdf_into_library(
+        state.inner(),
+        &pdf_path,
+        &target_paper_id,
+        enable_vision,
+        move |ev| {
+            let _ = on_event.send(ev);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn research_paper_import_by_identifier(
+    state: State<'_, Arc<AppState>>,
+    identifier: String,
+    project_id: Option<String>,
+    download_pdf: Option<bool>,
+    on_event: Channel<PaperIngestEvent>,
+) -> AppResult<PaperView> {
+    research::research_paper_import_by_identifier(
+        state.inner(),
+        &identifier,
+        project_id,
+        download_pdf,
+        move |ev| {
+            let _ = on_event.send(ev);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn research_paper_import_bib(
+    state: State<'_, Arc<AppState>>,
+    input: BibImportInput,
+) -> AppResult<BatchPaperImportResult> {
+    research::research_paper_import_bib(state.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn research_zotero_scan_import(
+    state: State<'_, Arc<AppState>>,
+    input: ZoteroScanInput,
+) -> AppResult<BatchPaperImportResult> {
+    research::research_zotero_scan_import(state.inner(), input).await
+}
+
+#[tauri::command]
+pub fn research_citations_export(
+    state: State<'_, Arc<AppState>>,
+    input: CitationExportInput,
+) -> AppResult<CitationExportResult> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_citations_export(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_note_list(
+    state: State<'_, Arc<AppState>>,
+    paper_id: String,
+    note_kind: Option<String>,
+) -> AppResult<Vec<PaperNoteView>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_note_list(&conn, &paper_id, note_kind.as_deref())
+}
+
+#[tauri::command]
+pub fn research_note_upsert(
+    state: State<'_, Arc<AppState>>,
+    input: PaperNoteUpsertInput,
+) -> AppResult<PaperNoteView> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_note_upsert(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_note_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_note_delete(&conn, &id)
+}
+
+#[tauri::command]
+pub fn research_note_export_md(
+    state: State<'_, Arc<AppState>>,
+    paper_id: String,
+    output_path: String,
+) -> AppResult<crate::export::ExportResult> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_note_export_md(&conn, &paper_id, &output_path)
+}
+
+#[tauri::command]
+pub fn research_citation_graph_get(
+    state: State<'_, Arc<AppState>>,
+    paper_id: Option<String>,
+    project_id: Option<String>,
+) -> AppResult<CitationGraphViewData> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_citation_graph_get(&conn, paper_id.as_deref(), project_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn research_citation_graph_fetch(
+    state: State<'_, Arc<AppState>>,
+    input: CitationGraphFetchInput,
+) -> AppResult<CitationGraphViewData> {
+    research::research_citation_graph_fetch(state.inner(), input).await
+}
+
+#[tauri::command]
+pub fn research_artifacts_list(
+    state: State<'_, Arc<AppState>>,
+    project_id: Option<String>,
+    paper_id: Option<String>,
+) -> AppResult<Vec<ArtifactSummary>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    tasks::research_artifacts_list(&conn, project_id.as_deref(), paper_id.as_deref())
+}
+
+#[tauri::command]
+pub fn research_compare_matrix_export_csv(
+    state: State<'_, Arc<AppState>>,
+    artifact_id: String,
+    output_path: String,
+) -> AppResult<crate::export::ExportResult> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    research::research_compare_matrix_export_csv(&conn, &artifact_id, &output_path)
+}
+
+#[tauri::command]
+pub fn research_s2_key_status(state: State<'_, Arc<AppState>>) -> AppResult<S2ApiKeyStatus> {
+    research::research_s2_key_status(state.secrets.as_ref())
+}
+
+#[tauri::command]
+pub fn research_s2_key_set(
+    state: State<'_, Arc<AppState>>,
+    api_key: Option<String>,
+) -> AppResult<S2ApiKeyStatus> {
+    research::research_s2_key_set(state.secrets.as_ref(), api_key)
 }

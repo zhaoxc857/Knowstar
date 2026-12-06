@@ -1,10 +1,11 @@
 {
-  "app": { "name": "KnowStar", "tagline": "Your AI full-cycle study companion" },
+  "app": { "name": "KnowStar", "tagline": "AI Learning & Research Studio" },
   "nav": {
     "home": "Home",
     "courses": "Courses",
     "files": "Standalone files",
     "plans": "Study plans",
+    "research": "Research",
     "skills": "Skills",
     "playground": "Model playground",
     "settings": "Settings"
@@ -36,7 +37,12 @@
   },
   "home": {
     "welcome": "Welcome to KnowStar",
-    "subtitle": "Import slides or e-books and let AI build complete study materials, from preview to review.",
+    "subtitle": "Import slides, e-books, or academic papers and let AI generate study materials, deep-reading digests, and literature reviews.",
+    "research": {
+      "title": "Research Hub",
+      "desc": "Search arXiv, OpenAlex, Semantic Scholar & Crossref, ingest OA PDFs, manage BibTeX/Zotero libraries, and build comparison matrices & citation graphs.",
+      "action": "Open Research Hub"
+    },
     "setupTitle": "Step 1: configure a model",
     "setupDesc": "Supports DeepSeek, Anthropic, Gemini, and any OpenAI-compatible endpoint. API keys are stored only in your OS keychain.",
     "setupAction": "Configure",
@@ -242,6 +248,10 @@
       "ocr_skipped_generic": "OCR skipped for one or more pages"
     },
     "notFound": "Material not found",
+    "tabs": {
+      "search": "Search & Citations",
+      "notes": "Research Notes"
+    },
     "totalPagesSlash": "/ {{total}}",
     "activeCitation": "Jumped to citation (p. {{start}}–{{end}}): {{title}}",
     "citationMissing": "The referenced citation source is unavailable or has been deleted.",
@@ -252,6 +262,17 @@
       "quiz": "Quiz Me",
       "followUp": "Follow Up",
       "addFlashcard": "Add Flashcard",
+      "translateAcademic": "Academic Translate",
+      "explainFormula": "Explain Formula",
+      "saveResearchNote": "Save Paper Note",
+      "noteModalTitle": "Add Paper Page Note",
+      "noteKindLabel": "Note kind",
+      "notePageLabel": "Page",
+      "noteQuoteLabel": "Quoted excerpt (optional)",
+      "noteContentLabel": "Note content (Markdown / KaTeX)",
+      "noteContentPlaceholder": "Capture insights, methods, derivations, or critique…",
+      "saveNoteAction": "Save Note",
+      "noteSavedSuccess": "Saved to paper research notes",
       "flashcardTitle": "Quick Flashcard",
       "front": "Front (Prompt / Concept)",
       "back": "Back (Answer / Explanation)",
@@ -299,6 +320,7 @@
     "customBadge": "Custom",
     "importedBadge": "SKILL.md",
     "builtinBadge": "Built-in",
+    "researchBadge": "Research",
     "communityBadge": "Community",
     "searchPlaceholder": "Search skill ID, name, repo, or description…",
     "allStages": "All stages",
@@ -306,6 +328,7 @@
     "sources": {
       "all": "All",
       "builtin": "Built-in",
+      "research": "Research",
       "community": "Community",
       "custom": "Custom / Imported",
       "customShort": "Custom"
@@ -361,6 +384,7 @@
       "practice": "Practice",
       "mistakes": "Mistakes",
       "review": "Review",
+      "research": "Research",
       "any": "Any"
     },
     "scopes": {
@@ -368,13 +392,16 @@
       "material": "Material",
       "course": "Course",
       "plan": "Study plan",
-      "mistake": "Mistake"
+      "mistake": "Mistake",
+      "paper": "Paper",
+      "research_project": "Research project"
     },
     "enabled": "Enabled",
     "disabled": "Disabled",
     "toggleAria": "Toggle {{name}}",
     "selectPrompt": "Select a skill on the left to inspect its metadata, step pipeline, and prompt templates.",
     "readonlyBuiltinHint": "Built-in skills cannot be overwritten or deleted. You can toggle availability or duplicate one as a custom skill.",
+    "readonlyResearchHint": "Built-in research skills are system workflows and cannot be overwritten or deleted. You can toggle availability or duplicate one as a custom skill.",
     "readonlyCommunityHint": "Curated community skills come from open-source GitHub repositories, are disabled by default, and are read-only. Enable them directly, attach them as add-ons, or duplicate one as a custom skill.",
     "actions": {
       "duplicate": "Duplicate as Custom",
@@ -472,7 +499,9 @@
       "material": "Material",
       "kp": "Knowledge point",
       "mistake": "Mistake",
-      "artifact": "Artifact"
+      "artifact": "Artifact",
+      "paper": "Paper",
+      "research_project": "Research project"
     }
   },
   "tutor": {
@@ -625,6 +654,14 @@
     "sandbox_invalid": "Interactive HTML contains unsafe or unsupported script references",
     "repair_limit_exceeded": "Maximum automatic repair rounds (2) exceeded",
     "package_invalid": "Invalid skill package or security policy violation",
+    "research_project_not_found": "Research project not found",
+    "paper_not_found": "Paper not found",
+    "paper_note_not_found": "Paper note not found",
+    "ssrf_blocked": "Blocked unsafe or private network URL",
+    "download_too_large": "Downloaded file exceeds maximum allowed size (100 MB)",
+    "invalid_pdf": "Downloaded content is not a valid PDF",
+    "bibtex_parse_failed": "Failed to parse bibliography entries",
+    "zotero_import_failed": "Zotero import failed",
     "unknown": "Unknown error"
   },
   "doc": {
@@ -1209,5 +1246,310 @@
     "next": "Next",
     "finish": "Finish Setup",
     "skipAll": "Skip Setup"
+  },
+  "research": {
+    "title": "Research Hub",
+    "desc": "Search multi-source literature, manage your paper library and research projects, run reading/synthesis/review skills, and explore citation graphs.",
+    "tabs": {
+      "search": "Search Papers",
+      "library": "Literature Library",
+      "projects": "Research Projects"
+    },
+    "search": {
+      "queryPlaceholder": "Search by title, keywords, DOI (e.g. 10.1145/...), or arXiv ID (e.g. 1706.03762)…",
+      "submit": "Search Papers",
+      "searching": "Searching…",
+      "providersLabel": "Providers",
+      "providers": {
+        "arxiv": "arXiv",
+        "openalex": "OpenAlex",
+        "semantic_scholar": "Semantic Scholar",
+        "crossref": "Crossref"
+      },
+      "yearFrom": "Year from",
+      "yearTo": "Year to",
+      "openAccessOnly": "Open Access only",
+      "sortBy": "Sort by",
+      "sortOptions": {
+        "relevance": "Relevance",
+        "citations": "Citations",
+        "year": "Year"
+      },
+      "s2KeyBtn": "S2 API Key",
+      "s2KeyConfigured": "Configured",
+      "s2KeyUnconfigured": "Optional",
+      "s2KeyTitle": "Semantic Scholar API Key (optional)",
+      "s2KeyDesc": "Provides higher rate limits for Semantic Scholar queries; stored only in your OS keychain.",
+      "s2KeyPlaceholder": "Enter Semantic Scholar API Key…",
+      "s2KeyClear": "Clear Key",
+      "s2KeySaved": "Semantic Scholar API key saved",
+      "s2KeyCleared": "Semantic Scholar API key cleared",
+      "idle": "Enter keywords or a topic to concurrently search and deduplicate across arXiv, OpenAlex, Semantic Scholar, and Crossref.",
+      "empty": "No matching papers found. Try broadening your query, year range, or OA filter.",
+      "citationsCount": "{{count}} citations",
+      "referencesCount": "{{count}} refs",
+      "openAccessBadge": "Open Access",
+      "inLibraryBadge": "In Library",
+      "bookmark": "Bookmark",
+      "bookmarking": "Bookmarking…",
+      "bookmarked": "Bookmarked",
+      "ingestPdf": "Download & Parse PDF",
+      "ingesting": "Ingesting PDF…",
+      "downloadingProgress": "Downloading {{pct}}%",
+      "downloadingBytes": "Downloaded {{kb}} KB",
+      "importingStage": "{{stage}} ({{done}}/{{total}})",
+      "openReader": "Open Reader",
+      "openExternal": "Open External Link",
+      "providerOk": "{{provider}} ({{count}})",
+      "providerFailed": "{{provider}} unavailable"
+    },
+    "library": {
+      "importBtn": "Import Papers",
+      "exportCitations": "Export Citations ({{count}})",
+      "viewCard": "Card view",
+      "viewList": "List view",
+      "searchPlaceholder": "Filter by title, author, abstract, DOI, or arXiv ID…",
+      "allProjects": "All projects",
+      "allStatuses": "All read statuses",
+      "tagPlaceholder": "Filter by tag…",
+      "hasPdfOnly": "PDF Ready only",
+      "totalCount": "{{count}} paper(s)",
+      "selectAll": "Select all",
+      "deselectAll": "Clear selection",
+      "empty": "No papers in library yet",
+      "emptyDesc": "Bookmark papers from Search Papers or click Import Papers above for DOI / arXiv / BibTeX / RIS / Zotero / local PDF import.",
+      "readStatusLabel": "Read status",
+      "readStatuses": {
+        "unread": "Unread",
+        "skimming": "Skimming",
+        "reading": "Reading",
+        "finished": "Finished",
+        "revisit": "Revisit"
+      },
+      "ratingAria": "Rate {{stars}} star(s)",
+      "notesCount": "{{count}} note(s)",
+      "hasPdfBadge": "PDF Ready",
+      "parseStatusBadge": "Parse: {{status}}",
+      "metadataOnlyBadge": "Metadata only",
+      "attachLocalPdf": "Attach Local PDF",
+      "deleteConfirm": "Delete paper \"{{title}}\" from your library? Linked notes and project associations will also be removed.",
+      "exportModalTitle": "Export Citations",
+      "exportModalDesc": "{{count}} paper(s) selected. Choose a bibliography format.",
+      "exportFormatLabel": "Citation format",
+      "exportFormats": {
+        "bibtex": "BibTeX (.bib)",
+        "ris": "RIS (.ris)",
+        "apa": "APA 7th",
+        "gbt7714": "GB/T 7714-2015"
+      },
+      "copyCitations": "Copy citations",
+      "copiedCitations": "Copied",
+      "saveCitationsFile": "Save to file"
+    },
+    "importModal": {
+      "title": "Import Academic Papers",
+      "tabs": {
+        "identifier": "DOI / arXiv",
+        "bib": "BibTeX / RIS",
+        "zotero": "Zotero",
+        "localPdf": "Local PDF"
+      },
+      "targetProject": "Target project (optional)",
+      "noProject": "Global library only",
+      "identifierLabel": "DOI or arXiv identifier",
+      "identifierPlaceholder": "e.g. 10.1145/3292500.3330919 or 1706.03762 or https://arxiv.org/abs/1706.03762",
+      "downloadOaPdf": "Automatically download & parse Open Access PDF if available",
+      "identifierSubmit": "Resolve & Import",
+      "bibFileBtn": "Choose .bib / .ris file",
+      "bibContentLabel": "Paste BibTeX or RIS content",
+      "bibPlaceholder": "@article{vaswani2017attention,\n  title={Attention Is All You Need},\n  author={Vaswani, Ashish and others},\n  year={2017}\n}",
+      "bibFormatHint": "Format hint",
+      "bibFormats": {
+        "auto": "Auto-detect",
+        "bibtex": "BibTeX",
+        "ris": "RIS"
+      },
+      "bibImportPdfs": "Import attached local PDFs referenced in Better BibTeX / file fields",
+      "bibBaseDir": "Attachment base directory (for relative paths, optional)",
+      "bibBaseDirPlaceholder": "e.g. D:\\Papers\\Zotero",
+      "chooseDir": "Browse folder",
+      "bibSubmit": "Parse & Import",
+      "zoteroDirLabel": "Zotero data directory (containing zotero.sqlite)",
+      "zoteroDirPlaceholder": "e.g. C:\\Users\\name\\Zotero",
+      "zoteroCollection": "Collection name filter (optional, leave blank for all)",
+      "zoteroCollectionPlaceholder": "e.g. Transformer Survey",
+      "zoteroImportPdfs": "Import local PDF attachments from Zotero storage",
+      "zoteroNotice": "KnowStar creates a read-only snapshot copy so a running Zotero instance is never locked or modified.",
+      "zoteroSubmit": "Scan & Import Zotero",
+      "localPdfLabel": "Choose a local paper PDF",
+      "localPdfPlaceholder": "Click Browse to select a local .pdf file…",
+      "choosePdf": "Choose PDF",
+      "localPdfSubmit": "Import & Parse PDF",
+      "importing": "Importing…",
+      "summaryTitle": "Batch Import Complete",
+      "summaryStats": "{{imported}} imported · {{deduplicated}} deduplicated · {{pdfs}} PDF(s) ingested · {{skipped}} skipped",
+      "warningsTitle": "Warnings ({{count}})"
+    },
+    "projects": {
+      "create": "New Research Project",
+      "edit": "Edit Research Project",
+      "empty": "No research projects yet",
+      "emptyDesc": "Create a research project to group papers, run multi-paper comparison matrices and literature reviews, and explore citation graphs.",
+      "titleLabel": "Project title",
+      "titlePlaceholder": "e.g. LLM Inference Acceleration & Speculative Decoding",
+      "fieldLabel": "Research field (optional)",
+      "fieldPlaceholder": "e.g. Natural Language Processing / Systems",
+      "descLabel": "Description & research questions (optional)",
+      "descPlaceholder": "Record core research questions, baseline focus, or scope…",
+      "tagsLabel": "Tags (comma-separated, optional)",
+      "tagsPlaceholder": "e.g. LLM, Inference, Survey",
+      "statusLabel": "Status",
+      "statuses": {
+        "active": "Active",
+        "completed": "Completed",
+        "archived": "Archived"
+      },
+      "paperProgress": "{{finished}} / {{total}} finished",
+      "openProject": "Open Project",
+      "deleteConfirm": "Delete research project \"{{title}}\"? Papers and notes in your library will remain.",
+      "backToHub": "Back to Research Hub",
+      "notFound": "Research project not found",
+      "statsPapers": "{{count}} paper(s)",
+      "statsFinished": "{{count}} finished",
+      "statsPdfs": "{{count}} PDF(s) ready"
+    },
+    "workspace": {
+      "tabs": {
+        "papers": "Papers",
+        "reading": "Deep Reading",
+        "synthesis": "Synthesis",
+        "review": "Review / Repro / Ideas",
+        "graph": "Citation Graph"
+      },
+      "addPaper": "Add from Library",
+      "selectLibraryPaper": "Select a library paper to add…",
+      "addRole": "Role",
+      "addAction": "Add to Project",
+      "removeFromProject": "Remove",
+      "noPapers": "No papers in this project yet",
+      "noPapersDesc": "Import new papers above or add existing papers from your literature library.",
+      "roles": {
+        "core": "Core",
+        "baseline": "Baseline",
+        "survey": "Survey",
+        "related": "Related"
+      },
+      "reading": {
+        "selectPaper": "Select a paper to read",
+        "noSelection": "Add at least one paper to this project first.",
+        "quickCardBtn": "Generate Quick Card",
+        "threePassBtn": "Run Keshav 3-Pass",
+        "bilingualBtn": "Generate Bilingual Digest",
+        "detailLabel": "Detail level",
+        "starting": "Starting…",
+        "tldrTitle": "Structured Paper Quick Card (TL;DR)",
+        "tldrEmpty": "No quick card generated yet. Click Generate Quick Card to extract and save structured insights.",
+        "tldrFields": {
+          "researchQuestion": "Research Question",
+          "coreHypothesis": "Core Hypothesis",
+          "methodology": "Methodology",
+          "datasetsAndBaselines": "Datasets & Baselines",
+          "keyFindings": "Key Findings",
+          "novelty": "Novelty",
+          "limitations": "Limitations",
+          "codeAndDataLinks": "Code & Data Links"
+        },
+        "artifactsTitle": "Research Artifacts ({{count}})",
+        "noArtifacts": "No research artifacts yet. Run a research skill above to generate one."
+      },
+      "synthesis": {
+        "selectPapersTitle": "Select papers for synthesis ({{count}} selected)",
+        "selectAll": "Select all",
+        "clearSelection": "Clear",
+        "compareHint": "Select 2–12 papers to generate a comparison matrix.",
+        "runCompare": "Generate Comparison Matrix",
+        "citationStyleLabel": "Bibliography style",
+        "runReview": "Generate Literature Review",
+        "compareTableTitle": "Interactive Comparison Matrix",
+        "exportCsv": "Export CSV",
+        "exportDoc": "Export MD / DOCX / PDF",
+        "csvExported": "Comparison matrix CSV exported: {{path}}",
+        "switchBibPreview": "Preview & export selected papers' bibliography"
+      },
+      "review": {
+        "selectPaper": "Target paper",
+        "peerReviewBtn": "Generate Peer Review",
+        "reproBtn": "Run Reproducibility Audit",
+        "ideaSparkBtn": "Spark Follow-up Ideas",
+        "ideaScopeLabel": "Idea generation scope",
+        "ideaScopeProject": "Entire project ({{count}} papers)",
+        "ideaScopePaper": "Selected paper only",
+        "simulateRebuttal": "Simulate Rebuttal (AI Tutor)",
+        "rebuttalPrompt": "Act as Reviewer #2 and a Rebuttal Strategist. Grounded in this peer review and the paper's text, help me address each weakness and draft strong rebuttal responses.",
+        "reproTitle": "Reproducibility Checklist",
+        "reproProgress": "{{done}} / {{total}} checked ({{pct}}%)",
+        "reproEmpty": "No reproducibility checklist yet. Click Run Reproducibility Audit to extract checklist items across 8 dimensions.",
+        "reproStatuses": {
+          "present": "Present",
+          "partial": "Partial",
+          "missing": "Missing"
+        },
+        "addonsTitle": "Recommended Research Add-ons"
+      }
+    },
+    "notes": {
+      "title": "Research Notes & Quick Card",
+      "addBtn": "New Page Note",
+      "exportMd": "Export Notes (.md)",
+      "exportSuccess": "Notes exported: {{path}}",
+      "allKinds": "All kinds",
+      "kinds": {
+        "insight": "Insight",
+        "method": "Method",
+        "question": "Question",
+        "critique": "Critique",
+        "equation": "Equation",
+        "todo": "TODO"
+      },
+      "empty": "No research notes yet",
+      "emptyDesc": "Select text in the reader and choose Save Paper Note, or click New Page Note above.",
+      "pageLabel": "p. {{page}}",
+      "jumpToPage": "Jump to p. {{page}}",
+      "deleteConfirm": "Delete this paper note?",
+      "generateTldr": "Generate Quick Card",
+      "tldrSummary": "TL;DR Quick Card"
+    },
+    "graph": {
+      "title": "Citation Graph",
+      "desc": "Visualize cited references (Cites) and citing works (Cited By) to discover and ingest key prior and follow-up papers.",
+      "fetchBtn": "Fetch / Refresh Citations",
+      "fetching": "Fetching citations…",
+      "cachedAt": "Cached: {{time}}",
+      "offlineNotice": "Showing locally cached citation graph",
+      "empty": "No citation graph data yet",
+      "emptyDesc": "Click Fetch / Refresh Citations above to resolve OpenAlex / Semantic Scholar references and store an offline graph.",
+      "statuses": {
+        "finished": "Finished",
+        "in_library_pdf": "In Library (PDF)",
+        "metadata_only": "Metadata Only",
+        "recommended": "Recommended"
+      },
+      "edgeKinds": {
+        "all": "All edges",
+        "cites": "Cites",
+        "cited_by": "Cited By"
+      },
+      "hops": {
+        "all": "All hops",
+        "one": "1-hop only"
+      },
+      "yearMin": "Min year",
+      "yearMax": "Max year",
+      "minCitations": "Min citations",
+      "bookmarkToProject": "Bookmark to Project",
+      "downloadAndIngest": "Download OA PDF & Ingest",
+      "openInLibrary": "In Library",
+      "noPdfAvailable": "No open-access PDF URL available"
+    }
   }
 }

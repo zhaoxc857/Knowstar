@@ -1,0 +1,34 @@
+id: ks.research.quick-card
+version: "1.0.0"
+name:
+  zh-CN: 论文速读卡
+  en-US: Paper Quick Card
+description:
+  zh-CN: 一键提炼单篇论文的研究问题、核心假设、方法、数据集与基线、核心结论、创新点、局限性与代码链接，并输出结构化 TL;DR JSON。
+  en-US: Distill a paper into a structured TL;DR quick card covering research question, hypothesis, methodology, datasets/baselines, findings, novelty, limitations, code links, and JSON metadata.
+stage: research
+scope:
+  - paper
+  - material
+params:
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 36
+      include_neighbors: true
+  - id: card
+    use: llm
+    role: main
+    prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ card.output }}"

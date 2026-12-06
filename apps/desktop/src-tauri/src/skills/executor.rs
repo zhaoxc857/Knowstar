@@ -18,7 +18,7 @@ use crate::llm::{
 };
 use crate::providers::{self, ProviderConfig};
 use crate::rag::chunker::estimate_tokens;
-use crate::rag::search::rag_search;
+use crate::rag::search::{rag_search, rag_search_materials};
 use crate::settings::{self, ModelRole};
 use crate::skills::loader::SkillStepDef;
 use crate::skills::template::{
@@ -46,9 +46,13 @@ pub struct ScopeSectionItem {
 
 #[derive(Debug, Clone)]
 pub struct ScopeContext {
+    pub scope_kind: String,
     pub course_id: Option<String>,
     pub material_id: Option<String>,
     pub plan_id: Option<String>,
+    pub research_project_id: Option<String>,
+    pub paper_id: Option<String>,
+    pub paper_ids: Vec<String>,
     pub default_title: String,
     pub materials: Vec<(String, String, String, i32, i64)>, // (id, course_id, title, page_count, ord)
     pub sections: Vec<ScopeSectionItem>,
@@ -222,14 +226,35 @@ pub fn resolve_scope_context_with_options(
     requested_section_ids: Option<&[String]>,
     allow_empty_materials: bool,
 ) -> AppResult<ScopeContext> {
+    resolve_scope_context_with_options_and_papers(
+        conn,
+        scope_kind,
+        scope_id,
+        requested_section_ids,
+        allow_empty_materials,
+        None,
+    )
+}
+
+pub fn resolve_scope_context_with_options_and_papers(
+    conn: &Connection,
+    scope_kind: &str,
+    scope_id: &str,
+    requested_section_ids: Option<&[String]>,
+    allow_empty_materials: bool,
+    requested_paper_ids: Option<&[String]>,
+) -> AppResult<ScopeContext> {
     let scope_id = scope_id.trim();
     if scope_id.is_empty() {
         return Err(AppError::invalid_input("scopeId cannot be empty"));
     }
 
-    let course_id: Option<String>;
+    let mut course_id: Option<String> = None;
     let mut material_id: Option<String> = None;
     let mut plan_id: Option<String> = None;
+    let mut research_project_id: Option<String> = None;
+    let mut paper_id: Option<String> = None;
+    let mut paper_ids: Vec<String> = Vec::new();
     let default_title: String;
     let mut materials: Vec<(String, String, String, i32, i64)> = Vec::new();
     let mut explicit_sections = requested_section_ids
@@ -398,6 +423,94 @@ pub fn resolve_scope_context_with_options(
                 materials.push((mid, mcid, mtitle, pc, idx as i64));
             }
         }
+        "paper" => {
+            let paper = crate::research::research_paper_get(conn, scope_id)?;
+            paper_id = Some(paper.id.clone());
+            paper_ids.push(paper.id.clone());
+            default_title = paper.title.clone();
+            if let Some(ref mid) = paper.material_id {
+                let row: Option<(String, String, i32, String)> = conn
+                    .query_row(
+                        "SELECT m.course_id, m.title, m.page_count, m.parse_status
+                         FROM material m
+                         JOIN course c ON c.id = m.course_id
+                         WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                        [mid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((cid, mtitle, pc, parse_status)) = row
+                    && parse_status == "ready"
+                {
+                    course_id = Some(cid.clone());
+                    material_id = Some(mid.clone());
+                    materials.push((mid.clone(), cid, mtitle, pc, 0));
+                }
+            }
+        }
+        "research_project" => {
+            let proj = crate::research::research_project_get(conn, scope_id)?;
+            research_project_id = Some(proj.id.clone());
+            default_title = proj.title;
+
+            let mut stmt = conn.prepare(
+                "SELECT rpp.paper_id
+                 FROM research_project_paper rpp
+                 JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
+                 WHERE rpp.project_id = ?1
+                 ORDER BY rpp.added_at ASC",
+            )?;
+            let project_paper_ids: Vec<String> = stmt
+                .query_map([scope_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let project_set: HashSet<String> = project_paper_ids.iter().cloned().collect();
+
+            let selected_papers: Vec<String> = match requested_paper_ids {
+                Some(req_ids) if !req_ids.is_empty() => {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    for raw in req_ids {
+                        let pid = raw.trim();
+                        if !pid.is_empty() && seen.insert(pid.to_string()) {
+                            if project_set.contains(pid) {
+                                out.push(pid.to_string());
+                            } else {
+                                // Validate paper exists; allow explicit selection even if not yet linked
+                                let _ = crate::research::research_paper_get(conn, pid)?;
+                                out.push(pid.to_string());
+                            }
+                        }
+                    }
+                    out
+                }
+                _ => project_paper_ids,
+            };
+
+            paper_ids = selected_papers.clone();
+            let mut seen_mats = HashSet::new();
+            for (idx, pid) in selected_papers.iter().enumerate() {
+                if let Ok(p) = crate::research::research_paper_get(conn, pid)
+                    && let Some(ref mid) = p.material_id
+                    && seen_mats.insert(mid.clone())
+                {
+                    let row: Option<(String, String, i32, String)> = conn
+                        .query_row(
+                            "SELECT m.course_id, m.title, m.page_count, m.parse_status
+                             FROM material m
+                             JOIN course c ON c.id = m.course_id
+                             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                            [mid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some((cid, mtitle, pc, parse_status)) = row
+                        && parse_status == "ready"
+                    {
+                        materials.push((mid.clone(), cid, mtitle, pc, idx as i64));
+                    }
+                }
+            }
+        }
         other => {
             return Err(AppError::invalid_input(format!(
                 "Unsupported scopeKind: {other}"
@@ -408,9 +521,13 @@ pub fn resolve_scope_context_with_options(
     if materials.is_empty() {
         if allow_empty_materials || scope_kind == "mistake" {
             return Ok(ScopeContext {
+                scope_kind: scope_kind.to_string(),
                 course_id,
                 material_id,
                 plan_id,
+                research_project_id,
+                paper_id,
+                paper_ids,
                 default_title,
                 materials,
                 sections: Vec::new(),
@@ -555,9 +672,13 @@ pub fn resolve_scope_context_with_options(
     if sections.is_empty() {
         if allow_empty_materials || scope_kind == "mistake" {
             return Ok(ScopeContext {
+                scope_kind: scope_kind.to_string(),
                 course_id,
                 material_id,
                 plan_id,
+                research_project_id,
+                paper_id,
+                paper_ids,
                 default_title,
                 materials,
                 sections,
@@ -576,9 +697,13 @@ pub fn resolve_scope_context_with_options(
     });
 
     Ok(ScopeContext {
+        scope_kind: scope_kind.to_string(),
         course_id,
         material_id,
         plan_id,
+        research_project_id,
+        paper_id,
+        paper_ids,
         default_title,
         materials,
         sections,
@@ -1246,29 +1371,49 @@ pub async fn execute_retrieve_step(
     if let Some(query) = query_opt
         && !scope.materials.is_empty()
     {
-        let mat_filter = item
-            .map(|i| i.material_id.clone())
-            .or_else(|| scope.material_id.clone());
-        let plan_filter = if mat_filter.is_none() {
-            scope.plan_id.clone()
+        let search_res = if scope.scope_kind == "research_project" {
+            let scoped_mat_ids: Vec<String> = if let Some(sec_item) = item {
+                vec![sec_item.material_id.clone()]
+            } else {
+                scope.materials.iter().map(|m| m.0.clone()).collect()
+            };
+            rag_search_materials(
+                state,
+                query,
+                None,
+                None,
+                None,
+                Some(scoped_mat_ids),
+                Some((top_k as u32).clamp(1, 50)),
+            )
+            .await
         } else {
-            None
-        };
-        let course_filter = if mat_filter.is_none() && plan_filter.is_none() {
-            scope.course_id.clone()
-        } else {
-            None
+            let mat_filter = item
+                .map(|i| i.material_id.clone())
+                .or_else(|| scope.material_id.clone());
+            let plan_filter = if mat_filter.is_none() {
+                scope.plan_id.clone()
+            } else {
+                None
+            };
+            let course_filter = if mat_filter.is_none() && plan_filter.is_none() {
+                scope.course_id.clone()
+            } else {
+                None
+            };
+
+            rag_search(
+                state,
+                query,
+                course_filter,
+                mat_filter,
+                plan_filter,
+                Some((top_k as u32).clamp(1, 50)),
+            )
+            .await
         };
 
-        if let Ok(hits) = rag_search(
-            state,
-            query,
-            course_filter,
-            mat_filter,
-            plan_filter,
-            Some((top_k as u32).clamp(1, 50)),
-        )
-        .await
+        if let Ok(hits) = search_res
             && !hits.is_empty()
         {
             let mut hit_seen = HashSet::new();
@@ -2494,6 +2639,41 @@ pub fn persist_document_artifact_with_addons(
     scope: &ScopeContext,
     addon_skill_ids: Option<&[String]>,
 ) -> AppResult<String> {
+    persist_document_artifact_with_options(
+        conn,
+        task_id,
+        skill_id,
+        stage,
+        output_type,
+        title,
+        content_md,
+        out_lang,
+        detail_tier,
+        scope,
+        addon_skill_ids,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn persist_document_artifact_with_options(
+    conn: &mut Connection,
+    task_id: &str,
+    skill_id: &str,
+    stage: &str,
+    output_type: &str,
+    title: &str,
+    content_md: &str,
+    out_lang: &str,
+    detail_tier: Option<&str>,
+    scope: &ScopeContext,
+    addon_skill_ids: Option<&[String]>,
+    research_project_id: Option<&str>,
+    paper_id: Option<&str>,
+    paper_ids: Option<&[String]>,
+) -> AppResult<String> {
     let now = now_millis();
     let artifact_id = Uuid::now_v7().to_string();
     let normalized_md = if output_type == "interactive_html" {
@@ -2511,6 +2691,32 @@ pub fn persist_document_artifact_with_addons(
         && let Some(obj) = meta.as_object_mut()
     {
         obj.insert("addonSkillIds".to_string(), serde_json::json!(addons));
+    }
+    if let Some(obj) = meta.as_object_mut() {
+        if let Some(rpid) = research_project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(scope.research_project_id.as_deref())
+        {
+            obj.insert(
+                "researchProjectId".to_string(),
+                serde_json::Value::String(rpid.to_string()),
+            );
+        }
+        if let Some(pid) = paper_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(scope.paper_id.as_deref())
+        {
+            obj.insert("paperId".to_string(), serde_json::Value::String(pid.to_string()));
+        }
+        let effective_pids: Vec<String> = paper_ids
+            .map(|s| s.to_vec())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| scope.paper_ids.clone());
+        if !effective_pids.is_empty() {
+            obj.insert("paperIds".to_string(), serde_json::json!(effective_pids));
+        }
     }
     let metadata_json = serde_json::to_string(&meta)?;
 

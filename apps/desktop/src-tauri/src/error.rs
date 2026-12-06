@@ -197,6 +197,59 @@ impl AppError {
             format!("Invalid skill package: {reason}"),
         )
     }
+
+    pub fn research_project_not_found(id: &str) -> Self {
+        Self::new(
+            "research_project_not_found",
+            format!("Research project not found: {id}"),
+        )
+    }
+
+    pub fn paper_not_found(id: &str) -> Self {
+        Self::new("paper_not_found", format!("Paper not found: {id}"))
+    }
+
+    pub fn paper_note_not_found(id: &str) -> Self {
+        Self::new(
+            "paper_note_not_found",
+            format!("Paper note not found: {id}"),
+        )
+    }
+
+    pub fn ssrf_blocked(reason: impl std::fmt::Display) -> Self {
+        Self::new(
+            "ssrf_blocked",
+            format!("Blocked unsafe or private network URL: {reason}"),
+        )
+    }
+
+    pub fn download_too_large() -> Self {
+        Self::new(
+            "download_too_large",
+            "Downloaded file exceeds maximum allowed size (100 MB)",
+        )
+    }
+
+    pub fn invalid_pdf() -> Self {
+        Self::new(
+            "invalid_pdf",
+            "Downloaded content is not a valid PDF (%PDF- header missing)",
+        )
+    }
+
+    pub fn bibtex_parse_failed(reason: impl std::fmt::Display) -> Self {
+        Self::new(
+            "bibtex_parse_failed",
+            format!("Failed to parse bibliography entries: {reason}"),
+        )
+    }
+
+    pub fn zotero_import_failed(reason: impl std::fmt::Display) -> Self {
+        Self::new(
+            "zotero_import_failed",
+            format!("Zotero import failed: {reason}"),
+        )
+    }
 }
 
 impl fmt::Display for AppError {

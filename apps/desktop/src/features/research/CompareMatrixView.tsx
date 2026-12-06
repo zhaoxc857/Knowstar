@@ -1,0 +1,255 @@
+import { useMemo, useState } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { save } from "@tauri-apps/plugin-dialog";
+import { ArrowDownUp, CheckCircle2, Download, FileSpreadsheet } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { DocRenderer } from "@/components/DocRenderer";
+import { ExportModal } from "@/components/ExportModal";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useErrorText } from "@/lib/errors";
+import { api, type ArtifactSummary, type ResolvedChunk } from "@/lib/ipc";
+
+interface ParsedMarkdownTable {
+  headers: string[];
+  rows: string[][];
+}
+
+export function splitMarkdownTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) {
+    trimmed = trimmed.slice(1);
+  }
+  if (trimmed.endsWith("|")) {
+    let slashCount = 0;
+    for (let k = trimmed.length - 2; k >= 0 && trimmed[k] === "\\"; k -= 1) {
+      slashCount += 1;
+    }
+    if (slashCount % 2 === 0) {
+      trimmed = trimmed.slice(0, -1);
+    }
+  }
+
+  const cells: string[] = [];
+  let current = "";
+  let bracketDepth = 0;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length) {
+      const next = trimmed[i + 1];
+      if (next === "|" || next === "\\") {
+        current += next;
+        i += 1;
+        continue;
+      }
+    }
+    if (ch === "[" && trimmed[i + 1] === "[") {
+      bracketDepth += 1;
+      current += "[[";
+      i += 1;
+      continue;
+    }
+    if (ch === "]" && trimmed[i + 1] === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+      current += "]]";
+      i += 1;
+      continue;
+    }
+    if (ch === "|" && bracketDepth === 0) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseFirstMarkdownTable(md: string): ParsedMarkdownTable | null {
+  const lines = md.split(/\r?\n/);
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const headerLine = lines[i].trim();
+    const sepLine = lines[i + 1].trim();
+    if (!headerLine.includes("|")) continue;
+    if (!/^\|?[\s:|-]+\|[\s:|-]*$/.test(sepLine)) continue;
+
+    const headers = splitMarkdownTableRow(headerLine);
+    if (headers.length < 2) continue;
+
+    const rows: string[][] = [];
+    for (let j = i + 2; j < lines.length; j += 1) {
+      const rowLine = lines[j].trim();
+      if (!rowLine || !rowLine.includes("|")) break;
+      const cells = splitMarkdownTableRow(rowLine);
+      while (cells.length < headers.length) cells.push("");
+      rows.push(cells.slice(0, headers.length));
+    }
+    if (rows.length > 0) {
+      return { headers, rows };
+    }
+  }
+  return null;
+}
+
+export interface CompareMatrixViewProps {
+  artifact: ArtifactSummary;
+  contentMd: string;
+  citations?: Record<string, ResolvedChunk>;
+}
+
+export function CompareMatrixView({
+  artifact,
+  contentMd,
+  citations,
+}: CompareMatrixViewProps) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+
+  const [sortCol, setSortCol] = useState<number | null>(null);
+  const [sortAsc, setSortAsc] = useState(true);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [csvPath, setCsvPath] = useState<string | null>(null);
+  const [csvError, setCsvError] = useState<string | null>(null);
+
+  const parsedTable = useMemo(() => parseFirstMarkdownTable(contentMd), [contentMd]);
+
+  const sortedRows = useMemo(() => {
+    if (!parsedTable) return [];
+    if (sortCol === null) return parsedTable.rows;
+    return [...parsedTable.rows].sort((a, b) => {
+      const av = (a[sortCol] ?? "").toLowerCase();
+      const bv = (b[sortCol] ?? "").toLowerCase();
+      return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+    });
+  }, [parsedTable, sortAsc, sortCol]);
+
+  const csvMutation = useMutation({
+    mutationFn: async () => {
+      const base =
+        artifact.title
+          .replace(/[<>:"/\\|?*]/g, "-")
+          .trim()
+          .slice(0, 60) || "compare-matrix";
+      const outputPath = await save({
+        defaultPath: `${base}.csv`,
+        filters: [{ name: "CSV", extensions: ["csv"] }],
+      });
+      if (typeof outputPath !== "string" || !outputPath.trim()) return null;
+      return api.researchCompareMatrixExportCsv(artifact.id, outputPath.trim());
+    },
+    onMutate: () => {
+      setCsvError(null);
+      setCsvPath(null);
+    },
+    onSuccess: (res) => {
+      if (res) setCsvPath(res.outputPath);
+    },
+    onError: (err) => setCsvError(errorText(err)),
+  });
+
+  const handleSort = (idx: number) => {
+    if (sortCol === idx) {
+      setSortAsc((prev) => !prev);
+    } else {
+      setSortCol(idx);
+      setSortAsc(true);
+    }
+  };
+
+  return (
+    <Card data-testid="compare-matrix-view">
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+        <CardTitle className="text-base">{t("research.workspace.synthesis.compareTableTitle")}</CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="compare-matrix-export-csv-btn"
+            disabled={csvMutation.isPending}
+            onClick={() => csvMutation.mutate()}
+          >
+            <FileSpreadsheet className="size-3.5" />
+            {t("research.workspace.synthesis.exportCsv")}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="compare-matrix-export-doc-btn"
+            onClick={() => setExportOpen(true)}
+          >
+            <Download className="size-3.5" />
+            {t("research.workspace.synthesis.exportDoc")}
+          </Button>
+        </div>
+      </CardHeader>
+
+      <CardContent className="space-y-4">
+        {csvError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {csvError}
+          </div>
+        )}
+        {csvPath && (
+          <div
+            role="status"
+            data-testid="compare-matrix-csv-success"
+            className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="size-4 shrink-0" />
+            <span>{t("research.workspace.synthesis.csvExported", { path: csvPath })}</span>
+          </div>
+        )}
+
+        {parsedTable && (
+          <div className="overflow-x-auto rounded-lg border border-border">
+            <table className="w-full border-collapse text-left text-xs" data-testid="compare-matrix-table">
+              <thead className="bg-muted/50">
+                <tr>
+                  {parsedTable.headers.map((header, idx) => (
+                    <th key={idx} className="border-b border-border px-3 py-2 font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => handleSort(idx)}
+                        className="inline-flex items-center gap-1 hover:text-primary"
+                      >
+                        <span>{header}</span>
+                        <ArrowDownUp className="size-3 opacity-60" />
+                      </button>
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {sortedRows.map((row, rIdx) => (
+                  <tr key={rIdx} className="border-b border-border/60 last:border-b-0 hover:bg-muted/20">
+                    {row.map((cell, cIdx) => (
+                      <td key={cIdx} className="px-3 py-2 align-top">
+                        <DocRenderer content={cell} citations={citations} inline />
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <DocRenderer content={contentMd} citations={citations} autoResolveCitations />
+      </CardContent>
+
+      <ExportModal
+        isOpen={exportOpen}
+        onClose={() => setExportOpen(false)}
+        artifacts={[artifact]}
+        availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html"]}
+      />
+    </Card>
+  );
+}

@@ -41,7 +41,7 @@ import { api, type SkillDetail, type SkillStepDef, type SkillView } from "@/lib/
 import { cn } from "@/lib/utils";
 
 type InspectorTab = "overview" | "prompts" | "yaml";
-type SourceFilter = "all" | "builtin" | "community" | "custom";
+type SourceFilter = "all" | "builtin" | "research" | "community" | "custom";
 
 function localizedText(map: Record<string, string>, lang: string, fallback: string): string {
   return map[lang] ?? map["en-US"] ?? map["zh-CN"] ?? Object.values(map)[0] ?? fallback;
@@ -119,16 +119,19 @@ export function SkillsPage() {
 
   const sourceCounts = useMemo(() => {
     let builtin = 0;
+    let research = 0;
     let community = 0;
     let custom = 0;
     for (const s of allSkills) {
       if (s.source === "builtin") builtin += 1;
+      else if (s.source === "research") research += 1;
       else if (s.source === "community") community += 1;
       else if (s.source === "custom" || s.source === "skill_md") custom += 1;
     }
     return {
       all: allSkills.length,
       builtin,
+      research,
       community,
       custom,
     };
@@ -148,6 +151,7 @@ export function SkillsPage() {
     return allSkills.filter((skill) => {
       if (stageFilter !== "all" && skill.stage !== stageFilter) return false;
       if (sourceFilter === "builtin" && skill.source !== "builtin") return false;
+      if (sourceFilter === "research" && skill.source !== "research") return false;
       if (sourceFilter === "community" && skill.source !== "community") return false;
       if (sourceFilter === "custom" && skill.source !== "custom" && skill.source !== "skill_md") {
         return false;
@@ -352,6 +356,7 @@ export function SkillsPage() {
               [
                 { value: "all", label: t("skills.sources.all"), count: sourceCounts.all },
                 { value: "builtin", label: t("skills.sources.builtin"), count: sourceCounts.builtin },
+                { value: "research", label: t("skills.sources.research"), count: sourceCounts.research },
                 {
                   value: "community",
                   label: t("skills.sources.community"),
@@ -464,7 +469,7 @@ export function SkillsPage() {
             aria-label={t("skills.allStages")}
           >
             <option value="all">{t("skills.allStages")}</option>
-            {(["preview", "learn", "practice", "mistakes", "review", "any"] as const).map((st) => (
+            {(["preview", "learn", "practice", "mistakes", "review", "research", "any"] as const).map((st) => (
               <option key={st} value={st}>
                 {t(`skills.stages.${st}`)}
               </option>
@@ -480,6 +485,7 @@ export function SkillsPage() {
           >
             <option value="all">{t("skills.sources.all")}</option>
             <option value="builtin">{t("skills.sources.builtin")}</option>
+            <option value="research">{t("skills.sources.research")}</option>
             <option value="community">{t("skills.sources.community")}</option>
             <option value="custom">{t("skills.sources.custom")}</option>
           </Select>
@@ -524,6 +530,7 @@ export function SkillsPage() {
               const title = localizedText(skill.name, i18n.language, skill.id);
               const desc = localizedText(skill.description, i18n.language, "");
               const isBuiltin = skill.source === "builtin";
+              const isResearch = skill.source === "research";
               const isCommunity = skill.source === "community";
               const attr = skill.attribution;
               return (
@@ -590,18 +597,22 @@ export function SkillsPage() {
                         "text-[10px]",
                         isBuiltin
                           ? "bg-muted text-muted-foreground"
-                          : isCommunity
-                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
-                            : "border-primary/40 bg-primary/10 text-primary",
+                          : isResearch
+                            ? "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                            : isCommunity
+                              ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                              : "border-primary/40 bg-primary/10 text-primary",
                       )}
                     >
                       {isBuiltin
                         ? t("skills.builtinBadge")
-                        : isCommunity
-                          ? t("skills.communityBadge")
-                          : skill.source === "skill_md"
-                            ? t("skills.importedBadge")
-                            : t("skills.customBadge")}
+                        : isResearch
+                          ? t("skills.researchBadge")
+                          : isCommunity
+                            ? t("skills.communityBadge")
+                            : skill.source === "skill_md"
+                              ? t("skills.importedBadge")
+                              : t("skills.customBadge")}
                     </Badge>
                     {isCommunity && attr && (
                       <>
@@ -681,7 +692,9 @@ export function SkillsPage() {
                         {t("skills.actions.duplicate")}
                       </Button>
 
-                      {detail.source !== "builtin" && detail.source !== "community" && (
+                      {detail.source !== "builtin" &&
+                        detail.source !== "research" &&
+                        detail.source !== "community" && (
                         <Button
                           type="button"
                           variant="outline"
@@ -738,7 +751,9 @@ export function SkillsPage() {
                           : t("skills.actions.copyMd")}
                       </Button>
 
-                      {detail.source !== "builtin" && detail.source !== "community" && (
+                      {detail.source !== "builtin" &&
+                        detail.source !== "research" &&
+                        detail.source !== "community" && (
                         <Button
                           type="button"
                           variant="destructive"
@@ -756,6 +771,12 @@ export function SkillsPage() {
                   {detail.source === "builtin" && (
                     <p className="mt-2 rounded-md bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
                       {t("skills.readonlyBuiltinHint")}
+                    </p>
+                  )}
+
+                  {detail.source === "research" && (
+                    <p className="mt-2 rounded-md bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
+                      {t("skills.readonlyResearchHint")}
                     </p>
                   )}
 

@@ -216,9 +216,9 @@ export const api = {
     }),
   skillDeleteCustom: (slug: string) =>
     invoke<void>("skill_delete_custom", { slug }),
-  skillEstimateCost: (req: RunSkillRequest) =>
+  skillEstimateCost: (req: RunSkillCommandArgs) =>
     invoke<CostEstimate>("skill_estimate_cost", { req }),
-  taskStartSkill: (req: RunSkillRequest, onEvent: (e: TaskEvent) => void) => {
+  taskStartSkill: (req: RunSkillCommandArgs, onEvent: (e: TaskEvent) => void) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
     return invoke<TaskView>("task_start_skill", { req, onEvent: channel });
@@ -487,6 +487,122 @@ export const api = {
   diagnosticsExportBundle: (outputPath: string) =>
     invoke<DiagnosticsExportResult>("diagnostics_export_bundle", { outputPath }),
   appCheckUpdate: () => invoke<UpdateCheckResult>("app_check_update"),
+
+  // R1-R5: Research Hub
+  researchProjectList: () => invoke<ResearchProjectView[]>("research_project_list"),
+  researchProjectUpsert: (input: ResearchProjectInput) =>
+    invoke<ResearchProjectView>("research_project_upsert", { input }),
+  researchProjectDelete: (id: string) => invoke<void>("research_project_delete", { id }),
+  researchProjectAddPaper: (
+    projectId: string,
+    paperId: string,
+    role?: ProjectPaperRole | string | null,
+  ) =>
+    invoke<void>("research_project_add_paper", {
+      projectId,
+      paperId,
+      role: role ?? null,
+    }),
+  researchProjectRemovePaper: (projectId: string, paperId: string) =>
+    invoke<void>("research_project_remove_paper", { projectId, paperId }),
+  researchPaperList: (filter?: PaperListFilter | null) =>
+    invoke<PaperListResponse>("research_paper_list", { filter: filter ?? null }),
+  researchPaperGet: (id: string) => invoke<PaperView>("research_paper_get", { id }),
+  researchPaperGetByMaterial: (materialId: string) =>
+    invoke<PaperView | null>("research_paper_get_by_material", { materialId }),
+  researchPaperCreate: (input: PaperCreateInput) =>
+    invoke<PaperView>("research_paper_create", { input }),
+  researchPaperUpdate: (input: PaperUpdateInput) =>
+    invoke<PaperView>("research_paper_update", { input }),
+  researchPaperDelete: (id: string) => invoke<void>("research_paper_delete", { id }),
+  researchPaperLinkMaterial: (paperId: string, materialId: string) =>
+    invoke<PaperView>("research_paper_link_material", { paperId, materialId }),
+  researchPaperSearch: (input: PaperSearchInput) =>
+    invoke<PaperSearchResponse>("research_paper_search", { input }),
+  researchPaperIngestPdf: (
+    params: { paperId: string; pdfUrl?: string | null; enableVision?: boolean | null },
+    onEvent?: (e: PaperIngestEvent) => void,
+  ) => {
+    const channel = new Channel<PaperIngestEvent>();
+    if (onEvent) {
+      channel.onmessage = onEvent;
+    }
+    return invoke<PaperView>("research_paper_ingest_pdf", {
+      paperId: params.paperId,
+      pdfUrl: params.pdfUrl ?? null,
+      enableVision: params.enableVision ?? null,
+      onEvent: channel,
+    });
+  },
+  researchPaperImportLocalPdf: (
+    params: {
+      path: string;
+      projectId?: string | null;
+      paperId?: string | null;
+      enableVision?: boolean | null;
+    },
+    onEvent?: (e: PaperIngestEvent) => void,
+  ) => {
+    const channel = new Channel<PaperIngestEvent>();
+    if (onEvent) {
+      channel.onmessage = onEvent;
+    }
+    return invoke<PaperView>("research_paper_import_local_pdf", {
+      path: params.path,
+      projectId: params.projectId ?? null,
+      paperId: params.paperId ?? null,
+      enableVision: params.enableVision ?? null,
+      onEvent: channel,
+    });
+  },
+  researchPaperImportByIdentifier: (
+    params: { identifier: string; projectId?: string | null; downloadPdf?: boolean | null },
+    onEvent?: (e: PaperIngestEvent) => void,
+  ) => {
+    const channel = new Channel<PaperIngestEvent>();
+    if (onEvent) {
+      channel.onmessage = onEvent;
+    }
+    return invoke<PaperView>("research_paper_import_by_identifier", {
+      identifier: params.identifier,
+      projectId: params.projectId ?? null,
+      downloadPdf: params.downloadPdf ?? null,
+      onEvent: channel,
+    });
+  },
+  researchPaperImportBib: (input: BibImportInput) =>
+    invoke<BatchPaperImportResult>("research_paper_import_bib", { input }),
+  researchZoteroScanImport: (input: ZoteroScanInput) =>
+    invoke<BatchPaperImportResult>("research_zotero_scan_import", { input }),
+  researchCitationsExport: (input: CitationExportInput) =>
+    invoke<CitationExportResult>("research_citations_export", { input }),
+  researchNoteList: (paperId: string, noteKind?: PaperNoteKind | string | null) =>
+    invoke<PaperNoteView[]>("research_note_list", {
+      paperId,
+      noteKind: noteKind ?? null,
+    }),
+  researchNoteUpsert: (input: PaperNoteUpsertInput) =>
+    invoke<PaperNoteView>("research_note_upsert", { input }),
+  researchNoteDelete: (id: string) => invoke<void>("research_note_delete", { id }),
+  researchNoteExportMd: (paperId: string, outputPath: string) =>
+    invoke<ExportResult>("research_note_export_md", { paperId, outputPath }),
+  researchCitationGraphGet: (params?: { paperId?: string | null; projectId?: string | null }) =>
+    invoke<CitationGraphViewData>("research_citation_graph_get", {
+      paperId: params?.paperId ?? null,
+      projectId: params?.projectId ?? null,
+    }),
+  researchCitationGraphFetch: (input: CitationGraphFetchInput) =>
+    invoke<CitationGraphViewData>("research_citation_graph_fetch", { input }),
+  researchArtifactsList: (params?: { projectId?: string | null; paperId?: string | null }) =>
+    invoke<ArtifactSummary[]>("research_artifacts_list", {
+      projectId: params?.projectId ?? null,
+      paperId: params?.paperId ?? null,
+    }),
+  researchCompareMatrixExportCsv: (artifactId: string, outputPath: string) =>
+    invoke<ExportResult>("research_compare_matrix_export_csv", { artifactId, outputPath }),
+  researchS2KeyStatus: () => invoke<S2ApiKeyStatus>("research_s2_key_status"),
+  researchS2KeySet: (apiKey?: string | null) =>
+    invoke<S2ApiKeyStatus>("research_s2_key_set", { apiKey: apiKey ?? null }),
 };
 
 export function getSandboxArtifactUrl(artifactId: string): string {
@@ -696,9 +812,16 @@ export type TaskStepStatus =
   | "skipped"
   | "paused";
 
-export type SkillStage = LearningStage | "any";
-export type SkillScope = "section" | "material" | "course" | "plan" | "mistake";
-export type SkillSource = "builtin" | "community" | "custom" | "skill_md";
+export type SkillStage = LearningStage | "research" | "any";
+export type SkillScope =
+  | "section"
+  | "material"
+  | "course"
+  | "plan"
+  | "mistake"
+  | "paper"
+  | "research_project";
+export type SkillSource = "builtin" | "research" | "community" | "custom" | "skill_md";
 
 export interface SkillAttribution {
   repo: string;
@@ -783,7 +906,12 @@ export interface RunSkillRequest {
   customPrompt?: string | null;
   title?: string | null;
   addonSkillIds?: string[] | null;
+  paperIds?: string[] | null;
+  paperId?: string | null;
+  citationStyle?: CitationExportFormat | null;
 }
+
+export type RunSkillCommandArgs = RunSkillRequest;
 
 export interface CostEstimate {
   promptTokens: number;
@@ -1290,7 +1418,9 @@ export type TutorScopeType =
   | "material"
   | "kp"
   | "mistake"
-  | "artifact";
+  | "artifact"
+  | "paper"
+  | "research_project";
 
 export interface TutorSession {
   id: string;
@@ -1489,4 +1619,286 @@ export interface UpdateCheckResult {
   latestVersion: string | null;
   notes: string | null;
   message: string | null;
+}
+
+// R1-R5: Research Hub DTOs
+
+export type ResearchProjectStatus = "active" | "archived" | "completed";
+export type PaperReadStatus = "unread" | "skimming" | "reading" | "finished" | "revisit";
+export type ProjectPaperRole = "core" | "baseline" | "survey" | "related";
+export type PaperNoteKind = "insight" | "method" | "question" | "critique" | "equation" | "todo";
+export type AcademicProviderId = "arxiv" | "openalex" | "semantic_scholar" | "crossref";
+export type CitationExportFormat = "bibtex" | "ris" | "apa" | "gbt7714";
+export type CitationEdgeKind = "cites" | "cited_by";
+export type CitationGraphNodeStatus = "finished" | "in_library_pdf" | "metadata_only" | "recommended";
+
+export interface ResearchProjectView {
+  id: string;
+  title: string;
+  description: string | null;
+  field: string | null;
+  tags: string[];
+  status: ResearchProjectStatus;
+  paperCount: number;
+  finishedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResearchProjectInput {
+  id?: string | null;
+  title: string;
+  description?: string | null;
+  field?: string | null;
+  tags?: string[] | null;
+  status?: ResearchProjectStatus | null;
+}
+
+export interface PaperSearchResult {
+  externalId: string;
+  sourceProvider: AcademicProviderId;
+  sources: AcademicProviderId[];
+  title: string;
+  authors: string[];
+  abstractText: string | null;
+  year: number | null;
+  venue: string | null;
+  doi: string | null;
+  arxivId: string | null;
+  openalexId: string | null;
+  s2Id: string | null;
+  url: string | null;
+  pdfUrl: string | null;
+  isOpenAccess: boolean;
+  citationCount: number;
+  referenceCount: number;
+  bibtexRaw: string | null;
+  inLibraryPaperId: string | null;
+}
+
+export interface PaperSearchInput {
+  query: string;
+  providers?: AcademicProviderId[] | null;
+  yearFrom?: number | null;
+  yearTo?: number | null;
+  openAccessOnly?: boolean | null;
+  sortBy?: "relevance" | "citations" | "year" | null;
+  limit?: number | null;
+}
+
+export interface ProviderSearchStatus {
+  provider: AcademicProviderId;
+  ok: boolean;
+  resultCount: number;
+  errorCode: string | null;
+  message: string | null;
+}
+
+export interface PaperSearchResponse {
+  results: PaperSearchResult[];
+  providerStatuses: ProviderSearchStatus[];
+}
+
+export interface PaperView {
+  id: string;
+  materialId: string | null;
+  materialParseStatus: ParseStatus | null;
+  title: string;
+  authors: string[];
+  abstractText: string | null;
+  year: number | null;
+  venue: string | null;
+  doi: string | null;
+  arxivId: string | null;
+  openalexId: string | null;
+  s2Id: string | null;
+  url: string | null;
+  pdfUrl: string | null;
+  isOpenAccess: boolean;
+  citationCount: number;
+  referenceCount: number;
+  bibtexRaw: string | null;
+  readStatus: PaperReadStatus;
+  rating: number;
+  tags: string[];
+  tldrJson: string | null;
+  reproChecklistJson: string | null;
+  sourceProvider: string | null;
+  projectIds: string[];
+  noteCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PaperListFilter {
+  projectId?: string | null;
+  readStatus?: PaperReadStatus | null;
+  tag?: string | null;
+  search?: string | null;
+  hasPdf?: boolean | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+export interface PaperListResponse {
+  items: PaperView[];
+  total: number;
+}
+
+export interface PaperCreateInput {
+  projectId?: string | null;
+  role?: ProjectPaperRole | null;
+  title: string;
+  authors?: string[] | null;
+  abstractText?: string | null;
+  year?: number | null;
+  venue?: string | null;
+  doi?: string | null;
+  arxivId?: string | null;
+  openalexId?: string | null;
+  s2Id?: string | null;
+  url?: string | null;
+  pdfUrl?: string | null;
+  isOpenAccess?: boolean | null;
+  citationCount?: number | null;
+  referenceCount?: number | null;
+  bibtexRaw?: string | null;
+  tags?: string[] | null;
+  sourceProvider?: string | null;
+}
+
+export interface PaperUpdateInput {
+  id: string;
+  title?: string | null;
+  authors?: string[] | null;
+  abstractText?: string | null;
+  year?: number | null;
+  venue?: string | null;
+  readStatus?: PaperReadStatus | null;
+  rating?: number | null;
+  tags?: string[] | null;
+  tldrJson?: string | null;
+  reproChecklistJson?: string | null;
+}
+
+export type PaperIngestEvent =
+  | { type: "downloading"; bytesReceived: number; totalBytes: number | null }
+  | { type: "importing"; stage: string; done: number; total: number }
+  | { type: "ready"; paper: PaperView }
+  | { type: "error"; code: string; message: string };
+
+export interface PaperNoteView {
+  id: string;
+  paperId: string;
+  pageNumber: number;
+  quoteText: string | null;
+  contentMd: string;
+  noteKind: PaperNoteKind;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PaperNoteUpsertInput {
+  id?: string | null;
+  paperId: string;
+  pageNumber?: number | null;
+  quoteText?: string | null;
+  contentMd: string;
+  noteKind?: PaperNoteKind | null;
+}
+
+export interface CitationExportInput {
+  paperIds: string[];
+  format: CitationExportFormat;
+}
+
+export interface CitationExportResult {
+  format: CitationExportFormat;
+  content: string;
+  count: number;
+}
+
+export interface BibImportInput {
+  content: string;
+  formatHint?: "auto" | "bibtex" | "ris" | null;
+  projectId?: string | null;
+  importAttachedPdfs?: boolean | null;
+  baseDir?: string | null;
+}
+
+export interface ZoteroScanInput {
+  zoteroDir: string;
+  projectId?: string | null;
+  importPdfs?: boolean | null;
+  collectionName?: string | null;
+}
+
+export interface BatchPaperImportResult {
+  importedCount: number;
+  deduplicatedCount: number;
+  pdfImportedCount: number;
+  skippedCount: number;
+  papers: PaperView[];
+  warnings: string[];
+}
+
+export interface CitationGraphNode {
+  nodeId: string;
+  paperId: string | null;
+  externalId: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  doi: string | null;
+  arxivId: string | null;
+  url: string | null;
+  pdfUrl: string | null;
+  abstractText: string | null;
+  citationCount: number;
+  status: CitationGraphNodeStatus;
+  hop: number;
+}
+
+export interface CitationGraphEdge {
+  id: string;
+  sourceNodeId: string;
+  targetNodeId: string;
+  edgeKind: CitationEdgeKind;
+}
+
+export interface CitationGraphViewData {
+  nodes: CitationGraphNode[];
+  edges: CitationGraphEdge[];
+  cachedAt: number | null;
+}
+
+export interface CitationGraphFetchInput {
+  paperId?: string | null;
+  projectId?: string | null;
+  forceRefresh?: boolean | null;
+}
+
+export interface S2ApiKeyStatus {
+  hasKey: boolean;
+}
+
+export interface PaperTldrCard {
+  researchQuestion: string;
+  coreHypothesis: string;
+  methodology: string;
+  datasetsAndBaselines: string[];
+  keyFindings: string[];
+  novelty: string[];
+  limitations: string[];
+  codeAndDataLinks: string[];
+  generatedAt: number;
+}
+
+export interface ReproChecklistItem {
+  id: string;
+  category: string;
+  item: string;
+  status: "present" | "missing" | "partial" | string;
+  checked: boolean;
+  evidenceCitation?: string | null;
 }
