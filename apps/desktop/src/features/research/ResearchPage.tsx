@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -123,6 +123,7 @@ export function ResearchPage() {
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [deletePaperTarget, setDeletePaperTarget] = useState<PaperView | null>(null);
+  const [attachingPaperId, setAttachingPaperId] = useState<string | null>(null);
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [citationModalOpen, setCitationModalOpen] = useState(false);
   const [citationFormat, setCitationFormat] = useState<CitationExportFormat>("bibtex");
@@ -177,6 +178,29 @@ export function ResearchPage() {
         offset: 0,
       })) ?? { items: [], total: 0 },
   });
+
+  const hasSearchLibraryMatches = Boolean(
+    activeTab === "search" && searchResponse?.results.some((r) => Boolean(r.inLibraryPaperId)),
+  );
+  const searchLibraryLookupQuery = useQuery({
+    queryKey: ["researchPapers", { searchLookupUnfiltered: true }],
+    queryFn: async () =>
+      (await api.researchPaperList({ limit: 500, offset: 0 })) ?? { items: [], total: 0 },
+    enabled: hasSearchLibraryMatches,
+  });
+
+  useEffect(() => {
+    if (!citationModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !savingCitations) {
+        setCitationModalOpen(false);
+        setCitationSavePath(null);
+        setCitationSaveError(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [citationModalOpen, savingCitations]);
 
   const searchMutation = useMutation({
     mutationFn: () =>
@@ -354,20 +378,27 @@ export function ResearchPage() {
   });
 
   const attachLocalPdf = async (paper: PaperView) => {
-    const picked = await open({
-      multiple: false,
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-    });
-    if (typeof picked !== "string" || !picked.trim()) return;
+    if (attachingPaperId) return;
     setLibraryError(null);
+    setAttachingPaperId(paper.id);
     try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (typeof picked !== "string" || !picked.trim()) return;
       await api.researchPaperImportLocalPdf({
         path: picked.trim(),
         paperId: paper.id,
       });
-      await qc.invalidateQueries({ queryKey: ["researchPapers"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+      ]);
     } catch (err) {
       setLibraryError(errorText(err));
+    } finally {
+      setAttachingPaperId(null);
     }
   };
 
@@ -419,8 +450,9 @@ export function ResearchPage() {
   const libraryPaperById = useMemo(() => {
     const map = new Map<string, PaperView>();
     for (const p of libraryPapers) map.set(p.id, p);
+    for (const p of searchLibraryLookupQuery.data?.items ?? []) map.set(p.id, p);
     return map;
-  }, [libraryPapers]);
+  }, [libraryPapers, searchLibraryLookupQuery.data]);
 
   const toggleProvider = (provider: AcademicProviderId) => {
     setSelectedProviders((prev) =>
@@ -471,6 +503,7 @@ export function ResearchPage() {
     if (savingCitations || selectedPaperIds.length === 0) return;
     setCitationSaveError(null);
     setCitationSavePath(null);
+    setSavingCitations(true);
     const ext =
       citationFormat === "bibtex" ? "bib" : citationFormat === "ris" ? "ris" : "txt";
     try {
@@ -480,7 +513,6 @@ export function ResearchPage() {
       });
       if (typeof outputPath !== "string" || !outputPath.trim()) return;
       const targetPath = outputPath.trim();
-      setSavingCitations(true);
       await api.researchCitationsExport({
         paperIds: selectedPaperIds,
         format: citationFormat,
@@ -497,9 +529,13 @@ export function ResearchPage() {
   const handleCopyCitations = async () => {
     const content = citationExportQuery.data?.content;
     if (!content || !navigator.clipboard?.writeText) return;
-    await navigator.clipboard.writeText(content);
-    setCopiedCitations(true);
-    window.setTimeout(() => setCopiedCitations(false), 1800);
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedCitations(true);
+      window.setTimeout(() => setCopiedCitations(false), 1800);
+    } catch (err) {
+      setCitationSaveError(errorText(err));
+    }
   };
 
   return (
@@ -1220,9 +1256,14 @@ export function ResearchPage() {
                               type="button"
                               variant="outline"
                               size="sm"
+                              disabled={Boolean(attachingPaperId)}
                               onClick={() => void attachLocalPdf(paper)}
                             >
-                              <FileUp className="size-3.5" />
+                              {attachingPaperId === paper.id ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <FileUp className="size-3.5" />
+                              )}
                               {t("research.library.attachLocalPdf")}
                             </Button>
                           )}

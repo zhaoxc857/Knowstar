@@ -993,11 +993,17 @@ export function DocRenderer({
               initialFront={flashcardSeed?.front ?? ""}
               initialBack={flashcardSeed?.back ?? ""}
               courseId={
-                selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID
+                selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+                Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
                   ? null
                   : (selectionContext?.courseId ?? null)
               }
-              materialId={selectionContext?.materialId ?? null}
+              materialId={
+                selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+                Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
+                  ? null
+                  : (selectionContext?.materialId ?? null)
+              }
               planId={selectionContext?.planId ?? null}
             />
           </>

@@ -294,6 +294,11 @@ pub fn course_update(
     title: &str,
     description: Option<&str>,
 ) -> AppResult<Course> {
+    if id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        return Err(AppError::invalid_input(
+            "Cannot modify system Research Library container",
+        ));
+    }
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("Course title cannot be empty"));
@@ -469,6 +474,8 @@ pub fn material_list(
     if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
         sql.push_str(" AND m.course_id = ?");
         bind.push(SqlValue::Text(cid.to_string()));
+    } else if !only_implicit {
+        sql.push_str(" AND c.is_implicit != 2");
     }
     if only_implicit {
         sql.push_str(" AND c.is_implicit = 1");
@@ -655,7 +662,17 @@ pub fn material_move_to_course(
     material_id: &str,
     target_course_id: &str,
 ) -> AppResult<Material> {
+    if target_course_id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        return Err(AppError::invalid_input(
+            "Cannot move materials into system Research Library container",
+        ));
+    }
     let (mat, _) = get_material(conn, material_id)?;
+    if mat.course_id == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        return Err(AppError::invalid_input(
+            "Cannot move Research Library paper materials into courses",
+        ));
+    }
     let _ = get_course(conn, target_course_id)?;
     let source_course_id = mat.course_id.clone();
 
@@ -2221,8 +2238,41 @@ mod tests {
     fn research_library_container_is_hidden_from_course_list_and_protected() {
         let mut conn = open_memory().unwrap();
         crate::research::ensure_research_library_course(&conn).unwrap();
-        assert!(course_list(&conn, false).unwrap().is_empty());
-        assert!(course_list(&conn, true).unwrap().is_empty());
+        let now = now_millis();
+        let real_course = course_create(&conn, "Linear Algebra", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_res_1', ?1, 'pdf', 'Paper.pdf', 'paper.pdf', 'sha_r1', 'ready', ?2, ?2),
+                    ('mat_course_1', ?3, 'pdf', 'Notes.pdf', 'notes.pdf', 'sha_c1', 'ready', ?2, ?2)",
+            params![
+                crate::research::RESEARCH_LIBRARY_COURSE_ID,
+                now,
+                real_course.id
+            ],
+        )
+        .unwrap();
+
+        let explicit_courses = course_list(&conn, false).unwrap();
+        assert_eq!(explicit_courses.len(), 1);
+        assert_eq!(explicit_courses[0].id, real_course.id);
+        let all_courses = course_list(&conn, true).unwrap();
+        assert_eq!(all_courses.len(), 1);
+        assert_eq!(all_courses[0].id, real_course.id);
+
+        // Unfiltered material_list(None, false) and standalone material_list(None, true) must exclude __research_library__
+        let unfiltered_mats = material_list(&conn, None, false).unwrap();
+        assert_eq!(unfiltered_mats.len(), 1);
+        assert_eq!(unfiltered_mats[0].id, "mat_course_1");
+        assert!(material_list(&conn, None, true).unwrap().is_empty());
+
+        let upd_err = course_update(
+            &conn,
+            crate::research::RESEARCH_LIBRARY_COURSE_ID,
+            "Renamed",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(upd_err.code, "invalid_input");
 
         let del_err =
             course_delete(&mut conn, crate::research::RESEARCH_LIBRARY_COURSE_ID).unwrap_err();
@@ -2236,5 +2286,17 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(prom_err.code, "invalid_input");
+
+        let move_in_err = material_move_to_course(
+            &mut conn,
+            "mat_course_1",
+            crate::research::RESEARCH_LIBRARY_COURSE_ID,
+        )
+        .unwrap_err();
+        assert_eq!(move_in_err.code, "invalid_input");
+
+        let move_out_err =
+            material_move_to_course(&mut conn, "mat_res_1", &real_course.id).unwrap_err();
+        assert_eq!(move_out_err.code, "invalid_input");
     }
 }

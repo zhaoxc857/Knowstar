@@ -1232,4 +1232,74 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
       restore();
     }
   });
+
+  it("T2-RH-04-FE-1: ResearchProjectPage hydrates persisted paper roles, keeps Synthesis clear-selection across tab switches, forwards reviewAddons on Peer Review, and CitationGraph navigates to Library tab", async () => {
+    resetMockState({
+      settings: { uiLang: "en-US", outputLang: null, theme: "light", roles: {} },
+      skills: makeResearchAndCommunitySkills(),
+    });
+    const { db, restore } = installResearchMock();
+    db.papers[0].projectRoles = { "proj-1": "core" };
+    db.papers[1].projectRoles = { "proj-1": "baseline" };
+    await initI18n("en-US");
+
+    try {
+      await renderApp("/research/proj-1?tab=papers");
+      const p1Card = await screen.findByTestId("project-paper-paper-1");
+      const p2Card = await screen.findByTestId("project-paper-paper-2");
+      expect((within(p1Card).getByRole("combobox") as HTMLSelectElement).value).toBe("core");
+      expect((within(p2Card).getByRole("combobox") as HTMLSelectElement).value).toBe("baseline");
+
+      // Clear selection on Synthesis tab, switch Reading paper, and verify Synthesis stays cleared
+      fireEvent.click(screen.getByTestId("project-tab-synthesis"));
+      await screen.findByTestId("project-synthesis-tab");
+      expect(screen.getByTestId("synthesis-select-paper-1")).toBeChecked();
+      fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+      expect(screen.getByTestId("synthesis-select-paper-1")).not.toBeChecked();
+      expect(screen.getByTestId("synthesis-select-paper-2")).not.toBeChecked();
+
+      fireEvent.click(screen.getByTestId("project-tab-reading"));
+      fireEvent.change(await screen.findByTestId("reading-paper-select"), {
+        target: { value: "paper-2" },
+      });
+      fireEvent.click(screen.getByTestId("project-tab-synthesis"));
+      await screen.findByTestId("project-synthesis-tab");
+      expect(screen.getByTestId("synthesis-select-paper-1")).not.toBeChecked();
+      expect(screen.getByTestId("synthesis-select-paper-2")).not.toBeChecked();
+
+      // Peer Review forwards recommended reviewAddons
+      fireEvent.click(screen.getByTestId("project-tab-review"));
+      await screen.findByTestId("project-review-tab");
+      await waitFor(() =>
+        expect(
+          screen.getByTestId("skill-addon-chip-community.brainstorming"),
+        ).toHaveAttribute("aria-pressed", "true"),
+      );
+      fireEvent.click(screen.getByTestId("review-run-peer-review-btn"));
+      await waitFor(() =>
+        expect(mockInvoke).toHaveBeenCalledWith(
+          "task_start_skill",
+          expect.objectContaining({
+            req: expect.objectContaining({
+              skillId: "ks.research.peer-review",
+              addonSkillIds: expect.arrayContaining([
+                "community.brainstorming",
+                "community.scientific-critical-thinking",
+              ]),
+            }),
+          }),
+        ),
+      );
+
+      // Citation Graph "Open in Library" works for finished/in-library nodes and opens Library tab
+      fireEvent.click(screen.getByTestId("project-tab-graph"));
+      await screen.findByTestId("citation-graph-view");
+      fireEvent.click(await screen.findByTestId("cg-node-paper:paper-1"));
+      const openLibBtn = await screen.findByTestId("cg-open-in-library-btn");
+      fireEvent.click(openLibBtn);
+      expect(await screen.findByTestId("research-library-tab")).toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
 });

@@ -315,7 +315,10 @@ export function TutorChatPane({
     },
     onSuccess: async (detail) => {
       setSavedNoteArtifact(detail);
-      await qc.invalidateQueries({ queryKey: ["artifacts"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["artifacts"] }),
+        qc.invalidateQueries({ queryKey: ["researchArtifacts"] }),
+      ]);
     },
     onError: (err) => setSaveNoteError(errorText(err)),
   });

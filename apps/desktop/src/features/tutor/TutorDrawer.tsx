@@ -84,7 +84,11 @@ export function TutorDrawer() {
     return list.filter((s) => {
       if (context.materialId) {
         if (s.materialId !== context.materialId) return false;
-      } else if (context.scopeType !== "material" && s.materialId) {
+      } else if (
+        context.scopeType !== "material" &&
+        context.scopeType !== "paper" &&
+        s.materialId
+      ) {
         return false;
       }
       if (context.kpId) {

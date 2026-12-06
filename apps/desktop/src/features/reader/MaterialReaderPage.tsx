@@ -923,8 +923,16 @@ function ReaderBody({
             onClose={() => setFlashcardSeed(null)}
             initialFront={flashcardSeed?.front ?? ""}
             initialBack={flashcardSeed?.back ?? ""}
-            courseId={material.courseId}
-            materialId={material.id}
+            courseId={
+              researchPaper || material.courseId === "__research_library__"
+                ? null
+                : material.courseId
+            }
+            materialId={
+              researchPaper || material.courseId === "__research_library__"
+                ? null
+                : material.id
+            }
           />
           {noteModalDraft && researchPaper && (
             <div

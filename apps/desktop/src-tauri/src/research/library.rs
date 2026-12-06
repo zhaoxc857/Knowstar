@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
@@ -326,20 +326,29 @@ pub fn research_project_remove_paper(
     Ok(())
 }
 
-fn load_paper_project_ids(conn: &Connection, paper_id: &str) -> AppResult<Vec<String>> {
+fn load_paper_projects(
+    conn: &Connection,
+    paper_id: &str,
+) -> AppResult<(Vec<String>, BTreeMap<String, ProjectPaperRole>)> {
     let mut stmt = conn.prepare(
-        "SELECT rpp.project_id
+        "SELECT rpp.project_id, rpp.role
          FROM research_project_paper rpp
          JOIN research_project rp ON rp.id = rpp.project_id
          WHERE rpp.paper_id = ?1 AND rp.deleted_at IS NULL
          ORDER BY rpp.added_at ASC",
     )?;
-    let rows = stmt.query_map([paper_id], |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
+    let rows = stmt.query_map([paper_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut ids = Vec::new();
+    let mut roles = BTreeMap::new();
     for r in rows {
-        out.push(r?);
+        let (pid, role_raw) = r?;
+        let role = ProjectPaperRole::from_db(&role_raw).unwrap_or(ProjectPaperRole::Related);
+        ids.push(pid.clone());
+        roles.insert(pid, role);
     }
-    Ok(out)
+    Ok((ids, roles))
 }
 
 const PAPER_SELECT_COLS: &str = "
@@ -407,6 +416,7 @@ fn map_paper_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaperView> {
         repro_checklist_json: row.get(22)?,
         source_provider: row.get(23)?,
         project_ids: Vec::new(),
+        project_roles: BTreeMap::new(),
         note_count: row.get(24)?,
         created_at: row.get(25)?,
         updated_at: row.get(26)?,
@@ -415,7 +425,9 @@ fn map_paper_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaperView> {
 
 fn hydrate_paper_projects(conn: &Connection, papers: &mut [PaperView]) -> AppResult<()> {
     for p in papers {
-        p.project_ids = load_paper_project_ids(conn, &p.id)?;
+        let (ids, roles) = load_paper_projects(conn, &p.id)?;
+        p.project_ids = ids;
+        p.project_roles = roles;
     }
     Ok(())
 }
@@ -431,7 +443,9 @@ pub fn research_paper_get(conn: &Connection, id: &str) -> AppResult<PaperView> {
         .query_row(&sql, [id], map_paper_row)
         .optional()?
         .ok_or_else(|| AppError::paper_not_found(id))?;
-    paper.project_ids = load_paper_project_ids(conn, &paper.id)?;
+    let (ids, roles) = load_paper_projects(conn, &paper.id)?;
+    paper.project_ids = ids;
+    paper.project_roles = roles;
     Ok(paper)
 }
 
@@ -453,7 +467,9 @@ pub fn research_paper_get_by_material(
     );
     let mut paper = conn.query_row(&sql, [trimmed], map_paper_row).optional()?;
     if let Some(ref mut p) = paper {
-        p.project_ids = load_paper_project_ids(conn, &p.id)?;
+        let (ids, roles) = load_paper_projects(conn, &p.id)?;
+        p.project_ids = ids;
+        p.project_roles = roles;
     }
     Ok(paper)
 }

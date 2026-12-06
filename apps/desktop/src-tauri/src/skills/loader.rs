@@ -3566,5 +3566,36 @@ mod tests {
                 detail.scope
             );
         }
+
+        // Simulate pre-existing DB upgrade where community skills were previously seeded with legacy DEFAULT_SCOPE
+        // and enabled by the user: re-running seed_community_skills must upgrade scope_json while preserving enabled=1.
+        for slug in [
+            "community.brainstorming",
+            "community.scientific-critical-thinking",
+        ] {
+            skill_toggle(&conn, slug, true).unwrap();
+            conn.execute(
+                "UPDATE skill SET scope_json = ?1, definition_yaml = replace(definition_yaml, 'paper', 'section') WHERE slug = ?2",
+                params![r#"["section","material","course","plan"]"#, slug],
+            )
+            .unwrap();
+        }
+        seed_community_skills(&conn).unwrap();
+        for slug in [
+            "community.brainstorming",
+            "community.scientific-critical-thinking",
+        ] {
+            let upgraded = skill_get(&conn, slug).unwrap();
+            assert!(
+                upgraded.enabled,
+                "user-enabled state for {slug} must be preserved across scope upgrade"
+            );
+            assert!(
+                upgraded.scope.iter().any(|s| s == "paper")
+                    && upgraded.scope.iter().any(|s| s == "research_project"),
+                "scope for {slug} must upgrade to include paper & research_project, got {:?}",
+                upgraded.scope
+            );
+        }
     }
 }

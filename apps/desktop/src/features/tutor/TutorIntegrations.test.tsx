@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ArtifactDetailPage } from "@/features/artifacts/ArtifactDetailPage";
 import { CourseDetailPage } from "@/features/courses/CourseDetailPage";
@@ -439,5 +439,215 @@ describe("Tutor context integrations", () => {
     expect(state.context.scopeId).toBe("paper_99");
     expect(state.context.artifactId).toBe("art_paper_sel");
     expect(state.context.scopeId).not.toBe("__research_library__");
+  });
+
+  it("prompts for a real study course when creating a flashcard from a research artifact or paper PDF instead of black-holing into __research_library__", async () => {
+    const paperArtifact: ArtifactDetail = {
+      summary: {
+        id: "art_paper_fc",
+        courseId: "__research_library__",
+        materialId: "m_paper_1",
+        planId: null,
+        taskId: "t_r1",
+        skillId: "ks.research.quick-card",
+        stage: "research",
+        outputType: "document",
+        title: "Quick Card: Attention",
+        outLang: "en-US",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "Scaled dot-product attention divides by square root of dimension.",
+      sectionIds: [],
+      citations: {},
+      metadataJson: JSON.stringify({ paperId: "paper_99", researchProjectId: "proj_9" }),
+    };
+    vi.spyOn(api, "artifactGet").mockResolvedValue(paperArtifact);
+    vi.spyOn(api, "courseList").mockResolvedValue([
+      {
+        id: "course_ml",
+        title: "Machine Learning",
+        description: null,
+        isImplicit: false,
+        materialCount: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+    const flashcardSpy = vi.spyOn(api, "flashcardCreate").mockResolvedValue({
+      id: "fc_1",
+      courseId: "course_ml",
+      kpId: null,
+      kpTitle: null,
+      front: "Scaled dot-product",
+      back: "Divides by sqrt(d_k)",
+      tags: ["manual"],
+      sourceTaskId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_paper_fc",
+      path: "/artifacts/:artifactId",
+    });
+
+    const para = await screen.findByText(/Scaled dot-product attention divides/);
+    const textNode = para.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 18);
+    range.getBoundingClientRect = () =>
+      ({
+        top: 120,
+        left: 160,
+        bottom: 140,
+        right: 260,
+        width: 100,
+        height: 20,
+        x: 160,
+        y: 120,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    fireEvent.mouseUp(screen.getByTestId("doc-renderer"));
+    fireEvent.click(await screen.findByTestId("selection-action-flashcard"));
+
+    // Must show study course selector instead of silently binding to __research_library__
+    const courseSelect = (await screen.findByTestId(
+      "flashcard-course-select",
+    )) as HTMLSelectElement;
+    await waitFor(() => expect(courseSelect.value).toBe("course_ml"));
+    fireEvent.change(screen.getByTestId("flashcard-back-input"), {
+      target: { value: "Divides by sqrt(d_k)" },
+    });
+    fireEvent.click(screen.getByTestId("flashcard-save-btn"));
+
+    await waitFor(() => expect(flashcardSpy).toHaveBeenCalledTimes(1));
+    expect(flashcardSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        courseId: "course_ml",
+        materialId: null,
+      }),
+    );
+  });
+
+  it("prompts for a real study course when creating a flashcard from MaterialReaderPage on a research paper", async () => {
+    const paperMat: Material = {
+      ...SAMPLE_MATERIAL,
+      id: "m_paper_fc",
+      courseId: "__research_library__",
+      title: "RoFormer.md",
+    };
+    vi.spyOn(api, "materialGet").mockResolvedValue({
+      material: paperMat,
+      sections: [],
+      textContent: "Rotary position embedding rotates query and key vectors.",
+      slideImages: [],
+    });
+    vi.spyOn(api, "courseList").mockResolvedValue([
+      {
+        id: "course_nlp",
+        title: "NLP Seminar",
+        description: null,
+        isImplicit: false,
+        materialCount: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+    vi.spyOn(api, "researchPaperGetByMaterial").mockResolvedValue({
+      id: "paper_rope",
+      materialId: "m_paper_fc",
+      materialParseStatus: "ready",
+      title: "RoFormer",
+      authors: ["Jianlin Su"],
+      year: 2021,
+      venue: null,
+      abstractText: null,
+      doi: null,
+      arxivId: "2104.09864",
+      s2Id: null,
+      openalexId: null,
+      url: null,
+      pdfUrl: null,
+      isOpenAccess: true,
+      citationCount: 100,
+      referenceCount: 10,
+      bibtexRaw: null,
+      tags: [],
+      readStatus: "reading",
+      rating: 0,
+      tldrJson: null,
+      reproChecklistJson: null,
+      sourceProvider: "arxiv",
+      projectIds: [],
+      noteCount: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    vi.spyOn(api, "researchNoteList").mockResolvedValue([]);
+    const flashcardSpy = vi.spyOn(api, "flashcardCreate").mockResolvedValue({
+      id: "fc_2",
+      courseId: "course_nlp",
+      kpId: null,
+      kpTitle: null,
+      front: "Rotary position",
+      back: "Rotates Q and K",
+      tags: ["manual"],
+      sourceTaskId: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_paper_fc?page=1",
+      path: "/reader/:materialId",
+    });
+
+    const textEl = await screen.findByText(/Rotary position embedding rotates/);
+    const textNode = textEl.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 15);
+    range.getBoundingClientRect = () =>
+      ({
+        top: 120,
+        left: 160,
+        bottom: 140,
+        right: 260,
+        width: 100,
+        height: 20,
+        x: 160,
+        y: 120,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    fireEvent.mouseUp(textEl);
+    fireEvent.click(await screen.findByTestId("selection-action-flashcard"));
+
+    const courseSelect = (await screen.findByTestId(
+      "flashcard-course-select",
+    )) as HTMLSelectElement;
+    await waitFor(() => expect(courseSelect.value).toBe("course_nlp"));
+    fireEvent.change(screen.getByTestId("flashcard-back-input"), {
+      target: { value: "Rotates Q and K" },
+    });
+    fireEvent.click(screen.getByTestId("flashcard-save-btn"));
+
+    await waitFor(() => expect(flashcardSpy).toHaveBeenCalledTimes(1));
+    expect(flashcardSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        courseId: "course_nlp",
+        materialId: null,
+      }),
+    );
   });
 });

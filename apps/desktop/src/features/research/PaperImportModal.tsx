@@ -377,8 +377,12 @@ function PaperImportModalBody({
                     className="hidden"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
+                      e.target.value = "";
                       if (!file) return;
-                      void file.text().then((txt) => setBibContent(txt));
+                      void file
+                        .text()
+                        .then((txt) => setBibContent(txt))
+                        .catch((err) => setErrorMsg(errorText(err)));
                     }}
                   />
                   <Button

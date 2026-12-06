@@ -448,7 +448,17 @@ export function PlaygroundPage() {
             composerExtra={
               <SkillAddonSelector
                 stage="tutor"
-                scopeKind={draftScopeType === "global" ? undefined : draftScopeType}
+                scopeKind={
+                  activeSession?.scopeType === "paper" ||
+                  activeSession?.scopeType === "research_project" ||
+                  activeSession?.scopeType === "course" ||
+                  activeSession?.scopeType === "plan" ||
+                  activeSession?.scopeType === "material"
+                    ? activeSession.scopeType
+                    : draftScopeType === "global"
+                      ? undefined
+                      : draftScopeType
+                }
                 selectedIds={addonSkillIds}
                 onChange={setAddonSkillIds}
                 compact

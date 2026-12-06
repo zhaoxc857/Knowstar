@@ -545,29 +545,51 @@ fn resolve_course_id_for_flashcard(
     kp_id: Option<&str>,
 ) -> AppResult<String> {
     if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
-            [cid],
-            |r| r.get(0),
-        )?;
-        if !exists {
-            return Err(AppError::course_not_found(cid));
+        if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+            return Err(AppError::invalid_input(
+                "Cannot create flashcards in system Research Library container; select a study course",
+            ));
         }
-        return Ok(cid.to_string());
+        let implicit_flag: Option<i64> = conn
+            .query_row(
+                "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
+                [cid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match implicit_flag {
+            None => return Err(AppError::course_not_found(cid)),
+            Some(2) => {
+                return Err(AppError::invalid_input(
+                    "Cannot create flashcards in system Research Library container; select a study course",
+                ));
+            }
+            Some(_) => return Ok(cid.to_string()),
+        }
     }
 
     if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let cid: Option<String> = conn
+        let row: Option<(String, i64)> = conn
             .query_row(
-                "SELECT m.course_id
+                "SELECT m.course_id, c.is_implicit
                  FROM material m
                  JOIN course c ON c.id = m.course_id
                  WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
                 [mid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        return cid.ok_or_else(|| AppError::material_not_found(mid));
+        return match row {
+            None => Err(AppError::material_not_found(mid)),
+            Some((cid, is_implicit))
+                if is_implicit == 2 || cid == crate::research::RESEARCH_LIBRARY_COURSE_ID =>
+            {
+                Err(AppError::invalid_input(
+                    "Cannot create flashcards directly from Research Library PDF without selecting a study course",
+                ))
+            }
+            Some((cid, _)) => Ok(cid),
+        };
     }
 
     if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1067,5 +1089,65 @@ mod tests {
         assert_eq!(fc.course_id, c1.id);
         assert_eq!(fc.kp_id.as_deref(), Some("kp_c1"));
         assert_eq!(fc.kp_title.as_deref(), Some("KP C1"));
+    }
+
+    #[test]
+    fn create_flashcard_rejects_research_library_course_and_materials() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("create_fc_research.db")).unwrap();
+        crate::research::ensure_research_library_course(&conn).unwrap();
+        let study_course = course_create(&conn, "ML Study", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_paper_fc', ?1, 'pdf', 'Attention.pdf', 'attn.pdf', 'sha_fc', 'ready', ?2, ?2)",
+            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+
+        let err_direct = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: Some(crate::research::RESEARCH_LIBRARY_COURSE_ID.to_string()),
+                material_id: None,
+                plan_id: None,
+                kp_id: None,
+                front: "Q".to_string(),
+                back: "A".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_direct.code, "invalid_input");
+
+        let err_mat = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: Some("mat_paper_fc".to_string()),
+                plan_id: None,
+                kp_id: None,
+                front: "Q".to_string(),
+                back: "A".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_mat.code, "invalid_input");
+
+        let ok = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: Some(study_course.id.clone()),
+                material_id: None,
+                plan_id: None,
+                kp_id: None,
+                front: "Scaled dot-product".to_string(),
+                back: "softmax(QK^T / sqrt(d_k))V".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.course_id, study_course.id);
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::materials::ParseStatus;
@@ -288,6 +290,8 @@ pub struct PaperView {
     pub repro_checklist_json: Option<String>,
     pub source_provider: Option<String>,
     pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub project_roles: BTreeMap<String, ProjectPaperRole>,
     pub note_count: i64,
     pub created_at: i64,
     pub updated_at: i64,

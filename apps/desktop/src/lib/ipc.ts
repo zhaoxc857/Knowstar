@@ -1725,6 +1725,7 @@ export interface PaperView {
   reproChecklistJson: string | null;
   sourceProvider: string | null;
   projectIds: string[];
+  projectRoles?: Record<string, ProjectPaperRole>;
   noteCount: number;
   createdAt: number;
   updatedAt: number;

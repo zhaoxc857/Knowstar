@@ -579,12 +579,17 @@ pub async fn build_tutor_context_with_addons(
         if let Some(ref aid) = eff_artifact_id
             && let Ok(art) = tasks::artifact_get(&conn, aid)
         {
-            if rag_material_id.is_none() && rag_plan_id.is_none() && rag_course_id.is_none() {
-                rag_material_id = art.summary.material_id.clone();
-                rag_plan_id = art.summary.plan_id.clone();
-                if rag_material_id.is_none() && rag_plan_id.is_none() {
-                    rag_course_id = art.summary.course_id.clone();
-                }
+            if rag_material_id.is_none()
+                && rag_plan_id.is_none()
+                && rag_course_id.is_none()
+                && rag_material_ids.is_none()
+            {
+                let (art_course, art_mat, art_plan, art_mats) =
+                    resolve_artifact_rag_scope(&conn, &art)?;
+                rag_course_id = art_course;
+                rag_material_id = art_mat;
+                rag_plan_id = art_plan;
+                rag_material_ids = art_mats;
             }
             let excerpt = truncate_to_tokens(&art.content_md, 2_500);
             entity_sections.push(format!(
@@ -748,9 +753,176 @@ pub async fn build_tutor_context_with_addons(
     })
 }
 
+fn is_material_ready(conn: &Connection, material_id: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM material m
+            JOIN course c ON c.id = m.course_id
+            WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
+         )",
+        [material_id],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+#[allow(clippy::type_complexity)]
+fn resolve_artifact_rag_scope(
+    conn: &Connection,
+    art: &tasks::ArtifactDetail,
+) -> AppResult<(
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Vec<String>>,
+)> {
+    if let Some(ref mid) = art.summary.material_id {
+        return Ok((None, Some(mid.clone()), None, None));
+    }
+    if let Some(ref pid) = art.summary.plan_id {
+        return Ok((None, None, Some(pid.clone()), None));
+    }
+    let is_research_artifact = art.summary.stage == "research"
+        || art.summary.course_id.as_deref() == Some(crate::research::RESEARCH_LIBRARY_COURSE_ID);
+    if is_research_artifact {
+        let mut mat_ids: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let meta: serde_json::Value =
+            serde_json::from_str(&art.metadata_json).unwrap_or_else(|_| serde_json::json!({}));
+
+        let mut paper_ids: Vec<String> = Vec::new();
+        if let Some(pid) = meta
+            .get("paperId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            paper_ids.push(pid.to_string());
+        }
+        if let Some(arr) = meta.get("paperIds").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(pid) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    paper_ids.push(pid.to_string());
+                }
+            }
+        }
+        for pid in paper_ids {
+            if let Ok(paper) = crate::research::research_paper_get(conn, &pid)
+                && let Some(mid) = paper.material_id
+                && is_material_ready(conn, &mid)
+                && seen.insert(mid.clone())
+            {
+                mat_ids.push(mid);
+            }
+        }
+        if mat_ids.is_empty()
+            && let Some(rpid) = meta
+                .get("researchProjectId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let mut stmt = conn.prepare(
+                "SELECT p.material_id
+                 FROM research_project_paper rpp
+                 JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
+                 WHERE rpp.project_id = ?1 AND p.material_id IS NOT NULL
+                 ORDER BY rpp.added_at ASC",
+            )?;
+            let rows = stmt.query_map([rpid], |r| r.get::<_, String>(0))?;
+            for mid in rows.flatten() {
+                if is_material_ready(conn, &mid) && seen.insert(mid.clone()) {
+                    mat_ids.push(mid);
+                }
+            }
+        }
+        return Ok((None, None, None, Some(mat_ids)));
+    }
+    let safe_course_id = art
+        .summary
+        .course_id
+        .clone()
+        .filter(|cid| cid != crate::research::RESEARCH_LIBRARY_COURSE_ID);
+    Ok((safe_course_id, None, None, None))
+}
+
 #[cfg(test)]
 mod addon_tests {
-    use super::build_system_prompt;
+    use super::{build_system_prompt, resolve_artifact_rag_scope};
+    use crate::db::{now_millis, open_memory};
+    use crate::research::{
+        PaperCreateInput, RESEARCH_LIBRARY_COURSE_ID, ResearchProjectInput,
+        ensure_research_library_course, research_paper_create, research_project_upsert,
+    };
+    use crate::tasks;
+    use rusqlite::params;
+
+    #[test]
+    fn resolve_artifact_rag_scope_isolates_research_artifacts_from_full_library() {
+        let conn = open_memory().unwrap();
+        ensure_research_library_course(&conn).unwrap();
+        let now = now_millis();
+
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                id: None,
+                title: "NLP Project".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p_in_proj = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                project_id: Some(proj.id.clone()),
+                title: "Paper A".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p_other = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Unrelated Paper B".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_a', ?1, 'pdf', 'A.pdf', 'a.pdf', 'sha_a', 'ready', ?2, ?2),
+                    ('mat_b', ?1, 'pdf', 'B.pdf', 'b.pdf', 'sha_b', 'ready', ?2, ?2)",
+            params![RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE paper SET material_id = 'mat_a' WHERE id = ?1",
+            [&p_in_proj.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE paper SET material_id = 'mat_b' WHERE id = ?1",
+            [&p_other.id],
+        )
+        .unwrap();
+
+        // Artifact scoped to project (course_id = __research_library__, material_id = NULL)
+        let meta = serde_json::json!({ "researchProjectId": proj.id }).to_string();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, material_id, plan_id, task_id, skill_id, stage, output_type, title, content_md, out_lang, detail_tier, metadata_json, created_at, updated_at)
+             VALUES ('art_proj_1', ?1, NULL, NULL, NULL, 'ks.research.literature-review', 'research', 'document', 'Review', '# Review', 'en-US', NULL, ?2, ?3, ?3)",
+            params![RESEARCH_LIBRARY_COURSE_ID, meta, now],
+        )
+        .unwrap();
+        let art = tasks::artifact_get(&conn, "art_proj_1").unwrap();
+        let (cid, mid, pid, mids) = resolve_artifact_rag_scope(&conn, &art).unwrap();
+        assert!(cid.is_none(), "must never leak __research_library__ as course_id");
+        assert!(mid.is_none());
+        assert!(pid.is_none());
+        assert_eq!(mids, Some(vec!["mat_a".to_string()]));
+    }
 
     #[test]
     fn build_system_prompt_injects_addon_guidance_and_preserves_rules() {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -64,8 +64,24 @@ function parseProjectTab(raw: string | null): ProjectTab {
   return "papers";
 }
 
+function parseArtifactPaperId(metadataJson: string | null | undefined): string | null {
+  if (!metadataJson) return null;
+  try {
+    const parsed = JSON.parse(metadataJson) as { paperId?: unknown };
+    return typeof parsed.paperId === "string" && parsed.paperId.trim()
+      ? parsed.paperId.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function ResearchProjectPage() {
   const { projectId } = useParams<{ projectId: string }>();
+  return <ResearchProjectPageBody key={projectId ?? ""} projectId={projectId} />;
+}
+
+function ResearchProjectPageBody({ projectId }: { projectId: string | undefined }) {
   const [searchParams, setSearchParams] = useSearchParams();
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
@@ -105,6 +121,7 @@ export function ResearchProjectPage() {
 
   // Synthesis tab state
   const [synthesisPaperIds, setSynthesisPaperIds] = useState<string[]>([]);
+  const synthesisInitializedRef = useRef(false);
   const [bibStyle, setBibStyle] = useState<CitationExportFormat>("gbt7714");
   const [synthesisAddons, setSynthesisAddons] = useState<string[]>([]);
 
@@ -163,21 +180,40 @@ export function ResearchProjectPage() {
     return (allPapersQuery.data?.items ?? []).filter((p) => !inProj.has(p.id));
   }, [allPapersQuery.data, projectPapers]);
 
-  // Default paper selection for Reading / Review / Synthesis
+  // Keep Reading & Review paper selections synced with projectPapers
   useEffect(() => {
-    if (projectPapers.length === 0) return;
+    if (projectPapers.length === 0) {
+      setReadingPaperId("");
+      setReviewPaperId("");
+      return;
+    }
     if (!readingPaperId || !projectPapers.some((p) => p.id === readingPaperId)) {
       setReadingPaperId(projectPapers[0].id);
     }
     if (!reviewPaperId || !projectPapers.some((p) => p.id === reviewPaperId)) {
       setReviewPaperId(projectPapers[0].id);
     }
+  }, [projectPapers, readingPaperId, reviewPaperId]);
+
+  // Initialize Synthesis selection once per project load, then only prune removed papers
+  useEffect(() => {
+    if (projectPapers.length === 0) {
+      synthesisInitializedRef.current = false;
+      setSynthesisPaperIds((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    if (!synthesisInitializedRef.current) {
+      synthesisInitializedRef.current = true;
+      setSynthesisPaperIds(
+        projectPapers.slice(0, Math.min(12, projectPapers.length)).map((p) => p.id),
+      );
+      return;
+    }
     setSynthesisPaperIds((prev) => {
       const valid = prev.filter((id) => projectPapers.some((p) => p.id === id));
-      if (valid.length > 0) return valid;
-      return projectPapers.slice(0, Math.min(12, projectPapers.length)).map((p) => p.id);
+      return valid.length === prev.length ? prev : valid;
     });
-  }, [projectPapers, readingPaperId, reviewPaperId]);
+  }, [projectPapers]);
 
   // Default recommend enabled community.brainstorming / community.scientific-critical-thinking on Review tab
   useEffect(() => {
@@ -540,7 +576,8 @@ export function ResearchProjectPage() {
           ) : (
             <div className="space-y-2.5" data-testid="project-papers-list">
               {projectPapers.map((paper) => {
-                const role = paperRoles[paper.id] ?? "related";
+                const role =
+                  paperRoles[paper.id] ?? paper.projectRoles?.[project.id] ?? "related";
                 return (
                   <Card key={paper.id} data-testid={`project-paper-${paper.id}`}>
                     <CardContent className="flex flex-wrap items-center justify-between gap-3 pt-4 text-xs">
@@ -887,6 +924,15 @@ export function ResearchProjectPage() {
                       content={activeArtifactDetail.contentMd}
                       citations={activeArtifactDetail.citations}
                       autoResolveCitations
+                      enableSelectionMenu
+                      selectionContext={{
+                        paperId: readingPaper.id,
+                        researchProjectId: project.id,
+                        materialId:
+                          activeArtifactDetail.summary.materialId ?? readingPaper.materialId,
+                        artifactId: activeArtifactDetail.summary.id,
+                        label: activeArtifactDetail.summary.title,
+                      }}
                     />
                   </CardContent>
                 </Card>
@@ -1096,6 +1142,13 @@ export function ResearchProjectPage() {
                     content={activeArtifactDetail.contentMd}
                     citations={activeArtifactDetail.citations}
                     autoResolveCitations
+                    enableSelectionMenu
+                    selectionContext={{
+                      researchProjectId: project.id,
+                      materialId: activeArtifactDetail.summary.materialId,
+                      artifactId: activeArtifactDetail.summary.id,
+                      label: activeArtifactDetail.summary.title,
+                    }}
                   />
                 </CardContent>
               </Card>
@@ -1177,6 +1230,7 @@ export function ResearchProjectPage() {
                           scopeId: reviewPaper.id,
                           paperId: reviewPaper.id,
                           outLang: i18n.language,
+                          addonSkillIds: reviewAddons.length > 0 ? reviewAddons : null,
                         })
                       }
                     >
@@ -1274,29 +1328,23 @@ export function ResearchProjectPage() {
                             size="sm"
                             data-testid="simulate-rebuttal-btn"
                             onClick={() => {
-                              let targetPaper = reviewPaper;
-                              try {
-                                const parsed = JSON.parse(
-                                  activeArtifactDetail.metadataJson || "{}",
-                                ) as { paperId?: unknown };
-                                if (typeof parsed.paperId === "string" && parsed.paperId.trim()) {
-                                  const matched = projectPapers.find(
-                                    (p) => p.id === parsed.paperId,
-                                  );
-                                  if (matched) {
-                                    targetPaper = matched;
-                                  }
-                                }
-                              } catch {
-                                // Fall back to currently selected reviewPaper
-                              }
+                              const artifactPaperId = parseArtifactPaperId(
+                                activeArtifactDetail.metadataJson,
+                              );
+                              const matchedPaper = artifactPaperId
+                                ? projectPapers.find((p) => p.id === artifactPaperId) ?? null
+                                : reviewPaper;
                               openTutor(
                                 {
                                   scopeType: "paper",
-                                  scopeId: targetPaper.id,
-                                  materialId: targetPaper.materialId,
+                                  scopeId: artifactPaperId ?? reviewPaper.id,
+                                  materialId:
+                                    matchedPaper?.materialId ??
+                                    activeArtifactDetail.summary.materialId ??
+                                    null,
                                   artifactId: activeArtifactDetail.summary.id,
-                                  label: targetPaper.title,
+                                  label:
+                                    matchedPaper?.title ?? activeArtifactDetail.summary.title,
                                 },
                                 { draftPrompt: t("research.workspace.review.rebuttalPrompt") },
                               );
@@ -1322,6 +1370,14 @@ export function ResearchProjectPage() {
                         content={activeArtifactDetail.contentMd}
                         citations={activeArtifactDetail.citations}
                         autoResolveCitations
+                        enableSelectionMenu
+                        selectionContext={{
+                          paperId: parseArtifactPaperId(activeArtifactDetail.metadataJson),
+                          researchProjectId: project.id,
+                          materialId: activeArtifactDetail.summary.materialId,
+                          artifactId: activeArtifactDetail.summary.id,
+                          label: activeArtifactDetail.summary.title,
+                        }}
                       />
                     </CardContent>
                   </Card>

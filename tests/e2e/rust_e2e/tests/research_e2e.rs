@@ -348,6 +348,8 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         2,
     );
     assert!(course_list(&mem, false).unwrap().is_empty());
+    assert!(course_list(&mem, true).unwrap().is_empty());
+    assert!(material_list(&mem, None, false).unwrap().is_empty());
     assert!(material_list(&mem, None, true).unwrap().is_empty());
     assert_eq!(existing_course.title, "Linear Algebra");
 
@@ -398,6 +400,20 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
     assert_eq!(p1.doi.as_deref(), Some("10.5555/3295222.3295349"));
     assert_eq!(p1.arxiv_id.as_deref(), Some("1706.03762"));
     assert_eq!(p1.project_ids, vec![proj.id.clone()]);
+    assert_eq!(
+        p1.project_roles.get(&proj.id).copied(),
+        Some(ProjectPaperRole::Core)
+    );
+    research_project_add_paper(&mem, &proj.id, &p1.id, Some("baseline")).unwrap();
+    assert_eq!(
+        research_paper_get(&mem, &p1.id)
+            .unwrap()
+            .project_roles
+            .get(&proj.id)
+            .copied(),
+        Some(ProjectPaperRole::Baseline)
+    );
+    research_project_add_paper(&mem, &proj.id, &p1.id, Some("core")).unwrap();
 
     let linked = research_paper_link_material(&mem, &p1.id, &res_mat_id).unwrap();
     assert_eq!(linked.material_id.as_deref(), Some(res_mat_id.as_str()));

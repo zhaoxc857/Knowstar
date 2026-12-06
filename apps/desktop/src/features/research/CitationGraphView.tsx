@@ -700,12 +700,13 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                     </Button>
                   )}
 
-                  {selectedNode.paperId && selectedNode.status === "in_library_pdf" && (
+                  {selectedNode.paperId && selectedNode.status !== "recommended" && (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => navigate(`/research`)}
+                      data-testid="cg-open-in-library-btn"
+                      onClick={() => navigate("/research?tab=library")}
                     >
                       {t("research.graph.openInLibrary")}
                     </Button>
