@@ -111,6 +111,21 @@ pub fn normalize_arxiv_id(raw: Option<&str>) -> Option<String> {
     }
 }
 
+pub fn extract_arxiv_id_from_url(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://arxiv.org/abs/")
+        || lower.starts_with("http://arxiv.org/abs/")
+        || lower.starts_with("https://arxiv.org/pdf/")
+        || lower.starts_with("http://arxiv.org/pdf/")
+        || lower.starts_with("arxiv:")
+    {
+        normalize_arxiv_id(Some(trimmed))
+    } else {
+        None
+    }
+}
+
 fn clean_string_list(items: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -543,7 +558,7 @@ pub fn research_paper_list(
          FROM paper p
          LEFT JOIN material m ON m.id = p.material_id AND m.deleted_at IS NULL
          WHERE {where_sql}
-         ORDER BY p.updated_at DESC, p.created_at DESC, p.id DESC
+         ORDER BY p.created_at DESC, p.id DESC
          LIMIT ? OFFSET ?"
     );
     bind.push(SqlValue::Integer(limit));
@@ -1144,6 +1159,138 @@ pub fn research_s2_key_set(
             secrets.delete(S2_API_KEY_SECRET_NAME)?;
             Ok(S2ApiKeyStatus { has_key: false })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_memory;
+
+    #[test]
+    fn extract_arxiv_id_from_url_ignores_non_arxiv_and_listing_urls() {
+        assert_eq!(
+            extract_arxiv_id_from_url(Some("https://arxiv.org/abs/1706.03762v7")).as_deref(),
+            Some("1706.03762")
+        );
+        assert_eq!(
+            extract_arxiv_id_from_url(Some("http://arxiv.org/pdf/2104.09864.pdf")).as_deref(),
+            Some("2104.09864")
+        );
+        assert_eq!(
+            extract_arxiv_id_from_url(Some("arXiv:2305.10601V2")).as_deref(),
+            Some("2305.10601")
+        );
+        assert_eq!(
+            extract_arxiv_id_from_url(Some("https://ieeexplore.ieee.org/document/9999999")),
+            None
+        );
+        assert_eq!(
+            extract_arxiv_id_from_url(Some("https://arxiv.org/list/cs.CL/recent")),
+            None
+        );
+        assert_eq!(
+            extract_arxiv_id_from_url(Some("https://arxiv.org/abs/")),
+            None
+        );
+    }
+
+    #[test]
+    fn research_paper_list_pagination_is_stable_across_in_place_updates() {
+        let conn = open_memory().unwrap();
+        let mut created_ids = Vec::new();
+        for idx in 1..=25 {
+            let p = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: format!("Paged Stability Paper {idx:02}"),
+                    year: Some(2024),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Space out created_at monotonically so page order is strictly deterministic.
+            conn.execute(
+                "UPDATE paper SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![1_700_000_000_000_i64 + idx * 1000, p.id],
+            )
+            .unwrap();
+            created_ids.push(p.id);
+        }
+
+        let page1_before = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                limit: Some(20),
+                offset: Some(0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let page2_before = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                limit: Some(20),
+                offset: Some(20),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(page1_before.total, 25);
+        assert_eq!(page1_before.items.len(), 20);
+        assert_eq!(page2_before.items.len(), 5);
+        let page1_ids_before: Vec<String> =
+            page1_before.items.iter().map(|p| p.id.clone()).collect();
+        let page2_ids_before: Vec<String> =
+            page2_before.items.iter().map(|p| p.id.clone()).collect();
+
+        // Mutate a paper on Page 2 (changes updated_at to current wall-clock time).
+        let target_id = page2_ids_before[2].clone();
+        let updated = research_paper_update(
+            &conn,
+            PaperUpdateInput {
+                id: target_id.clone(),
+                read_status: Some(PaperReadStatus::Reading),
+                rating: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.read_status, PaperReadStatus::Reading);
+        assert_eq!(updated.rating, 5);
+
+        let page1_after = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                limit: Some(20),
+                offset: Some(0),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let page2_after = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                limit: Some(20),
+                offset: Some(20),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let page1_ids_after: Vec<String> = page1_after.items.iter().map(|p| p.id.clone()).collect();
+        let page2_ids_after: Vec<String> = page2_after.items.iter().map(|p| p.id.clone()).collect();
+
+        assert_eq!(
+            page1_ids_after, page1_ids_before,
+            "mutating a Page 2 paper must not shift Page 1 items"
+        );
+        assert_eq!(
+            page2_ids_after, page2_ids_before,
+            "mutating a Page 2 paper must keep it in place on Page 2"
+        );
+        assert_eq!(page2_after.items[2].id, target_id);
+        assert_eq!(page2_after.items[2].rating, 5);
+        assert_eq!(page2_after.items[2].read_status, PaperReadStatus::Reading);
     }
 }
 

@@ -1367,12 +1367,19 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
       fireEvent.click(screen.getByTestId("library-page-prev"));
       expect(await screen.findByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3");
 
-      // Changing search filter while on Page 2 resets offset to 0
+      // Changing search filter while on Page 2 resets offset to 0 without firing an intermediate offset=20 query
+      mockInvoke.mockClear();
       fireEvent.change(screen.getByTestId("library-search-input"), {
         target: { value: "Paged Paper 01" },
       });
       expect(await screen.findByTestId("library-paper-p-1")).toBeInTheDocument();
       expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "research_paper_list",
+        expect.objectContaining({
+          filter: expect.objectContaining({ search: "Paged Paper 01", offset: 20 }),
+        }),
+      );
 
       // Clear search, navigate to Page 2, then toggle hasPdf (21 matching papers -> 2 pages, reset to Page 1)
       fireEvent.change(screen.getByTestId("library-search-input"), { target: { value: "" } });
@@ -1446,6 +1453,84 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
         expect(screen.getByTestId("library-paper-p-1")).toBeInTheDocument(),
       );
       expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
+
+  it("T2-RH-05-FE-2: Library pagination persists page in URL across Reader back-nav, clamps deep-linked pages, preserves cross-page selection, resets on import, and hides empty state on error", async () => {
+    resetMockState({
+      settings: { uiLang: "en-US", outputLang: null, theme: "light", roles: {} },
+    });
+    const mat = seedReaderPaperMaterial();
+    const manyPapers: PaperView[] = Array.from({ length: 45 }, (_, idx) => {
+      const num = idx + 1;
+      return makePaper({
+        id: `p-${num}`,
+        title: `Persisted Paper ${String(num).padStart(2, "0")}`,
+        materialId: num === 21 ? mat.id : null,
+        materialParseStatus: num === 21 ? "ready" : null,
+      });
+    });
+    const { restore } = installResearchMock({ papers: manyPapers });
+    await initI18n("en-US");
+
+    try {
+      // 1. Direct navigation to out-of-range page=99 clamps to Page 3 / 3
+      await renderApp("/research?tab=library&page=99");
+      expect(await screen.findByTestId("library-paper-p-41")).toBeInTheDocument();
+      expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 3 / 3");
+      expect(screen.queryByText("No papers in library yet")).not.toBeInTheDocument();
+
+      // 2. Cross-page selection: select p-41 on Page 3, move to Page 2, toggle select-all & deselect Page 2
+      fireEvent.click(screen.getByTestId("library-select-p-41"));
+      expect(screen.getByTestId("library-export-citations-btn")).toHaveTextContent("(1)");
+
+      fireEvent.click(screen.getByTestId("library-page-prev"));
+      expect(await screen.findByTestId("library-paper-p-21")).toBeInTheDocument();
+      expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3");
+
+      fireEvent.click(screen.getByTestId("library-select-all-btn"));
+      expect(screen.getByTestId("library-export-citations-btn")).toHaveTextContent("(21)");
+      fireEvent.click(screen.getByTestId("library-select-all-btn"));
+      expect(screen.getByTestId("library-export-citations-btn")).toHaveTextContent("(1)");
+
+      // 3. Navigate from Page 2 into Reader and navigate Back -> preserves Page 2 via URL ?page=2
+      fireEvent.click(screen.getByTestId("library-open-reader-p-21"));
+      expect(await screen.findByText(/We compute the matrix of outputs/)).toBeInTheDocument();
+      await act(async () => {
+        await router.navigate(-1);
+      });
+      expect(await screen.findByTestId("library-paper-p-21")).toBeInTheDocument();
+      expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3");
+
+      // 4. Importing a paper while on Page 2 resets back to Page 1 so the imported paper is visible
+      fireEvent.click(screen.getByTestId("research-import-btn"));
+      const modal = await screen.findByTestId("paper-import-modal");
+      fireEvent.click(within(modal).getByTestId("paper-import-tab-bib"));
+      fireEvent.change(within(modal).getByTestId("paper-import-bib-textarea"), {
+        target: { value: "@article{k2026, title={Bib Imported Paper}, year={2026}}" },
+      });
+      fireEvent.click(within(modal).getByTestId("paper-import-bib-submit"));
+      expect(await within(modal).findByTestId("paper-import-batch-success")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("paper-import-modal-backdrop"));
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 3"),
+      );
+      expect(screen.getByText("Bib Imported Paper")).toBeInTheDocument();
+
+      // 5. Query failure shows error alert without misleading empty-library EmptyState
+      cleanup();
+      const baseImpl = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === "research_paper_list") {
+          throw { code: "db", message: "sqlite busy" };
+        }
+        return baseImpl(cmd, args);
+      });
+      await renderApp("/research?tab=library");
+      expect(await screen.findByRole("alert")).toHaveTextContent("sqlite busy");
+      expect(screen.queryByText("No papers in library yet")).not.toBeInTheDocument();
     } finally {
       restore();
     }

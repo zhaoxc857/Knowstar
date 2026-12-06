@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -80,6 +80,13 @@ function parseTabParam(raw: string | null): ResearchTab {
   return "search";
 }
 
+function parsePageParam(raw: string | null): number {
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed <= 1) return 0;
+  return parsed - 1;
+}
+
 export function ResearchPage() {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -98,6 +105,50 @@ export function ResearchPage() {
       { replace: true },
     );
   };
+
+  const urlLibPage = parsePageParam(searchParams.get("page"));
+  const [libPage, setLibPageState] = useState<number>(() => urlLibPage);
+  const lastUrlPageRef = useRef<number>(urlLibPage);
+  const inFlightUrlPagesRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    if (lastUrlPageRef.current === urlLibPage) return;
+    lastUrlPageRef.current = urlLibPage;
+    const matchIdx = inFlightUrlPagesRef.current.indexOf(urlLibPage);
+    if (matchIdx >= 0) {
+      inFlightUrlPagesRef.current.splice(0, matchIdx + 1);
+      return;
+    }
+    setLibPageState(urlLibPage);
+  }, [urlLibPage]);
+
+  const setLibPage = useCallback((updater: number | ((prev: number) => number)) => {
+    setLibPageState((current) => {
+      const rawNext = typeof updater === "function" ? updater(current) : updater;
+      return Number.isFinite(rawNext) ? Math.max(0, Math.floor(rawNext)) : 0;
+    });
+  }, []);
+
+  useEffect(() => {
+    const expectedParam = libPage > 0 ? String(libPage + 1) : null;
+    if (searchParams.get("page") === expectedParam) return;
+    if (parsePageParam(searchParams.get("page")) !== libPage) {
+      inFlightUrlPagesRef.current.push(libPage);
+    }
+    setSearchParams(
+      (prev) => {
+        if (prev.get("page") === expectedParam) return prev;
+        const next = new URLSearchParams(prev);
+        if (expectedParam) {
+          next.set("page", expectedParam);
+        } else {
+          next.delete("page");
+        }
+        return next;
+      },
+      { replace: true },
+    );
+  }, [libPage, searchParams, setSearchParams]);
 
   // Search tab state
   const [searchQuery, setSearchQuery] = useState("");
@@ -124,7 +175,6 @@ export function ResearchPage() {
   const [libReadStatus, setLibReadStatus] = useState<string>("");
   const [libTag, setLibTag] = useState("");
   const [libHasPdf, setLibHasPdf] = useState(false);
-  const [libPage, setLibPage] = useState(0);
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [deletePaperTarget, setDeletePaperTarget] = useState<PaperView | null>(null);
@@ -196,7 +246,7 @@ export function ResearchPage() {
     if (libPage > maxPage) {
       setLibPage(maxPage);
     }
-  }, [papersQuery.data, libPage]);
+  }, [papersQuery.data, libPage, setLibPage]);
 
   const hasSearchLibraryMatches = Boolean(
     activeTab === "search" && searchResponse?.results.some((r) => Boolean(r.inLibraryPaperId)),
@@ -1141,7 +1191,7 @@ export function ResearchPage() {
             <div className="py-10 text-center text-sm text-muted-foreground">
               {t("common.loading")}
             </div>
-          ) : libraryPapers.length === 0 ? (
+          ) : papersQuery.isError ? null : libraryPapers.length === 0 ? (
             <EmptyState
               icon={BookOpen}
               title={t("research.library.empty")}
@@ -1495,6 +1545,7 @@ export function ResearchPage() {
       <PaperImportModal
         isOpen={importModalOpen}
         onClose={() => setImportModalOpen(false)}
+        onImported={() => setLibPage(0)}
       />
 
       {/* Citation Export Modal */}

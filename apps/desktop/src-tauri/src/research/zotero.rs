@@ -8,7 +8,7 @@ use crate::error::{AppError, AppResult};
 use crate::research::bibtex::parse_bibliography;
 use crate::research::download::{ingest_local_pdf_into_library, verify_pdf_magic_bytes};
 use crate::research::library::{
-    create_or_dedup_paper, normalize_arxiv_id, normalize_doi, research_project_get,
+    create_or_dedup_paper, extract_arxiv_id_from_url, normalize_doi, research_project_get,
 };
 use crate::research::types::{
     BatchPaperImportResult, BibImportInput, PaperCreateInput, PaperView, ZoteroScanInput,
@@ -264,6 +264,7 @@ struct ZoteroExtractedItem {
 fn read_zotero_snapshot(
     zotero_dir: &Path,
     collection_name: Option<&str>,
+    resolve_attachments: bool,
 ) -> AppResult<Vec<ZoteroExtractedItem>> {
     let src_sqlite = zotero_dir.join("zotero.sqlite");
     if !src_sqlite.is_file() {
@@ -359,7 +360,7 @@ fn read_zotero_snapshot(
          WHERE ic.itemID = ?1
          ORDER BY ic.orderIndex ASC",
     )?;
-    let has_attachments = table_exists(&zconn, "itemAttachments");
+    let has_attachments = resolve_attachments && table_exists(&zconn, "itemAttachments");
     let mut att_stmt = if has_attachments {
         let att_sql = if has_deleted_items {
             "SELECT ai.key, ia.path, ia.contentType
@@ -531,15 +532,15 @@ pub async fn research_zotero_scan_import(
         let _ = research_project_get(&conn, pid)?;
     }
 
+    let import_pdfs = input.import_pdfs.unwrap_or(false);
     let z_dir_clone = zotero_dir.clone();
     let col_clone = input.collection_name.clone();
     let extracted = tokio::task::spawn_blocking(move || {
-        read_zotero_snapshot(&z_dir_clone, col_clone.as_deref())
+        read_zotero_snapshot(&z_dir_clone, col_clone.as_deref(), import_pdfs)
     })
     .await
     .map_err(|e| AppError::zotero_import_failed(format!("Snapshot read task failed: {e}")))??;
 
-    let import_pdfs = input.import_pdfs.unwrap_or(false);
     let mut imported_count = 0usize;
     let mut deduplicated_count = 0usize;
     let mut pdf_imported_count = 0usize;
@@ -549,7 +550,7 @@ pub async fn research_zotero_scan_import(
 
     for item in extracted {
         warnings.extend(item.warnings);
-        let arxiv_id = normalize_arxiv_id(item.url.as_deref());
+        let arxiv_id = extract_arxiv_id_from_url(item.url.as_deref());
         let create_res = {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             create_or_dedup_paper(
@@ -861,7 +862,7 @@ mod tests {
             .unwrap();
         }
 
-        let extracted = read_zotero_snapshot(zdir.path(), None).unwrap();
+        let extracted = read_zotero_snapshot(zdir.path(), None, true).unwrap();
         assert_eq!(extracted.len(), 2);
 
         let mixed = extracted
@@ -972,7 +973,7 @@ mod tests {
             .unwrap();
         }
 
-        let extracted = read_zotero_snapshot(zdir.path(), None).unwrap();
+        let extracted = read_zotero_snapshot(zdir.path(), None, true).unwrap();
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].pdf_paths.len(), 1);
         assert!(extracted[0].pdf_paths[0].ends_with("minimal.pdf"));
@@ -1025,6 +1026,282 @@ mod tests {
         assert!(
             !res.papers[0].is_open_access,
             "BibTeX local attached PDF must not mark paywalled paper as open access"
+        );
+    }
+
+    #[tokio::test]
+    async fn zotero_scan_preserves_existing_oa_on_dedup_and_guards_non_arxiv_urls() {
+        use crate::research::library::research_paper_create;
+
+        let zdir = tempdir().unwrap();
+        let oa_dedup_pdf = zdir.path().join("storage").join("ATT_OA").join("oa_local.pdf");
+        std::fs::create_dir_all(oa_dedup_pdf.parent().unwrap()).unwrap();
+        let oa_bytes = b"%PDF-1.4\n%OA dedup local PDF\n%%EOF\n";
+        std::fs::write(&oa_dedup_pdf, oa_bytes).unwrap();
+
+        let db_path = zdir.path().join("zotero.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT);
+                 CREATE TABLE itemCreators (itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, contentType TEXT, path TEXT);
+
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+                 INSERT INTO items VALUES
+                    (10, 1, 'P_OA'),
+                    (11, 2, 'ATT_OA'),
+                    (20, 1, 'P_CONF_1'),
+                    (30, 1, 'P_CONF_2'),
+                    (40, 1, 'P_ARXIV');
+                 INSERT INTO fields VALUES (1, 'title'), (2, 'DOI'), (3, 'url');
+                 INSERT INTO itemDataValues VALUES
+                    (1, 'Existing Open Access Paper'),
+                    (2, '10.1000/existing-oa'),
+                    (3, 'Paywalled Paper One'),
+                    (4, 'Paywalled Paper Two'),
+                    (5, 'https://proceedings.neurips.cc/paper/2024'),
+                    (6, 'ArXiv Preprint Paper'),
+                    (7, 'https://arxiv.org/abs/1706.03762v7');
+                 INSERT INTO itemData VALUES
+                    (10, 1, 1), (10, 2, 2),
+                    (20, 1, 3), (20, 3, 5),
+                    (30, 1, 4), (30, 3, 5),
+                    (40, 1, 6), (40, 3, 7);
+                 INSERT INTO itemAttachments VALUES
+                    (11, 10, 'application/pdf', 'storage:oa_local.pdf');",
+            )
+            .unwrap();
+        }
+
+        let data_dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        seed_zotero_pdf_cache(&conn, oa_bytes, "Existing OA Paper");
+        let existing = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Existing Open Access Paper".to_string(),
+                doi: Some("10.1000/existing-oa".to_string()),
+                pdf_url: Some("https://example.org/oa.pdf".to_string()),
+                is_open_access: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(existing.is_open_access);
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(
+                None,
+                Some(data_dir.path().to_path_buf()),
+            )),
+            data_dir: data_dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let res = research_zotero_scan_import(
+            &state,
+            ZoteroScanInput {
+                zotero_dir: zdir.path().to_string_lossy().to_string(),
+                project_id: None,
+                import_pdfs: Some(true),
+                collection_name: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.deduplicated_count, 1);
+        assert_eq!(
+            res.imported_count, 3,
+            "two distinct papers sharing a non-arXiv URL must not falsely collide"
+        );
+        assert_eq!(res.pdf_imported_count, 1);
+
+        let dedup_paper = res.papers.iter().find(|p| p.id == existing.id).unwrap();
+        assert!(dedup_paper.material_id.is_some());
+        assert!(
+            dedup_paper.is_open_access,
+            "dedup Zotero local PDF scan must preserve existing is_open_access = true"
+        );
+
+        let conf1 = res
+            .papers
+            .iter()
+            .find(|p| p.title == "Paywalled Paper One")
+            .unwrap();
+        let conf2 = res
+            .papers
+            .iter()
+            .find(|p| p.title == "Paywalled Paper Two")
+            .unwrap();
+        assert_ne!(conf1.id, conf2.id);
+        assert!(
+            conf1.arxiv_id.is_none() && conf2.arxiv_id.is_none(),
+            "non-arXiv URL must not be stored as arxiv_id"
+        );
+
+        let arxiv_paper = res
+            .papers
+            .iter()
+            .find(|p| p.title == "ArXiv Preprint Paper")
+            .unwrap();
+        assert_eq!(arxiv_paper.arxiv_id.as_deref(), Some("1706.03762"));
+    }
+
+    #[tokio::test]
+    async fn zotero_scan_skips_attachment_warnings_when_import_pdfs_false_and_falls_through_on_ingest_error()
+    {
+        use crate::db::now_millis;
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let zdir = tempdir().unwrap();
+        let bad_first = zdir.path().join("storage").join("ATT_BAD").join("first.pdf");
+        let good_second = zdir.path().join("storage").join("ATT_GOOD").join("second.pdf");
+        std::fs::create_dir_all(bad_first.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(good_second.parent().unwrap()).unwrap();
+        let bad_bytes = b"%PDF-1.4\n%Corrupt cache first PDF\n%%EOF\n";
+        let good_bytes = b"%PDF-1.4\n%Valid second PDF\n%%EOF\n";
+        std::fs::write(&bad_first, bad_bytes).unwrap();
+        std::fs::write(&good_second, good_bytes).unwrap();
+
+        let db_path = zdir.path().join("zotero.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT);
+                 CREATE TABLE itemCreators (itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, contentType TEXT, path TEXT);
+
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+                 INSERT INTO items VALUES
+                    (10, 1, 'P_MULTI'),
+                    (11, 2, 'ATT_BAD'),
+                    (12, 2, 'ATT_GOOD'),
+                    (20, 1, 'P_MISSING'),
+                    (21, 2, 'ATT_MISSING');
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES
+                    (1, 'Multi Attachment Fallthrough Paper'),
+                    (2, 'Metadata Only Paper');
+                 INSERT INTO itemData VALUES (10, 1, 1), (20, 1, 2);
+                 INSERT INTO itemAttachments VALUES
+                    (11, 10, 'application/pdf', 'storage:first.pdf'),
+                    (12, 10, 'application/pdf', 'storage:second.pdf'),
+                    (21, 20, 'application/pdf', 'storage:does_not_exist.pdf');",
+            )
+            .unwrap();
+        }
+
+        let data_dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        seed_zotero_pdf_cache(&conn, good_bytes, "Valid Second PDF");
+        // Seed malformed sections_json for first.pdf so import_material fails deterministically
+        // without spawning the sidecar, exercising fallthrough to second.pdf.
+        let mut hasher = Sha256::new();
+        hasher.update(bad_bytes);
+        let mut bad_sha = String::with_capacity(64);
+        for b in hasher.finalize() {
+            let _ = write!(&mut bad_sha, "{b:02x}");
+        }
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material_cache (
+                sha256, kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
+                text_content, sections_json, chunks_json, embeddings_blob, slides_json, created_at, updated_at
+             ) VALUES (?1, 'pdf', 1, 'en', 0, NULL, '[]', '', 'INVALID_JSON', '[]', X'', '[]', ?2, ?2)",
+            rusqlite::params![bad_sha, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(
+                None,
+                Some(data_dir.path().to_path_buf()),
+            )),
+            data_dir: data_dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        // 1. Metadata-only scan (import_pdfs = false) must not emit missing-attachment warnings
+        let meta_only = research_zotero_scan_import(
+            &state,
+            ZoteroScanInput {
+                zotero_dir: zdir.path().to_string_lossy().to_string(),
+                project_id: None,
+                import_pdfs: Some(false),
+                collection_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta_only.imported_count, 2);
+        assert_eq!(meta_only.pdf_imported_count, 0);
+        assert!(
+            meta_only.warnings.is_empty(),
+            "import_pdfs=false must not emit attachment warnings: {:?}",
+            meta_only.warnings
+        );
+
+        // 2. Full PDF scan falls through from failing first attachment to valid second attachment
+        let with_pdfs = research_zotero_scan_import(
+            &state,
+            ZoteroScanInput {
+                zotero_dir: zdir.path().to_string_lossy().to_string(),
+                project_id: None,
+                import_pdfs: Some(true),
+                collection_name: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_pdfs.pdf_imported_count, 1);
+        let multi = with_pdfs
+            .papers
+            .iter()
+            .find(|p| p.title == "Multi Attachment Fallthrough Paper")
+            .unwrap();
+        assert!(
+            multi.material_id.is_some(),
+            "second live PDF attachment should be ingested after first fails"
+        );
+        assert!(!multi.is_open_access);
+        assert!(
+            with_pdfs
+                .warnings
+                .iter()
+                .any(|w| w.contains("Zotero PDF import failed for 'Multi Attachment Fallthrough Paper'"))
         );
     }
 }

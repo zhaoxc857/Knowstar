@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
-use crate::research::library::{normalize_arxiv_id, normalize_doi, research_paper_get};
+use crate::research::library::{
+    extract_arxiv_id_from_url, normalize_arxiv_id, normalize_doi, research_paper_get,
+};
 use crate::research::types::{
     CitationExportFormat, CitationExportInput, CitationExportResult, PaperCreateInput, PaperView,
 };
@@ -524,11 +526,9 @@ pub fn parse_bibtex(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
             fields
                 .get("eprint")
                 .or_else(|| fields.get("arxivid"))
-                .or_else(|| {
-                    fields.get("url").filter(|u| u.to_ascii_lowercase().contains("arxiv.org"))
-                })
                 .map(String::as_str),
-        );
+        )
+        .or_else(|| extract_arxiv_id_from_url(fields.get("url").map(String::as_str)));
         let url = fields
             .get("url")
             .map(|s| s.trim().to_string())
@@ -655,8 +655,8 @@ pub fn parse_ris(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
                     if entry.url.is_none() && !val.is_empty() {
                         entry.url = Some(val.to_string());
                     }
-                    if entry.arxiv_id.is_none() && val.to_ascii_lowercase().contains("arxiv.org") {
-                        entry.arxiv_id = normalize_arxiv_id(Some(val));
+                    if entry.arxiv_id.is_none() {
+                        entry.arxiv_id = extract_arxiv_id_from_url(Some(val));
                     }
                 }
                 "AB" => {

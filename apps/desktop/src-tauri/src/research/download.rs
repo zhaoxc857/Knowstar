@@ -3,6 +3,7 @@ use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -14,9 +15,10 @@ use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::materials::{self, ImportEvent};
 use crate::research::library::{
-    RESEARCH_LIBRARY_COURSE_ID, ensure_research_library_course, research_paper_get,
+    RESEARCH_LIBRARY_COURSE_ID, create_or_dedup_paper, ensure_research_library_course,
+    research_paper_delete, research_paper_get, research_project_add_paper,
 };
-use crate::research::types::{PaperIngestEvent, PaperView};
+use crate::research::types::{PaperCreateInput, PaperIngestEvent, PaperView};
 use crate::state::AppState;
 
 pub const MAX_PDF_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
@@ -456,7 +458,7 @@ async fn ingest_pdf_into_library_inner<F>(
 where
     F: Fn(PaperIngestEvent) + Send + Sync + 'static,
 {
-    if !pdf_path.exists() {
+    if !pdf_path.is_file() {
         return Err(AppError::file_not_found(&pdf_path.to_string_lossy()));
     }
     verify_pdf_magic_bytes(pdf_path)?;
@@ -529,6 +531,113 @@ where
     ingest_pdf_into_library_inner(state, pdf_path, paper_id, enable_vision, None, on_event).await
 }
 
+pub async fn research_paper_import_local_pdf<F>(
+    state: &Arc<AppState>,
+    path: &str,
+    project_id: Option<String>,
+    paper_id: Option<String>,
+    enable_vision: Option<bool>,
+    on_event: F,
+) -> AppResult<PaperView>
+where
+    F: Fn(PaperIngestEvent) + Send + Sync + 'static,
+{
+    let emit = Arc::new(on_event);
+    let error_emitted = Arc::new(AtomicBool::new(false));
+    let mut created_new_paper_id: Option<String> = None;
+
+    let res: AppResult<PaperView> = async {
+        let pdf_path = PathBuf::from(path.trim());
+        if !pdf_path.is_file() {
+            return Err(AppError::file_not_found(path));
+        }
+        verify_pdf_magic_bytes(&pdf_path)?;
+
+        let normalized_project_id = project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let existing_paper_id = paper_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let target_paper_id = if let Some(pid) = existing_paper_id.as_deref() {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let p = research_paper_get(&conn, pid)?;
+            p.id
+        } else {
+            let fallback_title = pdf_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled Paper")
+                .to_string();
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let (created, dedup) = create_or_dedup_paper(
+                &conn,
+                PaperCreateInput {
+                    project_id: normalized_project_id.clone(),
+                    title: fallback_title,
+                    is_open_access: Some(false),
+                    source_provider: Some("local".to_string()),
+                    ..Default::default()
+                },
+            )?;
+            if !dedup {
+                created_new_paper_id = Some(created.id.clone());
+            }
+            created.id
+        };
+
+        let emit_imp = Arc::clone(&emit);
+        let error_emitted_imp = Arc::clone(&error_emitted);
+        let mut updated = ingest_local_pdf_into_library(
+            state,
+            &pdf_path,
+            &target_paper_id,
+            enable_vision,
+            move |ev| {
+                if matches!(ev, PaperIngestEvent::Error { .. }) {
+                    error_emitted_imp.store(true, Ordering::SeqCst);
+                }
+                emit_imp(ev);
+            },
+        )
+        .await?;
+
+        if existing_paper_id.is_some()
+            && let Some(ref proj_id) = normalized_project_id
+        {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            research_project_add_paper(&conn, proj_id, &updated.id, None)?;
+            updated = research_paper_get(&conn, &updated.id)?;
+        }
+
+        Ok(updated)
+    }
+    .await;
+
+    if let Err(ref err) = res {
+        if let Some(ref new_id) = created_new_paper_id
+            && let Ok(mut conn) = state.db.lock()
+        {
+            let _ = research_paper_delete(&mut conn, new_id);
+        }
+        if !error_emitted.swap(true, Ordering::SeqCst) {
+            emit(PaperIngestEvent::Error {
+                code: err.code.to_string(),
+                message: err.message.clone(),
+            });
+        }
+    }
+    res
+}
+
 async fn research_paper_ingest_pdf_with_policy<F>(
     state: &Arc<AppState>,
     paper_id: &str,
@@ -541,6 +650,7 @@ where
     F: Fn(PaperIngestEvent) + Send + Sync + 'static,
 {
     let emit = Arc::new(on_event);
+    let error_emitted = Arc::new(AtomicBool::new(false));
     let res: AppResult<PaperView> = async {
         let paper = {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -551,9 +661,15 @@ where
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let stored_pdf_url = paper
+            .pdf_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let target_url = trimmed_override
             .clone()
-            .or(paper.pdf_url.clone())
+            .or(stored_pdf_url)
             .ok_or_else(|| AppError::invalid_input("Paper has no pdfUrl to download"))?;
 
         let dest_dir = state.data_dir.join("research_pdfs");
@@ -572,6 +688,7 @@ where
         .await?;
 
         let emit_imp = Arc::clone(&emit);
+        let error_emitted_imp = Arc::clone(&error_emitted);
         ingest_pdf_into_library_inner(
             state,
             &pdf_path,
@@ -579,6 +696,9 @@ where
             enable_vision,
             Some(trimmed_override.as_deref()),
             move |ev| {
+                if matches!(ev, PaperIngestEvent::Error { .. }) {
+                    error_emitted_imp.store(true, Ordering::SeqCst);
+                }
                 emit_imp(ev);
             },
         )
@@ -586,7 +706,9 @@ where
     }
     .await;
 
-    if let Err(ref err) = res {
+    if let Err(ref err) = res
+        && !error_emitted.swap(true, Ordering::SeqCst)
+    {
         emit(PaperIngestEvent::Error {
             code: err.code.to_string(),
             message: err.message.clone(),
@@ -983,6 +1105,161 @@ mod tests {
         assert_eq!(
             ingested_override.pdf_url.as_deref(),
             Some(override_url.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn import_local_pdf_standalone_and_existing_preserve_oa_and_project_links() {
+        use crate::research::library::{research_paper_create, research_project_upsert};
+        use crate::research::types::ResearchProjectInput;
+        use std::sync::Mutex;
+
+        let (dir, state) = setup_download_test_state();
+        let standalone_bytes = b"%PDF-1.4\n%Standalone local PDF\n%%EOF\n";
+        let attach_paywalled_bytes = b"%PDF-1.4\n%Attach paywalled PDF\n%%EOF\n";
+        let attach_oa_bytes = b"%PDF-1.4\n%Attach OA PDF\n%%EOF\n";
+        let standalone_pdf = dir.path().join("My Paywalled Manuscript.pdf");
+        let attach_paywalled_pdf = dir.path().join("paywalled_attach.pdf");
+        let attach_oa_pdf = dir.path().join("oa_attach.pdf");
+        std::fs::write(&standalone_pdf, standalone_bytes).unwrap();
+        std::fs::write(&attach_paywalled_pdf, attach_paywalled_bytes).unwrap();
+        std::fs::write(&attach_oa_pdf, attach_oa_bytes).unwrap();
+
+        let (proj, paywalled_paper, oa_paper) = {
+            let conn = state.db.lock().unwrap();
+            seed_pdf_cache(&conn, standalone_bytes, "Standalone Local");
+            seed_pdf_cache(&conn, attach_paywalled_bytes, "Attach Paywalled");
+            seed_pdf_cache(&conn, attach_oa_bytes, "Attach OA");
+            let proj = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Local PDF Project".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let p1 = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: "Existing Paywalled Paper".to_string(),
+                    is_open_access: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let p2 = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: "Existing OA Paper".to_string(),
+                    is_open_access: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (proj, p1, p2)
+        };
+
+        // 1. Standalone import (paper_id = None): creates non-OA paper linked to project
+        let events = Arc::new(Mutex::new(Vec::<PaperIngestEvent>::new()));
+        let sink = Arc::clone(&events);
+        let standalone = research_paper_import_local_pdf(
+            &state,
+            &standalone_pdf.to_string_lossy(),
+            Some(proj.id.clone()),
+            None,
+            Some(false),
+            move |ev| sink.lock().unwrap().push(ev),
+        )
+        .await
+        .unwrap();
+        assert_eq!(standalone.title, "My Paywalled Manuscript");
+        assert_eq!(standalone.source_provider.as_deref(), Some("local"));
+        assert!(standalone.material_id.is_some());
+        assert!(
+            !standalone.is_open_access,
+            "standalone local PDF import must not set is_open_access = true"
+        );
+        assert_eq!(standalone.project_ids, vec![proj.id.clone()]);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|ev| matches!(ev, PaperIngestEvent::Ready { .. }))
+        );
+
+        // 2. Attach to existing paywalled paper + add to project: preserves is_open_access = false
+        let updated_paywalled = research_paper_import_local_pdf(
+            &state,
+            &attach_paywalled_pdf.to_string_lossy(),
+            Some(proj.id.clone()),
+            Some(paywalled_paper.id.clone()),
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_paywalled.id, paywalled_paper.id);
+        assert!(updated_paywalled.material_id.is_some());
+        assert!(!updated_paywalled.is_open_access);
+        assert_eq!(updated_paywalled.project_ids, vec![proj.id.clone()]);
+
+        // 3. Attach to existing OA paper: preserves is_open_access = true
+        let updated_oa = research_paper_import_local_pdf(
+            &state,
+            &attach_oa_pdf.to_string_lossy(),
+            None,
+            Some(oa_paper.id.clone()),
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_oa.id, oa_paper.id);
+        assert!(updated_oa.material_id.is_some());
+        assert!(updated_oa.is_open_access);
+    }
+
+    #[tokio::test]
+    async fn import_local_pdf_rolls_back_new_paper_and_emits_single_error_on_failure() {
+        use crate::research::library::research_paper_list;
+        use std::sync::Mutex;
+
+        let (dir, state) = setup_download_test_state();
+        // Starts with %PDF- (passes magic check) but has unsupported extension so import_material fails.
+        let bad_ext = dir.path().join("ghost_candidate.bin");
+        std::fs::write(&bad_ext, b"%PDF-1.4\n%Bad ext\n%%EOF\n").unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<PaperIngestEvent>::new()));
+        let sink = Arc::clone(&events);
+        let err = research_paper_import_local_pdf(
+            &state,
+            &bad_ext.to_string_lossy(),
+            None,
+            None,
+            Some(false),
+            move |ev| sink.lock().unwrap().push(ev),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "unsupported_format");
+
+        let error_events = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| matches!(ev, PaperIngestEvent::Error { .. }))
+            .count();
+        assert_eq!(
+            error_events, 1,
+            "failed local PDF import must emit exactly one Error event"
+        );
+
+        let conn = state.db.lock().unwrap();
+        let listed = research_paper_list(&conn, None).unwrap();
+        assert_eq!(
+            listed.total, 0,
+            "newly created paper must be rolled back when local PDF ingestion fails"
         );
     }
 }

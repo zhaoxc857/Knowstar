@@ -1403,48 +1403,11 @@ pub async fn research_paper_import_local_pdf(
     enable_vision: Option<bool>,
     on_event: Channel<PaperIngestEvent>,
 ) -> AppResult<PaperView> {
-    let pdf_path = std::path::PathBuf::from(path.trim());
-    if !pdf_path.is_file() {
-        return Err(AppError::file_not_found(&path));
-    }
-    research::verify_pdf_magic_bytes(&pdf_path)?;
-
-    let target_paper_id = if let Some(pid) = paper_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        let p = research::research_paper_get(&conn, pid)?;
-        if let Some(ref proj_id) = project_id
-            && !proj_id.trim().is_empty()
-        {
-            research::research_project_add_paper(&conn, proj_id.trim(), &p.id, None)?;
-        }
-        p.id
-    } else {
-        let fallback_title = pdf_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Untitled Paper")
-            .to_string();
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        let created = research::research_paper_create(
-            &conn,
-            PaperCreateInput {
-                project_id,
-                title: fallback_title,
-                is_open_access: Some(false),
-                source_provider: Some("local".to_string()),
-                ..Default::default()
-            },
-        )?;
-        created.id
-    };
-
-    research::ingest_local_pdf_into_library(
+    research::research_paper_import_local_pdf(
         state.inner(),
-        &pdf_path,
-        &target_paper_id,
+        &path,
+        project_id,
+        paper_id,
         enable_vision,
         move |ev| {
             let _ = on_event.send(ev);

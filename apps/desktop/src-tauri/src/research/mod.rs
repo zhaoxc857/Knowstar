@@ -17,12 +17,13 @@ pub use citations::{
 };
 pub use download::{
     DownloadPolicy, download_pdf_with_policy, ingest_local_pdf_into_library,
-    research_paper_ingest_pdf, verify_pdf_magic_bytes,
+    research_paper_import_local_pdf, research_paper_ingest_pdf, verify_pdf_magic_bytes,
 };
 pub use export::research_compare_matrix_export_csv;
 pub use library::{
     RESEARCH_LIBRARY_COURSE_ID, S2_API_KEY_SECRET_NAME, create_or_dedup_paper,
-    ensure_research_library_course, find_existing_paper_id, normalize_arxiv_id, normalize_doi,
+    ensure_research_library_course, extract_arxiv_id_from_url, find_existing_paper_id,
+    normalize_arxiv_id, normalize_doi,
     research_note_delete, research_note_export_md, research_note_list, research_note_upsert,
     research_paper_create, research_paper_delete, research_paper_get,
     research_paper_get_by_material, research_paper_link_material, research_paper_list,
