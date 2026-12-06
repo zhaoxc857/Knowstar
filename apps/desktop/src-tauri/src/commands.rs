@@ -1433,7 +1433,7 @@ pub async fn research_paper_import_local_pdf(
             PaperCreateInput {
                 project_id,
                 title: fallback_title,
-                is_open_access: Some(true),
+                is_open_access: Some(false),
                 source_provider: Some("local".to_string()),
                 ..Default::default()
             },

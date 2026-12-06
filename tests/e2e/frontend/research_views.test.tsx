@@ -331,6 +331,8 @@ function installResearchMock(initial?: Partial<ResearchMockDb>) {
           tag?: string | null;
           search?: string | null;
           hasPdf?: boolean | null;
+          limit?: number | null;
+          offset?: number | null;
         };
         let items = [...db.papers];
         if (filter.projectId) {
@@ -354,7 +356,10 @@ function installResearchMock(initial?: Partial<ResearchMockDb>) {
               p.authors.some((a) => a.toLowerCase().includes(q)),
           );
         }
-        return { items: structuredClone(items), total: items.length };
+        const total = items.length;
+        const limit = Math.min(500, Math.max(1, filter.limit ?? 100));
+        const offset = Math.max(0, filter.offset ?? 0);
+        return { items: structuredClone(items.slice(offset, offset + limit)), total };
       }
       case "research_paper_get": {
         const p = db.papers.find((x) => x.id === args.id);
@@ -1298,6 +1303,149 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
       const openLibBtn = await screen.findByTestId("cg-open-in-library-btn");
       fireEvent.click(openLibBtn);
       expect(await screen.findByTestId("research-library-tab")).toBeInTheDocument();
+    } finally {
+      restore();
+    }
+  });
+
+  it("T2-RH-05-FE-1: ResearchPage Library paginates papers, resets offset on filter changes, and clamps page after deleting last item", async () => {
+    resetMockState({
+      settings: { uiLang: "en-US", outputLang: null, theme: "light", roles: {} },
+    });
+    const manyPapers: PaperView[] = Array.from({ length: 45 }, (_, idx) => {
+      const num = idx + 1;
+      return makePaper({
+        id: `p-${num}`,
+        title: `Paged Paper ${String(num).padStart(2, "0")}`,
+        materialId: num <= 21 ? `mat-${num}` : null,
+        materialParseStatus: num <= 21 ? "ready" : null,
+        readStatus: num <= 5 ? "finished" : "unread",
+        tags: num <= 3 ? ["special"] : ["general"],
+        projectIds: num <= 4 ? ["proj-1"] : [],
+      });
+    });
+    const { restore } = installResearchMock({ papers: manyPapers });
+    await initI18n("en-US");
+
+    try {
+      await renderApp("/research?tab=library");
+
+      // Page 1: items 1..20 of 45
+      expect(await screen.findByTestId("library-paper-p-1")).toBeInTheDocument();
+      expect(screen.getByTestId("library-paper-p-20")).toBeInTheDocument();
+      expect(screen.queryByTestId("library-paper-p-21")).not.toBeInTheDocument();
+      expect(screen.getByTestId("library-pagination-range")).toHaveTextContent("Showing 1–20 of 45");
+      expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 3");
+      expect(screen.getByTestId("library-page-prev")).toBeDisabled();
+      expect(screen.getByTestId("library-page-next")).not.toBeDisabled();
+
+      // Advance to Page 2: items 21..40 of 45
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      expect(await screen.findByTestId("library-paper-p-21")).toBeInTheDocument();
+      expect(screen.getByTestId("library-paper-p-40")).toBeInTheDocument();
+      expect(screen.queryByTestId("library-paper-p-1")).not.toBeInTheDocument();
+      expect(screen.getByTestId("library-pagination-range")).toHaveTextContent("Showing 21–40 of 45");
+      expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3");
+      expect(screen.getByTestId("library-page-prev")).not.toBeDisabled();
+      expect(screen.getByTestId("library-page-next")).not.toBeDisabled();
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "research_paper_list",
+        expect.objectContaining({
+          filter: expect.objectContaining({ limit: 20, offset: 20 }),
+        }),
+      );
+
+      // Advance to Page 3: items 41..45 of 45
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      expect(await screen.findByTestId("library-paper-p-41")).toBeInTheDocument();
+      expect(screen.getByTestId("library-paper-p-45")).toBeInTheDocument();
+      expect(screen.getByTestId("library-pagination-range")).toHaveTextContent("Showing 41–45 of 45");
+      expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 3 / 3");
+      expect(screen.getByTestId("library-page-next")).toBeDisabled();
+
+      // Previous returns to Page 2
+      fireEvent.click(screen.getByTestId("library-page-prev"));
+      expect(await screen.findByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3");
+
+      // Changing search filter while on Page 2 resets offset to 0
+      fireEvent.change(screen.getByTestId("library-search-input"), {
+        target: { value: "Paged Paper 01" },
+      });
+      expect(await screen.findByTestId("library-paper-p-1")).toBeInTheDocument();
+      expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+
+      // Clear search, navigate to Page 2, then toggle hasPdf (21 matching papers -> 2 pages, reset to Page 1)
+      fireEvent.change(screen.getByTestId("library-search-input"), { target: { value: "" } });
+      expect(await screen.findByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 3");
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      expect(await screen.findByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3");
+
+      fireEvent.click(screen.getByTestId("library-has-pdf-filter"));
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 2"),
+      );
+      expect(screen.getByTestId("library-pagination-range")).toHaveTextContent("Showing 1–20 of 21");
+
+      // Go to Page 2 (sole item p-21) and delete p-21 -> clamps back to Page 1 (20 items, pagination hides)
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      expect(await screen.findByTestId("library-paper-p-21")).toBeInTheDocument();
+      expect(screen.getByTestId("library-pagination-range")).toHaveTextContent("Showing 21–21 of 21");
+      fireEvent.click(screen.getByTestId("library-delete-p-21"));
+      fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
+
+      await waitFor(() =>
+        expect(screen.getByTestId("library-paper-p-1")).toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+
+      // Verify status, project, and tag filters each reset offset to 0 from Page 2
+      fireEvent.click(screen.getByTestId("library-has-pdf-filter")); // back to 44 items (3 pages)
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 3"),
+      );
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3"),
+      );
+      fireEvent.change(screen.getByTestId("library-status-filter"), {
+        target: { value: "finished" },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("library-paper-p-1")).toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId("library-status-filter"), { target: { value: "" } });
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 3"),
+      );
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3"),
+      );
+      fireEvent.change(screen.getByTestId("library-project-filter"), {
+        target: { value: "proj-1" },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("library-paper-p-1")).toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId("library-project-filter"), { target: { value: "" } });
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 1 / 3"),
+      );
+      fireEvent.click(screen.getByTestId("library-page-next"));
+      await waitFor(() =>
+        expect(screen.getByTestId("library-page-indicator")).toHaveTextContent("Page 2 / 3"),
+      );
+      fireEvent.change(screen.getByTestId("library-tag-filter"), {
+        target: { value: "special" },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("library-paper-p-1")).toBeInTheDocument(),
+      );
+      expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
     } finally {
       restore();
     }

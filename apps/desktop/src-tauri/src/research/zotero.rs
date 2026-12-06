@@ -360,6 +360,25 @@ fn read_zotero_snapshot(
          ORDER BY ic.orderIndex ASC",
     )?;
     let has_attachments = table_exists(&zconn, "itemAttachments");
+    let mut att_stmt = if has_attachments {
+        let att_sql = if has_deleted_items {
+            "SELECT ai.key, ia.path, ia.contentType
+             FROM itemAttachments ia
+             JOIN items ai ON ai.itemID = ia.itemID
+             LEFT JOIN deletedItems d ON d.itemID = ai.itemID
+             WHERE ia.parentItemID = ?1 AND d.itemID IS NULL
+             ORDER BY ia.itemID ASC"
+        } else {
+            "SELECT ai.key, ia.path, ia.contentType
+             FROM itemAttachments ia
+             JOIN items ai ON ai.itemID = ia.itemID
+             WHERE ia.parentItemID = ?1
+             ORDER BY ia.itemID ASC"
+        };
+        Some(zconn.prepare(att_sql)?)
+    } else {
+        None
+    };
 
     let mut extracted = Vec::new();
     for (item_id, _item_key, type_name) in raw_items {
@@ -446,13 +465,7 @@ fn read_zotero_snapshot(
 
         let mut pdf_paths = Vec::new();
         let mut item_warnings = Vec::new();
-        if has_attachments {
-            let mut att_stmt = zconn.prepare(
-                "SELECT ai.key, ia.path, ia.contentType
-                 FROM itemAttachments ia
-                 JOIN items ai ON ai.itemID = ia.itemID
-                 WHERE ia.parentItemID = ?1",
-            )?;
+        if let Some(ref mut att_stmt) = att_stmt {
             let att_rows = att_stmt.query_map([item_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -555,7 +568,7 @@ pub async fn research_zotero_scan_import(
                     s2_id: None,
                     url: item.url,
                     pdf_url: None,
-                    is_open_access: Some(!item.pdf_paths.is_empty()),
+                    is_open_access: Some(false),
                     citation_count: Some(0),
                     reference_count: Some(0),
                     bibtex_raw: None,
@@ -719,5 +732,299 @@ mod tests {
         assert_eq!(res.papers.len(), 1);
         assert_eq!(res.papers[0].title, "Attention Is All You Need");
         assert_eq!(res.papers[0].authors, vec!["Ashish Vaswani"]);
+    }
+
+    fn seed_zotero_pdf_cache(conn: &Connection, pdf_bytes: &[u8], title: &str) {
+        use crate::db::now_millis;
+        use crate::rag::chunker::{ChunkRow, SectionRow};
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        use uuid::Uuid;
+
+        let mut hasher = Sha256::new();
+        hasher.update(pdf_bytes);
+        let digest = hasher.finalize();
+        let mut sha = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut sha, "{b:02x}");
+        }
+        let sec_id = Uuid::now_v7().to_string();
+        let chunk_id = Uuid::now_v7().to_string();
+        let sections = vec![SectionRow {
+            id: sec_id.clone(),
+            material_id: String::new(),
+            parent_id: None,
+            ord: 0,
+            level: 1,
+            title: title.to_string(),
+            page_start: 1,
+            page_end: 1,
+        }];
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            section_id: sec_id,
+            material_id: String::new(),
+            ord: 0,
+            page_start: 1,
+            page_end: 1,
+            bbox_json: None,
+            text: format!("Cached Zotero PDF text for {title}"),
+            token_count: 16,
+        }];
+        let mut emb_blob = Vec::with_capacity(1024 * 4);
+        for i in 0..1024 {
+            let val: f32 = if i == 0 { 1.0 } else { 0.0 };
+            emb_blob.extend_from_slice(&val.to_le_bytes());
+        }
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material_cache (
+                sha256, kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
+                text_content, sections_json, chunks_json, embeddings_blob, slides_json, created_at, updated_at
+             ) VALUES (?1, 'pdf', 1, 'en', 0, NULL, '[]', ?2, ?3, ?4, ?5, '[]', ?6, ?6)
+             ON CONFLICT(sha256) DO UPDATE SET updated_at = excluded.updated_at",
+            rusqlite::params![
+                sha,
+                format!("Cached Zotero PDF text for {title}"),
+                serde_json::to_string(&sections).unwrap(),
+                serde_json::to_string(&chunks).unwrap(),
+                emb_blob,
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn zotero_snapshot_excludes_soft_deleted_attachments_and_preserves_non_oa() {
+        let zdir = tempdir().unwrap();
+        let trashed_pdf = zdir.path().join("storage").join("ATT_TRASH").join("trashed.pdf");
+        let live_pdf = zdir.path().join("storage").join("ATT_LIVE").join("live.pdf");
+        let only_trashed_pdf = zdir
+            .path()
+            .join("storage")
+            .join("ATT_ONLY_TRASH")
+            .join("only_trashed.pdf");
+        let trashed_parent_pdf = zdir
+            .path()
+            .join("storage")
+            .join("ATT_DEAD_PARENT")
+            .join("dead_parent.pdf");
+
+        for p in [&trashed_pdf, &live_pdf, &only_trashed_pdf, &trashed_parent_pdf] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        let live_bytes = b"%PDF-1.4\n%Live Zotero PDF\n%%EOF\n";
+        std::fs::write(&trashed_pdf, b"%PDF-1.4\n%Trashed Zotero PDF\n%%EOF\n").unwrap();
+        std::fs::write(&live_pdf, live_bytes).unwrap();
+        std::fs::write(&only_trashed_pdf, b"%PDF-1.4\n%Only Trashed PDF\n%%EOF\n").unwrap();
+        std::fs::write(&trashed_parent_pdf, b"%PDF-1.4\n%Dead Parent PDF\n%%EOF\n").unwrap();
+
+        let db_path = zdir.path().join("zotero.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT);
+                 CREATE TABLE itemCreators (itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, contentType TEXT, path TEXT);
+
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+                 INSERT INTO items VALUES
+                    (10, 1, 'PARENT_MIXED'),
+                    (11, 2, 'ATT_TRASH'),
+                    (12, 2, 'ATT_MISSING_TRASH'),
+                    (13, 2, 'ATT_LIVE'),
+                    (20, 1, 'PARENT_ONLY_TRASH'),
+                    (21, 2, 'ATT_ONLY_TRASH'),
+                    (30, 1, 'PARENT_DELETED'),
+                    (31, 2, 'ATT_DEAD_PARENT');
+                 INSERT INTO deletedItems VALUES (11), (12), (21), (30);
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES
+                    (1, 'Paper With Trashed And Live PDF'),
+                    (2, 'Paper With Only Trashed PDF'),
+                    (3, 'Deleted Parent Paper');
+                 INSERT INTO itemData VALUES (10, 1, 1), (20, 1, 2), (30, 1, 3);
+                 INSERT INTO itemAttachments VALUES
+                    (11, 10, 'application/pdf', 'storage:trashed.pdf'),
+                    (12, 10, 'application/pdf', 'storage:missing_trashed.pdf'),
+                    (13, 10, 'application/pdf', 'storage:live.pdf'),
+                    (21, 20, 'application/pdf', 'storage:only_trashed.pdf'),
+                    (31, 30, 'application/pdf', 'storage:dead_parent.pdf');",
+            )
+            .unwrap();
+        }
+
+        let extracted = read_zotero_snapshot(zdir.path(), None).unwrap();
+        assert_eq!(extracted.len(), 2);
+
+        let mixed = extracted
+            .iter()
+            .find(|i| i.title == "Paper With Trashed And Live PDF")
+            .unwrap();
+        assert_eq!(mixed.pdf_paths.len(), 1);
+        assert!(mixed.pdf_paths[0].ends_with("live.pdf"));
+        assert!(
+            mixed.warnings.is_empty(),
+            "trashed missing attachments must not emit warnings: {:?}",
+            mixed.warnings
+        );
+
+        let only_trashed = extracted
+            .iter()
+            .find(|i| i.title == "Paper With Only Trashed PDF")
+            .unwrap();
+        assert!(
+            only_trashed.pdf_paths.is_empty(),
+            "trashed attachment must not be returned"
+        );
+        assert!(only_trashed.warnings.is_empty());
+
+        // Full scan import: ingests only the live PDF and keeps is_open_access = false
+        let data_dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        seed_zotero_pdf_cache(&conn, live_bytes, "Live Zotero PDF");
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(
+                None,
+                Some(data_dir.path().to_path_buf()),
+            )),
+            data_dir: data_dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let res = research_zotero_scan_import(
+            &state,
+            ZoteroScanInput {
+                zotero_dir: zdir.path().to_string_lossy().to_string(),
+                project_id: None,
+                import_pdfs: Some(true),
+                collection_name: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.imported_count, 2);
+        assert_eq!(res.pdf_imported_count, 1);
+        assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+
+        let imported_mixed = res
+            .papers
+            .iter()
+            .find(|p| p.title == "Paper With Trashed And Live PDF")
+            .unwrap();
+        assert!(imported_mixed.material_id.is_some());
+        assert!(
+            !imported_mixed.is_open_access,
+            "Zotero local PDF import must not mark paper as open access"
+        );
+
+        let imported_only_trashed = res
+            .papers
+            .iter()
+            .find(|p| p.title == "Paper With Only Trashed PDF")
+            .unwrap();
+        assert!(imported_only_trashed.material_id.is_none());
+        assert!(!imported_only_trashed.is_open_access);
+    }
+
+    #[test]
+    fn zotero_snapshot_reads_attachments_when_deleted_items_table_absent() {
+        let zdir = tempdir().unwrap();
+        let live_pdf = zdir.path().join("storage").join("ATT1").join("minimal.pdf");
+        std::fs::create_dir_all(live_pdf.parent().unwrap()).unwrap();
+        std::fs::write(&live_pdf, b"%PDF-1.4\n%Minimal Zotero PDF\n%%EOF\n").unwrap();
+
+        let db_path = zdir.path().join("zotero.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER, key TEXT);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                 CREATE TABLE itemData (itemID INTEGER, fieldID INTEGER, valueID INTEGER);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT);
+                 CREATE TABLE itemCreators (itemID INTEGER, creatorID INTEGER, orderIndex INTEGER);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, contentType TEXT, path TEXT);
+
+                 INSERT INTO items VALUES (1, 1, 'P1'), (2, 2, 'ATT1');
+                 INSERT INTO fields VALUES (1, 'title');
+                 INSERT INTO itemDataValues VALUES (1, 'Minimal Schema Paper');
+                 INSERT INTO itemData VALUES (1, 1, 1);
+                 INSERT INTO itemAttachments VALUES (2, 1, 'application/pdf', 'storage:minimal.pdf');",
+            )
+            .unwrap();
+        }
+
+        let extracted = read_zotero_snapshot(zdir.path(), None).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].pdf_paths.len(), 1);
+        assert!(extracted[0].pdf_paths[0].ends_with("minimal.pdf"));
+    }
+
+    #[tokio::test]
+    async fn bib_import_with_attached_local_pdf_preserves_non_oa() {
+        let dir = tempdir().unwrap();
+        let pdf_path = dir.path().join("paywalled_bib.pdf");
+        let pdf_bytes = b"%PDF-1.4\n%Paywalled Bib PDF\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf_bytes).unwrap();
+
+        let data_dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        seed_zotero_pdf_cache(&conn, pdf_bytes, "Paywalled Bib Paper");
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(
+                None,
+                Some(data_dir.path().to_path_buf()),
+            )),
+            data_dir: data_dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let res = research_paper_import_bib(
+            &state,
+            BibImportInput {
+                content: "@article{pay2025, title={Paywalled IEEE Paper}, year={2025}, file={:paywalled_bib.pdf:PDF}}".to_string(),
+                format_hint: Some("bibtex".to_string()),
+                project_id: None,
+                import_attached_pdfs: Some(true),
+                base_dir: Some(dir.path().to_string_lossy().to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.imported_count, 1);
+        assert_eq!(res.pdf_imported_count, 1);
+        assert!(res.papers[0].material_id.is_some());
+        assert!(
+            !res.papers[0].is_open_access,
+            "BibTeX local attached PDF must not mark paywalled paper as open access"
+        );
     }
 }

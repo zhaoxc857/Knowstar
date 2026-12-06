@@ -445,11 +445,12 @@ pub fn verify_pdf_magic_bytes(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn ingest_local_pdf_into_library<F>(
+async fn ingest_pdf_into_library_inner<F>(
     state: &Arc<AppState>,
     pdf_path: &Path,
     paper_id: &str,
     enable_vision: Option<bool>,
+    oa_download_url: Option<Option<&str>>,
     on_event: F,
 ) -> AppResult<PaperView>
 where
@@ -487,16 +488,111 @@ where
     let updated_paper = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let now = now_millis();
-        conn.execute(
-            "UPDATE paper SET material_id = ?1, is_open_access = 1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
-            rusqlite::params![mat.id, now, paper_id],
-        )?;
+        match oa_download_url {
+            Some(Some(url)) => {
+                conn.execute(
+                    "UPDATE paper SET material_id = ?1, pdf_url = ?2, is_open_access = 1, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL",
+                    rusqlite::params![mat.id, url, now, paper_id],
+                )?;
+            }
+            Some(None) => {
+                conn.execute(
+                    "UPDATE paper SET material_id = ?1, is_open_access = 1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                    rusqlite::params![mat.id, now, paper_id],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "UPDATE paper SET material_id = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                    rusqlite::params![mat.id, now, paper_id],
+                )?;
+            }
+        }
         research_paper_get(&conn, paper_id)?
     };
     emit(PaperIngestEvent::Ready {
         paper: updated_paper.clone(),
     });
     Ok(updated_paper)
+}
+
+pub async fn ingest_local_pdf_into_library<F>(
+    state: &Arc<AppState>,
+    pdf_path: &Path,
+    paper_id: &str,
+    enable_vision: Option<bool>,
+    on_event: F,
+) -> AppResult<PaperView>
+where
+    F: Fn(PaperIngestEvent) + Send + Sync + 'static,
+{
+    ingest_pdf_into_library_inner(state, pdf_path, paper_id, enable_vision, None, on_event).await
+}
+
+async fn research_paper_ingest_pdf_with_policy<F>(
+    state: &Arc<AppState>,
+    paper_id: &str,
+    pdf_url_override: Option<String>,
+    enable_vision: Option<bool>,
+    policy: DownloadPolicy,
+    on_event: F,
+) -> AppResult<PaperView>
+where
+    F: Fn(PaperIngestEvent) + Send + Sync + 'static,
+{
+    let emit = Arc::new(on_event);
+    let res: AppResult<PaperView> = async {
+        let paper = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            research_paper_get(&conn, paper_id)?
+        };
+        let trimmed_override = pdf_url_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let target_url = trimmed_override
+            .clone()
+            .or(paper.pdf_url.clone())
+            .ok_or_else(|| AppError::invalid_input("Paper has no pdfUrl to download"))?;
+
+        let dest_dir = state.data_dir.join("research_pdfs");
+        let emit_dl = Arc::clone(&emit);
+        let pdf_path = download_pdf_with_policy(
+            &target_url,
+            &dest_dir,
+            policy,
+            move |bytes_received, total_bytes| {
+                emit_dl(PaperIngestEvent::Downloading {
+                    bytes_received,
+                    total_bytes,
+                });
+            },
+        )
+        .await?;
+
+        let emit_imp = Arc::clone(&emit);
+        ingest_pdf_into_library_inner(
+            state,
+            &pdf_path,
+            paper_id,
+            enable_vision,
+            Some(trimmed_override.as_deref()),
+            move |ev| {
+                emit_imp(ev);
+            },
+        )
+        .await
+    }
+    .await;
+
+    if let Err(ref err) = res {
+        emit(PaperIngestEvent::Error {
+            code: err.code.to_string(),
+            message: err.message.clone(),
+        });
+    }
+    res
 }
 
 pub async fn research_paper_ingest_pdf<F>(
@@ -509,58 +605,15 @@ pub async fn research_paper_ingest_pdf<F>(
 where
     F: Fn(PaperIngestEvent) + Send + Sync + 'static,
 {
-    let emit = Arc::new(on_event);
-    let res: AppResult<PaperView> = async {
-        let paper = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            research_paper_get(&conn, paper_id)?
-        };
-        let target_url = pdf_url_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or(paper.pdf_url.clone())
-            .ok_or_else(|| AppError::invalid_input("Paper has no pdfUrl to download"))?;
-
-        let dest_dir = state.data_dir.join("research_pdfs");
-        let emit_dl = Arc::clone(&emit);
-        let pdf_path = download_pdf_with_policy(
-            &target_url,
-            &dest_dir,
-            DownloadPolicy::strict(),
-            move |bytes_received, total_bytes| {
-                emit_dl(PaperIngestEvent::Downloading {
-                    bytes_received,
-                    total_bytes,
-                });
-            },
-        )
-        .await?;
-
-        if pdf_url_override.is_some() {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            conn.execute(
-                "UPDATE paper SET pdf_url = ?1, is_open_access = 1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
-                rusqlite::params![target_url, now_millis(), paper_id],
-            )?;
-        }
-
-        let emit_imp = Arc::clone(&emit);
-        ingest_local_pdf_into_library(state, &pdf_path, paper_id, enable_vision, move |ev| {
-            emit_imp(ev);
-        })
-        .await
-    }
-    .await;
-
-    if let Err(ref err) = res {
-        emit(PaperIngestEvent::Error {
-            code: err.code.to_string(),
-            message: err.message.clone(),
-        });
-    }
-    res
+    research_paper_ingest_pdf_with_policy(
+        state,
+        paper_id,
+        pdf_url_override,
+        enable_vision,
+        DownloadPolicy::strict(),
+        on_event,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -689,5 +742,247 @@ mod tests {
         assert!(saved.exists());
         assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("pdf"));
         verify_pdf_magic_bytes(&saved).unwrap();
+    }
+
+    fn setup_download_test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        use crate::db::open_memory;
+        use crate::llm::gateway::LlmGateway;
+        use crate::secrets::MemoryStore;
+        use crate::sidecar::SidecarManager;
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(
+                None,
+                Some(dir.path().to_path_buf()),
+            )),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+        (dir, state)
+    }
+
+    fn seed_pdf_cache(conn: &rusqlite::Connection, pdf_bytes: &[u8], title: &str) {
+        use crate::rag::chunker::{ChunkRow, SectionRow};
+
+        let mut hasher = Sha256::new();
+        hasher.update(pdf_bytes);
+        let digest = hasher.finalize();
+        let mut sha = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut sha, "{b:02x}");
+        }
+        let sec_id = Uuid::now_v7().to_string();
+        let chunk_id = Uuid::now_v7().to_string();
+        let sections = vec![SectionRow {
+            id: sec_id.clone(),
+            material_id: String::new(),
+            parent_id: None,
+            ord: 0,
+            level: 1,
+            title: title.to_string(),
+            page_start: 1,
+            page_end: 1,
+        }];
+        let chunks = vec![ChunkRow {
+            id: chunk_id,
+            section_id: sec_id,
+            material_id: String::new(),
+            ord: 0,
+            page_start: 1,
+            page_end: 1,
+            bbox_json: None,
+            text: format!("Cached content for {title}"),
+            token_count: 16,
+        }];
+        let mut emb_blob = Vec::with_capacity(1024 * 4);
+        for i in 0..1024 {
+            let val: f32 = if i == 0 { 1.0 } else { 0.0 };
+            emb_blob.extend_from_slice(&val.to_le_bytes());
+        }
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material_cache (
+                sha256, kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
+                text_content, sections_json, chunks_json, embeddings_blob, slides_json, created_at, updated_at
+             ) VALUES (?1, 'pdf', 1, 'en', 0, NULL, '[]', ?2, ?3, ?4, ?5, '[]', ?6, ?6)
+             ON CONFLICT(sha256) DO UPDATE SET updated_at = excluded.updated_at",
+            rusqlite::params![
+                sha,
+                format!("Cached content for {title}"),
+                serde_json::to_string(&sections).unwrap(),
+                serde_json::to_string(&chunks).unwrap(),
+                emb_blob,
+                now
+            ],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ingest_local_pdf_preserves_existing_is_open_access_flag() {
+        use crate::research::library::research_paper_create;
+        use crate::research::types::PaperCreateInput;
+
+        let (dir, state) = setup_download_test_state();
+        let paywalled_bytes = b"%PDF-1.4\n%Paywalled local PDF\n%%EOF\n";
+        let oa_bytes = b"%PDF-1.4\n%Already OA local PDF\n%%EOF\n";
+        let paywalled_pdf = dir.path().join("paywalled.pdf");
+        let oa_pdf = dir.path().join("already_oa.pdf");
+        std::fs::write(&paywalled_pdf, paywalled_bytes).unwrap();
+        std::fs::write(&oa_pdf, oa_bytes).unwrap();
+
+        let (paywalled_paper, oa_paper) = {
+            let conn = state.db.lock().unwrap();
+            seed_pdf_cache(&conn, paywalled_bytes, "Paywalled Paper");
+            seed_pdf_cache(&conn, oa_bytes, "Already OA Paper");
+            let p1 = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: "Paywalled Journal Paper".to_string(),
+                    is_open_access: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let p2 = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: "Preprint OA Paper".to_string(),
+                    pdf_url: Some("https://arxiv.org/pdf/1706.03762.pdf".to_string()),
+                    is_open_access: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p1, p2)
+        };
+        assert!(!paywalled_paper.is_open_access);
+        assert!(oa_paper.is_open_access);
+
+        let updated_paywalled = ingest_local_pdf_into_library(
+            &state,
+            &paywalled_pdf,
+            &paywalled_paper.id,
+            Some(false),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(updated_paywalled.material_id.is_some());
+        assert!(
+            !updated_paywalled.is_open_access,
+            "local PDF attach must preserve is_open_access = false"
+        );
+
+        let updated_oa =
+            ingest_local_pdf_into_library(&state, &oa_pdf, &oa_paper.id, Some(false), |_| {})
+                .await
+                .unwrap();
+        assert!(updated_oa.material_id.is_some());
+        assert!(
+            updated_oa.is_open_access,
+            "local PDF attach must preserve existing is_open_access = true"
+        );
+    }
+
+    #[tokio::test]
+    async fn oa_pdf_download_ingest_sets_is_open_access_true() {
+        use crate::research::library::research_paper_create;
+        use crate::research::types::PaperCreateInput;
+
+        let (_dir, state) = setup_download_test_state();
+        let server = MockServer::start().await;
+        let pdf_bytes_existing = b"%PDF-1.4\n%Downloaded from stored pdf_url\n%%EOF\n";
+        let pdf_bytes_override = b"%PDF-1.4\n%Downloaded from override pdf_url\n%%EOF\n";
+        Mock::given(method("GET"))
+            .and(path("/stored.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(pdf_bytes_existing.as_slice()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/override.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(pdf_bytes_override.as_slice()))
+            .mount(&server)
+            .await;
+
+        let stored_url = format!("{}/stored.pdf", server.uri());
+        let override_url = format!("{}/override.pdf", server.uri());
+        let (paper_stored, paper_override) = {
+            let conn = state.db.lock().unwrap();
+            seed_pdf_cache(&conn, pdf_bytes_existing, "Stored OA Paper");
+            seed_pdf_cache(&conn, pdf_bytes_override, "Override OA Paper");
+            let p1 = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: "Stored PDF URL Paper".to_string(),
+                    pdf_url: Some(stored_url.clone()),
+                    is_open_access: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let p2 = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    title: "Override PDF URL Paper".to_string(),
+                    is_open_access: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p1, p2)
+        };
+        assert!(!paper_stored.is_open_access);
+        assert!(!paper_override.is_open_access);
+
+        let ingested_stored = research_paper_ingest_pdf_with_policy(
+            &state,
+            &paper_stored.id,
+            None,
+            Some(false),
+            DownloadPolicy::test_allow_http_loopback(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(ingested_stored.material_id.is_some());
+        assert!(
+            ingested_stored.is_open_access,
+            "OA download via existing pdf_url must set is_open_access = true"
+        );
+        assert_eq!(ingested_stored.pdf_url.as_deref(), Some(stored_url.as_str()));
+
+        let ingested_override = research_paper_ingest_pdf_with_policy(
+            &state,
+            &paper_override.id,
+            Some(format!("  {override_url}  ")),
+            Some(false),
+            DownloadPolicy::test_allow_http_loopback(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(ingested_override.material_id.is_some());
+        assert!(
+            ingested_override.is_open_access,
+            "OA download via override pdf_url must set is_open_access = true"
+        );
+        assert_eq!(
+            ingested_override.pdf_url.as_deref(),
+            Some(override_url.as_str())
+        );
     }
 }

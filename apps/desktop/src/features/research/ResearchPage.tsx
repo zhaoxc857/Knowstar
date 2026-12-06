@@ -6,6 +6,8 @@ import {
   BookmarkPlus,
   BookOpen,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -71,6 +73,8 @@ const CITATION_FORMATS: readonly CitationExportFormat[] = [
   "gbt7714",
 ] as const;
 
+export const LIBRARY_PAGE_SIZE = 20;
+
 function parseTabParam(raw: string | null): ResearchTab {
   if (raw === "library" || raw === "projects" || raw === "search") return raw;
   return "search";
@@ -120,6 +124,7 @@ export function ResearchPage() {
   const [libReadStatus, setLibReadStatus] = useState<string>("");
   const [libTag, setLibTag] = useState("");
   const [libHasPdf, setLibHasPdf] = useState(false);
+  const [libPage, setLibPage] = useState(0);
   const [selectedPaperIds, setSelectedPaperIds] = useState<string[]>([]);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [deletePaperTarget, setDeletePaperTarget] = useState<PaperView | null>(null);
@@ -156,6 +161,7 @@ export function ResearchPage() {
     queryFn: async () => (await api.researchProjectList()) ?? [],
   });
 
+  const libOffset = libPage * LIBRARY_PAGE_SIZE;
   const papersQuery = useQuery({
     queryKey: [
       "researchPapers",
@@ -165,6 +171,8 @@ export function ResearchPage() {
         tag: libTag.trim() || null,
         search: libSearch.trim() || null,
         hasPdf: libHasPdf ? true : null,
+        limit: LIBRARY_PAGE_SIZE,
+        offset: libOffset,
       },
     ],
     queryFn: async () =>
@@ -174,10 +182,21 @@ export function ResearchPage() {
         tag: libTag.trim() || null,
         search: libSearch.trim() || null,
         hasPdf: libHasPdf ? true : null,
-        limit: 100,
-        offset: 0,
+        limit: LIBRARY_PAGE_SIZE,
+        offset: libOffset,
       })) ?? { items: [], total: 0 },
   });
+
+  const libraryTotal = papersQuery.data?.total ?? 0;
+  const libraryTotalPages = Math.max(1, Math.ceil(libraryTotal / LIBRARY_PAGE_SIZE));
+
+  useEffect(() => {
+    if (!papersQuery.data) return;
+    const maxPage = Math.max(0, Math.ceil(papersQuery.data.total / LIBRARY_PAGE_SIZE) - 1);
+    if (libPage > maxPage) {
+      setLibPage(maxPage);
+    }
+  }, [papersQuery.data, libPage]);
 
   const hasSearchLibraryMatches = Boolean(
     activeTab === "search" && searchResponse?.results.some((r) => Boolean(r.inLibraryPaperId)),
@@ -436,8 +455,12 @@ export function ResearchPage() {
   const deleteProjectMutation = useMutation({
     mutationFn: (id: string) => api.researchProjectDelete(id),
     onMutate: () => setProjectError(null),
-    onSuccess: async () => {
+    onSuccess: async (_res, id) => {
       setDeleteProjectTarget(null);
+      if (libProjectId === id) {
+        setLibProjectId("");
+        setLibPage(0);
+      }
       await qc.invalidateQueries({ queryKey: ["researchProjects"] });
     },
     onError: (err) => {
@@ -492,10 +515,12 @@ export function ResearchPage() {
     libraryPapers.length > 0 && libraryPapers.every((p) => selectedPaperIds.includes(p.id));
 
   const toggleSelectAllLibrary = () => {
+    const pageIds = libraryPapers.map((p) => p.id);
     if (allLibrarySelected) {
-      setSelectedPaperIds([]);
+      const pageIdSet = new Set(pageIds);
+      setSelectedPaperIds((prev) => prev.filter((id) => !pageIdSet.has(id)));
     } else {
-      setSelectedPaperIds(libraryPapers.map((p) => p.id));
+      setSelectedPaperIds((prev) => Array.from(new Set([...prev, ...pageIds])));
     }
   };
 
@@ -1038,14 +1063,20 @@ export function ResearchPage() {
                 <Input
                   data-testid="library-search-input"
                   value={libSearch}
-                  onChange={(e) => setLibSearch(e.target.value)}
+                  onChange={(e) => {
+                    setLibSearch(e.target.value);
+                    setLibPage(0);
+                  }}
                   placeholder={t("research.library.searchPlaceholder")}
                   className="lg:col-span-2"
                 />
                 <Select
                   data-testid="library-project-filter"
                   value={libProjectId}
-                  onChange={(e) => setLibProjectId(e.target.value)}
+                  onChange={(e) => {
+                    setLibProjectId(e.target.value);
+                    setLibPage(0);
+                  }}
                 >
                   <option value="">{t("research.library.allProjects")}</option>
                   {(projectsQuery.data ?? []).map((p) => (
@@ -1057,7 +1088,10 @@ export function ResearchPage() {
                 <Select
                   data-testid="library-status-filter"
                   value={libReadStatus}
-                  onChange={(e) => setLibReadStatus(e.target.value)}
+                  onChange={(e) => {
+                    setLibReadStatus(e.target.value);
+                    setLibPage(0);
+                  }}
                 >
                   <option value="">{t("research.library.allStatuses")}</option>
                   {READ_STATUSES.map((st) => (
@@ -1070,7 +1104,10 @@ export function ResearchPage() {
                   <Input
                     data-testid="library-tag-filter"
                     value={libTag}
-                    onChange={(e) => setLibTag(e.target.value)}
+                    onChange={(e) => {
+                      setLibTag(e.target.value);
+                      setLibPage(0);
+                    }}
                     placeholder={t("research.library.tagPlaceholder")}
                   />
                 </div>
@@ -1080,7 +1117,10 @@ export function ResearchPage() {
                   type="checkbox"
                   data-testid="library-has-pdf-filter"
                   checked={libHasPdf}
-                  onChange={(e) => setLibHasPdf(e.target.checked)}
+                  onChange={(e) => {
+                    setLibHasPdf(e.target.checked);
+                    setLibPage(0);
+                  }}
                   className="size-3.5 accent-primary"
                 />
                 <span>{t("research.library.hasPdfOnly")}</span>
@@ -1097,7 +1137,7 @@ export function ResearchPage() {
             </div>
           )}
 
-          {papersQuery.isLoading ? (
+          {papersQuery.isLoading || (libraryTotal > 0 && libPage >= libraryTotalPages) ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
               {t("common.loading")}
             </div>
@@ -1114,12 +1154,13 @@ export function ResearchPage() {
               }
             />
           ) : (
-            <div
-              data-testid="research-library-list"
-              className={cn(
-                libViewMode === "card" ? "grid gap-3 md:grid-cols-2" : "space-y-2",
-              )}
-            >
+            <>
+              <div
+                data-testid="research-library-list"
+                className={cn(
+                  libViewMode === "card" ? "grid gap-3 md:grid-cols-2" : "space-y-2",
+                )}
+              >
               {libraryPapers.map((paper) => {
                 const checked = selectedPaperIds.includes(paper.id);
                 return (
@@ -1284,7 +1325,55 @@ export function ResearchPage() {
                   </Card>
                 );
               })}
-            </div>
+              </div>
+              {libraryTotalPages > 1 && (
+                <div
+                  data-testid="library-pagination"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs"
+                >
+                  <span className="text-muted-foreground" data-testid="library-pagination-range">
+                    {t("research.library.showingRange", {
+                      start: libOffset + 1,
+                      end: libOffset + libraryPapers.length,
+                      total: libraryTotal,
+                    })}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="library-page-prev"
+                      disabled={libPage <= 0}
+                      onClick={() => setLibPage((p) => Math.max(0, p - 1))}
+                    >
+                      <ChevronLeft className="size-3.5" />
+                      {t("research.library.prevPage")}
+                    </Button>
+                    <span
+                      className="min-w-[84px] text-center font-medium text-foreground"
+                      data-testid="library-page-indicator"
+                    >
+                      {t("research.library.pageOf", {
+                        current: libPage + 1,
+                        total: libraryTotalPages,
+                      })}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="library-page-next"
+                      disabled={libPage + 1 >= libraryTotalPages}
+                      onClick={() => setLibPage((p) => Math.min(libraryTotalPages - 1, p + 1))}
+                    >
+                      {t("research.library.nextPage")}
+                      <ChevronRight className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
