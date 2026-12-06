@@ -820,12 +820,33 @@ pub fn save_tutor_to_note(
 
     let (course_id, material_id, plan_id) = resolve_tutor_note_scope(conn, &detail.session);
     let cited_ids = tasks::repo::extract_citation_chunk_ids(&content_md);
-    let metadata_json = serde_json::to_string(&serde_json::json!({
+    let mut meta = serde_json::json!({
         "sessionId": detail.session.id,
         "messageIds": saved_message_ids,
         "citedChunkIds": cited_ids,
         "citationCount": cited_ids.len(),
-    }))?;
+    });
+    let stage = if detail.session.scope_type == "paper" {
+        if let Some(ref pid) = detail.session.scope_id
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("paperId".to_string(), serde_json::Value::String(pid.clone()));
+        }
+        "research"
+    } else if detail.session.scope_type == "research_project" {
+        if let Some(ref rpid) = detail.session.scope_id
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert(
+                "researchProjectId".to_string(),
+                serde_json::Value::String(rpid.clone()),
+            );
+        }
+        "research"
+    } else {
+        "learn"
+    };
+    let metadata_json = serde_json::to_string(&meta)?;
 
     let artifact_id = Uuid::now_v7().to_string();
     let now = now_millis();
@@ -835,12 +856,13 @@ pub fn save_tutor_to_note(
             id, course_id, material_id, plan_id, task_id, skill_id, stage,
             output_type, title, content_md, out_lang, detail_tier, metadata_json,
             created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, NULL, 'tutor.note', 'learn', 'document', ?5, ?6, ?7, NULL, ?8, ?9, ?9)",
+         ) VALUES (?1, ?2, ?3, ?4, NULL, 'tutor.note', ?5, 'document', ?6, ?7, ?8, NULL, ?9, ?10, ?10)",
         params![
             &artifact_id,
             &course_id,
             &material_id,
             &plan_id,
+            stage,
             &doc_title,
             &content_md,
             &out_lang,
@@ -979,5 +1001,120 @@ mod tests {
         assert!(!note.content_md.contains("internal system prompt"));
         assert!(note.content_md.contains("[[cite:ck_t1|p.12]]"));
         assert!(note.citations.contains_key("ck_t1"));
+    }
+
+    #[test]
+    fn save_tutor_to_note_preserves_research_scope_metadata_and_stage() {
+        let conn = open_memory().unwrap();
+        let proj = crate::research::research_project_upsert(
+            &conn,
+            crate::research::ResearchProjectInput {
+                id: None,
+                title: "LLM Agents".to_string(),
+                description: None,
+                field: None,
+                tags: None,
+                status: None,
+            },
+        )
+        .unwrap();
+        let paper = crate::research::research_paper_create(
+            &conn,
+            crate::research::PaperCreateInput {
+                project_id: Some(proj.id.clone()),
+                title: "ReAct".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let paper_sess = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(paper.id.clone()),
+                material_id: None,
+                kp_id: None,
+                mistake_id: None,
+                artifact_id: None,
+                title: None,
+                provider_id: None,
+                model_id: None,
+            },
+        )
+        .unwrap();
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: "m_p1",
+                session_id: &paper_sess.id,
+                role: "assistant",
+                content: "ReAct interleaves reasoning and acting.",
+                citations_json: None,
+                context_snippet: None,
+                created_at: "2026-01-01T00:00:01.000Z",
+            },
+        )
+        .unwrap();
+
+        let paper_note = save_tutor_to_note(
+            &conn,
+            TutorSaveToNoteInput {
+                session_id: paper_sess.id,
+                message_ids: None,
+                title: Some("ReAct Tutor Note".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(paper_note.summary.stage, "research");
+        let meta: serde_json::Value = serde_json::from_str(&paper_note.metadata_json).unwrap();
+        assert_eq!(meta["paperId"].as_str(), Some(paper.id.as_str()));
+
+        let proj_sess = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("research_project".to_string()),
+                scope_id: Some(proj.id.clone()),
+                material_id: None,
+                kp_id: None,
+                mistake_id: None,
+                artifact_id: None,
+                title: None,
+                provider_id: None,
+                model_id: None,
+            },
+        )
+        .unwrap();
+        insert_message(
+            &conn,
+            InsertTutorMessageParams {
+                id: "m_r1",
+                session_id: &proj_sess.id,
+                role: "assistant",
+                content: "Project synthesis note.",
+                citations_json: None,
+                context_snippet: None,
+                created_at: "2026-01-01T00:00:02.000Z",
+            },
+        )
+        .unwrap();
+
+        let proj_note = save_tutor_to_note(
+            &conn,
+            TutorSaveToNoteInput {
+                session_id: proj_sess.id,
+                message_ids: None,
+                title: Some("Project Tutor Note".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(proj_note.summary.stage, "research");
+        let proj_meta: serde_json::Value = serde_json::from_str(&proj_note.metadata_json).unwrap();
+        assert_eq!(proj_meta["researchProjectId"].as_str(), Some(proj.id.as_str()));
+
+        // Research artifacts list surfaces saved research tutor notes cleanly
+        let listed = crate::tasks::research_artifacts_list(&conn, Some(&proj.id), None).unwrap();
+        assert!(listed.iter().any(|a| a.id == paper_note.summary.id));
+        assert!(listed.iter().any(|a| a.id == proj_note.summary.id));
     }
 }

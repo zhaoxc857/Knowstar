@@ -1072,6 +1072,7 @@ export function ResearchProjectPage() {
             synthesisArtifacts.some((a) => a.id === activeArtifactDetail.summary.id) &&
             (activeArtifactDetail.summary.skillId === "ks.research.compare-matrix" ? (
               <CompareMatrixView
+                key={activeArtifactDetail.summary.id}
                 artifact={activeArtifactDetail.summary}
                 contentMd={activeArtifactDetail.contentMd}
                 citations={activeArtifactDetail.citations}
@@ -1272,18 +1273,34 @@ export function ResearchProjectPage() {
                             type="button"
                             size="sm"
                             data-testid="simulate-rebuttal-btn"
-                            onClick={() =>
+                            onClick={() => {
+                              let targetPaper = reviewPaper;
+                              try {
+                                const parsed = JSON.parse(
+                                  activeArtifactDetail.metadataJson || "{}",
+                                ) as { paperId?: unknown };
+                                if (typeof parsed.paperId === "string" && parsed.paperId.trim()) {
+                                  const matched = projectPapers.find(
+                                    (p) => p.id === parsed.paperId,
+                                  );
+                                  if (matched) {
+                                    targetPaper = matched;
+                                  }
+                                }
+                              } catch {
+                                // Fall back to currently selected reviewPaper
+                              }
                               openTutor(
                                 {
                                   scopeType: "paper",
-                                  scopeId: reviewPaper.id,
-                                  materialId: reviewPaper.materialId,
+                                  scopeId: targetPaper.id,
+                                  materialId: targetPaper.materialId,
                                   artifactId: activeArtifactDetail.summary.id,
-                                  label: reviewPaper.title,
+                                  label: targetPaper.title,
                                 },
                                 { draftPrompt: t("research.workspace.review.rebuttalPrompt") },
-                              )
-                            }
+                              );
+                            }}
                           >
                             <MessageSquare className="size-3.5" />
                             {t("research.workspace.review.simulateRebuttal")}

@@ -45,11 +45,15 @@ import {
   type CalloutKind,
 } from "./docPlugins";
 
+const RESEARCH_LIBRARY_COURSE_ID = "__research_library__";
+
 export interface DocSelectionContext {
   courseId?: string | null;
   materialId?: string | null;
   planId?: string | null;
   artifactId?: string | null;
+  paperId?: string | null;
+  researchProjectId?: string | null;
   label?: string | null;
 }
 
@@ -930,14 +934,26 @@ export function DocRenderer({
         return;
       }
       const ctx = selectionContext;
-      const scopeType = ctx?.planId
-        ? "plan"
-        : ctx?.courseId
-          ? "course"
-          : ctx?.materialId
-            ? "material"
-            : "global";
-      const scopeId = ctx?.planId ?? ctx?.courseId ?? ctx?.materialId ?? null;
+      const nonSystemCourseId =
+        ctx?.courseId && ctx.courseId !== RESEARCH_LIBRARY_COURSE_ID ? ctx.courseId : null;
+      const scopeType = ctx?.paperId
+        ? "paper"
+        : ctx?.researchProjectId
+          ? "research_project"
+          : ctx?.planId
+            ? "plan"
+            : nonSystemCourseId
+              ? "course"
+              : ctx?.materialId
+                ? "material"
+                : "global";
+      const scopeId =
+        ctx?.paperId ??
+        ctx?.researchProjectId ??
+        ctx?.planId ??
+        nonSystemCourseId ??
+        ctx?.materialId ??
+        null;
       openTutor(
         {
           scopeType,
@@ -976,7 +992,11 @@ export function DocRenderer({
               onClose={() => setFlashcardSeed(null)}
               initialFront={flashcardSeed?.front ?? ""}
               initialBack={flashcardSeed?.back ?? ""}
-              courseId={selectionContext?.courseId ?? null}
+              courseId={
+                selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID
+                  ? null
+                  : (selectionContext?.courseId ?? null)
+              }
               materialId={selectionContext?.materialId ?? null}
               planId={selectionContext?.planId ?? null}
             />

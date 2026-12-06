@@ -251,6 +251,7 @@ pub fn course_list(conn: &Connection, include_implicit: bool) -> AppResult<Vec<C
                 c.created_at, c.updated_at
          FROM course c
          WHERE c.deleted_at IS NULL
+           AND c.is_implicit != 2
            AND (?1 = 1 OR c.is_implicit = 0)
          ORDER BY c.updated_at DESC, c.created_at DESC, c.id DESC",
     )?;
@@ -316,6 +317,11 @@ pub fn course_update(
 }
 
 pub fn course_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
+    if id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        return Err(AppError::invalid_input(
+            "Cannot delete system Research Library container",
+        ));
+    }
     let _ = get_course(conn, id)?;
     let now = now_millis();
     let tx = conn.transaction()?;
@@ -361,6 +367,11 @@ pub fn course_promote(
     title: &str,
     description: Option<&str>,
 ) -> AppResult<Course> {
+    if course_id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        return Err(AppError::invalid_input(
+            "Cannot promote system Research Library container",
+        ));
+    }
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("Course title cannot be empty"));
@@ -2204,5 +2215,26 @@ mod tests {
 
         let moved = material_move_to_course(&mut conn, &m_empty, &c2.id).unwrap();
         assert_eq!(moved.course_id, c2.id);
+    }
+
+    #[test]
+    fn research_library_container_is_hidden_from_course_list_and_protected() {
+        let mut conn = open_memory().unwrap();
+        crate::research::ensure_research_library_course(&conn).unwrap();
+        assert!(course_list(&conn, false).unwrap().is_empty());
+        assert!(course_list(&conn, true).unwrap().is_empty());
+
+        let del_err =
+            course_delete(&mut conn, crate::research::RESEARCH_LIBRARY_COURSE_ID).unwrap_err();
+        assert_eq!(del_err.code, "invalid_input");
+
+        let prom_err = course_promote(
+            &conn,
+            crate::research::RESEARCH_LIBRARY_COURSE_ID,
+            "Hijacked",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(prom_err.code, "invalid_input");
     }
 }

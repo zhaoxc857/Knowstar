@@ -42,6 +42,10 @@ function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskVie
 function invalidateOutputsForTask(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ["knowledgePoints"] });
   void qc.invalidateQueries({ queryKey: ["artifacts"] });
+  void qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
+  void qc.invalidateQueries({ queryKey: ["researchPapers"] });
+  void qc.invalidateQueries({ queryKey: ["researchPaper"] });
+  void qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] });
   void qc.invalidateQueries({ queryKey: ["questions"] });
   void qc.invalidateQueries({ queryKey: ["prereqCheck"] });
   void qc.invalidateQueries({ queryKey: ["attempts"] });

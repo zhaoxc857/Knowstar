@@ -449,7 +449,9 @@ export function TutorDrawer() {
               scopeKind={
                 context.scopeType === "course" ||
                 context.scopeType === "plan" ||
-                context.scopeType === "material"
+                context.scopeType === "material" ||
+                context.scopeType === "paper" ||
+                context.scopeType === "research_project"
                   ? context.scopeType
                   : undefined
               }

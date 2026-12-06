@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use rusqlite::Connection;
 
@@ -1039,6 +1040,27 @@ pub fn research_citations_export(
             .join("\n"),
     };
 
+    if let Some(raw_out) = input
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let path = PathBuf::from(raw_out);
+        if path.is_dir() {
+            return Err(AppError::invalid_input(format!(
+                "outputPath must be a file path, got directory: {}",
+                path.display()
+            )));
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, content.as_bytes())?;
+    }
+
     Ok(CitationExportResult {
         format: input.format,
         content,
@@ -1098,5 +1120,49 @@ mod tests {
             ml_parsed[0].authors,
             vec!["Erwin Schrödinger", "Albert Einstein"]
         );
+    }
+
+    #[test]
+    fn research_citations_export_writes_file_when_output_path_given_and_rejects_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        let paper = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Attention Is All You Need".to_string(),
+                authors: Some(vec!["Ashish Vaswani".to_string()]),
+                year: Some(2017),
+                venue: Some("NeurIPS".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let out_file = dir.path().join("nested").join("refs.bib");
+        let res = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id.clone()],
+                format: CitationExportFormat::Bibtex,
+                output_path: Some(out_file.to_string_lossy().to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(res.count, 1);
+        assert!(out_file.is_file());
+        let written = std::fs::read_to_string(&out_file).unwrap();
+        assert_eq!(written, res.content);
+        assert!(written.contains("Attention Is All You Need"));
+
+        let err = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id],
+                format: CitationExportFormat::Bibtex,
+                output_path: Some(dir.path().to_string_lossy().to_string()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
     }
 }

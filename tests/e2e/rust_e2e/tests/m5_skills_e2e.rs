@@ -1185,14 +1185,15 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
         vec!["community.brainstorming".to_string()]
     );
 
-    let conn = state.db.lock().unwrap();
-    let detail = tutor_session_get(&conn, &sess.id).unwrap();
-    let last_msg = detail.messages.last().unwrap();
-    assert_eq!(
-        last_msg.auto_selected_skill_ids,
-        vec!["community.brainstorming".to_string()]
-    );
-    drop(conn);
+    {
+        let conn = state.db.lock().unwrap();
+        let detail = tutor_session_get(&conn, &sess.id).unwrap();
+        let last_msg = detail.messages.last().unwrap();
+        assert_eq!(
+            last_msg.auto_selected_skill_ids,
+            vec!["community.brainstorming".to_string()]
+        );
+    }
 
     // 2. Manual addon_skill_ids + smart_skill_mode: true caps auto-selection to (4 - manual)
     {

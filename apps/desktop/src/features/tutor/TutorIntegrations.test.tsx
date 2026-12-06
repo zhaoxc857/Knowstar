@@ -241,4 +241,203 @@ describe("Tutor context integrations", () => {
     expect(state.context.kpId).toBe("kp1");
     expect(state.context.mistakeId).toBe("ms1");
   });
+
+  it("opens TutorDrawer with paper scope from MaterialReaderPage header button when viewing a research paper", async () => {
+    const paperMat: Material = {
+      ...SAMPLE_MATERIAL,
+      id: "m_paper_1",
+      courseId: "__research_library__",
+      title: "Attention.pdf",
+    };
+    vi.spyOn(api, "materialGet").mockResolvedValue({
+      material: paperMat,
+      sections: [
+        {
+          id: "s1",
+          materialId: "m_paper_1",
+          parentId: null,
+          ord: 0,
+          level: 1,
+          title: "Introduction",
+          pageStart: 1,
+          pageEnd: 3,
+        },
+      ],
+      textContent: "# Introduction\nScaled dot-product attention.",
+      slideImages: [],
+    });
+    vi.spyOn(api, "courseList").mockResolvedValue([]);
+    vi.spyOn(api, "researchPaperGetByMaterial").mockResolvedValue({
+      id: "paper_42",
+      materialId: "m_paper_1",
+      materialParseStatus: "ready",
+      title: "Attention Is All You Need",
+      authors: ["Ashish Vaswani"],
+      year: 2017,
+      venue: "NeurIPS",
+      abstractText: "Transformers",
+      doi: "10.48550/arXiv.1706.03762",
+      arxivId: "1706.03762",
+      s2Id: null,
+      openalexId: null,
+      url: null,
+      pdfUrl: null,
+      isOpenAccess: true,
+      citationCount: 1000,
+      referenceCount: 40,
+      bibtexRaw: null,
+      tags: [],
+      readStatus: "reading",
+      rating: 0,
+      tldrJson: null,
+      reproChecklistJson: null,
+      sourceProvider: "arxiv",
+      projectIds: [],
+      noteCount: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    vi.spyOn(api, "researchNoteList").mockResolvedValue([]);
+
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_paper_1?page=1",
+      path: "/reader/:materialId",
+    });
+
+    await screen.findByTestId("reader-tab-notes");
+    fireEvent.click(screen.getByTestId("reader-ask-tutor-btn"));
+
+    const state = useTutorDrawerStore.getState();
+    expect(state.isOpen).toBe(true);
+    expect(state.context.scopeType).toBe("paper");
+    expect(state.context.scopeId).toBe("paper_42");
+    expect(state.context.materialId).toBe("m_paper_1");
+    expect(state.context.label).toBe("Attention Is All You Need");
+  });
+
+  it("opens TutorDrawer with paper or research_project scope from ArtifactDetailPage for research artifacts", async () => {
+    const paperArtifact: ArtifactDetail = {
+      summary: {
+        id: "art_paper",
+        courseId: "__research_library__",
+        materialId: "m_paper_1",
+        planId: null,
+        taskId: "t_r1",
+        skillId: "ks.research.quick-card",
+        stage: "research",
+        outputType: "document",
+        title: "Quick Card: Attention",
+        outLang: "en-US",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "# Quick Card",
+      sectionIds: [],
+      citations: {},
+      metadataJson: JSON.stringify({ paperId: "paper_42", researchProjectId: "proj_9" }),
+    };
+    vi.spyOn(api, "artifactGet").mockResolvedValue(paperArtifact);
+
+    const first = renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_paper",
+      path: "/artifacts/:artifactId",
+    });
+
+    fireEvent.click(await screen.findByTestId("artifact-ask-tutor-btn"));
+    let state = useTutorDrawerStore.getState();
+    expect(state.isOpen).toBe(true);
+    expect(state.context.scopeType).toBe("paper");
+    expect(state.context.scopeId).toBe("paper_42");
+    expect(state.context.artifactId).toBe("art_paper");
+    first.unmount();
+
+    const projArtifact: ArtifactDetail = {
+      ...paperArtifact,
+      summary: {
+        ...paperArtifact.summary,
+        id: "art_proj",
+        courseId: null,
+        materialId: null,
+        skillId: "ks.research.compare-matrix",
+        title: "Compare Matrix",
+      },
+      metadataJson: JSON.stringify({ researchProjectId: "proj_9", paperIds: ["p1", "p2"] }),
+    };
+    vi.spyOn(api, "artifactGet").mockResolvedValue(projArtifact);
+
+    renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_proj",
+      path: "/artifacts/:artifactId",
+    });
+
+    fireEvent.click(await screen.findByTestId("artifact-ask-tutor-btn"));
+    state = useTutorDrawerStore.getState();
+    expect(state.isOpen).toBe(true);
+    expect(state.context.scopeType).toBe("research_project");
+    expect(state.context.scopeId).toBe("proj_9");
+    expect(state.context.artifactId).toBe("art_proj");
+  });
+
+  it("opens TutorDrawer with paper scope when selecting text inside a research artifact DocRenderer", async () => {
+    const paperArtifact: ArtifactDetail = {
+      summary: {
+        id: "art_paper_sel",
+        courseId: "__research_library__",
+        materialId: "m_paper_1",
+        planId: null,
+        taskId: "t_r1",
+        skillId: "ks.research.three-pass",
+        stage: "research",
+        outputType: "document",
+        title: "Three Pass Notes",
+        outLang: "en-US",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "Multi-head attention jointly attends to information from different subspaces.",
+      sectionIds: [],
+      citations: {},
+      metadataJson: JSON.stringify({ paperId: "paper_99", researchProjectId: "proj_9" }),
+    };
+    vi.spyOn(api, "artifactGet").mockResolvedValue(paperArtifact);
+
+    renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_paper_sel",
+      path: "/artifacts/:artifactId",
+    });
+
+    const para = await screen.findByText(/Multi-head attention jointly attends/);
+    const textNode = para.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 20);
+    range.getBoundingClientRect = () =>
+      ({
+        top: 120,
+        left: 160,
+        bottom: 140,
+        right: 260,
+        width: 100,
+        height: 20,
+        x: 160,
+        y: 120,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+
+    fireEvent.mouseUp(screen.getByTestId("doc-renderer"));
+    expect(await screen.findByTestId("selection-action-menu")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("selection-action-explain"));
+
+    const state = useTutorDrawerStore.getState();
+    expect(state.isOpen).toBe(true);
+    expect(state.context.scopeType).toBe("paper");
+    expect(state.context.scopeId).toBe("paper_99");
+    expect(state.context.artifactId).toBe("art_paper_sel");
+    expect(state.context.scopeId).not.toBe("__research_library__");
+  });
 });

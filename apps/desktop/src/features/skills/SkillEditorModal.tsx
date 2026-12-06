@@ -12,8 +12,24 @@ import {
   type SkillStage,
 } from "@/lib/ipc";
 
-const STAGES: SkillStage[] = ["learn", "any", "preview", "practice", "mistakes", "review"];
-const SCOPES: SkillScope[] = ["course", "plan", "material", "section", "mistake"];
+const STAGES: SkillStage[] = [
+  "learn",
+  "any",
+  "preview",
+  "practice",
+  "mistakes",
+  "review",
+  "research",
+];
+const SCOPES: SkillScope[] = [
+  "course",
+  "plan",
+  "material",
+  "section",
+  "mistake",
+  "paper",
+  "research_project",
+];
 const OUTPUT_TYPES = [
   "document",
   "knowledge_points",

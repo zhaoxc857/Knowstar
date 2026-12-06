@@ -1344,7 +1344,8 @@
       },
       "copyCitations": "Copy citations",
       "copiedCitations": "Copied",
-      "saveCitationsFile": "Save to file"
+      "saveCitationsFile": "Save to file",
+      "citationsSaved": "Citations saved: {{path}}"
     },
     "importModal": {
       "title": "Import Academic Papers",

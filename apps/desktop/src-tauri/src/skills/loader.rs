@@ -3546,5 +3546,25 @@ mod tests {
         assert!(!toggled.enabled);
         seed_research_skills(&conn).unwrap();
         assert!(!skill_get(&conn, "ks.research.idea-spark").unwrap().enabled);
+
+        // Recommended Research Hub community addons must declare paper & research_project scopes
+        for slug in [
+            "community.brainstorming",
+            "community.scientific-critical-thinking",
+            "community.literature-review",
+            "community.research-paper-writing",
+        ] {
+            let detail = skill_get(&conn, slug).unwrap();
+            assert!(
+                detail.scope.iter().any(|s| s == "paper"),
+                "expected {slug} to include paper scope, got {:?}",
+                detail.scope
+            );
+            assert!(
+                detail.scope.iter().any(|s| s == "research_project"),
+                "expected {slug} to include research_project scope, got {:?}",
+                detail.scope
+            );
+        }
     }
 }

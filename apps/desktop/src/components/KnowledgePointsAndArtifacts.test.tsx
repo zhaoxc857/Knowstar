@@ -465,4 +465,74 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(await screen.findByTestId("plan-fallback")).toHaveTextContent("/plans/plan_9?tab=artifacts");
   });
+
+  it("falls back to Research Hub routes instead of __research_library__ for research artifacts", async () => {
+    const projPaperArtifact: ArtifactDetail = {
+      summary: {
+        id: "art_res_proj",
+        courseId: "__research_library__",
+        materialId: "m_paper_1",
+        planId: null,
+        taskId: "t_r1",
+        skillId: "ks.research.three-pass",
+        stage: "research",
+        outputType: "document",
+        title: "Three-Pass Notes",
+        outLang: "zh-CN",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "# Three Pass",
+      sectionIds: [],
+      citations: {},
+      metadataJson: JSON.stringify({ researchProjectId: "proj_7", paperId: "paper_3" }),
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "artifact_get") return projPaperArtifact;
+      return undefined;
+    });
+
+    function ResearchSpy() {
+      const loc = useLocation();
+      return <div data-testid="research-fallback">{loc.pathname}</div>;
+    }
+
+    const first = renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_res_proj",
+      path: "/artifacts/:artifactId",
+      extraRoutes: [
+        <Route key="res-proj" path="/research/:projectId" element={<ResearchSpy />} />,
+        <Route key="res-home" path="/research" element={<ResearchSpy />} />,
+      ],
+    });
+
+    await screen.findByTestId("artifact-detail-page");
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(await screen.findByTestId("research-fallback")).toHaveTextContent("/research/proj_7");
+    first.unmount();
+
+    const standalonePaperArtifact: ArtifactDetail = {
+      ...projPaperArtifact,
+      summary: { ...projPaperArtifact.summary, id: "art_res_solo" },
+      metadataJson: JSON.stringify({ paperId: "paper_3" }),
+    };
+    mockIPC((cmd) => {
+      if (cmd === "artifact_get") return standalonePaperArtifact;
+      return undefined;
+    });
+
+    renderWithProviders(<ArtifactDetailPage />, {
+      route: "/artifacts/art_res_solo",
+      path: "/artifacts/:artifactId",
+      extraRoutes: [
+        <Route key="res-home" path="/research" element={<ResearchSpy />} />,
+      ],
+    });
+
+    await screen.findByTestId("artifact-detail-page");
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(await screen.findByTestId("research-fallback")).toHaveTextContent("/research");
+  });
 });

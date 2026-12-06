@@ -708,4 +708,55 @@ describe("SkillsPage", () => {
     expect(warnBanner).toHaveTextContent("附带脚本已默认禁用");
     expect(warnBanner).toHaveTextContent("scripts/helper.py");
   });
+
+  it("supports creating a custom research skill with research stage and paper/research_project scopes in Visual Mode", async () => {
+    const savedInputs: SaveCustomSkillInput[] = [];
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") return Array.from(store.values()).map(toSummary);
+      if (cmd === "skill_get") return store.get(String(a.slug))!;
+      if (cmd === "skill_save_custom") {
+        const input = a.input as SaveCustomSkillInput;
+        savedInputs.push(input);
+        const created: SkillDetail = {
+          ...CUSTOM_DETAIL,
+          id: input.id ?? "custom.paper-critic",
+          stage: input.stage ?? "research",
+          scope: input.scope ?? ["paper", "research_project"],
+          promptTemplates: input.promptTemplates,
+        };
+        store.set(created.id, created);
+        return created;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    fireEvent.click(await screen.findByTestId("skills-create-btn"));
+    await screen.findByTestId("skill-editor-modal");
+
+    fireEvent.change(screen.getByTestId("skill-editor-slug"), {
+      target: { value: "custom.paper-critic" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-zh"), {
+      target: { value: "论文批判阅读" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-name-en"), {
+      target: { value: "Paper Critic" },
+    });
+    fireEvent.change(screen.getByTestId("skill-editor-stage"), {
+      target: { value: "research" },
+    });
+    expect((screen.getByTestId("skill-editor-stage") as HTMLSelectElement).value).toBe("research");
+
+    fireEvent.click(screen.getByTestId("skill-editor-scope-paper"));
+    fireEvent.click(screen.getByTestId("skill-editor-scope-research_project"));
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+
+    await waitFor(() => expect(savedInputs).toHaveLength(1));
+    expect(savedInputs[0].stage).toBe("research");
+    expect(savedInputs[0].scope).toContain("paper");
+    expect(savedInputs[0].scope).toContain("research_project");
+  });
 });

@@ -323,7 +323,7 @@ def _run_dry_run(mode: str, milestones: Set[str], tier: str) -> List[StepResult]
     results.append(
         _run_step(
             "rust_e2e_clippy",
-            ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets"],
+            ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets", "--all-features"],
         )
     )
 
@@ -533,7 +533,7 @@ def main() -> int:
             results.append(_run_step("rust_core_test", ["cargo", "test", "--manifest-path", str(SRC_TAURI_CARGO)]))
             results.append(_run_step("rust_core_clippy", ["cargo", "clippy", "--manifest-path", str(SRC_TAURI_CARGO), "--all-targets"]))
             results.append(_run_step("rust_e2e_m0", ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "m0_e2e"]))
-            results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets"]))
+            results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets", "--all-features"]))
             results.append(_run_step("sidecar_unit_test", ["uv", "--directory", str(SIDECAR_DIR), "run", "pytest"]))
             results.append(
                 _run_step(
@@ -694,7 +694,7 @@ def main() -> int:
         # 5. R2, M4, M5 & M6 Tier 1/2/Smoke checks (guarded until milestone implementations land)
         if "r2" in milestones and args.tier in ("1", "2", "all"):
             if "m0" not in milestones:
-                results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets"]))
+                results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets", "--all-features"]))
             r2_sidecar = E2E_ROOT / "sidecar_e2e" / "test_sidecar_r2.py"
             if r2_sidecar.is_file():
                 results.append(

@@ -15,10 +15,13 @@ import { api, type SandboxRuntimeError } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const MAX_REPAIR_ROUNDS = 2;
+const RESEARCH_LIBRARY_COURSE_ID = "__research_library__";
 
-function parseInteractiveMetadata(metadataJson: string): {
+function parseArtifactMetadata(metadataJson: string): {
   repairRounds: number;
   templateSlug: string | null;
+  researchProjectId: string | null;
+  paperId: string | null;
 } {
   try {
     const parsed = JSON.parse(metadataJson) as Record<string, unknown>;
@@ -30,10 +33,37 @@ function parseInteractiveMetadata(metadataJson: string): {
       typeof parsed.templateSlug === "string" && parsed.templateSlug.trim()
         ? parsed.templateSlug.trim()
         : null;
-    return { repairRounds: rounds, templateSlug };
+    const researchProjectId =
+      typeof parsed.researchProjectId === "string" && parsed.researchProjectId.trim()
+        ? parsed.researchProjectId.trim()
+        : null;
+    const paperId =
+      typeof parsed.paperId === "string" && parsed.paperId.trim()
+        ? parsed.paperId.trim()
+        : null;
+    return { repairRounds: rounds, templateSlug, researchProjectId, paperId };
   } catch {
-    return { repairRounds: 0, templateSlug: null };
+    return { repairRounds: 0, templateSlug: null, researchProjectId: null, paperId: null };
   }
+}
+
+function resolveArtifactFallbackRoute(
+  summary: { planId: string | null; courseId: string | null } | undefined,
+  meta: { researchProjectId: string | null; paperId: string | null },
+): string {
+  if (meta.researchProjectId) {
+    return `/research/${meta.researchProjectId}`;
+  }
+  if (meta.paperId || summary?.courseId === RESEARCH_LIBRARY_COURSE_ID) {
+    return "/research";
+  }
+  if (summary?.planId) {
+    return `/plans/${summary.planId}?tab=artifacts`;
+  }
+  if (summary?.courseId) {
+    return `/courses/${summary.courseId}?tab=artifacts`;
+  }
+  return "/";
 }
 
 export function ArtifactDetailPage() {
@@ -85,14 +115,13 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
     mutationFn: () => api.artifactDelete(artifactId!),
     onMutate: () => setActionError(null),
     onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["artifacts"] });
-      const s = artifactQuery.data?.summary;
-      const fallback = s?.planId
-        ? `/plans/${s.planId}?tab=artifacts`
-        : s?.courseId
-          ? `/courses/${s.courseId}?tab=artifacts`
-          : "/";
-      handleBack(fallback);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["artifacts"] }),
+        qc.invalidateQueries({ queryKey: ["researchArtifacts"] }),
+      ]);
+      const data = artifactQuery.data;
+      const meta = parseArtifactMetadata(data?.metadataJson ?? "{}");
+      handleBack(resolveArtifactFallbackRoute(data?.summary, meta));
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -144,7 +173,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   }, []);
 
   const parsedMeta = useMemo(
-    () => parseInteractiveMetadata(artifactQuery.data?.metadataJson ?? "{}"),
+    () => parseArtifactMetadata(artifactQuery.data?.metadataJson ?? "{}"),
     [artifactQuery.data?.metadataJson],
   );
 
@@ -177,11 +206,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   const isInteractive = summary.outputType === "interactive_html";
   const repairRound = repairRoundOverride ?? parsedMeta.repairRounds;
   const repairExhausted = repairRound >= MAX_REPAIR_ROUNDS;
-  const fallbackRoute = summary.planId
-    ? `/plans/${summary.planId}?tab=artifacts`
-    : summary.courseId
-      ? `/courses/${summary.courseId}?tab=artifacts`
-      : "/";
+  const fallbackRoute = resolveArtifactFallbackRoute(summary, parsedMeta);
   const citationCount = Object.keys(citations ?? {}).length;
   const dateFmt = new Intl.DateTimeFormat(i18n.language, {
     dateStyle: "medium",
@@ -221,22 +246,35 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             variant="outline"
             size="sm"
             data-testid="artifact-ask-tutor-btn"
-            onClick={() =>
+            onClick={() => {
+              const scopeType = parsedMeta.paperId
+                ? "paper"
+                : parsedMeta.researchProjectId
+                  ? "research_project"
+                  : summary.planId
+                    ? "plan"
+                    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
+                      ? "course"
+                      : summary.materialId
+                        ? "material"
+                        : "global";
+              const scopeId = parsedMeta.paperId
+                ? parsedMeta.paperId
+                : parsedMeta.researchProjectId
+                  ? parsedMeta.researchProjectId
+                  : summary.planId
+                    ? summary.planId
+                    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
+                      ? summary.courseId
+                      : (summary.materialId ?? null);
               openTutor({
-                scopeType: summary.planId
-                  ? "plan"
-                  : summary.courseId
-                    ? "course"
-                    : summary.materialId
-                      ? "material"
-                      : "global",
-                scopeId:
-                  summary.planId ?? summary.courseId ?? summary.materialId ?? null,
+                scopeType,
+                scopeId,
                 materialId: summary.materialId,
                 artifactId: summary.id,
                 label: summary.title,
-              })
-            }
+              });
+            }}
           >
             <Sparkles className="size-3.5 text-primary" />
             {t("tutor.askAction")}
@@ -399,6 +437,8 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
                 materialId: summary.materialId,
                 planId: summary.planId,
                 artifactId: summary.id,
+                paperId: parsedMeta.paperId,
+                researchProjectId: parsedMeta.researchProjectId,
                 label: summary.title,
               }}
             />

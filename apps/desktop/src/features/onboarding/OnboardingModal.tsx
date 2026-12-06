@@ -44,6 +44,11 @@ export interface OnboardingModalProps {
 const THEMES: Theme[] = ["system", "light", "dark"];
 
 export function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
+  if (!isOpen) return null;
+  return <OnboardingModalBody onClose={onClose} />;
+}
+
+function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
@@ -72,19 +77,7 @@ export function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
   const providersQuery = useQuery({
     queryKey: ["providers"],
     queryFn: async () => (await api.providersList()) ?? [],
-    enabled: isOpen,
   });
-
-  useEffect(() => {
-    if (!isOpen) return;
-    setStep(1);
-    setModelSuccess(null);
-    setModelError(null);
-    setImportedMaterial(null);
-    setImportError(null);
-    setImportProgress(null);
-    lastUpsertedProviderRef.current = null;
-  }, [isOpen]);
 
   const isBusy = finishing || testingModel || importingMaterial;
 
@@ -108,7 +101,6 @@ export function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
   };
 
   useEffect(() => {
-    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !isBusy) {
         void completeAndClose();
@@ -117,9 +109,7 @@ export function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, isBusy]);
-
-  if (!isOpen) return null;
+  }, [isBusy]);
 
   const selectPreset = (nextPreset: "deepseek" | "custom") => {
     setPreset(nextPreset);

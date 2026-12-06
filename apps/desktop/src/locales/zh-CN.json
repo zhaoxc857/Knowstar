@@ -1344,7 +1344,8 @@
       },
       "copyCitations": "复制引用文本",
       "copiedCitations": "已复制",
-      "saveCitationsFile": "保存为文件"
+      "saveCitationsFile": "保存为文件",
+      "citationsSaved": "已保存引文文件：{{path}}"
     },
     "importModal": {
       "title": "导入学术文献",

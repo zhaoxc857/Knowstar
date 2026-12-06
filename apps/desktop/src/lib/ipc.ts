@@ -1810,6 +1810,7 @@ export interface PaperNoteUpsertInput {
 export interface CitationExportInput {
   paperIds: string[];
   format: CitationExportFormat;
+  outputPath?: string | null;
 }
 
 export interface CitationExportResult {

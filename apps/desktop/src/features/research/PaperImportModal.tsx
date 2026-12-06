@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, FileUp, FolderOpen, Info, Loader2, X } from "lucide-react";
@@ -32,6 +32,24 @@ export function PaperImportModal({
   defaultTab = "identifier",
   onImported,
 }: PaperImportModalProps) {
+  if (!isOpen) return null;
+  return (
+    <PaperImportModalBody
+      key={`${defaultProjectId ?? ""}:${defaultTab}`}
+      onClose={onClose}
+      defaultProjectId={defaultProjectId}
+      defaultTab={defaultTab}
+      onImported={onImported}
+    />
+  );
+}
+
+function PaperImportModalBody({
+  onClose,
+  defaultProjectId = null,
+  defaultTab = "identifier",
+  onImported,
+}: Omit<PaperImportModalProps, "isOpen">) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
@@ -62,10 +80,17 @@ export function PaperImportModal({
   const projectsQuery = useQuery({
     queryKey: ["researchProjects"],
     queryFn: async () => (await api.researchProjectList()) ?? [],
-    enabled: isOpen,
   });
 
-  if (!isOpen) return null;
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, onClose]);
 
   const projectIdOrNull = targetProjectId.trim() || null;
 
@@ -179,19 +204,27 @@ export function PaperImportModal({
   };
 
   const pickDirectory = async (setter: (dir: string) => void) => {
-    const picked = await open({ directory: true, multiple: false });
-    if (typeof picked === "string" && picked.trim()) {
-      setter(picked.trim());
+    try {
+      const picked = await open({ directory: true, multiple: false });
+      if (typeof picked === "string" && picked.trim()) {
+        setter(picked.trim());
+      }
+    } catch (err) {
+      setErrorMsg(errorText(err));
     }
   };
 
   const pickLocalPdf = async () => {
-    const picked = await open({
-      multiple: false,
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-    });
-    if (typeof picked === "string" && picked.trim()) {
-      setLocalPdfPath(picked.trim());
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (typeof picked === "string" && picked.trim()) {
+        setLocalPdfPath(picked.trim());
+      }
+    } catch (err) {
+      setErrorMsg(errorText(err));
     }
   };
 

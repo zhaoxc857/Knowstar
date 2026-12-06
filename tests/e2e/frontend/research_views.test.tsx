@@ -727,6 +727,24 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
       });
       await waitFor(() => expect(preview.value).toContain("Vaswani, A."));
 
+      // Save to file invokes research_citations_export with the native dialog outputPath
+      mockDialogSave.mockResolvedValueOnce("C:\\Exports\\refs.txt");
+      fireEvent.click(screen.getByTestId("citation-export-save-btn"));
+      await waitFor(() =>
+        expect(mockInvoke).toHaveBeenCalledWith(
+          "research_citations_export",
+          expect.objectContaining({
+            input: expect.objectContaining({
+              format: "apa",
+              outputPath: "C:\\Exports\\refs.txt",
+            }),
+          }),
+        ),
+      );
+      expect(await screen.findByTestId("citation-export-saved")).toHaveTextContent(
+        "C:\\Exports\\refs.txt",
+      );
+
       // Close citation modal and test Projects tab creation
       fireEvent.click(screen.getByTestId("citation-export-modal-backdrop"));
       fireEvent.click(screen.getByTestId("research-tab-projects"));
@@ -790,6 +808,14 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
       expect(await within(modal).findByTestId("paper-import-single-success")).toHaveTextContent(
         "Local PDF Paper",
       );
+
+      // Closing and reopening PaperImportModal resets previous success banner & active tab
+      fireEvent.click(screen.getByTestId("paper-import-modal-backdrop"));
+      await waitFor(() => expect(screen.queryByTestId("paper-import-modal")).not.toBeInTheDocument());
+      fireEvent.click(screen.getByTestId("research-import-btn"));
+      const reopened = await screen.findByTestId("paper-import-modal");
+      expect(within(reopened).queryByTestId("paper-import-single-success")).not.toBeInTheDocument();
+      expect(within(reopened).getByTestId("paper-import-identifier-pane")).toBeInTheDocument();
     } finally {
       restore();
     }

@@ -403,6 +403,8 @@ pub struct PaperNoteUpsertInput {
 pub struct CitationExportInput {
     pub paper_ids: Vec<String>,
     pub format: CitationExportFormat,
+    #[serde(default)]
+    pub output_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

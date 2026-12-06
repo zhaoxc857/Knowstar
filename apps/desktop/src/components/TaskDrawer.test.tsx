@@ -1,11 +1,12 @@
+import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import type { TaskDetailView, TaskView } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
-import { TaskDrawer } from "./TaskDrawer";
+import { applyTaskEventToCache, TaskDrawer } from "./TaskDrawer";
 
 const TASKS: TaskView[] = [
   {
@@ -216,5 +217,30 @@ describe("TaskDrawer", () => {
     const cancelFailedBtn = await screen.findByRole("button", { name: "取消任务" });
     fireEvent.click(cancelFailedBtn);
     await waitFor(() => expect(cancelledIds).toContain("t_failed"));
+  });
+
+  it("invalidates researchArtifacts and researchPapers caches when a task completes", () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
+
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[1],
+        id: "t_research",
+        skillId: "ks.research.quick-card",
+        scopeKind: "paper",
+        scopeId: "paper_1",
+        status: "completed",
+        artifactId: "art_r1",
+      },
+      artifactId: "art_r1",
+    });
+
+    const invalidatedKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(invalidatedKeys).toContainEqual(["researchArtifacts"]);
+    expect(invalidatedKeys).toContainEqual(["researchPapers"]);
+    expect(invalidatedKeys).toContainEqual(["researchPaper"]);
+    expect(invalidatedKeys).toContainEqual(["researchPaperByMaterial"]);
   });
 });

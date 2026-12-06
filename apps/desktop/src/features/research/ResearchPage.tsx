@@ -127,6 +127,9 @@ export function ResearchPage() {
   const [citationModalOpen, setCitationModalOpen] = useState(false);
   const [citationFormat, setCitationFormat] = useState<CitationExportFormat>("bibtex");
   const [copiedCitations, setCopiedCitations] = useState(false);
+  const [savingCitations, setSavingCitations] = useState(false);
+  const [citationSavePath, setCitationSavePath] = useState<string | null>(null);
+  const [citationSaveError, setCitationSaveError] = useState<string | null>(null);
 
   // Projects tab state
   const [projectModal, setProjectModal] = useState<{
@@ -465,24 +468,30 @@ export function ResearchPage() {
   };
 
   const handleSaveCitationsFile = async () => {
-    const content = citationExportQuery.data?.content;
-    if (!content) return;
+    if (savingCitations || selectedPaperIds.length === 0) return;
+    setCitationSaveError(null);
+    setCitationSavePath(null);
     const ext =
       citationFormat === "bibtex" ? "bib" : citationFormat === "ris" ? "ris" : "txt";
-    const outputPath = await save({
-      defaultPath: `knowstar-citations.${ext}`,
-      filters: [{ name: citationFormat.toUpperCase(), extensions: [ext] }],
-    });
-    if (typeof outputPath !== "string" || !outputPath.trim()) return;
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `knowstar-citations.${ext}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    try {
+      const outputPath = await save({
+        defaultPath: `knowstar-citations.${ext}`,
+        filters: [{ name: citationFormat.toUpperCase(), extensions: [ext] }],
+      });
+      if (typeof outputPath !== "string" || !outputPath.trim()) return;
+      const targetPath = outputPath.trim();
+      setSavingCitations(true);
+      await api.researchCitationsExport({
+        paperIds: selectedPaperIds,
+        format: citationFormat,
+        outputPath: targetPath,
+      });
+      setCitationSavePath(targetPath);
+    } catch (err) {
+      setCitationSaveError(errorText(err));
+    } finally {
+      setSavingCitations(false);
+    }
   };
 
   const handleCopyCitations = async () => {
@@ -1364,7 +1373,11 @@ export function ResearchPage() {
           data-testid="citation-export-modal-backdrop"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setCitationModalOpen(false);
+            if (e.target === e.currentTarget && !savingCitations) {
+              setCitationModalOpen(false);
+              setCitationSavePath(null);
+              setCitationSaveError(null);
+            }
           }}
         >
           <div
@@ -1389,7 +1402,12 @@ export function ResearchPage() {
                 variant="ghost"
                 size="icon"
                 aria-label={t("common.close")}
-                onClick={() => setCitationModalOpen(false)}
+                disabled={savingCitations}
+                onClick={() => {
+                  setCitationModalOpen(false);
+                  setCitationSavePath(null);
+                  setCitationSaveError(null);
+                }}
               >
                 <X className="size-4" />
               </Button>
@@ -1400,7 +1418,11 @@ export function ResearchPage() {
               <Select
                 data-testid="citation-export-format-select"
                 value={citationFormat}
-                onChange={(e) => setCitationFormat(e.target.value as CitationExportFormat)}
+                onChange={(e) => {
+                  setCitationFormat(e.target.value as CitationExportFormat);
+                  setCitationSavePath(null);
+                  setCitationSaveError(null);
+                }}
               >
                 {CITATION_FORMATS.map((fmt) => (
                   <option key={fmt} value={fmt}>
@@ -1409,6 +1431,26 @@ export function ResearchPage() {
                 ))}
               </Select>
             </div>
+
+            {citationSaveError && (
+              <div
+                role="alert"
+                data-testid="citation-export-error"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+              >
+                {citationSaveError}
+              </div>
+            )}
+
+            {citationSavePath && (
+              <div
+                role="status"
+                data-testid="citation-export-saved"
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+              >
+                {t("research.library.citationsSaved", { path: citationSavePath })}
+              </div>
+            )}
 
             <Textarea
               readOnly
@@ -1436,10 +1478,14 @@ export function ResearchPage() {
                 type="button"
                 size="sm"
                 data-testid="citation-export-save-btn"
-                disabled={!citationExportQuery.data?.content}
+                disabled={!citationExportQuery.data?.content || savingCitations}
                 onClick={() => void handleSaveCitationsFile()}
               >
-                <Download className="size-3.5" />
+                {savingCitations ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Download className="size-3.5" />
+                )}
                 {t("research.library.saveCitationsFile")}
               </Button>
             </div>

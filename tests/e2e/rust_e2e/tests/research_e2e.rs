@@ -993,6 +993,7 @@ ER  -
         CitationExportInput {
             paper_ids: all_ids.clone(),
             format: CitationExportFormat::Bibtex,
+            output_path: None,
         },
     )
     .unwrap();
@@ -1004,6 +1005,7 @@ ER  -
         CitationExportInput {
             paper_ids: all_ids.clone(),
             format: CitationExportFormat::Ris,
+            output_path: None,
         },
     )
     .unwrap();
@@ -1015,6 +1017,7 @@ ER  -
         CitationExportInput {
             paper_ids: all_ids.clone(),
             format: CitationExportFormat::Apa,
+            output_path: None,
         },
     )
     .unwrap();
@@ -1026,6 +1029,7 @@ ER  -
         CitationExportInput {
             paper_ids: all_ids,
             format: CitationExportFormat::Gbt7714,
+            output_path: None,
         },
     )
     .unwrap();
@@ -2491,6 +2495,7 @@ ER  -
             CitationExportInput {
                 paper_ids: vec![bib_paper_id.clone()],
                 format: CitationExportFormat::Bibtex,
+                output_path: None,
             },
         )
         .unwrap();
@@ -2502,6 +2507,7 @@ ER  -
             CitationExportInput {
                 paper_ids: vec![bib_paper_id],
                 format: CitationExportFormat::Apa,
+                output_path: None,
             },
         )
         .unwrap();

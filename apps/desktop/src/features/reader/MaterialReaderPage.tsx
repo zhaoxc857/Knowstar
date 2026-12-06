@@ -260,7 +260,10 @@ function ReaderBody({
       if (researchPaper) {
         await qc.invalidateQueries({ queryKey: ["paperNotes", researchPaper.id] });
       }
-      await qc.invalidateQueries({ queryKey: ["researchPaperByMaterial", materialId] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchPaperByMaterial", materialId] }),
+        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+      ]);
     },
     onError: (err) => setNoteModalError(errorText(err)),
   });
@@ -676,13 +679,13 @@ function ReaderBody({
                   : "") || null;
               const deepest = findDeepestSection(sections, currentPage);
               openTutor({
-                scopeType: "material",
-                scopeId: material.id,
+                scopeType: researchPaper ? "paper" : "material",
+                scopeId: researchPaper ? researchPaper.id : material.id,
                 materialId: material.id,
                 page: currentPage,
                 sectionTitle: deepest?.title ?? null,
                 selectionText: selectedText || activeCitation?.snippet || null,
-                label: material.title,
+                label: researchPaper?.title ?? material.title,
               });
             }}
           >
