@@ -738,7 +738,10 @@ fn create_and_prepare_task(
     Ok((task_view, cancel))
 }
 
-fn register_resume_token(state: &Arc<AppState>, task_id: &str) -> AppResult<CancellationToken> {
+pub(crate) fn register_resume_token(
+    state: &Arc<AppState>,
+    task_id: &str,
+) -> AppResult<CancellationToken> {
     let mut tasks = state
         .tasks
         .lock()
@@ -753,7 +756,7 @@ fn register_resume_token(state: &Arc<AppState>, task_id: &str) -> AppResult<Canc
     Ok(cancel)
 }
 
-fn unregister_task_token(state: &Arc<AppState>, task_id: &str) {
+pub(crate) fn unregister_task_token(state: &Arc<AppState>, task_id: &str) {
     if let Ok(mut tasks) = state.tasks.lock() {
         tasks.remove(task_id);
     }
@@ -815,6 +818,9 @@ pub async fn run_skill_task_to_completion_with_params(
 
 fn ensure_task_skill_enabled(conn: &rusqlite::Connection, task_id: &str) -> AppResult<()> {
     let rec = get_task_record(conn, task_id)?;
+    if rec.view.kind == "agent" {
+        return Ok(());
+    }
     if let Some(ref skill_id) = rec.view.skill_id {
         let _ = get_skill_bundle(conn, skill_id)?;
     }
@@ -1196,9 +1202,19 @@ async fn execute_single_step_record(
                 step_def.step_use.as_str()
             )))
         }
-        StepKind::AgentLoop => Err(AppError::skill_invalid(
-            "StepKind::AgentLoop execution runtime is not enabled in this build",
-        )),
+        StepKind::AgentLoop => {
+            crate::tasks::agent_loop::execute_agent_loop_step(
+                state,
+                task_id,
+                &step_rec.view.id,
+                step_def,
+                scope,
+                env,
+                ctx_val,
+                cancel,
+            )
+            .await
+        }
     };
 
     match exec_result {
@@ -1257,6 +1273,35 @@ async fn execute_task_loop(
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
     let run_res: AppResult<TaskView> = async {
+        // Standalone agent workflow tasks (e.g. LiteratureScoutAgent HITL checkpoint resume)
+        let is_agent_task = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let rec = get_task_record(&conn, task_id)?;
+            rec.view.kind == "agent"
+        };
+        if is_agent_task {
+            let step_recs = {
+                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                get_task_step_records(&conn, task_id)?
+            };
+            let has_remaining = step_recs.iter().any(|s| {
+                !matches!(
+                    s.view.status,
+                    TaskStepStatus::Completed | TaskStepStatus::Skipped
+                )
+            });
+            if has_remaining {
+                return Err(AppError::task_invalid_state(format!(
+                    "Agent task '{task_id}' still has unfinished non-checkpoint steps"
+                )));
+            }
+            let completed_view = {
+                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                finalize_task_completed(&conn, task_id, None)?
+            };
+            return Ok(completed_view);
+        }
+
         let (
             task_rec,
             step_recs,

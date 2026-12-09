@@ -1,0 +1,885 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  FileCode2,
+  FileText,
+  Info,
+  Loader2,
+  Plus,
+  Save,
+  ShieldCheck,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { applyTaskEventToCache } from "@/components/TaskDrawer";
+import { Button } from "@/components/ui/button";
+import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import { useErrorText } from "@/lib/errors";
+import type { AcademicVenue, ArtifactSummary } from "@/lib/ipc";
+import {
+  normalizeAcademicVenue,
+  researchWorkbenchApi,
+  type ClaimAudit,
+  type ClaimAuditStatus,
+  type ClaimAuditorRunResult,
+  type LintSeverity,
+  type ManuscriptLintReport,
+  type ManuscriptSection,
+  type ManuscriptSectionStatus,
+} from "@/lib/researchWorkbenchIpc";
+import { cn } from "@/lib/utils";
+
+const SECTION_STATUSES: readonly ManuscriptSectionStatus[] = [
+  "outline",
+  "draft",
+  "audited",
+  "locked",
+] as const;
+
+function verdictBadgeClass(status: ClaimAuditStatus): string {
+  switch (status) {
+    case "supported":
+      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300";
+    case "overclaimed":
+      return "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300";
+    case "unsupported":
+      return "border-orange-500/40 bg-orange-500/15 text-orange-800 dark:text-orange-300";
+    case "contradicted":
+      return "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300";
+    case "unverified":
+      return "bg-muted text-muted-foreground";
+  }
+}
+
+function lintSeverityClass(sev: LintSeverity): string {
+  switch (sev) {
+    case "error":
+      return "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300";
+    case "warning":
+      return "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300";
+    case "info":
+      return "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300";
+  }
+}
+
+function slugifyTitle(title: string): string {
+  const base = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return base || `sec-${Date.now()}`;
+}
+
+function glossaryToLines(glossary: Record<string, string>): string {
+  return Object.entries(glossary)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("\n");
+}
+
+function linesToGlossary(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sep = line.indexOf(":");
+    if (sep <= 0) continue;
+    const k = line.slice(0, sep).trim();
+    const v = line.slice(sep + 1).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+interface OrderedSectionItem {
+  section: ManuscriptSection;
+  depth: number;
+}
+
+function buildOrderedSectionTree(sections: ManuscriptSection[]): OrderedSectionItem[] {
+  const known = new Set(sections.map((s) => s.id));
+  const byParent = new Map<string | null, ManuscriptSection[]>();
+  for (const sec of sections) {
+    const pid = sec.parentId && known.has(sec.parentId) ? sec.parentId : null;
+    const bucket = byParent.get(pid) ?? [];
+    bucket.push(sec);
+    byParent.set(pid, bucket);
+  }
+  for (const bucket of byParent.values()) {
+    bucket.sort((a, b) => a.ord - b.ord || a.id.localeCompare(b.id));
+  }
+
+  const out: OrderedSectionItem[] = [];
+  const visited = new Set<string>();
+  const walk = (parentId: string | null, depth: number) => {
+    const kids = byParent.get(parentId) ?? [];
+    for (const s of kids) {
+      if (visited.has(s.id)) continue;
+      visited.add(s.id);
+      out.push({ section: s, depth });
+      walk(s.id, depth + 1);
+    }
+  };
+  walk(null, 0);
+  for (const s of sections) {
+    if (!visited.has(s.id)) {
+      out.push({ section: s, depth: 0 });
+    }
+  }
+  return out;
+}
+
+export interface WorkbenchManuscriptPanelProps {
+  projectId: string;
+  onExportCompiledArtifact: (artifact: ArtifactSummary, venue: AcademicVenue) => void;
+}
+
+export function WorkbenchManuscriptPanel({
+  projectId,
+  onExportCompiledArtifact,
+}: WorkbenchManuscriptPanelProps) {
+  const { t, i18n } = useTranslation();
+  const errorText = useErrorText();
+  const qc = useQueryClient();
+
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Selected / edited section state
+  const [selectedSectionId, setSelectedSectionId] = useState<string | null>(null);
+  const [creatingNew, setCreatingNew] = useState(false);
+  const [title, setTitle] = useState("");
+  const [slug, setSlug] = useState("");
+  const [parentId, setParentId] = useState<string>("");
+  const [ord, setOrd] = useState<number>(0);
+  const [status, setStatus] = useState<ManuscriptSectionStatus>("draft");
+  const [draftMd, setDraftMd] = useState("");
+  const [glossaryText, setGlossaryText] = useState("");
+  const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Linter & Claim Auditor state
+  const [lintReport, setLintReport] = useState<ManuscriptLintReport | null>(null);
+  const [forceRecheck, setForceRecheck] = useState(false);
+  const [lastAuditRun, setLastAuditRun] = useState<ClaimAuditorRunResult | null>(null);
+
+  const charterQuery = useQuery({
+    queryKey: ["researchCharter", projectId],
+    queryFn: () => researchWorkbenchApi.charterGet(projectId),
+  });
+
+  const sectionsQuery = useQuery({
+    queryKey: ["researchManuscript", projectId],
+    queryFn: async () => (await researchWorkbenchApi.manuscriptList(projectId)) ?? [],
+  });
+
+  const factsQuery = useQuery({
+    queryKey: ["researchResultFacts", projectId],
+    queryFn: async () => (await researchWorkbenchApi.resultFactsList(projectId)) ?? [],
+  });
+
+  const auditsQuery = useQuery({
+    queryKey: ["researchClaimAudits", projectId],
+    queryFn: async () => (await researchWorkbenchApi.claimAuditsList(projectId)) ?? [],
+  });
+
+  const sections = useMemo(() => sectionsQuery.data ?? [], [sectionsQuery.data]);
+  const orderedTree = useMemo(() => buildOrderedSectionTree(sections), [sections]);
+  const facts = useMemo(() => factsQuery.data ?? [], [factsQuery.data]);
+  const audits = useMemo(() => auditsQuery.data ?? [], [auditsQuery.data]);
+  const targetVenue = normalizeAcademicVenue(charterQuery.data?.targetVenue ?? "neurips");
+
+  const activeSection = useMemo(
+    () => (creatingNew ? null : sections.find((s) => s.id === selectedSectionId) ?? null),
+    [creatingNew, sections, selectedSectionId],
+  );
+
+  // Auto-select first section once loaded
+  useEffect(() => {
+    if (creatingNew) return;
+    if (sections.length === 0) {
+      setSelectedSectionId(null);
+      return;
+    }
+    if (!selectedSectionId || !sections.some((s) => s.id === selectedSectionId)) {
+      const first = orderedTree[0]?.section ?? sections[0];
+      setSelectedSectionId(first.id);
+    }
+  }, [creatingNew, orderedTree, sections, selectedSectionId]);
+
+  // Populate editor fields when activeSection changes
+  useEffect(() => {
+    if (!activeSection) return;
+    setTitle(activeSection.title);
+    setSlug(activeSection.slug);
+    setParentId(activeSection.parentId ?? "");
+    setOrd(activeSection.ord);
+    setStatus(activeSection.status);
+    setDraftMd(activeSection.draftMd);
+    setGlossaryText(glossaryToLines(activeSection.glossary ?? {}));
+  }, [activeSection]);
+
+  const startNewSection = () => {
+    setCreatingNew(true);
+    setSelectedSectionId(null);
+    setTitle("");
+    setSlug("");
+    setParentId("");
+    setOrd(sections.length);
+    setStatus("draft");
+    setDraftMd("");
+    setGlossaryText("");
+    setActionError(null);
+    setNotice(null);
+  };
+
+  const selectExistingSection = (sec: ManuscriptSection) => {
+    setCreatingNew(false);
+    setSelectedSectionId(sec.id);
+    setActionError(null);
+  };
+
+  const saveSectionMutation = useMutation({
+    mutationFn: () => {
+      const cleanTitle = title.trim();
+      const cleanSlug = slug.trim() || slugifyTitle(cleanTitle);
+      return researchWorkbenchApi.manuscriptUpsert({
+        id: creatingNew ? null : activeSection?.id ?? null,
+        projectId,
+        parentId: parentId || null,
+        ord: Number.isFinite(ord) ? ord : 0,
+        slug: cleanSlug,
+        title: cleanTitle,
+        draftMd,
+        glossary: linesToGlossary(glossaryText),
+        status,
+      });
+    },
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSuccess: async (saved) => {
+      setCreatingNew(false);
+      setSelectedSectionId(saved.id);
+      setNotice(t("researchWorkbench.manuscript.sectionSaved", { version: saved.version }));
+      await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const deleteSectionMutation = useMutation({
+    mutationFn: (sectionId: string) =>
+      researchWorkbenchApi.manuscriptDelete(projectId, sectionId),
+    onMutate: () => setActionError(null),
+    onSuccess: async () => {
+      setSelectedSectionId(null);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] }),
+        qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] }),
+      ]);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const runLintMutation = useMutation({
+    mutationFn: () => researchWorkbenchApi.manuscriptLint(projectId),
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSuccess: (report) => {
+      setLintReport(report);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const runAuditorMutation = useMutation({
+    mutationFn: () =>
+      researchWorkbenchApi.runClaimAuditor(
+        {
+          projectId,
+          forceRecheck,
+          outLang: i18n.language,
+        },
+        (ev) => applyTaskEventToCache(qc, ev),
+      ),
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSuccess: async (res) => {
+      setLastAuditRun(res);
+      setLintReport(res.lintReport);
+      setNotice(
+        res.llmCalled
+          ? t("researchWorkbench.manuscript.auditorCompleteNotice", {
+              delta: res.deltaClaimsCount,
+              skipped: res.skippedClaimsCount,
+            })
+          : t("researchWorkbench.manuscript.auditorSkippedAllNotice", {
+              skipped: res.skippedClaimsCount,
+            }),
+      );
+      await qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] });
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const compileExportMutation = useMutation({
+    mutationFn: () =>
+      researchWorkbenchApi.manuscriptCompileArtifact({
+        projectId,
+        resolveFacts: true,
+        includeGlossary: true,
+      }),
+    onMutate: () => setActionError(null),
+    onSuccess: async (compiled) => {
+      await qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
+      onExportCompiledArtifact(compiled.summary, targetVenue);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const insertFactPlaceholder = (factCode: string) => {
+    const token = `{{fact:${factCode}}}`;
+    const el = draftTextareaRef.current;
+    if (!el) {
+      setDraftMd((prev) => (prev ? `${prev} ${token}` : token));
+      return;
+    }
+    const start = el.selectionStart ?? draftMd.length;
+    const end = el.selectionEnd ?? draftMd.length;
+    const next = `${draftMd.slice(0, start)}${token}${draftMd.slice(end)}`;
+    setDraftMd(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const auditsBySection = useMemo(() => {
+    const map = new Map<string, ClaimAudit[]>();
+    for (const a of audits) {
+      const key = a.sectionId ?? "__unassigned__";
+      const list = map.get(key) ?? [];
+      list.push(a);
+      map.set(key, list);
+    }
+    return map;
+  }, [audits]);
+
+  const verdictCounts = useMemo(() => {
+    const out: Record<ClaimAuditStatus, number> = {
+      supported: 0,
+      overclaimed: 0,
+      unsupported: 0,
+      contradicted: 0,
+      unverified: 0,
+    };
+    for (const a of audits) {
+      out[a.auditStatus] = (out[a.auditStatus] ?? 0) + 1;
+    }
+    return out;
+  }, [audits]);
+
+  return (
+    <div className="space-y-4" data-testid="workbench-manuscript-panel">
+      {/* Action Toolbar */}
+      <Card>
+        <CardContent className="flex flex-wrap items-center justify-between gap-2 pt-4 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="run-rust-linter-btn"
+              disabled={runLintMutation.isPending || sections.length === 0}
+              onClick={() => runLintMutation.mutate()}
+            >
+              {runLintMutation.isPending ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <FileCode2 className="size-3.5" />
+              )}
+              {t("researchWorkbench.manuscript.runLinterBtn")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="run-claim-auditor-btn"
+              disabled={runAuditorMutation.isPending || sections.length === 0}
+              onClick={() => runAuditorMutation.mutate()}
+            >
+              {runAuditorMutation.isPending ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="size-3.5" />
+              )}
+              {t("researchWorkbench.manuscript.runAuditorBtn")}
+            </Button>
+            <label className="inline-flex items-center gap-1.5 text-muted-foreground">
+              <input
+                type="checkbox"
+                data-testid="auditor-force-recheck-checkbox"
+                checked={forceRecheck}
+                onChange={(e) => setForceRecheck(e.target.checked)}
+              />
+              {t("researchWorkbench.manuscript.forceRecheck")}
+            </label>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            data-testid="export-venue-latex-btn"
+            disabled={compileExportMutation.isPending || sections.length === 0}
+            onClick={() => compileExportMutation.mutate()}
+          >
+            {compileExportMutation.isPending ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Download className="size-3.5" />
+            )}
+            {t("researchWorkbench.manuscript.exportVenueBtn", {
+              venue: targetVenue.toUpperCase(),
+            })}
+          </Button>
+        </CardContent>
+      </Card>
+
+      {actionError && (
+        <div
+          role="alert"
+          data-testid="manuscript-error-banner"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
+          {actionError}
+        </div>
+      )}
+      {notice && (
+        <div
+          role="status"
+          data-testid="manuscript-status-notice"
+          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+        >
+          {notice}
+        </div>
+      )}
+
+      {/* Main Split: Section Tree (Left) + Editor (Right) */}
+      <div className="grid gap-4 lg:grid-cols-12">
+        {/* Section Tree */}
+        <Card className="lg:col-span-4" data-testid="manuscript-tree-card">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+            <CardTitle className="text-sm">
+              {t("researchWorkbench.manuscript.sectionsTitle")} ({sections.length})
+            </CardTitle>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="new-section-btn"
+              onClick={startNewSection}
+            >
+              <Plus className="size-3.5" />
+              {t("researchWorkbench.manuscript.newSectionBtn")}
+            </Button>
+          </CardHeader>
+          <CardContent className="space-y-1.5 text-xs">
+            {orderedTree.length === 0 ? (
+              <p className="py-6 text-center text-muted-foreground">
+                {t("researchWorkbench.manuscript.noSections")}
+              </p>
+            ) : (
+              orderedTree.map(({ section, depth }) => {
+                const secAudits = auditsBySection.get(section.id) ?? [];
+                const hasBlocking = secAudits.some(
+                  (a) => a.auditStatus === "unsupported" || a.auditStatus === "contradicted",
+                );
+                const selected = !creatingNew && selectedSectionId === section.id;
+                return (
+                  <div
+                    key={section.id}
+                    style={{ paddingLeft: `${Math.min(depth, 3) * 14}px` }}
+                  >
+                    <div
+                      className={cn(
+                        "flex items-center justify-between gap-1 rounded-md border px-2.5 py-2 transition-colors",
+                        selected
+                          ? "border-primary bg-primary/10"
+                          : "border-border/70 hover:bg-muted/50",
+                      )}
+                    >
+                      <button
+                        type="button"
+                        data-testid={`section-tree-item-${section.id}`}
+                        onClick={() => selectExistingSection(section)}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <FileText className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate font-medium">{section.title}</span>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {hasBlocking && (
+                          <span
+                            title={t("researchWorkbench.manuscript.blockingClaimsHint")}
+                            className="size-2 rounded-full bg-rose-500"
+                          />
+                        )}
+                        <Badge className="bg-muted text-[10px]">v{section.version}</Badge>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
+                          data-testid={`delete-section-${section.id}`}
+                          onClick={() => deleteSectionMutation.mutate(section.id)}
+                        >
+                          <Trash2 className="size-3" />
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Section Editor */}
+        <Card className="lg:col-span-8" data-testid="manuscript-editor-card">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+            <div>
+              <CardTitle className="text-sm">
+                {creatingNew
+                  ? t("researchWorkbench.manuscript.creatingSection")
+                  : activeSection
+                    ? `${activeSection.title} (v${activeSection.version})`
+                    : t("researchWorkbench.manuscript.selectOrCreateSection")}
+              </CardTitle>
+              <CardDescription className="text-xs">
+                {t("researchWorkbench.manuscript.editorHint")}
+              </CardDescription>
+            </div>
+            {(creatingNew || activeSection) && (
+              <Button
+                type="button"
+                size="sm"
+                data-testid="save-section-btn"
+                disabled={!title.trim() || saveSectionMutation.isPending}
+                onClick={() => saveSectionMutation.mutate()}
+              >
+                {saveSectionMutation.isPending ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Save className="size-3.5" />
+                )}
+                {t("researchWorkbench.manuscript.saveSectionBtn")}
+              </Button>
+            )}
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            {!creatingNew && !activeSection ? (
+              <div className="py-10 text-center text-muted-foreground">
+                <Button type="button" size="sm" onClick={startNewSection}>
+                  <Plus className="size-3.5" />
+                  {t("researchWorkbench.manuscript.createFirstSection")}
+                </Button>
+              </div>
+            ) : (
+              <>
+                <div className="grid gap-2 sm:grid-cols-4">
+                  <div className="space-y-1 sm:col-span-2">
+                    <Label className="text-[11px]">
+                      {t("researchWorkbench.manuscript.titleLabel")}
+                    </Label>
+                    <Input
+                      data-testid="section-title-input"
+                      value={title}
+                      onChange={(e) => {
+                        setTitle(e.target.value);
+                        if (creatingNew) setSlug(slugifyTitle(e.target.value));
+                      }}
+                      placeholder="Introduction"
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">
+                      {t("researchWorkbench.manuscript.slugLabel")}
+                    </Label>
+                    <Input
+                      data-testid="section-slug-input"
+                      value={slug}
+                      onChange={(e) => setSlug(e.target.value)}
+                      placeholder="introduction"
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">
+                      {t("researchWorkbench.manuscript.statusLabel")}
+                    </Label>
+                    <Select
+                      data-testid="section-status-select"
+                      value={status}
+                      onChange={(e) => setStatus(e.target.value as ManuscriptSectionStatus)}
+                      className="h-8 text-xs"
+                    >
+                      {SECTION_STATUSES.map((st) => (
+                        <option key={st} value={st}>
+                          {t(`researchWorkbench.manuscript.statuses.${st}`)}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="grid gap-2 sm:grid-cols-4">
+                  <div className="space-y-1 sm:col-span-3">
+                    <Label className="text-[11px]">
+                      {t("researchWorkbench.manuscript.parentLabel")}
+                    </Label>
+                    <Select
+                      value={parentId}
+                      onChange={(e) => setParentId(e.target.value)}
+                      className="h-8 text-xs"
+                    >
+                      <option value="">{t("researchWorkbench.manuscript.topLevel")}</option>
+                      {sections
+                        .filter((s) => s.id !== activeSection?.id)
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.title}
+                          </option>
+                        ))}
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px]">
+                      {t("researchWorkbench.manuscript.orderLabel")}
+                    </Label>
+                    <Input
+                      type="number"
+                      value={ord}
+                      onChange={(e) => setOrd(Number(e.target.value))}
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Quick-Insert Result Fact Chips */}
+                {facts.length > 0 && (
+                  <div className="space-y-1">
+                    <Label className="text-[11px] text-muted-foreground">
+                      {t("researchWorkbench.manuscript.insertFactChips")}
+                    </Label>
+                    <div className="flex flex-wrap gap-1.5" data-testid="fact-chips-bar">
+                      {facts.slice(0, 20).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          data-testid={`insert-fact-chip-${f.factCode}`}
+                          onClick={() => insertFactPlaceholder(f.factCode)}
+                          className="rounded border border-primary/30 bg-primary/5 px-2 py-0.5 font-mono text-[11px] text-primary hover:bg-primary/15"
+                        >
+                          {`{{fact:${f.factCode}}}`} · {f.metric}: {f.value}
+                          {f.unit ?? ""}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1">
+                  <Label className="text-[11px]">
+                    {t("researchWorkbench.manuscript.draftMdLabel")}
+                  </Label>
+                  <Textarea
+                    ref={draftTextareaRef}
+                    data-testid="section-draft-textarea"
+                    rows={10}
+                    value={draftMd}
+                    onChange={(e) => setDraftMd(e.target.value)}
+                    placeholder={t("researchWorkbench.manuscript.draftPlaceholder")}
+                    className="font-mono text-xs leading-5"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-[11px]">
+                    {t("researchWorkbench.manuscript.glossaryLabel")}
+                  </Label>
+                  <Textarea
+                    rows={2}
+                    value={glossaryText}
+                    onChange={(e) => setGlossaryText(e.target.value)}
+                    placeholder="SFA: Sparse Flash Attention"
+                    className="font-mono text-xs"
+                  />
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Deterministic Rust Linter Results */}
+      {lintReport && (
+        <Card data-testid="manuscript-lint-report">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <FileCode2 className="size-4 text-primary" />
+                {t("researchWorkbench.manuscript.lintReportTitle")} ({lintReport.targetVenue.toUpperCase()})
+              </CardTitle>
+              <CardDescription className="text-xs">
+                {t("researchWorkbench.manuscript.lintZeroTokenDesc")}
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-1.5 text-xs">
+              <Badge className={lintSeverityClass("error")} data-testid="lint-error-count">
+                {lintReport.errorCount} {t("researchWorkbench.manuscript.lintErrors")}
+              </Badge>
+              <Badge className={lintSeverityClass("warning")} data-testid="lint-warning-count">
+                {lintReport.warningCount} {t("researchWorkbench.manuscript.lintWarnings")}
+              </Badge>
+              <Badge className={lintSeverityClass("info")}>
+                {lintReport.infoCount} {t("researchWorkbench.manuscript.lintInfo")}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent>
+            {lintReport.issues.length === 0 ? (
+              <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="size-4" />
+                {t("researchWorkbench.manuscript.lintClean")}
+              </div>
+            ) : (
+              <ul className="space-y-2 text-xs" data-testid="lint-issues-list">
+                {lintReport.issues.map((issue, idx) => (
+                  <li
+                    key={`${issue.code}-${issue.sectionId ?? "global"}-${idx}`}
+                    data-testid={`lint-issue-${issue.code}`}
+                    className={cn("rounded-md border p-2.5", lintSeverityClass(issue.severity))}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 font-medium">
+                      {issue.severity === "error" ? (
+                        <XCircle className="size-3.5 shrink-0" />
+                      ) : issue.severity === "warning" ? (
+                        <AlertTriangle className="size-3.5 shrink-0" />
+                      ) : (
+                        <Info className="size-3.5 shrink-0" />
+                      )}
+                      <span className="font-mono text-[11px]">{issue.code}</span>
+                      {issue.sectionTitle && <span>· {issue.sectionTitle}</span>}
+                      {issue.line && <span>(L{issue.line})</span>}
+                    </div>
+                    <p className="mt-1 text-xs">{issue.message}</p>
+                    {issue.snippet && (
+                      <pre className="mt-1 overflow-x-auto rounded bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground">
+                        {issue.snippet}
+                      </pre>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Isolated Claim & Citation Audit Ledger */}
+      <Card data-testid="claim-audits-card">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <ShieldCheck className="size-4 text-primary" />
+              {t("researchWorkbench.manuscript.auditsTitle")} ({audits.length})
+            </CardTitle>
+            <CardDescription className="text-xs">
+              {t("researchWorkbench.manuscript.auditsDesc")}
+              {lastAuditRun && (
+                <span className="ml-2 font-medium text-foreground">
+                  ({t("researchWorkbench.manuscript.deltaStats", {
+                    extracted: lastAuditRun.extractedClaimsCount,
+                    delta: lastAuditRun.deltaClaimsCount,
+                    skipped: lastAuditRun.skippedClaimsCount,
+                  })})
+                </span>
+              )}
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            {(
+              ["supported", "overclaimed", "unsupported", "contradicted", "unverified"] as const
+            ).map((st) => (
+              <Badge
+                key={st}
+                data-testid={`audit-count-${st}`}
+                className={cn("text-[10px]", verdictBadgeClass(st))}
+              >
+                {t(`researchWorkbench.manuscript.verdicts.${st}`)}: {verdictCounts[st]}
+              </Badge>
+            ))}
+          </div>
+        </CardHeader>
+        <CardContent>
+          {audits.length === 0 ? (
+            <p className="py-6 text-center text-xs text-muted-foreground">
+              {t("researchWorkbench.manuscript.noAudits")}
+            </p>
+          ) : (
+            <div className="space-y-2.5" data-testid="claim-audits-list">
+              {audits.map((audit) => (
+                <div
+                  key={audit.id}
+                  data-testid={`claim-audit-${audit.claimCode}`}
+                  className="space-y-1.5 rounded-lg border border-border p-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge className="bg-muted font-mono text-[11px]">
+                        {audit.claimCode}
+                      </Badge>
+                      <Badge
+                        data-testid={`claim-verdict-${audit.claimCode}`}
+                        className={cn("text-[11px]", verdictBadgeClass(audit.auditStatus))}
+                      >
+                        {t(`researchWorkbench.manuscript.verdicts.${audit.auditStatus}`)}
+                      </Badge>
+                    </div>
+                    <span
+                      title={audit.claimHash}
+                      className="font-mono text-[10px] text-muted-foreground"
+                    >
+                      SHA-256: {audit.claimHash.slice(0, 10)}
+                    </span>
+                  </div>
+                  <p className="font-medium text-foreground">{audit.claimText}</p>
+                  {audit.auditorNote && (
+                    <p className="text-muted-foreground">{audit.auditorNote}</p>
+                  )}
+                  {Array.isArray(audit.evidenceLinks) && audit.evidenceLinks.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {audit.evidenceLinks.map((link, idx) => (
+                        <Badge key={idx} className="bg-muted/60 font-mono text-[10px]">
+                          {typeof link === "string" ? link : JSON.stringify(link)}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

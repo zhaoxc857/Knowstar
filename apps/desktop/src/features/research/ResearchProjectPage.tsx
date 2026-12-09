@@ -30,10 +30,14 @@ import { CitationGraphView } from "@/features/research/CitationGraphView";
 import { CompareMatrixView } from "@/features/research/CompareMatrixView";
 import { PaperImportModal } from "@/features/research/PaperImportModal";
 import { ReproChecklistPanel } from "@/features/research/ReproChecklistPanel";
+import { WorkbenchManuscriptPanel } from "@/features/research/WorkbenchManuscriptPanel";
+import { WorkbenchResultsPanel } from "@/features/research/WorkbenchResultsPanel";
+import { WorkbenchScoutPanel } from "@/features/research/WorkbenchScoutPanel";
 import { useErrorText } from "@/lib/errors";
 import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
 import {
   api,
+  type AcademicVenue,
   type ArtifactSummary,
   type CitationExportFormat,
   type ProjectPaperRole,
@@ -43,7 +47,15 @@ import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
-type ProjectTab = "papers" | "reading" | "synthesis" | "review" | "graph";
+type ProjectTab =
+  | "papers"
+  | "reading"
+  | "synthesis"
+  | "review"
+  | "graph"
+  | "scout"
+  | "results"
+  | "manuscript";
 
 const ROLES: readonly ProjectPaperRole[] = ["core", "baseline", "survey", "related"] as const;
 const MAX_COMPARE_MATRIX_PAPERS = 50;
@@ -58,7 +70,10 @@ function parseProjectTab(raw: string | null): ProjectTab {
     raw === "reading" ||
     raw === "synthesis" ||
     raw === "review" ||
-    raw === "graph"
+    raw === "graph" ||
+    raw === "scout" ||
+    raw === "results" ||
+    raw === "manuscript"
   ) {
     return raw;
   }
@@ -119,6 +134,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
     review: string | null;
   }>({ reading: null, synthesis: null, review: null });
   const [exportModalArtifact, setExportModalArtifact] = useState<ArtifactSummary | null>(null);
+  const [exportModalVenue, setExportModalVenue] = useState<AcademicVenue>("neurips");
 
   // Synthesis tab state
   const [synthesisPaperIds, setSynthesisPaperIds] = useState<string[]>([]);
@@ -487,29 +503,37 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         </div>
       </div>
 
-      {/* 5 Workspace Tabs */}
+      {/* Workspace + P1 Workbench Tabs */}
       <div
         role="tablist"
         className="inline-flex flex-wrap rounded-lg border border-border bg-muted/40 p-1 text-xs"
       >
-        {(["papers", "reading", "synthesis", "review", "graph"] as const).map((tabKey) => (
-          <button
-            key={tabKey}
-            type="button"
-            role="tab"
-            aria-selected={activeTab === tabKey}
-            data-testid={`project-tab-${tabKey}`}
-            onClick={() => setActiveTab(tabKey)}
-            className={cn(
-              "rounded-md px-3 py-1.5 font-medium transition-colors",
-              activeTab === tabKey
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {t(`research.workspace.tabs.${tabKey}`)}
-          </button>
-        ))}
+        {(
+          ["papers", "reading", "synthesis", "review", "graph", "scout", "results", "manuscript"] as const
+        ).map((tabKey) => {
+          const isWorkbenchTab =
+            tabKey === "scout" || tabKey === "results" || tabKey === "manuscript";
+          return (
+            <button
+              key={tabKey}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tabKey}
+              data-testid={`project-tab-${tabKey}`}
+              onClick={() => setActiveTab(tabKey)}
+              className={cn(
+                "rounded-md px-3 py-1.5 font-medium transition-colors",
+                activeTab === tabKey
+                  ? "bg-background text-foreground shadow-xs"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              {isWorkbenchTab
+                ? t(`researchWorkbench.tabs.${tabKey}`)
+                : t(`research.workspace.tabs.${tabKey}`)}
+            </button>
+          );
+        })}
       </div>
 
       {actionError && (
@@ -1400,6 +1424,33 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         </div>
       )}
 
+      {/* TAB 6: LITERATURE SCOUT, PRISMA & EVIDENCE MATRIX */}
+      {activeTab === "scout" && (
+        <div data-testid="project-scout-tab">
+          <WorkbenchScoutPanel projectId={project.id} projectPapers={projectPapers} />
+        </div>
+      )}
+
+      {/* TAB 7: DETERMINISTIC RESULT FACTS */}
+      {activeTab === "results" && (
+        <div data-testid="project-results-tab">
+          <WorkbenchResultsPanel projectId={project.id} />
+        </div>
+      )}
+
+      {/* TAB 8: SECTIONED MANUSCRIPT & CLAIM AUDITOR */}
+      {activeTab === "manuscript" && (
+        <div data-testid="project-manuscript-tab">
+          <WorkbenchManuscriptPanel
+            projectId={project.id}
+            onExportCompiledArtifact={(artifact, venue) => {
+              setExportModalVenue(venue);
+              setExportModalArtifact(artifact);
+            }}
+          />
+        </div>
+      )}
+
       <PaperImportModal
         isOpen={importModalOpen}
         onClose={() => setImportModalOpen(false)}
@@ -1411,7 +1462,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         onClose={() => setExportModalArtifact(null)}
         artifacts={exportModalArtifact ? [exportModalArtifact] : []}
         projectId={project.id}
-        defaultVenue="neurips"
+        defaultVenue={exportModalVenue}
         availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html", "latex_zip"]}
       />
     </div>

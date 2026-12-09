@@ -1,3 +1,4 @@
+pub mod agent_loop;
 pub mod estimator;
 pub mod repo;
 pub mod runner;
@@ -6,6 +7,10 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
+pub use agent_loop::{
+    AgentLoopOutcome, AgentLoopRequest, AgentToolTraceEntry, execute_agent_loop_step,
+    run_agent_loop,
+};
 pub use estimator::estimate_skill_cost;
 pub use repo::{
     artifact_delete, artifact_get, artifacts_list, chunks_resolve, knowledge_points_list,

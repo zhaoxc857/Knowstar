@@ -304,7 +304,40 @@ pub fn estimate_skill_cost_with_addons_and_papers(
                 }
                 StepKind::AgentLoop => {
                     step_count += 1;
-                    record_call(step.role.as_deref(), &step.id, content_tokens + 600, 800)?;
+                    let agent_manifest = step
+                        .with
+                        .get("agent")
+                        .or_else(|| step.with.get("agentId"))
+                        .or_else(|| step.with.get("agent_id"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| {
+                            crate::agents::AgentRegistry::builtin()
+                                .get(id.trim())
+                                .cloned()
+                        });
+                    let effective_role = step.role.as_deref().or_else(|| {
+                        agent_manifest
+                            .as_ref()
+                            .map(|m| m.default_role.as_str())
+                    });
+                    let max_turns = step
+                        .with
+                        .get("maxTurns")
+                        .or_else(|| step.with.get("max_turns"))
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            agent_manifest
+                                .as_ref()
+                                .map(|m| m.budgets.max_turns as u64)
+                        })
+                        .unwrap_or(3)
+                        .clamp(1, 4);
+                    record_call(
+                        effective_role,
+                        &step.id,
+                        content_tokens.min(12_000) + 600 * max_turns,
+                        450 * max_turns,
+                    )?;
                 }
             }
         }

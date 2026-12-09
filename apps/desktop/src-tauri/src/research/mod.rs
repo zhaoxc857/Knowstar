@@ -1,3 +1,4 @@
+pub mod agents_runner;
 pub mod bibtex;
 pub mod citations;
 pub mod download;
@@ -7,7 +8,16 @@ pub mod linter;
 pub mod providers;
 pub mod types;
 pub mod workbench;
+pub mod workbench_commands;
 pub mod zotero;
+
+pub use agents_runner::{
+    ApproveScoutCheckpointInput, ApproveScoutCheckpointResult, ClaimAuditorRunResult,
+    ExtractedManuscriptClaim, LiteratureScoutRunResult, RunClaimAuditorInput,
+    RunLiteratureScoutInput, approve_literature_scout_checkpoint, extract_manuscript_claims,
+    run_claim_citation_auditor, run_claim_citation_auditor_with_tools, run_literature_scout,
+    run_literature_scout_with_tools,
+};
 
 pub use bibtex::{
     format_apa7, format_bibtex, format_gbt7714, format_ris, parse_bibliography,
@@ -49,5 +59,8 @@ pub use workbench::{
     list_claim_audits, list_manuscript_sections, list_paper_evidence, list_result_facts,
     list_screening, upsert_charter, upsert_claim_audit, upsert_manuscript_section,
     upsert_paper_evidence, upsert_result_fact, upsert_screening,
+};
+pub use workbench_commands::{
+    CompileManuscriptInput, compile_manuscript_to_artifact, delete_manuscript_section,
 };
 pub use zotero::{research_paper_import_bib, research_zotero_scan_import};

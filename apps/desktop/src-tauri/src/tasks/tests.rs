@@ -3907,3 +3907,182 @@ output:
     let cancelled = cancel_task(&state, &paused2.id, &noop_emitter()).unwrap();
     assert_eq!(cancelled.status, TaskStatus::Cancelled);
 }
+
+#[tokio::test]
+async fn task_runner_agent_loop_step_executes_tools_and_feeds_checkpoint() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_db(&data_dir.path().join("agent_loop_runner.db")).unwrap();
+    seed_builtin_skills(&conn).unwrap();
+
+    let project_id = {
+        let proj = crate::research::research_project_upsert(
+            &conn,
+            crate::research::ResearchProjectInput {
+                title: "Runner AgentLoop Project".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::research::upsert_result_fact(
+            &conn,
+            crate::research::ResultFactUpsertInput {
+                project_id: proj.id.clone(),
+                fact_code: Some("N001".to_string()),
+                metric: "Accuracy".to_string(),
+                value: "95.1".to_string(),
+                unit: Some("%".to_string()),
+                status: Some(crate::research::ResultFactStatus::Observed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        proj.id
+    };
+
+    let skill_yaml = r##"
+id: custom.agent-loop-hitl
+version: "2.0.0"
+name: { zh-CN: "代理循环测试", en-US: "Agent Loop Test" }
+description: { zh-CN: "测试 AgentLoop", en-US: "Test StepKind::AgentLoop" }
+stage: research
+scope: [research_project]
+steps:
+  - id: audit
+    use: agent_loop
+    role: main
+    with:
+      agent: claim-citation-auditor
+      maxTurns: 4
+      maxToolCalls: 6
+      auditScope: "Verify N001"
+  - id: approve_audit
+    use: checkpoint
+    with:
+      kind: audit_review
+      summary: "{{ audit.output.finalText }}"
+  - id: finalize
+    use: render
+    with:
+      template: "# Audit Report\n\n{{ audit.output.finalText }}\n\nApproved: {{ step_outputs.approve_audit.approved }}"
+output:
+  type: document
+  from: "{{ finalize.output }}"
+"##;
+    let now = now_millis();
+    conn.execute(
+        "INSERT INTO skill (id, slug, version, source, stage, scope_json, name_json, description_json, definition_yaml, prompt_templates_json, enabled, created_at, updated_at)
+         VALUES (?1, 'custom.agent-loop-hitl', '2.0.0', 'custom', 'research', '[\"research_project\"]', '{\"zh-CN\":\"代理\",\"en-US\":\"Agent\"}', '{\"zh-CN\":\"测试\",\"en-US\":\"Test\"}', ?2, '{}', 1, ?3, ?3)",
+        params!["sk_agent_loop_1", skill_yaml, now],
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let call_idx = Arc::new(AtomicUsize::new(0));
+
+    struct TwoTurnToolResponder(Arc<AtomicUsize>);
+    impl Respond for TwoTurnToolResponder {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_facts_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "lookup_result_facts",
+                                    "arguments": "{\"factCodes\":[\"N001\"]}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": { "prompt_tokens": 90, "completion_tokens": 20 }
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "Verified Accuracy = 95.1% (N001)."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 130, "completion_tokens": 18 }
+                }))
+            }
+        }
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(TwoTurnToolResponder(Arc::clone(&call_idx)))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    // Estimate cost works with AgentLoop manifest lookup
+    {
+        let conn = state.db.lock().unwrap();
+        let est = estimate_skill_cost(
+            &conn,
+            state.secrets.as_ref(),
+            &RunSkillRequest {
+                skill_id: "custom.agent-loop-hitl".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                section_ids: None,
+                detail: None,
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(est.step_count, 3);
+        assert!(est.prompt_tokens > 0);
+    }
+
+    // Run until checkpoint pause
+    let paused = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "custom.agent-loop-hitl".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: project_id,
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: Some("AgentLoop Integration".to_string()),
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(paused.status, TaskStatus::AwaitingApproval);
+    assert_eq!(paused.actual_prompt_tokens, 220);
+    assert_eq!(paused.actual_completion_tokens, 38);
+
+    // Approve checkpoint and finish
+    let completed = task_approve_checkpoint(
+        &state,
+        &paused.id,
+        r#"{"approved":true}"#,
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.status, TaskStatus::Completed);
+    let aid = completed.artifact_id.expect("expected rendered artifact");
+    let conn = state.db.lock().unwrap();
+    let art = artifact_get(&conn, &aid).unwrap();
+    assert!(art.content_md.contains("Verified Accuracy = 95.1% (N001)."));
+}

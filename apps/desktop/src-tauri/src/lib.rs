@@ -246,6 +246,26 @@ pub fn run() {
             tutor::agent_commands::agent_session_start,
             tutor::agent_commands::agent_session_get,
             tutor::agent_commands::agent_session_send,
+            // === P1 Research Workbench & Agents ===
+            research::workbench_commands::research_charter_get,
+            research::workbench_commands::research_charter_upsert,
+            research::workbench_commands::research_screening_list,
+            research::workbench_commands::research_screening_decide,
+            research::workbench_commands::research_run_literature_scout,
+            research::workbench_commands::research_approve_scout_checkpoint,
+            research::workbench_commands::research_evidence_list,
+            research::workbench_commands::research_evidence_upsert,
+            research::workbench_commands::research_result_facts_list,
+            research::workbench_commands::research_result_facts_upsert,
+            research::workbench_commands::research_result_facts_import_file,
+            research::workbench_commands::research_result_facts_import_text,
+            research::workbench_commands::research_manuscript_list,
+            research::workbench_commands::research_manuscript_upsert,
+            research::workbench_commands::research_manuscript_delete,
+            research::workbench_commands::research_manuscript_lint,
+            research::workbench_commands::research_claim_audits_list,
+            research::workbench_commands::research_run_claim_auditor,
+            research::workbench_commands::research_manuscript_compile_artifact,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

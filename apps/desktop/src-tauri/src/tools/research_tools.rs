@@ -1,0 +1,2195 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rusqlite::{OptionalExtension, params};
+use serde_json::json;
+
+use crate::error::{AppError, AppResult};
+use crate::research::citations::fetch_citation_graph_with_endpoints;
+use crate::research::library::{
+    S2_API_KEY_SECRET_NAME, find_existing_paper_id, normalize_arxiv_id, normalize_doi,
+    research_note_list, research_paper_get,
+};
+use crate::research::linter::run_manuscript_linters;
+use crate::research::providers::{
+    ParsedIdentifier, ProviderEndpoints, lookup_by_identifier_with_endpoints,
+    parse_paper_identifier, search_papers_with_endpoints,
+};
+use crate::research::types::{
+    AcademicProviderId, CitationEdgeKind, CitationGraphFetchInput, PaperSearchInput,
+};
+use crate::research::workbench::{
+    ClaimAuditStatus, ClaimAuditUpsertInput, ResearchScreeningUpsertInput, ResultFactStatus,
+    ScreeningStage, list_result_facts, list_screening, sha256_hex, upsert_claim_audit,
+    upsert_screening,
+};
+use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput, ToolRegistry};
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn opt_str<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| args.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_project_id(ctx: &ToolContext, args: &serde_json::Value) -> AppResult<String> {
+    if let Some(pid) = opt_str(args, &["projectId", "project_id"]) {
+        return Ok(pid.to_string());
+    }
+    if ctx.scope_kind.eq_ignore_ascii_case("research_project") && !ctx.scope_id.trim().is_empty() {
+        return Ok(ctx.scope_id.trim().to_string());
+    }
+    Err(AppError::invalid_input(
+        "Missing projectId (and current tool context is not scoped to a research_project)",
+    ))
+}
+
+fn parse_provider_id(raw: &str) -> Option<AcademicProviderId> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "arxiv" => Some(AcademicProviderId::Arxiv),
+        "openalex" => Some(AcademicProviderId::Openalex),
+        "semantic_scholar" | "s2" | "semanticscholar" => Some(AcademicProviderId::SemanticScholar),
+        "crossref" => Some(AcademicProviderId::Crossref),
+        _ => None,
+    }
+}
+
+fn normalize_title_key(title: &str) -> String {
+    title
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ============================================================================
+// 1. search_academic_providers (ReadOnly)
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchAcademicProvidersTool {
+    endpoints: ProviderEndpoints,
+}
+
+impl SearchAcademicProvidersTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoints(endpoints: ProviderEndpoints) -> Self {
+        Self { endpoints }
+    }
+}
+
+#[async_trait]
+impl AgentTool for SearchAcademicProvidersTool {
+    fn name(&self) -> &'static str {
+        "search_academic_providers"
+    }
+
+    fn description(&self) -> &'static str {
+        "Search academic paper providers (arXiv, OpenAlex, Semantic Scholar, Crossref) with optional year and open-access filters, returning deduplicated compact metadata hits."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query string (keywords, method names, benchmarks, or quoted phrases)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum results per provider (1-30, default 10).",
+                    "minimum": 1,
+                    "maximum": 30
+                },
+                "providers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["arxiv", "openalex", "semantic_scholar", "crossref"]
+                    },
+                    "description": "Optional subset of providers to query. Defaults to all four providers."
+                },
+                "yearFrom": {
+                    "type": "integer",
+                    "description": "Optional inclusive minimum publication year."
+                },
+                "yearTo": {
+                    "type": "integer",
+                    "description": "Optional inclusive maximum publication year."
+                },
+                "openAccessOnly": {
+                    "type": "boolean",
+                    "description": "If true, restrict to open-access papers or papers with PDF URLs."
+                },
+                "sortBy": {
+                    "type": "string",
+                    "enum": ["relevance", "citations", "year"],
+                    "description": "Optional sort order for merged hits."
+                }
+            },
+            "required": ["query"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let query = opt_str(&args, &["query"])
+            .ok_or_else(|| {
+                AppError::invalid_input("search_academic_providers requires non-empty 'query'")
+            })?
+            .to_string();
+
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 30) as u32)
+            .unwrap_or(10);
+
+        let providers: Option<Vec<AcademicProviderId>> = args
+            .get("providers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().and_then(parse_provider_id))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
+        let year_from = args
+            .get("yearFrom")
+            .or_else(|| args.get("year_from"))
+            .and_then(|v| v.as_i64())
+            .map(|y| y as i32);
+        let year_to = args
+            .get("yearTo")
+            .or_else(|| args.get("year_to"))
+            .and_then(|v| v.as_i64())
+            .map(|y| y as i32);
+        let open_access_only = args
+            .get("openAccessOnly")
+            .or_else(|| args.get("open_access_only"))
+            .and_then(|v| v.as_bool());
+        let sort_by = opt_str(&args, &["sortBy", "sort_by"]).map(ToOwned::to_owned);
+
+        let resp = search_papers_with_endpoints(
+            &ctx.state,
+            PaperSearchInput {
+                query: query.clone(),
+                providers,
+                year_from,
+                year_to,
+                open_access_only,
+                sort_by,
+                limit: Some(limit),
+            },
+            &self.endpoints,
+        )
+        .await?;
+
+        let compact_hits: Vec<serde_json::Value> = resp
+            .results
+            .iter()
+            .take(limit as usize * 2)
+            .map(|r| {
+                let authors_capped: Vec<String> = r.authors.iter().take(6).cloned().collect();
+                let abstract_snippet = r
+                    .abstract_text
+                    .as_deref()
+                    .map(|a| truncate_chars(a.trim(), 360));
+                let canonical_ext_id = r
+                    .doi
+                    .as_ref()
+                    .map(|d| format!("doi:{d}"))
+                    .or_else(|| r.arxiv_id.as_ref().map(|a| format!("arxiv:{a}")))
+                    .unwrap_or_else(|| r.external_id.clone());
+                json!({
+                    "externalId": canonical_ext_id,
+                    "title": r.title,
+                    "authors": authors_capped,
+                    "year": r.year,
+                    "venue": r.venue,
+                    "doi": r.doi,
+                    "arxivId": r.arxiv_id,
+                    "openalexId": r.openalex_id,
+                    "s2Id": r.s2_id,
+                    "citationCount": r.citation_count,
+                    "isOpenAccess": r.is_open_access,
+                    "pdfUrl": r.pdf_url,
+                    "abstractSnippet": abstract_snippet,
+                    "inLibraryPaperId": r.in_library_paper_id,
+                    "sources": r.sources,
+                })
+            })
+            .collect();
+
+        let summary_text = if compact_hits.is_empty() {
+            format!(
+                "No papers matched query '{query}'. Provider statuses: {}",
+                serde_json::to_string(&resp.provider_statuses).unwrap_or_default()
+            )
+        } else {
+            let mut lines = Vec::with_capacity(compact_hits.len() + 1);
+            lines.push(format!(
+                "Found {} deduplicated hit(s) for query '{}':",
+                compact_hits.len(),
+                query
+            ));
+            for (idx, h) in compact_hits.iter().enumerate() {
+                let title = h.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let year = h
+                    .get("year")
+                    .and_then(|v| v.as_i64())
+                    .map(|y| y.to_string())
+                    .unwrap_or_else(|| "n.d.".to_string());
+                let venue = h.get("venue").and_then(|v| v.as_str()).unwrap_or("");
+                let ext_id = h.get("externalId").and_then(|v| v.as_str()).unwrap_or("");
+                let cites = h.get("citationCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                let in_lib = h
+                    .get("inLibraryPaperId")
+                    .and_then(|v| v.as_str())
+                    .map(|id| format!(" [in_library:{id}]"))
+                    .unwrap_or_default();
+                let snippet = h
+                    .get("abstractSnippet")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                lines.push(format!(
+                    "{}. [{}] {} ({}, {}, cites={}){}{}",
+                    idx + 1,
+                    ext_id,
+                    title,
+                    year,
+                    if venue.is_empty() { "unknown venue" } else { venue },
+                    cites,
+                    in_lib,
+                    if snippet.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n   Abstract: {snippet}")
+                    }
+                ));
+            }
+            lines.join("\n")
+        };
+
+        Ok(ToolOutput::ok(
+            summary_text,
+            Some(json!({
+                "query": query,
+                "hitCount": compact_hits.len(),
+                "hits": compact_hits,
+                "providerStatuses": resp.provider_statuses,
+            })),
+        ))
+    }
+}
+
+// ============================================================================
+// 2. fetch_citation_neighbors (ReadOnly)
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchCitationNeighborsTool {
+    endpoints: ProviderEndpoints,
+}
+
+impl FetchCitationNeighborsTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoints(endpoints: ProviderEndpoints) -> Self {
+        Self { endpoints }
+    }
+}
+
+async fn fetch_external_s2_neighbors(
+    http: &reqwest::Client,
+    endpoints: &ProviderEndpoints,
+    s2_api_key: Option<&str>,
+    external_id: &str,
+    want_refs: bool,
+    want_cites: bool,
+    limit: usize,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, Option<String>) {
+    let trimmed = external_id.trim();
+    let s2_lookup_id = if let Some(doi) = normalize_doi(Some(trimmed))
+        && (trimmed.to_ascii_lowercase().starts_with("doi:")
+            || trimmed.to_ascii_lowercase().contains("doi.org/")
+            || trimmed.starts_with("10."))
+    {
+        format!("DOI:{doi}")
+    } else if let Some(aid) = normalize_arxiv_id(Some(trimmed))
+        && (trimmed.to_ascii_lowercase().starts_with("arxiv:")
+            || trimmed.to_ascii_lowercase().contains("arxiv.org/"))
+    {
+        format!("ARXIV:{aid}")
+    } else {
+        trimmed.to_string()
+    };
+
+    let base = endpoints.s2_base_url.trim_end_matches('/');
+    let mut references = Vec::new();
+    let mut citations = Vec::new();
+    let mut error_note = None;
+
+    let parse_s2_items = |arr: &[serde_json::Value], inner_key: &str| -> Vec<serde_json::Value> {
+        arr.iter()
+            .filter_map(|item| {
+                let p = item.get(inner_key)?.as_object()?;
+                let title = p.get("title")?.as_str()?.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let ext = p
+                    .get("externalIds")
+                    .and_then(|e| e.get("DOI"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|d| normalize_doi(Some(d)))
+                    .map(|d| format!("doi:{d}"))
+                    .or_else(|| {
+                        p.get("externalIds")
+                            .and_then(|e| e.get("ArXiv"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|a| normalize_arxiv_id(Some(a)))
+                            .map(|a| format!("arxiv:{a}"))
+                    })
+                    .or_else(|| {
+                        p.get("paperId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| format!("s2:{s}"))
+                    })
+                    .unwrap_or_default();
+                let authors: Vec<String> = p
+                    .get("authors")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.get("name").and_then(|n| n.as_str()))
+                            .take(6)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(json!({
+                    "externalId": ext,
+                    "title": title,
+                    "authors": authors,
+                    "year": p.get("year").and_then(|v| v.as_i64()),
+                    "venue": p.get("venue").and_then(|v| v.as_str()),
+                    "citationCount": p.get("citationCount").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "abstractSnippet": p.get("abstract").and_then(|v| v.as_str()).map(|s| truncate_chars(s.trim(), 280)),
+                }))
+            })
+            .take(limit)
+            .collect()
+    };
+
+    for (enabled, path_seg, inner_key, target_vec) in [
+        (want_refs, "references", "citedPaper", &mut references),
+        (want_cites, "citations", "citingPaper", &mut citations),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let url = format!(
+            "{base}/paper/{s2_lookup_id}/{path_seg}?fields=title,authors,year,venue,externalIds,citationCount,abstract&limit={limit}"
+        );
+        let mut req = http.get(&url);
+        if let Some(key) = s2_api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("x-api-key", key);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<serde_json::Value>().await
+                    && let Some(arr) = val.get("data").and_then(|v| v.as_array())
+                {
+                    *target_vec = parse_s2_items(arr, inner_key);
+                }
+            }
+            Ok(resp) => {
+                error_note = Some(format!(
+                    "S2 {path_seg} returned HTTP {}",
+                    resp.status().as_u16()
+                ));
+            }
+            Err(e) => {
+                error_note = Some(format!("S2 {path_seg} request failed: {e}"));
+            }
+        }
+    }
+
+    (references, citations, error_note)
+}
+
+#[async_trait]
+impl AgentTool for FetchCitationNeighborsTool {
+    fn name(&self) -> &'static str {
+        "fetch_citation_neighbors"
+    }
+
+    fn description(&self) -> &'static str {
+        "Fetch 1-hop backward references (cites) and forward citations (cited_by) for a paper ID or external DOI/arXiv/S2 identifier for citation snowballing."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "paperId": {
+                    "type": "string",
+                    "description": "Local KnowStar paper ID if already in library."
+                },
+                "externalId": {
+                    "type": "string",
+                    "description": "External DOI, arXiv ID, OpenAlex ID, or Semantic Scholar paper ID."
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["both", "references", "citations"],
+                    "description": "Which citation directions to return (default 'both')."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum neighbors per direction (1-30, default 12).",
+                    "minimum": 1,
+                    "maximum": 30
+                },
+                "forceRefresh": {
+                    "type": "boolean",
+                    "description": "Bypass 24h local cache when querying a local paper."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let explicit_paper_id = opt_str(&args, &["paperId", "paper_id"]).map(ToOwned::to_owned);
+        let external_id = opt_str(
+            &args,
+            &["externalId", "external_id", "doi", "arxivId", "arxiv_id", "identifier"],
+        )
+        .map(ToOwned::to_owned);
+
+        if explicit_paper_id.is_none() && external_id.is_none() {
+            return Err(AppError::invalid_input(
+                "fetch_citation_neighbors requires 'paperId' or 'externalId'",
+            ));
+        }
+
+        let direction = opt_str(&args, &["direction"]).unwrap_or("both");
+        let want_refs = matches!(direction, "both" | "references");
+        let want_cites = matches!(direction, "both" | "citations");
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 30) as usize)
+            .unwrap_or(12);
+        let force_refresh = args
+            .get("forceRefresh")
+            .or_else(|| args.get("force_refresh"))
+            .and_then(|v| v.as_bool());
+
+        // Resolve local paper_id if external_id matches a paper in SQLite (short-lived lock)
+        let local_paper_id = if explicit_paper_id.is_some() {
+            explicit_paper_id
+        } else if let Some(ref ext) = external_id {
+            let doi = normalize_doi(Some(ext));
+            let arxiv = normalize_arxiv_id(Some(ext));
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            find_existing_paper_id(&conn, doi.as_deref(), arxiv.as_deref(), None, None)?
+        } else {
+            None
+        };
+
+        if let Some(pid) = local_paper_id {
+            let graph = fetch_citation_graph_with_endpoints(
+                &ctx.state,
+                CitationGraphFetchInput {
+                    paper_id: Some(pid.clone()),
+                    project_id: None,
+                    force_refresh,
+                },
+                &self.endpoints,
+            )
+            .await?;
+
+            let seed_node_id = format!("paper:{pid}");
+            let nodes_map: std::collections::HashMap<&str, _> = graph
+                .nodes
+                .iter()
+                .map(|n| (n.node_id.as_str(), n))
+                .collect();
+
+            let mut references = Vec::new();
+            let mut citations = Vec::new();
+            for edge in &graph.edges {
+                if edge.source_node_id != seed_node_id {
+                    continue;
+                }
+                let Some(target) = nodes_map.get(edge.target_node_id.as_str()) else {
+                    continue;
+                };
+                let entry = json!({
+                    "paperId": target.paper_id,
+                    "externalId": target.external_id,
+                    "title": target.title,
+                    "authors": target.authors.iter().take(6).cloned().collect::<Vec<_>>(),
+                    "year": target.year,
+                    "doi": target.doi,
+                    "arxivId": target.arxiv_id,
+                    "citationCount": target.citation_count,
+                    "status": target.status,
+                    "abstractSnippet": target.abstract_text.as_deref().map(|a| truncate_chars(a.trim(), 280)),
+                });
+                match edge.edge_kind {
+                    CitationEdgeKind::Cites if want_refs && references.len() < limit => {
+                        references.push(entry);
+                    }
+                    CitationEdgeKind::CitedBy if want_cites && citations.len() < limit => {
+                        citations.push(entry);
+                    }
+                    _ => {}
+                }
+            }
+
+            let summary = format!(
+                "Citation neighbors for local paper '{pid}': {} backward reference(s), {} forward citation(s).",
+                references.len(),
+                citations.len()
+            );
+            return Ok(ToolOutput::ok(
+                summary,
+                Some(json!({
+                    "seedPaperId": pid,
+                    "references": references,
+                    "citations": citations,
+                    "cachedAt": graph.cached_at,
+                })),
+            ));
+        }
+
+        // Fallback: query external S2 citation graph directly for unimported seed paper
+        let ext = external_id.unwrap_or_default();
+        let s2_api_key = ctx
+            .state
+            .secrets
+            .get(S2_API_KEY_SECRET_NAME)
+            .ok()
+            .flatten();
+        let (references, citations, error_note) = fetch_external_s2_neighbors(
+            &ctx.state.http,
+            &self.endpoints,
+            s2_api_key.as_deref(),
+            &ext,
+            want_refs,
+            want_cites,
+            limit,
+        )
+        .await;
+
+        let summary = format!(
+            "Citation neighbors for external seed '{ext}': {} backward reference(s), {} forward citation(s){}",
+            references.len(),
+            citations.len(),
+            error_note
+                .as_deref()
+                .map(|e| format!(" (note: {e})"))
+                .unwrap_or_default()
+        );
+        Ok(ToolOutput::ok(
+            summary,
+            Some(json!({
+                "seedExternalId": ext,
+                "references": references,
+                "citations": citations,
+                "note": error_note,
+            })),
+        ))
+    }
+}
+
+// ============================================================================
+// 3. read_paper_summary (ReadOnly)
+// ============================================================================
+
+pub struct ReadPaperSummaryTool;
+
+#[async_trait]
+impl AgentTool for ReadPaperSummaryTool {
+    fn name(&self) -> &'static str {
+        "read_paper_summary"
+    }
+
+    fn description(&self) -> &'static str {
+        "Load paper metadata, abstract, TL;DR card, reproducibility checklist, and saved notes from KnowStar's local library (or project screening pool)."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "paperId": {
+                    "type": "string",
+                    "description": "Local KnowStar paper ID."
+                },
+                "screeningId": {
+                    "type": "string",
+                    "description": "Optional screening entry ID if the candidate is not yet in the paper library."
+                },
+                "externalId": {
+                    "type": "string",
+                    "description": "Optional DOI, arXiv ID, or external identifier to resolve a local paper."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional title to resolve a local paper or screening candidate."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let paper_id = opt_str(&args, &["paperId", "paper_id"]).map(ToOwned::to_owned);
+        let screening_id = opt_str(&args, &["screeningId", "screening_id"]).map(ToOwned::to_owned);
+        let external_id =
+            opt_str(&args, &["externalId", "external_id", "doi", "arxivId"]).map(ToOwned::to_owned);
+        let title = opt_str(&args, &["title"]).map(ToOwned::to_owned);
+
+        if paper_id.is_none()
+            && screening_id.is_none()
+            && external_id.is_none()
+            && title.is_none()
+        {
+            return Err(AppError::invalid_input(
+                "read_paper_summary requires at least one of 'paperId', 'screeningId', 'externalId', or 'title'",
+            ));
+        }
+
+        let result_json = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+
+            let resolved_paper_id = if let Some(pid) = paper_id {
+                Some(pid)
+            } else {
+                let doi = external_id.as_deref().and_then(|e| normalize_doi(Some(e)));
+                let arxiv = external_id
+                    .as_deref()
+                    .and_then(|e| normalize_arxiv_id(Some(e)));
+                find_existing_paper_id(
+                    &conn,
+                    doi.as_deref(),
+                    arxiv.as_deref(),
+                    title.as_deref(),
+                    None,
+                )?
+            };
+
+            if let Some(pid) = resolved_paper_id {
+                let paper = research_paper_get(&conn, &pid)?;
+                let notes = research_note_list(&conn, &paper.id, None)?;
+                let tldr_val: Option<serde_json::Value> = paper
+                    .tldr_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok());
+                let repro_val: Option<serde_json::Value> = paper
+                    .repro_checklist_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok());
+
+                let notes_compact: Vec<serde_json::Value> = notes
+                    .iter()
+                    .take(20)
+                    .map(|n| {
+                        json!({
+                            "id": n.id,
+                            "noteKind": n.note_kind,
+                            "pageNumber": n.page_number,
+                            "quoteText": n.quote_text.as_deref().map(|q| truncate_chars(q, 240)),
+                            "contentMd": truncate_chars(&n.content_md, 400),
+                        })
+                    })
+                    .collect();
+
+                Some(json!({
+                    "source": "library_paper",
+                    "paper": {
+                        "id": paper.id,
+                        "title": paper.title,
+                        "authors": paper.authors,
+                        "year": paper.year,
+                        "venue": paper.venue,
+                        "doi": paper.doi,
+                        "arxivId": paper.arxiv_id,
+                        "abstractText": paper.abstract_text,
+                        "readStatus": paper.read_status,
+                        "citationCount": paper.citation_count,
+                        "referenceCount": paper.reference_count,
+                        "materialId": paper.material_id,
+                        "tags": paper.tags,
+                        "tldr": tldr_val,
+                        "reproChecklist": repro_val,
+                    },
+                    "notes": notes_compact,
+                }))
+            } else if ctx.scope_kind.eq_ignore_ascii_case("research_project")
+                && !ctx.scope_id.trim().is_empty()
+            {
+                let pool = list_screening(&conn, &ctx.scope_id, None)?;
+                let matched = pool.into_iter().find(|s| {
+                    screening_id.as_deref().is_some_and(|sid| s.id == sid)
+                        || external_id
+                            .as_deref()
+                            .is_some_and(|ext| s.external_id.as_deref() == Some(ext))
+                        || title
+                            .as_deref()
+                            .is_some_and(|t| normalize_title_key(&s.title) == normalize_title_key(t))
+                });
+                matched.map(|s| {
+                    json!({
+                        "source": "screening_candidate",
+                        "screening": s,
+                    })
+                })
+            } else {
+                None
+            }
+        };
+
+        match result_json {
+            Some(payload) => {
+                let text = serde_json::to_string_pretty(&payload)?;
+                Ok(ToolOutput::ok(text, Some(payload)))
+            }
+            None => Ok(ToolOutput::ok(
+                "Paper was not found in local library or project screening pool.",
+                Some(json!({ "found": false })),
+            )),
+        }
+    }
+}
+
+// ============================================================================
+// 4. record_screening_candidate (MutateState)
+// ============================================================================
+
+pub struct RecordScreeningCandidateTool;
+
+#[async_trait]
+impl AgentTool for RecordScreeningCandidateTool {
+    fn name(&self) -> &'static str {
+        "record_screening_candidate"
+    }
+
+    fn description(&self) -> &'static str {
+        "Upsert a PRISMA title/abstract screening candidate into research_screening with query provenance, proposed stage (candidate | ta_in | ta_out), and rationale (decided_by='agent')."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Research project ID (defaults to current scope)."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Optional existing screening record ID to update."
+                },
+                "paperId": {
+                    "type": "string",
+                    "description": "Optional linked local paper ID."
+                },
+                "externalId": {
+                    "type": "string",
+                    "description": "Verbatim DOI / arXiv / OpenAlex / S2 identifier."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Verbatim paper title from tool results."
+                },
+                "authors": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Author list from tool results."
+                },
+                "year": {
+                    "type": "integer",
+                    "description": "Publication year."
+                },
+                "venue": {
+                    "type": "string",
+                    "description": "Publication venue or journal."
+                },
+                "queryProvenance": {
+                    "type": "string",
+                    "description": "Exact search query or citation snowballing hop that surfaced this paper."
+                },
+                "stage": {
+                    "type": "string",
+                    "enum": ["candidate", "ta_in", "ta_out"],
+                    "description": "Proposed PRISMA title/abstract stage (agents cannot finalize ft_in/ft_out)."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Concise charter-grounded inclusion/exclusion rationale."
+                }
+            },
+            "required": ["title"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let title = opt_str(&args, &["title"])
+            .ok_or_else(|| {
+                AppError::invalid_input("record_screening_candidate requires non-empty 'title'")
+            })?
+            .to_string();
+
+        let stage = match opt_str(&args, &["stage"]) {
+            None | Some("candidate") => ScreeningStage::Candidate,
+            Some("ta_in") => ScreeningStage::TaIn,
+            Some("ta_out") => ScreeningStage::TaOut,
+            Some(other) => {
+                return Err(AppError::invalid_input(format!(
+                    "Invalid agent screening stage '{other}': allowed stages are 'candidate', 'ta_in', or 'ta_out'"
+                )));
+            }
+        };
+
+        let explicit_id = opt_str(&args, &["id"]).map(ToOwned::to_owned);
+        let explicit_paper_id = opt_str(&args, &["paperId", "paper_id"]).map(ToOwned::to_owned);
+        let external_id = opt_str(&args, &["externalId", "external_id"]).map(ToOwned::to_owned);
+        let authors: Option<Vec<String>> = args.get("authors").and_then(|v| v.as_array()).map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
+                .collect()
+        });
+        let year = args.get("year").and_then(|v| v.as_i64()).map(|y| y as i32);
+        let venue = opt_str(&args, &["venue"]).map(ToOwned::to_owned);
+        let query_provenance =
+            opt_str(&args, &["queryProvenance", "query_provenance"]).map(ToOwned::to_owned);
+        let reason = opt_str(&args, &["reason"]).map(ToOwned::to_owned);
+
+        let saved = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+
+            // Deduplicate against existing screening row in this project when id is omitted
+            let resolved_id = if explicit_id.is_some() {
+                explicit_id
+            } else {
+                let existing_pool = list_screening(&conn, &project_id, None)?;
+                let title_key = normalize_title_key(&title);
+                existing_pool
+                    .into_iter()
+                    .find(|row| {
+                        external_id.as_deref().is_some_and(|ext| {
+                            row.external_id
+                                .as_deref()
+                                .is_some_and(|rext| rext.eq_ignore_ascii_case(ext))
+                        }) || normalize_title_key(&row.title) == title_key
+                    })
+                    .map(|row| row.id)
+            };
+
+            let resolved_paper_id = if explicit_paper_id.is_some() {
+                explicit_paper_id
+            } else {
+                let doi = external_id.as_deref().and_then(|e| normalize_doi(Some(e)));
+                let arxiv = external_id
+                    .as_deref()
+                    .and_then(|e| normalize_arxiv_id(Some(e)));
+                find_existing_paper_id(&conn, doi.as_deref(), arxiv.as_deref(), Some(&title), year)?
+            };
+
+            upsert_screening(
+                &conn,
+                ResearchScreeningUpsertInput {
+                    id: resolved_id,
+                    project_id,
+                    paper_id: resolved_paper_id,
+                    external_id,
+                    title,
+                    authors,
+                    year,
+                    venue,
+                    query_provenance,
+                    stage: Some(stage),
+                    reason,
+                    decided_by: Some("agent".to_string()),
+                },
+            )?
+        };
+
+        Ok(ToolOutput::ok(
+            format!(
+                "Recorded screening candidate '{}' (id={}, stage={}, decided_by={}).",
+                saved.title,
+                saved.id,
+                saved.stage.as_str(),
+                saved.decided_by
+            ),
+            Some(serde_json::to_value(&saved)?),
+        ))
+    }
+}
+
+// ============================================================================
+// 5. run_manuscript_linters (ReadOnly)
+// ============================================================================
+
+pub struct RunManuscriptLintersTool;
+
+#[async_trait]
+impl AgentTool for RunManuscriptLintersTool {
+    fn name(&self) -> &'static str {
+        "run_manuscript_linters"
+    }
+
+    fn description(&self) -> &'static str {
+        "Run KnowStar's zero-token deterministic Rust manuscript linters (broken citations, unbound numbers, fact drift, undefined acronyms, CS venue checklist) and return structured issues."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Research project ID (defaults to current scope)."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let report = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            run_manuscript_linters(&conn, &project_id)?
+        };
+        let report_val = serde_json::to_value(&report)?;
+        let content = format!(
+            "Manuscript lint report (venue={}, sections={}, errors={}, warnings={}, info={}):\n{}",
+            report.target_venue,
+            report.section_count,
+            report.error_count,
+            report.warning_count,
+            report.info_count,
+            serde_json::to_string_pretty(&report.issues)?
+        );
+        Ok(ToolOutput::ok(content, Some(report_val)))
+    }
+}
+
+// ============================================================================
+// 6. lookup_result_facts (ReadOnly)
+// ============================================================================
+
+pub struct LookupResultFactsTool;
+
+#[async_trait]
+impl AgentTool for LookupResultFactsTool {
+    fn name(&self) -> &'static str {
+        "lookup_result_facts"
+    }
+
+    fn description(&self) -> &'static str {
+        "Query verified deterministic result_fact rows for the research project, optionally filtered by factCodes, metric keyword, or status (observed | null | pending)."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Research project ID (defaults to current scope)."
+                },
+                "factCodes": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional list of fact codes (e.g. ['N001', 'N002'])."
+                },
+                "metric": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter on metric or condition."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["observed", "null", "pending"],
+                    "description": "Optional filter by result_fact status."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+
+        let mut code_filter: HashSet<String> = HashSet::new();
+        if let Some(arr) = args
+            .get("factCodes")
+            .or_else(|| args.get("fact_codes"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    code_filter.insert(s.to_ascii_uppercase());
+                }
+            }
+        }
+        if let Some(single) = opt_str(&args, &["factCode", "fact_code"]) {
+            code_filter.insert(single.to_ascii_uppercase());
+        }
+
+        let metric_kw = opt_str(&args, &["metric", "keyword", "query"])
+            .map(|s| s.to_ascii_lowercase());
+        let status_filter = match opt_str(&args, &["status"]) {
+            Some(raw) => Some(ResultFactStatus::from_db(raw).map_err(|e| {
+                AppError::invalid_input(format!("Invalid result_fact status filter: {}", e.message))
+            })?),
+            None => None,
+        };
+
+        let all_facts = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            list_result_facts(&conn, &project_id)?
+        };
+
+        let matched: Vec<_> = all_facts
+            .into_iter()
+            .filter(|f| {
+                if !code_filter.is_empty() && !code_filter.contains(&f.fact_code.to_ascii_uppercase())
+                {
+                    return false;
+                }
+                if let Some(st) = status_filter
+                    && f.status != st
+                {
+                    return false;
+                }
+                if let Some(ref kw) = metric_kw {
+                    let in_metric = f.metric.to_ascii_lowercase().contains(kw);
+                    let in_cond = f
+                        .condition
+                        .as_deref()
+                        .is_some_and(|c| c.to_ascii_lowercase().contains(kw));
+                    if !in_metric && !in_cond {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let text = if matched.is_empty() {
+            "No matching result_fact rows found.".to_string()
+        } else {
+            let mut lines = Vec::with_capacity(matched.len() + 1);
+            lines.push(format!("Matched {} result_fact row(s):", matched.len()));
+            for f in &matched {
+                let unc = f
+                    .uncertainty
+                    .as_deref()
+                    .map(|u| format!(" {u}"))
+                    .unwrap_or_default();
+                let unit = f.unit.as_deref().unwrap_or("");
+                let cond = f
+                    .condition
+                    .as_deref()
+                    .map(|c| format!(" | cond={c}"))
+                    .unwrap_or_default();
+                let src = f
+                    .source_file
+                    .as_deref()
+                    .map(|s| format!(" | src={s}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- [{}] {} = {}{}{} (status={}{}{})",
+                    f.fact_code,
+                    f.metric,
+                    f.value,
+                    unc,
+                    unit,
+                    f.status.as_str(),
+                    cond,
+                    src
+                ));
+            }
+            lines.join("\n")
+        };
+
+        Ok(ToolOutput::ok(
+            text,
+            Some(json!({
+                "count": matched.len(),
+                "facts": matched,
+            })),
+        ))
+    }
+}
+
+// ============================================================================
+// 7. verify_doi_metadata (ReadOnly)
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct VerifyDoiMetadataTool {
+    endpoints: ProviderEndpoints,
+}
+
+impl VerifyDoiMetadataTool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_endpoints(endpoints: ProviderEndpoints) -> Self {
+        Self { endpoints }
+    }
+}
+
+async fn check_crossref_retraction_hint(
+    http: &reqwest::Client,
+    endpoints: &ProviderEndpoints,
+    doi: &str,
+) -> (bool, Option<String>) {
+    let url = format!("{}/{}", endpoints.crossref_base_url.trim_end_matches('/'), doi);
+    let Ok(resp) = http.get(&url).send().await else {
+        return (false, None);
+    };
+    if !resp.status().is_success() {
+        return (false, None);
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return (false, None);
+    };
+    let Some(msg) = body.get("message") else {
+        return (false, None);
+    };
+    if let Some(updates) = msg.get("update-to").and_then(|v| v.as_array()) {
+        for item in updates {
+            let kind = item
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if kind.contains("retract") || label.contains("retract") {
+                return (
+                    true,
+                    Some("Crossref metadata contains a retraction update-to notice".to_string()),
+                );
+            }
+        }
+    }
+    if let Some(relations) = msg.get("relation").and_then(|v| v.as_object())
+        && (relations.contains_key("is-retracted-by") || relations.contains_key("is-retraction-of"))
+    {
+        return (
+            true,
+            Some("Crossref relation metadata indicates retraction".to_string()),
+        );
+    }
+    (false, None)
+}
+
+#[async_trait]
+impl AgentTool for VerifyDoiMetadataTool {
+    fn name(&self) -> &'static str {
+        "verify_doi_metadata"
+    }
+
+    fn description(&self) -> &'static str {
+        "Verify a DOI or arXiv identifier against Crossref / OpenAlex / Semantic Scholar / arXiv metadata (with local library offline fallback), checking title, year, venue, and retraction hints."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "identifier": {
+                    "type": "string",
+                    "description": "DOI (e.g. '10.48550/arXiv.1706.03762' or 'https://doi.org/...') or arXiv ID (e.g. '1706.03762')."
+                },
+                "expectedTitle": {
+                    "type": "string",
+                    "description": "Optional expected paper title to compare against resolved metadata."
+                },
+                "expectedYear": {
+                    "type": "integer",
+                    "description": "Optional expected publication year to compare against resolved metadata."
+                },
+                "expectedVenue": {
+                    "type": "string",
+                    "description": "Optional expected venue to compare against resolved metadata."
+                }
+            },
+            "required": ["identifier"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let identifier = opt_str(&args, &["identifier", "doi", "arxivId", "arxiv_id"])
+            .ok_or_else(|| {
+                AppError::invalid_input(
+                    "verify_doi_metadata requires non-empty 'identifier' (or 'doi'/'arxivId')",
+                )
+            })?
+            .to_string();
+
+        let expected_title = opt_str(&args, &["expectedTitle", "expected_title"]);
+        let expected_year = args
+            .get("expectedYear")
+            .or_else(|| args.get("expected_year"))
+            .and_then(|v| v.as_i64())
+            .map(|y| y as i32);
+        let expected_venue = opt_str(&args, &["expectedVenue", "expected_venue"]);
+
+        let parsed = match parse_paper_identifier(&identifier) {
+            Ok(p) => p,
+            Err(err) => {
+                let payload = json!({
+                    "identifier": identifier,
+                    "verified": false,
+                    "offlineFallback": false,
+                    "retractionHint": false,
+                    "mismatches": [],
+                    "error": err.message,
+                });
+                return Ok(ToolOutput::ok(
+                    format!("Unrecognized DOI/arXiv identifier '{identifier}': {}", err.message),
+                    Some(payload),
+                ));
+            }
+        };
+
+        // Check local library first (short-lived DB lock)
+        let local_match = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let (doi_q, arxiv_q) = match &parsed {
+                ParsedIdentifier::Doi(d) => (Some(d.as_str()), None),
+                ParsedIdentifier::Arxiv(a) => (None, Some(a.as_str())),
+            };
+            if let Some(pid) = find_existing_paper_id(&conn, doi_q, arxiv_q, None, None)? {
+                research_paper_get(&conn, &pid).ok()
+            } else {
+                None
+            }
+        };
+
+        let remote_res =
+            lookup_by_identifier_with_endpoints(&ctx.state, &identifier, &self.endpoints).await;
+
+        let (mut retraction_hint, mut retraction_reason) = match &parsed {
+            ParsedIdentifier::Doi(doi) => {
+                check_crossref_retraction_hint(&ctx.state.http, &self.endpoints, doi).await
+            }
+            ParsedIdentifier::Arxiv(_) => (false, None),
+        };
+
+        let mut mismatches: Vec<String> = Vec::new();
+        let compare_metadata = |resolved_title: &str,
+                                resolved_year: Option<i32>,
+                                resolved_venue: Option<&str>,
+                                out: &mut Vec<String>| {
+            if let Some(exp_t) = expected_title {
+                let norm_exp = normalize_title_key(exp_t);
+                let norm_got = normalize_title_key(resolved_title);
+                if !norm_exp.is_empty()
+                    && norm_exp != norm_got
+                    && !norm_got.contains(&norm_exp)
+                    && !norm_exp.contains(&norm_got)
+                {
+                    out.push(format!(
+                        "title_mismatch: expected '{exp_t}', resolved '{resolved_title}'"
+                    ));
+                }
+            }
+            if let Some(exp_y) = expected_year
+                && let Some(got_y) = resolved_year
+                && exp_y != got_y
+            {
+                out.push(format!("year_mismatch: expected {exp_y}, resolved {got_y}"));
+            }
+            if let Some(exp_v) = expected_venue
+                && let Some(got_v) = resolved_venue
+                && !got_v
+                    .to_ascii_lowercase()
+                    .contains(&exp_v.to_ascii_lowercase())
+                && !exp_v
+                    .to_ascii_lowercase()
+                    .contains(&got_v.to_ascii_lowercase())
+            {
+                out.push(format!(
+                    "venue_mismatch: expected '{exp_v}', resolved '{got_v}'"
+                ));
+            }
+        };
+
+        match remote_res {
+            Ok(meta) => {
+                if meta.title.to_ascii_lowercase().contains("retracted") {
+                    retraction_hint = true;
+                    if retraction_reason.is_none() {
+                        retraction_reason =
+                            Some("Resolved paper title contains 'retracted'".to_string());
+                    }
+                }
+                compare_metadata(&meta.title, meta.year, meta.venue.as_deref(), &mut mismatches);
+
+                let payload = json!({
+                    "identifier": identifier,
+                    "verified": true,
+                    "offlineFallback": false,
+                    "retractionHint": retraction_hint,
+                    "retractionReason": retraction_reason,
+                    "mismatches": mismatches,
+                    "metadata": {
+                        "title": meta.title,
+                        "authors": meta.authors.iter().take(8).cloned().collect::<Vec<_>>(),
+                        "year": meta.year,
+                        "venue": meta.venue,
+                        "doi": meta.doi,
+                        "arxivId": meta.arxiv_id,
+                        "citationCount": meta.citation_count,
+                        "sources": meta.sources,
+                    },
+                    "localLibraryPaperId": local_match.as_ref().map(|p| p.id.clone()),
+                });
+                let text = format!(
+                    "Verified metadata for '{}': \"{}\" ({:?}, {:?}), retractionHint={}, mismatches={}.",
+                    identifier,
+                    meta.title,
+                    meta.year,
+                    meta.venue,
+                    retraction_hint,
+                    if mismatches.is_empty() {
+                        "none".to_string()
+                    } else {
+                        mismatches.join("; ")
+                    }
+                );
+                Ok(ToolOutput::ok(text, Some(payload)))
+            }
+            Err(err) => {
+                if let Some(local) = local_match {
+                    if local.title.to_ascii_lowercase().contains("retracted") {
+                        retraction_hint = true;
+                        retraction_reason =
+                            Some("Local paper title contains 'retracted'".to_string());
+                    }
+                    compare_metadata(
+                        &local.title,
+                        local.year,
+                        local.venue.as_deref(),
+                        &mut mismatches,
+                    );
+                    let payload = json!({
+                        "identifier": identifier,
+                        "verified": false,
+                        "offlineFallback": true,
+                        "retractionHint": retraction_hint,
+                        "retractionReason": retraction_reason,
+                        "mismatches": mismatches,
+                        "error": err.message,
+                        "localMatch": {
+                            "paperId": local.id,
+                            "title": local.title,
+                            "authors": local.authors,
+                            "year": local.year,
+                            "venue": local.venue,
+                            "doi": local.doi,
+                            "arxivId": local.arxiv_id,
+                        }
+                    });
+                    let text = format!(
+                        "Remote verification failed for '{}' ({}); fell back to local library record '{}' ({:?}).",
+                        identifier, err.message, local.title, local.year
+                    );
+                    Ok(ToolOutput::ok(text, Some(payload)))
+                } else {
+                    let payload = json!({
+                        "identifier": identifier,
+                        "verified": false,
+                        "offlineFallback": true,
+                        "retractionHint": false,
+                        "mismatches": [],
+                        "error": err.message,
+                    });
+                    let text = format!(
+                        "Could not verify '{}' remotely ({}) and no matching local library entry exists.",
+                        identifier, err.message
+                    );
+                    Ok(ToolOutput::ok(text, Some(payload)))
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. record_claim_audit (MutateState)
+// ============================================================================
+
+pub struct RecordClaimAuditTool;
+
+#[async_trait]
+impl AgentTool for RecordClaimAuditTool {
+    fn name(&self) -> &'static str {
+        "record_claim_audit"
+    }
+
+    fn description(&self) -> &'static str {
+        "Persist an adversarial claim audit verdict into claim_audit (strictly validating audit_status in supported|overclaimed|unsupported|contradicted|unverified). Never edits manuscript prose."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Research project ID (defaults to current scope)."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Optional existing claim_audit ID."
+                },
+                "sectionId": {
+                    "type": "string",
+                    "description": "Optional manuscript_section ID where this claim appears."
+                },
+                "claimCode": {
+                    "type": "string",
+                    "description": "Short claim identifier (e.g. 'C1', 'C002')."
+                },
+                "claimText": {
+                    "type": "string",
+                    "description": "Exact claim sentence or statement audited."
+                },
+                "claimHash": {
+                    "type": "string",
+                    "description": "Optional SHA-256 hash of claimText (auto-computed if omitted)."
+                },
+                "auditStatus": {
+                    "type": "string",
+                    "enum": ["supported", "overclaimed", "unsupported", "contradicted", "unverified"],
+                    "description": "Strict adversarial verdict enum."
+                },
+                "evidenceLinks": {
+                    "type": "array",
+                    "items": {},
+                    "description": "Cited chunk IDs, fact codes, or DOI verification references checked."
+                },
+                "auditorNote": {
+                    "type": "string",
+                    "description": "Concise adversarial explanation and remediation guidance."
+                },
+                "reviewItems": {
+                    "type": "array",
+                    "items": {},
+                    "description": "Optional structured remediation items."
+                }
+            },
+            "required": ["claimCode", "claimText", "auditStatus"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let claim_code = opt_str(&args, &["claimCode", "claim_code"])
+            .ok_or_else(|| AppError::invalid_input("record_claim_audit requires 'claimCode'"))?
+            .to_string();
+        let claim_text = opt_str(&args, &["claimText", "claim_text"])
+            .ok_or_else(|| AppError::invalid_input("record_claim_audit requires 'claimText'"))?
+            .to_string();
+
+        let raw_status = opt_str(&args, &["auditStatus", "audit_status"]).ok_or_else(|| {
+            AppError::invalid_input(
+                "record_claim_audit requires 'auditStatus' (supported|overclaimed|unsupported|contradicted|unverified)",
+            )
+        })?;
+        let audit_status = ClaimAuditStatus::from_db(raw_status).map_err(|_| {
+            AppError::invalid_input(format!(
+                "Invalid audit_status '{raw_status}': expected one of supported|overclaimed|unsupported|contradicted|unverified"
+            ))
+        })?;
+
+        let explicit_id = opt_str(&args, &["id"]).map(ToOwned::to_owned);
+        let section_id = opt_str(&args, &["sectionId", "section_id"]).map(ToOwned::to_owned);
+        let claim_hash = opt_str(&args, &["claimHash", "claim_hash"])
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| sha256_hex(claim_text.trim().as_bytes()));
+        let evidence_links = args
+            .get("evidenceLinks")
+            .or_else(|| args.get("evidence_links"))
+            .cloned();
+        let auditor_note = opt_str(&args, &["auditorNote", "auditor_note"]).map(ToOwned::to_owned);
+        let review_items = args
+            .get("reviewItems")
+            .or_else(|| args.get("review_items"))
+            .cloned();
+
+        let saved = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+
+            // Validate section_id belongs to this project if provided; drop invalid FK gracefully
+            let validated_section_id = if let Some(ref sid) = section_id {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM manuscript_section WHERE id = ?1 AND project_id = ?2)",
+                        params![sid, &project_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)?;
+                if exists { Some(sid.clone()) } else { None }
+            } else {
+                None
+            };
+
+            // Reuse existing claim_audit row if matching (project_id, claim_hash) or (project_id, section_id, claim_code)
+            let resolved_id = if explicit_id.is_some() {
+                explicit_id
+            } else {
+                let by_hash: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND claim_hash = ?2 LIMIT 1",
+                        params![&project_id, &claim_hash],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if by_hash.is_some() {
+                    by_hash
+                } else if let Some(ref sid) = validated_section_id {
+                    conn.query_row(
+                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND section_id = ?2 AND claim_code = ?3 LIMIT 1",
+                        params![&project_id, sid, &claim_code],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                } else {
+                    conn.query_row(
+                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND claim_code = ?2 LIMIT 1",
+                        params![&project_id, &claim_code],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                }
+            };
+
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    id: resolved_id,
+                    project_id,
+                    section_id: validated_section_id,
+                    claim_code,
+                    claim_text,
+                    claim_hash: Some(claim_hash),
+                    evidence_links,
+                    audit_status: Some(audit_status),
+                    auditor_note,
+                    review_items,
+                },
+            )?
+        };
+
+        Ok(ToolOutput::ok(
+            format!(
+                "Recorded claim audit {} (status={}, hash={}).",
+                saved.claim_code,
+                saved.audit_status.as_str(),
+                &saved.claim_hash[..saved.claim_hash.len().min(12)]
+            ),
+            Some(serde_json::to_value(&saved)?),
+        ))
+    }
+}
+
+// ============================================================================
+// Registry Builder Extension (Core + Research Tools; ZERO prose-write tools)
+// ============================================================================
+
+pub fn register_research_tools(reg: &mut ToolRegistry, endpoints: ProviderEndpoints) {
+    reg.register(Arc::new(SearchAcademicProvidersTool::with_endpoints(
+        endpoints.clone(),
+    )));
+    reg.register(Arc::new(FetchCitationNeighborsTool::with_endpoints(
+        endpoints.clone(),
+    )));
+    reg.register(Arc::new(ReadPaperSummaryTool));
+    reg.register(Arc::new(RecordScreeningCandidateTool));
+    reg.register(Arc::new(RunManuscriptLintersTool));
+    reg.register(Arc::new(LookupResultFactsTool));
+    reg.register(Arc::new(VerifyDoiMetadataTool::with_endpoints(endpoints)));
+    reg.register(Arc::new(RecordClaimAuditTool));
+}
+
+pub fn with_research_tools() -> ToolRegistry {
+    with_research_tools_and_endpoints(ProviderEndpoints::default())
+}
+
+pub fn with_research_tools_and_endpoints(endpoints: ProviderEndpoints) -> ToolRegistry {
+    let mut reg = ToolRegistry::with_core_tools();
+    register_research_tools(&mut reg, endpoints);
+    reg
+}
+
+impl ToolRegistry {
+    pub fn with_research_tools() -> Self {
+        with_research_tools()
+    }
+
+    pub fn with_research_tools_and_endpoints(endpoints: ProviderEndpoints) -> Self {
+        with_research_tools_and_endpoints(endpoints)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+    use tempfile::tempdir;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::agents::{AgentRegistry, is_prose_write_tool};
+    use crate::db::open_memory;
+    use crate::llm::ToolCall;
+    use crate::llm::gateway::LlmGateway;
+    use crate::research::library::{
+        research_note_upsert, research_paper_create, research_project_upsert,
+    };
+    use crate::research::types::{PaperCreateInput, PaperNoteKind, PaperNoteUpsertInput, ResearchProjectInput};
+    use crate::research::workbench::{
+        ManuscriptSectionUpsertInput, ResultFactUpsertInput, list_claim_audits,
+        upsert_manuscript_section, upsert_result_fact,
+    };
+    use crate::secrets::MemoryStore;
+    use crate::sidecar::SidecarManager;
+    use crate::state::AppState;
+
+    fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let http = reqwest::Client::new();
+        let llm = Arc::new(LlmGateway::new(http.clone()));
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http,
+            llm,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+        (state, dir)
+    }
+
+    fn seed_project(state: &Arc<AppState>, title: &str) -> String {
+        let conn = state.db.lock().unwrap();
+        research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                title: title.to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    fn project_ctx(state: &Arc<AppState>, project_id: &str, agent_id: &str) -> ToolContext {
+        ToolContext {
+            state: Arc::clone(state),
+            scope_kind: "research_project".to_string(),
+            scope_id: project_id.to_string(),
+            session_id: None,
+            task_id: None,
+            agent_id: agent_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn registry_covers_all_research_agent_manifest_tools_with_zero_prose_writers() {
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+
+        for name in reg.registered_names() {
+            assert!(
+                !is_prose_write_tool(&name),
+                "Research tool registry must contain ZERO prose-write tools (found {name})"
+            );
+        }
+
+        for agent_id in ["literature-scout", "claim-citation-auditor"] {
+            let manifest = agents.get(agent_id).unwrap();
+            let defs = reg.tool_defs_for_allowlist(&manifest.allowed_tools);
+            assert_eq!(
+                defs.len(),
+                manifest.allowed_tools.len(),
+                "Every allowed_tool for '{agent_id}' must be registered in ToolRegistry::with_research_tools()"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_academic_providers_and_verify_doi_work_via_wiremock_and_offline_fallback() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/works"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [
+                    {
+                        "id": "https://openalex.org/W123456",
+                        "title": "FlashAttention-3: Fast and Accurate Attention",
+                        "publication_year": 2024,
+                        "doi": "https://doi.org/10.48550/arxiv.2407.08608",
+                        "cited_by_count": 420,
+                        "authorships": [
+                            { "author": { "display_name": "Jay Shah" } },
+                            { "author": { "display_name": "Tri Dao" } }
+                        ],
+                        "primary_location": {
+                            "source": { "display_name": "NeurIPS" }
+                        }
+                    },
+                    {
+                        "id": "https://openalex.org/W999999",
+                        "title": "Ancient Attention Survey",
+                        "publication_year": 2018,
+                        "cited_by_count": 12
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/crossref/10.1000/retracted.1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {
+                    "DOI": "10.1000/retracted.1",
+                    "title": ["Retracted: Fake Benchmark Gains"],
+                    "issued": { "date-parts": [[2023]] },
+                    "container-title": ["ICML"],
+                    "author": [{ "given": "Jane", "family": "Doe" }],
+                    "update-to": [{ "type": "retraction", "label": "Retraction" }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            arxiv_base_url: format!("{}/arxiv", server.uri()),
+            openalex_base_url: format!("{}/works", server.uri()),
+            s2_base_url: format!("{}/s2", server.uri()),
+            crossref_base_url: format!("{}/crossref", server.uri()),
+            max_retry_wait_ms: 10,
+        };
+        let reg = ToolRegistry::with_research_tools_and_endpoints(endpoints);
+        let (state, _dir) = test_state();
+        let project_id = seed_project(&state, "Attention Study");
+
+        // 1. Search with yearFrom=2023
+        let ctx = project_ctx(&state, &project_id, "literature-scout");
+        let call = ToolCall {
+            id: "c1".to_string(),
+            name: "search_academic_providers".to_string(),
+            arguments_json: json!({
+                "query": "FlashAttention",
+                "providers": ["openalex"],
+                "yearFrom": 2023,
+                "limit": 5
+            })
+            .to_string(),
+        };
+        let out = reg
+            .dispatch_allowed(&["search_academic_providers".to_string()], &call, &ctx)
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+        let hits = out.structured.unwrap()["hits"].as_array().unwrap().clone();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["year"], 2024);
+        assert_eq!(hits[0]["title"], "FlashAttention-3: Fast and Accurate Attention");
+
+        // 2. Verify retracted DOI with mismatch check
+        let auditor_ctx = project_ctx(&state, &project_id, "claim-citation-auditor");
+        let verify_call = ToolCall {
+            id: "c2".to_string(),
+            name: "verify_doi_metadata".to_string(),
+            arguments_json: json!({
+                "identifier": "10.1000/retracted.1",
+                "expectedYear": 2024
+            })
+            .to_string(),
+        };
+        let verify_out = reg
+            .dispatch_allowed(&["verify_doi_metadata".to_string()], &verify_call, &auditor_ctx)
+            .await
+            .unwrap();
+        let verify_val = verify_out.structured.unwrap();
+        assert_eq!(verify_val["verified"], true);
+        assert_eq!(verify_val["retractionHint"], true);
+        assert!(
+            verify_val["mismatches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m.as_str().unwrap().contains("year_mismatch"))
+        );
+
+        // 3. Offline/missing DOI falls back cleanly without failing tool execution
+        let offline_call = ToolCall {
+            id: "c3".to_string(),
+            name: "verify_doi_metadata".to_string(),
+            arguments_json: json!({ "identifier": "10.9999/nonexistent.404" }).to_string(),
+        };
+        let offline_out = reg
+            .dispatch_allowed(
+                &["verify_doi_metadata".to_string()],
+                &offline_call,
+                &auditor_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!offline_out.is_error);
+        assert_eq!(offline_out.structured.unwrap()["verified"], false);
+    }
+
+    #[tokio::test]
+    async fn screening_paper_summary_linters_facts_and_claim_audit_tools_enforce_schemas_and_rbac() {
+        let (state, _dir) = test_state();
+        let project_id = seed_project(&state, "Transformer Efficiency");
+        let (paper_id, section_id) = {
+            let conn = state.db.lock().unwrap();
+            let paper = research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    project_id: Some(project_id.clone()),
+                    title: "Sparse Flash Kernels".to_string(),
+                    authors: Some(vec!["Alice Lin".to_string()]),
+                    abstract_text: Some("We accelerate sparse attention by 2.4x.".to_string()),
+                    year: Some(2025),
+                    venue: Some("NeurIPS".to_string()),
+                    doi: Some("10.1000/sparse.2025".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE paper SET tldr_json = ?1, repro_checklist_json = ?2 WHERE id = ?3",
+                params![
+                    r#"{"problem":"Attention O(N^2)","method":"Block sparse"}"#,
+                    r#"[{"item":"Code released","status":"yes"}]"#,
+                    &paper.id
+                ],
+            )
+            .unwrap();
+            research_note_upsert(
+                &conn,
+                PaperNoteUpsertInput {
+                    id: None,
+                    paper_id: paper.id.clone(),
+                    note_kind: Some(PaperNoteKind::Method),
+                    page_number: Some(3),
+                    quote_text: None,
+                    content_md: "Uses fused SRAM tiling.".to_string(),
+                },
+            )
+            .unwrap();
+            upsert_result_fact(
+                &conn,
+                ResultFactUpsertInput {
+                    project_id: project_id.clone(),
+                    fact_code: Some("N001".to_string()),
+                    metric: "Top-1 Accuracy".to_string(),
+                    value: "94.2".to_string(),
+                    uncertainty: Some("±0.3".to_string()),
+                    unit: Some("%".to_string()),
+                    condition: Some("ImageNet-1K".to_string()),
+                    status: Some(ResultFactStatus::Observed),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: project_id.clone(),
+                    slug: "experiments".to_string(),
+                    title: "Experiments".to_string(),
+                    draft_md: Some(
+                        "Our model achieves {{fact:N001}} accuracy and 88.5% on unseen data [[cite:missing_ck|p.2]]."
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (paper.id, sec.id)
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let scout_ctx = project_ctx(&state, &project_id, "literature-scout");
+        let auditor_ctx = project_ctx(&state, &project_id, "claim-citation-auditor");
+        let agents = AgentRegistry::builtin();
+        let scout_allowed = &agents.get("literature-scout").unwrap().allowed_tools;
+        let auditor_allowed = &agents.get("claim-citation-auditor").unwrap().allowed_tools;
+
+        // read_paper_summary loads tldr, repro checklist, and paper_note
+        let summary_out = reg
+            .dispatch_allowed(
+                scout_allowed,
+                &ToolCall {
+                    id: "s1".to_string(),
+                    name: "read_paper_summary".to_string(),
+                    arguments_json: json!({ "paperId": paper_id }).to_string(),
+                },
+                &scout_ctx,
+            )
+            .await
+            .unwrap();
+        let sval = summary_out.structured.unwrap();
+        assert_eq!(sval["paper"]["tldr"]["method"], "Block sparse");
+        assert_eq!(sval["notes"].as_array().unwrap().len(), 1);
+
+        // record_screening_candidate upserts ta_in with decided_by='agent' and rejects ft_in
+        let rec_out = reg
+            .dispatch_allowed(
+                scout_allowed,
+                &ToolCall {
+                    id: "s2".to_string(),
+                    name: "record_screening_candidate".to_string(),
+                    arguments_json: json!({
+                        "externalId": "doi:10.1000/sparse.2025",
+                        "title": "Sparse Flash Kernels",
+                        "year": 2025,
+                        "stage": "ta_in",
+                        "queryProvenance": "query:sparse attention",
+                        "reason": "Matches efficiency RQ"
+                    })
+                    .to_string(),
+                },
+                &scout_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec_out.structured.unwrap()["decidedBy"], "agent");
+
+        let bad_stage = reg
+            .dispatch_allowed(
+                scout_allowed,
+                &ToolCall {
+                    id: "s3".to_string(),
+                    name: "record_screening_candidate".to_string(),
+                    arguments_json: json!({
+                        "title": "Should Fail",
+                        "stage": "ft_in"
+                    })
+                    .to_string(),
+                },
+                &scout_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_stage.code, "invalid_input");
+
+        // Auditor runs run_manuscript_linters & lookup_result_facts & record_claim_audit
+        let lint_out = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a1".to_string(),
+                    name: "run_manuscript_linters".to_string(),
+                    arguments_json: "{}".to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(lint_out.structured.unwrap()["errorCount"].as_u64().unwrap() >= 1);
+
+        let facts_out = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a2".to_string(),
+                    name: "lookup_result_facts".to_string(),
+                    arguments_json: json!({ "factCodes": ["N001"] }).to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(facts_out.structured.unwrap()["count"], 1);
+
+        let audit_out = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a3".to_string(),
+                    name: "record_claim_audit".to_string(),
+                    arguments_json: json!({
+                        "sectionId": section_id,
+                        "claimCode": "C1",
+                        "claimText": "Our model achieves 94.2% accuracy.",
+                        "auditStatus": "supported",
+                        "evidenceLinks": ["fact:N001"],
+                        "auditorNote": "Matches N001 exactly."
+                    })
+                    .to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_out.structured.unwrap()["auditStatus"], "supported");
+
+        // Invalid audit_status rejected strictly
+        let bad_audit = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a4".to_string(),
+                    name: "record_claim_audit".to_string(),
+                    arguments_json: json!({
+                        "claimCode": "C2",
+                        "claimText": "Bogus",
+                        "auditStatus": "totally_fine"
+                    })
+                    .to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_audit.code, "invalid_input");
+
+        // RBAC denial: auditor cannot invoke record_screening_candidate or any prose-write tool
+        let denied = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a5".to_string(),
+                    name: "record_screening_candidate".to_string(),
+                    arguments_json: json!({ "title": "Sneaky" }).to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "tool_access_denied");
+
+        let denied_write = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a6".to_string(),
+                    name: "write_manuscript_section".to_string(),
+                    arguments_json: "{}".to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_write.code, "tool_access_denied");
+
+        let conn = state.db.lock().unwrap();
+        let stored_audits = list_claim_audits(&conn, &project_id, None).unwrap();
+        assert_eq!(stored_audits.len(), 1);
+    }
+}
