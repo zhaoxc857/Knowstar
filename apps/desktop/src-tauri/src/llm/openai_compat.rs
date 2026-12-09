@@ -16,8 +16,10 @@ use crate::llm::gateway::{
 use crate::llm::sse::SseParser;
 use crate::llm::transport::{DirectHttpTransport, Transport, TransportMethod, TransportRequest};
 use crate::llm::{
-    ChatEvent, ChatMessage, ChatProvider, ChatStreamRequest, CompletionResponse, ModelCaps,
-    ModelInfo, MultimodalCompletionRequest, MultimodalMessage, TextCompletionRequest, Usage,
+    ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
+    ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalMessage, TextCompletionRequest,
+    ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse, ToolDef,
+    Usage,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -87,11 +89,27 @@ struct MultimodalBody<'a> {
 #[derive(Debug, Deserialize)]
 struct NonStreamChoice {
     message: Option<NonStreamMessage>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCallFunction {
+    name: String,
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCall {
+    id: Option<String>,
+    function: Option<WireToolCallFunction>,
 }
 
 #[derive(Debug, Deserialize)]
 struct NonStreamMessage {
     content: Option<String>,
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +117,97 @@ struct NonStreamResponse {
     #[serde(default)]
     choices: Vec<NonStreamChoice>,
     usage: Option<ChunkUsage>,
+}
+
+fn build_openai_tool_messages(messages: &[ToolChatMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|msg| match msg.role {
+            ChatRole::System => serde_json::json!({
+                "role": "system",
+                "content": msg.content,
+            }),
+            ChatRole::User => serde_json::json!({
+                "role": "user",
+                "content": msg.content,
+            }),
+            ChatRole::Assistant => {
+                if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                    let wire_calls: Vec<serde_json::Value> = calls
+                        .iter()
+                        .map(|tc| {
+                            serde_json::json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments_json,
+                                }
+                            })
+                        })
+                        .collect();
+                    let content_val = if msg.content.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::Value::String(msg.content.clone())
+                    };
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": wire_calls,
+                    })
+                } else {
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": msg.content,
+                    })
+                }
+            }
+            ChatRole::Tool => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("role".to_string(), serde_json::json!("tool"));
+                obj.insert(
+                    "tool_call_id".to_string(),
+                    serde_json::json!(msg.tool_call_id.as_deref().unwrap_or_default()),
+                );
+                obj.insert("content".to_string(), serde_json::json!(msg.content));
+                if let Some(name) = msg.name.as_deref().filter(|n| !n.is_empty()) {
+                    obj.insert("name".to_string(), serde_json::json!(name));
+                }
+                serde_json::Value::Object(obj)
+            }
+        })
+        .collect()
+}
+
+fn build_openai_tools_payload(tools: &[ToolDef]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters_schema,
+                }
+            })
+        })
+        .collect()
+}
+
+fn build_openai_tool_choice(choice: &ToolChoice) -> serde_json::Value {
+    match choice {
+        ToolChoice::Auto => serde_json::json!("auto"),
+        ToolChoice::Required => serde_json::json!("required"),
+        ToolChoice::None => serde_json::json!("none"),
+        ToolChoice::Specific(name) => serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": name,
+            }
+        }),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -235,6 +344,69 @@ impl OpenAICompatibleProvider {
             completion_tokens: u.completion_tokens.unwrap_or(0),
         });
         Ok(CompletionResponse { content, usage })
+    }
+
+    fn parse_tool_response(&self, body: &[u8]) -> AppResult<ToolCompletionResponse> {
+        let parsed: NonStreamResponse = serde_json::from_slice(body)
+            .map_err(|e| AppError::http(format!("Invalid tool completion response: {e}")))?;
+        let usage = parsed
+            .usage
+            .map(|u| Usage {
+                prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                completion_tokens: u.completion_tokens.unwrap_or(0),
+            })
+            .unwrap_or_default();
+
+        let first = parsed.choices.into_iter().next();
+        let finish_reason = first.as_ref().and_then(|c| c.finish_reason.clone());
+        let msg = first.and_then(|c| c.message);
+
+        let content = msg
+            .as_ref()
+            .and_then(|m| m.content.as_ref())
+            .filter(|s| !s.is_empty())
+            .cloned();
+        let reasoning = msg
+            .as_ref()
+            .and_then(|m| m.reasoning_content.as_ref())
+            .filter(|s| !s.is_empty())
+            .cloned();
+
+        let mut tool_calls = Vec::new();
+        if let Some(raw_calls) = msg.and_then(|m| m.tool_calls) {
+            for (idx, tc) in raw_calls.into_iter().enumerate() {
+                if let Some(func) = tc.function {
+                    let arguments_json = match func.arguments {
+                        Some(serde_json::Value::String(s)) => {
+                            if s.trim().is_empty() {
+                                "{}".to_string()
+                            } else {
+                                s
+                            }
+                        }
+                        Some(serde_json::Value::Null) | None => "{}".to_string(),
+                        Some(other) => serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string()),
+                    };
+                    let id = tc
+                        .id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("call_{idx}"));
+                    tool_calls.push(ToolCall {
+                        id,
+                        name: func.name,
+                        arguments_json,
+                    });
+                }
+            }
+        }
+
+        Ok(ToolCompletionResponse {
+            content,
+            reasoning,
+            tool_calls,
+            usage,
+            finish_reason,
+        })
     }
 }
 
@@ -394,6 +566,47 @@ impl ChatProvider for OpenAICompatibleProvider {
         .await?;
 
         self.parse_non_stream_response(&resp.body, "multimodal")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<ToolCompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+
+        let mut body = serde_json::json!({
+            "model": req.model,
+            "messages": build_openai_tool_messages(&req.messages),
+            "stream": false,
+        });
+        if let Some(temp) = req.temperature {
+            body["temperature"] = serde_json::json!(temp);
+        }
+        if let Some(max_tokens) = req.max_tokens {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = serde_json::Value::Array(build_openai_tools_payload(&req.tools));
+            body["tool_choice"] = build_openai_tool_choice(&req.tool_choice);
+        }
+
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: auth_headers(&self.api_key),
+                body: Some(body),
+                timeout: Some(Duration::from_secs(180)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        self.parse_tool_response(&resp.body)
     }
 }
 
@@ -1014,5 +1227,124 @@ mod tests {
                 content: "Hi".to_string()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_serializes_openai_schema_and_parses_tool_calls() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer sk-tool-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "reasoning_content": "Need to search course scope first.",
+                        "tool_calls": [{
+                            "id": "call_abc123",
+                            "type": "function",
+                            "function": {
+                                "name": "rag_search_scope",
+                                "arguments": "{\"query\":\"backpropagation\",\"limit\":4}"
+                            }
+                        }]
+                    }
+                }],
+                "usage": { "prompt_tokens": 110, "completion_tokens": 28 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAICompatibleProvider::new(
+            "oa-1".to_string(),
+            ProviderKind::Deepseek,
+            server.uri(),
+            "sk-tool-test".to_string(),
+            HashMap::new(),
+            Arc::new(DirectHttpTransport::new(Client::new())),
+            Arc::new(Semaphore::new(4)),
+            RetryConfig::no_retry(),
+        );
+
+        let tool_def = ToolDef {
+            name: "rag_search_scope".to_string(),
+            description: "Search indexed chunks in scope".to_string(),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["query"]
+            }),
+        };
+
+        let resp = provider
+            .complete_with_tools(
+                ToolCompletionRequest {
+                    model: "deepseek-chat".to_string(),
+                    messages: vec![
+                        ToolChatMessage::system("You are a coach."),
+                        ToolChatMessage::user("Explain chain rule"),
+                        ToolChatMessage::assistant_tool_calls(
+                            "",
+                            vec![ToolCall {
+                                id: "call_prev".to_string(),
+                                name: "rag_search_scope".to_string(),
+                                arguments_json: "{\"query\":\"chain rule\"}".to_string(),
+                            }],
+                        ),
+                        ToolChatMessage::tool_result(
+                            "call_prev",
+                            "rag_search_scope",
+                            "Chunk 1: d(f(g(x)))/dx = f'(g(x)) g'(x)",
+                            false,
+                        ),
+                    ],
+                    tools: vec![tool_def],
+                    tool_choice: ToolChoice::Specific("rag_search_scope".to_string()),
+                    temperature: Some(0.1),
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, None);
+        assert_eq!(
+            resp.reasoning.as_deref(),
+            Some("Need to search course scope first.")
+        );
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "call_abc123");
+        assert_eq!(resp.tool_calls[0].name, "rag_search_scope");
+        assert_eq!(
+            resp.tool_calls[0].arguments_json,
+            "{\"query\":\"backpropagation\",\"limit\":4}"
+        );
+        assert_eq!(
+            resp.usage,
+            Usage {
+                prompt_tokens: 110,
+                completion_tokens: 28
+            }
+        );
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "rag_search_scope");
+        assert_eq!(body["tool_choice"]["type"], "function");
+        assert_eq!(body["tool_choice"]["function"]["name"], "rag_search_scope");
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][2]["tool_calls"][0]["id"], "call_prev");
+        assert_eq!(body["messages"][3]["role"], "tool");
+        assert_eq!(body["messages"][3]["tool_call_id"], "call_prev");
+        assert_eq!(body["messages"][3]["name"], "rag_search_scope");
     }
 }

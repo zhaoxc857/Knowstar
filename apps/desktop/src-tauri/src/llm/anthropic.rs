@@ -18,7 +18,8 @@ use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
 use crate::llm::{
     ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
     ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent, MultimodalMessage,
-    TextCompletionRequest, Usage, VisionContentPart, parse_data_uri,
+    TextCompletionRequest, ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest,
+    ToolCompletionResponse, ToolDef, Usage, VisionContentPart, parse_data_uri,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -72,11 +73,11 @@ fn split_text_messages(
                     system_parts.push(msg.content.clone());
                 }
             }
-            ChatRole::User | ChatRole::Assistant => {
-                let role = if msg.role == ChatRole::User {
-                    "user"
-                } else {
+            ChatRole::User | ChatRole::Assistant | ChatRole::Tool => {
+                let role = if msg.role == ChatRole::Assistant {
                     "assistant"
+                } else {
+                    "user"
                 };
                 if let Some(prev) = out.last_mut()
                     && prev.role == role
@@ -175,11 +176,11 @@ fn split_multimodal_messages(
                     }
                 }
             },
-            ChatRole::User | ChatRole::Assistant => {
-                let role = if msg.role == ChatRole::User {
-                    "user"
-                } else {
+            ChatRole::User | ChatRole::Assistant | ChatRole::Tool => {
+                let role = if msg.role == ChatRole::Assistant {
                     "assistant"
+                } else {
+                    "user"
                 };
                 let blocks = multimodal_content_to_blocks(&msg.content)?;
                 if let Some(prev) = out.last_mut()
@@ -211,6 +212,151 @@ fn split_multimodal_messages(
     Ok((system, out))
 }
 
+fn parse_tool_input_object(arguments_json: &str) -> serde_json::Value {
+    match serde_json::from_str::<serde_json::Value>(arguments_json) {
+        Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+        Ok(other) if !other.is_null() => json!({ "value": other }),
+        _ => json!({}),
+    }
+}
+
+fn ensure_anthropic_input_schema(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) => {
+            let mut cloned = map.clone();
+            if !cloned.contains_key("type") {
+                cloned.insert("type".to_string(), json!("object"));
+            }
+            serde_json::Value::Object(cloned)
+        }
+        _ => json!({ "type": "object", "properties": {} }),
+    }
+}
+
+fn push_or_merge_anthropic_blocks(
+    out: &mut Vec<AnthropicWireMessage>,
+    role: &'static str,
+    blocks: Vec<serde_json::Value>,
+) {
+    if let Some(prev) = out.last_mut()
+        && prev.role == role
+    {
+        match &mut prev.content {
+            serde_json::Value::Array(arr) => {
+                arr.extend(blocks);
+                return;
+            }
+            serde_json::Value::String(prev_text) => {
+                let mut combined = vec![json!({ "type": "text", "text": prev_text.clone() })];
+                combined.extend(blocks);
+                prev.content = serde_json::Value::Array(combined);
+                return;
+            }
+            _ => {}
+        }
+    }
+    out.push(AnthropicWireMessage {
+        role,
+        content: serde_json::Value::Array(blocks),
+    });
+}
+
+fn split_tool_messages(
+    messages: &[ToolChatMessage],
+) -> AppResult<(Option<String>, Vec<AnthropicWireMessage>)> {
+    let mut system_parts = Vec::new();
+    let mut out: Vec<AnthropicWireMessage> = Vec::new();
+
+    for msg in messages {
+        match msg.role {
+            ChatRole::System => {
+                if !msg.content.trim().is_empty() {
+                    system_parts.push(msg.content.clone());
+                }
+            }
+            ChatRole::User => {
+                push_or_merge_anthropic_blocks(
+                    &mut out,
+                    "user",
+                    vec![json!({ "type": "text", "text": msg.content })],
+                );
+            }
+            ChatRole::Assistant => {
+                let mut blocks = Vec::new();
+                if !msg.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": msg.content }));
+                }
+                if let Some(calls) = msg.tool_calls.as_ref() {
+                    for tc in calls {
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": parse_tool_input_object(&tc.arguments_json),
+                        }));
+                    }
+                }
+                if blocks.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                push_or_merge_anthropic_blocks(&mut out, "assistant", blocks);
+            }
+            ChatRole::Tool => {
+                let mut block = serde_json::Map::new();
+                block.insert("type".to_string(), json!("tool_result"));
+                block.insert(
+                    "tool_use_id".to_string(),
+                    json!(msg.tool_call_id.as_deref().unwrap_or_default()),
+                );
+                block.insert("content".to_string(), json!(msg.content));
+                if msg.is_error == Some(true) {
+                    block.insert("is_error".to_string(), json!(true));
+                }
+                push_or_merge_anthropic_blocks(
+                    &mut out,
+                    "user",
+                    vec![serde_json::Value::Object(block)],
+                );
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err(AppError::invalid_input(
+            "Anthropic requests require at least one non-system message",
+        ));
+    }
+
+    let system = if system_parts.is_empty() {
+        None
+    } else {
+        Some(system_parts.join("\n\n"))
+    };
+    Ok((system, out))
+}
+
+fn build_anthropic_tools_payload(tools: &[ToolDef]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": ensure_anthropic_input_schema(&tool.parameters_schema),
+            })
+        })
+        .collect()
+}
+
+fn build_anthropic_tool_choice(choice: &ToolChoice) -> serde_json::Value {
+    match choice {
+        ToolChoice::Auto => json!({ "type": "auto" }),
+        ToolChoice::Required => json!({ "type": "any" }),
+        ToolChoice::None => json!({ "type": "none" }),
+        ToolChoice::Specific(name) => json!({ "type": "tool", "name": name }),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct AnthropicModelsResponse {
     #[serde(default)]
@@ -233,12 +379,17 @@ struct AnthropicContentBlock {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
+    thinking: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AnthropicMessageResponse {
     #[serde(default)]
     content: Vec<AnthropicContentBlock>,
+    stop_reason: Option<String>,
     usage: Option<AnthropicUsage>,
 }
 
@@ -617,6 +768,116 @@ impl ChatProvider for AnthropicProvider {
             completion_tokens: u.output_tokens.unwrap_or(0),
         });
         Ok(CompletionResponse { content, usage })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<ToolCompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let (system, messages) = split_tool_messages(&req.messages)?;
+
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": false
+        });
+        if let Some(sys) = system {
+            payload["system"] = json!(sys);
+        }
+        if let Some(temp) = req.temperature {
+            payload["temperature"] = json!(temp);
+        }
+        if !req.tools.is_empty() {
+            payload["tools"] = serde_json::Value::Array(build_anthropic_tools_payload(&req.tools));
+            payload["tool_choice"] = build_anthropic_tool_choice(&req.tool_choice);
+        }
+
+        let url = anthropic_endpoint(&self.base_url, "messages");
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: Some(payload),
+                timeout: Some(Duration::from_secs(180)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let parsed: AnthropicMessageResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| AppError::http(format!("Invalid Anthropic tool response: {e}")))?;
+
+        let mut text_parts = Vec::new();
+        let mut thinking_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+
+        for (idx, block) in parsed.content.into_iter().enumerate() {
+            match block.kind.as_str() {
+                "text" => {
+                    if let Some(text) = block.text
+                        && !text.is_empty()
+                    {
+                        text_parts.push(text);
+                    }
+                }
+                "thinking" => {
+                    if let Some(thinking) = block.thinking
+                        && !thinking.is_empty()
+                    {
+                        thinking_parts.push(thinking);
+                    }
+                }
+                "tool_use" => {
+                    if let Some(name) = block.name {
+                        let id = block
+                            .id
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("toolu_{idx}"));
+                        let input_val = block.input.unwrap_or_else(|| json!({}));
+                        let arguments_json = serde_json::to_string(&input_val)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments_json,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let content = if text_parts.is_empty() {
+            None
+        } else {
+            Some(text_parts.join(""))
+        };
+        let reasoning = if thinking_parts.is_empty() {
+            None
+        } else {
+            Some(thinking_parts.join("\n"))
+        };
+        let usage = parsed
+            .usage
+            .map(|u| Usage {
+                prompt_tokens: u.input_tokens.unwrap_or(0),
+                completion_tokens: u.output_tokens.unwrap_or(0),
+            })
+            .unwrap_or_default();
+
+        Ok(ToolCompletionResponse {
+            content,
+            reasoning,
+            tool_calls,
+            usage,
+            finish_reason: parsed.stop_reason,
+        })
     }
 }
 
@@ -1068,5 +1329,128 @@ mod tests {
             .unwrap();
         let parsed2: serde_json::Value = serde_json::from_str(&resp2.content).unwrap();
         assert_eq!(parsed2["already"], "wrapped");
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_serializes_anthropic_blocks_and_parses_tool_use() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [
+                    { "type": "thinking", "thinking": "Checking cited chunk first." },
+                    { "type": "text", "text": "Fetching chunk c-1." },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_01XYZ",
+                        "name": "fetch_chunks_by_id",
+                        "input": { "chunkIds": ["c-1", "c-2"] }
+                    }
+                ],
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": 95, "output_tokens": 37 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let resp = provider
+            .complete_with_tools(
+                ToolCompletionRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![
+                        ToolChatMessage::system("Audit claims strictly."),
+                        ToolChatMessage::user("Verify section 4."),
+                        ToolChatMessage::assistant_tool_calls(
+                            "Running linters.",
+                            vec![
+                                ToolCall {
+                                    id: "toolu_prev_1".to_string(),
+                                    name: "run_manuscript_linters".to_string(),
+                                    arguments_json: "{\"projectId\":\"p1\"}".to_string(),
+                                },
+                                ToolCall {
+                                    id: "toolu_prev_2".to_string(),
+                                    name: "lookup_result_facts".to_string(),
+                                    arguments_json: "{\"factCodes\":[\"N001\"]}".to_string(),
+                                },
+                            ],
+                        ),
+                        ToolChatMessage::tool_result(
+                            "toolu_prev_1",
+                            "run_manuscript_linters",
+                            "0 errors",
+                            false,
+                        ),
+                        ToolChatMessage::tool_result(
+                            "toolu_prev_2",
+                            "lookup_result_facts",
+                            "Not found",
+                            true,
+                        ),
+                    ],
+                    tools: vec![ToolDef {
+                        name: "fetch_chunks_by_id".to_string(),
+                        description: "Fetch chunks verbatim".to_string(),
+                        parameters_schema: json!({
+                            "type": "object",
+                            "properties": {
+                                "chunkIds": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["chunkIds"]
+                        }),
+                    }],
+                    tool_choice: ToolChoice::Required,
+                    temperature: Some(0.0),
+                    max_tokens: Some(1024),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content.as_deref(), Some("Fetching chunk c-1."));
+        assert_eq!(
+            resp.reasoning.as_deref(),
+            Some("Checking cited chunk first.")
+        );
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_use"));
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "toolu_01XYZ");
+        assert_eq!(resp.tool_calls[0].name, "fetch_chunks_by_id");
+        let parsed_args: serde_json::Value =
+            serde_json::from_str(&resp.tool_calls[0].arguments_json).unwrap();
+        assert_eq!(parsed_args["chunkIds"], json!(["c-1", "c-2"]));
+        assert_eq!(
+            resp.usage,
+            Usage {
+                prompt_tokens: 95,
+                completion_tokens: 37
+            }
+        );
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(body["system"], "Audit claims strictly.");
+        assert_eq!(body["tools"][0]["name"], "fetch_chunks_by_id");
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(body["tool_choice"], json!({ "type": "any" }));
+        // Assistant turn has text + 2 tool_use blocks
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+        assert_eq!(body["messages"][1]["content"][2]["type"], "tool_use");
+        // Two consecutive ChatRole::Tool results must merge into ONE Anthropic user message!
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(body["messages"][2]["role"], "user");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(
+            body["messages"][2]["content"][0]["tool_use_id"],
+            "toolu_prev_1"
+        );
+        assert_eq!(body["messages"][2]["content"][1]["type"], "tool_result");
+        assert_eq!(body["messages"][2]["content"][1]["is_error"], true);
     }
 }

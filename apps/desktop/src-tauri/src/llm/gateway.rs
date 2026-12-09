@@ -9,8 +9,12 @@ use crate::error::{AppError, AppResult};
 use crate::llm::anthropic::AnthropicProvider;
 use crate::llm::gemini::GeminiProvider;
 use crate::llm::openai_compat::OpenAICompatibleProvider;
+use crate::llm::repair::complete_json_with_repair;
 use crate::llm::transport::{ByteStream, DirectHttpTransport, Transport, TransportRequest, TransportResponse};
-use crate::llm::{ChatProvider, ModelCaps};
+use crate::llm::{
+    ChatMessage, ChatProvider, ChatRole, ModelCaps, TextCompletionRequest, ToolCall,
+    ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse,
+};
 use crate::providers::{ProviderConfig, ProviderKind};
 
 #[derive(Debug, Clone)]
@@ -357,6 +361,380 @@ impl LlmGateway {
                 retry,
             )),
         }
+    }
+
+    /// Executes a tool-enabled completion using native provider function calling when supported,
+    /// transparently falling back to structured JSON-action dispatch via `complete_json_with_repair`
+    /// when `caps.tools` is false or the provider rejects native tool calling with HTTP 400/422.
+    pub async fn complete_with_tools(
+        &self,
+        provider: &dyn ChatProvider,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<ToolCompletionResponse> {
+        let caps = provider.capabilities(&req.model);
+
+        if caps.tools {
+            match provider.complete_with_tools(req.clone(), cancel.clone()).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) if is_unsupported_tools_error(&err) => {
+                    log::info!(
+                        "Native tool calling unsupported for provider '{}' model '{}' ({}); falling back to JSON-action dispatch",
+                        provider.id(),
+                        req.model,
+                        err.message
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        complete_with_tools_json_fallback(provider, &req, caps.json, &cancel).await
+    }
+}
+
+pub fn is_unsupported_tools_error(err: &AppError) -> bool {
+    if err.code == "tools_unsupported" {
+        return true;
+    }
+    if err.code != "http" {
+        return false;
+    }
+    if !(err.message.starts_with("HTTP 400") || err.message.starts_with("HTTP 422")) {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    const FATAL_NON_TOOL_MARKERS: &[&str] = &[
+        "context_length",
+        "maximum context",
+        "token limit",
+        "model_not_found",
+        "does not exist",
+        "insufficient_quota",
+        "billing",
+        "content_filter",
+        "safety",
+    ];
+    !FATAL_NON_TOOL_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+enum ParsedJsonAction {
+    ToolCalls(Vec<ToolCall>),
+    Final(String),
+}
+
+fn convert_tool_messages_to_plain(messages: &[ToolChatMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|msg| match msg.role {
+            ChatRole::System => ChatMessage::system(msg.content.clone()),
+            ChatRole::User => ChatMessage::user(msg.content.clone()),
+            ChatRole::Assistant => {
+                if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                    if calls.len() == 1 {
+                        let tc = &calls[0];
+                        let args: serde_json::Value = serde_json::from_str(&tc.arguments_json)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        ChatMessage::assistant(
+                            serde_json::json!({
+                                "action": "tool_call",
+                                "tool_name": tc.name,
+                                "arguments": args,
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        let wire_calls: Vec<serde_json::Value> = calls
+                            .iter()
+                            .map(|tc| {
+                                let args: serde_json::Value =
+                                    serde_json::from_str(&tc.arguments_json)
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                serde_json::json!({
+                                    "tool_name": tc.name,
+                                    "arguments": args,
+                                })
+                            })
+                            .collect();
+                        ChatMessage::assistant(
+                            serde_json::json!({
+                                "action": "tool_call",
+                                "tool_calls": wire_calls,
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    ChatMessage::assistant(msg.content.clone())
+                }
+            }
+            ChatRole::Tool => {
+                let name = msg.name.as_deref().unwrap_or("tool");
+                let call_id = msg.tool_call_id.as_deref().unwrap_or("");
+                let status = if msg.is_error == Some(true) {
+                    "error"
+                } else {
+                    "ok"
+                };
+                ChatMessage::user(format!(
+                    "[Tool Result | tool={name} | call_id={call_id} | status={status}]\n{}",
+                    msg.content
+                ))
+            }
+        })
+        .collect()
+}
+
+fn build_json_action_fallback_messages(req: &ToolCompletionRequest) -> Vec<ChatMessage> {
+    let tools_spec: Vec<serde_json::Value> = req
+        .tools
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters_schema,
+            })
+        })
+        .collect();
+    let tools_json =
+        serde_json::to_string_pretty(&tools_spec).unwrap_or_else(|_| "[]".to_string());
+
+    let choice_directive = match &req.tool_choice {
+        ToolChoice::Auto => {
+            "You may either invoke one of the available tools (`action: \"tool_call\"`) OR produce your final answer (`action: \"final\"`).".to_string()
+        }
+        ToolChoice::Required => {
+            "You MUST invoke a tool now (`action: \"tool_call\"`); do NOT return `action: \"final\"` on this turn.".to_string()
+        }
+        ToolChoice::None => {
+            "Do NOT call any tool on this turn; you MUST return `action: \"final\"`.".to_string()
+        }
+        ToolChoice::Specific(name) => {
+            format!(
+                "You MUST call the exact tool \"{name}\" now (`action: \"tool_call\"`, `tool_name: \"{name}\"`)."
+            )
+        }
+    };
+
+    let protocol_prompt = format!(
+        "Tool-Calling JSON Action Protocol (strict JSON output only; no markdown fences or prose):\n\
+         {choice_directive}\n\
+         Available tools:\n\
+         {tools_json}\n\n\
+         Respond with EXACTLY ONE JSON object matching one of these two shapes:\n\
+         1. Call a tool:\n\
+            {{\"action\":\"tool_call\",\"tool_name\":\"<exact tool name>\",\"arguments\":{{...}}}}\n\
+         2. Finish without calling a tool:\n\
+            {{\"action\":\"final\",\"content\":\"<your complete response>\"}}"
+    );
+
+    let mut plain = convert_tool_messages_to_plain(&req.messages);
+    if let Some(first_sys) = plain.iter_mut().find(|m| m.role == ChatRole::System) {
+        if first_sys.content.trim().is_empty() {
+            first_sys.content = protocol_prompt;
+        } else {
+            first_sys.content = format!("{}\n\n{protocol_prompt}", first_sys.content);
+        }
+    } else {
+        plain.insert(0, ChatMessage::system(protocol_prompt));
+    }
+    plain
+}
+
+fn parse_json_action_payload(
+    raw: &str,
+    allowed_tool_names: &[&str],
+    tool_choice: &ToolChoice,
+) -> Result<ParsedJsonAction, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "Expected a top-level JSON object".to_string())?;
+    let action = obj
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .ok_or_else(|| "Missing string field 'action' ('tool_call' or 'final')".to_string())?;
+
+    match action {
+        "tool_call" => {
+            if matches!(tool_choice, ToolChoice::None) {
+                return Err(
+                    "Tool calls are disabled for this turn (tool_choice=none); return {\"action\":\"final\",\"content\":\"...\"}."
+                        .to_string(),
+                );
+            }
+
+            let mut parsed_calls = Vec::new();
+            if let Some(arr) = obj.get("tool_calls").and_then(|v| v.as_array()) {
+                for (idx, item) in arr.iter().enumerate() {
+                    let item_obj = item
+                        .as_object()
+                        .ok_or_else(|| format!("tool_calls[{idx}] must be an object"))?;
+                    let tool_name = item_obj
+                        .get("tool_name")
+                        .or_else(|| item_obj.get("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("tool_calls[{idx}] missing non-empty 'tool_name'"))?;
+                    let args = item_obj
+                        .get("arguments")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    parsed_calls.push((tool_name.to_string(), args));
+                }
+            } else {
+                let tool_name = obj
+                    .get("tool_name")
+                    .or_else(|| obj.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "Missing non-empty string field 'tool_name' for action='tool_call'"
+                            .to_string()
+                    })?;
+                let args = obj
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                parsed_calls.push((tool_name.to_string(), args));
+            }
+
+            if parsed_calls.is_empty() {
+                return Err("action='tool_call' must specify at least one tool call".to_string());
+            }
+
+            let mut calls = Vec::with_capacity(parsed_calls.len());
+            for (idx, (tool_name, args)) in parsed_calls.into_iter().enumerate() {
+                if !allowed_tool_names.iter().any(|allowed| *allowed == tool_name) {
+                    return Err(format!(
+                        "Unknown tool_name '{tool_name}'. Allowed tools: {}",
+                        allowed_tool_names.join(", ")
+                    ));
+                }
+                if let ToolChoice::Specific(expected) = tool_choice
+                    && tool_name != *expected
+                {
+                    return Err(format!(
+                        "Expected specific tool_name '{expected}', got '{tool_name}'"
+                    ));
+                }
+                if !args.is_object() {
+                    return Err(format!(
+                        "Field 'arguments' for tool '{tool_name}' must be a JSON object"
+                    ));
+                }
+                let arguments_json =
+                    serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                calls.push(ToolCall {
+                    id: format!("json_call_{idx}"),
+                    name: tool_name,
+                    arguments_json,
+                });
+            }
+
+            Ok(ParsedJsonAction::ToolCalls(calls))
+        }
+        "final" => {
+            match tool_choice {
+                ToolChoice::Required => {
+                    return Err(
+                        "Tool call is required on this turn; return {\"action\":\"tool_call\",...}."
+                            .to_string(),
+                    );
+                }
+                ToolChoice::Specific(expected) => {
+                    return Err(format!(
+                        "Tool '{expected}' must be called on this turn; return {{\"action\":\"tool_call\",\"tool_name\":\"{expected}\",\"arguments\":{{...}}}}."
+                    ));
+                }
+                ToolChoice::Auto | ToolChoice::None => {}
+            }
+            let content = obj
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing string field 'content' for action='final'".to_string())?;
+            Ok(ParsedJsonAction::Final(content.to_string()))
+        }
+        other => Err(format!(
+            "Unsupported action '{other}'; expected 'tool_call' or 'final'"
+        )),
+    }
+}
+
+async fn complete_with_tools_json_fallback(
+    provider: &dyn ChatProvider,
+    req: &ToolCompletionRequest,
+    json_mode: bool,
+    cancel: &CancellationToken,
+) -> AppResult<ToolCompletionResponse> {
+    if req.tools.is_empty() || matches!(req.tool_choice, ToolChoice::None) {
+        let plain = convert_tool_messages_to_plain(&req.messages);
+        let resp = provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: req.model.clone(),
+                    messages: plain,
+                    json_mode: false,
+                    temperature: req.temperature,
+                    max_tokens: req.max_tokens,
+                },
+                cancel.clone(),
+            )
+            .await?;
+        let content = if resp.content.is_empty() {
+            None
+        } else {
+            Some(resp.content)
+        };
+        return Ok(ToolCompletionResponse {
+            content,
+            reasoning: None,
+            tool_calls: Vec::new(),
+            usage: resp.usage.unwrap_or_default(),
+            finish_reason: Some("stop".to_string()),
+        });
+    }
+
+    let messages = build_json_action_fallback_messages(req);
+    let allowed_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+    let tool_choice = req.tool_choice.clone();
+
+    let (action, usage) = complete_json_with_repair(
+        provider,
+        &req.model,
+        &messages,
+        json_mode,
+        cancel,
+        |candidate| parse_json_action_payload(candidate, &allowed_names, &tool_choice),
+    )
+    .await?;
+
+    match action {
+        ParsedJsonAction::ToolCalls(tool_calls) => Ok(ToolCompletionResponse {
+            content: None,
+            reasoning: None,
+            tool_calls,
+            usage,
+            finish_reason: Some("tool_calls".to_string()),
+        }),
+        ParsedJsonAction::Final(content) => Ok(ToolCompletionResponse {
+            content: if content.is_empty() {
+                None
+            } else {
+                Some(content)
+            },
+            reasoning: None,
+            tool_calls: Vec::new(),
+            usage,
+            finish_reason: Some("stop".to_string()),
+        }),
     }
 }
 
@@ -711,5 +1089,330 @@ mod tests {
         }
         assert!(max_a.load(Ordering::SeqCst) <= 2);
         assert_eq!(max_a.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_falls_back_to_json_action_on_http_400_unsupported_tools() {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&calls),
+                responses: vec![
+                    (
+                        400,
+                        None,
+                        r#"{"error":{"message":"deepseek-reasoner does not support Function Calling"}}"#
+                            .to_string(),
+                    ),
+                    (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": r#"{"action":"tool_call","tool_name":"rag_search_scope","arguments":{"query":"eigenvalues"}}"#
+                                }
+                            }],
+                            "usage": { "prompt_tokens": 50, "completion_tokens": 20 }
+                        })
+                        .to_string(),
+                    ),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let gw = fast_gateway();
+        let provider = gw.provider_for(&cfg_for("ds", &server.uri()), HashMap::new());
+
+        let resp = gw
+            .complete_with_tools(
+                provider.as_ref(),
+                ToolCompletionRequest {
+                    model: "deepseek-reasoner".to_string(),
+                    messages: vec![ToolChatMessage::user("Find eigenvalue definition")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "rag_search_scope".to_string(),
+                        description: "Search course chunks".to_string(),
+                        parameters_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "query": { "type": "string" } },
+                            "required": ["query"]
+                        }),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: Some(0.1),
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "rag_search_scope");
+        let parsed_args: serde_json::Value =
+            serde_json::from_str(&resp.tool_calls[0].arguments_json).unwrap();
+        assert_eq!(parsed_args["query"], "eigenvalues");
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.usage.prompt_tokens, 50);
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_uses_json_fallback_directly_when_caps_tools_is_false() {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&calls),
+                responses: vec![
+                    // First response is malformed prose -> complete_json_with_repair repairs it!
+                    (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "choices": [{"message": {"content": "Not valid JSON yet"}}],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 4 }
+                        })
+                        .to_string(),
+                    ),
+                    (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "choices": [{"message": {"content": r#"{"action":"final","content":"Here is your hint."}"#}}],
+                            "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
+                        })
+                        .to_string(),
+                    ),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let gw = fast_gateway();
+        let mut caps = HashMap::new();
+        caps.insert(
+            "custom-reasoner".to_string(),
+            ModelCaps {
+                vision: false,
+                json: true,
+                tools: false,
+                reasoning: true,
+                context_window: Some(64_000),
+            },
+        );
+        let provider = gw.provider_for(&cfg_for("p-notools", &server.uri()), caps);
+
+        let resp = gw
+            .complete_with_tools(
+                provider.as_ref(),
+                ToolCompletionRequest {
+                    model: "custom-reasoner".to_string(),
+                    messages: vec![ToolChatMessage::user("Help me understand")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "rag_search_scope".to_string(),
+                        description: "Search course chunks".to_string(),
+                        parameters_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "query": { "type": "string" } }
+                        }),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(resp.tool_calls.is_empty());
+        assert_eq!(resp.content.as_deref(), Some("Here is your hint."));
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.usage.prompt_tokens, 30);
+        assert_eq!(resp.usage.completion_tokens, 12);
+
+        // Confirm neither request sent native `tools` array since caps.tools == false.
+        let recorded = server.received_requests().await.unwrap();
+        for req in recorded {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(body.get("tools").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_does_not_fallback_on_context_length_400_or_401() {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&calls),
+                responses: vec![(
+                    400,
+                    None,
+                    r#"{"error":{"message":"context_length_exceeded: maximum context length is 64000"}}"#
+                        .to_string(),
+                )],
+            })
+            .mount(&server)
+            .await;
+
+        let gw = fast_gateway();
+        let provider = gw.provider_for(&cfg_for("p-ctx", &server.uri()), HashMap::new());
+        let err = gw
+            .complete_with_tools(
+                provider.as_ref(),
+                ToolCompletionRequest {
+                    model: "gpt-4o".to_string(),
+                    messages: vec![ToolChatMessage::user("hello")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "rag_search_scope".to_string(),
+                        description: "Search".to_string(),
+                        parameters_schema: serde_json::json!({ "type": "object" }),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(err.code, "http");
+        assert!(err.message.contains("context_length_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_uses_native_path_when_supported_and_repairs_required_choice_in_fallback()
+    {
+        // 1. Native path succeeds in a single call when caps.tools == true
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&calls),
+                responses: vec![(
+                    200,
+                    None,
+                    serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_native_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fetch_chunks_by_id",
+                                        "arguments": "{\"chunkIds\":[\"c1\"]}"
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 12, "completion_tokens": 9 }
+                    })
+                    .to_string(),
+                )],
+            })
+            .mount(&server)
+            .await;
+
+        let gw = fast_gateway();
+        let provider = gw.provider_for(&cfg_for("p-native", &server.uri()), HashMap::new());
+        let native_resp = gw
+            .complete_with_tools(
+                provider.as_ref(),
+                ToolCompletionRequest {
+                    model: "gpt-4o".to_string(),
+                    messages: vec![ToolChatMessage::user("Verify c1")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "fetch_chunks_by_id".to_string(),
+                        description: "Fetch chunks".to_string(),
+                        parameters_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "chunkIds": { "type": "array", "items": { "type": "string" } } }
+                        }),
+                    }],
+                    tool_choice: ToolChoice::Required,
+                    temperature: Some(0.0),
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(native_resp.tool_calls[0].id, "call_native_1");
+
+        // 2. HTTP 422 fallback enforces ToolChoice::Required via repair loop
+        server.reset().await;
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&calls2),
+                responses: vec![
+                    (422, None, r#"{"detail":"tools parameter not supported"}"#.to_string()),
+                    (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "choices": [{"message": {"content": r#"{"action":"final","content":"skipping tool"}"#}}],
+                            "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+                        })
+                        .to_string(),
+                    ),
+                    (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "choices": [{"message": {"content": r#"{"action":"tool_call","tool_name":"fetch_chunks_by_id","arguments":{"chunkIds":["c1"]}}"#}}],
+                            "usage": { "prompt_tokens": 15, "completion_tokens": 8 }
+                        })
+                        .to_string(),
+                    ),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let fallback_resp = gw
+            .complete_with_tools(
+                provider.as_ref(),
+                ToolCompletionRequest {
+                    model: "gpt-4o".to_string(),
+                    messages: vec![ToolChatMessage::user("Verify c1")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "fetch_chunks_by_id".to_string(),
+                        description: "Fetch chunks".to_string(),
+                        parameters_schema: serde_json::json!({
+                            "type": "object",
+                            "properties": { "chunkIds": { "type": "array", "items": { "type": "string" } } }
+                        }),
+                    }],
+                    tool_choice: ToolChoice::Required,
+                    temperature: Some(0.0),
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(calls2.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback_resp.tool_calls.len(), 1);
+        assert_eq!(fallback_resp.tool_calls[0].name, "fetch_chunks_by_id");
+        assert_eq!(fallback_resp.usage.prompt_tokens, 25);
     }
 }

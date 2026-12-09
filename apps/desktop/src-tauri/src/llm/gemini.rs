@@ -18,7 +18,8 @@ use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
 use crate::llm::{
     ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
     ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent, MultimodalMessage,
-    TextCompletionRequest, Usage, VisionContentPart, parse_data_uri,
+    TextCompletionRequest, ToolCall, ToolChoice, ToolCompletionRequest, ToolCompletionResponse,
+    Usage, VisionContentPart, parse_data_uri,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -51,7 +52,7 @@ fn build_text_payload(
                     system_parts.push(msg.content.clone());
                 }
             }
-            ChatRole::User => {
+            ChatRole::User | ChatRole::Tool => {
                 contents.push(json!({
                     "role": "user",
                     "parts": [{ "text": msg.content }]
@@ -125,11 +126,11 @@ fn build_multimodal_payload(
                     }
                 }
             },
-            ChatRole::User | ChatRole::Assistant => {
-                let role = if msg.role == ChatRole::User {
-                    "user"
-                } else {
+            ChatRole::User | ChatRole::Assistant | ChatRole::Tool => {
+                let role = if msg.role == ChatRole::Assistant {
                     "model"
+                } else {
+                    "user"
                 };
                 let parts = match &msg.content {
                     MultimodalContent::Text(s) => vec![json!({ "text": s })],
@@ -193,6 +194,183 @@ fn build_multimodal_payload(
     Ok(body)
 }
 
+fn parse_gemini_args_object(arguments_json: &str) -> serde_json::Value {
+    match serde_json::from_str::<serde_json::Value>(arguments_json) {
+        Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+        Ok(other) if !other.is_null() => json!({ "value": other }),
+        _ => json!({}),
+    }
+}
+
+fn sanitize_gemini_schema(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if k == "$schema" || k == "additionalProperties" {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_gemini_schema(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sanitize_gemini_schema).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn push_or_merge_gemini_parts(
+    contents: &mut Vec<serde_json::Value>,
+    role: &'static str,
+    parts: Vec<serde_json::Value>,
+) {
+    if let Some(last) = contents.last_mut()
+        && last.get("role").and_then(|r| r.as_str()) == Some(role)
+        && let Some(arr) = last.get_mut("parts").and_then(|p| p.as_array_mut())
+    {
+        arr.extend(parts);
+        return;
+    }
+    contents.push(json!({
+        "role": role,
+        "parts": parts,
+    }));
+}
+
+fn build_tool_payload(req: &ToolCompletionRequest) -> AppResult<serde_json::Value> {
+    let mut system_parts = Vec::new();
+    let mut contents: Vec<serde_json::Value> = Vec::new();
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+
+    for msg in &req.messages {
+        match msg.role {
+            ChatRole::System => {
+                if !msg.content.trim().is_empty() {
+                    system_parts.push(msg.content.clone());
+                }
+            }
+            ChatRole::User => {
+                push_or_merge_gemini_parts(
+                    &mut contents,
+                    "user",
+                    vec![json!({ "text": msg.content })],
+                );
+            }
+            ChatRole::Assistant => {
+                let mut parts = Vec::new();
+                if !msg.content.is_empty() {
+                    parts.push(json!({ "text": msg.content }));
+                }
+                if let Some(calls) = msg.tool_calls.as_ref() {
+                    for tc in calls {
+                        call_id_to_name.insert(tc.id.clone(), tc.name.clone());
+                        parts.push(json!({
+                            "functionCall": {
+                                "name": tc.name,
+                                "args": parse_gemini_args_object(&tc.arguments_json),
+                            }
+                        }));
+                    }
+                }
+                if parts.is_empty() {
+                    parts.push(json!({ "text": "" }));
+                }
+                push_or_merge_gemini_parts(&mut contents, "model", parts);
+            }
+            ChatRole::Tool => {
+                let fn_name = msg
+                    .name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        msg.tool_call_id
+                            .as_deref()
+                            .and_then(|id| call_id_to_name.get(id).map(String::as_str))
+                    })
+                    .unwrap_or("tool");
+                let response_obj = if msg.is_error == Some(true) {
+                    json!({ "error": msg.content })
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&msg.content) {
+                        Ok(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                        _ => json!({ "result": msg.content }),
+                    }
+                };
+                push_or_merge_gemini_parts(
+                    &mut contents,
+                    "user",
+                    vec![json!({
+                        "functionResponse": {
+                            "name": fn_name,
+                            "response": response_obj,
+                        }
+                    })],
+                );
+            }
+        }
+    }
+
+    if contents.is_empty() {
+        return Err(AppError::invalid_input(
+            "Gemini requests require at least one non-system message",
+        ));
+    }
+
+    let mut body = json!({ "contents": contents });
+    if !system_parts.is_empty() {
+        body["systemInstruction"] = json!({
+            "parts": [{ "text": system_parts.join("\n\n") }]
+        });
+    }
+
+    if !req.tools.is_empty() {
+        let decls: Vec<serde_json::Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": sanitize_gemini_schema(&t.parameters_schema),
+                })
+            })
+            .collect();
+        body["tools"] = json!([{ "functionDeclarations": decls }]);
+        body["toolConfig"] = match &req.tool_choice {
+            ToolChoice::Auto => json!({
+                "functionCallingConfig": { "mode": "AUTO" }
+            }),
+            ToolChoice::Required => json!({
+                "functionCallingConfig": { "mode": "ANY" }
+            }),
+            ToolChoice::None => json!({
+                "functionCallingConfig": { "mode": "NONE" }
+            }),
+            ToolChoice::Specific(name) => json!({
+                "functionCallingConfig": {
+                    "mode": "ANY",
+                    "allowedFunctionNames": [name],
+                }
+            }),
+        };
+    }
+
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(t) = req.temperature {
+        gen_cfg.insert("temperature".to_string(), json!(t));
+    }
+    if let Some(mt) = req.max_tokens {
+        gen_cfg.insert("maxOutputTokens".to_string(), json!(mt));
+    }
+    if !gen_cfg.is_empty() {
+        body["generationConfig"] = serde_json::Value::Object(gen_cfg);
+    }
+
+    Ok(body)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiModelsResponse {
@@ -240,8 +418,10 @@ fn map_gemini_error(err: GeminiStreamError) -> AppError {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiCandidate {
     content: Option<GeminiContent>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,9 +431,18 @@ struct GeminiContent {
 }
 
 #[derive(Debug, Deserialize)]
+struct GeminiFunctionCall {
+    id: Option<String>,
+    name: String,
+    args: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiPart {
     text: Option<String>,
     thought: Option<bool>,
+    function_call: Option<GeminiFunctionCall>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,6 +565,73 @@ impl GeminiProvider {
 
         let usage = parsed.usage_metadata.map(|m| m.to_usage());
         Ok(CompletionResponse { content, usage })
+    }
+
+    fn parse_tool_response(&self, body: &[u8]) -> AppResult<ToolCompletionResponse> {
+        let parsed: GeminiResponse = serde_json::from_slice(body)
+            .map_err(|e| AppError::http(format!("Invalid Gemini tool response: {e}")))?;
+
+        if let Some(err) = parsed.error {
+            return Err(map_gemini_error(err));
+        }
+
+        let usage = parsed
+            .usage_metadata
+            .map(|m| m.to_usage())
+            .unwrap_or_default();
+        let first = parsed.candidates.into_iter().next();
+        let finish_reason = first.as_ref().and_then(|c| c.finish_reason.clone());
+
+        let mut text_parts = Vec::new();
+        let mut reasoning_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+
+        if let Some(content) = first.and_then(|c| c.content) {
+            for (idx, part) in content.parts.into_iter().enumerate() {
+                if let Some(text) = part.text
+                    && !text.is_empty()
+                {
+                    if part.thought == Some(true) {
+                        reasoning_parts.push(text);
+                    } else {
+                        text_parts.push(text);
+                    }
+                }
+                if let Some(fc) = part.function_call {
+                    let id = fc
+                        .id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("gemini_call_{idx}"));
+                    let args_val = fc.args.unwrap_or_else(|| json!({}));
+                    let arguments_json =
+                        serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
+                    tool_calls.push(ToolCall {
+                        id,
+                        name: fc.name,
+                        arguments_json,
+                    });
+                }
+            }
+        }
+
+        let content = if text_parts.is_empty() {
+            None
+        } else {
+            Some(text_parts.join(""))
+        };
+        let reasoning = if reasoning_parts.is_empty() {
+            None
+        } else {
+            Some(reasoning_parts.join("\n"))
+        };
+
+        Ok(ToolCompletionResponse {
+            content,
+            reasoning,
+            tool_calls,
+            usage,
+            finish_reason,
+        })
     }
 }
 
@@ -543,6 +799,36 @@ impl ChatProvider for GeminiProvider {
 
         self.parse_non_stream_response(&resp.body, "multimodal")
     }
+
+    async fn complete_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<ToolCompletionResponse> {
+        let _permit = acquire_permit(&self.limiter, &cancel).await?;
+        let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
+        let url = format!(
+            "{}/models/{model_id}:generateContent",
+            gemini_base_url(&self.base_url)
+        );
+        let body = build_tool_payload(&req)?;
+
+        let resp = send_with_retry(
+            self.transport.as_ref(),
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: gemini_headers(&self.api_key),
+                body: Some(body),
+                timeout: Some(Duration::from_secs(180)),
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        self.parse_tool_response(&resp.body)
+    }
 }
 
 impl GeminiProvider {
@@ -624,7 +910,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::llm::ImageUrlDetail;
+    use crate::llm::{ImageUrlDetail, ToolChatMessage};
     use crate::llm::transport::DirectHttpTransport;
 
     fn make_gemini(uri: &str) -> GeminiProvider {
@@ -949,5 +1235,138 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "network");
         assert!(err.message.contains("stalled"));
+    }
+
+    #[tokio::test]
+    async fn complete_with_tools_serializes_gemini_declarations_and_parses_function_call() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-flash:generateContent"))
+            .and(header("x-goog-api-key", "AIza-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            { "text": "Need the paper summary.", "thought": true },
+                            {
+                                "functionCall": {
+                                    "name": "read_paper_summary",
+                                    "args": { "paperId": "paper-42" }
+                                }
+                            }
+                        ]
+                    }
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 74,
+                    "candidatesTokenCount": 21
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = make_gemini(&server.uri());
+        let resp = provider
+            .complete_with_tools(
+                ToolCompletionRequest {
+                    model: "gemini-2.5-flash".to_string(),
+                    messages: vec![
+                        ToolChatMessage::system("Scout literature systematically."),
+                        ToolChatMessage::user("Find RLHF papers"),
+                        ToolChatMessage::assistant_tool_calls(
+                            "",
+                            vec![ToolCall {
+                                id: "g1".to_string(),
+                                name: "search_academic_providers".to_string(),
+                                arguments_json: "{\"query\":\"RLHF alignment\"}".to_string(),
+                            }],
+                        ),
+                        ToolChatMessage::tool_result(
+                            "g1",
+                            "search_academic_providers",
+                            "{\"hits\":[{\"paperId\":\"paper-42\"}]}",
+                            false,
+                        ),
+                    ],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "read_paper_summary".to_string(),
+                        description: "Read paper abstract and metadata".to_string(),
+                        parameters_schema: json!({
+                            "$schema": "https://json-schema.org/draft/2020-12/schema",
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "paperId": { "type": "string" }
+                            },
+                            "required": ["paperId"]
+                        }),
+                    }],
+                    tool_choice: ToolChoice::Specific("read_paper_summary".to_string()),
+                    temperature: Some(0.2),
+                    max_tokens: Some(1024),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content, None);
+        assert_eq!(resp.reasoning.as_deref(), Some("Need the paper summary."));
+        assert_eq!(resp.finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "read_paper_summary");
+        let parsed_args: serde_json::Value =
+            serde_json::from_str(&resp.tool_calls[0].arguments_json).unwrap();
+        assert_eq!(parsed_args["paperId"], "paper-42");
+        assert_eq!(
+            resp.usage,
+            Usage {
+                prompt_tokens: 74,
+                completion_tokens: 21
+            }
+        );
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["name"],
+            "read_paper_summary"
+        );
+        // Ensure $schema and additionalProperties were stripped for Gemini compatibility
+        assert!(
+            body["tools"][0]["functionDeclarations"][0]["parameters"]
+                .get("$schema")
+                .is_none()
+        );
+        assert!(
+            body["tools"][0]["functionDeclarations"][0]["parameters"]
+                .get("additionalProperties")
+                .is_none()
+        );
+        assert_eq!(
+            body["toolConfig"]["functionCallingConfig"]["mode"],
+            "ANY"
+        );
+        assert_eq!(
+            body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
+            json!(["read_paper_summary"])
+        );
+        assert_eq!(body["contents"][1]["role"], "model");
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["name"],
+            "search_academic_providers"
+        );
+        assert_eq!(body["contents"][2]["role"], "user");
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "search_academic_providers"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"]["hits"][0]["paperId"],
+            "paper-42"
+        );
     }
 }

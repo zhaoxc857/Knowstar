@@ -1,0 +1,63 @@
+id: literature-scout
+version: "1.0.0"
+domain: research
+mode: background
+name:
+  zh-CN: 学术文献侦察员
+  en-US: Literature Scout
+description:
+  zh-CN: 基于研究章程执行多学术源自适应检索、前向/后向引文滚雪球与 PRISMA 标题摘要初筛提案，并在人工审批检查点暂停等待研究者裁决。
+  en-US: Executes adaptive multi-provider academic search, forward/backward citation snowballing, and PRISMA title/abstract screening proposals, pausing at a human-in-the-loop approval checkpoint.
+default_role: main
+escalation_role: reasoner
+pre_hydrators:
+  - research_charter
+  - existing_project_papers
+  - existing_screening_candidates
+allowed_tools:
+  - search_academic_providers
+  - fetch_citation_neighbors
+  - read_paper_summary
+  - record_screening_candidate
+state_machine:
+  - id: query_formulation
+    title:
+      zh-CN: 检索式规划与范围对齐
+      en-US: Query Formulation & Scope Alignment
+    description: Decompose the research charter's RQ, sub-questions, and inclusion/exclusion criteria into high-recall and high-precision provider queries.
+    allowed_transitions:
+      - broad_search
+  - id: broad_search
+    title:
+      zh-CN: 多源自适应检索
+      en-US: Adaptive Multi-Provider Search
+    description: Query academic providers, adapt terms if recall is narrow or noisy, and deduplicate returned candidates.
+    allowed_transitions:
+      - snowball_citations
+      - prisma_screen
+  - id: snowball_citations
+    title:
+      zh-CN: 引文网络滚雪球
+      en-US: Citation Snowballing
+    description: Expand high-value seed papers via backward references and forward citations to catch canonical baselines and recent follow-ups.
+    allowed_transitions:
+      - prisma_screen
+  - id: prisma_screen
+    title:
+      zh-CN: PRISMA 标题摘要初筛提案
+      en-US: PRISMA Title/Abstract Screening Proposal
+    description: Inspect paper summaries, evaluate against charter inclusion/exclusion rules, and record structured screening candidates with explicit query provenance and rationale.
+    allowed_transitions:
+      - hitl_screening_approval
+  - id: hitl_screening_approval
+    title:
+      zh-CN: 人工初筛审批检查点
+      en-US: HITL Screening Approval Checkpoint
+    description: Present the PRISMA candidate funnel and proposed include/exclude shortlist for explicit researcher approval before full-text ingestion.
+    allowed_transitions: []
+    requires_hitl_checkpoint: true
+    terminal: true
+budgets:
+  max_turns: 20
+  max_tool_calls: 30
+  max_total_tokens: 96000

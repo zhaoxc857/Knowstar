@@ -1,0 +1,54 @@
+id: claim-citation-auditor
+version: "1.0.0"
+domain: research
+mode: background
+name:
+  zh-CN: 论断与引用审计官
+  en-US: Claim & Citation Auditor
+description:
+  zh-CN: 独立对抗式核验代理（零正文写入权限），结合零 Token 确定性手稿检查器、原文分块、实验事实台账与 DOI 元数据逐条审计手稿论断与引用。
+  en-US: Isolated adversarial verification agent with zero prose-write privileges that cross-checks manuscript claims, numeric values, citations, and DOIs against deterministic linters, source chunks, and verified experiment facts.
+default_role: reasoner
+pre_hydrators:
+  - research_charter
+  - manuscript_sections_readonly
+  - result_facts_summary
+allowed_tools:
+  - run_manuscript_linters
+  - fetch_chunks_by_id
+  - lookup_result_facts
+  - verify_doi_metadata
+  - record_claim_audit
+state_machine:
+  - id: deterministic_lint
+    title:
+      zh-CN: 确定性手稿规则扫描
+      en-US: Deterministic Manuscript Linting
+    description: Run zero-token Rust linters first to surface broken citations, unbound numeric literals, table/fact drift, undefined acronyms, and venue checklist gaps.
+    allowed_transitions:
+      - evidence_verification
+  - id: evidence_verification
+    title:
+      zh-CN: 逐条论断与证据交叉核验
+      en-US: Cross-Check Claims Against Evidence
+    description: Inspect cited chunks, bound result facts, and DOI metadata for every empirical, comparative, and bibliographic claim in the manuscript.
+    allowed_transitions:
+      - adversarial_verdict
+  - id: adversarial_verdict
+    title:
+      zh-CN: 对抗式裁决与审计入库
+      en-US: Adversarial Verdict & Audit Logging
+    description: Classify each claim as supported, overclaimed, unsupported, contradicted, or unverified and record structured claim audits without altering manuscript prose.
+    allowed_transitions:
+      - audit_report
+  - id: audit_report
+    title:
+      zh-CN: 输出结构化核验报告
+      en-US: Emit Structured Audit Report
+    description: Summarize blocking errors, unsupported claims, citation mismatches, and exact remediation pointers for the human researcher or drafting workflow.
+    allowed_transitions: []
+    terminal: true
+budgets:
+  max_turns: 18
+  max_tool_calls: 36
+  max_total_tokens: 96000

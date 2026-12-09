@@ -1,0 +1,386 @@
+use std::collections::HashMap;
+
+use crate::agents::manifest::{AgentDomain, AgentManifest, AgentMode};
+use crate::error::{AppError, AppResult};
+
+pub struct BuiltinAgentAsset {
+    pub id: &'static str,
+    pub yaml: &'static str,
+    pub prompts: &'static [(&'static str, &'static str)],
+}
+
+pub const BUILTIN_AGENT_ASSETS: &[BuiltinAgentAsset] = &[
+    BuiltinAgentAsset {
+        id: "socratic-coach",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/socratic-coach/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/socratic-coach/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/socratic-coach/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    BuiltinAgentAsset {
+        id: "feynman-examiner",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/feynman-examiner/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/feynman-examiner/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/feynman-examiner/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    BuiltinAgentAsset {
+        id: "literature-scout",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/literature-scout/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/literature-scout/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/literature-scout/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    BuiltinAgentAsset {
+        id: "claim-citation-auditor",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/claim-citation-auditor/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/claim-citation-auditor/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/claim-citation-auditor/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentRegistry {
+    order: Vec<String>,
+    manifests: HashMap<String, AgentManifest>,
+}
+
+impl AgentRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn try_builtin() -> AppResult<Self> {
+        Self::from_assets(BUILTIN_AGENT_ASSETS)
+    }
+
+    pub fn builtin() -> Self {
+        Self::try_builtin().expect("Built-in KnowStar agent manifests must be valid")
+    }
+
+    pub fn from_assets(assets: &[BuiltinAgentAsset]) -> AppResult<Self> {
+        let mut registry = Self::new();
+        for asset in assets {
+            let prompts: HashMap<String, String> = asset
+                .prompts
+                .iter()
+                .map(|&(locale, src)| (locale.to_string(), src.to_string()))
+                .collect();
+            let manifest = AgentManifest::parse_yaml_with_prompts(asset.yaml, prompts)?;
+            if manifest.id != asset.id {
+                return Err(AppError::new(
+                    "agent_manifest_invalid",
+                    format!(
+                        "Embedded agent asset id '{}' does not match YAML id '{}'",
+                        asset.id, manifest.id
+                    ),
+                ));
+            }
+            registry.register(manifest)?;
+        }
+        Ok(registry)
+    }
+
+    pub fn register(&mut self, manifest: AgentManifest) -> AppResult<()> {
+        manifest.validate()?;
+        let id = manifest.id.clone();
+        if self.manifests.contains_key(&id) {
+            return Err(AppError::new(
+                "agent_manifest_duplicate",
+                format!("Duplicate agent manifest id '{id}'"),
+            ));
+        }
+        self.order.push(id.clone());
+        self.manifests.insert(id, manifest);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&AgentManifest> {
+        self.manifests.get(id)
+    }
+
+    pub fn list(&self) -> Vec<&AgentManifest> {
+        self.order
+            .iter()
+            .filter_map(|id| self.manifests.get(id))
+            .collect()
+    }
+
+    pub fn list_by_domain(&self, domain: AgentDomain) -> Vec<&AgentManifest> {
+        self.list()
+            .into_iter()
+            .filter(|m| m.domain == domain)
+            .collect()
+    }
+
+    pub fn list_by_mode(&self, mode: AgentMode) -> Vec<&AgentManifest> {
+        self.list()
+            .into_iter()
+            .filter(|m| m.mode == mode)
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.manifests.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.manifests.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::agents::manifest::is_prose_write_tool;
+    use crate::settings::ModelRole;
+
+    #[test]
+    fn builtin_registry_parses_all_four_p1_agents_and_prompts() {
+        let registry = AgentRegistry::try_builtin().expect("builtin agents must parse");
+        assert_eq!(registry.len(), 4);
+
+        let ids: Vec<&str> = registry.list().iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "socratic-coach",
+                "feynman-examiner",
+                "literature-scout",
+                "claim-citation-auditor",
+            ]
+        );
+
+        assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 2);
+        assert_eq!(registry.list_by_domain(AgentDomain::Research).len(), 2);
+        assert_eq!(registry.list_by_mode(AgentMode::Interactive).len(), 2);
+        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 2);
+
+        let ctx = json!({
+            "state": { "phase": "diagnose", "hint_tier": 1, "attempts": 1, "probe_count": 1 },
+            "preHydratedContext": "Course context",
+            "targetQuestion": "Derive backpropagation",
+            "targetKnowledgePoint": "Chain Rule",
+            "learnerInput": "I think gradients multiply.",
+            "charterContext": "RQ: Agentic workflows",
+            "existingPapersContext": "Paper A",
+            "taskGoal": "Find 2024-2026 baselines",
+            "manuscriptContext": "Section 4 results {{fact:N001}}",
+            "resultFactsSummary": "N001 = 94.2%",
+            "auditScope": "Results section"
+        });
+
+        for manifest in registry.list() {
+            assert!(manifest.validate().is_ok(), "{}", manifest.id);
+            assert!(manifest.budgets.max_turns > 0);
+            assert!(manifest.budgets.max_tool_calls > 0);
+            assert!(manifest.budgets.max_total_tokens > 0);
+            for locale in ["zh-CN", "en-US"] {
+                let rendered = manifest
+                    .render_prompt(locale, &ctx)
+                    .expect("prompt must render cleanly");
+                assert!(
+                    rendered.contains("<!-- SYSTEM -->") && rendered.contains("<!-- USER -->"),
+                    "agent {} ({locale}) prompt must include SYSTEM and USER markers",
+                    manifest.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_agents_have_exact_expected_roles_modes_and_tool_allowlists() {
+        let registry = AgentRegistry::builtin();
+
+        let socratic = registry.get("socratic-coach").unwrap();
+        assert_eq!(socratic.domain, AgentDomain::Learning);
+        assert_eq!(socratic.mode, AgentMode::Interactive);
+        assert_eq!(socratic.default_role, ModelRole::Main);
+        assert_eq!(socratic.escalation_role, Some(ModelRole::Reasoner));
+        assert_eq!(
+            socratic.allowed_tools,
+            vec![
+                "rag_search_scope",
+                "get_kp_mastery_and_prereqs",
+                "log_scaffolding_session",
+                "queue_variant_drill",
+            ]
+        );
+        assert!(socratic.state_machine.iter().any(|p| p.id == "hint_tier_4"));
+
+        let feynman = registry.get("feynman-examiner").unwrap();
+        assert_eq!(feynman.domain, AgentDomain::Learning);
+        assert_eq!(feynman.mode, AgentMode::Interactive);
+        assert_eq!(feynman.default_role, ModelRole::Main);
+        assert_eq!(feynman.escalation_role, Some(ModelRole::Reasoner));
+        assert_eq!(
+            feynman.allowed_tools,
+            vec![
+                "rag_search_scope",
+                "get_kp_ground_truth_chunks",
+                "record_teachback_evidence",
+                "create_gap_flashcards",
+                "create_mistake_record",
+            ]
+        );
+
+        let scout = registry.get("literature-scout").unwrap();
+        assert_eq!(scout.domain, AgentDomain::Research);
+        assert_eq!(scout.mode, AgentMode::Background);
+        assert_eq!(scout.default_role, ModelRole::Main);
+        assert_eq!(
+            scout.allowed_tools,
+            vec![
+                "search_academic_providers",
+                "fetch_citation_neighbors",
+                "read_paper_summary",
+                "record_screening_candidate",
+            ]
+        );
+        assert!(
+            scout
+                .state_machine
+                .iter()
+                .any(|p| p.requires_hitl_checkpoint && p.terminal)
+        );
+
+        let auditor = registry.get("claim-citation-auditor").unwrap();
+        assert_eq!(auditor.domain, AgentDomain::Research);
+        assert_eq!(auditor.mode, AgentMode::Background);
+        assert_eq!(auditor.default_role, ModelRole::Reasoner);
+        assert_eq!(
+            auditor.allowed_tools,
+            vec![
+                "run_manuscript_linters",
+                "fetch_chunks_by_id",
+                "lookup_result_facts",
+                "verify_doi_metadata",
+                "record_claim_audit",
+            ]
+        );
+        assert!(
+            auditor
+                .allowed_tools
+                .iter()
+                .all(|tool| !is_prose_write_tool(tool)),
+            "claim-citation-auditor must never include any prose-write tool"
+        );
+        for locale in ["zh-CN", "en-US"] {
+            let prompt = auditor.prompt_for_lang(locale).unwrap();
+            for status in ["supported", "overclaimed", "unsupported", "contradicted", "unverified"] {
+                assert!(
+                    prompt.contains(status),
+                    "claim-citation-auditor ({locale}) prompt must reference audit_status '{status}'"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auditor_manifest_validation_rejects_prose_write_tool() {
+        let mut auditor = AgentRegistry::builtin()
+            .get("claim-citation-auditor")
+            .unwrap()
+            .clone();
+        auditor
+            .allowed_tools
+            .push("write_manuscript_section".to_string());
+        let err = auditor
+            .validate()
+            .expect_err("auditor with prose-write tool must be rejected");
+        assert_eq!(err.code, "agent_manifest_invalid");
+        assert!(err.message.contains("write_manuscript_section"));
+    }
+
+    #[test]
+    fn manifest_validation_rejects_invalid_transition_and_zero_budget() {
+        let mut manifest = AgentRegistry::builtin()
+            .get("socratic-coach")
+            .unwrap()
+            .clone();
+        manifest.state_machine[0]
+            .allowed_transitions
+            .push("nonexistent_phase".to_string());
+        assert_eq!(
+            manifest.validate().unwrap_err().code,
+            "agent_manifest_invalid"
+        );
+
+        let mut manifest2 = AgentRegistry::builtin()
+            .get("socratic-coach")
+            .unwrap()
+            .clone();
+        manifest2.budgets.max_tool_calls = 0;
+        assert_eq!(
+            manifest2.validate().unwrap_err().code,
+            "agent_manifest_invalid"
+        );
+    }
+}
