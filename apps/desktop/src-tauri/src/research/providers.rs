@@ -9,8 +9,8 @@ use tokio::time::sleep;
 use crate::error::{AppError, AppResult};
 use crate::research::download::research_paper_ingest_pdf;
 use crate::research::library::{
-    S2_API_KEY_SECRET_NAME, create_or_dedup_paper, find_existing_paper_id, normalize_arxiv_id,
-    normalize_doi,
+    S2_API_KEY_SECRET_NAME, create_or_dedup_paper, extract_arxiv_id_from_url,
+    find_existing_paper_id, normalize_arxiv_id, normalize_doi,
 };
 use crate::research::types::{
     AcademicProviderId, PaperCreateInput, PaperIngestEvent, PaperSearchInput, PaperSearchResponse,
@@ -35,6 +35,82 @@ impl Default for ProviderEndpoints {
             s2_base_url: "https://api.semanticscholar.org/graph/v1".to_string(),
             crossref_base_url: "https://api.crossref.org/works".to_string(),
             max_retry_wait_ms: 3_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtendedProviderEndpoints {
+    pub arxiv_base_url: String,
+    pub dblp_base_url: String,
+    pub openalex_base_url: String,
+    pub s2_base_url: String,
+    pub crossref_base_url: String,
+    pub pubmed_base_url: String,
+    pub europepmc_base_url: String,
+    pub max_retry_wait_ms: u64,
+}
+
+impl Default for ExtendedProviderEndpoints {
+    fn default() -> Self {
+        let core = ProviderEndpoints::default();
+        Self {
+            arxiv_base_url: core.arxiv_base_url,
+            dblp_base_url: "https://dblp.org/search/publ/api".to_string(),
+            openalex_base_url: core.openalex_base_url,
+            s2_base_url: core.s2_base_url,
+            crossref_base_url: core.crossref_base_url,
+            pubmed_base_url: "https://eutils.ncbi.nlm.nih.gov/entrez/eutils".to_string(),
+            europepmc_base_url: "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+                .to_string(),
+            max_retry_wait_ms: core.max_retry_wait_ms,
+        }
+    }
+}
+
+fn loopback_origin(raw_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]";
+    if !is_loopback {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+impl From<&ProviderEndpoints> for ExtendedProviderEndpoints {
+    fn from(core: &ProviderEndpoints) -> Self {
+        let defaults = Self::default();
+        // If legacy 4-provider endpoints point to a local mock server, keep the extended
+        // providers scoped to that mock server so unit tests never perform real network calls.
+        let mock_origin = loopback_origin(&core.openalex_base_url)
+            .or_else(|| loopback_origin(&core.arxiv_base_url))
+            .or_else(|| loopback_origin(&core.s2_base_url))
+            .or_else(|| loopback_origin(&core.crossref_base_url));
+        let (dblp_base_url, pubmed_base_url, europepmc_base_url) = match mock_origin {
+            Some(origin) => (
+                format!("{origin}/dblp"),
+                format!("{origin}/pubmed"),
+                format!("{origin}/europepmc"),
+            ),
+            None => (
+                defaults.dblp_base_url,
+                defaults.pubmed_base_url,
+                defaults.europepmc_base_url,
+            ),
+        };
+        Self {
+            arxiv_base_url: core.arxiv_base_url.clone(),
+            dblp_base_url,
+            openalex_base_url: core.openalex_base_url.clone(),
+            s2_base_url: core.s2_base_url.clone(),
+            crossref_base_url: core.crossref_base_url.clone(),
+            pubmed_base_url,
+            europepmc_base_url,
+            max_retry_wait_ms: core.max_retry_wait_ms,
         }
     }
 }
@@ -130,6 +206,83 @@ fn strip_xml_jats_tags(raw: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn trim_trailing_period(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.ends_with('.') && !trimmed.ends_with("..") {
+        trimmed.trim_end_matches('.').trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_year_from_date_str(raw: &str) -> Option<i32> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
+            if !prev_digit && !next_digit
+                && let Ok(s) = std::str::from_utf8(&bytes[i..i + 4])
+                && let Ok(year) = s.parse::<i32>()
+                && (1800..=2100).contains(&year)
+            {
+                return Some(year);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_pmcid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(pos) = upper.find("PMC") {
+        let rest = &upper[pos + 3..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(format!("PMC{digits}"));
+        }
+    }
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Some(format!("PMC{trimmed}"));
+    }
+    None
+}
+
+fn openalex_year_filter(year_from: Option<i32>, year_to: Option<i32>) -> Option<String> {
+    match (year_from, year_to) {
+        (Some(yf), Some(yt)) => Some(format!("publication_year:{yf}-{yt}")),
+        (Some(yf), None) => Some(format!("publication_year:>{}", yf.saturating_sub(1))),
+        (None, Some(yt)) => Some(format!("publication_year:<{}", yt.saturating_add(1))),
+        (None, None) => None,
+    }
+}
+
+fn s2_year_param(year_from: Option<i32>, year_to: Option<i32>) -> Option<String> {
+    match (year_from, year_to) {
+        (Some(yf), Some(yt)) => Some(format!("{yf}-{yt}")),
+        (Some(yf), None) => Some(format!("{yf}-")),
+        (None, Some(yt)) => Some(format!("-{yt}")),
+        (None, None) => None,
+    }
+}
+
+fn build_europepmc_query(query: &str, year_from: Option<i32>, year_to: Option<i32>) -> String {
+    let base = format!("(SRC:PPR) AND ({query})");
+    match (year_from, year_to) {
+        (Some(yf), Some(yt)) => format!("{base} AND PUB_YEAR:[{yf} TO {yt}]"),
+        (Some(yf), None) => format!("{base} AND PUB_YEAR:[{yf} TO 3000]"),
+        (None, Some(yt)) => format!("{base} AND PUB_YEAR:[1800 TO {yt}]"),
+        (None, None) => base,
+    }
 }
 
 fn reconstruct_openalex_abstract(inv: &serde_json::Value) -> Option<String> {
@@ -723,9 +876,504 @@ fn parse_crossref_item(item: &serde_json::Value) -> Option<PaperSearchResult> {
     })
 }
 
+fn extract_dblp_author_name(v: &serde_json::Value) -> Option<String> {
+    v.as_str()
+        .or_else(|| v.get("text").and_then(|t| t.as_str()))
+        .or_else(|| v.get("name").and_then(|t| t.as_str()))
+        .map(collapse_ws)
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_dblp_ee_urls(v: Option<&serde_json::Value>) -> Vec<String> {
+    let mut urls = Vec::new();
+    let Some(val) = v else {
+        return urls;
+    };
+    let push_one = |item: &serde_json::Value, acc: &mut Vec<String>| {
+        if let Some(s) = item
+            .as_str()
+            .or_else(|| item.get("text").and_then(|t| t.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            acc.push(s.to_string());
+        }
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_one(item, &mut urls);
+        }
+    } else {
+        push_one(val, &mut urls);
+    }
+    urls
+}
+
+fn parse_dblp_hit(hit: &serde_json::Value) -> Option<PaperSearchResult> {
+    let info = hit.get("info").unwrap_or(hit);
+    let title = info
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(strip_xml_jats_tags)
+        .map(|s| trim_trailing_period(&s))
+        .filter(|s| !s.is_empty())?;
+
+    let authors: Vec<String> = match info.get("authors").and_then(|a| a.get("author")) {
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().filter_map(extract_dblp_author_name).collect()
+        }
+        Some(single) => extract_dblp_author_name(single).into_iter().collect(),
+        None => Vec::new(),
+    };
+
+    let venue = match info.get("venue") {
+        Some(serde_json::Value::String(s)) => {
+            let cleaned = collapse_ws(s);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" / "))
+            }
+        }
+        _ => None,
+    };
+
+    let year = info.get("year").and_then(|v| {
+        v.as_i64()
+            .map(|y| y as i32)
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i32>().ok()))
+    });
+
+    let ee_urls = extract_dblp_ee_urls(info.get("ee"));
+    let doi = normalize_doi(info.get("doi").and_then(|v| v.as_str())).or_else(|| {
+        ee_urls.iter().find_map(|u| {
+            let lower = u.to_ascii_lowercase();
+            if lower.contains("doi.org/") {
+                normalize_doi(Some(u))
+            } else {
+                None
+            }
+        })
+    });
+
+    let arxiv_id = ee_urls
+        .iter()
+        .find_map(|u| extract_arxiv_id_from_url(Some(u)))
+        .or_else(|| {
+            doi.as_deref()
+                .and_then(|d| d.strip_prefix("10.48550/arxiv."))
+                .and_then(|suffix| normalize_arxiv_id(Some(suffix)))
+        });
+
+    let pdf_url = ee_urls
+        .iter()
+        .find(|u| u.to_ascii_lowercase().ends_with(".pdf"))
+        .map(|u| u.replacen("http://arxiv.org/", "https://arxiv.org/", 1))
+        .or_else(|| {
+            arxiv_id
+                .as_ref()
+                .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
+        });
+
+    let url = ee_urls
+        .first()
+        .map(|u| u.replacen("http://arxiv.org/", "https://arxiv.org/", 1))
+        .or_else(|| {
+            info.get("url")
+                .or_else(|| hit.get("url"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+
+    let is_open_access = info
+        .get("access")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("open"))
+        || pdf_url.is_some();
+
+    let key = info
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let external_id = key
+        .or_else(|| doi.clone())
+        .or_else(|| arxiv_id.clone())
+        .unwrap_or_else(|| title.clone());
+
+    Some(PaperSearchResult {
+        external_id,
+        source_provider: AcademicProviderId::Dblp,
+        sources: vec![AcademicProviderId::Dblp],
+        title,
+        authors,
+        abstract_text: None,
+        year,
+        venue,
+        doi,
+        arxiv_id,
+        openalex_id: None,
+        s2_id: None,
+        url,
+        pdf_url,
+        is_open_access,
+        citation_count: 0,
+        reference_count: 0,
+        bibtex_raw: None,
+        in_library_paper_id: None,
+    })
+}
+
+fn parse_pubmed_summary(uid: &str, item: &serde_json::Value) -> Option<PaperSearchResult> {
+    let title = item
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(strip_xml_jats_tags)
+        .map(|s| trim_trailing_period(&s))
+        .filter(|s| !s.is_empty())?;
+
+    let pmid = item
+        .get("uid")
+        .and_then(|v| v.as_str())
+        .unwrap_or(uid)
+        .trim()
+        .to_string();
+
+    let authors: Vec<String> = item
+        .get("authors")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    a.get("name")
+                        .and_then(|n| n.as_str())
+                        .or_else(|| a.as_str())
+                        .map(collapse_ws)
+                        .filter(|s| !s.is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let venue = item
+        .get("fulljournalname")
+        .and_then(|v| v.as_str())
+        .map(collapse_ws)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.get("source")
+                .and_then(|v| v.as_str())
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+        });
+
+    let year = ["pubdate", "sortpubdate", "epubdate"]
+        .iter()
+        .find_map(|key| {
+            item.get(*key)
+                .and_then(|v| v.as_str())
+                .and_then(extract_year_from_date_str)
+        });
+
+    let mut doi: Option<String> = None;
+    let mut pmcid: Option<String> = None;
+    if let Some(article_ids) = item.get("articleids").and_then(|v| v.as_array()) {
+        for aid in article_ids {
+            let id_type = aid
+                .get("idtype")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let val = aid
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if val.is_empty() {
+                continue;
+            }
+            if id_type.eq_ignore_ascii_case("doi") && doi.is_none() {
+                doi = normalize_doi(Some(val));
+            } else if (id_type.eq_ignore_ascii_case("pmc")
+                || id_type.eq_ignore_ascii_case("pmcid"))
+                && pmcid.is_none()
+            {
+                pmcid = extract_pmcid(val);
+            }
+        }
+    }
+
+    let pdf_url = pmcid
+        .as_ref()
+        .map(|pmc| format!("https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmc}&blobtype=pdf"));
+    let url = if !pmid.is_empty() {
+        Some(format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"))
+    } else {
+        pmcid
+            .as_ref()
+            .map(|pmc| format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmc}/"))
+            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")))
+    };
+
+    let external_id = if !pmid.is_empty() {
+        pmid
+    } else {
+        doi.clone().unwrap_or_else(|| title.clone())
+    };
+
+    Some(PaperSearchResult {
+        external_id,
+        source_provider: AcademicProviderId::Pubmed,
+        sources: vec![AcademicProviderId::Pubmed],
+        title,
+        authors,
+        abstract_text: None,
+        year,
+        venue,
+        doi,
+        arxiv_id: None,
+        openalex_id: None,
+        s2_id: None,
+        url,
+        pdf_url: pdf_url.clone(),
+        is_open_access: pdf_url.is_some(),
+        citation_count: 0,
+        reference_count: 0,
+        bibtex_raw: None,
+        in_library_paper_id: None,
+    })
+}
+
+fn parse_europepmc_preprint(item: &serde_json::Value) -> Option<PaperSearchResult> {
+    let title = item
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(strip_xml_jats_tags)
+        .map(|s| trim_trailing_period(&s))
+        .filter(|s| !s.is_empty())?;
+
+    let doi = normalize_doi(item.get("doi").and_then(|v| v.as_str()));
+
+    let mut authors: Vec<String> = item
+        .get("authorList")
+        .and_then(|al| al.get("author"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    if let Some(full) = a
+                        .get("fullName")
+                        .and_then(|v| v.as_str())
+                        .map(collapse_ws)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(full);
+                    }
+                    let first = a
+                        .get("firstName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let last = a
+                        .get("lastName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !first.is_empty() && !last.is_empty() {
+                        Some(format!("{first} {last}"))
+                    } else if !last.is_empty() {
+                        Some(last.to_string())
+                    } else {
+                        a.get("collectiveName")
+                            .and_then(|v| v.as_str())
+                            .map(collapse_ws)
+                            .filter(|s| !s.is_empty())
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if authors.is_empty()
+        && let Some(raw_authors) = item.get("authorString").and_then(|v| v.as_str())
+    {
+        authors = raw_authors
+            .trim()
+            .trim_end_matches('.')
+            .split(',')
+            .map(collapse_ws)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+
+    let year = item
+        .get("pubYear")
+        .and_then(|v| {
+            v.as_i64()
+                .map(|y| y as i32)
+                .or_else(|| v.as_str().and_then(extract_year_from_date_str))
+        })
+        .or_else(|| {
+            item.get("bookOrReportDetails")
+                .and_then(|b| b.get("yearOfPublication"))
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|y| y as i32)
+                        .or_else(|| v.as_str().and_then(extract_year_from_date_str))
+                })
+        });
+
+    let venue = item
+        .get("bookOrReportDetails")
+        .and_then(|b| b.get("publisher"))
+        .and_then(|v| v.as_str())
+        .map(collapse_ws)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.get("journalInfo")
+                .and_then(|j| j.get("journal"))
+                .and_then(|j| j.get("title"))
+                .and_then(|v| v.as_str())
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| Some("bioRxiv".to_string()));
+
+    let abstract_text = item
+        .get("abstractText")
+        .and_then(|v| v.as_str())
+        .map(strip_xml_jats_tags)
+        .filter(|s| !s.is_empty());
+
+    let mut listed_pdf_url: Option<String> = None;
+    let mut listed_html_url: Option<String> = None;
+    if let Some(ft_urls) = item
+        .get("fullTextUrlList")
+        .and_then(|l| l.get("fullTextUrl"))
+        .and_then(|v| v.as_array())
+    {
+        for entry in ft_urls {
+            let Some(u) = entry
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let style = entry
+                .get("documentStyle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if listed_pdf_url.is_none()
+                && (style.eq_ignore_ascii_case("pdf") || u.to_ascii_lowercase().ends_with(".pdf"))
+            {
+                listed_pdf_url = Some(u.to_string());
+            } else if listed_html_url.is_none()
+                && (style.eq_ignore_ascii_case("html")
+                    || style.eq_ignore_ascii_case("doi")
+                    || style.eq_ignore_ascii_case("abs"))
+            {
+                listed_html_url = Some(u.to_string());
+            }
+        }
+    }
+
+    let pdf_url = listed_pdf_url.or_else(|| {
+        doi.as_deref()
+            .filter(|d| d.starts_with("10.1101/"))
+            .map(|d| {
+                let is_medrxiv = venue
+                    .as_deref()
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("medrxiv"));
+                if is_medrxiv {
+                    format!("https://www.medrxiv.org/content/{d}v1.full.pdf")
+                } else {
+                    format!("https://www.biorxiv.org/content/{d}v1.full.pdf")
+                }
+            })
+    });
+
+    let ppr_id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let url = listed_html_url
+        .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")))
+        .or_else(|| {
+            ppr_id
+                .as_ref()
+                .map(|id| format!("https://europepmc.org/article/PPR/{id}"))
+        });
+
+    let is_open_access = item
+        .get("isOpenAccess")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("Y"))
+        || pdf_url.is_some()
+        || venue.as_deref().is_some_and(|v| {
+            let lower = v.to_ascii_lowercase();
+            lower.contains("biorxiv") || lower.contains("medrxiv")
+        });
+
+    let citation_count = item
+        .get("citedByCount")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        .max(0);
+
+    let external_id = ppr_id
+        .or_else(|| doi.clone())
+        .unwrap_or_else(|| title.clone());
+
+    Some(PaperSearchResult {
+        external_id,
+        source_provider: AcademicProviderId::Biorxiv,
+        sources: vec![AcademicProviderId::Biorxiv],
+        title,
+        authors,
+        abstract_text,
+        year,
+        venue,
+        doi,
+        arxiv_id: None,
+        openalex_id: None,
+        s2_id: None,
+        url,
+        pdf_url,
+        is_open_access,
+        citation_count,
+        reference_count: 0,
+        bibtex_raw: None,
+        in_library_paper_id: None,
+    })
+}
+
 async fn search_arxiv(
     http: &reqwest::Client,
-    endpoints: &ProviderEndpoints,
+    endpoints: &ExtendedProviderEndpoints,
     query: &str,
     limit: u32,
 ) -> AppResult<Vec<PaperSearchResult>> {
@@ -743,17 +1391,56 @@ async fn search_arxiv(
     parse_arxiv_atom(&body)
 }
 
-async fn search_openalex(
+async fn search_dblp(
     http: &reqwest::Client,
-    endpoints: &ProviderEndpoints,
+    endpoints: &ExtendedProviderEndpoints,
     query: &str,
     limit: u32,
 ) -> AppResult<Vec<PaperSearchResult>> {
+    let mut url = reqwest::Url::parse(&endpoints.dblp_base_url)
+        .map_err(|e| AppError::invalid_input(format!("Invalid DBLP URL: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("h", &limit.to_string())
+        .append_pair("format", "json");
+    let resp = get_with_retry(http, url.as_str(), &[], endpoints.max_retry_wait_ms).await?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::json_invalid(format!("Invalid DBLP JSON: {e}")))?;
+    let hit_val = json
+        .get("result")
+        .and_then(|r| r.get("hits"))
+        .and_then(|h| h.get("hit"));
+    let results = match hit_val {
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(parse_dblp_hit).collect(),
+        Some(single @ serde_json::Value::Object(_)) => {
+            parse_dblp_hit(single).into_iter().collect()
+        }
+        _ => Vec::new(),
+    };
+    Ok(results)
+}
+
+async fn search_openalex(
+    http: &reqwest::Client,
+    endpoints: &ExtendedProviderEndpoints,
+    query: &str,
+    limit: u32,
+    year_from: Option<i32>,
+    year_to: Option<i32>,
+) -> AppResult<Vec<PaperSearchResult>> {
     let mut url = reqwest::Url::parse(&endpoints.openalex_base_url)
         .map_err(|e| AppError::invalid_input(format!("Invalid OpenAlex URL: {e}")))?;
-    url.query_pairs_mut()
-        .append_pair("search", query)
-        .append_pair("per-page", &limit.to_string());
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("search", query)
+            .append_pair("per-page", &limit.to_string());
+        if let Some(filter) = openalex_year_filter(year_from, year_to) {
+            pairs.append_pair("filter", &filter);
+        }
+    }
     let resp = get_with_retry(http, url.as_str(), &[], endpoints.max_retry_wait_ms).await?;
     let json: serde_json::Value = resp
         .json()
@@ -769,21 +1456,29 @@ async fn search_openalex(
 
 async fn search_s2(
     http: &reqwest::Client,
-    endpoints: &ProviderEndpoints,
+    endpoints: &ExtendedProviderEndpoints,
     s2_api_key: Option<&str>,
     query: &str,
     limit: u32,
+    year_from: Option<i32>,
+    year_to: Option<i32>,
 ) -> AppResult<Vec<PaperSearchResult>> {
     let base = endpoints.s2_base_url.trim_end_matches('/');
     let mut url = reqwest::Url::parse(&format!("{base}/paper/search"))
         .map_err(|e| AppError::invalid_input(format!("Invalid S2 URL: {e}")))?;
-    url.query_pairs_mut()
-        .append_pair("query", query)
-        .append_pair("limit", &limit.to_string())
-        .append_pair(
-            "fields",
-            "title,authors,abstract,year,venue,externalIds,url,openAccessPdf,isOpenAccess,citationCount,referenceCount",
-        );
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("query", query)
+            .append_pair("limit", &limit.to_string())
+            .append_pair(
+                "fields",
+                "title,authors,abstract,year,venue,externalIds,url,openAccessPdf,isOpenAccess,citationCount,referenceCount",
+            );
+        if let Some(year_param) = s2_year_param(year_from, year_to) {
+            pairs.append_pair("year", &year_param);
+        }
+    }
     let mut headers = Vec::new();
     if let Some(key) = s2_api_key.map(str::trim).filter(|s| !s.is_empty()) {
         headers.push(("x-api-key", key.to_string()));
@@ -803,7 +1498,7 @@ async fn search_s2(
 
 async fn search_crossref(
     http: &reqwest::Client,
-    endpoints: &ProviderEndpoints,
+    endpoints: &ExtendedProviderEndpoints,
     query: &str,
     limit: u32,
 ) -> AppResult<Vec<PaperSearchResult>> {
@@ -826,15 +1521,153 @@ async fn search_crossref(
     Ok(items.iter().filter_map(parse_crossref_item).collect())
 }
 
-fn title_fingerprint(title: &str, authors: &[String], year: Option<i32>) -> String {
-    let norm_title: String = title
+async fn search_pubmed(
+    http: &reqwest::Client,
+    endpoints: &ExtendedProviderEndpoints,
+    query: &str,
+    limit: u32,
+    year_from: Option<i32>,
+    year_to: Option<i32>,
+) -> AppResult<Vec<PaperSearchResult>> {
+    let base = endpoints.pubmed_base_url.trim_end_matches('/');
+    let mut search_url = reqwest::Url::parse(&format!("{base}/esearch.fcgi"))
+        .map_err(|e| AppError::invalid_input(format!("Invalid PubMed esearch URL: {e}")))?;
+    {
+        let mut pairs = search_url.query_pairs_mut();
+        pairs
+            .append_pair("db", "pubmed")
+            .append_pair("term", query)
+            .append_pair("retmax", &limit.to_string())
+            .append_pair("retmode", "json");
+        if year_from.is_some() || year_to.is_some() {
+            let min_date = year_from.unwrap_or(1800).to_string();
+            let max_date = year_to.unwrap_or(3000).to_string();
+            pairs
+                .append_pair("datetype", "pdat")
+                .append_pair("mindate", &min_date)
+                .append_pair("maxdate", &max_date);
+        }
+    }
+    let search_resp =
+        get_with_retry(http, search_url.as_str(), &[], endpoints.max_retry_wait_ms).await?;
+    let search_json: serde_json::Value = search_resp
+        .json()
+        .await
+        .map_err(|e| AppError::json_invalid(format!("Invalid PubMed esearch JSON: {e}")))?;
+    let pmids: Vec<String> = search_json
+        .get("esearchresult")
+        .and_then(|r| r.get("idlist"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if pmids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut summary_url = reqwest::Url::parse(&format!("{base}/esummary.fcgi"))
+        .map_err(|e| AppError::invalid_input(format!("Invalid PubMed esummary URL: {e}")))?;
+    summary_url
+        .query_pairs_mut()
+        .append_pair("db", "pubmed")
+        .append_pair("id", &pmids.join(","))
+        .append_pair("retmode", "json");
+    let summary_resp =
+        get_with_retry(http, summary_url.as_str(), &[], endpoints.max_retry_wait_ms).await?;
+    let summary_json: serde_json::Value = summary_resp
+        .json()
+        .await
+        .map_err(|e| AppError::json_invalid(format!("Invalid PubMed esummary JSON: {e}")))?;
+    let Some(result_obj) = summary_json.get("result").and_then(|v| v.as_object()) else {
+        return Ok(Vec::new());
+    };
+
+    let ordered_uids: Vec<String> = result_obj
+        .get("uids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or(pmids);
+
+    let mut out = Vec::new();
+    for uid in ordered_uids {
+        if let Some(entry) = result_obj.get(&uid)
+            && let Some(parsed) = parse_pubmed_summary(&uid, entry)
+        {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+async fn search_biorxiv(
+    http: &reqwest::Client,
+    endpoints: &ExtendedProviderEndpoints,
+    query: &str,
+    limit: u32,
+    year_from: Option<i32>,
+    year_to: Option<i32>,
+) -> AppResult<Vec<PaperSearchResult>> {
+    let mut url = reqwest::Url::parse(&endpoints.europepmc_base_url)
+        .map_err(|e| AppError::invalid_input(format!("Invalid Europe PMC URL: {e}")))?;
+    let epmc_query = build_europepmc_query(query, year_from, year_to);
+    url.query_pairs_mut()
+        .append_pair("query", &epmc_query)
+        .append_pair("format", "json")
+        .append_pair("resultType", "core")
+        .append_pair("pageSize", &limit.to_string());
+    let resp = get_with_retry(http, url.as_str(), &[], endpoints.max_retry_wait_ms).await?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::json_invalid(format!("Invalid Europe PMC JSON: {e}")))?;
+    let items = json
+        .get("resultList")
+        .and_then(|rl| rl.get("result"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(items.iter().filter_map(parse_europepmc_preprint).collect())
+}
+
+fn normalize_title_key(title: &str) -> String {
+    title
         .to_lowercase()
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" ")
+}
+
+fn is_preprint_venue(venue: Option<&str>) -> bool {
+    let Some(v) = venue.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let lower = v.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "arxiv" | "corr" | "biorxiv" | "medrxiv" | "preprint"
+    ) || lower.starts_with("arxiv ")
+        || lower.starts_with("corr ")
+}
+
+fn title_fingerprint(title: &str, authors: &[String], year: Option<i32>) -> String {
+    let norm_title = normalize_title_key(title);
     let first_author_last = authors
         .first()
         .and_then(|a| a.split_whitespace().last())
@@ -849,10 +1682,12 @@ pub fn merge_and_deduplicate_results(items: Vec<PaperSearchResult>) -> Vec<Paper
     let mut doi_idx: HashMap<String, usize> = HashMap::new();
     let mut arxiv_idx: HashMap<String, usize> = HashMap::new();
     let mut fp_idx: HashMap<String, usize> = HashMap::new();
+    let mut norm_title_idx: HashMap<String, Vec<usize>> = HashMap::new();
 
     for mut item in items {
         item.doi = normalize_doi(item.doi.as_deref());
         item.arxiv_id = normalize_arxiv_id(item.arxiv_id.as_deref());
+        let norm_title = normalize_title_key(&item.title);
         let fp = title_fingerprint(&item.title, &item.authors, item.year);
 
         let existing = item
@@ -860,7 +1695,20 @@ pub fn merge_and_deduplicate_results(items: Vec<PaperSearchResult>) -> Vec<Paper
             .as_ref()
             .and_then(|d| doi_idx.get(d).copied())
             .or_else(|| item.arxiv_id.as_ref().and_then(|a| arxiv_idx.get(a).copied()))
-            .or_else(|| fp_idx.get(&fp).copied());
+            .or_else(|| fp_idx.get(&fp).copied())
+            .or_else(|| {
+                if norm_title.len() < 12 {
+                    return None;
+                }
+                norm_title_idx.get(&norm_title).and_then(|candidates| {
+                    candidates.iter().copied().find(|&idx| {
+                        match (out[idx].year, item.year) {
+                            (Some(y1), Some(y2)) => y1.abs_diff(y2) <= 1,
+                            _ => true,
+                        }
+                    })
+                })
+            });
 
         if let Some(idx) = existing {
             let target = &mut out[idx];
@@ -869,16 +1717,28 @@ pub fn merge_and_deduplicate_results(items: Vec<PaperSearchResult>) -> Vec<Paper
                     target.sources.push(src);
                 }
             }
-            if target.authors.is_empty() && !item.authors.is_empty() {
+            if target.authors.is_empty() || item.authors.len() > target.authors.len() {
                 target.authors = item.authors;
             }
-            if target.abstract_text.is_none() {
+            let replace_abstract = match (&target.abstract_text, &item.abstract_text) {
+                (None, Some(_)) => true,
+                (Some(cur), Some(cand)) => cand.len() > cur.len(),
+                _ => false,
+            };
+            if replace_abstract {
                 target.abstract_text = item.abstract_text;
             }
             if target.year.is_none() {
                 target.year = item.year;
             }
-            if target.venue.is_none() {
+            let replace_venue = match (&target.venue, &item.venue) {
+                (None, Some(_)) => true,
+                (Some(cur), Some(cand)) => {
+                    is_preprint_venue(Some(cur)) && !is_preprint_venue(Some(cand))
+                }
+                _ => false,
+            };
+            if replace_venue {
                 target.venue = item.venue;
             }
             if target.doi.is_none() {
@@ -893,7 +1753,11 @@ pub fn merge_and_deduplicate_results(items: Vec<PaperSearchResult>) -> Vec<Paper
             if target.s2_id.is_none() {
                 target.s2_id = item.s2_id;
             }
-            if target.url.is_none() {
+            let target_is_dblp_rec = target
+                .url
+                .as_deref()
+                .is_some_and(|u| u.contains("dblp.org/rec/"));
+            if (target.url.is_none() || target_is_dblp_rec) && item.url.is_some() {
                 target.url = item.url;
             }
             if target.pdf_url.is_none() && item.pdf_url.is_some() {
@@ -917,16 +1781,19 @@ pub fn merge_and_deduplicate_results(items: Vec<PaperSearchResult>) -> Vec<Paper
                 arxiv_idx.insert(a.clone(), idx);
             }
             fp_idx.insert(fp, idx);
+            if norm_title.len() >= 12 {
+                norm_title_idx.entry(norm_title).or_default().push(idx);
+            }
             out.push(item);
         }
     }
     out
 }
 
-pub async fn search_papers_with_endpoints(
+pub async fn search_papers_with_extended_endpoints(
     state: &Arc<AppState>,
     input: PaperSearchInput,
-    endpoints: &ProviderEndpoints,
+    endpoints: &ExtendedProviderEndpoints,
 ) -> AppResult<PaperSearchResponse> {
     let query = input.query.trim();
     if query.is_empty() {
@@ -947,6 +1814,7 @@ pub async fn search_papers_with_endpoints(
         }
         _ => vec![
             AcademicProviderId::Arxiv,
+            AcademicProviderId::Dblp,
             AcademicProviderId::Openalex,
             AcademicProviderId::SemanticScholar,
             AcademicProviderId::Crossref,
@@ -961,11 +1829,17 @@ pub async fn search_papers_with_endpoints(
     let http = build_provider_http()?;
 
     let want_arxiv = selected.contains(&AcademicProviderId::Arxiv);
+    let want_dblp = selected.contains(&AcademicProviderId::Dblp);
     let want_oa = selected.contains(&AcademicProviderId::Openalex);
     let want_s2 = selected.contains(&AcademicProviderId::SemanticScholar);
     let want_cr = selected.contains(&AcademicProviderId::Crossref);
+    let want_pubmed = selected.contains(&AcademicProviderId::Pubmed);
+    let want_biorxiv = selected.contains(&AcademicProviderId::Biorxiv);
 
-    let (arxiv_res, oa_res, s2_res, cr_res) = tokio::join!(
+    let year_from = input.year_from;
+    let year_to = input.year_to;
+
+    let (arxiv_res, dblp_res, oa_res, s2_res, cr_res, pubmed_res, biorxiv_res) = tokio::join!(
         async {
             if want_arxiv {
                 Some(search_arxiv(&http, endpoints, query, limit).await)
@@ -974,15 +1848,33 @@ pub async fn search_papers_with_endpoints(
             }
         },
         async {
+            if want_dblp {
+                Some(search_dblp(&http, endpoints, query, limit).await)
+            } else {
+                None
+            }
+        },
+        async {
             if want_oa {
-                Some(search_openalex(&http, endpoints, query, limit).await)
+                Some(search_openalex(&http, endpoints, query, limit, year_from, year_to).await)
             } else {
                 None
             }
         },
         async {
             if want_s2 {
-                Some(search_s2(&http, endpoints, s2_api_key.as_deref(), query, limit).await)
+                Some(
+                    search_s2(
+                        &http,
+                        endpoints,
+                        s2_api_key.as_deref(),
+                        query,
+                        limit,
+                        year_from,
+                        year_to,
+                    )
+                    .await,
+                )
             } else {
                 None
             }
@@ -990,6 +1882,20 @@ pub async fn search_papers_with_endpoints(
         async {
             if want_cr {
                 Some(search_crossref(&http, endpoints, query, limit).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want_pubmed {
+                Some(search_pubmed(&http, endpoints, query, limit, year_from, year_to).await)
+            } else {
+                None
+            }
+        },
+        async {
+            if want_biorxiv {
+                Some(search_biorxiv(&http, endpoints, query, limit, year_from, year_to).await)
             } else {
                 None
             }
@@ -1001,9 +1907,12 @@ pub async fn search_papers_with_endpoints(
 
     for (prov, res_opt) in [
         (AcademicProviderId::Arxiv, arxiv_res),
+        (AcademicProviderId::Dblp, dblp_res),
         (AcademicProviderId::Openalex, oa_res),
         (AcademicProviderId::SemanticScholar, s2_res),
         (AcademicProviderId::Crossref, cr_res),
+        (AcademicProviderId::Pubmed, pubmed_res),
+        (AcademicProviderId::Biorxiv, biorxiv_res),
     ] {
         if let Some(res) = res_opt {
             match res {
@@ -1032,7 +1941,7 @@ pub async fn search_papers_with_endpoints(
 
     let mut merged = merge_and_deduplicate_results(raw_results);
 
-    // Filter
+    // Post-hoc client filter (handles providers without native range params: arXiv/DBLP/Crossref)
     if let Some(yf) = input.year_from {
         merged.retain(|r| r.year.is_some_and(|y| y >= yf));
     }
@@ -1070,11 +1979,20 @@ pub async fn search_papers_with_endpoints(
     })
 }
 
+pub async fn search_papers_with_endpoints(
+    state: &Arc<AppState>,
+    input: PaperSearchInput,
+    endpoints: &ProviderEndpoints,
+) -> AppResult<PaperSearchResponse> {
+    let extended = ExtendedProviderEndpoints::from(endpoints);
+    search_papers_with_extended_endpoints(state, input, &extended).await
+}
+
 pub async fn research_paper_search(
     state: &Arc<AppState>,
     input: PaperSearchInput,
 ) -> AppResult<PaperSearchResponse> {
-    search_papers_with_endpoints(state, input, &ProviderEndpoints::default()).await
+    search_papers_with_extended_endpoints(state, input, &ExtendedProviderEndpoints::default()).await
 }
 
 pub enum ParsedIdentifier {
@@ -1312,9 +2230,45 @@ mod tests {
     use crate::secrets::MemoryStore;
     use crate::sidecar::SidecarManager;
     use std::sync::Mutex;
-    use tempfile::tempdir;
-    use wiremock::matchers::{method, path};
+    use tempfile::{TempDir, tempdir};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn build_test_state() -> (Arc<AppState>, TempDir) {
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(
+                None,
+                Some(dir.path().to_path_buf()),
+            )),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+        (state, dir)
+    }
+
+    fn mock_extended_endpoints(server: &MockServer) -> ExtendedProviderEndpoints {
+        ExtendedProviderEndpoints {
+            arxiv_base_url: format!("{}/arxiv", server.uri()),
+            dblp_base_url: format!("{}/dblp", server.uri()),
+            openalex_base_url: format!("{}/openalex", server.uri()),
+            s2_base_url: format!("{}/s2", server.uri()),
+            crossref_base_url: format!("{}/crossref", server.uri()),
+            pubmed_base_url: format!("{}/pubmed", server.uri()),
+            europepmc_base_url: format!("{}/europepmc", server.uri()),
+            max_retry_wait_ms: 10,
+        }
+    }
 
     #[tokio::test]
     async fn search_deduplicates_across_providers_and_degrades_gracefully_on_429() {
@@ -1333,6 +2287,29 @@ mod tests {
     <arxiv:doi>10.5555/3295222.3295349</arxiv:doi>
   </entry>
 </feed>"#;
+
+        let dblp_json = serde_json::json!({
+            "result": {
+                "hits": {
+                    "hit": [{
+                        "info": {
+                            "authors": {
+                                "author": [
+                                    { "text": "Ashish Vaswani" },
+                                    { "text": "Noam Shazeer" }
+                                ]
+                            },
+                            "title": "Attention is All you Need.",
+                            "venue": "NeurIPS",
+                            "year": "2017",
+                            "key": "conf/nips/VaswaniSPUJGKP17",
+                            "doi": "10.5555/3295222.3295349",
+                            "ee": "https://proceedings.neurips.cc/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html"
+                        }
+                    }]
+                }
+            }
+        });
 
         let openalex_json = serde_json::json!({
             "results": [{
@@ -1373,6 +2350,11 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
+            .and(path("/dblp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dblp_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
             .and(path("/openalex"))
             .respond_with(ResponseTemplate::new(200).set_body_json(openalex_json))
             .mount(&server)
@@ -1388,32 +2370,10 @@ mod tests {
             .mount(&server)
             .await;
 
-        let dir = tempdir().unwrap();
-        let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
-        let state = Arc::new(AppState {
-            db: Mutex::new(conn),
-            secrets: Arc::new(MemoryStore::new()),
-            http: http.clone(),
-            llm: Arc::new(LlmGateway::new(http)),
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            import_locks: Arc::new(Mutex::new(HashMap::new())),
-            sidecar: Arc::new(SidecarManager::with_dirs(None, Some(dir.path().to_path_buf()))),
-            data_dir: dir.path().to_path_buf(),
-            resource_dir: None,
-            app_version: "0.1.0".to_string(),
-        });
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
 
-        let endpoints = ProviderEndpoints {
-            arxiv_base_url: format!("{}/arxiv", server.uri()),
-            openalex_base_url: format!("{}/openalex", server.uri()),
-            s2_base_url: format!("{}/s2", server.uri()),
-            crossref_base_url: format!("{}/crossref", server.uri()),
-            max_retry_wait_ms: 10,
-        };
-
-        let resp = search_papers_with_endpoints(
+        let resp = search_papers_with_extended_endpoints(
             &state,
             PaperSearchInput {
                 query: "Attention Is All You Need".to_string(),
@@ -1424,12 +2384,28 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(resp.provider_statuses.len(), 5);
+        assert!(
+            resp.provider_statuses
+                .iter()
+                .all(|s| s.provider != AcademicProviderId::Pubmed
+                    && s.provider != AcademicProviderId::Biorxiv)
+        );
         assert_eq!(resp.results.len(), 1);
         let r = &resp.results[0];
-        assert_eq!(r.sources.len(), 3);
+        assert_eq!(r.sources.len(), 4);
+        assert!(r.sources.contains(&AcademicProviderId::Arxiv));
+        assert!(r.sources.contains(&AcademicProviderId::Dblp));
+        assert!(r.sources.contains(&AcademicProviderId::Openalex));
+        assert!(r.sources.contains(&AcademicProviderId::Crossref));
+        assert_eq!(r.venue.as_deref(), Some("NeurIPS"));
+        assert_eq!(r.authors, vec!["Ashish Vaswani", "Noam Shazeer"]);
         assert_eq!(r.citation_count, 98_000);
         assert_eq!(r.arxiv_id.as_deref(), Some("1706.03762"));
-        assert_eq!(r.openalex_id.as_deref(), Some("https://openalex.org/W2626778328"));
+        assert_eq!(
+            r.openalex_id.as_deref(),
+            Some("https://openalex.org/W2626778328")
+        );
 
         let s2_status = resp
             .provider_statuses
@@ -1438,6 +2414,763 @@ mod tests {
             .unwrap();
         assert!(!s2_status.ok);
         assert_eq!(s2_status.error_code.as_deref(), Some("rate_limited"));
+    }
+
+    #[tokio::test]
+    async fn search_dblp_parses_polymorphic_authors_and_merges_with_arxiv_and_openalex() {
+        let server = MockServer::start().await;
+
+        let dblp_json = serde_json::json!({
+            "result": {
+                "hits": {
+                    "hit": [
+                        {
+                            "info": {
+                                "authors": {
+                                    "author": { "@pid": "10/1234", "text": "Kaiming He" }
+                                },
+                                "title": "Denoising Autoencoders Revisited.",
+                                "venue": "CoRR",
+                                "year": "2024",
+                                "key": "journals/corr/abs-2401-01234",
+                                "ee": "http://arxiv.org/abs/2401.01234v2"
+                            }
+                        },
+                        {
+                            "info": {
+                                "authors": {
+                                    "author": [
+                                        { "@pid": "11/1", "text": "Tri Dao" },
+                                        { "@pid": "11/2", "text": "Jay Shah" }
+                                    ]
+                                },
+                                "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony.",
+                                "venue": "NeurIPS",
+                                "year": "2024",
+                                "key": "conf/nips/ShahD24",
+                                "ee": [
+                                    "https://proceedings.neurips.cc/paper/2024/flash3",
+                                    "https://arxiv.org/abs/2407.08608"
+                                ]
+                            }
+                        },
+                        {
+                            "info": {
+                                "authors": {
+                                    "author": ["Ada Lovelace", "Alan Turing"]
+                                },
+                                "title": "Algorithmic Foundations of Symbolic Computation.",
+                                "venue": ["ICLR", "Workshop"],
+                                "year": 2023,
+                                "key": "conf/iclr/LovelaceT23",
+                                "access": "open",
+                                "ee": "https://openreview.net/pdf?id=abc123.pdf"
+                            }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let arxiv_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2407.08608v1</id>
+    <published>2024-07-11T17:00:00Z</published>
+    <title>FlashAttention-3: Fast and Accurate Attention with Asynchrony</title>
+    <summary>Hardware-aware asynchronous FP8 attention kernels for Hopper GPUs.</summary>
+    <author><name>Jay Shah</name></author>
+    <author><name>Tri Dao</name></author>
+    <link rel="alternate" type="text/html" href="http://arxiv.org/abs/2407.08608v1"/>
+    <link title="pdf" type="application/pdf" href="http://arxiv.org/pdf/2407.08608v1"/>
+  </entry>
+</feed>"#;
+
+        let openalex_json = serde_json::json!({
+            "results": [{
+                "id": "https://openalex.org/W4400123456",
+                "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony",
+                "doi": "https://doi.org/10.48550/arxiv.2407.08608",
+                "ids": { "arxiv": "https://arxiv.org/abs/2407.08608" },
+                "publication_year": 2024,
+                "cited_by_count": 512,
+                "referenced_works_count": 48,
+                "authorships": [
+                    {"author": {"display_name": "Jay Shah"}},
+                    {"author": {"display_name": "Tri Dao"}},
+                    {"author": {"display_name": "Ganesh Bikshandi"}}
+                ],
+                "open_access": {"is_oa": true},
+                "primary_location": {
+                    "pdf_url": "https://arxiv.org/pdf/2407.08608.pdf",
+                    "source": {"display_name": "arXiv"}
+                }
+            }]
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/dblp"))
+            .and(query_param("format", "json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(dblp_json))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/arxiv"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(arxiv_xml))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(openalex_json))
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+
+        let resp = search_papers_with_extended_endpoints(
+            &state,
+            PaperSearchInput {
+                query: "FlashAttention".to_string(),
+                providers: Some(vec![
+                    AcademicProviderId::Arxiv,
+                    AcademicProviderId::Dblp,
+                    AcademicProviderId::Openalex,
+                ]),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.results.len(), 3);
+
+        // 1. Merged FlashAttention-3 hit: keeps NeurIPS from DBLP + abstract & PDF from arXiv + citations & 3 authors from OpenAlex
+        let flash = resp
+            .results
+            .iter()
+            .find(|r| r.title.contains("FlashAttention-3"))
+            .expect("FlashAttention-3 result");
+        assert_eq!(flash.sources.len(), 3);
+        assert!(flash.sources.contains(&AcademicProviderId::Arxiv));
+        assert!(flash.sources.contains(&AcademicProviderId::Dblp));
+        assert!(flash.sources.contains(&AcademicProviderId::Openalex));
+        assert_eq!(flash.venue.as_deref(), Some("NeurIPS"));
+        assert!(
+            flash
+                .abstract_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("Hopper GPUs")
+        );
+        assert_eq!(
+            flash.pdf_url.as_deref(),
+            Some("https://arxiv.org/pdf/2407.08608v1")
+        );
+        assert_eq!(flash.citation_count, 512);
+        assert_eq!(flash.authors.len(), 3);
+
+        // 2. Single-author object DBLP hit with arXiv ee URL
+        let single_author = resp
+            .results
+            .iter()
+            .find(|r| r.external_id == "journals/corr/abs-2401-01234")
+            .expect("single-author DBLP hit");
+        assert_eq!(single_author.authors, vec!["Kaiming He"]);
+        assert_eq!(single_author.arxiv_id.as_deref(), Some("2401.01234"));
+        assert_eq!(
+            single_author.pdf_url.as_deref(),
+            Some("https://arxiv.org/pdf/2401.01234.pdf")
+        );
+        assert!(single_author.is_open_access);
+
+        // 3. String-array author & array venue DBLP hit
+        let string_authors = resp
+            .results
+            .iter()
+            .find(|r| r.external_id == "conf/iclr/LovelaceT23")
+            .expect("string-array author DBLP hit");
+        assert_eq!(string_authors.authors, vec!["Ada Lovelace", "Alan Turing"]);
+        assert_eq!(string_authors.venue.as_deref(), Some("ICLR / Workshop"));
+        assert_eq!(string_authors.year, Some(2023));
+        assert!(string_authors.is_open_access);
+    }
+
+    #[tokio::test]
+    async fn search_pubmed_two_step_json_and_server_side_year_filters() {
+        let server = MockServer::start().await;
+
+        let esearch_json = serde_json::json!({
+            "esearchresult": {
+                "count": "2",
+                "retmax": "10",
+                "idlist": ["38123456", "37654321"]
+            }
+        });
+
+        let esummary_json = serde_json::json!({
+            "result": {
+                "uids": ["38123456", "37654321"],
+                "38123456": {
+                    "uid": "38123456",
+                    "pubdate": "2024 Mar 15",
+                    "source": "Nat Med",
+                    "fulljournalname": "Nature Medicine",
+                    "title": "In vivo <i>CRISPR-Cas9</i> therapeutic editing.",
+                    "authors": [
+                        { "name": "Smith JA", "authtype": "Author" },
+                        { "name": "Doe B", "authtype": "Author" }
+                    ],
+                    "articleids": [
+                        { "idtype": "pubmed", "value": "38123456" },
+                        { "idtype": "doi", "value": "10.1038/s41591-024-00001-x" },
+                        { "idtype": "pmc", "value": "PMC10987654" }
+                    ]
+                },
+                "37654321": {
+                    "uid": "37654321",
+                    "pubdate": "2022 Nov",
+                    "source": "Science",
+                    "fulljournalname": "",
+                    "title": "Prime editing efficiency across cell lines.",
+                    "authors": [
+                        { "name": "Chen L", "authtype": "Author" }
+                    ],
+                    "articleids": [
+                        { "idtype": "pubmed", "value": "37654321" },
+                        { "idtype": "doi", "value": "10.1126/science.abc1234" }
+                    ]
+                }
+            }
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/pubmed/esearch.fcgi"))
+            .and(query_param("db", "pubmed"))
+            .and(query_param("term", "CRISPR"))
+            .and(query_param("retmode", "json"))
+            .and(query_param("datetype", "pdat"))
+            .and(query_param("mindate", "2021"))
+            .and(query_param("maxdate", "2024"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(esearch_json))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/pubmed/esummary.fcgi"))
+            .and(query_param("db", "pubmed"))
+            .and(query_param("id", "38123456,37654321"))
+            .and(query_param("retmode", "json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(esummary_json))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+
+        let resp = search_papers_with_extended_endpoints(
+            &state,
+            PaperSearchInput {
+                query: "CRISPR".to_string(),
+                providers: Some(vec![AcademicProviderId::Pubmed]),
+                year_from: Some(2021),
+                year_to: Some(2024),
+                limit: Some(10),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.provider_statuses.len(), 1);
+        assert!(resp.provider_statuses[0].ok);
+        assert_eq!(resp.results.len(), 2);
+
+        let first = &resp.results[0];
+        assert_eq!(first.source_provider, AcademicProviderId::Pubmed);
+        assert_eq!(first.external_id, "38123456");
+        assert_eq!(first.title, "In vivo CRISPR-Cas9 therapeutic editing");
+        assert_eq!(first.authors, vec!["Smith JA", "Doe B"]);
+        assert_eq!(first.venue.as_deref(), Some("Nature Medicine"));
+        assert_eq!(first.year, Some(2024));
+        assert_eq!(first.doi.as_deref(), Some("10.1038/s41591-024-00001-x"));
+        assert_eq!(
+            first.url.as_deref(),
+            Some("https://pubmed.ncbi.nlm.nih.gov/38123456/")
+        );
+        assert_eq!(
+            first.pdf_url.as_deref(),
+            Some("https://europepmc.org/backend/ptpmcrender.fcgi?accid=PMC10987654&blobtype=pdf")
+        );
+        assert!(first.is_open_access);
+
+        let second = &resp.results[1];
+        assert_eq!(second.external_id, "37654321");
+        assert_eq!(second.venue.as_deref(), Some("Science"));
+        assert_eq!(second.year, Some(2022));
+        assert!(second.pdf_url.is_none());
+        assert!(!second.is_open_access);
+    }
+
+    #[tokio::test]
+    async fn search_biorxiv_europepmc_preprints_and_server_side_pub_year() {
+        let server = MockServer::start().await;
+
+        let epmc_json = serde_json::json!({
+            "hitCount": 2,
+            "resultList": {
+                "result": [
+                    {
+                        "id": "PPR789012",
+                        "source": "PPR",
+                        "doi": "10.1101/2024.01.15.575789",
+                        "title": "Single-cell foundation models for spatial transcriptomics.",
+                        "authorList": {
+                            "author": [
+                                { "fullName": "Alice Chen" },
+                                { "firstName": "Bob", "lastName": "Lee" }
+                            ]
+                        },
+                        "pubYear": "2024",
+                        "isOpenAccess": "Y",
+                        "citedByCount": 14,
+                        "abstractText": "<p>We introduce a foundation model for <i>spatial</i> transcriptomics.</p>",
+                        "bookOrReportDetails": {
+                            "publisher": "bioRxiv",
+                            "yearOfPublication": 2024
+                        },
+                        "fullTextUrlList": {
+                            "fullTextUrl": [
+                                {
+                                    "documentStyle": "pdf",
+                                    "site": "bioRxiv",
+                                    "url": "https://www.biorxiv.org/content/10.1101/2024.01.15.575789v2.full.pdf"
+                                },
+                                {
+                                    "documentStyle": "html",
+                                    "site": "Europe_PMC",
+                                    "url": "https://europepmc.org/article/PPR/PPR789012"
+                                }
+                            ]
+                        }
+                    },
+                    {
+                        "id": "PPR654321",
+                        "source": "PPR",
+                        "doi": "10.1101/2023.08.10.23293900",
+                        "title": "Clinical risk stratification with multimodal EHR transformers.",
+                        "authorString": "Carol Wu, David Kim.",
+                        "pubYear": "2023",
+                        "bookOrReportDetails": {
+                            "publisher": "medRxiv",
+                            "yearOfPublication": 2023
+                        }
+                    }
+                ]
+            }
+        });
+
+        Mock::given(method("GET"))
+            .and(path("/europepmc"))
+            .and(query_param(
+                "query",
+                "(SRC:PPR) AND (spatial transcriptomics) AND PUB_YEAR:[2022 TO 2025]",
+            ))
+            .and(query_param("format", "json"))
+            .and(query_param("resultType", "core"))
+            .and(query_param("pageSize", "12"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(epmc_json))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+
+        let resp = search_papers_with_extended_endpoints(
+            &state,
+            PaperSearchInput {
+                query: "spatial transcriptomics".to_string(),
+                providers: Some(vec![AcademicProviderId::Biorxiv]),
+                year_from: Some(2022),
+                year_to: Some(2025),
+                limit: Some(12),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.provider_statuses.len(), 1);
+        assert!(resp.provider_statuses[0].ok);
+        assert_eq!(resp.results.len(), 2);
+
+        let bio = &resp.results[0];
+        assert_eq!(bio.source_provider, AcademicProviderId::Biorxiv);
+        assert_eq!(bio.external_id, "PPR789012");
+        assert_eq!(bio.venue.as_deref(), Some("bioRxiv"));
+        assert_eq!(bio.year, Some(2024));
+        assert_eq!(bio.authors, vec!["Alice Chen", "Bob Lee"]);
+        assert_eq!(
+            bio.abstract_text.as_deref(),
+            Some("We introduce a foundation model for spatial transcriptomics.")
+        );
+        assert_eq!(
+            bio.pdf_url.as_deref(),
+            Some("https://www.biorxiv.org/content/10.1101/2024.01.15.575789v2.full.pdf")
+        );
+        assert_eq!(
+            bio.url.as_deref(),
+            Some("https://europepmc.org/article/PPR/PPR789012")
+        );
+        assert_eq!(bio.citation_count, 14);
+        assert!(bio.is_open_access);
+
+        let med = &resp.results[1];
+        assert_eq!(med.venue.as_deref(), Some("medRxiv"));
+        assert_eq!(med.authors, vec!["Carol Wu", "David Kim"]);
+        assert_eq!(
+            med.pdf_url.as_deref(),
+            Some("https://www.medrxiv.org/content/10.1101/2023.08.10.23293900v1.full.pdf")
+        );
+        assert!(med.is_open_access);
+    }
+
+    #[tokio::test]
+    async fn server_side_year_filters_for_openalex_and_s2_and_posthoc_for_dblp() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/openalex"))
+            .and(query_param("filter", "publication_year:2022-2024"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "https://openalex.org/W2024",
+                    "title": "Modern Diffusion Transformers",
+                    "publication_year": 2024,
+                    "doi": "https://doi.org/10.1000/dit.2024"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/s2/paper/search"))
+            .and(query_param("year", "2022-2024"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{
+                    "paperId": "s2_2023",
+                    "title": "Scalable Vision Mamba Backbones",
+                    "year": 2023
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/dblp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": {
+                    "hits": {
+                        "hit": [
+                            {
+                                "info": {
+                                    "title": "Legacy CNN Baseline.",
+                                    "year": "2019",
+                                    "venue": "CVPR",
+                                    "key": "conf/cvpr/Legacy19"
+                                }
+                            },
+                            {
+                                "info": {
+                                    "title": "Recent Vision Transformer Paper.",
+                                    "year": "2023",
+                                    "venue": "CVPR",
+                                    "key": "conf/cvpr/Recent23"
+                                }
+                            }
+                        ]
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+
+        let resp = search_papers_with_extended_endpoints(
+            &state,
+            PaperSearchInput {
+                query: "vision transformers".to_string(),
+                providers: Some(vec![
+                    AcademicProviderId::Openalex,
+                    AcademicProviderId::SemanticScholar,
+                    AcademicProviderId::Dblp,
+                ]),
+                year_from: Some(2022),
+                year_to: Some(2024),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.results.len(), 3);
+        assert!(resp.results.iter().all(|r| matches!(r.year, Some(2022..=2024))));
+        assert!(resp.results.iter().all(|r| r.external_id != "conf/cvpr/Legacy19"));
+    }
+
+    #[tokio::test]
+    async fn all_seven_providers_partial_degradation_on_500_and_429() {
+        let server = MockServer::start().await;
+
+        let arxiv_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2402.00001v1</id>
+    <published>2024-02-01T00:00:00Z</published>
+    <title>ArXiv Protein Language Model</title>
+    <author><name>Alice Smith</name></author>
+  </entry>
+</feed>"#;
+
+        Mock::given(method("GET"))
+            .and(path("/arxiv"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(arxiv_xml))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dblp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "result": {
+                    "hits": {
+                        "hit": [{
+                            "info": {
+                                "title": "DBLP Bioinformatics Conference Paper.",
+                                "venue": "ISMB",
+                                "year": "2024",
+                                "key": "conf/ismb/Bio24",
+                                "authors": { "author": { "text": "Bob Jones" } }
+                            }
+                        }]
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/openalex"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{
+                    "id": "https://openalex.org/W555",
+                    "title": "OpenAlex Molecular Folding Benchmark",
+                    "publication_year": 2024
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/s2/paper/search"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/crossref"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "message": {
+                    "items": [{
+                        "DOI": "10.1000/crossref.bio.2024",
+                        "title": ["Crossref Structural Biology Study"],
+                        "issued": { "date-parts": [[2024]] }
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pubmed/esearch.fcgi"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/europepmc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "resultList": {
+                    "result": [{
+                        "id": "PPR900001",
+                        "doi": "10.1101/2024.03.01.582001",
+                        "title": "bioRxiv Single-Cell Atlas Preprint",
+                        "pubYear": "2024",
+                        "bookOrReportDetails": { "publisher": "bioRxiv" }
+                    }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+
+        let resp = search_papers_with_extended_endpoints(
+            &state,
+            PaperSearchInput {
+                query: "protein".to_string(),
+                providers: Some(vec![
+                    AcademicProviderId::Arxiv,
+                    AcademicProviderId::Dblp,
+                    AcademicProviderId::Openalex,
+                    AcademicProviderId::SemanticScholar,
+                    AcademicProviderId::Crossref,
+                    AcademicProviderId::Pubmed,
+                    AcademicProviderId::Biorxiv,
+                ]),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.provider_statuses.len(), 7);
+        assert_eq!(resp.results.len(), 5);
+
+        let ok_count = resp.provider_statuses.iter().filter(|s| s.ok).count();
+        assert_eq!(ok_count, 5);
+
+        let s2 = resp
+            .provider_statuses
+            .iter()
+            .find(|s| s.provider == AcademicProviderId::SemanticScholar)
+            .unwrap();
+        assert!(!s2.ok);
+        assert_eq!(s2.error_code.as_deref(), Some("rate_limited"));
+
+        let pubmed = resp
+            .provider_statuses
+            .iter()
+            .find(|s| s.provider == AcademicProviderId::Pubmed)
+            .unwrap();
+        assert!(!pubmed.ok);
+        assert_eq!(pubmed.error_code.as_deref(), Some("http"));
+    }
+
+    #[tokio::test]
+    async fn pubmed_empty_idlist_skips_esummary_and_normalized_title_merges_without_doi() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/pubmed/esearch.fcgi"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "esearchresult": {
+                    "count": "0",
+                    "idlist": []
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/pubmed/esummary.fcgi"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+
+        let resp = search_papers_with_extended_endpoints(
+            &state,
+            PaperSearchInput {
+                query: "nonexistent_rare_query_xyz".to_string(),
+                providers: Some(vec![AcademicProviderId::Pubmed]),
+                ..Default::default()
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        assert!(resp.results.is_empty());
+        assert_eq!(resp.provider_statuses.len(), 1);
+        assert!(resp.provider_statuses[0].ok);
+
+        // Verify normalized-title deduplication merges DBLP (no abstract/PDF, venue=ICLR)
+        // with arXiv (has abstract/PDF, venue=arXiv) even without shared DOI or arXiv ID.
+        let merged = merge_and_deduplicate_results(vec![
+            PaperSearchResult {
+                external_id: "conf/iclr/Doe24".to_string(),
+                source_provider: AcademicProviderId::Dblp,
+                sources: vec![AcademicProviderId::Dblp],
+                title: "Sparse Mixture of Experts for Long-Context Reasoning".to_string(),
+                authors: vec!["Jane Doe".to_string()],
+                abstract_text: None,
+                year: Some(2024),
+                venue: Some("ICLR".to_string()),
+                doi: None,
+                arxiv_id: None,
+                openalex_id: None,
+                s2_id: None,
+                url: Some("https://dblp.org/rec/conf/iclr/Doe24".to_string()),
+                pdf_url: None,
+                is_open_access: false,
+                citation_count: 0,
+                reference_count: 0,
+                bibtex_raw: None,
+                in_library_paper_id: None,
+            },
+            PaperSearchResult {
+                external_id: "2312.99999".to_string(),
+                source_provider: AcademicProviderId::Arxiv,
+                sources: vec![AcademicProviderId::Arxiv],
+                title: "Sparse Mixture-of-Experts for Long Context Reasoning".to_string(),
+                authors: vec!["Jane Doe".to_string(), "John Smith".to_string()],
+                abstract_text: Some("We study sparse MoE routing for 128k context.".to_string()),
+                year: Some(2023),
+                venue: Some("arXiv".to_string()),
+                doi: None,
+                arxiv_id: Some("2312.99999".to_string()),
+                openalex_id: None,
+                s2_id: None,
+                url: Some("https://arxiv.org/abs/2312.99999".to_string()),
+                pdf_url: Some("https://arxiv.org/pdf/2312.99999.pdf".to_string()),
+                is_open_access: true,
+                citation_count: 42,
+                reference_count: 15,
+                bibtex_raw: None,
+                in_library_paper_id: None,
+            },
+        ]);
+
+        assert_eq!(merged.len(), 1);
+        let m = &merged[0];
+        assert_eq!(
+            m.sources,
+            vec![AcademicProviderId::Dblp, AcademicProviderId::Arxiv]
+        );
+        assert_eq!(m.venue.as_deref(), Some("ICLR"));
+        assert_eq!(
+            m.abstract_text.as_deref(),
+            Some("We study sparse MoE routing for 128k context.")
+        );
+        assert_eq!(
+            m.pdf_url.as_deref(),
+            Some("https://arxiv.org/pdf/2312.99999.pdf")
+        );
+        assert_eq!(m.url.as_deref(), Some("https://arxiv.org/abs/2312.99999"));
+        assert_eq!(m.authors, vec!["Jane Doe", "John Smith"]);
+        assert!(m.is_open_access);
     }
 
     #[test]

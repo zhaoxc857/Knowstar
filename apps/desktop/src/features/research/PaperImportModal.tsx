@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, FileUp, FolderOpen, Info, Loader2, X } from "lucide-react";
+import { CheckCircle2, FileUp, FolderOpen, Info, Loader2, Plus, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
@@ -9,13 +9,36 @@ import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
+  type AcademicProviderId,
   type BatchPaperImportResult,
   type PaperIngestEvent,
+  type PaperSearchResponse,
+  type PaperSearchResult,
   type PaperView,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
-type ImportTab = "identifier" | "bib" | "zotero" | "localPdf";
+type ImportTab = "identifier" | "search" | "bib" | "zotero" | "localPdf";
+
+const ALL_IMPORT_PROVIDERS: readonly AcademicProviderId[] = [
+  "arxiv",
+  "dblp",
+  "openalex",
+  "semantic_scholar",
+  "crossref",
+  "pubmed",
+  "biorxiv",
+] as const;
+
+const DEFAULT_CS_IMPORT_PROVIDERS: readonly AcademicProviderId[] = [
+  "arxiv",
+  "dblp",
+  "openalex",
+  "semantic_scholar",
+  "crossref",
+] as const;
+
+const BIOMED_IMPORT_PROVIDERS: readonly AcademicProviderId[] = ["pubmed", "biorxiv"] as const;
 
 export interface PaperImportModalProps {
   isOpen: boolean;
@@ -60,6 +83,15 @@ function PaperImportModalBody({
   const [identifier, setIdentifier] = useState("");
   const [downloadPdf, setDownloadPdf] = useState(true);
 
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchProviders, setSearchProviders] = useState<AcademicProviderId[]>([
+    ...DEFAULT_CS_IMPORT_PROVIDERS,
+  ]);
+  const [searchYearFrom, setSearchYearFrom] = useState("");
+  const [searchYearTo, setSearchYearTo] = useState("");
+  const [searchResponse, setSearchResponse] = useState<PaperSearchResponse | null>(null);
+  const [importingExternalId, setImportingExternalId] = useState<string | null>(null);
+
   const [bibContent, setBibContent] = useState("");
   const [bibFormatHint, setBibFormatHint] = useState<"auto" | "bibtex" | "ris">("auto");
   const [bibImportPdfs, setBibImportPdfs] = useState(false);
@@ -100,6 +132,95 @@ function PaperImportModalBody({
       qc.invalidateQueries({ queryKey: ["researchProjects"] }),
       qc.invalidateQueries({ queryKey: ["researchProject"] }),
     ]);
+  };
+
+  const toggleSearchProvider = (provider: AcademicProviderId) => {
+    setSearchProviders((prev) =>
+      prev.includes(provider) ? prev.filter((p) => p !== provider) : [...prev, provider],
+    );
+  };
+
+  const importBiomedEnabled = BIOMED_IMPORT_PROVIDERS.every((p) => searchProviders.includes(p));
+
+  const toggleImportBiomedProviders = () => {
+    setSearchProviders((prev) => {
+      if (BIOMED_IMPORT_PROVIDERS.every((p) => prev.includes(p))) {
+        return prev.filter((p) => !BIOMED_IMPORT_PROVIDERS.includes(p));
+      }
+      return Array.from(new Set([...prev, ...BIOMED_IMPORT_PROVIDERS]));
+    });
+  };
+
+  const handleSearchProvidersSubmit = async () => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setBatchResult(null);
+    setSinglePaperResult(null);
+    try {
+      const res = await api.researchPaperSearch({
+        query: trimmed,
+        providers: searchProviders.length > 0 ? searchProviders : null,
+        yearFrom: searchYearFrom.trim()
+          ? Number.parseInt(searchYearFrom.trim(), 10) || null
+          : null,
+        yearTo: searchYearTo.trim() ? Number.parseInt(searchYearTo.trim(), 10) || null : null,
+        limit: 10,
+      });
+      setSearchResponse(res);
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportSearchHit = async (item: PaperSearchResult) => {
+    if (busy || importingExternalId) return;
+    setImportingExternalId(item.externalId);
+    setErrorMsg(null);
+    setSinglePaperResult(null);
+    try {
+      const paper = await api.researchPaperCreate({
+        projectId: projectIdOrNull,
+        title: item.title,
+        authors: item.authors,
+        abstractText: item.abstractText,
+        year: item.year,
+        venue: item.venue,
+        doi: item.doi,
+        arxivId: item.arxivId,
+        openalexId: item.openalexId,
+        s2Id: item.s2Id,
+        url: item.url,
+        pdfUrl: item.pdfUrl,
+        isOpenAccess: item.isOpenAccess,
+        citationCount: item.citationCount,
+        referenceCount: item.referenceCount,
+        bibtexRaw: item.bibtexRaw,
+        sourceProvider: item.sourceProvider,
+      });
+      setSinglePaperResult(paper);
+      setSearchResponse((prev) =>
+        prev
+          ? {
+              ...prev,
+              results: prev.results.map((r) =>
+                r.externalId === item.externalId && r.sourceProvider === item.sourceProvider
+                  ? { ...r, inLibraryPaperId: paper.id }
+                  : r,
+              ),
+            }
+          : prev,
+      );
+      await invalidateResearch();
+      onImported?.([paper]);
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    } finally {
+      setImportingExternalId(null);
+    }
   };
 
   const handleIdentifierSubmit = async () => {
@@ -302,9 +423,9 @@ function PaperImportModalBody({
           {/* Tab Strip */}
           <div
             role="tablist"
-            className="grid grid-cols-4 rounded-lg border border-border bg-muted/40 p-1 text-xs"
+            className="grid grid-cols-5 rounded-lg border border-border bg-muted/40 p-1 text-xs"
           >
-            {(["identifier", "bib", "zotero", "localPdf"] as const).map((key) => (
+            {(["identifier", "search", "bib", "zotero", "localPdf"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
@@ -324,10 +445,206 @@ function PaperImportModalBody({
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                {t(`research.importModal.tabs.${key}`)}
+                {key === "search"
+                  ? t("p2Providers.importModal.tabSearch")
+                  : t(`research.importModal.tabs.${key}`)}
               </button>
             ))}
           </div>
+
+          {/* Search Providers Tab */}
+          {tab === "search" && (
+            <div className="space-y-3" data-testid="paper-import-search-pane">
+              <div className="flex flex-wrap gap-2">
+                <Input
+                  data-testid="paper-import-search-input"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSearchProvidersSubmit();
+                    }
+                  }}
+                  placeholder={t("p2Providers.importModal.queryPlaceholder")}
+                  className="min-w-[200px] flex-1"
+                />
+                <Input
+                  type="number"
+                  data-testid="paper-import-search-year-from"
+                  value={searchYearFrom}
+                  onChange={(e) => setSearchYearFrom(e.target.value)}
+                  placeholder={t("research.search.yearFrom")}
+                  className="w-24 text-xs"
+                />
+                <Input
+                  type="number"
+                  data-testid="paper-import-search-year-to"
+                  value={searchYearTo}
+                  onChange={(e) => setSearchYearTo(e.target.value)}
+                  placeholder={t("research.search.yearTo")}
+                  className="w-24 text-xs"
+                />
+                <Button
+                  type="button"
+                  data-testid="paper-import-search-submit"
+                  disabled={!searchQuery.trim() || busy}
+                  onClick={() => void handleSearchProvidersSubmit()}
+                >
+                  {busy ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <Search className="size-4" />
+                  )}
+                  {busy
+                    ? t("p2Providers.importModal.searching")
+                    : t("p2Providers.importModal.searchBtn")}
+                </Button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <span className="text-muted-foreground">{t("research.search.providersLabel")}:</span>
+                {ALL_IMPORT_PROVIDERS.map((prov) => {
+                  const checked = searchProviders.includes(prov);
+                  return (
+                    <label
+                      key={prov}
+                      className={cn(
+                        "inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 transition-colors",
+                        checked
+                          ? "border-primary/50 bg-primary/10 font-medium text-primary"
+                          : "border-border bg-background text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid={`paper-import-provider-${prov}`}
+                        checked={checked}
+                        onChange={() => toggleSearchProvider(prov)}
+                        className="size-3 accent-primary"
+                      />
+                      <span>{t(`p2Providers.names.${prov}`)}</span>
+                    </label>
+                  );
+                })}
+                <button
+                  type="button"
+                  data-testid="paper-import-preset-biomed"
+                  onClick={toggleImportBiomedProviders}
+                  className={cn(
+                    "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                    importBiomedEnabled
+                      ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-border bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  {importBiomedEnabled
+                    ? t("p2Providers.presets.biomedActive")
+                    : t("p2Providers.presets.toggleBiomed")}
+                </button>
+              </div>
+
+              {searchResponse && searchResponse.providerStatuses.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {searchResponse.providerStatuses.map((st) => (
+                    <Badge
+                      key={st.provider}
+                      className={
+                        st.ok
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                      }
+                    >
+                      {st.ok
+                        ? t("research.search.providerOk", {
+                            provider: t(`p2Providers.names.${st.provider}`),
+                            count: st.resultCount,
+                          })
+                        : t("research.search.providerFailed", {
+                            provider: t(`p2Providers.names.${st.provider}`),
+                          })}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+
+              {!searchResponse ? (
+                <p className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
+                  {t("p2Providers.importModal.idleHint")}
+                </p>
+              ) : searchResponse.results.length === 0 ? (
+                <p className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
+                  {t("p2Providers.importModal.emptyHint")}
+                </p>
+              ) : (
+                <div
+                  className="max-h-64 space-y-2 overflow-y-auto pr-1"
+                  data-testid="paper-import-search-results"
+                >
+                  {searchResponse.results.map((item) => {
+                    const isImporting = importingExternalId === item.externalId;
+                    return (
+                      <div
+                        key={`${item.sourceProvider}:${item.externalId}`}
+                        data-testid={`paper-import-hit-${item.externalId}`}
+                        className="flex items-start justify-between gap-2 rounded-lg border border-border bg-background/70 p-2.5 text-xs"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="font-medium leading-snug text-foreground">
+                            {item.title}
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {[
+                              item.authors.slice(0, 3).join(", "),
+                              item.venue,
+                              item.year ? String(item.year) : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {item.sources.map((src) => (
+                              <Badge key={src} className="bg-muted text-[10px]">
+                                {t(`p2Providers.names.${src}`)}
+                              </Badge>
+                            ))}
+                            {item.isOpenAccess && (
+                              <Badge className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
+                                {t("research.search.openAccessBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+                        <div className="shrink-0">
+                          {item.inLibraryPaperId ? (
+                            <Badge className="border-primary/30 bg-primary/10 text-[11px] text-primary">
+                              {t("p2Providers.importModal.importedBadge")}
+                            </Badge>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`paper-import-hit-btn-${item.externalId}`}
+                              disabled={busy || Boolean(importingExternalId)}
+                              onClick={() => void handleImportSearchHit(item)}
+                            >
+                              {isImporting ? (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              ) : (
+                                <Plus className="size-3.5" />
+                              )}
+                              {t("p2Providers.importModal.importBtn")}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Identifier Tab */}
           {tab === "identifier" && (

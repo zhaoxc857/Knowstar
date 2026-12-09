@@ -1822,5 +1822,35 @@
       "lockedNotice": "研究设计顾问已完成（{{mode}}）。研究章程已锁定，修改提案仅以非写入建议返回。",
       "completedNotice": "研究设计顾问已完成（{{mode}}）。"
     }
+  },
+  "p2Providers": {
+    "names": {
+      "arxiv": "arXiv",
+      "dblp": "DBLP",
+      "openalex": "OpenAlex",
+      "semantic_scholar": "Semantic Scholar",
+      "crossref": "Crossref",
+      "pubmed": "PubMed",
+      "biorxiv": "bioRxiv"
+    },
+    "presets": {
+      "csDefault": "CS 顶会默认",
+      "toggleBiomed": "+ 生物医学",
+      "biomedActive": "已启生物医学",
+      "all": "全部 7 源"
+    },
+    "idleHint": "输入关键词或研究主题，同时在 arXiv、DBLP、OpenAlex、Semantic Scholar、Crossref、PubMed 与 bioRxiv 检索并自动去重。",
+    "yearFilterHint": "OpenAlex、Semantic Scholar、PubMed 与 bioRxiv 支持服务端年份筛选；arXiv、DBLP、Crossref 自动本地过滤。",
+    "selectedCount": "已选 {{count}} 个",
+    "importModal": {
+      "tabSearch": "多源检索",
+      "queryPlaceholder": "跨 DBLP、arXiv、OpenAlex、PubMed、bioRxiv 检索论文…",
+      "searchBtn": "检索",
+      "searching": "检索中…",
+      "importBtn": "导入",
+      "importedBadge": "已导入",
+      "emptyHint": "所选数据源中未检索到匹配的论文。",
+      "idleHint": "直接跨学术数据源检索并将选中的论文一键导入文献库或当前课题。"
+    }
   }
 }

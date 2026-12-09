@@ -134,18 +134,24 @@ impl PaperNoteKind {
 #[serde(rename_all = "snake_case")]
 pub enum AcademicProviderId {
     Arxiv,
+    Dblp,
     Openalex,
     SemanticScholar,
     Crossref,
+    Pubmed,
+    Biorxiv,
 }
 
 impl AcademicProviderId {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Arxiv => "arxiv",
+            Self::Dblp => "dblp",
             Self::Openalex => "openalex",
             Self::SemanticScholar => "semantic_scholar",
             Self::Crossref => "crossref",
+            Self::Pubmed => "pubmed",
+            Self::Biorxiv => "biorxiv",
         }
     }
 }

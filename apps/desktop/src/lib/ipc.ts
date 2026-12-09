@@ -1637,7 +1637,14 @@ export type ResearchProjectStatus = "active" | "archived" | "completed";
 export type PaperReadStatus = "unread" | "skimming" | "reading" | "finished" | "revisit";
 export type ProjectPaperRole = "core" | "baseline" | "survey" | "related";
 export type PaperNoteKind = "insight" | "method" | "question" | "critique" | "equation" | "todo";
-export type AcademicProviderId = "arxiv" | "openalex" | "semantic_scholar" | "crossref";
+export type AcademicProviderId =
+  | "arxiv"
+  | "dblp"
+  | "openalex"
+  | "semantic_scholar"
+  | "crossref"
+  | "pubmed"
+  | "biorxiv";
 export type CitationExportFormat = "bibtex" | "ris" | "apa" | "gbt7714";
 export type CitationEdgeKind = "cites" | "cited_by";
 export type CitationGraphNodeStatus = "finished" | "in_library_pdf" | "metadata_only" | "recommended";

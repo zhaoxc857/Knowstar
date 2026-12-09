@@ -1822,5 +1822,35 @@
       "lockedNotice": "Design Advisor completed ({{mode}}). Research Charter is locked — proposed patch returned as a non-mutating recommendation only.",
       "completedNotice": "Design Advisor completed ({{mode}})."
     }
+  },
+  "p2Providers": {
+    "names": {
+      "arxiv": "arXiv",
+      "dblp": "DBLP",
+      "openalex": "OpenAlex",
+      "semantic_scholar": "Semantic Scholar",
+      "crossref": "Crossref",
+      "pubmed": "PubMed",
+      "biorxiv": "bioRxiv"
+    },
+    "presets": {
+      "csDefault": "CS Top Venues",
+      "toggleBiomed": "+ Bio/Med",
+      "biomedActive": "Bio/Med On",
+      "all": "All 7"
+    },
+    "idleHint": "Enter keywords or a topic to concurrently search and deduplicate across arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, and bioRxiv.",
+    "yearFilterHint": "Server-side year filtering for OpenAlex, Semantic Scholar, PubMed, and bioRxiv; client-side for arXiv, DBLP, and Crossref.",
+    "selectedCount": "{{count}} active",
+    "importModal": {
+      "tabSearch": "Search Providers",
+      "queryPlaceholder": "Search papers across DBLP, arXiv, OpenAlex, PubMed, bioRxiv…",
+      "searchBtn": "Search",
+      "searching": "Searching…",
+      "importBtn": "Import",
+      "importedBadge": "Imported",
+      "emptyHint": "No matching papers found across the selected providers.",
+      "idleHint": "Search academic providers directly and import selected papers into your library or target project."
+    }
   }
 }

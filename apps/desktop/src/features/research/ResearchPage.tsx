@@ -53,10 +53,23 @@ type ResearchTab = "search" | "library" | "projects";
 
 const ALL_PROVIDERS: readonly AcademicProviderId[] = [
   "arxiv",
+  "dblp",
+  "openalex",
+  "semantic_scholar",
+  "crossref",
+  "pubmed",
+  "biorxiv",
+] as const;
+
+const DEFAULT_CS_PROVIDERS: readonly AcademicProviderId[] = [
+  "arxiv",
+  "dblp",
   "openalex",
   "semantic_scholar",
   "crossref",
 ] as const;
+
+const BIOMED_PROVIDERS: readonly AcademicProviderId[] = ["pubmed", "biorxiv"] as const;
 
 const READ_STATUSES: readonly PaperReadStatus[] = [
   "unread",
@@ -153,7 +166,7 @@ export function ResearchPage() {
   // Search tab state
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedProviders, setSelectedProviders] = useState<AcademicProviderId[]>([
-    ...ALL_PROVIDERS,
+    ...DEFAULT_CS_PROVIDERS,
   ]);
   const [yearFrom, setYearFrom] = useState("");
   const [yearTo, setYearTo] = useState("");
@@ -535,6 +548,21 @@ export function ResearchPage() {
     );
   };
 
+  const biomedEnabled = BIOMED_PROVIDERS.every((p) => selectedProviders.includes(p));
+
+  const toggleBiomedProviders = () => {
+    setSelectedProviders((prev) => {
+      if (BIOMED_PROVIDERS.every((p) => prev.includes(p))) {
+        return prev.filter((p) => !BIOMED_PROVIDERS.includes(p));
+      }
+      return Array.from(new Set([...prev, ...BIOMED_PROVIDERS]));
+    });
+  };
+
+  const applyCsDefaultProviders = () => {
+    setSelectedProviders([...DEFAULT_CS_PROVIDERS]);
+  };
+
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!searchQuery.trim() || searchMutation.isPending) return;
@@ -784,7 +812,7 @@ export function ResearchPage() {
               </form>
 
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-muted-foreground">
                     {t("research.search.providersLabel")}:
                   </span>
@@ -793,7 +821,12 @@ export function ResearchPage() {
                     return (
                       <label
                         key={prov}
-                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-border px-2.5 py-1 hover:bg-accent/40"
+                        className={cn(
+                          "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors",
+                          checked
+                            ? "border-primary/50 bg-primary/10 font-medium text-primary"
+                            : "border-border bg-background text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+                        )}
                       >
                         <input
                           type="checkbox"
@@ -802,13 +835,40 @@ export function ResearchPage() {
                           onChange={() => toggleProvider(prov)}
                           className="size-3.5 accent-primary"
                         />
-                        <span>{t(`research.search.providers.${prov}`)}</span>
+                        <span>{t(`p2Providers.names.${prov}`)}</span>
                       </label>
                     );
                   })}
+                  <span className="mx-0.5 h-4 w-px bg-border" aria-hidden="true" />
+                  <button
+                    type="button"
+                    data-testid="research-preset-cs"
+                    onClick={applyCsDefaultProviders}
+                    className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  >
+                    {t("p2Providers.presets.csDefault")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="research-preset-biomed"
+                    onClick={toggleBiomedProviders}
+                    className={cn(
+                      "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                      biomedEnabled
+                        ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "border-border bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground",
+                    )}
+                  >
+                    {biomedEnabled
+                      ? t("p2Providers.presets.biomedActive")
+                      : t("p2Providers.presets.toggleBiomed")}
+                  </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div
+                  className="flex flex-wrap items-center gap-2"
+                  title={t("p2Providers.yearFilterHint")}
+                >
                   <Input
                     type="number"
                     data-testid="research-search-year-from"
@@ -887,11 +947,11 @@ export function ResearchPage() {
                 >
                   {st.ok
                     ? t("research.search.providerOk", {
-                        provider: t(`research.search.providers.${st.provider}`),
+                        provider: t(`p2Providers.names.${st.provider}`),
                         count: st.resultCount,
                       })
                     : t("research.search.providerFailed", {
-                        provider: t(`research.search.providers.${st.provider}`),
+                        provider: t(`p2Providers.names.${st.provider}`),
                       })}
                 </Badge>
               ))}
@@ -902,7 +962,7 @@ export function ResearchPage() {
             <EmptyState
               icon={GraduationCap}
               title={t("research.tabs.search")}
-              description={t("research.search.idle")}
+              description={t("p2Providers.idleHint")}
             />
           ) : searchResponse.results.length === 0 ? (
             <EmptyState
@@ -939,7 +999,7 @@ export function ResearchPage() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           {item.sources.map((src) => (
                             <Badge key={src} className="bg-muted text-[10px]">
-                              {t(`research.search.providers.${src}`)}
+                              {t(`p2Providers.names.${src}`)}
                             </Badge>
                           ))}
                           {item.isOpenAccess && (
@@ -974,6 +1034,9 @@ export function ResearchPage() {
                           {item.doi && <span className="font-mono">DOI: {item.doi}</span>}
                           {item.arxivId && (
                             <span className="font-mono">arXiv: {item.arxivId}</span>
+                          )}
+                          {item.sourceProvider === "pubmed" && /^\d+$/.test(item.externalId) && (
+                            <span className="font-mono">PMID: {item.externalId}</span>
                           )}
                         </div>
 
