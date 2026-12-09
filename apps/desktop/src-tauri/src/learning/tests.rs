@@ -3,12 +3,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use rusqlite::{Connection, params};
 use tempfile::tempdir;
+use tokio::sync::mpsc;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::db::{now_millis, open_db};
+use crate::error::{AppError, AppResult};
 use crate::learning::{
     AttemptAppealRequest, PracticeGenerateRequest, PracticeImportExamRequest, QuestionListFilter,
     QuestionSubmitRequest, attempt_appeal, attempts_list, practice_generate,
@@ -18,16 +21,106 @@ use crate::learning::{
 use crate::llm::ModelCaps;
 use crate::llm::gateway::{LlmGateway, RetryConfig};
 use crate::llm::transport::DirectHttpTransport;
+use crate::materials::import::EMBEDDING_DIM;
 use crate::materials::{StudyPlanInput, course_create, course_delete, plan_upsert};
 use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
 use crate::secrets::MemoryStore;
 use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
-use crate::sidecar::SidecarManager;
+use crate::sidecar::{
+    DocBlock, DocSection, DocTree, EmbedParams, EmbedResponse, ExportAnkiParams,
+    ExportAnkiResponse, OcrParams, OcrResponse, ParseParams, SidecarClient, SidecarInfo,
+    SidecarManager, SidecarProgress,
+};
 use crate::skills::seed_builtin_skills;
 use crate::state::AppState;
 use crate::tasks::{RunSkillRequest, TaskStatus, noop_emitter, run_skill_task_to_completion, task_get};
 
-fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
+struct StubExamSidecar;
+
+impl SidecarClient for StubExamSidecar {
+    fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+        Box::pin(async {
+            Ok(SidecarInfo {
+                version: "0.1.0".to_string(),
+                python: "3.12.0".to_string(),
+                ..Default::default()
+            })
+        })
+    }
+
+    fn parse(
+        &self,
+        params: ParseParams,
+        _progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<DocTree>> {
+        Box::pin(async move {
+            let content = std::fs::read_to_string(&params.path)
+                .map_err(|e| AppError::parse_failed(format!("Failed to read test file: {e}")))?;
+            let title = content
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("# ").map(str::trim))
+                .filter(|t| !t.is_empty())
+                .map(ToOwned::to_owned)
+                .or(params.title_hint)
+                .unwrap_or_else(|| "Exam".to_string());
+            Ok(DocTree {
+                title: title.clone(),
+                kind: params.kind.unwrap_or_else(|| "markdown".to_string()),
+                lang: Some("en".to_string()),
+                page_count: 1,
+                sections: vec![DocSection {
+                    title,
+                    level: 1,
+                    page_start: 1,
+                    page_end: 1,
+                    blocks: vec![DocBlock {
+                        block_type: "text".to_string(),
+                        text: Some(content),
+                        page: 1,
+                        bbox: None,
+                        source: Some("native".to_string()),
+                        image_path: None,
+                        slide_image_path: None,
+                    }],
+                    children: vec![],
+                }],
+                warnings: vec![],
+            })
+        })
+    }
+
+    fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+        Box::pin(async { Ok(OcrResponse { results: vec![] }) })
+    }
+
+    fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+        Box::pin(async move {
+            let embeddings = params
+                .texts
+                .iter()
+                .map(|_| {
+                    let mut v = vec![0.0_f32; EMBEDDING_DIM];
+                    v[0] = 1.0;
+                    v
+                })
+                .collect();
+            Ok(EmbedResponse {
+                embeddings,
+                dim: EMBEDDING_DIM,
+            })
+        })
+    }
+
+    fn export_anki(&self, _params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
+        Box::pin(async { unreachable!() })
+    }
+}
+
+fn build_state_with_sidecar(
+    conn: Connection,
+    data_dir: &Path,
+    sidecar: Arc<dyn SidecarClient>,
+) -> Arc<AppState> {
     let http = reqwest::Client::new();
     let gateway = LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
@@ -46,12 +139,16 @@ fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
         llm: Arc::new(gateway),
         streams: Arc::new(Mutex::new(HashMap::new())),
         tasks: Arc::new(Mutex::new(HashMap::new())),
-        sidecar: Arc::new(SidecarManager::new(None)),
+        sidecar,
         data_dir: data_dir.to_path_buf(),
         resource_dir: None,
         app_version: "0.1.0".to_string(),
         import_locks: Arc::new(Mutex::new(HashMap::new())),
     })
+}
+
+fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
+    build_state_with_sidecar(conn, data_dir, Arc::new(SidecarManager::new(None)))
 }
 
 fn configure_mock_roles(state: &Arc<AppState>, main_uri: &str, reasoner_uri: Option<&str>) {
@@ -621,7 +718,7 @@ async fn cross_course_plan_practice_generate_and_import_exam_questions_are_visib
     let dir = tempdir().unwrap();
     let conn = open_db(&dir.path().join("test.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let state = build_state(conn, dir.path());
+    let state = build_state_with_sidecar(conn, dir.path(), Arc::new(StubExamSidecar));
     let server = MockServer::start().await;
     configure_mock_roles(&state, &server.uri(), None);
 
