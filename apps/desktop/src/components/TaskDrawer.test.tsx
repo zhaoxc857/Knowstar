@@ -3,6 +3,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
+import i18n from "@/i18n";
 import type { TaskDetailView, TaskView } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
@@ -92,9 +93,10 @@ const TASKS: TaskView[] = [
 ];
 
 describe("TaskDrawer", () => {
-  afterEach(() => {
+  afterEach(async () => {
     clearMocks();
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+    await i18n.changeLanguage("zh-CN");
   });
 
   it("displays paused/running/failed/completed tasks, runs resume/cancel/retry, and navigates to artifact", async () => {
@@ -242,5 +244,64 @@ describe("TaskDrawer", () => {
     expect(invalidatedKeys).toContainEqual(["researchPapers"]);
     expect(invalidatedKeys).toContainEqual(["researchPaper"]);
     expect(invalidatedKeys).toContainEqual(["researchPaperByMaterial"]);
+  });
+
+  it("renders awaiting_approval badge cleanly and enables Cancel without interrupted notice or Resume", async () => {
+    const awaitingTask: TaskView = {
+      id: "t_awaiting",
+      kind: "skill",
+      skillId: "ks.research.literature-scout",
+      scopeKind: "research_project",
+      scopeId: "proj_1",
+      title: "Literature Scout Checkpoint",
+      status: "awaiting_approval",
+      totalSteps: 3,
+      completedSteps: 2,
+      progressPct: 67,
+      actualPromptTokens: 1200,
+      actualCompletionTokens: 500,
+      actualCostCny: 0.004,
+      errorCode: null,
+      errorMessage: null,
+      artifactId: null,
+      createdAt: 1400,
+      updatedAt: 2400,
+    };
+
+    const called: Array<{ cmd: string; taskId?: string }> = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "task_list") return [awaitingTask];
+      if (cmd === "task_get") {
+        return { task: awaitingTask, steps: [] } as TaskDetailView;
+      }
+      if (cmd === "task_cancel" || cmd === "task_resume") {
+        const { taskId } = args as { taskId: string };
+        called.push({ cmd, taskId });
+        return { ...awaitingTask, status: "cancelled" };
+      }
+      return undefined;
+    });
+
+    await i18n.changeLanguage("en-US");
+    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_awaiting" });
+
+    renderWithProviders(<TaskDrawer />, {
+      route: "/research/proj_1",
+      path: "/research/:projectId",
+    });
+
+    await screen.findByTestId("task-drawer");
+    expect((await screen.findAllByText("Awaiting approval")).length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText("tasks.status.awaiting_approval")).toBeNull();
+    expect(screen.queryByTestId("task-interrupted-notice")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelBtn).toBeEnabled();
+    fireEvent.click(cancelBtn);
+    await waitFor(() =>
+      expect(called).toContainEqual({ cmd: "task_cancel", taskId: "t_awaiting" }),
+    );
+    expect(called.some((c) => c.cmd === "task_resume")).toBe(false);
   });
 });

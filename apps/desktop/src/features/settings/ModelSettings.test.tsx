@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import {
   ANTHROPIC_BASE_URL,
   api,
@@ -19,8 +20,9 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 describe("ModelSettings", () => {
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
+    await i18n.changeLanguage("zh-CN");
   });
 
   it("preserves DeepSeek default and switches presets for Anthropic, Gemini, and OpenAI-compatible", async () => {
@@ -221,5 +223,63 @@ describe("ModelSettings", () => {
       }),
     );
     expect(settingsSetSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders fast model role card, assigns model, and persists via settingsSet", async () => {
+    const providers: ProviderView[] = [
+      {
+        id: "p-gem",
+        name: "Gemini",
+        kind: "gemini",
+        baseUrl: GEMINI_BASE_URL,
+        hasKey: true,
+        models: [
+          {
+            id: "gemini-2.5-flash",
+            caps: { vision: true, json: true, tools: true, reasoning: false, contextWindow: 1_000_000 },
+          },
+        ],
+      },
+    ];
+    let currentSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      roles: {
+        main: { providerId: "p-gem", model: "gemini-2.5-flash" },
+      },
+    };
+
+    vi.spyOn(api, "providersList").mockResolvedValue(providers);
+    vi.spyOn(api, "settingsGet").mockImplementation(async () => currentSettings);
+    const settingsSetSpy = vi.spyOn(api, "settingsSet").mockImplementation(async (next) => {
+      currentSettings = next;
+    });
+
+    renderWithProviders(<ModelSettings />);
+
+    const fastSelect = (await screen.findByLabelText("快速模型")) as HTMLSelectElement;
+    expect(fastSelect.id).toBe("role-fast");
+    expect(fastSelect.value).toBe("");
+    expect(screen.getByText("快速摘要、文献初筛与轻量提取等任务（可选）")).toBeInTheDocument();
+    expect(screen.queryByText("settings.models.role.fast")).toBeNull();
+
+    fireEvent.change(fastSelect, { target: { value: "p-gem::gemini-2.5-flash" } });
+
+    await waitFor(() =>
+      expect(settingsSetSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          roles: expect.objectContaining({
+            main: { providerId: "p-gem", model: "gemini-2.5-flash" },
+            fast: { providerId: "p-gem", model: "gemini-2.5-flash" },
+          }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(fastSelect.value).toBe("p-gem::gemini-2.5-flash"));
+
+    await i18n.changeLanguage("en-US");
+    expect(await screen.findByLabelText("Fast model")).toBe(fastSelect);
+    expect(
+      screen.getByText("Quick summaries, screening, and lightweight extraction (optional)"),
+    ).toBeInTheDocument();
   });
 });

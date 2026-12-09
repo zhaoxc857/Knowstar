@@ -22,7 +22,7 @@ import {
 
 const PROVIDERS_KEY = ["providers"] as const;
 const SETTINGS_KEY = ["settings"] as const;
-const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
+const ROLES: ModelRole[] = ["main", "reasoner", "vision", "fast"];
 const CAP_KEYS = ["vision", "json", "tools", "reasoning"] as const;
 
 const PROVIDER_PRESETS: Record<

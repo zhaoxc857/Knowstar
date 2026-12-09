@@ -367,6 +367,8 @@ pub(crate) async fn run_scenario(
                     output_path: md_out.to_string_lossy().to_string(),
                     include_citations: true,
                     title: Some("Imported Skill Export".to_string()),
+                    venue: None,
+                    project_id: None,
                 },
             )
             .await

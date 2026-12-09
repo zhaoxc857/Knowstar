@@ -205,6 +205,7 @@ function statusBadgeClass(status: TaskStatus | TaskStepStatus): string {
     case "running":
       return "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300";
     case "paused":
+    case "awaiting_approval":
       return "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300";
     case "completed":
       return "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
@@ -222,7 +223,9 @@ function StatusIcon({ status }: { status: TaskStatus | TaskStepStatus }) {
   if (status === "running") return <Loader2 className="size-3.5 animate-spin text-blue-500" />;
   if (status === "completed") return <CheckCircle2 className="size-3.5 text-emerald-500" />;
   if (status === "failed") return <XCircle className="size-3.5 text-destructive" />;
-  if (status === "paused") return <AlertTriangle className="size-3.5 text-amber-500" />;
+  if (status === "paused" || status === "awaiting_approval") {
+    return <AlertTriangle className="size-3.5 text-amber-500" />;
+  }
   return <Clock className="size-3.5 text-muted-foreground" />;
 }
 
@@ -519,6 +522,7 @@ export function TaskDrawer() {
                   {(selectedTask.status === "running" ||
                     selectedTask.status === "queued" ||
                     selectedTask.status === "paused" ||
+                    selectedTask.status === "awaiting_approval" ||
                     selectedTask.status === "failed") && (
                     <Button
                       type="button"

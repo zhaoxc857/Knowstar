@@ -24,7 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
-const ROLES: ModelRole[] = ["main", "reasoner", "vision"];
+const ROLES: ModelRole[] = ["main", "reasoner", "vision", "fast"];
 const PLAYGROUND_SCOPES: readonly ("global" | "course" | "plan" | "material")[] = [
   "global",
   "course",

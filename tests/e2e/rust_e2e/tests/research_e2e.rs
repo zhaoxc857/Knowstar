@@ -306,12 +306,12 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         8
     );
 
-    // Upgrade v8 -> v9 via canonical run_migrations
+    // Upgrade v8 -> HEAD (v11: includes 0009, 0010, 0011) via canonical run_migrations
     run_migrations(&mut v8_conn).unwrap();
     run_migrations(&mut v8_conn).unwrap(); // idempotent
     assert_eq!(
         v8_conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),
-        9
+        11
     );
 
     for tbl in [
@@ -331,11 +331,11 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         assert!(exists, "Expected migration 0009 table {tbl}");
     }
 
-    // Fresh open_memory also starts at v9
+    // Fresh open_memory also starts at HEAD (v11)
     let mut mem = open_memory().unwrap();
     assert_eq!(
         mem.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),
-        9
+        11
     );
 
     // __research_library__ course is hidden from explicit & standalone course/material lists
@@ -567,9 +567,32 @@ async fn t1_rh_01_2_multi_source_search_dedup_and_identifier_lookup() {
         }
     });
 
+    let dblp_json = serde_json::json!({
+        "result": {
+            "hits": {
+                "hit": [{
+                    "info": {
+                        "authors": { "author": [{ "text": "Ashish Vaswani" }] },
+                        "title": "Attention Is All You Need.",
+                        "venue": "NeurIPS",
+                        "year": "2017",
+                        "key": "conf/nips/VaswaniSPUJGKP17",
+                        "doi": "10.5555/3295222.3295349",
+                        "ee": "https://proceedings.neurips.cc/paper/2017/hash/3f5ee243547dee91fbd053c1c4a845aa-Abstract.html"
+                    }
+                }]
+            }
+        }
+    });
+
     Mock::given(method("GET"))
         .and(path("/arxiv"))
         .respond_with(ResponseTemplate::new(200).set_body_string(arxiv_xml))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dblp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(dblp_json))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -626,11 +649,11 @@ async fn t1_rh_01_2_multi_source_search_dedup_and_identifier_lookup() {
     .await
     .unwrap();
 
-    assert_eq!(resp.provider_statuses.len(), 4);
+    assert_eq!(resp.provider_statuses.len(), 5);
     assert!(resp.provider_statuses.iter().all(|s| s.ok));
     assert_eq!(resp.results.len(), 1);
     let r = &resp.results[0];
-    assert_eq!(r.sources.len(), 4);
+    assert_eq!(r.sources.len(), 5);
     assert_eq!(r.citation_count, 98_000);
     assert_eq!(r.reference_count, 42);
     assert_eq!(r.arxiv_id.as_deref(), Some("1706.03762"));
@@ -1669,9 +1692,18 @@ async fn t1_rh_03_1_compare_matrix_csv_literature_review_and_community_skills() 
     .unwrap();
     assert_eq!(tv_lit.status, TaskStatus::Completed);
     let reqs = server.received_requests().await.unwrap();
-    let body_str = String::from_utf8_lossy(&reqs[0].body);
-    assert!(body_str.contains("community.literature-review"));
-    assert!(body_str.contains("ALiBi Linear Biases"));
+    assert!(
+        reqs.len() >= 4,
+        "Expected Map-Reduce literature-review to issue >= 4 LLM requests (3 map + >=1 reduce), got {}",
+        reqs.len()
+    );
+    let all_bodies = reqs
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(all_bodies.contains("community.literature-review"));
+    assert!(all_bodies.contains("ALiBi Linear Biases"));
 }
 
 #[tokio::test]
@@ -1729,10 +1761,10 @@ async fn t2_rh_03_1_compare_matrix_paper_count_and_metadata_only_tutor_isolation
     .unwrap_err();
     assert_eq!(err_one.code, "invalid_input");
 
-    // > 12 papers rejected for compare-matrix
-    let thirteen: Vec<String> = {
+    // > 50 papers rejected for compare-matrix (Wave 3 limit is 50)
+    let fifty_one: Vec<String> = {
         let conn = state.db.lock().unwrap();
-        (0..13)
+        (0..51)
             .map(|i| {
                 research_paper_create(
                     &conn,
@@ -1747,7 +1779,7 @@ async fn t2_rh_03_1_compare_matrix_paper_count_and_metadata_only_tutor_isolation
             })
             .collect()
     };
-    let err_13 = run_skill_task_to_completion_with_params(
+    let err_51 = run_skill_task_to_completion_with_params(
         Arc::clone(&state),
         RunSkillRequest {
             skill_id: "ks.research.compare-matrix".to_string(),
@@ -1759,12 +1791,12 @@ async fn t2_rh_03_1_compare_matrix_paper_count_and_metadata_only_tutor_isolation
             custom_prompt: None,
             title: None,
         },
-        serde_json::json!({ "paperIds": thirteen }),
+        serde_json::json!({ "paperIds": fifty_one }),
         noop_emitter(),
     )
     .await
     .unwrap_err();
-    assert_eq!(err_13.code, "invalid_input");
+    assert_eq!(err_51.code, "invalid_input");
 
     // Metadata-only paper succeeds with quick-card (`allow_empty_materials`)
     Mock::given(method("POST"))

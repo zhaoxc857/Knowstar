@@ -420,4 +420,48 @@ describe("MistakesPanel", () => {
     fireEvent.click(screen.getByTestId("diagnostician-practice-variant-btn"));
     expect(onOpenPractice).toHaveBeenCalledWith({ source: "variant", questionId: "vq1" });
   });
+
+  it("renders flawedRule and invariantRule directly from MistakeView without agent session fallback", async () => {
+    const mistakesWithRules: MistakeView[] = [
+      {
+        ...BASE_MISTAKE,
+        id: "mis_direct_rules",
+        flawedRule: "Forget inner derivative when differentiating f(g(x))",
+        invariantRule: "(f(g(x)))' = f'(g(x)) * g'(x)",
+        verifiedByAttemptId: "att_verified_1",
+      },
+      {
+        ...BASE_MISTAKE,
+        id: "mis_no_rules",
+        flawedRule: "   ",
+        invariantRule: null,
+        verifiedByAttemptId: null,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "mistakes_list") return mistakesWithRules;
+      if (cmd === "knowledge_points_list") {
+        return [{ id: "kp1", title: "Chain Rule", summary: "d/dx f(g(x))" }];
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <MistakesPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+      />,
+    );
+
+    const insightRow = await screen.findByTestId("mistake-rule-insights-mis_direct_rules");
+    expect(insightRow).toHaveTextContent("错误规则:");
+    expect(insightRow).toHaveTextContent("Forget inner derivative when differentiating f(g(x))");
+    expect(insightRow).toHaveTextContent("不变规律:");
+    expect(insightRow).toHaveTextContent("(f(g(x)))' = f'(g(x)) * g'(x)");
+
+    expect(screen.queryByTestId("mistake-rule-insights-mis_no_rules")).toBeNull();
+  });
 });

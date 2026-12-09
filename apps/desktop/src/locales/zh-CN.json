@@ -576,11 +576,12 @@
       "caps": { "vision": "识图", "json": "JSON", "tools": "工具", "reasoning": "推理" },
       "roles": "角色分配",
       "rolesDesc": "不同任务使用不同模型。主模型不支持识图时，图片会先交给识图模型转为文字（识图桥）。",
-      "role": { "main": "主模型", "reasoner": "推理模型", "vision": "识图模型" },
+      "role": { "main": "主模型", "reasoner": "推理模型", "vision": "识图模型", "fast": "快速模型" },
       "roleDesc": {
         "main": "讲义、题目、问答等大部分生成任务",
         "reasoner": "批改、事实核查等复杂任务（可选）",
-        "vision": "课件图片、公式、拍照错题识别（可选）"
+        "vision": "课件图片、公式、拍照错题识别（可选）",
+        "fast": "快速摘要、文献初筛与轻量提取等任务（可选）"
       },
       "selectModel": "选择模型",
       "modelId": "模型 ID",
@@ -762,6 +763,7 @@
       "queued": "排队中",
       "running": "运行中",
       "paused": "已暂停",
+      "awaiting_approval": "等待确认",
       "completed": "已完成",
       "failed": "失败",
       "cancelled": "已取消"

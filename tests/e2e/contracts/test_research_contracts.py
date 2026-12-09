@@ -161,7 +161,9 @@ def test_t1_rh_01_migration_0009_and_skills_assets() -> None:
         assert f"create table if not exists {tbl}" in sql_norm, f"0009 missing table {tbl}"
 
     db_rs = _strip_rust_comments((SRC_TAURI / "src" / "db.rs").read_text(encoding="utf-8"))
-    assert "0009_research_hub.sql" in db_rs and "(9," in db_rs, (
+    assert "0009_research_hub.sql" in db_rs and (
+        re.search(r"version:\s*9\b", db_rs) or "(9," in db_rs
+    ), (
         "db.rs must register migration version 9 (0009_research_hub.sql)"
     )
 

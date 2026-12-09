@@ -826,10 +826,16 @@ def _start_dist_server(dist_dir: Path, port: int = 1420) -> http.server.Threadin
     return server
 
 
+def _urlopen_no_proxy(url: str, timeout: float):
+    """Open a loopback HTTP URL directly without routing through http_proxy/https_proxy."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(url, timeout=timeout)
+
+
 def _verify_knowstar_frontend_http(port: int = 1420) -> None:
     url = f"http://127.0.0.1:{port}/"
     try:
-        with urllib.request.urlopen(url, timeout=2.0) as resp:
+        with _urlopen_no_proxy(url, timeout=2.0) as resp:
             status = getattr(resp, "status", 200)
             body = resp.read(65536).decode("utf-8", errors="replace")
     except (OSError, urllib.error.URLError, ValueError) as exc:
@@ -847,7 +853,7 @@ def _verify_knowstar_frontend_http(port: int = 1420) -> None:
 def _poll_cdp_ws_url(port: int) -> Optional[str]:
     url = f"http://127.0.0.1:{port}/json/list"
     try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
+        with _urlopen_no_proxy(url, timeout=1.5) as resp:
             targets = json.loads(resp.read().decode("utf-8"))
     except (OSError, urllib.error.URLError, json.JSONDecodeError):
         return None

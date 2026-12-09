@@ -14,7 +14,7 @@ function toBinaryUint8Array(raw: RawBinaryBytes): Uint8Array {
 import type { Lang } from "@/i18n";
 
 export type Theme = "light" | "dark" | "system";
-export type ModelRole = "main" | "reasoner" | "vision";
+export type ModelRole = "main" | "reasoner" | "vision" | "fast";
 export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini";
 
 export interface ModelRef {
@@ -800,6 +800,7 @@ export type TaskStatus =
   | "queued"
   | "running"
   | "paused"
+  | "awaiting_approval"
   | "completed"
   | "failed"
   | "cancelled";
@@ -855,7 +856,17 @@ export type SkillSummary = SkillView;
 
 export interface SkillStepDef {
   id: string;
-  use: "retrieve" | "llm" | "map" | "reduce" | "validate" | "render" | "vision";
+  use:
+    | "retrieve"
+    | "llm"
+    | "map"
+    | "reduce"
+    | "parallel"
+    | "validate"
+    | "render"
+    | "vision"
+    | "checkpoint"
+    | "agent_loop";
   role?: ModelRole | string | null;
   prompt?: string | null;
   when?: string | null;
@@ -1241,6 +1252,9 @@ export interface MistakeView {
   errorType: MistakeErrorType | string;
   errorReason: string | null;
   diagnosis: string | null;
+  flawedRule?: string | null;
+  invariantRule?: string | null;
+  verifiedByAttemptId?: string | null;
   sourceImagePath: string | null;
   stem: string;
   notes: string | null;
@@ -1560,6 +1574,7 @@ export interface CreateInteractiveArtifactInput {
   courseId?: string | null;
   materialId?: string | null;
   planId?: string | null;
+  kpId?: string | null;
   templateSlug?: string | null;
   title: string;
   ksDataJson?: string | null;

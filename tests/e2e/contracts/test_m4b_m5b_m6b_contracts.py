@@ -177,7 +177,9 @@ def test_m4b_m5b_m6b_migration_ipc_and_dto_parity() -> None:
     assert "alter table tutor_message add column auto_selected_skills_json" in sql_norm
 
     db_rs = _strip_rust_comments((SRC_TAURI / "src" / "db.rs").read_text(encoding="utf-8"))
-    assert "0008_interactive_and_skills.sql" in db_rs and "(8," in db_rs
+    assert "0008_interactive_and_skills.sql" in db_rs and (
+        re.search(r"version:\s*8\b", db_rs) or "(8," in db_rs
+    )
 
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")

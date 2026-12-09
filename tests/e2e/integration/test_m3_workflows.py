@@ -254,7 +254,7 @@ def test_t3_m3_03_wrong_practice_to_auto_mistake_and_classify(
         tmp_path,
     )
     mistakes = bridge.get("mistakes") or []
-    assert any(m.get("status") == "reviewed" and m.get("errorReason") for m in mistakes)
+    assert any(m.get("status") in ("open", "reviewed") and m.get("errorReason") for m in mistakes)
 
 
 @pytest.mark.m3

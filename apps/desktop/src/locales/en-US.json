@@ -576,11 +576,12 @@
       "caps": { "vision": "Vision", "json": "JSON", "tools": "Tools", "reasoning": "Reasoning" },
       "roles": "Role assignment",
       "rolesDesc": "Use different models for different tasks. If the main model can't see images, they are first described by the vision model (vision bridge).",
-      "role": { "main": "Main model", "reasoner": "Reasoning model", "vision": "Vision model" },
+      "role": { "main": "Main model", "reasoner": "Reasoning model", "vision": "Vision model", "fast": "Fast model" },
       "roleDesc": {
         "main": "Most generation: notes, questions, Q&A",
         "reasoner": "Grading, fact-checking and other hard tasks (optional)",
-        "vision": "Slide images, formulas, photographed mistakes (optional)"
+        "vision": "Slide images, formulas, photographed mistakes (optional)",
+        "fast": "Quick summaries, screening, and lightweight extraction (optional)"
       },
       "selectModel": "Select a model",
       "modelId": "Model ID",
@@ -762,6 +763,7 @@
       "queued": "Queued",
       "running": "Running",
       "paused": "Paused",
+      "awaiting_approval": "Awaiting approval",
       "completed": "Completed",
       "failed": "Failed",
       "cancelled": "Cancelled"

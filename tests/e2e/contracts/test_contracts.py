@@ -260,7 +260,7 @@ def _extract_rust_registered_commands(lib_rs_text: str) -> set[str]:
         pos += 1
     assert depth == 0, "Unterminated tauri::generate_handler![] macro in lib.rs"
     body = cleaned[start : pos - 1]
-    return set(re.findall(r"commands::\s*(?:[a-zA-Z0-9_]+::\s*)*([a-zA-Z0-9_]+)", body))
+    return set(re.findall(r"(?:[a-zA-Z0-9_]+::\s*)+([a-zA-Z0-9_]+)", body))
 
 
 def _extract_rust_tauri_commands(commands_dir_or_file: Path) -> set[str]:
@@ -1011,25 +1011,119 @@ def test_m1_10_struct_and_event_field_parity() -> None:
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_all_tauri_commands_parity_across_rust_and_ts() -> None:
-    """Full-crate IPC parity: every #[tauri::command] in commands.rs matches lib.rs generate_handler! and ipc.ts invoke()."""
-    ipc_ts = _strip_ts_comments((DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8"))
+    """Full-crate IPC parity: every #[tauri::command] under src-tauri/src matches lib.rs generate_handler! and src/lib/*.ts invoke()."""
+    lib_dir = DESKTOP_DIR / "src" / "lib"
+    ts_sources = [
+        _strip_ts_comments(p.read_text(encoding="utf-8"))
+        for p in sorted(lib_dir.glob("*.ts"))
+        if not p.name.endswith((".test.ts", ".spec.ts", ".d.ts"))
+    ]
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
-    commands_path = SRC_TAURI / "src" / "commands.rs"
-    if not commands_path.exists():
-        commands_path = SRC_TAURI / "src" / "commands"
 
-    ts_cmds = _extract_ts_invoked_commands(ipc_ts)
+    ts_cmds: set[str] = set()
+    for ts_text in ts_sources:
+        ts_cmds.update(_extract_ts_invoked_commands(ts_text))
     rust_registered = _extract_rust_registered_commands(lib_rs)
-    rust_declared = _extract_rust_tauri_commands(commands_path)
+    rust_declared = _extract_rust_tauri_commands(SRC_TAURI / "src")
 
-    assert len(rust_declared) >= 86, f"Expected at least 86 Tauri commands, found {len(rust_declared)}"
+    assert len(rust_declared) >= 153, f"Expected at least 153 Tauri commands, found {len(rust_declared)}"
     assert rust_declared == rust_registered, (
-        f"commands.rs vs lib.rs mismatch: "
-        f"only_in_commands={sorted(rust_declared - rust_registered)}, "
+        f"Rust #[tauri::command] vs lib.rs mismatch: "
+        f"only_in_declared={sorted(rust_declared - rust_registered)}, "
         f"only_in_lib={sorted(rust_registered - rust_declared)}"
     )
     assert rust_registered == ts_cmds, (
-        f"lib.rs vs ipc.ts mismatch: "
+        f"lib.rs vs src/lib/*.ts mismatch: "
         f"only_in_rust={sorted(rust_registered - ts_cmds)}, "
         f"only_in_ts={sorted(ts_cmds - rust_registered)}"
     )
+
+
+EXPECTED_AGENT_IDS = {
+    "claim-citation-auditor",
+    "feynman-examiner",
+    "literature-scout",
+    "manuscript-drafter",
+    "misconception-diagnostician",
+    "research-design-advisor",
+    "socratic-coach",
+}
+
+
+@pytest.mark.baseline
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
+    """Verify Wave 1-3 migrations 0010/0011, 7 agent YAML manifests + registry, and v2 IPC modules."""
+    mig_10 = SRC_TAURI / "migrations" / "0010_agent_runtime_and_mastery.sql"
+    mig_11 = SRC_TAURI / "migrations" / "0011_research_workbench.sql"
+    assert mig_10.is_file(), f"Missing migration 0010: {mig_10}"
+    assert mig_11.is_file(), f"Missing migration 0011: {mig_11}"
+
+    sql_10 = " ".join(mig_10.read_text(encoding="utf-8").lower().split())
+    assert "awaiting_approval" in sql_10
+    assert "create table if not exists learning_evidence" in sql_10
+    assert "flawed_rule" in sql_10 and "invariant_rule" in sql_10 and "verified_by_attempt_id" in sql_10
+
+    sql_11 = " ".join(mig_11.read_text(encoding="utf-8").lower().split())
+    for tbl in (
+        "research_charter",
+        "research_screening",
+        "paper_evidence",
+        "result_fact",
+        "manuscript_section",
+        "claim_audit",
+    ):
+        assert f"create table if not exists {tbl}" in sql_11, f"0011 missing table {tbl}"
+
+    db_rs = _strip_rust_comments((SRC_TAURI / "src" / "db.rs").read_text(encoding="utf-8"))
+    assert "0010_agent_runtime_and_mastery.sql" in db_rs and (
+        re.search(r"version:\s*10\b", db_rs) or "(10," in db_rs
+    ), "db.rs must register migration version 10 (0010_agent_runtime_and_mastery.sql)"
+    assert "0011_research_workbench.sql" in db_rs and (
+        re.search(r"version:\s*11\b", db_rs) or "(11," in db_rs
+    ), "db.rs must register migration version 11 (0011_research_workbench.sql)"
+
+    agents_dir = REPO_ROOT / "agents"
+    assert agents_dir.is_dir(), f"Missing agents directory: {agents_dir}"
+    disk_agents = {p.name for p in agents_dir.iterdir() if p.is_dir()}
+    assert disk_agents == EXPECTED_AGENT_IDS, (
+        f"agents/* mismatch: got={sorted(disk_agents)} expected={sorted(EXPECTED_AGENT_IDS)}"
+    )
+    for agent_id in sorted(EXPECTED_AGENT_IDS):
+        yaml_path = agents_dir / agent_id / "agent.yaml"
+        assert yaml_path.is_file(), f"Missing agent.yaml: {yaml_path}"
+        yaml_txt = yaml_path.read_text(encoding="utf-8")
+        assert re.search(rf"^id:\s*{re.escape(agent_id)}\s*$", yaml_txt, re.MULTILINE), (
+            f"agent.yaml id mismatch in {yaml_path}"
+        )
+        for lang in ("zh-CN", "en-US"):
+            prompt_path = agents_dir / agent_id / "prompts" / f"{lang}.md.j2"
+            assert prompt_path.is_file(), f"Missing prompt template: {prompt_path}"
+
+    agent_reg_rs = _strip_rust_comments(
+        (SRC_TAURI / "src" / "agents" / "registry.rs").read_text(encoding="utf-8")
+    )
+    registered_agents = set(re.findall(r'id:\s*"([^"]+)"', agent_reg_rs))
+    assert registered_agents == EXPECTED_AGENT_IDS, (
+        f"agents/registry.rs mismatch: got={sorted(registered_agents)} expected={sorted(EXPECTED_AGENT_IDS)}"
+    )
+
+    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    rust_registered = _extract_rust_registered_commands(lib_rs)
+
+    agent_ts = _strip_ts_comments((DESKTOP_DIR / "src" / "lib" / "agentIpc.ts").read_text(encoding="utf-8"))
+    agent_ts_cmds = _extract_ts_invoked_commands(agent_ts)
+    agent_rs_cmds = _extract_rust_tauri_commands(SRC_TAURI / "src" / "tutor" / "agent_commands.rs")
+    assert len(agent_rs_cmds) >= 4
+    assert agent_ts_cmds == agent_rs_cmds
+    assert agent_rs_cmds <= rust_registered
+
+    wb_ts = _strip_ts_comments(
+        (DESKTOP_DIR / "src" / "lib" / "researchWorkbenchIpc.ts").read_text(encoding="utf-8")
+    )
+    wb_ts_cmds = _extract_ts_invoked_commands(wb_ts)
+    wb_rs_cmds = _extract_rust_tauri_commands(SRC_TAURI / "src" / "research" / "workbench_commands.rs")
+    assert len(wb_rs_cmds) >= 22
+    assert wb_ts_cmds == wb_rs_cmds
+    assert wb_rs_cmds <= rust_registered

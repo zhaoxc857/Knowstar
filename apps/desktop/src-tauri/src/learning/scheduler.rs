@@ -397,6 +397,78 @@ fn strip_known_stage_prefix(title: &str) -> &str {
     trimmed
 }
 
+fn interleave_kps_by_course<'a>(
+    sorted_kps: Vec<&'a crate::learning::mastery::KpMasteryMetric>,
+    depths: &HashMap<String, usize>,
+    kp_course_map: &HashMap<String, String>,
+    fallback_course_id: Option<&str>,
+) -> Vec<&'a crate::learning::mastery::KpMasteryMetric> {
+    if sorted_kps.len() <= 1 {
+        return sorted_kps;
+    }
+
+    let mut interleaved = Vec::with_capacity(sorted_kps.len());
+    let mut bucket_start = 0usize;
+
+    while bucket_start < sorted_kps.len() {
+        let first = sorted_kps[bucket_start];
+        let bucket_depth = depths.get(&first.kp_id).copied().unwrap_or(0);
+        let bucket_tier = first.tier.as_str();
+
+        let mut bucket_end = bucket_start + 1;
+        while bucket_end < sorted_kps.len() {
+            let item = sorted_kps[bucket_end];
+            let d = depths.get(&item.kp_id).copied().unwrap_or(0);
+            if d != bucket_depth || item.tier.as_str() != bucket_tier {
+                break;
+            }
+            bucket_end += 1;
+        }
+
+        let bucket = &sorted_kps[bucket_start..bucket_end];
+        if bucket.len() <= 1 {
+            interleaved.extend_from_slice(bucket);
+        } else {
+            let mut course_order: Vec<&str> = Vec::new();
+            let mut per_course: HashMap<
+                &str,
+                VecDeque<&'a crate::learning::mastery::KpMasteryMetric>,
+            > = HashMap::new();
+            for &kp in bucket {
+                let cid = kp_course_map
+                    .get(&kp.kp_id)
+                    .map(String::as_str)
+                    .or(fallback_course_id)
+                    .unwrap_or("");
+                if !per_course.contains_key(cid) {
+                    course_order.push(cid);
+                }
+                per_course.entry(cid).or_default().push_back(kp);
+            }
+
+            if course_order.len() <= 1 {
+                interleaved.extend_from_slice(bucket);
+            } else {
+                let mut remaining = bucket.len();
+                while remaining > 0 {
+                    for &cid in &course_order {
+                        if let Some(queue) = per_course.get_mut(cid)
+                            && let Some(kp) = queue.pop_front()
+                        {
+                            interleaved.push(kp);
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        bucket_start = bucket_end;
+    }
+
+    interleaved
+}
+
 pub fn plan_generate_schedule(
     conn: &mut Connection,
     plan_id: &str,
@@ -474,7 +546,14 @@ pub fn plan_generate_schedule_with_locale(
                 })
                 .then_with(|| b.importance.cmp(&a.importance))
                 .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.kp_id.cmp(&b.kp_id))
         });
+        let sorted_kps = interleave_kps_by_course(
+            sorted_kps,
+            &depths,
+            &kp_course_map,
+            plan_course_id.as_deref(),
+        );
 
         let active_kp_total = sorted_kps
             .iter()
@@ -1266,5 +1345,104 @@ mod tests {
             base_practice.scheduled_date,
             dep_learn.scheduled_date
         );
+    }
+
+    #[test]
+    fn scheduler_interleaves_multi_course_kps_onto_day_zero() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("sched_multi_course.db")).unwrap();
+        let now = now_millis();
+        let day_ms = 86_400_000_i64;
+        let today = add_days_ymd(now, 0);
+
+        let c1 = course_create(&conn, "Calculus", None).unwrap();
+        let c2 = course_create(&conn, "Algorithms", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m_calc', ?1, 'pdf', 'Calc.pdf', 'calc.pdf', 'h1', 'ready', ?3, ?3),
+                    ('m_algo', ?2, 'pdf', 'Algo.pdf', 'algo.pdf', 'h2', 'ready', ?3, ?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+
+        // Both courses have equal weak mastery & equal importance, with c2 titles alphabetically
+        // earlier than c1 titles (which previously starved c1 from Day 0).
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_c1_a', ?1, 'm_calc', 'Mean Value Theorem', 'MVT', 2, 3, ?3, ?3),
+                    ('kp_c1_b', ?1, 'm_calc', 'Taylor Polynomials', 'Taylor', 2, 3, ?3, ?3),
+                    ('kp_c2_a', ?2, 'm_algo', 'Dijkstra Shortest Path', 'Dijkstra', 2, 3, ?3, ?3),
+                    ('kp_c2_b', ?2, 'm_algo', 'Dynamic Programming', 'DP', 2, 3, ?3, ?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Finals Cross-Course Plan".to_string(),
+                goal: Some("Master Calculus and Algorithms".to_string()),
+                deadline: Some(now + 3 * day_ms),
+                course_id: Some(c1.id.clone()),
+                material_ids: vec!["m_calc".to_string(), "m_algo".to_string()],
+            },
+        )
+        .unwrap();
+
+        let tasks = plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("en-US")).unwrap();
+        assert!(!tasks.is_empty());
+
+        let today_tasks = home_today_tasks(&conn, None).unwrap();
+        assert!(
+            today_tasks
+                .iter()
+                .all(|t| t.scheduled_date == today),
+            "expected all home_today_tasks on today ({today})"
+        );
+        assert!(
+            today_tasks
+                .iter()
+                .any(|t| t.course_id.as_deref() == Some(c1.id.as_str())),
+            "expected course c1 ({}) on Day 0 in home_today_tasks, got: {:?}",
+            c1.id,
+            today_tasks
+                .iter()
+                .map(|t| (&t.course_id, &t.title, &t.scheduled_date))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            today_tasks
+                .iter()
+                .any(|t| t.course_id.as_deref() == Some(c2.id.as_str())),
+            "expected course c2 ({}) on Day 0 in home_today_tasks, got: {:?}",
+            c2.id,
+            today_tasks
+                .iter()
+                .map(|t| (&t.course_id, &t.title, &t.scheduled_date))
+                .collect::<Vec<_>>()
+        );
+
+        // Intra-course priority order preserved: each course's first KP precedes its second KP.
+        let c1_first_learn = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_c1_a") && t.stage == "learn")
+            .unwrap();
+        let c1_second_learn = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_c1_b") && t.stage == "learn")
+            .unwrap();
+        assert!(c1_first_learn.scheduled_date <= c1_second_learn.scheduled_date);
+
+        let c2_first_learn = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_c2_a") && t.stage == "learn")
+            .unwrap();
+        let c2_second_learn = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_c2_b") && t.stage == "learn")
+            .unwrap();
+        assert!(c2_first_learn.scheduled_date <= c2_second_learn.scheduled_date);
     }
 }

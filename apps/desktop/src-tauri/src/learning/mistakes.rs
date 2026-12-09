@@ -62,6 +62,9 @@ pub struct MistakeView {
     pub error_type: String,
     pub error_reason: Option<String>,
     pub diagnosis: Option<String>,
+    pub flawed_rule: Option<String>,
+    pub invariant_rule: Option<String>,
+    pub verified_by_attempt_id: Option<String>,
     pub source_image_path: Option<String>,
     pub stem: String,
     pub notes: Option<String>,
@@ -188,6 +191,9 @@ struct RawMistakeRow {
     error_type: String,
     error_reason: Option<String>,
     diagnosis: Option<String>,
+    flawed_rule: Option<String>,
+    invariant_rule: Option<String>,
+    verified_by_attempt_id: Option<String>,
     source_image_path: Option<String>,
     stem: String,
     notes: Option<String>,
@@ -316,6 +322,9 @@ fn hydrate_mistake_views(conn: &Connection, raw: Vec<RawMistakeRow>) -> AppResul
             error_type: normalized_type,
             error_reason: row.error_reason,
             diagnosis: row.diagnosis,
+            flawed_rule: row.flawed_rule,
+            invariant_rule: row.invariant_rule,
+            verified_by_attempt_id: row.verified_by_attempt_id,
             source_image_path: row.source_image_path,
             stem: row.stem,
             notes: row.notes,
@@ -504,6 +513,7 @@ pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult
     let sql = format!(
         "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
                 m.status, m.error_type, m.error_reason, m.diagnosis,
+                m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
                 m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
                 m.created_at, m.updated_at
          FROM mistake m
@@ -533,13 +543,16 @@ pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult
                 error_type: r.get(7)?,
                 error_reason: r.get(8)?,
                 diagnosis: r.get(9)?,
-                source_image_path: r.get(10)?,
-                stem: r.get(11)?,
-                notes: r.get(12)?,
-                answer_key: r.get(13)?,
-                explanation: r.get(14)?,
-                created_at: r.get(15)?,
-                updated_at: r.get(16)?,
+                flawed_rule: r.get(10)?,
+                invariant_rule: r.get(11)?,
+                verified_by_attempt_id: r.get(12)?,
+                source_image_path: r.get(13)?,
+                stem: r.get(14)?,
+                notes: r.get(15)?,
+                answer_key: r.get(16)?,
+                explanation: r.get(17)?,
+                created_at: r.get(18)?,
+                updated_at: r.get(19)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -557,6 +570,7 @@ pub fn mistake_get(conn: &Connection, mistake_id: &str) -> AppResult<MistakeView
         .query_row(
             "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
                     m.status, m.error_type, m.error_reason, m.diagnosis,
+                    m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
                     m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
                     m.created_at, m.updated_at
              FROM mistake m
@@ -586,13 +600,16 @@ pub fn mistake_get(conn: &Connection, mistake_id: &str) -> AppResult<MistakeView
                     error_type: r.get(7)?,
                     error_reason: r.get(8)?,
                     diagnosis: r.get(9)?,
-                    source_image_path: r.get(10)?,
-                    stem: r.get(11)?,
-                    notes: r.get(12)?,
-                    answer_key: r.get(13)?,
-                    explanation: r.get(14)?,
-                    created_at: r.get(15)?,
-                    updated_at: r.get(16)?,
+                    flawed_rule: r.get(10)?,
+                    invariant_rule: r.get(11)?,
+                    verified_by_attempt_id: r.get(12)?,
+                    source_image_path: r.get(13)?,
+                    stem: r.get(14)?,
+                    notes: r.get(15)?,
+                    answer_key: r.get(16)?,
+                    explanation: r.get(17)?,
+                    created_at: r.get(18)?,
+                    updated_at: r.get(19)?,
                 })
             },
         )
@@ -2608,5 +2625,87 @@ mod tests {
                 assert!(!buf.windows(15).any(|w| w == b"SQLite format 3"));
             }
         }
+    }
+
+    #[test]
+    fn mistake_view_round_trips_cognitive_rules_and_verified_attempt() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("mistakes_rules.db")).unwrap();
+        let course = course_create(&conn, "Rules Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO mistake (
+                id, course_id, status, error_type, stem,
+                flawed_rule, invariant_rule, verified_by_attempt_id,
+                created_at, updated_at
+             ) VALUES (
+                'mis_rule_1', ?1, 'open', 'method_unknown', 'Compute det(AB)',
+                'Assumed det(A + B) = det(A) + det(B)',
+                'Use det(AB) = det(A) det(B); determinants are multiplicative, not additive',
+                'att_verify_1',
+                ?2, ?2
+             )",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO mistake (
+                id, course_id, status, error_type, stem,
+                created_at, updated_at
+             ) VALUES (
+                'mis_rule_2', ?1, 'open', 'knowledge_gap', 'Unverified mistake',
+                ?2, ?2
+             )",
+            params![course.id, now - 10],
+        )
+        .unwrap();
+
+        let fetched = mistake_get(&conn, "mis_rule_1").unwrap();
+        assert_eq!(
+            fetched.flawed_rule.as_deref(),
+            Some("Assumed det(A + B) = det(A) + det(B)")
+        );
+        assert_eq!(
+            fetched.invariant_rule.as_deref(),
+            Some("Use det(AB) = det(A) det(B); determinants are multiplicative, not additive")
+        );
+        assert_eq!(
+            fetched.verified_by_attempt_id.as_deref(),
+            Some("att_verify_1")
+        );
+
+        let json_val = serde_json::to_value(&fetched).unwrap();
+        assert_eq!(
+            json_val.get("flawedRule").and_then(|v| v.as_str()),
+            Some("Assumed det(A + B) = det(A) + det(B)")
+        );
+        assert_eq!(
+            json_val.get("invariantRule").and_then(|v| v.as_str()),
+            Some("Use det(AB) = det(A) det(B); determinants are multiplicative, not additive")
+        );
+        assert_eq!(
+            json_val.get("verifiedByAttemptId").and_then(|v| v.as_str()),
+            Some("att_verify_1")
+        );
+
+        let listed = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id),
+                ..MistakeListFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 2);
+
+        let m1 = listed.iter().find(|m| m.id == "mis_rule_1").unwrap();
+        assert_eq!(m1, &fetched);
+
+        let m2 = listed.iter().find(|m| m.id == "mis_rule_2").unwrap();
+        assert_eq!(m2.flawed_rule, None);
+        assert_eq!(m2.invariant_rule, None);
+        assert_eq!(m2.verified_by_attempt_id, None);
     }
 }

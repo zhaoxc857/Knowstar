@@ -668,13 +668,9 @@ export function MistakesPanel({
                   )}
 
                   {(() => {
-                    const ext = m as MistakeView & {
-                      flawedRule?: string | null;
-                      invariantRule?: string | null;
-                    };
-                    const flawed = ruleInsights[m.id]?.flawedRule ?? ext.flawedRule ?? null;
+                    const flawed = ruleInsights[m.id]?.flawedRule ?? m.flawedRule ?? null;
                     const invariant =
-                      ruleInsights[m.id]?.invariantRule ?? ext.invariantRule ?? null;
+                      ruleInsights[m.id]?.invariantRule ?? m.invariantRule ?? null;
                     if (!flawed?.trim() && !invariant?.trim()) return null;
                     return (
                       <div

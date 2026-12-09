@@ -74,7 +74,11 @@ export function AppShell() {
     queryFn: async () => (await api.taskList()) ?? [],
   });
   const activeTaskCount = (tasksQuery.data ?? []).filter(
-    (task) => task.status === "running" || task.status === "paused" || task.status === "queued",
+    (task) =>
+      task.status === "running" ||
+      task.status === "paused" ||
+      task.status === "queued" ||
+      task.status === "awaiting_approval",
   ).length;
 
   const navItem = ({ isActive }: { isActive: boolean }) =>

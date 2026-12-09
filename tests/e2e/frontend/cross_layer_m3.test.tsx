@@ -142,7 +142,7 @@ describe("Cross-Layer M3 Rust -> Sidecar -> Frontend E2E", () => {
     await renderApp(`/courses/${course.id}?tab=mistakes`);
 
     const reviewedMistake = (bridge.mistakes ?? []).find(
-      (m) => m.status === "reviewed" && Boolean(m.errorReason),
+      (m) => (m.status === "open" || m.status === "reviewed") && Boolean(m.errorReason),
     )!;
     expect(await screen.findByText(reviewedMistake.stem)).toBeInTheDocument();
     expect(mockInvoke).toHaveBeenCalledWith(

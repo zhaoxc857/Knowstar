@@ -61,6 +61,7 @@ EXPECTED_BUILTIN_SLUGS = {
     "ks.practice.generate",
     "ks.practice.parse-exam",
     "ks.practice.grade-subjective",
+    "ks.practice.transfer-challenge",
     "ks.mistakes.classify",
     "ks.mistakes.variant",
     "ks.review.cram-sheet",
@@ -73,7 +74,7 @@ EXPECTED_BUILTIN_SLUGS = {
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_t1_m5_01_1_migration_0006_schema_and_builtin_skills() -> None:
-    """T1-M5-01-1: Verify 0006_m5_skills.sql columns/index, db.rs v6 registration, and 12 builtin skills."""
+    """T1-M5-01-1: Verify 0006_m5_skills.sql columns/index, db.rs v6 registration, and 13 builtin skills."""
     mig_path = SRC_TAURI / "migrations" / "0006_m5_skills.sql"
     assert mig_path.is_file(), f"Missing M5 migration: {mig_path}"
     sql = mig_path.read_text(encoding="utf-8")
