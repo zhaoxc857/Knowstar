@@ -61,9 +61,12 @@ fn resolve_project_id(ctx: &ToolContext, args: &serde_json::Value) -> AppResult<
 fn parse_provider_id(raw: &str) -> Option<AcademicProviderId> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "arxiv" => Some(AcademicProviderId::Arxiv),
+        "dblp" => Some(AcademicProviderId::Dblp),
         "openalex" => Some(AcademicProviderId::Openalex),
         "semantic_scholar" | "s2" | "semanticscholar" => Some(AcademicProviderId::SemanticScholar),
         "crossref" => Some(AcademicProviderId::Crossref),
+        "pubmed" => Some(AcademicProviderId::Pubmed),
+        "biorxiv" | "medrxiv" => Some(AcademicProviderId::Biorxiv),
         _ => None,
     }
 }
@@ -105,7 +108,7 @@ impl AgentTool for SearchAcademicProvidersTool {
     }
 
     fn description(&self) -> &'static str {
-        "Search academic paper providers (arXiv, OpenAlex, Semantic Scholar, Crossref) with optional year and open-access filters, returning deduplicated compact metadata hits."
+        "Search academic paper providers (arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, bioRxiv) with optional year and open-access filters, returning deduplicated compact metadata hits."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -126,9 +129,17 @@ impl AgentTool for SearchAcademicProvidersTool {
                     "type": "array",
                     "items": {
                         "type": "string",
-                        "enum": ["arxiv", "openalex", "semantic_scholar", "crossref"]
+                        "enum": [
+                            "arxiv",
+                            "dblp",
+                            "openalex",
+                            "semantic_scholar",
+                            "crossref",
+                            "pubmed",
+                            "biorxiv"
+                        ]
                     },
-                    "description": "Optional subset of providers to query. Defaults to all four providers."
+                    "description": "Optional subset of providers to query. Defaults to the CS default providers (arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref); include pubmed or biorxiv for biomedical venues."
                 },
                 "yearFrom": {
                     "type": "integer",
@@ -3029,5 +3040,29 @@ mod tests {
             Some("Does sparse routing cut prefill latency by >30% at 128k context?")
         );
         assert!(c_after.protocol.get("seeds").is_none());
+    }
+
+    #[test]
+    fn parse_provider_id_and_schema_expose_p2_providers() {
+        assert_eq!(parse_provider_id("dblp"), Some(AcademicProviderId::Dblp));
+        assert_eq!(parse_provider_id("DBLP"), Some(AcademicProviderId::Dblp));
+        assert_eq!(parse_provider_id("pubmed"), Some(AcademicProviderId::Pubmed));
+        assert_eq!(parse_provider_id("biorxiv"), Some(AcademicProviderId::Biorxiv));
+        assert_eq!(parse_provider_id("medrxiv"), Some(AcademicProviderId::Biorxiv));
+
+        let tool = SearchAcademicProvidersTool::new();
+        let schema = tool.parameters_schema();
+        let enums: Vec<&str> = schema["properties"]["providers"]["items"]["enum"]
+            .as_array()
+            .expect("providers enum array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for expected in ["dblp", "pubmed", "biorxiv"] {
+            assert!(
+                enums.contains(&expected),
+                "expected '{expected}' in search_academic_providers schema enum"
+            );
+        }
     }
 }
