@@ -1575,5 +1575,41 @@
       "openInLibrary": "In Library",
       "noPdfAvailable": "No open-access PDF URL available"
     }
+  },
+  "agentsLearning": {
+    "socraticHintTrigger": "Socratic Hint",
+    "feynmanTeachBackTrigger": "Feynman Teach-Back",
+    "guidedWalkthroughTrigger": "Guided Walkthrough (No Spoiler)",
+    "socraticBadge": "Socratic Coach",
+    "feynmanBadge": "Feynman Examiner",
+    "antiSpoilerTag": "Anti-Spoiler Active",
+    "revealUnlockedTag": "Targeted Reveal Unlocked",
+    "hintLadderLabel": "Hint Ladder",
+    "hintTierProgress": "L{{current}} / {{max}}",
+    "hintTierNames": {
+      "1": "Concept",
+      "2": "Structure",
+      "3": "Analogy",
+      "4": "Reveal"
+    },
+    "unlockRevealBtn": "Unlock Final Answer",
+    "unlockRevealHint": "Work through 3 guided steps to unlock targeted reveal",
+    "unlockRevealPrompt": "I have worked through the hints and would like to unlock the targeted final explanation and invariant rule.",
+    "finishAuditBtn": "Finish & Grade Teach-Back",
+    "finishAuditPrompt": "That completes my explanation. Please audit it against the textbook ground truth and summarize any gaps.",
+    "starting": "Preparing learning session…",
+    "sending": "Thinking & checking course sources…",
+    "retryStart": "Retry",
+    "close": "Close",
+    "inputPlaceholderSocratic": "Share your current reasoning or next step… (Enter to send)",
+    "inputPlaceholderFeynman": "Explain this concept in your own plain words… (Enter to send)",
+    "send": "Send",
+    "contextExcerpt": "Selected Excerpt",
+    "learnerDraftLabel": "Your Current Draft",
+    "toolActionsLabel": "Agent Actions",
+    "completedBannerTitle": "Session Complete & Mastery Updated",
+    "completedBannerDesc": "Learning evidence and follow-up review items have been saved automatically.",
+    "youLabel": "You",
+    "turnCount": "Turn {{count}}"
   }
 }

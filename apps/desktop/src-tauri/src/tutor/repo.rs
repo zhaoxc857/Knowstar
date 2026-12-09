@@ -373,7 +373,7 @@ pub fn tutor_session_list(
         "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
                 artifact_id, provider_id, model_id, created_at, updated_at
          FROM tutor_session
-         WHERE 1=1",
+         WHERE agent_id = 'general_tutor'",
     );
     let mut bind: Vec<SqlValue> = Vec::new();
     if let Some(st) = norm_scope {
@@ -458,6 +458,7 @@ pub fn tutor_session_get(conn: &Connection, session_id: &str) -> AppResult<Tutor
                 token_in, token_out, created_at, auto_selected_skills_json
          FROM tutor_message
          WHERE session_id = ?1
+           AND visibility = 'visible'
          ORDER BY created_at ASC, id ASC",
     )?;
     let rows = stmt.query_map([&session.id], map_message)?;
@@ -872,6 +873,274 @@ pub fn save_tutor_to_note(
     )?;
 
     tasks::artifact_get(conn, &artifact_id)
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredAgentSessionRow {
+    pub session: TutorSession,
+    pub agent_id: String,
+    pub state_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredAgentMessageRow {
+    pub message: TutorMessage,
+    pub visibility: String,
+    pub tool_calls_json: Option<String>,
+    pub tool_call_id: Option<String>,
+}
+
+pub struct InsertAgentMessageParams<'a> {
+    pub id: &'a str,
+    pub session_id: &'a str,
+    pub role: &'a str,
+    pub content: &'a str,
+    pub citations_json: Option<&'a str>,
+    pub context_snippet: Option<&'a str>,
+    pub token_in: u64,
+    pub token_out: u64,
+    pub created_at: &'a str,
+    pub tool_calls_json: Option<&'a str>,
+    pub tool_call_id: Option<&'a str>,
+    pub visibility: &'a str,
+}
+
+fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentSessionRow> {
+    Ok(StoredAgentSessionRow {
+        session: TutorSession {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            scope_type: r.get(2)?,
+            scope_id: r.get(3)?,
+            material_id: r.get(4)?,
+            kp_id: r.get(5)?,
+            mistake_id: r.get(6)?,
+            artifact_id: r.get(7)?,
+            provider_id: r.get(8)?,
+            model_id: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        },
+        agent_id: r.get(12)?,
+        state_json: r.get(13)?,
+    })
+}
+
+fn map_agent_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentMessageRow> {
+    let citations_json: Option<String> = r.get(4)?;
+    let citations = parse_citations_json(citations_json.as_deref());
+    let token_in: i64 = r.get(6)?;
+    let token_out: i64 = r.get(7)?;
+    let auto_skills_json: Option<String> = r.get(9)?;
+    let auto_selected_skill_ids = parse_auto_selected_skills_json(auto_skills_json.as_deref());
+    Ok(StoredAgentMessageRow {
+        message: TutorMessage {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            role: r.get(2)?,
+            content: r.get(3)?,
+            citations,
+            citations_json,
+            context_snippet: r.get(5)?,
+            token_in: token_in.max(0) as u64,
+            token_out: token_out.max(0) as u64,
+            created_at: r.get(8)?,
+            auto_selected_skill_ids,
+        },
+        tool_calls_json: r.get(10)?,
+        tool_call_id: r.get(11)?,
+        visibility: r.get(12)?,
+    })
+}
+
+pub fn agent_session_create(
+    conn: &Connection,
+    input: CreateTutorSessionInput,
+    agent_id: &str,
+    initial_state_json: &str,
+) -> AppResult<StoredAgentSessionRow> {
+    let refs = validate_session_scope_and_refs(conn, &input)?;
+    let explicit_title = normalize_opt(input.title.as_deref());
+    let title = explicit_title
+        .or(refs.derived_title)
+        .unwrap_or_else(|| default_session_title(conn));
+    let provider_id = normalize_opt(input.provider_id.as_deref());
+    let model_id = normalize_opt(input.model_id.as_deref());
+    let clean_agent_id = agent_id.trim();
+    if clean_agent_id.is_empty() {
+        return Err(AppError::invalid_input("agentId cannot be empty"));
+    }
+
+    let id = Uuid::now_v7().to_string();
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO tutor_session (
+            id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
+            artifact_id, provider_id, model_id, created_at, updated_at, agent_id, state_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            id,
+            title,
+            refs.scope_type,
+            refs.scope_id,
+            refs.material_id,
+            refs.kp_id,
+            refs.mistake_id,
+            refs.artifact_id,
+            provider_id,
+            model_id,
+            now,
+            now,
+            clean_agent_id,
+            initial_state_json,
+        ],
+    )?;
+
+    agent_session_get_row(conn, &id)
+}
+
+pub fn agent_session_get_row(
+    conn: &Connection,
+    session_id: &str,
+) -> AppResult<StoredAgentSessionRow> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("sessionId cannot be empty"));
+    }
+    let row = conn
+        .query_row(
+            "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
+                    artifact_id, provider_id, model_id, created_at, updated_at, agent_id, state_json
+             FROM tutor_session
+             WHERE id = ?1",
+            [trimmed],
+            map_agent_session_row,
+        )
+        .optional()?;
+    row.ok_or_else(|| AppError::tutor_session_not_found(trimmed))
+}
+
+pub fn agent_session_list_recent(
+    conn: &Connection,
+    agent_id: &str,
+    scope_type: Option<&str>,
+    scope_id: Option<&str>,
+    kp_id: Option<&str>,
+    limit: usize,
+) -> AppResult<Vec<StoredAgentSessionRow>> {
+    let mut sql = String::from(
+        "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
+                artifact_id, provider_id, model_id, created_at, updated_at, agent_id, state_json
+         FROM tutor_session
+         WHERE agent_id = ?",
+    );
+    let mut bind: Vec<SqlValue> = vec![SqlValue::Text(agent_id.trim().to_string())];
+    if let Some(st) = normalize_opt(scope_type) {
+        sql.push_str(" AND scope_type = ?");
+        bind.push(SqlValue::Text(st));
+    }
+    if let Some(sid) = normalize_opt(scope_id) {
+        sql.push_str(" AND scope_id = ?");
+        bind.push(SqlValue::Text(sid));
+    }
+    if let Some(kid) = normalize_opt(kp_id) {
+        sql.push_str(" AND kp_id = ?");
+        bind.push(SqlValue::Text(kid));
+    }
+    sql.push_str(" ORDER BY updated_at DESC, id DESC LIMIT ?");
+    bind.push(SqlValue::Integer(limit.max(1) as i64));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), map_agent_session_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn agent_session_update_state(
+    conn: &Connection,
+    session_id: &str,
+    state_json: &str,
+    updated_at: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE tutor_session
+         SET state_json = ?1,
+             updated_at = ?2
+         WHERE id = ?3",
+        params![state_json, updated_at, session_id],
+    )?;
+    Ok(())
+}
+
+pub fn agent_message_insert(
+    conn: &Connection,
+    msg: InsertAgentMessageParams<'_>,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO tutor_message (
+            id, session_id, role, content, citations_json, context_snippet,
+            token_in, token_out, created_at, tool_calls_json, tool_call_id, visibility
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            msg.id,
+            msg.session_id,
+            msg.role,
+            msg.content,
+            msg.citations_json,
+            msg.context_snippet,
+            msg.token_in as i64,
+            msg.token_out as i64,
+            msg.created_at,
+            msg.tool_calls_json,
+            msg.tool_call_id,
+            msg.visibility,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn agent_messages_list_visible(
+    conn: &Connection,
+    session_id: &str,
+) -> AppResult<Vec<TutorMessage>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, role, content, citations_json, context_snippet,
+                token_in, token_out, created_at, auto_selected_skills_json
+         FROM tutor_message
+         WHERE session_id = ?1
+           AND visibility = 'visible'
+           AND role IN ('user', 'assistant')
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([session_id], map_message)?;
+    let mut messages = Vec::new();
+    for r in rows {
+        messages.push(r?);
+    }
+    Ok(messages)
+}
+
+pub fn agent_messages_list_all(
+    conn: &Connection,
+    session_id: &str,
+) -> AppResult<Vec<StoredAgentMessageRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, role, content, citations_json, context_snippet,
+                token_in, token_out, created_at, auto_selected_skills_json,
+                tool_calls_json, tool_call_id, visibility
+         FROM tutor_message
+         WHERE session_id = ?1
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([session_id], map_agent_message_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

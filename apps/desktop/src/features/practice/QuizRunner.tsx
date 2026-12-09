@@ -9,10 +9,12 @@ import {
   Eye,
   Flag,
   Send,
+  Sparkles,
 } from "lucide-react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { DocRenderer } from "@/components/DocRenderer";
+import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, Textarea } from "@/components/ui/form";
@@ -117,6 +119,7 @@ export function QuizRunner({
   const [appealingAttemptId, setAppealingAttemptId] = useState<string | null>(null);
   const [appealReason, setAppealReason] = useState("");
   const [appealError, setAppealError] = useState<string | null>(null);
+  const [socraticOpen, setSocraticOpen] = useState(false);
 
   useEffect(() => {
     setSelectedSingle("");
@@ -128,6 +131,7 @@ export function QuizRunner({
     setAppealingAttemptId(null);
     setAppealReason("");
     setAppealError(null);
+    setSocraticOpen(false);
   }, [currentQuestionId]);
 
   const submitMutation = useMutation({
@@ -231,6 +235,14 @@ export function QuizRunner({
     : isMultiChoice
       ? selectedMulti.length > 0
       : Boolean(textAnswer.trim());
+
+  const currentLearnerDraft = isSingleChoice
+    ? selectedSingle.trim() || null
+    : isMultiChoice
+      ? selectedMulti.length > 0
+        ? selectedMulti.join(", ")
+        : null
+      : textAnswer.trim() || null;
 
   const handleSubmit = () => {
     if (!q || !hasAnswer) return;
@@ -445,6 +457,17 @@ export function QuizRunner({
                     ? t("practice.runner.submitting")
                     : t("practice.runner.submit")}
                 </Button>
+                {!(latestAttempt && latestAttempt.questionId === q.id) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="quiz-socratic-hint-btn"
+                    onClick={() => setSocraticOpen(true)}
+                  >
+                    <Sparkles className="size-4 text-amber-500" />
+                    {t("agentsLearning.socraticHintTrigger")}
+                  </Button>
+                )}
                 {isSubmittingCurrentQuestion && isSubjective && (
                   <span className="text-xs text-muted-foreground">
                     {t("practice.runner.gradingInProgress")}
@@ -453,6 +476,18 @@ export function QuizRunner({
               </div>
             </CardContent>
           </Card>
+
+          <SpecializedAgentModal
+            isOpen={socraticOpen}
+            onClose={() => setSocraticOpen(false)}
+            agentId="socratic-coach"
+            scopeKind="course"
+            scopeId={q.courseId}
+            questionId={q.id}
+            kpId={q.kpId ?? q.kpIds[0] ?? null}
+            learnerDraft={currentLearnerDraft}
+            title={t("agentsLearning.socraticBadge")}
+          />
 
           {latestAttempt && latestAttempt.questionId === q.id && (
             <Card data-testid="quiz-latest-result">

@@ -1575,5 +1575,41 @@
       "openInLibrary": "已在文献库中",
       "noPdfAvailable": "暂无开放获取 PDF 链接"
     }
+  },
+  "agentsLearning": {
+    "socraticHintTrigger": "苏格拉底引导",
+    "feynmanTeachBackTrigger": "费曼复述检验",
+    "guidedWalkthroughTrigger": "不剧透带我推导",
+    "socraticBadge": "苏格拉底引导教练",
+    "feynmanBadge": "费曼互教考官",
+    "antiSpoilerTag": "防剧透模式开启",
+    "revealUnlockedTag": "定点揭示已解锁",
+    "hintLadderLabel": "提示阶梯",
+    "hintTierProgress": "L{{current}} / {{max}}",
+    "hintTierNames": {
+      "1": "概念路标",
+      "2": "结构拆解",
+      "3": "类比微例",
+      "4": "定点揭示"
+    },
+    "unlockRevealBtn": "解锁最终解析",
+    "unlockRevealHint": "完成 3 轮引导思考后即可解锁定点解析",
+    "unlockRevealPrompt": "我已完成前面的提示思考，请为我解锁最终解析并帮我总结不变规律。",
+    "finishAuditBtn": "结束复述并评分",
+    "finishAuditPrompt": "以上是我的完整复述，请对照教材原文为我评分并总结盲区。",
+    "starting": "正在准备专属学习会话…",
+    "sending": "正在思考并核验课程资料…",
+    "retryStart": "重试",
+    "close": "关闭",
+    "inputPlaceholderSocratic": "写下你当前的思路或下一步推导…（Enter 发送）",
+    "inputPlaceholderFeynman": "用你自己的大白话把核心机制讲清楚…（Enter 发送）",
+    "send": "发送",
+    "contextExcerpt": "选中片段",
+    "learnerDraftLabel": "当前草稿",
+    "toolActionsLabel": "智能体记录",
+    "completedBannerTitle": "本次引导已完成，掌握度已同步更新",
+    "completedBannerDesc": "学习证据与后续复习项已自动归档保存。",
+    "youLabel": "你",
+    "turnCount": "第 {{count}} 轮"
   }
 }

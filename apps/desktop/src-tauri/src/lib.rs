@@ -241,6 +241,11 @@ pub fn run() {
             commands::research_compare_matrix_export_csv,
             commands::research_s2_key_status,
             commands::research_s2_key_set,
+            // === P1 Learning Agents ===
+            tutor::agent_commands::agent_list_manifests,
+            tutor::agent_commands::agent_session_start,
+            tutor::agent_commands::agent_session_get,
+            tutor::agent_commands::agent_session_send,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

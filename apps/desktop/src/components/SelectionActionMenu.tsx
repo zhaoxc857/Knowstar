@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type RefObject } from "react";
 import {
   BookmarkPlus,
+  Compass,
   FilePlus2,
   HelpCircle,
   Languages,
@@ -10,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { cn } from "@/lib/utils";
 
 export type SelectionActionType =
@@ -26,7 +28,10 @@ export interface SelectionActionMenuProps {
   containerRef: RefObject<HTMLElement | null>;
   disabled?: boolean;
   enableResearchActions?: boolean;
+  scopeKind?: string | null;
+  scopeId?: string | null;
   onAction: (action: SelectionActionType, selectedText: string) => void;
+  onGuidedWalkthrough?: (selectedText: string) => void;
   className?: string;
 }
 
@@ -45,11 +50,15 @@ export function SelectionActionMenu({
   containerRef,
   disabled = false,
   enableResearchActions = false,
+  scopeKind,
+  scopeId,
   onAction,
+  onGuidedWalkthrough,
   className,
 }: SelectionActionMenuProps) {
   const { t } = useTranslation();
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [walkthroughText, setWalkthroughText] = useState<string | null>(null);
 
   const updateSelectionMenu = useCallback(() => {
     if (disabled || typeof window === "undefined") {
@@ -143,108 +152,145 @@ export function SelectionActionMenu({
     };
   }, [containerRef, disabled, updateSelectionMenu]);
 
-  if (!menu) return null;
+  if (!menu && !walkthroughText) return null;
 
   const handleTrigger = (action: SelectionActionType) => {
+    if (!menu) return;
     const selectedText = menu.text;
     setMenu(null);
     onAction(action, selectedText);
   };
 
+  const handleGuidedWalkthrough = () => {
+    if (!menu) return;
+    const selectedText = menu.text;
+    setMenu(null);
+    if (onGuidedWalkthrough) {
+      onGuidedWalkthrough(selectedText);
+      return;
+    }
+    setWalkthroughText(selectedText);
+  };
+
   return (
-    <div
-      role="toolbar"
-      aria-label={t("tutor.selectionLabel")}
-      data-testid="selection-action-menu"
-      style={{
-        top: `${menu.top}px`,
-        left: `${menu.left}px`,
-        transform: "translateX(-50%)",
-      }}
-      className={cn(
-        "fixed z-50 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card/95 p-1 shadow-lg backdrop-blur-sm",
-        className,
-      )}
-      onMouseDown={(e) => e.preventDefault()}
-    >
-      <button
-        type="button"
-        data-testid="selection-action-explain"
-        onClick={() => handleTrigger("explain")}
-        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-      >
-        <Sparkles className="size-3.5 text-primary" />
-        {t("reader.selection.explain")}
-      </button>
-      <button
-        type="button"
-        data-testid="selection-action-example"
-        onClick={() => handleTrigger("example")}
-        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-      >
-        <Lightbulb className="size-3.5 text-amber-500" />
-        {t("reader.selection.example")}
-      </button>
-      <button
-        type="button"
-        data-testid="selection-action-quiz"
-        onClick={() => handleTrigger("quiz")}
-        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-      >
-        <HelpCircle className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-        {t("reader.selection.quiz")}
-      </button>
-      <button
-        type="button"
-        data-testid="selection-action-followup"
-        onClick={() => handleTrigger("followUp")}
-        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-      >
-        <MessageSquare className="size-3.5 text-primary" />
-        {t("reader.selection.followUp")}
-      </button>
-      <div className="mx-0.5 h-4 w-px bg-border" />
-      <button
-        type="button"
-        data-testid="selection-action-flashcard"
-        onClick={() => handleTrigger("addFlashcard")}
-        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
-      >
-        <BookmarkPlus className="size-3.5" />
-        {t("reader.selection.addFlashcard")}
-      </button>
-      {enableResearchActions && (
-        <>
+    <>
+      {menu && (
+        <div
+          role="toolbar"
+          aria-label={t("tutor.selectionLabel")}
+          data-testid="selection-action-menu"
+          style={{
+            top: `${menu.top}px`,
+            left: `${menu.left}px`,
+            transform: "translateX(-50%)",
+          }}
+          className={cn(
+            "fixed z-50 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card/95 p-1 shadow-lg backdrop-blur-sm",
+            className,
+          )}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            data-testid="selection-action-explain"
+            onClick={() => handleTrigger("explain")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <Sparkles className="size-3.5 text-primary" />
+            {t("reader.selection.explain")}
+          </button>
+          <button
+            type="button"
+            data-testid="selection-action-example"
+            onClick={() => handleTrigger("example")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <Lightbulb className="size-3.5 text-amber-500" />
+            {t("reader.selection.example")}
+          </button>
+          <button
+            type="button"
+            data-testid="selection-action-quiz"
+            onClick={() => handleTrigger("quiz")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <HelpCircle className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+            {t("reader.selection.quiz")}
+          </button>
+          <button
+            type="button"
+            data-testid="selection-action-followup"
+            onClick={() => handleTrigger("followUp")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          >
+            <MessageSquare className="size-3.5 text-primary" />
+            {t("reader.selection.followUp")}
+          </button>
+          <button
+            type="button"
+            data-testid="selection-action-socratic-walkthrough"
+            onClick={handleGuidedWalkthrough}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-amber-700 transition-colors hover:bg-amber-500/10 dark:text-amber-300"
+          >
+            <Compass className="size-3.5" />
+            {t("agentsLearning.guidedWalkthroughTrigger")}
+          </button>
           <div className="mx-0.5 h-4 w-px bg-border" />
           <button
             type="button"
-            data-testid="selection-action-translate-academic"
-            onClick={() => handleTrigger("translateAcademic")}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+            data-testid="selection-action-flashcard"
+            onClick={() => handleTrigger("addFlashcard")}
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
           >
-            <Languages className="size-3.5 text-sky-600 dark:text-sky-400" />
-            {t("reader.selection.translateAcademic")}
+            <BookmarkPlus className="size-3.5" />
+            {t("reader.selection.addFlashcard")}
           </button>
-          <button
-            type="button"
-            data-testid="selection-action-explain-formula"
-            onClick={() => handleTrigger("explainFormula")}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-          >
-            <Sigma className="size-3.5 text-violet-600 dark:text-violet-400" />
-            {t("reader.selection.explainFormula")}
-          </button>
-          <button
-            type="button"
-            data-testid="selection-action-save-note"
-            onClick={() => handleTrigger("saveResearchNote")}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/10 dark:text-emerald-300"
-          >
-            <FilePlus2 className="size-3.5" />
-            {t("reader.selection.saveResearchNote")}
-          </button>
-        </>
+          {enableResearchActions && (
+            <>
+              <div className="mx-0.5 h-4 w-px bg-border" />
+              <button
+                type="button"
+                data-testid="selection-action-translate-academic"
+                onClick={() => handleTrigger("translateAcademic")}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              >
+                <Languages className="size-3.5 text-sky-600 dark:text-sky-400" />
+                {t("reader.selection.translateAcademic")}
+              </button>
+              <button
+                type="button"
+                data-testid="selection-action-explain-formula"
+                onClick={() => handleTrigger("explainFormula")}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+              >
+                <Sigma className="size-3.5 text-violet-600 dark:text-violet-400" />
+                {t("reader.selection.explainFormula")}
+              </button>
+              <button
+                type="button"
+                data-testid="selection-action-save-note"
+                onClick={() => handleTrigger("saveResearchNote")}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-700 transition-colors hover:bg-emerald-500/10 dark:text-emerald-300"
+              >
+                <FilePlus2 className="size-3.5" />
+                {t("reader.selection.saveResearchNote")}
+              </button>
+            </>
+          )}
+        </div>
       )}
-    </div>
+
+      {walkthroughText && (
+        <SpecializedAgentModal
+          isOpen={Boolean(walkthroughText)}
+          onClose={() => setWalkthroughText(null)}
+          agentId="socratic-coach"
+          scopeKind={scopeKind ?? "global"}
+          scopeId={scopeId ?? null}
+          selectedText={walkthroughText}
+          title={t("agentsLearning.guidedWalkthroughTrigger")}
+        />
+      )}
+    </>
   );
 }

@@ -1,0 +1,668 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  Brain,
+  CheckCircle2,
+  GraduationCap,
+  Loader2,
+  Lock,
+  Quote,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Unlock,
+  User,
+  Wrench,
+  X,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { DocRenderer } from "@/components/DocRenderer";
+import { Badge } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/form";
+import {
+  agentApi,
+  type AgentSessionSnapshot,
+  type LearningAgentId,
+} from "@/lib/agentIpc";
+import { useErrorText } from "@/lib/errors";
+import type { ResolvedChunk, TutorMessage } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
+import { CitationList } from "./CitationList";
+import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
+
+export interface SpecializedAgentModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  agentId: LearningAgentId;
+  title?: string | null;
+  scopeKind?: string | null;
+  scopeId?: string | null;
+  questionId?: string | null;
+  kpId?: string | null;
+  selectedText?: string | null;
+  learnerDraft?: string | null;
+  onCompleted?: (snapshot: AgentSessionSnapshot) => void;
+}
+
+const HINT_TIERS = [1, 2, 3, 4] as const;
+
+function AgentMessageBubble({
+  message,
+  agentId,
+}: {
+  message: TutorMessage;
+  agentId: LearningAgentId;
+}) {
+  const { t } = useTranslation();
+  const isUser = message.role === "user";
+  const resolvedCitations: ResolvedChunk[] = useMemo(
+    () =>
+      message.citations && message.citations.length > 0
+        ? message.citations
+        : parseCitationsJson(message.citationsJson),
+    [message.citations, message.citationsJson],
+  );
+  const citationMap = useMemo(() => toCitationMap(resolvedCitations), [resolvedCitations]);
+  const normalizedContent = useMemo(
+    () => (isUser ? message.content : normalizeTutorCitations(message.content)),
+    [isUser, message.content],
+  );
+
+  return (
+    <div
+      data-testid={`agent-msg-${message.role}`}
+      className={cn("flex gap-3", isUser ? "flex-row-reverse" : "flex-row")}
+    >
+      <div
+        className={cn(
+          "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border",
+          isUser
+            ? "border-primary/30 bg-primary/10 text-primary"
+            : agentId === "socratic-coach"
+              ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+        )}
+      >
+        {isUser ? (
+          <User className="size-3.5" />
+        ) : agentId === "socratic-coach" ? (
+          <Sparkles className="size-3.5" />
+        ) : (
+          <GraduationCap className="size-3.5" />
+        )}
+      </div>
+
+      <div
+        className={cn(
+          "min-w-0 max-w-[85%] rounded-xl border px-3.5 py-2.5 text-sm leading-relaxed",
+          isUser
+            ? "border-primary/25 bg-primary/5 text-foreground"
+            : "border-border bg-card text-foreground",
+        )}
+      >
+        <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+          {isUser
+            ? t("agentsLearning.youLabel")
+            : agentId === "socratic-coach"
+              ? t("agentsLearning.socraticBadge")
+              : t("agentsLearning.feynmanBadge")}
+        </div>
+        {isUser ? (
+          <div className="whitespace-pre-wrap break-words">{message.content}</div>
+        ) : (
+          <>
+            <DocRenderer
+              content={normalizedContent}
+              citations={citationMap}
+              autoResolveCitations={false}
+            />
+            <CitationList citations={resolvedCitations} />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function SpecializedAgentModal({
+  isOpen,
+  onClose,
+  agentId,
+  title,
+  scopeKind,
+  scopeId,
+  questionId,
+  kpId,
+  selectedText,
+  learnerDraft,
+  onCompleted,
+}: SpecializedAgentModalProps) {
+  const { t, i18n } = useTranslation();
+  const errorText = useErrorText();
+  const qc = useQueryClient();
+
+  const [snapshot, setSnapshot] = useState<AgentSessionSnapshot | null>(null);
+  const [input, setInput] = useState("");
+  const [isStarting, setIsStarting] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const reqSeqRef = useRef(0);
+  const notifiedCompletedSessionRef = useRef<string | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const errorTextRef = useRef(errorText);
+  errorTextRef.current = errorText;
+  const onCompletedRef = useRef(onCompleted);
+  onCompletedRef.current = onCompleted;
+  const learnerDraftRef = useRef(learnerDraft);
+  learnerDraftRef.current = learnerDraft;
+  const langRef = useRef(i18n.language);
+  langRef.current = i18n.language;
+
+  const isSocratic = agentId === "socratic-coach";
+  const isFeynman = agentId === "feynman-examiner";
+
+  const invalidateLearningQueries = useCallback(async () => {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
+      qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
+      qc.invalidateQueries({ queryKey: ["mistakes"] }),
+      qc.invalidateQueries({ queryKey: ["flashcards"] }),
+      qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
+      qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
+      qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+    ]);
+  }, [qc]);
+
+  const handleSnapshotUpdate = useCallback(
+    async (next: AgentSessionSnapshot) => {
+      setSnapshot(next);
+      if (
+        next.completed &&
+        notifiedCompletedSessionRef.current !== next.session.id
+      ) {
+        notifiedCompletedSessionRef.current = next.session.id;
+        await invalidateLearningQueries();
+        onCompletedRef.current?.(next);
+      } else if (next.toolEvents.length > 0) {
+        await invalidateLearningQueries();
+      }
+    },
+    [invalidateLearningQueries],
+  );
+
+  const startSession = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    setIsStarting(true);
+    setErrorMsg(null);
+    setSnapshot(null);
+    notifiedCompletedSessionRef.current = null;
+    try {
+      const next = await agentApi.sessionStart({
+        agentId,
+        scopeKind: scopeKind ?? null,
+        scopeId: scopeId ?? null,
+        questionId: questionId ?? null,
+        kpId: kpId ?? null,
+        selectedText: selectedText ?? null,
+        learnerDraft: learnerDraftRef.current ?? null,
+        outLang: langRef.current,
+        generateOpening: true,
+      });
+      if (reqSeqRef.current !== seq) return;
+      await handleSnapshotUpdate(next);
+    } catch (err) {
+      if (reqSeqRef.current !== seq) return;
+      setErrorMsg(errorTextRef.current(err));
+    } finally {
+      if (reqSeqRef.current === seq) {
+        setIsStarting(false);
+      }
+    }
+  }, [
+    agentId,
+    handleSnapshotUpdate,
+    kpId,
+    questionId,
+    scopeId,
+    scopeKind,
+    selectedText,
+  ]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      reqSeqRef.current += 1;
+      setInput("");
+      setErrorMsg(null);
+      return;
+    }
+    void startSession();
+  }, [isOpen, startSession]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape" && !isSending) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, isSending, onClose]);
+
+  useEffect(() => {
+    if (snapshot?.messages.length && typeof messagesEndRef.current?.scrollIntoView === "function") {
+      messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [snapshot?.messages.length]);
+
+  const sendMessage = useCallback(
+    async (
+      content: string,
+      opts?: { requestReveal?: boolean; finishAudit?: boolean },
+    ) => {
+      if (!snapshot || isSending || isStarting) return;
+      const trimmed = content.trim();
+      if (!trimmed) return;
+
+      const seq = ++reqSeqRef.current;
+      setIsSending(true);
+      setErrorMsg(null);
+      try {
+        const next = await agentApi.sessionSend({
+          sessionId: snapshot.session.id,
+          content: trimmed,
+          requestReveal: opts?.requestReveal,
+          finishAudit: opts?.finishAudit,
+          outLang: langRef.current,
+        });
+        if (reqSeqRef.current !== seq) return;
+        setInput("");
+        await handleSnapshotUpdate(next);
+      } catch (err) {
+        if (reqSeqRef.current !== seq) return;
+        setErrorMsg(errorTextRef.current(err));
+      } finally {
+        if (reqSeqRef.current === seq) {
+          setIsSending(false);
+        }
+      }
+    },
+    [handleSnapshotUpdate, isSending, isStarting, snapshot],
+  );
+
+  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void sendMessage(input);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  const visibleMessages = (snapshot?.messages ?? []).filter(
+    (m) => m.role === "user" || m.role === "assistant",
+  );
+  const displayTitle =
+    title?.trim() ||
+    snapshot?.session.title ||
+    (isSocratic ? t("agentsLearning.socraticBadge") : t("agentsLearning.feynmanBadge"));
+
+  return (
+    <div
+      data-testid="specialized-agent-modal-backdrop"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 backdrop-blur-xs sm:p-6"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !isSending) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={displayTitle}
+        data-testid="specialized-agent-modal"
+        className="flex h-[min(86vh,760px)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-border bg-card/80 px-5 py-4">
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                data-testid="agent-persona-badge"
+                className={
+                  isSocratic
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+                }
+              >
+                {isSocratic ? (
+                  <Sparkles className="mr-1 size-3" />
+                ) : (
+                  <Brain className="mr-1 size-3" />
+                )}
+                {isSocratic
+                  ? t("agentsLearning.socraticBadge")
+                  : t("agentsLearning.feynmanBadge")}
+              </Badge>
+
+              {snapshot && (
+                <Badge data-testid="agent-phase-pill" className="bg-muted text-foreground">
+                  {snapshot.phaseTitle}
+                </Badge>
+              )}
+
+              {isSocratic && snapshot && (
+                <Badge
+                  data-testid="agent-spoiler-status"
+                  className={
+                    snapshot.revealUnlocked
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                  }
+                >
+                  {snapshot.revealUnlocked ? (
+                    <Unlock className="mr-1 size-3" />
+                  ) : (
+                    <ShieldCheck className="mr-1 size-3" />
+                  )}
+                  {snapshot.revealUnlocked
+                    ? t("agentsLearning.revealUnlockedTag")
+                    : t("agentsLearning.antiSpoilerTag")}
+                </Badge>
+              )}
+
+              {snapshot && snapshot.turnCount > 0 && (
+                <span className="text-xs text-muted-foreground">
+                  {t("agentsLearning.turnCount", { count: snapshot.turnCount })}
+                </span>
+              )}
+            </div>
+
+            <h2 className="truncate text-base font-semibold text-foreground">{displayTitle}</h2>
+          </div>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("agentsLearning.close")}
+            data-testid="agent-modal-close"
+            disabled={isSending}
+            onClick={onClose}
+          >
+            <X className="size-4" />
+          </Button>
+        </div>
+
+        {/* Socratic 4-Tier Hint Ladder Bar */}
+        {isSocratic && snapshot && (
+          <div
+            data-testid="socratic-hint-ladder"
+            className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted/30 px-5 py-2.5 text-xs"
+          >
+            <div className="flex flex-1 flex-wrap items-center gap-2">
+              <span className="font-medium text-muted-foreground">
+                {t("agentsLearning.hintLadderLabel")}:
+              </span>
+              <div className="flex items-center gap-1.5">
+                {HINT_TIERS.map((tier) => {
+                  const active = snapshot.hintLevel >= tier;
+                  return (
+                    <div
+                      key={tier}
+                      data-testid={`hint-tier-step-${tier}`}
+                      data-active={active ? "true" : "false"}
+                      className={cn(
+                        "flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                        active
+                          ? "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200"
+                          : "border-border bg-background text-muted-foreground",
+                      )}
+                    >
+                      <span>L{tier}</span>
+                      <span className="hidden sm:inline">
+                        {t(`agentsLearning.hintTierNames.${tier}`)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <span className="text-[11px] text-muted-foreground">
+                {t("agentsLearning.hintTierProgress", {
+                  current: snapshot.hintLevel,
+                  max: snapshot.maxHintLevel || 4,
+                })}
+              </span>
+            </div>
+
+            {!snapshot.revealUnlocked && !snapshot.completed && (
+              <Button
+                type="button"
+                size="sm"
+                variant={snapshot.canUnlockReveal ? "default" : "outline"}
+                data-testid="socratic-unlock-reveal-btn"
+                disabled={!snapshot.canUnlockReveal || isSending}
+                title={
+                  snapshot.canUnlockReveal
+                    ? t("agentsLearning.unlockRevealBtn")
+                    : t("agentsLearning.unlockRevealHint")
+                }
+                onClick={() =>
+                  void sendMessage(t("agentsLearning.unlockRevealPrompt"), {
+                    requestReveal: true,
+                  })
+                }
+              >
+                {snapshot.canUnlockReveal ? (
+                  <Unlock className="size-3.5" />
+                ) : (
+                  <Lock className="size-3.5" />
+                )}
+                {t("agentsLearning.unlockRevealBtn")}
+              </Button>
+            )}
+          </div>
+        )}
+
+        {/* Feynman Action Bar */}
+        {isFeynman && snapshot && !snapshot.completed && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-5 py-2 text-xs">
+            <span className="text-muted-foreground">
+              {t("agentsLearning.inputPlaceholderFeynman")}
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="feynman-finish-audit-btn"
+              disabled={snapshot.turnCount < 1 || isSending}
+              onClick={() =>
+                void sendMessage(t("agentsLearning.finishAuditPrompt"), {
+                  finishAudit: true,
+                })
+              }
+            >
+              <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              {t("agentsLearning.finishAuditBtn")}
+            </Button>
+          </div>
+        )}
+
+        {/* Optional Selected Excerpt / Learner Draft Context Banner */}
+        {(selectedText?.trim() || learnerDraft?.trim()) && (
+          <div className="space-y-1.5 border-b border-border bg-muted/20 px-5 py-2.5 text-xs">
+            {selectedText?.trim() && (
+              <div className="flex items-start gap-2 text-muted-foreground">
+                <Quote className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                <div className="min-w-0 flex-1">
+                  <span className="mr-1.5 font-medium text-foreground">
+                    {t("agentsLearning.contextExcerpt")}:
+                  </span>
+                  <span className="line-clamp-2">{selectedText.trim()}</span>
+                </div>
+              </div>
+            )}
+            {learnerDraft?.trim() && (
+              <div className="flex items-start gap-2 text-muted-foreground">
+                <User className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div className="min-w-0 flex-1">
+                  <span className="mr-1.5 font-medium text-foreground">
+                    {t("agentsLearning.learnerDraftLabel")}:
+                  </span>
+                  <span className="line-clamp-2">{learnerDraft.trim()}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Conversation Body */}
+        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {isStarting && (
+            <div
+              data-testid="agent-modal-loading"
+              className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"
+            >
+              <Loader2 className="size-4 animate-spin text-primary" />
+              <span>{t("agentsLearning.starting")}</span>
+            </div>
+          )}
+
+          {!isStarting && errorMsg && !snapshot && (
+            <div
+              role="alert"
+              data-testid="agent-modal-error"
+              className="space-y-3 rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 size-4 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void startSession()}
+              >
+                <RefreshCw className="size-3.5" />
+                {t("agentsLearning.retryStart")}
+              </Button>
+            </div>
+          )}
+
+          {visibleMessages.map((msg) => (
+            <AgentMessageBubble key={msg.id} message={msg} agentId={agentId} />
+          ))}
+
+          {isSending && (
+            <div
+              data-testid="agent-modal-sending"
+              className="flex items-center gap-2 text-xs text-muted-foreground"
+            >
+              <Loader2 className="size-3.5 animate-spin text-primary" />
+              <span>{t("agentsLearning.sending")}</span>
+            </div>
+          )}
+
+          {/* Compact Tool Action Pills */}
+          {snapshot && snapshot.toolEvents.length > 0 && (
+            <div
+              data-testid="agent-tool-events"
+              className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-xs"
+            >
+              <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+                <Wrench className="size-3" />
+                {t("agentsLearning.toolActionsLabel")}:
+              </span>
+              {snapshot.toolEvents.map((ev, idx) => (
+                <Badge
+                  key={`${ev.toolName}-${idx}`}
+                  data-testid={`agent-tool-pill-${ev.toolName}`}
+                  className={
+                    ev.isError
+                      ? "border-destructive/40 bg-destructive/10 text-destructive"
+                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                  }
+                >
+                  {ev.isError ? (
+                    <AlertCircle className="mr-1 size-3" />
+                  ) : (
+                    <CheckCircle2 className="mr-1 size-3" />
+                  )}
+                  {ev.summary}
+                </Badge>
+              ))}
+            </div>
+          )}
+
+          {/* Completion Debrief Banner */}
+          {snapshot?.completed && (
+            <div
+              data-testid="agent-completed-banner"
+              className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 text-sm text-emerald-900 dark:text-emerald-200"
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>{t("agentsLearning.completedBannerTitle")}</span>
+              </div>
+              <p className="mt-1 text-xs opacity-90">
+                {snapshot.summary || t("agentsLearning.completedBannerDesc")}
+              </p>
+            </div>
+          )}
+
+          {errorMsg && snapshot && (
+            <div
+              role="alert"
+              data-testid="agent-modal-send-error"
+              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              <AlertCircle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* Composer */}
+        <div className="border-t border-border bg-card/80 px-5 py-3">
+          <div className="flex items-end gap-2">
+            <Textarea
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleComposerKeyDown}
+              disabled={!snapshot || isStarting || isSending}
+              data-testid="agent-modal-input"
+              placeholder={
+                isSocratic
+                  ? t("agentsLearning.inputPlaceholderSocratic")
+                  : t("agentsLearning.inputPlaceholderFeynman")
+              }
+              className="min-h-12 flex-1 resize-none text-sm"
+            />
+            <Button
+              type="button"
+              data-testid="agent-modal-send-btn"
+              disabled={!snapshot || isStarting || isSending || !input.trim()}
+              onClick={() => void sendMessage(input)}
+            >
+              {isSending ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Send className="size-4" />
+              )}
+              {t("agentsLearning.send")}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

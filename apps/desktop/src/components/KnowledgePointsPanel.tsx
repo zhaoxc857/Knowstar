@@ -1,12 +1,13 @@
-import { useMemo, useState } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
-import { BookMarked, ExternalLink, Search } from "lucide-react";
+import { useCallback, useMemo, useState } from "react";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { BookMarked, Brain, ExternalLink, Search } from "lucide-react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
+import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { useErrorText } from "@/lib/errors";
 import { api, type KnowledgePointView, type ResolvedChunk } from "@/lib/ipc";
 
@@ -14,16 +15,19 @@ export interface KnowledgePointsPanelProps {
   courseId?: string;
   materialId?: string;
   materialIds?: string[];
+  onRefresh?: () => void;
 }
 
 export function KnowledgePointsPanel({
   courseId,
   materialId,
   materialIds,
+  onRefresh,
 }: KnowledgePointsPanelProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const navigate = useNavigate();
+  const qc = useQueryClient();
 
   const [filter, setFilter] = useState("");
   const [resolvedChunksByKp, setResolvedChunksByKp] = useState<
@@ -31,6 +35,7 @@ export function KnowledgePointsPanel({
   >({});
   const [resolvingKpId, setResolvingKpId] = useState<string | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
+  const [feynmanKp, setFeynmanKp] = useState<KnowledgePointView | null>(null);
 
   const uniqueMaterialIds = useMemo(
     () => Array.from(new Set((materialIds ?? []).filter(Boolean))),
@@ -118,6 +123,14 @@ export function KnowledgePointsPanel({
       setResolvingKpId(null);
     }
   };
+
+  const handleFeynmanCompleted = useCallback(() => {
+    void qc.invalidateQueries({ queryKey: ["knowledgeGraph"] });
+    void qc.invalidateQueries({ queryKey: ["knowledgePoints"] });
+    void qc.invalidateQueries({ queryKey: ["flashcards"] });
+    void qc.invalidateQueries({ queryKey: ["mistakes"] });
+    onRefresh?.();
+  }, [onRefresh, qc]);
 
   if (isLoading) {
     return (
@@ -208,61 +221,84 @@ export function KnowledgePointsPanel({
                     </div>
                   )}
 
-                  {kp.chunkIds.length > 0 && (
-                    <div className="space-y-2 pt-1">
+                  <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {kp.chunkIds.length > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={resolvingKpId === kp.id}
+                          onClick={() => void handleLoadSources(kp)}
+                        >
+                          <ExternalLink className="size-3.5" />
+                          {resolvingKpId === kp.id
+                            ? t("common.loading")
+                            : resolvedSources
+                              ? t("kp.openFirstSource")
+                              : t("kp.showSources", { count: kp.chunkIds.length })}
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="sm"
                         variant="outline"
-                        disabled={resolvingKpId === kp.id}
-                        onClick={() => void handleLoadSources(kp)}
+                        data-testid={`kp-feynman-btn-${kp.id}`}
+                        onClick={() => setFeynmanKp(kp)}
                       >
-                        <ExternalLink className="size-3.5" />
-                        {resolvingKpId === kp.id
-                          ? t("common.loading")
-                          : resolvedSources
-                            ? t("kp.openFirstSource")
-                            : t("kp.showSources", { count: kp.chunkIds.length })}
+                        <Brain className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                        {t("agentsLearning.feynmanTeachBackTrigger")}
                       </Button>
-
-                      {resolvedSources && (
-                        <div className="space-y-1.5" data-testid={`kp-sources-${kp.id}`}>
-                          {resolvedSources.length === 0 ? (
-                            <div className="text-xs text-muted-foreground">
-                              {t("kp.sourcesMissing")}
-                            </div>
-                          ) : (
-                            resolvedSources.map((chunk) => (
-                              <button
-                                key={chunk.chunkId}
-                                type="button"
-                                onClick={() =>
-                                  navigate(
-                                    `/reader/${chunk.materialId}?page=${Math.max(1, chunk.pageStart)}&chunkId=${encodeURIComponent(chunk.chunkId)}`,
-                                  )
-                                }
-                                className="block w-full rounded-md border border-border bg-muted/30 p-2 text-left text-xs transition-colors hover:border-primary/50 hover:bg-accent/50"
-                              >
-                                <div className="font-medium text-primary">
-                                  {chunk.materialTitle} · {chunk.sectionTitle} ·{" "}
-                                  {t("doc.citation.page", { page: chunk.pageStart })}
-                                </div>
-                                <div className="mt-0.5 line-clamp-2 text-muted-foreground">
-                                  {chunk.snippet}
-                                </div>
-                              </button>
-                            ))
-                          )}
-                        </div>
-                      )}
                     </div>
-                  )}
+
+                    {resolvedSources && (
+                      <div className="space-y-1.5" data-testid={`kp-sources-${kp.id}`}>
+                        {resolvedSources.length === 0 ? (
+                          <div className="text-xs text-muted-foreground">
+                            {t("kp.sourcesMissing")}
+                          </div>
+                        ) : (
+                          resolvedSources.map((chunk) => (
+                            <button
+                              key={chunk.chunkId}
+                              type="button"
+                              onClick={() =>
+                                navigate(
+                                  `/reader/${chunk.materialId}?page=${Math.max(1, chunk.pageStart)}&chunkId=${encodeURIComponent(chunk.chunkId)}`,
+                                )
+                              }
+                              className="block w-full rounded-md border border-border bg-muted/30 p-2 text-left text-xs transition-colors hover:border-primary/50 hover:bg-accent/50"
+                            >
+                              <div className="font-medium text-primary">
+                                {chunk.materialTitle} · {chunk.sectionTitle} ·{" "}
+                                {t("doc.citation.page", { page: chunk.pageStart })}
+                              </div>
+                              <div className="mt-0.5 line-clamp-2 text-muted-foreground">
+                                {chunk.snippet}
+                              </div>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </CardContent>
               </Card>
             );
           })}
         </div>
       )}
+
+      <SpecializedAgentModal
+        isOpen={Boolean(feynmanKp)}
+        onClose={() => setFeynmanKp(null)}
+        agentId="feynman-examiner"
+        title={feynmanKp?.title ?? null}
+        scopeKind="kp"
+        scopeId={feynmanKp?.id ?? null}
+        kpId={feynmanKp?.id ?? null}
+        onCompleted={handleFeynmanCompleted}
+      />
     </div>
   );
 }
