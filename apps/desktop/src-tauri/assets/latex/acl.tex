@@ -1,0 +1,50 @@
+% KnowStar Academic Export — ACL / EMNLP Two-Column Conference Layout
+% Standalone compilable with standard TeX Live / Overleaf (no external .sty required).
+% To switch to the official ACL style, replace the geometry block below with:
+%   \usepackage[review]{acl}
+\documentclass[11pt,twocolumn]{article}
+
+{{ENCODING_PREAMBLE}}
+\IfFileExists{times.sty}{\usepackage{times}}{}
+\IfFileExists{latexsym.sty}{\usepackage{latexsym}}{}
+\usepackage[a4paper,margin=2.5cm,columnsep=0.6cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[round]{natbib}
+\usepackage{listings}
+\usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},
+  columns=fullflexible
+}
+
+\title{\textbf{{{TITLE}}}}
+\author{{{AUTHOR}}}
+\date{{{DATE}}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+{{ABSTRACT}}
+\end{abstract}
+
+{{BODY}}
+
+\section*{Limitations}
+% Mandatory section for ACL / EMNLP / NAACL submissions.
+% TODO: Detail the key methodological, empirical, linguistic, and computational limitations of this work.
+Authors should explicitly summarize scope boundaries, dataset or domain constraints, potential failure cases, and compute requirements here before submission.
+
+{{BIBLIOGRAPHY_BLOCK}}
+
+\end{document}

@@ -97,12 +97,14 @@ export interface CompareMatrixViewProps {
   artifact: ArtifactSummary;
   contentMd: string;
   citations?: Record<string, ResolvedChunk>;
+  projectId?: string | null;
 }
 
 export function CompareMatrixView({
   artifact,
   contentMd,
   citations,
+  projectId,
 }: CompareMatrixViewProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -248,7 +250,9 @@ export function CompareMatrixView({
         isOpen={exportOpen}
         onClose={() => setExportOpen(false)}
         artifacts={[artifact]}
-        availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html"]}
+        projectId={projectId}
+        defaultVenue="neurips"
+        availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html", "latex_zip"]}
       />
     </Card>
   );

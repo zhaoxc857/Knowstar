@@ -1050,7 +1050,15 @@ export type TaskEvent =
   | { type: "failed"; task: TaskView; code: string; message: string }
   | { type: "cancelled"; task: TaskView };
 
-export type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf" | "html";
+export type ExportFormat =
+  | "markdown"
+  | "markdown_zip"
+  | "docx"
+  | "pdf"
+  | "html"
+  | "latex_zip";
+
+export type AcademicVenue = "generic" | "neurips" | "iclr" | "acl" | "ieee";
 
 export interface ExportArtifactRequest {
   format: ExportFormat;
@@ -1058,6 +1066,8 @@ export interface ExportArtifactRequest {
   outputPath: string;
   includeCitations: boolean;
   title?: string | null;
+  venue?: AcademicVenue | null;
+  projectId?: string | null;
 }
 
 export interface ExportResult {

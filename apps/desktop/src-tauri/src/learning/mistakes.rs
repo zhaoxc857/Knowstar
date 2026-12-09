@@ -1554,6 +1554,18 @@ pub async fn mistake_export(
             1,
             Some(&state.data_dir),
         ),
+        ExportFormat::LatexZip => crate::export::latex::export_latex_zip(
+            &doc_title,
+            &mistakes,
+            &citation_map,
+            None,
+            req.include_citations,
+            crate::export::AcademicVenue::Generic,
+            &out_lang,
+            &output_path,
+            1,
+            Some(&state.data_dir),
+        ),
     }
 }
 

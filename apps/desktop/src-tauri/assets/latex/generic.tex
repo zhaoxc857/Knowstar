@@ -1,0 +1,41 @@
+% KnowStar Academic Export — Generic Article Layout
+% Standalone compilable with standard TeX Live / Overleaf.
+\documentclass[11pt]{article}
+
+{{ENCODING_PREAMBLE}}
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[round]{natbib}
+\usepackage{listings}
+\usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},
+  columns=fullflexible
+}
+
+\title{\textbf{{{TITLE}}}}
+\author{{{AUTHOR}}}
+\date{{{DATE}}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+{{ABSTRACT}}
+\end{abstract}
+
+{{BODY}}
+
+{{BIBLIOGRAPHY_BLOCK}}
+
+\end{document}

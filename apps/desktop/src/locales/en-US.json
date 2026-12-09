@@ -817,21 +817,40 @@
       "markdown_zip": "Markdown Bundle (.zip)",
       "docx": "Word Document (.docx)",
       "pdf": "PDF Document (.pdf)",
-      "html": "Standalone HTML (.html)"
+      "html": "Standalone HTML (.html)",
+      "latex_zip": "LaTeX + BibTeX (.zip)"
     },
     "formatDesc": {
       "markdown": "Clean Markdown with readable page citations and reference table",
       "markdown_zip": "ZIP archive with Markdown and bundled images",
       "docx": "Native Word OMML equations and styled callouts via Pandoc",
       "pdf": "Typeset PDF with CJK & math support via Pandoc + Typst",
-      "html": "Self-contained offline HTML file readable in any browser"
+      "html": "Self-contained offline HTML file readable in any browser",
+      "latex_zip": "CS top-venue LaTeX bundle (NeurIPS / ICLR / ACL / IEEE) with deduplicated references.bib"
     },
     "filters": {
       "markdown": "Markdown file",
       "markdownZip": "Markdown ZIP archive",
       "docx": "Word document",
       "pdf": "PDF document",
-      "html": "HTML document"
+      "html": "HTML document",
+      "latexZip": "LaTeX + BibTeX ZIP archive"
+    },
+    "venueLabel": "Academic Venue Template",
+    "venueDesc": "Choose a target CS conference or generic layout (adapts LaTeX template, citation macros, and bibliography style)",
+    "venues": {
+      "neurips": "NeurIPS",
+      "iclr": "ICLR",
+      "acl": "ACL / EMNLP",
+      "ieee": "IEEE (IEEEtran)",
+      "generic": "Generic"
+    },
+    "venueHints": {
+      "neurips": "Single-column preprint · natbib author-year citations · includes NeurIPS Paper Checklist stub",
+      "iclr": "Single-column conference · natbib citations · includes Ethics & Reproducibility sections",
+      "acl": "Two-column conference · natbib citations · includes required ACL/EMNLP Limitations section",
+      "ieee": "IEEEtran two-column · numeric \\cite{} citations · includes IEEEkeywords",
+      "generic": "Clean single-column article · natbib citations · standalone TeX Live ready"
     },
     "includeCitations": "Include citations & reference appendix",
     "includeCitationsDesc": "Convert [[cite:...]] markers into readable page labels with a source table; uncheck for plain prose.",
@@ -1471,13 +1490,13 @@
         "selectPapersTitle": "Select papers for synthesis ({{count}} selected)",
         "selectAll": "Select all",
         "clearSelection": "Clear",
-        "compareHint": "Select 2–12 papers to generate a comparison matrix.",
+        "compareHint": "Select 2–50 papers to generate a comparison matrix.",
         "runCompare": "Generate Comparison Matrix",
         "citationStyleLabel": "Bibliography style",
         "runReview": "Generate Literature Review",
         "compareTableTitle": "Interactive Comparison Matrix",
         "exportCsv": "Export CSV",
-        "exportDoc": "Export MD / DOCX / PDF",
+        "exportDoc": "Export MD / DOCX / PDF / LaTeX",
         "csvExported": "Comparison matrix CSV exported: {{path}}",
         "switchBibPreview": "Preview & export selected papers' bibliography"
       },

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use rusqlite::Connection;
@@ -816,6 +816,307 @@ fn make_citekey(paper: &PaperView) -> String {
     format!("{first_author_last}{year_part}{first_word}")
 }
 
+pub fn paper_citekey(paper: &PaperView) -> String {
+    make_citekey(paper)
+}
+
+pub fn extract_raw_bibtex_citekey(bibtex_raw: &str) -> Option<String> {
+    let at_pos = bibtex_raw.find('@')?;
+    let rest = &bibtex_raw[at_pos + 1..];
+    let open_pos = rest.find(['{', '('])?;
+    let after_open = &rest[open_pos + 1..];
+    let comma_pos = after_open.find(',')?;
+    let key = after_open[..comma_pos].trim();
+    if key.is_empty() || key.len() > 128 {
+        return None;
+    }
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.')) {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+fn escape_academic_bibtex_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '\r' => {}
+            '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_conference_venue(venue: &str) -> bool {
+    let lower = venue.to_ascii_lowercase();
+    const CONF_MARKERS: &[&str] = &[
+        "neurips",
+        "nips",
+        "iclr",
+        "icml",
+        "acl",
+        "emnlp",
+        "naacl",
+        "eacl",
+        "coling",
+        "cvpr",
+        "iccv",
+        "eccv",
+        "aaai",
+        "ijcai",
+        "kdd",
+        "www",
+        "sigir",
+        "sigmod",
+        "vldb",
+        "osdi",
+        "sosp",
+        "nsdi",
+        "usenix",
+        "sigcomm",
+        "micro",
+        "isca",
+        "hpca",
+        "pldi",
+        "popl",
+        "icse",
+        "fse",
+        "ccs",
+        "ndss",
+        "chi",
+        "uist",
+        "proceedings",
+        "conference",
+        "symposium",
+        "workshop",
+    ];
+    CONF_MARKERS.iter().any(|m| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == *m)
+    })
+}
+
+pub fn format_academic_bibtex_entry(paper: &PaperView, citekey: &str) -> String {
+    let venue_trimmed = paper
+        .venue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let entry_type = match venue_trimmed {
+        Some(v) if is_conference_venue(v) => "inproceedings",
+        Some(_) => "article",
+        None => "misc",
+    };
+
+    let mut lines = vec![format!("@{entry_type}{{{citekey},")];
+    lines.push(format!(
+        "  title = {{{{{}}}}},",
+        escape_academic_bibtex_text(&paper.title)
+    ));
+    if !paper.authors.is_empty() {
+        let escaped_authors: Vec<String> = paper
+            .authors
+            .iter()
+            .map(|a| escape_academic_bibtex_text(a))
+            .filter(|a| !a.is_empty())
+            .collect();
+        if !escaped_authors.is_empty() {
+            lines.push(format!("  author = {{{}}},", escaped_authors.join(" and ")));
+        }
+    }
+    if let Some(year) = paper.year {
+        lines.push(format!("  year = {{{year}}},"));
+    }
+    if let Some(venue) = venue_trimmed {
+        let field = if entry_type == "inproceedings" {
+            "booktitle"
+        } else {
+            "journal"
+        };
+        lines.push(format!(
+            "  {field} = {{{}}},",
+            escape_academic_bibtex_text(venue)
+        ));
+    } else if let Some(ref arxiv) = paper.arxiv_id {
+        let trimmed = arxiv.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!(
+                "  howpublished = {{arXiv preprint arXiv:{trimmed}}},"
+            ));
+        }
+    }
+    if let Some(ref doi) = paper.doi {
+        let trimmed = doi.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("  doi = {{{trimmed}}},"));
+        }
+    }
+    if let Some(ref arxiv) = paper.arxiv_id {
+        let trimmed = arxiv.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("  eprint = {{{trimmed}}},"));
+            lines.push("  archivePrefix = {arXiv},".to_string());
+        }
+    }
+    if let Some(ref url) = paper.url {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("  url = {{{trimmed}}},"));
+        }
+    }
+    lines.push("}".to_string());
+    lines.join("\n")
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BibEntryRecord {
+    pub paper_id: String,
+    pub material_id: Option<String>,
+    pub citekey: String,
+    pub aliases: Vec<String>,
+    pub bibtex_entry: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AcademicBibliography {
+    pub entries: Vec<BibEntryRecord>,
+    pub bibtex_content: String,
+    pub material_to_citekey: HashMap<String, String>,
+    pub paper_to_citekey: HashMap<String, String>,
+    pub alias_to_citekey: HashMap<String, String>,
+    pub citekeys: HashSet<String>,
+}
+
+impl AcademicBibliography {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn resolve_key(&self, raw: &str) -> Option<&str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.citekeys.get(trimmed) {
+            return Some(exact.as_str());
+        }
+        if let Some(mapped) = self.alias_to_citekey.get(trimmed) {
+            return Some(mapped.as_str());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.alias_to_citekey.get(&lower).map(String::as_str)
+    }
+
+    pub fn filter_to_keys(&self, used_keys: &[String]) -> String {
+        if used_keys.is_empty() {
+            return self.bibtex_content.clone();
+        }
+        let wanted: HashSet<&str> = used_keys.iter().map(String::as_str).collect();
+        let selected: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|e| wanted.contains(e.citekey.as_str()))
+            .map(|e| e.bibtex_entry.as_str())
+            .collect();
+        if selected.is_empty() {
+            self.bibtex_content.clone()
+        } else {
+            let mut joined = selected.join("\n\n");
+            joined.push('\n');
+            joined
+        }
+    }
+}
+
+pub fn build_academic_bibliography(papers: &[PaperView]) -> AcademicBibliography {
+    let mut bib = AcademicBibliography::default();
+    let mut seen_paper_ids: HashSet<String> = HashSet::new();
+    let mut used_citekeys: HashSet<String> = HashSet::new();
+
+    for paper in papers {
+        if !seen_paper_ids.insert(paper.id.clone()) {
+            continue;
+        }
+        let base_key = make_citekey(paper);
+        let mut citekey = base_key.clone();
+        if used_citekeys.contains(&citekey) {
+            let mut suffix_idx = 2usize;
+            loop {
+                let candidate = format!("{base_key}{suffix_idx}");
+                if !used_citekeys.contains(&candidate) {
+                    citekey = candidate;
+                    break;
+                }
+                suffix_idx += 1;
+            }
+        }
+        used_citekeys.insert(citekey.clone());
+
+        let mut aliases = Vec::new();
+        if let Some(ref raw) = paper.bibtex_raw
+            && let Some(raw_key) = extract_raw_bibtex_citekey(raw)
+            && raw_key != citekey
+        {
+            aliases.push(raw_key);
+        }
+
+        let bibtex_entry = format_academic_bibtex_entry(paper, &citekey);
+        bib.paper_to_citekey
+            .insert(paper.id.clone(), citekey.clone());
+        if let Some(ref mid) = paper.material_id {
+            bib.material_to_citekey
+                .entry(mid.clone())
+                .or_insert_with(|| citekey.clone());
+        }
+        bib.alias_to_citekey
+            .entry(citekey.to_ascii_lowercase())
+            .or_insert_with(|| citekey.clone());
+        for alias in &aliases {
+            bib.alias_to_citekey
+                .entry(alias.clone())
+                .or_insert_with(|| citekey.clone());
+            bib.alias_to_citekey
+                .entry(alias.to_ascii_lowercase())
+                .or_insert_with(|| citekey.clone());
+        }
+        bib.citekeys.insert(citekey.clone());
+        bib.entries.push(BibEntryRecord {
+            paper_id: paper.id.clone(),
+            material_id: paper.material_id.clone(),
+            citekey,
+            aliases,
+            bibtex_entry,
+        });
+    }
+
+    if !bib.entries.is_empty() {
+        let mut joined = bib
+            .entries
+            .iter()
+            .map(|e| e.bibtex_entry.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        joined.push('\n');
+        bib.bibtex_content = joined;
+    }
+
+    bib
+}
+
 fn escape_bibtex_field(raw: &str) -> String {
     raw.replace('{', "\\{").replace('}', "\\}")
 }
@@ -1164,5 +1465,44 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
+    fn build_academic_bibliography_dedups_disambiguates_and_resolves_aliases() {
+        let conn = crate::db::open_memory().unwrap();
+        let p1 = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Attention Is All You Need".to_string(),
+                authors: Some(vec!["Ashish Vaswani".to_string(), "Noam Shazeer".to_string()]),
+                year: Some(2017),
+                venue: Some("NeurIPS".to_string()),
+                bibtex_raw: Some("@inproceedings{Vaswani17,\n  title={Attention}\n}".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p2 = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Attention & 100% Scaling_Laws #2".to_string(),
+                authors: Some(vec!["Ashish Vaswani".to_string()]),
+                year: Some(2017),
+                venue: Some("Journal of ML".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let bib = build_academic_bibliography(&[p1.clone(), p1.clone(), p2.clone()]);
+        assert_eq!(bib.entries.len(), 2, "duplicate paper id must be deduplicated");
+        assert_eq!(bib.entries[0].citekey, "vaswani2017attention");
+        assert_eq!(bib.entries[1].citekey, "vaswani2017attention2");
+        assert_eq!(bib.resolve_key("Vaswani17"), Some("vaswani2017attention"));
+        assert_eq!(bib.resolve_key("vaswani17"), Some("vaswani2017attention"));
+        assert!(bib.entries[0].bibtex_entry.starts_with("@inproceedings{vaswani2017attention,"));
+        assert!(bib.entries[0].bibtex_entry.contains("booktitle = {NeurIPS}"));
+        assert!(bib.entries[1].bibtex_entry.starts_with("@article{vaswani2017attention2,"));
+        assert!(bib.entries[1].bibtex_entry.contains(r"Attention \& 100\% Scaling\_Laws \#2"));
     }
 }

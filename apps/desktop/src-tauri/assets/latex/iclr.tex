@@ -1,0 +1,61 @@
+% KnowStar Academic Export — ICLR Single-Column Conference Layout
+% Standalone compilable with standard TeX Live / Overleaf (no external .sty required).
+% To switch to the official camera-ready style, replace the geometry/header block below with:
+%   \usepackage{iclr2025_conference,times}
+\documentclass[10pt]{article}
+
+{{ENCODING_PREAMBLE}}
+\usepackage[letterpaper,textwidth=5.5in,textheight=9in,top=1in,centering]{geometry}
+\usepackage{fancyhdr}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[round]{natbib}
+\usepackage{listings}
+\usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},
+  columns=fullflexible
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\small\scshape Preprint. Under review as a conference paper at ICLR}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlength{\parskip}{5.5pt}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{{{TITLE}}}}
+\author{{{AUTHOR}}}
+\date{{{DATE}}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+{{ABSTRACT}}
+\end{abstract}
+
+{{BODY}}
+
+\section*{Ethics Statement}
+% TODO: Discuss potential ethical, societal, fairness, privacy, or security implications of this work.
+This manuscript was drafted and structured with KnowStar. Authors should verify all ethical, privacy, and licensing considerations prior to submission.
+
+\section*{Reproducibility Statement}
+% TODO: Document code availability, datasets, preprocessing steps, hyperparameters, and proof details.
+Details of experimental configurations, datasets, evaluation protocols, and referenced sources are documented in the main text and accompanying bibliography (\texttt{references.bib}).
+
+{{BIBLIOGRAPHY_BLOCK}}
+
+\end{document}

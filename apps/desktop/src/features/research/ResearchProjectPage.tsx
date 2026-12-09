@@ -46,6 +46,7 @@ import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 type ProjectTab = "papers" | "reading" | "synthesis" | "review" | "graph";
 
 const ROLES: readonly ProjectPaperRole[] = ["core", "baseline", "survey", "related"] as const;
+const MAX_COMPARE_MATRIX_PAPERS = 50;
 const RECOMMENDED_REVIEW_ADDONS = [
   "community.brainstorming",
   "community.scientific-critical-thinking",
@@ -205,7 +206,9 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
     if (!synthesisInitializedRef.current) {
       synthesisInitializedRef.current = true;
       setSynthesisPaperIds(
-        projectPapers.slice(0, Math.min(12, projectPapers.length)).map((p) => p.id),
+        projectPapers
+          .slice(0, Math.min(MAX_COMPARE_MATRIX_PAPERS, projectPapers.length))
+          .map((p) => p.id),
       );
       return;
     }
@@ -960,7 +963,9 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                     variant="ghost"
                     onClick={() =>
                       setSynthesisPaperIds(
-                        projectPapers.slice(0, 12).map((p) => p.id),
+                        projectPapers
+                          .slice(0, MAX_COMPARE_MATRIX_PAPERS)
+                          .map((p) => p.id),
                       )
                     }
                   >
@@ -1018,7 +1023,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                     disabled={
                       Boolean(startingSkill) ||
                       synthesisPaperIds.length < 2 ||
-                      synthesisPaperIds.length > 12
+                      synthesisPaperIds.length > MAX_COMPARE_MATRIX_PAPERS
                     }
                     onClick={() =>
                       void runResearchSkill({
@@ -1122,6 +1127,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                 artifact={activeArtifactDetail.summary}
                 contentMd={activeArtifactDetail.contentMd}
                 citations={activeArtifactDetail.citations}
+                projectId={project.id}
               />
             ) : (
               <Card data-testid="synthesis-review-viewer">
@@ -1404,7 +1410,9 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         isOpen={Boolean(exportModalArtifact)}
         onClose={() => setExportModalArtifact(null)}
         artifacts={exportModalArtifact ? [exportModalArtifact] : []}
-        availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html"]}
+        projectId={project.id}
+        defaultVenue="neurips"
+        availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html", "latex_zip"]}
       />
     </div>
   );

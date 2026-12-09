@@ -291,4 +291,155 @@ describe("ExportModal", () => {
     );
     expect(exportSpy).not.toHaveBeenCalled();
   });
+
+  it("exposes LaTeX + BibTeX (.zip) format with CS venue selector and passes venue & projectId", async () => {
+    vi.mocked(save).mockResolvedValue("C:\\exports\\paper_bundle.zip");
+    const calls: ExportArtifactRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") {
+        // Pure Rust LaTeX ZIP must stay enabled even when Pandoc & Typst are missing
+        return {
+          pandocAvailable: false,
+          pandocPath: null,
+          pandocVersion: null,
+          typstAvailable: false,
+          typstPath: null,
+          typstVersion: null,
+          fontsAvailable: false,
+          cjkFonts: [],
+        } satisfies ExportToolsStatus;
+      }
+      if (cmd === "export_artifact") {
+        const { req } = args as { req: ExportArtifactRequest };
+        calls.push(req);
+        return {
+          outputPath: req.outputPath,
+          format: req.format,
+          bytesWritten: 8192,
+          artifactCount: req.artifactIds.length,
+          missingCitations: 0,
+          warnings: [],
+        };
+      }
+      return undefined;
+    });
+
+    const researchArtifact: ArtifactSummary = {
+      ...SAMPLE_ARTIFACT,
+      id: "art_research_1",
+      stage: "research",
+      skillId: "ks.research.literature-review",
+      title: "Transformer Literature Review",
+    };
+
+    renderWithProviders(
+      <ExportModal
+        isOpen
+        onClose={vi.fn()}
+        artifacts={[researchArtifact]}
+        projectId="proj_cs_42"
+      />,
+    );
+
+    await screen.findByTestId("export-tools-status");
+    expect(screen.queryByTestId("export-venue-selector")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("export-format-latex_zip"));
+    expect(screen.getByTestId("export-venue-selector")).toBeInTheDocument();
+    expect(screen.getByTestId("export-venue-neurips")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("export-submit-btn")).not.toBeDisabled();
+
+    // Switch venue to IEEE and export
+    fireEvent.click(screen.getByTestId("export-venue-ieee"));
+    expect(screen.getByTestId("export-venue-ieee")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("export-submit-btn"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("export-success")).toBeInTheDocument(),
+    );
+
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({
+        filters: [{ name: "LaTeX + BibTeX 压缩包", extensions: ["zip"] }],
+        defaultPath: expect.stringMatching(/\.zip$/),
+      }),
+    );
+    expect(calls).toEqual([
+      {
+        format: "latex_zip",
+        artifactIds: ["art_research_1"],
+        outputPath: "C:\\exports\\paper_bundle.zip",
+        includeCitations: true,
+        venue: "ieee",
+        projectId: "proj_cs_42",
+      },
+    ]);
+  });
+
+  it("renders localized en-US LaTeX & CS venue options and propagates venue for research PDF export", async () => {
+    await i18n.changeLanguage("en-US");
+    vi.mocked(save).mockResolvedValue("C:\\exports\\review.pdf");
+    const calls: ExportArtifactRequest[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") return ALL_TOOLS_READY;
+      if (cmd === "export_artifact") {
+        const { req } = args as { req: ExportArtifactRequest };
+        calls.push(req);
+        return {
+          outputPath: req.outputPath,
+          format: req.format,
+          bytesWritten: 16384,
+          artifactCount: 1,
+          missingCitations: 0,
+          warnings: [],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ExportModal
+        isOpen
+        onClose={vi.fn()}
+        artifacts={[{ ...SAMPLE_ARTIFACT, stage: "research" }]}
+        projectId="proj_acl"
+      />,
+    );
+
+    await screen.findByText("Pandoc ready");
+    expect(screen.getByTestId("export-format-latex_zip")).toHaveTextContent(
+      "LaTeX + BibTeX (.zip)",
+    );
+
+    fireEvent.click(screen.getByTestId("export-format-pdf"));
+    expect(screen.getByTestId("export-venue-selector")).toBeInTheDocument();
+    expect(screen.getByTestId("export-venue-acl")).toHaveTextContent("ACL / EMNLP");
+    expect(screen.getByTestId("export-venue-iclr")).toHaveTextContent("ICLR");
+    expect(screen.getByTestId("export-venue-generic")).toHaveTextContent("Generic");
+
+    fireEvent.click(screen.getByTestId("export-venue-acl"));
+    fireEvent.click(screen.getByTestId("export-submit-btn"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("export-success")).toBeInTheDocument(),
+    );
+    expect(calls).toEqual([
+      {
+        format: "pdf",
+        artifactIds: ["art_1"],
+        outputPath: "C:\\exports\\review.pdf",
+        includeCitations: true,
+        venue: "acl",
+        projectId: "proj_acl",
+      },
+    ]);
+  });
 });

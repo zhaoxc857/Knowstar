@@ -1,0 +1,45 @@
+% KnowStar Academic Export — IEEEtran Two-Column Conference Layout
+% Compilable with standard TeX Live / Overleaf using IEEEtran.cls and IEEEtran.bst.
+\documentclass[conference]{IEEEtran}
+
+{{ENCODING_PREAMBLE}}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},
+  columns=fullflexible
+}
+
+\title{{{TITLE}}}
+\author{\IEEEauthorblockN{{{AUTHOR}}}
+\IEEEauthorblockA{\textit{Affiliation / Department}\\
+City, Country\\
+email@example.com}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+{{ABSTRACT}}
+\end{abstract}
+
+\begin{IEEEkeywords}
+{{KEYWORDS}}
+\end{IEEEkeywords}
+
+{{BODY}}
+
+{{BIBLIOGRAPHY_BLOCK}}
+
+\end{document}

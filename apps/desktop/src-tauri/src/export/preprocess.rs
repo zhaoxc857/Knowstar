@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
+use crate::research::bibtex::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub struct PreprocessedDoc {
     pub missing_citations: usize,
     pub warnings: Vec<String>,
     pub assets: Vec<CollectedAsset>,
+    pub used_academic_citekeys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,7 @@ struct UsedCitation {
 
 struct Scanner<'a> {
     citations: &'a HashMap<String, ResolvedChunk>,
+    academic_bib: Option<&'a AcademicBibliography>,
     include_citations: bool,
     is_zh: bool,
     target: PreprocessTarget,
@@ -101,6 +104,8 @@ struct Scanner<'a> {
     allowed_asset_root: Option<PathBuf>,
     used_citation_map: HashMap<String, usize>,
     used_citations: Vec<UsedCitation>,
+    used_academic_set: BTreeSet<String>,
+    used_academic_order: Vec<String>,
     missing_citations: usize,
     warnings: BTreeSet<String>,
     assets_by_canonical: HashMap<PathBuf, String>,
@@ -652,6 +657,7 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
 impl<'a> Scanner<'a> {
     fn new(
         citations: &'a HashMap<String, ResolvedChunk>,
+        academic_bib: Option<&'a AcademicBibliography>,
         include_citations: bool,
         out_lang: &str,
         target: PreprocessTarget,
@@ -661,6 +667,7 @@ impl<'a> Scanner<'a> {
         let canonical_root = allowed_asset_root.and_then(|p| std::fs::canonicalize(p).ok());
         Self {
             citations,
+            academic_bib: academic_bib.filter(|b| !b.is_empty()),
             include_citations,
             is_zh: out_lang.to_ascii_lowercase().starts_with("zh"),
             target,
@@ -668,12 +675,26 @@ impl<'a> Scanner<'a> {
             allowed_asset_root: canonical_root,
             used_citation_map: HashMap::new(),
             used_citations: Vec::new(),
+            used_academic_set: BTreeSet::new(),
+            used_academic_order: Vec::new(),
             missing_citations: 0,
             warnings: BTreeSet::new(),
             assets_by_canonical: HashMap::new(),
             assets: Vec::new(),
             ref_defs: HashMap::new(),
         }
+    }
+
+    fn record_academic_key(&mut self, key: &str) {
+        if self.used_academic_set.insert(key.to_string()) {
+            self.used_academic_order.push(key.to_string());
+        }
+    }
+
+    fn academic_citations_active(&self) -> bool {
+        self.target == PreprocessTarget::PandocTypst
+            && self.include_citations
+            && self.academic_bib.is_some()
     }
 
     fn add_warning(&mut self, code: &str) {
@@ -1210,6 +1231,50 @@ impl<'a> Scanner<'a> {
                 }
             }
 
+            // 6. Academic @citekey normalization & escaping of unknown @identifiers for Pandoc +citations
+            if bytes[idx] == b'@' && self.academic_citations_active() {
+                let prev_char = out.chars().last();
+                let can_start_citation = match prev_char {
+                    None => true,
+                    Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '/') => {
+                        false
+                    }
+                    Some('-') => {
+                        // Allow Pandoc author-suppressed citations like `[-@key]` or ` -@key`
+                        let mut rev = out.chars().rev();
+                        let _ = rev.next(); // '-'
+                        matches!(rev.next(), None | Some(' ' | '\t' | '[' | ';'))
+                    }
+                    _ => true,
+                };
+                if can_start_citation
+                    && let Some(ident_len) = scan_pandoc_citekey(&line[idx + 1..])
+                {
+                    let ident = &line[idx + 1..idx + 1 + ident_len];
+                    if let Some(canonical) = self
+                        .academic_bib
+                        .and_then(|b| b.resolve_key(ident))
+                        .map(ToOwned::to_owned)
+                    {
+                        self.record_academic_key(&canonical);
+                        out.push('@');
+                        out.push_str(&canonical);
+                        if line[idx + 1 + ident_len..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| !c.is_ascii() && c.is_alphabetic())
+                        {
+                            out.push(' ');
+                        }
+                    } else {
+                        out.push_str("\\@");
+                        out.push_str(ident);
+                    }
+                    idx += 1 + ident_len;
+                    continue;
+                }
+            }
+
             let ch = line[idx..].chars().next().unwrap();
             out.push(ch);
             idx += ch.len_utf8();
@@ -1224,6 +1289,27 @@ impl<'a> Scanner<'a> {
         }
 
         if let Some(chunk) = self.citations.get(chunk_id) {
+            if self.academic_citations_active()
+                && let Some(citekey) = self
+                    .academic_bib
+                    .and_then(|b| b.material_to_citekey.get(&chunk.material_id))
+                    .cloned()
+            {
+                self.record_academic_key(&citekey);
+                let locator = if !raw_label.is_empty() {
+                    sanitize_pandoc_locator(raw_label)
+                } else if chunk.page_start > 0 {
+                    format!("p. {}", chunk.page_start)
+                } else {
+                    String::new()
+                };
+                return if locator.is_empty() {
+                    format!("[@{citekey}]")
+                } else {
+                    format!("[@{citekey}, {locator}]")
+                };
+            }
+
             let ref_idx = if let Some(&existing) = self.used_citation_map.get(chunk_id) {
                 existing
             } else {
@@ -1243,6 +1329,26 @@ impl<'a> Scanner<'a> {
             };
             format!("[{display}][{ref_idx}]")
         } else {
+            if self.academic_citations_active()
+                && let Some(citekey) = self
+                    .academic_bib
+                    .and_then(|b| {
+                        b.paper_to_citekey
+                            .get(chunk_id)
+                            .map(String::as_str)
+                            .or_else(|| b.resolve_key(chunk_id))
+                    })
+                    .map(ToOwned::to_owned)
+            {
+                self.record_academic_key(&citekey);
+                let locator = sanitize_pandoc_locator(raw_label);
+                return if locator.is_empty() {
+                    format!("[@{citekey}]")
+                } else {
+                    format!("[@{citekey}, {locator}]")
+                };
+            }
+
             self.missing_citations += 1;
             self.add_warning("missing_citations_omitted");
             if !raw_label.is_empty() {
@@ -1452,8 +1558,29 @@ pub fn preprocess_knowstar_doc(
     target: PreprocessTarget,
     allowed_asset_root: Option<&Path>,
 ) -> PreprocessedDoc {
+    preprocess_knowstar_doc_with_bib(
+        markdown,
+        citations,
+        None,
+        include_citations,
+        out_lang,
+        target,
+        allowed_asset_root,
+    )
+}
+
+pub fn preprocess_knowstar_doc_with_bib(
+    markdown: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    academic_bib: Option<&AcademicBibliography>,
+    include_citations: bool,
+    out_lang: &str,
+    target: PreprocessTarget,
+    allowed_asset_root: Option<&Path>,
+) -> PreprocessedDoc {
     let mut scanner = Scanner::new(
         citations,
+        academic_bib,
         include_citations,
         out_lang,
         target,
@@ -1465,7 +1592,50 @@ pub fn preprocess_knowstar_doc(
         missing_citations: scanner.missing_citations,
         warnings: scanner.warnings.into_iter().collect(),
         assets: scanner.assets,
+        used_academic_citekeys: scanner.used_academic_order,
     }
+}
+
+fn scan_pandoc_citekey(rest: &str) -> Option<usize> {
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphanumeric() && first != '_' {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (idx, ch) in chars {
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '_' | ':' | '#' | '$' | '%' | '&' | '-' | '+' | '?' | '<' | '>' | '~' | '/' | '.'
+            )
+        {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut trimmed = &rest[..end];
+    while let Some(last) = trimmed.chars().last() {
+        if matches!(last, '.' | ',' | ';' | ':' | '?' | '!' | '-' | '+') {
+            trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.len())
+    }
+}
+
+fn sanitize_pandoc_locator(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '[' | ']' | ';' | '\r' | '\n'))
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn parse_fence_open(trimmed_start: &str) -> Option<(char, usize, &str)> {

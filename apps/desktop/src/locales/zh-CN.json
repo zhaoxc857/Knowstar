@@ -817,21 +817,40 @@
       "markdown_zip": "Markdown 资源包 (.zip)",
       "docx": "Word 文档 (.docx)",
       "pdf": "PDF 文档 (.pdf)",
-      "html": "独立 HTML (.html)"
+      "html": "独立 HTML (.html)",
+      "latex_zip": "LaTeX + BibTeX 源码包 (.zip)"
     },
     "formatDesc": {
       "markdown": "纯文本 Markdown，引用转为可读页码与文末参考表",
       "markdown_zip": "包含 Markdown 与关联图片的压缩包",
       "docx": "通过 Pandoc 生成原生 Word 数学公式与样式提示框",
       "pdf": "通过 Pandoc + Typst 排版引擎生成高质量中文/公式 PDF",
-      "html": "零外部依赖的单文件离线 HTML，支持直接用浏览器打开"
+      "html": "零外部依赖的单文件离线 HTML，支持直接用浏览器打开",
+      "latex_zip": "计算机顶会 LaTeX 模板（NeurIPS / ICLR / ACL / IEEE）与去重 references.bib 压缩包"
     },
     "filters": {
       "markdown": "Markdown 文件",
       "markdownZip": "Markdown 压缩包",
       "docx": "Word 文档",
       "pdf": "PDF 文档",
-      "html": "HTML 网页文件"
+      "html": "HTML 网页文件",
+      "latexZip": "LaTeX + BibTeX 压缩包"
+    },
+    "venueLabel": "顶会 / 学术模板",
+    "venueDesc": "选择目标 CS 顶会或通用学术版式（自动适配 LaTeX 模板、引用宏与参考文献样式）",
+    "venues": {
+      "neurips": "NeurIPS",
+      "iclr": "ICLR",
+      "acl": "ACL / EMNLP",
+      "ieee": "IEEE (IEEEtran)",
+      "generic": "通用模板"
+    },
+    "venueHints": {
+      "neurips": "单栏预印本版式 · natbib 著者-年份引用 · 内置 NeurIPS Paper Checklist 模板",
+      "iclr": "单栏会议版式 · natbib 引用 · 内置 Ethics 与 Reproducibility 声明节",
+      "acl": "双栏会议版式 · natbib 引用 · 内置 ACL/EMNLP 必填 Limitations 节",
+      "ieee": "IEEEtran 双栏版式 · 数字编号 \\cite{} · 内置 IEEEkeywords",
+      "generic": "通用单栏 article 版式 · natbib 引用 · 独立可编译，零外部宏包依赖"
     },
     "includeCitations": "包含引用来源与文末参考表",
     "includeCitationsDesc": "将 [[cite:...]] 转换为可读页码标注并在文末生成出处对照表；取消勾选则输出纯正文。",
@@ -1471,13 +1490,13 @@
         "selectPapersTitle": "选择参与对比 / 综述的论文（当前已选 {{count}} 篇）",
         "selectAll": "全选",
         "clearSelection": "清空",
-        "compareHint": "横向对比矩阵需选择 2–12 篇论文。",
+        "compareHint": "横向对比矩阵需选择 2–50 篇论文。",
         "runCompare": "生成横向对比矩阵",
         "citationStyleLabel": "综述参考文献格式",
         "runReview": "生成主题式文献综述",
         "compareTableTitle": "可交互对比矩阵",
         "exportCsv": "导出 CSV",
-        "exportDoc": "导出 MD / DOCX / PDF",
+        "exportDoc": "导出 MD / DOCX / PDF / LaTeX",
         "csvExported": "对比矩阵 CSV 已导出：{{path}}",
         "switchBibPreview": "动态切换并导出选中论文参考文献"
       },

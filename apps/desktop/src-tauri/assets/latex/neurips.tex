@@ -1,0 +1,72 @@
+% KnowStar Academic Export — NeurIPS Preprint / Review Layout
+% Standalone compilable with standard TeX Live / Overleaf (no external .sty required).
+% To switch to the official camera-ready style, replace the geometry/title block below with:
+%   \usepackage[preprint]{neurips_2025}
+\documentclass[10pt]{article}
+
+{{ENCODING_PREAMBLE}}
+\usepackage[letterpaper,textwidth=5.5in,textheight=9in,top=1in,centering]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[round]{natbib}
+\usepackage{listings}
+\usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!20},
+  backgroundcolor=\color{black!3},
+  columns=fullflexible
+}
+
+\setlength{\parskip}{5.5pt}
+\setlength{\parindent}{0pt}
+
+\title{\vspace{-1.2em}\rule{\linewidth}{2pt}\\[0.5em]\textbf{{{TITLE}}}\\[0.4em]\rule{\linewidth}{0.8pt}}
+\author{{{AUTHOR}}}
+\date{{{DATE}}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+{{ABSTRACT}}
+\end{abstract}
+
+{{BODY}}
+
+{{BIBLIOGRAPHY_BLOCK}}
+
+\clearpage
+\section*{NeurIPS Paper Checklist}
+
+\begin{enumerate}
+  \item \textbf{Claims}: Do the main claims made in the abstract and introduction accurately reflect the paper's contributions and scope? \\
+  \textit{Answer:} \texttt{[TODO]} --- Verify that all claims are grounded in the reported experiments or theoretical proofs.
+
+  \item \textbf{Limitations}: Does the paper discuss the limitations of the work performed by the authors? \\
+  \textit{Answer:} \texttt{[TODO]} --- Summarize key assumptions, failure modes, and compute or scope constraints.
+
+  \item \textbf{Theory Assumptions and Proofs}: For each theoretical result, does the paper provide the full set of assumptions and a complete proof? \\
+  \textit{Answer:} \texttt{[TODO]} --- Indicate whether proofs appear in the main text or appendix (or \texttt{[NA]}).
+
+  \item \textbf{Experimental Result Reproducibility}: Does the paper fully disclose all information needed to reproduce the main experimental results? \\
+  \textit{Answer:} \texttt{[TODO]} --- Specify hyperparameters, random seeds, hardware, and evaluation scripts.
+
+  \item \textbf{Open Access to Data and Code}: Does the paper provide open access to the data and code, with sufficient instructions to faithfully reproduce the main experimental results? \\
+  \textit{Answer:} \texttt{[TODO]} --- Provide repository link or anonymized supplementary materials.
+
+  \item \textbf{Experimental Setting / Details}: Does the paper specify all training and test details (data splits, hyperparameters, optimizer, compute)? \\
+  \textit{Answer:} \texttt{[TODO]} --- Confirm details in the Experimental Setup section.
+
+  \item \textbf{Broader Impacts}: Does the paper discuss both potential positive and negative societal impacts of the work? \\
+  \textit{Answer:} \texttt{[TODO]} --- Address dual-use, fairness, safety, or privacy considerations as applicable.
+\end{enumerate}
+
+\end{document}

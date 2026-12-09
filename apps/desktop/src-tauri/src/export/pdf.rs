@@ -6,23 +6,96 @@ use tempfile::tempdir;
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
+use crate::research::bibtex::AcademicBibliography;
 use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 
 use super::discovery::{apply_no_window, bundled_font_dirs, resolve_pandoc, resolve_typst};
-use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc};
-use super::{ExportFormat, ExportResult};
+use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc_with_bib};
+use super::{AcademicVenue, ExportFormat, ExportResult};
 
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
 const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
-const PANDOC_FROM_FORMAT: &str =
+const PANDOC_FROM_FORMAT_NO_CITATIONS: &str =
     "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+const PANDOC_FROM_FORMAT_WITH_CITATIONS: &str =
+    "markdown+citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
 fn escape_typst_string(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\r', "")
         .replace('\n', " ")
+}
+
+/// Rewrite bare Typst `@citekey` (without `[supplement]`) to `#cite(<citekey>)`
+/// outside raw spans/blocks so adjacent CJK text cannot merge into the Typst label.
+fn protect_typst_bare_citations(body: &str, citekeys: &[String]) -> String {
+    if citekeys.is_empty() || !body.contains('@') {
+        return body.to_string();
+    }
+    let mut sorted_keys: Vec<&str> = citekeys.iter().map(String::as_str).collect();
+    sorted_keys.sort_by_key(|b| std::cmp::Reverse(b.len()));
+
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len() + 64);
+    let mut i = 0usize;
+    let mut in_raw_ticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            match in_raw_ticks {
+                Some(open) if ticks == open => in_raw_ticks = None,
+                None => in_raw_ticks = Some(ticks),
+                _ => {}
+            }
+            out.push_str(&body[i..i + ticks]);
+            i += ticks;
+            continue;
+        }
+
+        if in_raw_ticks.is_none() && bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_len = body[i + 1..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            out.push_str(&body[i..i + 1 + next_len]);
+            i += 1 + next_len;
+            continue;
+        }
+
+        if in_raw_ticks.is_none() && bytes[i] == b'@' {
+            let rest = &body[i + 1..];
+            let matched = sorted_keys.iter().copied().find(|key| {
+                if let Some(after) = rest.strip_prefix(key) {
+                    let next_char = after.chars().next();
+                    // Keep `@key[supplement]` as-is because `[` terminates the Typst label cleanly.
+                    // Ensure we didn't match a prefix of a longer ASCII identifier.
+                    !matches!(next_char, Some('['))
+                        && next_char
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                } else {
+                    false
+                }
+            });
+            if let Some(key) = matched {
+                out.push_str(&format!("#cite(<{key}>)"));
+                i += 1 + key.len();
+                continue;
+            }
+        }
+
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -38,17 +111,54 @@ pub async fn export_pdf(
     resource_dir: Option<&Path>,
     allowed_asset_root: Option<&Path>,
 ) -> AppResult<ExportResult> {
+    export_pdf_with_bibliography(
+        doc_title,
+        content_md,
+        citations,
+        None,
+        None,
+        include_citations,
+        out_lang,
+        output_path,
+        artifact_count,
+        settings,
+        resource_dir,
+        allowed_asset_root,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_pdf_with_bibliography(
+    doc_title: &str,
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    bibliography: Option<&AcademicBibliography>,
+    venue: Option<AcademicVenue>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    allowed_asset_root: Option<&Path>,
+) -> AppResult<ExportResult> {
     let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
     let typst_bin = resolve_typst(settings, resource_dir)?;
 
-    let preprocessed = preprocess_knowstar_doc(
+    let preprocessed = preprocess_knowstar_doc_with_bib(
         content_md,
         citations,
+        bibliography,
         include_citations,
         out_lang,
         PreprocessTarget::PandocTypst,
         allowed_asset_root,
     );
+
+    let use_academic_bib = include_citations
+        && bibliography.is_some_and(|b| !b.is_empty())
+        && !preprocessed.used_academic_citekeys.is_empty();
 
     let temp = tempdir()
         .map_err(|e| AppError::export_failed(format!("Failed to create temp directory: {e}")))?;
@@ -58,6 +168,7 @@ pub async fn export_pdf(
     let body_typ = temp.path().join("body.typ");
     let main_typ = temp.path().join("main.typ");
     let temp_pdf = temp.path().join("output.pdf");
+    let references_bib = temp.path().join("references.bib");
 
     // Copy any bounded local assets into temp/assets so Pandoc and typst --root temp_dir can resolve them safely.
     for asset in &preprocessed.assets {
@@ -91,19 +202,37 @@ pub async fn export_pdf(
     std::fs::write(&template_typ, KNOWSTAR_TYP.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write knowstar.typ: {e}")))?;
 
+    if use_academic_bib
+        && let Some(bib) = bibliography
+    {
+        std::fs::write(&references_bib, bib.bibtex_content.as_bytes()).map_err(|e| {
+            AppError::export_failed(format!("Failed to write staging references.bib: {e}"))
+        })?;
+    }
+
     // Step 1: Pandoc Markdown -> Typst fragment
+    let from_format = if use_academic_bib {
+        PANDOC_FROM_FORMAT_WITH_CITATIONS
+    } else {
+        PANDOC_FROM_FORMAT_NO_CITATIONS
+    };
+
     let mut pandoc_cmd = Command::new(&pandoc_bin);
     pandoc_cmd
         .current_dir(temp.path())
         .arg(&input_md)
-        .arg(format!("--from={PANDOC_FROM_FORMAT}"))
+        .arg(format!("--from={from_format}"))
         .arg("--to=typst")
         .arg("--lua-filter")
         .arg(&lua_filter)
         .arg("--resource-path")
-        .arg(temp.path())
-        .arg("--output")
-        .arg(&body_typ);
+        .arg(temp.path());
+
+    if use_academic_bib {
+        pandoc_cmd.arg("--bibliography").arg(&references_bib);
+    }
+
+    pandoc_cmd.arg("--output").arg(&body_typ);
 
     apply_no_window(&mut pandoc_cmd);
     pandoc_cmd.kill_on_drop(true);
@@ -138,14 +267,28 @@ pub async fn export_pdf(
         }
     }
 
-    let body_content = std::fs::read_to_string(&body_typ)
+    let raw_body_content = std::fs::read_to_string(&body_typ)
         .map_err(|e| AppError::export_failed(format!("Failed to read generated Typst body: {e}")))?;
 
+    let body_content = if use_academic_bib {
+        protect_typst_bare_citations(&raw_body_content, &preprocessed.used_academic_citekeys)
+    } else {
+        raw_body_content
+    };
+
+    let bib_footer = if use_academic_bib {
+        let style = venue.unwrap_or_default().typst_bib_style(out_lang);
+        format!("\n#bibliography(\"references.bib\", style: \"{style}\")\n")
+    } else {
+        String::new()
+    };
+
     let main_content = format!(
-        "#import \"knowstar.typ\": knowstar_doc, ks_callout\n\n#show: knowstar_doc.with(\n  title: \"{}\",\n  lang: \"{}\",\n)\n\n{}\n",
+        "#import \"knowstar.typ\": knowstar_doc, ks_callout\n\n#show: knowstar_doc.with(\n  title: \"{}\",\n  lang: \"{}\",\n)\n\n{}\n{}",
         escape_typst_string(doc_title),
         escape_typst_string(out_lang),
-        body_content
+        body_content,
+        bib_footer,
     );
     std::fs::write(&main_typ, main_content.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write main.typ: {e}")))?;
@@ -923,5 +1066,101 @@ mod tests {
         let bad_bytes = std::fs::read(&bad_pdf).unwrap();
         assert!(bad_bytes.starts_with(b"%PDF-"));
         assert!(String::from_utf8_lossy(&bad_bytes[bad_bytes.len().saturating_sub(64)..]).contains("%%EOF"));
+    }
+
+    #[test]
+    fn protect_typst_bare_citations_rewrites_bare_keys_without_touching_raw_or_supplements() {
+        let keys = vec![
+            "vaswani2017attention".to_string(),
+            "vaswani2017attention2".to_string(),
+        ];
+        let typ = "如@vaswani2017attention所述，另见@vaswani2017attention[p.~3]、@vaswani2017attention2及`@vaswani2017attention`和\\@vaswani2017attention。";
+        let out = protect_typst_bare_citations(typ, &keys);
+        assert_eq!(
+            out,
+            "如#cite(<vaswani2017attention>)所述，另见@vaswani2017attention[p.~3]、#cite(<vaswani2017attention2>)及`@vaswani2017attention`和\\@vaswani2017attention。"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_pdf_renders_academic_bib_citations_and_preserves_non_citation_at_tokens() {
+        use crate::research::bibtex::build_academic_bibliography;
+        use crate::research::types::PaperCreateInput;
+
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let conn = crate::db::open_memory().unwrap();
+        let mut p1 = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Attention Is All You Need".to_string(),
+                authors: Some(vec![
+                    "Ashish Vaswani".to_string(),
+                    "Noam Shazeer".to_string(),
+                ]),
+                year: Some(2017),
+                venue: Some("NeurIPS".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p1.material_id = Some("mat_tr_1".to_string());
+        let bib = build_academic_bibliography(&[p1]);
+
+        let mut citations = HashMap::new();
+        citations.insert(
+            "ck_tr_1".to_string(),
+            ResolvedChunk {
+                chunk_id: "ck_tr_1".to_string(),
+                material_id: "mat_tr_1".to_string(),
+                material_title: "Attention Is All You Need".to_string(),
+                section_id: "sec_1".to_string(),
+                section_title: "Architecture".to_string(),
+                page_start: 3,
+                page_end: 3,
+                bbox_json: None,
+                snippet: "Scaled dot-product attention.".to_string(),
+            },
+        );
+
+        let md = concat!(
+            "# Transformer 综述\n\n",
+            "核心架构提出自注意力机制 [[cite:ck_tr_1|p.3]]，且如[@vaswani2017attention]所述与@vaswani2017attention提出了多头机制。\n\n",
+            "同时保留非引用标识符 @dataclass、[@todo] 以及邮箱 support@example.com。\n",
+        );
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("academic_citations.pdf");
+        let res = export_pdf_with_bibliography(
+            "Transformer 综述",
+            md,
+            &citations,
+            Some(&bib),
+            Some(AcademicVenue::Neurips),
+            true,
+            "zh-CN",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf_with_bibliography must compile academic citations + CJK + unrelated @tokens cleanly");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert_eq!(res.missing_citations, 0);
+        assert!(res.bytes_written > 2000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(
+            String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]).contains("%%EOF")
+        );
     }
 }
