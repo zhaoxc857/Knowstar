@@ -958,8 +958,19 @@ impl SidecarClient for SidecarManager {
 mod tests {
     use super::*;
 
+    fn python_executable() -> &'static str {
+        #[cfg(windows)]
+        {
+            "python"
+        }
+        #[cfg(not(windows))]
+        {
+            "python3"
+        }
+    }
+
     fn python_script_command(script: &str) -> Command {
-        let mut cmd = Command::new("python");
+        let mut cmd = Command::new(python_executable());
         cmd.arg("-u").arg("-c").arg(script);
         cmd
     }

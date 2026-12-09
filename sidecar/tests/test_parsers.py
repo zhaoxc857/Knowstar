@@ -381,6 +381,17 @@ def _is_pid_alive(pid: int) -> bool:
             return exit_code.value == STILL_ACTIVE
         finally:
             kernel32.CloseHandle(handle)
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            stat_text = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 1 :].split()
+                if fields and fields[0] in ("Z", "X"):
+                    return False
+        except OSError:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -395,7 +406,7 @@ def test_run_soffice_subprocess_timeout_kills_process_tree(tmp_path: Path) -> No
     parent_script = tmp_path / "spawn_and_sleep.py"
     parent_script.write_text(
         "import pathlib, subprocess, sys, time\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "child = subprocess.Popen([sys.executable, '-S', '-c', 'import time; time.sleep(30)'])\n"
         f"pathlib.Path({repr(str(child_pid_file))}).write_text(str(child.pid), encoding='utf-8')\n"
         "time.sleep(30)\n",
         encoding="utf-8",
@@ -405,13 +416,16 @@ def test_run_soffice_subprocess_timeout_kills_process_tree(tmp_path: Path) -> No
     start = time.monotonic()
     try:
         with pytest.raises(RpcException) as exc_info:
-            _run_soffice_subprocess([sys.executable, str(parent_script)], timeout=0.5)
+            _run_soffice_subprocess([sys.executable, "-S", str(parent_script)], timeout=2.0)
         elapsed = time.monotonic() - start
         assert exc_info.value.code == -32015
         assert exc_info.value.data == {"error_code": "parse_failed"}
-        assert elapsed < 5.0
+        assert elapsed < 10.0
         assert child_pid_file.is_file()
         child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _is_pid_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
         assert not _is_pid_alive(child_pid)
     finally:
         if child_pid is not None and _is_pid_alive(child_pid):

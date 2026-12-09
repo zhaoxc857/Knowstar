@@ -39,7 +39,8 @@ def get_models_search_paths() -> list[Path]:
             candidates.append(app_support / "dev.knowstar.app" / "models")
             candidates.append(app_support / "KnowStar" / "models")
         else:
-            xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+            xdg_raw = os.environ.get("XDG_DATA_HOME", "").strip()
+            xdg_data = Path(xdg_raw) if xdg_raw else (Path.home() / ".local" / "share")
             candidates.append(xdg_data / "dev.knowstar.app" / "models")
             candidates.append(xdg_data / "KnowStar" / "models")
 

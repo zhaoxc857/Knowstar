@@ -271,7 +271,7 @@ def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
         monkeypatch.setenv("APPDATA", str(tmp_path / "AppData"))
 
     paths = get_models_search_paths()
-    assert paths[0] == (tmp_path / "dist" / "models")
+    assert paths[0] == (tmp_path / "dist" / "models").resolve()
     if sys.platform == "win32":
         assert (tmp_path / "LocalAppData" / "KnowStar" / "models") in paths
         assert (tmp_path / "AppData" / "dev.knowstar.app" / "models") in paths

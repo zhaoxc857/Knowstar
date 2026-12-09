@@ -8,16 +8,15 @@ on:
 permissions:
   contents: write
 
-env:
-  # Primary updater manifest endpoint (OSS / COS / R2 CDN): set vars.UPDATER_PRIMARY_URL in repository variables.
-  # Example: https://cdn.example.com/knowstar/releases/latest.json
-  UPDATER_PRIMARY_URL: ${{ vars.UPDATER_PRIMARY_URL || '' }}
-  # Fallback updater manifest endpoint via GitHub Releases.
-  UPDATER_FALLBACK_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
-
 jobs:
   release:
     name: Build (${{ matrix.platform }})
+    env:
+      # Primary updater manifest endpoint (OSS / COS / R2 CDN): set vars.UPDATER_PRIMARY_URL in repository variables.
+      # Example: https://cdn.example.com/knowstar/releases/latest.json
+      UPDATER_PRIMARY_URL: ${{ vars.UPDATER_PRIMARY_URL || '' }}
+      # Fallback updater manifest endpoint via GitHub Releases.
+      UPDATER_FALLBACK_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
     strategy:
       fail-fast: false
       matrix:
@@ -41,13 +40,17 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Import macOS signing certificate (conditional)
-        if: startsWith(matrix.platform, 'macos-') && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != ''
+        if: startsWith(matrix.platform, 'macos-')
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD || 'knowstar-ci-keychain' }}
         run: |
+          if [ -z "${APPLE_CERTIFICATE:-}" ] || [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            echo "APPLE_CERTIFICATE or APPLE_CERTIFICATE_PASSWORD not set; skipping macOS certificate import"
+            exit 0
+          fi
           CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
@@ -71,12 +74,16 @@ jobs:
 
       - name: Configure Windows Authenticode signing (conditional)
         id: windows_sign_config
-        if: matrix.platform == 'windows-latest' && secrets.WINDOWS_CODESIGN_PFX != ''
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
         run: |
+          if (-not $env:WINDOWS_CODESIGN_PFX) {
+            Write-Host "WINDOWS_CODESIGN_PFX not set; skipping Windows Authenticode signing"
+            exit 0
+          }
           $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX))
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
@@ -159,18 +166,23 @@ jobs:
           prerelease: false
 
       - name: Cleanup temporary Windows signing files
-        if: always() && matrix.platform == 'windows-latest' && secrets.WINDOWS_CODESIGN_PFX != ''
+        if: always() && matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
           Remove-Item (Join-Path $env:RUNNER_TEMP "codesign.pfx") -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json") -Force -ErrorAction SilentlyContinue
 
       - name: Windows SignPath notice (conditional)
-        if: matrix.platform == 'windows-latest' && secrets.WINDOWS_CODESIGN_PFX == '' && secrets.SIGNPATH_API_TOKEN != ''
+        if: matrix.platform == 'windows-latest'
         shell: pwsh
         env:
+          WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'knowstar' }}
         run: |
+          if ($env:WINDOWS_CODESIGN_PFX -or -not $env:SIGNPATH_API_TOKEN) {
+            exit 0
+          }
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
           Write-Host "SignPath token configured for project '$($env:SIGNPATH_PROJECT_SLUG)'; submit $nsisDir artifacts via SignPath CLI/API."
 
