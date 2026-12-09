@@ -23,6 +23,7 @@ pub enum StepKind {
     Llm,
     Map,
     Reduce,
+    Parallel,
     Validate,
     Render,
     Vision,
@@ -35,6 +36,7 @@ impl StepKind {
             Self::Llm => "llm",
             Self::Map => "map",
             Self::Reduce => "reduce",
+            Self::Parallel => "parallel",
             Self::Validate => "validate",
             Self::Render => "render",
             Self::Vision => "vision",
@@ -352,7 +354,7 @@ fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> App
             )));
         }
         if let Some(ref role) = step.role
-            && !matches!(role.as_str(), "main" | "reasoner" | "vision")
+            && !matches!(role.as_str(), "main" | "reasoner" | "vision" | "fast")
         {
             return Err(AppError::skill_invalid(format!(
                 "Unsupported model role '{}' in step '{}'",
@@ -368,6 +370,49 @@ fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> App
             }
             let mut sub_seen = HashSet::new();
             validate_steps(&step.steps, &mut sub_seen)?;
+        } else if step.step_use == StepKind::Parallel {
+            if step.steps.is_empty() {
+                return Err(AppError::skill_invalid(format!(
+                    "Parallel step '{}' must define non-empty 'steps'",
+                    step.id
+                )));
+            }
+            for branch in &step.steps {
+                if matches!(
+                    branch.step_use,
+                    StepKind::Map | StepKind::Reduce | StepKind::Parallel
+                ) {
+                    return Err(AppError::skill_invalid(format!(
+                        "Parallel step '{}' cannot nest '{}' branch '{}'",
+                        step.id,
+                        branch.step_use.as_str(),
+                        branch.id
+                    )));
+                }
+            }
+            let mut sub_seen = HashSet::new();
+            validate_steps(&step.steps, &mut sub_seen)?;
+        } else if step.step_use == StepKind::Reduce {
+            let mode = step
+                .with
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("concat");
+            if mode == "llm_synthesize" {
+                let prompt = step
+                    .prompt
+                    .as_deref()
+                    .or_else(|| step.with.get("prompt").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if prompt.is_empty() {
+                    return Err(AppError::skill_invalid(format!(
+                        "Reduce step '{}' with mode 'llm_synthesize' must define 'prompt'",
+                        step.id
+                    )));
+                }
+            }
         } else if step.step_use == StepKind::Llm
             && step.prompt.as_deref().map(str::trim).unwrap_or("").is_empty()
         {
@@ -487,7 +532,19 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .unwrap_or("concat");
-                    if def.output.output_type.trim() != "knowledge_points"
+                    if mode == "llm_synthesize" {
+                        let fmt = step
+                            .output
+                            .as_ref()
+                            .map(|o| o.format.trim())
+                            .unwrap_or("text");
+                        if fmt != "json" {
+                            return Err(AppError::skill_invalid(format!(
+                                "Structured output.type '{}' requires llm_synthesize reduce step '{}' to set output.format 'json' (found '{}')",
+                                def.output.output_type, step.id, fmt
+                            )));
+                        }
+                    } else if def.output.output_type.trim() != "knowledge_points"
                         || mode != "knowledge_points"
                     {
                         return Err(AppError::skill_invalid(format!(
@@ -507,7 +564,11 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
                         }
                     }
                 }
-                StepKind::Render | StepKind::Retrieve | StepKind::Map | StepKind::Vision => {
+                StepKind::Render
+                | StepKind::Retrieve
+                | StepKind::Map
+                | StepKind::Parallel
+                | StepKind::Vision => {
                     return Err(AppError::skill_invalid(format!(
                         "Structured output.type '{}' cannot use '{}' step '{}' as final output",
                         def.output.output_type,
@@ -980,8 +1041,20 @@ fn validate_steps_templates(
             }
         }
 
-        if step.step_use == StepKind::Llm || step.prompt.is_some() {
-            let prompt_raw = step.prompt.as_deref().map(str::trim).unwrap_or("");
+        let with_prompt_raw = step
+            .with
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if step.step_use == StepKind::Llm || step.prompt.is_some() || with_prompt_raw.is_some() {
+            let prompt_raw = step
+                .prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(with_prompt_raw)
+                .unwrap_or("");
             if !prompt_raw.is_empty() {
                 for lang in ["zh-CN", "en-US"] {
                     let resolved = render_inline_template(
@@ -1027,7 +1100,7 @@ fn validate_steps_templates(
                 })?;
         }
 
-        if step.step_use == StepKind::Map {
+        if matches!(step.step_use, StepKind::Map | StepKind::Parallel) {
             validate_steps_templates(&step.steps, templates, env, check_env, inline_idx)?;
         }
     }
@@ -3550,6 +3623,7 @@ mod tests {
         // Recommended Research Hub community addons must declare paper & research_project scopes
         for slug in [
             "community.brainstorming",
+            "community.scientific-writing",
             "community.scientific-critical-thinking",
             "community.literature-review",
             "community.research-paper-writing",
@@ -3597,5 +3671,108 @@ mod tests {
                 upgraded.scope
             );
         }
+
+        // Verify v2 research skill templates (extract, fact-check, parallel critics, meta-review)
+        // validate cleanly across zh-CN and en-US.
+        for slug in [
+            "ks.research.compare-matrix",
+            "ks.research.literature-review",
+            "ks.research.peer-review",
+        ] {
+            let bundle = get_skill_bundle(&conn, slug).unwrap();
+            validate_skill_templates(&bundle.definition, &bundle.templates).unwrap();
+        }
+    }
+
+    #[test]
+    fn v2_skill_yaml_validates_fast_role_parallel_and_llm_synthesize() {
+        let valid_yaml = r#"
+id: custom.v2-dag
+version: "2.0.0"
+name:
+  zh-CN: V2 测试
+  en-US: V2 Test
+description:
+  zh-CN: 测试 Fast/Parallel/Map/Reduce
+  en-US: Test Fast/Parallel/Map/Reduce
+stage: research
+scope:
+  - research_project
+steps:
+  - id: map_papers
+    use: map
+    over: papers
+    steps:
+      - id: extract
+        use: llm
+        role: fast
+        prompt: "prompts/extract-{{ out_lang }}.md.j2"
+  - id: synth
+    use: reduce
+    role: main
+    prompt: "prompts/synth-{{ out_lang }}.md.j2"
+    with:
+      from: map_papers
+      mode: llm_synthesize
+  - id: critics
+    use: parallel
+    steps:
+      - id: c1
+        use: llm
+        role: fast
+        prompt: "prompts/c1-{{ out_lang }}.md.j2"
+      - id: c2
+        use: llm
+        role: reasoner
+        prompt: "prompts/c2-{{ out_lang }}.md.j2"
+output:
+  type: document
+  from: "{{ synth.output }}"
+"#;
+        let def = parse_and_validate_skill_yaml(valid_yaml).unwrap();
+        assert_eq!(def.steps[0].step_use, StepKind::Map);
+        assert_eq!(def.steps[1].step_use, StepKind::Reduce);
+        assert_eq!(def.steps[2].step_use, StepKind::Parallel);
+        assert_eq!(def.steps[2].steps.len(), 2);
+
+        // Empty parallel steps must fail
+        let bad_parallel = r#"
+id: custom.bad-par
+version: "1.0.0"
+name: { zh-CN: "坏", en-US: "Bad" }
+description: { zh-CN: "坏", en-US: "Bad" }
+stage: research
+scope: [paper]
+steps:
+  - id: p
+    use: parallel
+    steps: []
+output: { type: document, from: "{{ p.output }}" }
+"#;
+        assert_eq!(
+            parse_and_validate_skill_yaml(bad_parallel).unwrap_err().code,
+            "skill_invalid"
+        );
+
+        // llm_synthesize without prompt must fail
+        let bad_reduce = r#"
+id: custom.bad-red
+version: "1.0.0"
+name: { zh-CN: "坏", en-US: "Bad" }
+description: { zh-CN: "坏", en-US: "Bad" }
+stage: research
+scope: [research_project]
+steps:
+  - id: r
+    use: reduce
+    with:
+      from: m
+      mode: llm_synthesize
+output: { type: document, from: "{{ r.output }}" }
+"#;
+        assert_eq!(
+            parse_and_validate_skill_yaml(bad_reduce).unwrap_err().code,
+            "skill_invalid"
+        );
     }
 }

@@ -1,11 +1,11 @@
 id: ks.research.literature-review
-version: "1.0.0"
+version: "2.0.0"
 name:
   zh-CN: 主题式文献综述生成
   en-US: Thematic Literature Review
 description:
-  zh-CN: 围绕课题研究问题生成带 [Author, Year] 与 [[cite:chunkId|p.N]] 双重溯源的主题式文献综述，并按 GB/T 7714、APA 或 BibTeX 格式附带参考文献。
-  en-US: Synthesize a thematic literature review with [Author, Year] and [[cite:chunkId|p.N]] dual attribution plus a formatted bibliography in GB/T 7714, APA, or BibTeX.
+  zh-CN: 通过逐篇 Map-Reduce 提取与主题综合（深度模式附带推理模型核验），生成带 [Author, Year] 与 [[cite:chunkId|p.N]] 双重溯源的主题式文献综述与规范参考文献。
+  en-US: Run per-paper Map-Reduce extraction and thematic synthesis (with optional deep-tier reasoner fact-checking) to generate a literature review with [Author, Year] and [[cite:chunkId|p.N]] dual attribution plus a formatted bibliography.
 stage: research
 scope:
   - research_project
@@ -17,6 +17,13 @@ params:
       - apa
       - bibtex
     default: gbt7714
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"
@@ -24,17 +31,37 @@ params:
     type: text
     optional: true
 steps:
-  - id: ctx
-    use: retrieve
-    with:
-      top_k: 48
-      include_neighbors: true
+  - id: extract_papers
+    use: map
+    over: papers
+    steps:
+      - id: ctx
+        use: retrieve
+        with:
+          top_k: 16
+          include_neighbors: true
+      - id: extract
+        use: llm
+        role: fast
+        prompt: "prompts/extract-{{ out_lang }}.md.j2"
+        output:
+          format: ks-markdown
   - id: review
-    use: llm
+    use: reduce
     role: main
     prompt: "prompts/{{ out_lang }}.md.j2"
+    with:
+      from: extract_papers
+      mode: llm_synthesize
+    output:
+      format: ks-markdown
+  - id: fact_check
+    use: llm
+    role: reasoner
+    when: "detail == 'deep'"
+    prompt: "prompts/fact-check-{{ out_lang }}.md.j2"
     output:
       format: ks-markdown
 output:
   type: document
-  from: "{{ review.output }}"
+  from: "{{ fact_check.output or review.output }}"

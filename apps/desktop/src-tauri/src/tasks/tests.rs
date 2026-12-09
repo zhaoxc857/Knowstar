@@ -1057,7 +1057,10 @@ async fn cost_estimator_task_cancel_and_step_kinds_validate_render_vision() {
         )
         .unwrap();
         assert!(!est.is_deepseek_pricing);
-        assert_eq!(est.estimated_cost_cny, 0.0);
+        assert!(
+            est.estimated_cost_cny > 0.0,
+            "expected multi-provider pricing for gpt-4o to yield > 0 CNY"
+        );
         assert!(est.prompt_tokens > 0);
     }
 
@@ -2998,4 +3001,646 @@ async fn custom_and_skill_md_structured_output_execute_end_to_end() {
         )
         .unwrap();
     assert_eq!(q_count, 1);
+}
+
+#[tokio::test]
+async fn research_map_over_papers_and_llm_synthesize_reduce_wires_tldr_repro_and_notes() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    crate::skills::seed_research_skills(&conn).unwrap();
+    let now = now_millis();
+
+    let course = course_create(&conn, "Research Library", None).unwrap();
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_p1', ?1, 'pdf', 'FlashAttention Paper', '/tmp/fa.pdf', 'sha-fa', 12, 'ready', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_p1_intro', 'mat_p1', NULL, 0, 1, 'Introduction', 1, 3),
+                ('sec_p1_exp', 'mat_p1', NULL, 1, 1, 'Experiments', 4, 12)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_fa_1', 'mat_p1', 'sec_p1_intro', 0, 1, 1, 'FlashAttention uses IO-aware tiling in SRAM to avoid materializing the N x N attention matrix.', 24),
+                ('chk_fa_2', 'mat_p1', 'sec_p1_exp', 1, 7, 7, 'Achieves 3x wall-clock speedup on GPT-2 and 15% speedup on BERT-large on A100 GPUs.', 24)",
+        [],
+    )
+    .unwrap();
+
+    let proj = crate::research::research_project_upsert(
+        &conn,
+        crate::research::ResearchProjectInput {
+            id: None,
+            title: "Efficient Attention Survey".to_string(),
+            description: Some("Comparing IO-aware and linear attention methods".to_string()),
+            field: None,
+            tags: None,
+            status: None,
+        },
+    )
+    .unwrap();
+
+    let tldr1 = serde_json::to_string(&crate::research::PaperTldrCard {
+        research_question: "How to make exact attention IO-aware on modern GPUs?".to_string(),
+        methodology: "Block-wise SRAM tiling with online softmax recomputation.".to_string(),
+        limitations: vec!["Still quadratic in FLOPs for very long sequences.".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    let repro1 = serde_json::to_string(&vec![crate::research::ReproChecklistItem {
+        id: "r1".to_string(),
+        category: "Code".to_string(),
+        item: "Official CUDA kernel repository released".to_string(),
+        status: "present".to_string(),
+        checked: true,
+        evidence_citation: Some("[[cite:chk_fa_1|p.1]]".to_string()),
+    }])
+    .unwrap();
+
+    let p1 = crate::research::research_paper_create(
+        &conn,
+        crate::research::PaperCreateInput {
+            project_id: Some(proj.id.clone()),
+            title: "FlashAttention: Fast and Memory-Efficient Exact Attention".to_string(),
+            authors: Some(vec!["Tri Dao".to_string(), "Daniel Y. Fu".to_string()]),
+            year: Some(2022),
+            venue: Some("NeurIPS".to_string()),
+            abstract_text: Some("Exact IO-aware attention algorithm.".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::research::research_paper_link_material(&conn, &p1.id, "mat_p1").unwrap();
+    crate::research::research_paper_update(
+        &conn,
+        crate::research::PaperUpdateInput {
+            id: p1.id.clone(),
+            tldr_json: Some(tldr1),
+            repro_checklist_json: Some(repro1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::research::research_note_upsert(
+        &conn,
+        crate::research::PaperNoteUpsertInput {
+            id: None,
+            paper_id: p1.id.clone(),
+            page_number: Some(7),
+            quote_text: Some("3x wall-clock speedup on GPT-2".to_string()),
+            content_md: "Key observation: HBM bandwidth is the dominant bottleneck.".to_string(),
+            note_kind: Some(crate::research::PaperNoteKind::Method),
+        },
+    )
+    .unwrap();
+
+    // Paper 2: metadata/abstract/TLDR + note only (no PDF material linked!)
+    let p2 = crate::research::research_paper_create(
+        &conn,
+        crate::research::PaperCreateInput {
+            project_id: Some(proj.id.clone()),
+            title: "Linformer: Self-Attention with Linear Complexity".to_string(),
+            authors: Some(vec!["Sinong Wang".to_string()]),
+            year: Some(2020),
+            venue: Some("arXiv".to_string()),
+            abstract_text: Some("Projects key and value matrices to low-rank dimension k.".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::research::research_note_upsert(
+        &conn,
+        crate::research::PaperNoteUpsertInput {
+            id: None,
+            paper_id: p2.id.clone(),
+            page_number: Some(1),
+            quote_text: None,
+            content_md: "Caveat: fixed sequence length projection hurts autoregressive decoding.".to_string(),
+            note_kind: Some(crate::research::PaperNoteKind::Critique),
+        },
+    )
+    .unwrap();
+
+    let fast_server = MockServer::start().await;
+    let main_server = MockServer::start().await;
+    let reasoner_server = MockServer::start().await;
+
+    let fast_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let main_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reasoner_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    {
+        let fb = Arc::clone(&fast_bodies);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let text = String::from_utf8_lossy(&req.body).to_string();
+                fb.lock().unwrap().push(text.clone());
+                let reply = if text.contains("FlashAttention") {
+                    "- **Paper & Year**: Dao & Fu, 2022\n- **Method**: IO-aware SRAM tiling [[cite:chk_fa_1|p.1]]\n- **Key Metrics**: 3x speedup on GPT-2 [[cite:chk_fa_2|p.7]]"
+                } else {
+                    "- **Paper & Year**: Wang, 2020\n- **Method**: Low-rank KV projection [Metadata]\n- **Limitations**: Fixed sequence length hurts autoregressive decoding [Metadata]"
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": reply } }],
+                    "usage": { "prompt_tokens": 120, "completion_tokens": 60 }
+                }))
+            })
+            .mount(&fast_server)
+            .await;
+    }
+    {
+        let mb = Arc::clone(&main_bodies);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let text = String::from_utf8_lossy(&req.body).to_string();
+                mb.lock().unwrap().push(text.clone());
+                let reply = if text.contains("Comparison Matrix") {
+                    "## Comparison Matrix\n\n| Paper & Year | Method / Architecture | Datasets & Benchmarks | Key Metrics & Results | Compute / Resource Cost | Strengths | Limitations |\n| --- | --- | --- | --- | --- | --- | --- |\n| Dao & Fu (2022) | IO-aware SRAM tiling [[cite:chk_fa_1|p.1]] | GPT-2, BERT-large | 3x speedup [[cite:chk_fa_2|p.7]] | A100 GPUs | Exact attention | Quadratic FLOPs |\n| Wang (2020) | Low-rank projection [Metadata] | Masked LM [Metadata] | Linear time [Metadata] | Not reported | O(N) memory [Metadata] | Fixed seq len [Metadata] |\n\n## Cross-Paper Synthesis\nIO-aware exact tiling vs low-rank approximation."
+                } else {
+                    "## 1. Scope & Research Questions\nEfficient attention survey.\n\n## 2. Thematic Synthesis & Methodological Taxonomy\nIO-aware tiling [Dao & Fu, 2022] [[cite:chk_fa_1|p.1]] vs low-rank projection [Wang, 2020] [Metadata].\n\n## References\n[1] DAO T, FU D Y. FlashAttention. NeurIPS, 2022."
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": reply } }],
+                    "usage": { "prompt_tokens": 220, "completion_tokens": 140 }
+                }))
+            })
+            .mount(&main_server)
+            .await;
+    }
+    {
+        let rb = Arc::clone(&reasoner_bodies);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let text = String::from_utf8_lossy(&req.body).to_string();
+                rb.lock().unwrap().push(text);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": "## 1. Scope & Research Questions\nFact-checked efficient attention survey.\n\n## 2. Thematic Synthesis & Methodological Taxonomy\nVerified IO-aware tiling [Dao & Fu, 2022] [[cite:chk_fa_1|p.1]].\n\n## References\n[1] DAO T, FU D Y. FlashAttention. NeurIPS, 2022."
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 300, "completion_tokens": 160 }
+                }))
+            })
+            .mount(&reasoner_server)
+            .await;
+    }
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(
+        &state,
+        &main_server.uri(),
+        Some(&reasoner_server.uri()),
+        "en-US",
+        Some("en-US"),
+    );
+    // Register dedicated Fast role
+    {
+        let conn = state.db.lock().unwrap();
+        let fast_prov = upsert_provider(
+            &conn,
+            state.secrets.as_ref(),
+            ProviderInput {
+                id: None,
+                name: "DeepSeek Fast".to_string(),
+                kind: ProviderKind::Deepseek,
+                base_url: fast_server.uri(),
+                api_key: Some("sk-fast-test".to_string()),
+            },
+        )
+        .unwrap();
+        let mut s = crate::settings::get_settings(&conn).unwrap();
+        s.roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: fast_prov.id,
+                model: "deepseek-flash".to_string(),
+            },
+        );
+        set_settings(&conn, &s).unwrap();
+    }
+
+    // 1. Run compare-matrix across mixed full-text + metadata-only papers
+    let cm_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.research.compare-matrix".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: proj.id.clone(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cm_task.status, TaskStatus::Completed);
+
+    // Fast role ran once per paper (2 calls), Main role ran once for llm_synthesize reduce (1 call)
+    {
+        let fb = fast_bodies.lock().unwrap();
+        assert_eq!(fb.len(), 2, "expected 2 per-paper map calls on Fast role");
+        let p1_req = fb.iter().find(|b| b.contains("FlashAttention")).unwrap();
+        assert!(p1_req.contains("chk_fa_1") && p1_req.contains("chk_fa_2"));
+        assert!(p1_req.contains("Saved Quick-Card (TL;DR)"));
+        assert!(p1_req.contains("Saved Reproducibility Checklist"));
+        assert!(p1_req.contains("HBM bandwidth is the dominant bottleneck"));
+
+        let p2_req = fb.iter().find(|b| b.contains("Linformer")).unwrap();
+        assert!(p2_req.contains("no (metadata-only)"));
+        assert!(p2_req.contains("fixed sequence length projection hurts autoregressive decoding"));
+    }
+    {
+        let mb = main_bodies.lock().unwrap();
+        assert_eq!(mb.len(), 1, "expected 1 llm_synthesize reduce call on Main role");
+        assert!(mb[0].contains("IO-aware SRAM tiling"));
+        assert!(mb[0].contains("Low-rank KV projection"));
+    }
+
+    let cm_art = {
+        let conn = state.db.lock().unwrap();
+        artifact_get(&conn, cm_task.artifact_id.as_deref().unwrap()).unwrap()
+    };
+    let parsed_table = crate::research::export::extract_markdown_table(&cm_art.content_md).unwrap();
+    assert_eq!(parsed_table.len(), 3); // header + 2 paper rows
+    assert_eq!(parsed_table[0].len(), 7);
+
+    // 2. Run literature-review in deep mode -> Map (Fast x2) -> Reduce (Main x1) -> fact_check (Reasoner x1)
+    let lr_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.research.literature-review".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: proj.id,
+            section_ids: None,
+            detail: Some("deep".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lr_task.status, TaskStatus::Completed);
+
+    assert_eq!(fast_bodies.lock().unwrap().len(), 4);
+    assert_eq!(main_bodies.lock().unwrap().len(), 2);
+    {
+        let rb = reasoner_bodies.lock().unwrap();
+        assert_eq!(rb.len(), 1, "expected deep literature-review fact_check on Reasoner");
+        assert!(rb[0].contains("Efficient attention survey"));
+        assert!(rb[0].contains("IO-aware SRAM tiling"));
+    }
+    let lr_art = {
+        let conn = state.db.lock().unwrap();
+        artifact_get(&conn, lr_task.artifact_id.as_deref().unwrap()).unwrap()
+    };
+    assert!(lr_art.content_md.contains("Fact-checked efficient attention survey"));
+}
+
+#[tokio::test]
+async fn peer_review_standard_single_pass_vs_deep_3_persona_parallel_panel() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    crate::skills::seed_research_skills(&conn).unwrap();
+    let now = now_millis();
+
+    let course = course_create(&conn, "Research Library", None).unwrap();
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_pr', ?1, 'pdf', 'Sparse MoE Scaling', '/tmp/moe.pdf', 'sha-moe', 10, 'ready', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_pr_1', 'mat_pr', NULL, 0, 1, 'Method & Experiments', 1, 10)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_pr_1', 'mat_pr', 'sec_pr_1', 0, 3, 3, 'Top-2 routing balances expert load with auxiliary loss lambda=0.01.', 20)",
+        [],
+    )
+    .unwrap();
+
+    let paper = crate::research::research_paper_create(
+        &conn,
+        crate::research::PaperCreateInput {
+            title: "Sparse MoE Scaling".to_string(),
+            authors: Some(vec!["Alice Researcher".to_string()]),
+            year: Some(2025),
+            venue: Some("ICLR".to_string()),
+            abstract_text: Some("We analyze sparse mixture-of-experts routing stability.".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::research::research_paper_link_material(&conn, &paper.id, "mat_pr").unwrap();
+    crate::research::research_paper_update(
+        &conn,
+        crate::research::PaperUpdateInput {
+            id: paper.id.clone(),
+            tldr_json: Some(
+                serde_json::to_string(&crate::research::PaperTldrCard {
+                    methodology: "Top-2 gating with auxiliary load balancing.".to_string(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::research::research_note_upsert(
+        &conn,
+        crate::research::PaperNoteUpsertInput {
+            id: None,
+            paper_id: paper.id.clone(),
+            page_number: Some(3),
+            quote_text: None,
+            content_md: "Check whether lambda=0.01 ablation covers expert collapse.".to_string(),
+            note_kind: Some(crate::research::PaperNoteKind::Question),
+        },
+    )
+    .unwrap();
+
+    let main_server = MockServer::start().await;
+    let reasoner_server = MockServer::start().await;
+    let main_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let reasoner_reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    {
+        let mr = Arc::clone(&main_reqs);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let text = String::from_utf8_lossy(&req.body).to_string();
+                mr.lock().unwrap().push(text.clone());
+                let content = if text.contains("Methodology & Theory Critic") {
+                    "### Methodology Critique\nRouting objective lacks convergence proof [[cite:chk_pr_1|p.3]]."
+                } else if text.contains("Empirical Rigor & Baselines Critic") {
+                    "### Empirical Critique\nMissing seed variance across routing lambda ablations [[cite:chk_pr_1|p.3]]."
+                } else {
+                    "### Clarity Critique\nNotation for gating weights is clear; narrow overclaims in intro."
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "usage": { "prompt_tokens": 140, "completion_tokens": 70 }
+                }))
+            })
+            .mount(&main_server)
+            .await;
+    }
+    {
+        let rr = Arc::clone(&reasoner_reqs);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let text = String::from_utf8_lossy(&req.body).to_string();
+                rr.lock().unwrap().push(text.clone());
+                let content = if text.contains("Area Chair / Meta-Reviewer") {
+                    "## Meta-Review & Area Chair Synthesis\nBorderline Accept.\n\n## Summary\nSynthesized 3-critic panel review [[cite:chk_pr_1|p.3]]."
+                } else {
+                    "## Summary\nSingle-pass standard peer review [[cite:chk_pr_1|p.3]]."
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "usage": { "prompt_tokens": 200, "completion_tokens": 110 }
+                }))
+            })
+            .mount(&reasoner_server)
+            .await;
+    }
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(
+        &state,
+        &main_server.uri(),
+        Some(&reasoner_server.uri()),
+        "en-US",
+        Some("en-US"),
+    );
+
+    // 1. Standard tier -> single-pass Reasoner only (0 Main calls, 1 Reasoner call)
+    let std_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.research.peer-review".to_string(),
+            scope_kind: "paper".to_string(),
+            scope_id: paper.id.clone(),
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std_task.status, TaskStatus::Completed);
+    assert_eq!(main_reqs.lock().unwrap().len(), 0);
+    assert_eq!(reasoner_reqs.lock().unwrap().len(), 1);
+    assert!(
+        reasoner_reqs.lock().unwrap()[0].contains("lambda=0.01 ablation covers expert collapse"),
+        "expected paper_note injected into single-paper peer review prompt"
+    );
+    assert!(
+        reasoner_reqs.lock().unwrap()[0].contains("Top-2 gating with auxiliary load balancing"),
+        "expected tldr_json injected into single-paper peer review prompt"
+    );
+
+    // 2. Deep tier -> 3 parallel critics on Main + 1 Area Chair Meta-Reviewer on Reasoner
+    let deep_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.research.peer-review".to_string(),
+            scope_kind: "paper".to_string(),
+            scope_id: paper.id,
+            section_ids: None,
+            detail: Some("deep".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deep_task.status, TaskStatus::Completed);
+    assert_eq!(main_reqs.lock().unwrap().len(), 3);
+    assert_eq!(reasoner_reqs.lock().unwrap().len(), 2);
+
+    let meta_prompt = &reasoner_reqs.lock().unwrap()[1];
+    assert!(meta_prompt.contains("Routing objective lacks convergence proof"));
+    assert!(meta_prompt.contains("Missing seed variance across routing lambda ablations"));
+    assert!(meta_prompt.contains("Notation for gating weights is clear"));
+
+    let detail_view = {
+        let conn = state.db.lock().unwrap();
+        task_get(&conn, &deep_task.id).unwrap()
+    };
+    let completed_keys: Vec<&str> = detail_view
+        .steps
+        .iter()
+        .filter(|s| s.status == TaskStepStatus::Completed)
+        .map(|s| s.step_key.as_str())
+        .collect();
+    assert!(completed_keys.contains(&"panel:methodology_critic"));
+    assert!(completed_keys.contains(&"panel:empirical_critic"));
+    assert!(completed_keys.contains(&"panel:clarity_critic"));
+    assert!(completed_keys.contains(&"meta_review"));
+    let skipped_keys: Vec<&str> = detail_view
+        .steps
+        .iter()
+        .filter(|s| s.status == TaskStepStatus::Skipped)
+        .map(|s| s.step_key.as_str())
+        .collect();
+    assert!(skipped_keys.contains(&"review"));
+}
+
+#[tokio::test]
+async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    let now = now_millis();
+
+    let course = course_create(&conn, "Probability", None).unwrap();
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+         VALUES ('mat_prob', ?1, 'pdf', 'Prob Notes', '/tmp/prob.pdf', 'sha-prob', 5, 'ready', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_bayes', 'mat_prob', NULL, 0, 1, 'Bayes Theorem', 1, 5)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_bayes_1', 'mat_prob', 'sec_bayes', 0, 1, 1, 'Bayes theorem relates conditional probabilities P(A|B) = P(B|A)P(A)/P(B).', 20)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, created_at, updated_at)
+         VALUES ('kp_bayes', ?1, 'mat_prob', 'sec_bayes', 'Bayes Posterior Updating', 'Posterior probability computation', 2, 3, ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO mistake (id, course_id, kp_id, stem, error_type, diagnosis, status, created_at, updated_at)
+         VALUES ('mis_bayes_1', ?1, 'kp_bayes', 'Confused P(A|B) with P(B|A) in medical test problem', 'concept_unclear', 'Forgot base-rate prior P(A).', 'open', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+
+    let server = MockServer::start().await;
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let cap = Arc::clone(&captured);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let text = String::from_utf8_lossy(&req.body).to_string();
+                cap.lock().unwrap().push(text.clone());
+                let content = if text.contains("questions") {
+                    serde_json::json!({
+                        "questions": [{
+                            "kind": "single_choice",
+                            "difficulty": "intermediate",
+                            "stem": "Compute posterior probability using Bayes theorem.",
+                            "options": ["P(B|A)P(A)/P(B)", "P(A|B)P(B)"],
+                            "answer_key": "P(B|A)P(A)/P(B)",
+                            "explanation": "Include base rate prior P(A).",
+                            "tags": ["bayes"]
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    "# Bayes Theorem\n\nRemember prior base rate $P(A)$ [[cite:chk_bayes_1|p.1]].".to_string()
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": content } }],
+                    "usage": { "prompt_tokens": 100, "completion_tokens": 50 }
+                }))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    let learn_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.learn.lecture-notes".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_prob".to_string(),
+            section_ids: None,
+            detail: Some("brief".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(learn_task.status, TaskStatus::Completed);
+
+    let practice_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.practice.generate".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_prob".to_string(),
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(practice_task.status, TaskStatus::Completed);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    for (label, body) in [("learn", &reqs[0]), ("practice", &reqs[1])] {
+        assert!(
+            body.contains("Bayes Posterior Updating"),
+            "expected {label} prompt to include weak KP from masterySummary"
+        );
+        assert!(
+            body.contains("Confused P(A|B) with P(B|A)"),
+            "expected {label} prompt to include open mistake stem"
+        );
+        assert!(
+            body.contains("Forgot base-rate prior"),
+            "expected {label} prompt to include open mistake diagnosis"
+        );
+    }
 }

@@ -97,6 +97,20 @@ pub const RESEARCH_SKILLS: &[ResearchSkillAsset] = &[
                     "/../../../skills/research/compare-matrix/prompts/en-US.md.j2"
                 )),
             ),
+            (
+                "prompts/extract-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/compare-matrix/prompts/extract-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/extract-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/compare-matrix/prompts/extract-en-US.md.j2"
+                )),
+            ),
         ],
     },
     ResearchSkillAsset {
@@ -120,6 +134,34 @@ pub const RESEARCH_SKILLS: &[ResearchSkillAsset] = &[
                     "/../../../skills/research/literature-review/prompts/en-US.md.j2"
                 )),
             ),
+            (
+                "prompts/extract-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/literature-review/prompts/extract-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/extract-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/literature-review/prompts/extract-en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/fact-check-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/literature-review/prompts/fact-check-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/fact-check-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/literature-review/prompts/fact-check-en-US.md.j2"
+                )),
+            ),
         ],
     },
     ResearchSkillAsset {
@@ -141,6 +183,62 @@ pub const RESEARCH_SKILLS: &[ResearchSkillAsset] = &[
                 include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/../../../skills/research/peer-review/prompts/en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/critic-methodology-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/critic-methodology-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/critic-methodology-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/critic-methodology-en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/critic-empirical-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/critic-empirical-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/critic-empirical-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/critic-empirical-en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/critic-clarity-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/critic-clarity-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/critic-clarity-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/critic-clarity-en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/meta-zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/meta-zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/meta-en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/research/peer-review/prompts/meta-en-US.md.j2"
                 )),
             ),
         ],

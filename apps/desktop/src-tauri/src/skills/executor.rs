@@ -42,6 +42,8 @@ pub struct ScopeSectionItem {
     pub is_virtual: bool,
     pub section_ids: Vec<String>,
     pub est_tokens: usize,
+    #[serde(default)]
+    pub paper_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -588,6 +590,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                     is_virtual: true,
                     section_ids: Vec::new(),
                     est_tokens: est,
+                    paper_id: None,
                 });
             }
             continue;
@@ -623,6 +626,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                         is_virtual: false,
                         section_ids: vec![sec.id.clone()],
                         est_tokens: est,
+                        paper_id: None,
                     });
                 }
             }
@@ -664,6 +668,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                     is_virtual: false,
                     section_ids: vec![sec.id.clone()],
                     est_tokens: est,
+                    paper_id: None,
                 });
             }
         }
@@ -725,6 +730,68 @@ fn estimate_material_tokens(conn: &Connection, material_id: &str) -> AppResult<u
         };
     }
     Ok(total.max(64))
+}
+
+/// Materializes one `ScopeSectionItem` per paper in `scope.paper_ids` for `Map` steps with
+/// `over: "papers"`. Supports both full-text PDF papers (ready linked material) and
+/// metadata/abstract/TLDR-only papers (`material_id == ""`).
+pub fn build_paper_map_items(
+    conn: &Connection,
+    scope: &ScopeContext,
+) -> AppResult<Vec<ScopeSectionItem>> {
+    let mat_lookup: HashMap<&str, (&str, i32)> = scope
+        .materials
+        .iter()
+        .map(|(mid, cid, _, page_count, _)| (mid.as_str(), (cid.as_str(), *page_count)))
+        .collect();
+
+    let mut items = Vec::with_capacity(scope.paper_ids.len());
+    for (idx, pid) in scope.paper_ids.iter().enumerate() {
+        let paper = crate::research::research_paper_get(conn, pid)?;
+        if let Some(ref mid) = paper.material_id
+            && let Some(&(cid, page_count)) = mat_lookup.get(mid.as_str())
+        {
+            let est = estimate_material_tokens(conn, mid)?;
+            items.push(ScopeSectionItem {
+                id: format!("__paper__:{}", paper.id),
+                material_id: mid.clone(),
+                material_title: paper.title.clone(),
+                course_id: cid.to_string(),
+                material_ord: idx as i64,
+                ord: idx as i64,
+                title: paper.title.clone(),
+                page_start: 1,
+                page_end: page_count.max(1),
+                is_virtual: true,
+                section_ids: Vec::new(),
+                est_tokens: est,
+                paper_id: Some(paper.id),
+            });
+        } else {
+            let meta_chars = paper.title.len()
+                + paper.abstract_text.as_deref().map_or(0, str::len)
+                + paper.tldr_json.as_deref().map_or(0, str::len)
+                + paper.repro_checklist_json.as_deref().map_or(0, str::len);
+            let est = (meta_chars / 3).max(160);
+            items.push(ScopeSectionItem {
+                id: format!("__paper__:{}", paper.id),
+                material_id: String::new(),
+                material_title: paper.title.clone(),
+                course_id: String::new(),
+                material_ord: idx as i64,
+                ord: idx as i64,
+                title: paper.title.clone(),
+                page_start: 1,
+                page_end: 1,
+                is_virtual: true,
+                section_ids: Vec::new(),
+                est_tokens: est,
+                paper_id: Some(paper.id),
+            });
+        }
+    }
+
+    Ok(items)
 }
 
 pub fn expand_section_subtree(conn: &Connection, root_ids: &[String]) -> AppResult<Vec<String>> {
@@ -1134,6 +1201,40 @@ fn retrieve_kp_scoped_chunks(
     Ok(chunks)
 }
 
+fn select_balanced_paper_chunks(mut chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<RetrievedChunk> {
+    if top_k == 0 || chunks.len() <= top_k {
+        return chunks;
+    }
+
+    let distinct_sections: HashSet<&str> = chunks.iter().map(|c| c.section_id.as_str()).collect();
+    if distinct_sections.len() >= 2 {
+        return select_balanced_chunks(chunks, top_k);
+    }
+
+    // Flat single-section PDF: stride-sample evenly from start to end so intro, methods,
+    // experiments, and limitations/conclusion are all represented.
+    chunks.sort_by(|a, b| {
+        a.material_ord
+            .cmp(&b.material_ord)
+            .then_with(|| a.ord.cmp(&b.ord))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    if top_k == 1 {
+        return vec![chunks.remove(0)];
+    }
+    let total = chunks.len();
+    let mut picked_indices = Vec::with_capacity(top_k);
+    let mut used = HashSet::with_capacity(top_k);
+    for slot in 0..top_k {
+        let idx = (slot * (total - 1)) / (top_k - 1);
+        if used.insert(idx) {
+            picked_indices.push(idx);
+        }
+    }
+    picked_indices.sort_unstable();
+    picked_indices.into_iter().map(|i| chunks[i].clone()).collect()
+}
+
 pub fn retrieve_chunks_sync(
     conn: &Connection,
     scope: &ScopeContext,
@@ -1150,6 +1251,10 @@ pub fn retrieve_chunks_sync(
     let mut chunks: Vec<RetrievedChunk> = Vec::new();
 
     if let Some(sec_item) = item {
+        // Metadata-only paper item has no linked ready PDF material -> return empty cleanly.
+        if sec_item.material_id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         if !sec_item.is_virtual && !sec_item.section_ids.is_empty() {
             let sub_ids = expand_section_subtree(conn, &sec_item.section_ids)?;
             if !sub_ids.is_empty() {
@@ -1208,7 +1313,11 @@ pub fn retrieve_chunks_sync(
                 .then_with(|| a.id.cmp(&b.id))
         });
         if top_k > 0 && chunks.len() > top_k {
-            chunks.truncate(top_k);
+            if sec_item.paper_id.is_some() {
+                chunks = select_balanced_paper_chunks(chunks, top_k);
+            } else {
+                chunks.truncate(top_k);
+            }
         }
         return Ok(chunks);
     }
@@ -1368,8 +1477,10 @@ pub async fn execute_retrieve_step(
         }
     };
 
+    let item_has_empty_material = item.is_some_and(|i| i.material_id.trim().is_empty());
     if let Some(query) = query_opt
         && !scope.materials.is_empty()
+        && !item_has_empty_material
     {
         let search_res = if scope.scope_kind == "research_project" {
             let scoped_mat_ids: Vec<String> = if let Some(sec_item) = item {
@@ -1618,6 +1729,7 @@ pub fn resolve_role_target(
         ModelRole::Main => vec![ModelRole::Main],
         ModelRole::Reasoner => vec![ModelRole::Reasoner, ModelRole::Main],
         ModelRole::Vision => vec![ModelRole::Vision, ModelRole::Main],
+        ModelRole::Fast => vec![ModelRole::Fast, ModelRole::Main],
     };
 
     for role in candidates {
@@ -1656,6 +1768,7 @@ pub fn parse_model_role(raw: Option<&str>) -> AppResult<ModelRole> {
         None | Some("main") => Ok(ModelRole::Main),
         Some("reasoner") => Ok(ModelRole::Reasoner),
         Some("vision") => Ok(ModelRole::Vision),
+        Some("fast") => Ok(ModelRole::Fast),
         Some(other) => Err(AppError::skill_invalid(format!(
             "Unsupported model role: {other}"
         ))),
@@ -1885,6 +1998,275 @@ pub fn validate_json_against_schema(
     }
 }
 
+pub fn compute_prompt_token_budget(context_window: u32) -> usize {
+    let cw = context_window as usize;
+    if cw <= 512 {
+        return (cw * 3 / 4).max(128);
+    }
+    let reserve = (cw / 4).min(16_384);
+    cw.saturating_sub(reserve).max(256)
+}
+
+fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+    messages
+        .iter()
+        .map(|m| estimate_tokens(&m.content) + 8)
+        .sum()
+}
+
+fn trim_str_to_max_tokens(text: &str, max_tokens: usize) -> &str {
+    if estimate_tokens(text) <= max_tokens {
+        return text;
+    }
+    if max_tokens == 0 {
+        return "";
+    }
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate = &text[..boundaries[mid]];
+        if estimate_tokens(candidate) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cut = boundaries[lo];
+    if cut > 0 && cut < text.len() {
+        let window_start = cut.saturating_sub(160).max(cut / 2);
+        if let Some(rel_nl) = text[window_start..cut].rfind('\n') {
+            return &text[..window_start + rel_nl];
+        }
+    }
+    &text[..cut]
+}
+
+fn truncate_message_to_token_budget(text: &str, max_tokens: usize) -> String {
+    const TRUNCATION_NOTICE: &str = "\n\n[... context truncated to fit model context window ...]";
+    if estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let notice_tokens = estimate_tokens(TRUNCATION_NOTICE);
+    if max_tokens <= notice_tokens + 8 {
+        return trim_str_to_max_tokens(text, max_tokens).to_string();
+    }
+    let avail = max_tokens.saturating_sub(notice_tokens);
+
+    // Preserve a concise trailing instruction paragraph if present so the model still sees
+    // the final task directive after trimming the oversized middle context.
+    if let Some((head_body, tail)) = text.rsplit_once("\n\n") {
+        let tail_trimmed = tail.trim();
+        let tail_tokens = estimate_tokens(tail_trimmed);
+        if !tail_trimmed.is_empty()
+            && tail_tokens > 0
+            && tail_tokens <= (avail / 4).min(120)
+            && avail > tail_tokens + 16
+        {
+            let head_budget = avail.saturating_sub(tail_tokens + 2);
+            let head = trim_str_to_max_tokens(head_body, head_budget).trim_end();
+            return format!("{head}{TRUNCATION_NOTICE}\n\n{tail_trimmed}");
+        }
+    }
+
+    let head = trim_str_to_max_tokens(text, avail).trim_end();
+    format!("{head}{TRUNCATION_NOTICE}")
+}
+
+/// Ensures total estimated prompt tokens across `messages` fit within `max_prompt_tokens`,
+/// trimming oversized user context first (preserving system instructions when possible).
+/// Returns `true` if any message was trimmed.
+pub fn enforce_prompt_token_budget(messages: &mut [ChatMessage], max_prompt_tokens: usize) -> bool {
+    let total = estimate_messages_tokens(messages);
+    if total <= max_prompt_tokens {
+        return false;
+    }
+
+    let mut excess = total.saturating_sub(max_prompt_tokens);
+    let mut trimmed_any = false;
+
+    for target_role in [ChatRole::User, ChatRole::Assistant, ChatRole::System] {
+        if excess == 0 {
+            break;
+        }
+        let mut indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == target_role)
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by(|&a, &b| messages[b].content.len().cmp(&messages[a].content.len()));
+
+        for idx in indices {
+            if excess == 0 {
+                break;
+            }
+            let cur_tokens = estimate_tokens(&messages[idx].content);
+            let min_floor = if target_role == ChatRole::System { 64 } else { 32 };
+            if cur_tokens <= min_floor {
+                continue;
+            }
+            let target_tokens = cur_tokens.saturating_sub(excess).max(min_floor);
+            if target_tokens < cur_tokens {
+                let updated = truncate_message_to_token_budget(&messages[idx].content, target_tokens);
+                let new_tokens = estimate_tokens(&updated);
+                let saved = cur_tokens.saturating_sub(new_tokens);
+                messages[idx].content = updated;
+                excess = excess.saturating_sub(saved);
+                trimmed_any = true;
+            }
+        }
+    }
+
+    // Final hard clamp if many tiny messages still exceed budget.
+    if estimate_messages_tokens(messages) > max_prompt_tokens {
+        for idx in (0..messages.len()).rev() {
+            let all_total = estimate_messages_tokens(messages);
+            if all_total <= max_prompt_tokens {
+                break;
+            }
+            let need = all_total.saturating_sub(max_prompt_tokens);
+            let content_tokens = estimate_tokens(&messages[idx].content);
+            let target = content_tokens.saturating_sub(need);
+            messages[idx].content = trim_str_to_max_tokens(&messages[idx].content, target).to_string();
+            trimmed_any = true;
+        }
+    }
+
+    trimmed_any
+}
+
+fn truncate_inline_note(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+pub(crate) fn inject_adaptive_learner_context(
+    messages: &mut Vec<ChatMessage>,
+    step_def_id: &str,
+    primary_skill_id: Option<&str>,
+    skill_stage: Option<&str>,
+    out_lang: Option<&str>,
+    rendered: &str,
+    ctx_val: &serde_json::Value,
+) {
+    if !matches!(skill_stage, Some("learn" | "practice"))
+        || matches!(step_def_id, "check" | "fact_check")
+        || matches!(
+            primary_skill_id,
+            Some("ks.learn.extract-kp" | "ks.practice.grade-subjective")
+        )
+        || rendered.contains("Learner Mastery & Open Mistakes Context")
+        || rendered.contains("学习者掌握度与未解决错题上下文")
+    {
+        return;
+    }
+
+    let mut weak_lines: Vec<String> = Vec::new();
+    if let Some(arr) = ctx_val.get("masterySummary").and_then(|v| v.as_array()) {
+        for kp in arr {
+            let attempts = kp.get("attemptCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let open_mistakes = kp
+                .get("openMistakeCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let due_cards = kp.get("dueCardCount").and_then(|v| v.as_i64()).unwrap_or(0);
+            let tier = kp.get("tier").and_then(|v| v.as_str()).unwrap_or("");
+            if attempts == 0 && open_mistakes == 0 && due_cards == 0 {
+                continue;
+            }
+            if tier == "mastered" && open_mistakes == 0 {
+                continue;
+            }
+            let title = kp.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let pct = kp.get("masteryPct").and_then(|v| v.as_i64()).unwrap_or(0);
+            weak_lines.push(format!(
+                "- {title} (tier={tier}, mastery={pct}%, openMistakes={open_mistakes}, dueCards={due_cards})"
+            ));
+            if weak_lines.len() >= 6 {
+                break;
+            }
+        }
+    }
+
+    let mut mistake_lines: Vec<String> = Vec::new();
+    if let Some(arr) = ctx_val.get("openMistakes").and_then(|v| v.as_array()) {
+        for m in arr.iter().take(5) {
+            let stem = m.get("stem").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if stem.is_empty() {
+                continue;
+            }
+            let etype = m
+                .get("errorType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("knowledge_gap");
+            let diag = m
+                .get("diagnosis")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!(" | diagnosis: {}", truncate_inline_note(d, 110)))
+                .unwrap_or_default();
+            mistake_lines.push(format!(
+                "- [{etype}] {}{diag}",
+                truncate_inline_note(stem, 110)
+            ));
+        }
+    }
+
+    if weak_lines.is_empty() && mistake_lines.is_empty() {
+        return;
+    }
+
+    let is_zh = out_lang == Some("zh-CN");
+    let mut parts = Vec::new();
+    if is_zh {
+        parts.push("### 学习者掌握度与未解决错题上下文".to_string());
+        parts.push(
+            "请结合以下薄弱知识点与高频错题，在讲解或出题时重点强化易错辨析与针对性练习（同时保持课程内容完整、严格遵循原文引用与输出格式）："
+                .to_string(),
+        );
+    } else {
+        parts.push("### Learner Mastery & Open Mistakes Context".to_string());
+        parts.push(
+            "Adapt explanations and practice items to reinforce the learner's weak knowledge points and recurring open mistakes below while preserving required structure, citations, and output schema:"
+                .to_string(),
+        );
+    }
+    if !weak_lines.is_empty() {
+        parts.push(weak_lines.join("\n"));
+    }
+    if !mistake_lines.is_empty() {
+        parts.push(mistake_lines.join("\n"));
+    }
+    let block = parts.join("\n");
+
+    if let Some(user_msg) = messages.iter_mut().rev().find(|m| m.role == ChatRole::User) {
+        if !user_msg.content.is_empty() {
+            user_msg.content.push_str("\n\n");
+        }
+        user_msg.content.push_str(&block);
+    } else {
+        messages.push(ChatMessage {
+            role: ChatRole::User,
+            content: block,
+        });
+    }
+}
+
 pub(crate) fn inject_addon_guidance_into_messages(
     messages: &mut Vec<ChatMessage>,
     step_def_id: &str,
@@ -1897,7 +2279,7 @@ pub(crate) fn inject_addon_guidance_into_messages(
     let Some(guidance) = addon_guidance.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    if step_def_id == "fact_check"
+    if matches!(step_def_id, "check" | "fact_check")
         || primary_skill_id == Some("ks.practice.grade-subjective")
         || rendered.contains(guidance)
     {
@@ -1972,6 +2354,15 @@ pub async fn execute_llm_step(
         &rendered,
         ctx_val.get("addonGuidance").and_then(|v| v.as_str()),
     );
+    inject_adaptive_learner_context(
+        &mut messages,
+        step.id.as_str(),
+        ctx_val.get("skillId").and_then(|v| v.as_str()),
+        ctx_val.get("skillStage").and_then(|v| v.as_str()),
+        ctx_val.get("out_lang").and_then(|v| v.as_str()),
+        &rendered,
+        ctx_val,
+    );
 
     let target = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -1979,6 +2370,16 @@ pub async fn execute_llm_step(
     };
     let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
     let caps = provider.capabilities(&target.model);
+    let max_prompt_tokens =
+        compute_prompt_token_budget(providers::effective_context_window(&caps, &target.model));
+    if enforce_prompt_token_budget(&mut messages, max_prompt_tokens) {
+        log::warn!(
+            "Prompt trimmed to fit model '{}' budget ({} tokens) on step '{}'",
+            target.model,
+            max_prompt_tokens,
+            step.id
+        );
+    }
 
     let schema = step.output.as_ref().and_then(|o| o.schema.as_deref());
 
@@ -2300,7 +2701,7 @@ pub async fn execute_reduce_step(
             }
             let template_name = render_inline_template(env, prompt_raw, &reduce_ctx)?;
             let rendered = render_named_template(env, &template_name, &reduce_ctx)?;
-            let messages = split_system_user_messages(&rendered);
+            let mut messages = split_system_user_messages(&rendered);
 
             let target = {
                 let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -2308,6 +2709,16 @@ pub async fn execute_reduce_step(
             };
             let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
             let caps = provider.capabilities(&target.model);
+            let max_prompt_tokens = compute_prompt_token_budget(
+                providers::effective_context_window(&caps, &target.model),
+            );
+            if enforce_prompt_token_budget(&mut messages, max_prompt_tokens) {
+                log::warn!(
+                    "Knowledge-point reduce prompt trimmed to fit model '{}' budget ({} tokens)",
+                    target.model,
+                    max_prompt_tokens
+                );
+            }
             let schema = step.with.get("schema").and_then(|v| v.as_str()).map(ToOwned::to_owned);
 
             let (parsed_val, usage) = complete_json_with_repair(
@@ -2350,6 +2761,155 @@ pub async fn execute_reduce_step(
             Usage::default(),
             0.0,
         ));
+    }
+
+    if mode == "llm_synthesize" {
+        let prompt_raw = step
+            .prompt
+            .as_deref()
+            .or_else(|| step.with.get("prompt").and_then(|v| v.as_str()))
+            .ok_or_else(|| {
+                AppError::skill_invalid(format!(
+                    "Reduce step '{}' with mode 'llm_synthesize' missing prompt",
+                    step.id
+                ))
+            })?;
+
+        let mut mapped_entries: Vec<String> = Vec::with_capacity(map_outputs.len());
+        for (i, item_out) in map_outputs.iter().enumerate() {
+            let title = item_out
+                .get("itemTitle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Item {}", i + 1));
+            let body = match item_out.get("output").unwrap_or(item_out) {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Null => String::new(),
+                other => serde_json::to_string_pretty(other).unwrap_or_default(),
+            };
+            if !body.is_empty() {
+                mapped_entries.push(format!("### [P{}] {title}\n{body}", i + 1));
+            }
+        }
+        let mapped_text = mapped_entries.join("\n\n---\n\n");
+
+        let mut reduce_ctx = base_ctx.clone();
+        if let Some(obj) = reduce_ctx.as_object_mut() {
+            let outputs_val = serde_json::Value::Array(map_outputs.to_vec());
+            obj.insert("mapped_outputs".to_string(), outputs_val.clone());
+            obj.insert("mapOutputs".to_string(), outputs_val);
+            obj.insert(
+                "mapped_count".to_string(),
+                serde_json::Value::from(map_outputs.len()),
+            );
+            obj.insert(
+                "mapCount".to_string(),
+                serde_json::Value::from(map_outputs.len()),
+            );
+            obj.insert(
+                "mapped_text".to_string(),
+                serde_json::Value::String(mapped_text.clone()),
+            );
+            obj.insert(
+                "mappedText".to_string(),
+                serde_json::Value::String(mapped_text),
+            );
+        }
+
+        let role_req = parse_model_role(step.role.as_deref())?;
+        let template_name = render_inline_template(env, prompt_raw, &reduce_ctx)?;
+        let rendered = render_named_template(env, &template_name, &reduce_ctx)?;
+        let out_fmt = step
+            .output
+            .as_ref()
+            .map(|o| o.format.as_str())
+            .unwrap_or("text");
+        let mut messages = split_system_user_messages(&rendered);
+        inject_addon_guidance_into_messages(
+            &mut messages,
+            step.id.as_str(),
+            reduce_ctx.get("skillId").and_then(|v| v.as_str()),
+            out_fmt,
+            reduce_ctx.get("out_lang").and_then(|v| v.as_str()),
+            &rendered,
+            reduce_ctx.get("addonGuidance").and_then(|v| v.as_str()),
+        );
+
+        let target = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            resolve_role_target(&conn, state.secrets.as_ref(), role_req)?
+        };
+        let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
+        let caps = provider.capabilities(&target.model);
+        let max_prompt_tokens =
+            compute_prompt_token_budget(providers::effective_context_window(&caps, &target.model));
+        if enforce_prompt_token_budget(&mut messages, max_prompt_tokens) {
+            log::warn!(
+                "LLM synthesize reduce prompt trimmed to fit model '{}' budget ({} tokens) on step '{}'",
+                target.model,
+                max_prompt_tokens,
+                step.id
+            );
+        }
+
+        let schema = step
+            .output
+            .as_ref()
+            .and_then(|o| o.schema.as_deref())
+            .or_else(|| step.with.get("schema").and_then(|v| v.as_str()));
+
+        let (output_val, usage) = if out_fmt == "json" {
+            let schema_owned = schema.map(ToOwned::to_owned);
+            complete_json_with_repair(
+                provider.as_ref(),
+                &target.model,
+                &messages,
+                caps.json,
+                cancel,
+                move |raw| validate_json_against_schema(schema_owned.as_deref(), raw),
+            )
+            .await?
+        } else {
+            let resp = provider
+                .complete_text(
+                    TextCompletionRequest {
+                        model: target.model.clone(),
+                        messages,
+                        json_mode: false,
+                        temperature: Some(0.3),
+                        max_tokens: None,
+                    },
+                    cancel.clone(),
+                )
+                .await?;
+            let u = resp.usage.unwrap_or_default();
+            (serde_json::json!({ "text": resp.content }), u)
+        };
+
+        let now = now_millis();
+        let cost_cny = providers::estimate_usage_cost_cny(
+            Some(target.config.kind.as_str()),
+            &target.model,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            now,
+        );
+        if usage.prompt_tokens > 0 || usage.completion_tokens > 0 {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            providers::record_usage_for_task(
+                &conn,
+                &target.config.id,
+                &target.model,
+                target.role,
+                &usage,
+                Some(task_id),
+                Some(step_id),
+            )?;
+        }
+
+        return Ok((output_val, usage, cost_cny));
     }
 
     let separator = step
@@ -3131,7 +3691,6 @@ pub fn persist_mistake_classification(
                  error_reason = COALESCE(?2, error_reason),
                  diagnosis = COALESCE(?3, diagnosis),
                  kp_id = COALESCE(?4, kp_id),
-                 status = CASE WHEN status = 'open' THEN 'reviewed' ELSE status END,
                  updated_at = ?5
              WHERE id = ?6 AND deleted_at IS NULL",
             params![norm_type, reason, diag, resolved_kp, now, mid],
@@ -4077,18 +4636,23 @@ mod tests {
         );
         assert!(json_msgs[0].content.contains("Strictly preserve the required JSON schema"));
 
-        // 3. fact_check step is skipped
-        let mut fc_msgs = split_system_user_messages(rendered);
-        inject_addon_guidance_into_messages(
-            &mut fc_msgs,
-            "fact_check",
-            Some("ks.learn.lecture-notes"),
-            "ks-markdown",
-            Some("en-US"),
-            rendered,
-            Some(guidance),
-        );
-        assert!(!fc_msgs[0].content.contains("Optional Add-on Skill Guidelines"));
+        // 3. fact_check and check steps are skipped
+        for skip_id in ["fact_check", "check"] {
+            let mut fc_msgs = split_system_user_messages(rendered);
+            inject_addon_guidance_into_messages(
+                &mut fc_msgs,
+                skip_id,
+                Some("ks.learn.lecture-notes"),
+                "ks-markdown",
+                Some("en-US"),
+                rendered,
+                Some(guidance),
+            );
+            assert!(
+                !fc_msgs[0].content.contains("Optional Add-on Skill Guidelines"),
+                "expected step id '{skip_id}' to skip add-on guidance"
+            );
+        }
 
         // 4. ks.practice.grade-subjective is skipped
         let mut grade_msgs = split_system_user_messages(rendered);
@@ -4134,5 +4698,203 @@ mod tests {
         assert_eq!(user_only.len(), 2);
         assert_eq!(user_only[0].role, ChatRole::System);
         assert!(user_only[0].content.contains("Use [[wikilinks]]."));
+    }
+
+    #[test]
+    fn resolve_role_target_fast_uses_fast_when_configured_and_falls_back_to_main() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key: Some("sk-test".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(parse_model_role(Some("fast")).unwrap(), ModelRole::Fast);
+
+        // Only Main configured -> Fast automatically falls back to Main
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "gpt-4o".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles: roles.clone(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let fallback = resolve_role_target(&conn, &secrets, ModelRole::Fast).unwrap();
+        assert_eq!(fallback.role, ModelRole::Main);
+        assert_eq!(fallback.model, "gpt-4o");
+
+        // Once Fast is configured -> Fast resolves directly
+        roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: prov.id,
+                model: "gpt-4o-mini".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let direct = resolve_role_target(&conn, &secrets, ModelRole::Fast).unwrap();
+        assert_eq!(direct.role, ModelRole::Fast);
+        assert_eq!(direct.model, "gpt-4o-mini");
+    }
+
+    #[test]
+    fn enforce_prompt_token_budget_trims_oversized_user_context_and_preserves_system_and_tail() {
+        let mut small = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "You are a helpful academic assistant.".to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: "Short question.".to_string(),
+            },
+        ];
+        assert!(!enforce_prompt_token_budget(&mut small, 500));
+
+        let huge_chunk = "Transformer self-attention computes scaled dot-product attention across tokens. 注意力机制支持并行计算。[[cite:chk_1|p.3]]\n"
+            .repeat(120);
+        let tail = "Write the final structured synthesis in English.";
+        let mut msgs = vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: "Preserve citations and KaTeX rules.".to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: format!("{huge_chunk}\n\n{tail}"),
+            },
+        ];
+        let budget = compute_prompt_token_budget(1_000);
+        assert_eq!(budget, 750);
+        assert!(enforce_prompt_token_budget(&mut msgs, budget));
+        assert!(
+            estimate_messages_tokens(&msgs) <= budget,
+            "expected trimmed prompt {} <= budget {}",
+            estimate_messages_tokens(&msgs),
+            budget
+        );
+        assert_eq!(msgs[0].content, "Preserve citations and KaTeX rules.");
+        assert!(msgs[1].content.contains("context truncated to fit model context window"));
+        assert!(msgs[1].content.ends_with(tail));
+    }
+
+    #[test]
+    fn persist_mistake_classification_preserves_open_status_without_premature_closure() {
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = crate::materials::course_create(&conn, "Calculus", None).unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, stem, error_type, status, created_at, updated_at)
+             VALUES ('mis_open_1', ?1, 'Compute d/dx sin(x^2)', 'knowledge_gap', 'open', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, stem, error_type, status, created_at, updated_at)
+             VALUES ('mis_res_1', ?1, 'Compute d/dx e^x', 'knowledge_gap', 'resolved', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let scope = ScopeContext {
+            scope_kind: "course".to_string(),
+            course_id: Some(course.id),
+            material_id: None,
+            plan_id: None,
+            research_project_id: None,
+            paper_id: None,
+            paper_ids: Vec::new(),
+            default_title: "Calculus".to_string(),
+            materials: Vec::new(),
+            sections: Vec::new(),
+        };
+        let payload = serde_json::json!({
+            "classifications": [
+                {
+                    "mistake_id": "mis_open_1",
+                    "error_type": "method_unknown",
+                    "error_reason": "Missed chain rule inner factor",
+                    "diagnosis": "Apply d/dx f(g(x)) = f'(g(x))g'(x)."
+                },
+                {
+                    "mistake_id": "mis_res_1",
+                    "error_type": "calculation_error",
+                    "error_reason": "Sign slip",
+                    "diagnosis": "Double-check derivative sign."
+                }
+            ]
+        });
+
+        let updated = persist_mistake_classification(&mut conn, &scope, None, &payload).unwrap();
+        assert_eq!(updated, 2);
+
+        let (status1, etype1, diag1): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT status, error_type, diagnosis FROM mistake WHERE id = 'mis_open_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status1, "open", "classification must not prematurely close an open mistake");
+        assert_eq!(etype1, "method_unknown");
+        assert!(diag1.unwrap().contains("f'(g(x))"));
+
+        let status2: String = conn
+            .query_row(
+                "SELECT status FROM mistake WHERE id = 'mis_res_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status2, "resolved");
+    }
+
+    #[test]
+    fn select_balanced_paper_chunks_covers_flat_single_section_paper_start_to_end() {
+        let chunks: Vec<RetrievedChunk> = (0..30)
+            .map(|i| RetrievedChunk {
+                id: format!("chk_{i}"),
+                material_id: "mat_p1".to_string(),
+                material_title: "Paper 1".to_string(),
+                section_id: "sec_all".to_string(),
+                section_title: "Full Paper".to_string(),
+                page_start: (i / 3) + 1,
+                page_end: (i / 3) + 1,
+                ord: i as i64,
+                material_ord: 0,
+                text: format!("Chunk {i}"),
+            })
+            .collect();
+        let picked = select_balanced_paper_chunks(chunks, 6);
+        assert_eq!(picked.len(), 6);
+        assert_eq!(picked.first().unwrap().ord, 0);
+        assert_eq!(picked.last().unwrap().ord, 29);
+        assert!(picked.windows(2).all(|w| w[0].ord < w[1].ord));
     }
 }

@@ -1,16 +1,23 @@
 id: ks.research.peer-review
-version: "1.0.0"
+version: "2.0.0"
 name:
   zh-CN: 顶会风格审稿报告
   en-US: Critical Peer Review Report
 description:
-  zh-CN: 按 NeurIPS/ICLR/ACL 顶会审稿标准输出 Summary、Strengths、Weaknesses、Questions for Authors 与 Soundness/Presentation/Contribution/Overall 1–5 评分（附原文引用）。
-  en-US: Generate a top-venue peer review with Summary, Strengths, Weaknesses, Questions for Authors, and 1–5 ratings grounded with inline citations.
+  zh-CN: 按 NeurIPS/ICLR/ACL/IEEE 顶会审稿标准输出 Summary、Strengths、Weaknesses、Questions for Authors 与 1–5 评分；深度模式启用 3 人并行审稿团（方法论与理论 / 实验严谨性与基线 / 表达与定位）+ 领域主席（Meta-Reviewer）综合裁决。
+  en-US: Generate a NeurIPS/ICLR/ACL/IEEE-style peer review with Summary, Strengths, Weaknesses, Questions for Authors, and 1–5 ratings; deep mode runs a 3-persona parallel review panel (Methodology & Theory, Empirical Rigor & Baselines, Clarity & Positioning) synthesized by an Area Chair Meta-Reviewer.
 stage: research
 scope:
   - paper
   - material
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"
@@ -26,9 +33,41 @@ steps:
   - id: review
     use: llm
     role: reasoner
+    when: "detail != 'deep'"
     prompt: "prompts/{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+  - id: panel
+    use: parallel
+    when: "detail == 'deep'"
+    with:
+      max_concurrency: 3
+    steps:
+      - id: methodology_critic
+        use: llm
+        role: main
+        prompt: "prompts/critic-methodology-{{ out_lang }}.md.j2"
+        output:
+          format: ks-markdown
+      - id: empirical_critic
+        use: llm
+        role: main
+        prompt: "prompts/critic-empirical-{{ out_lang }}.md.j2"
+        output:
+          format: ks-markdown
+      - id: clarity_critic
+        use: llm
+        role: main
+        prompt: "prompts/critic-clarity-{{ out_lang }}.md.j2"
+        output:
+          format: ks-markdown
+  - id: meta_review
+    use: llm
+    role: reasoner
+    when: "detail == 'deep'"
+    prompt: "prompts/meta-{{ out_lang }}.md.j2"
     output:
       format: ks-markdown
 output:
   type: document
-  from: "{{ review.output }}"
+  from: "{{ meta_review.output or review.output }}"

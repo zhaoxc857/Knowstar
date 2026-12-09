@@ -136,7 +136,7 @@ pub const COMMUNITY_SKILLS: &[CommunitySkillAsset] = &[
         slug: "community.scientific-writing",
         version: "2.3",
         stage: "learn",
-        scope: DEFAULT_SCOPE,
+        scope: RESEARCH_AND_STUDY_SCOPE,
         name_zh: "严谨学术与实验报告写作",
         name_en: "Scientific Writing",
         description_zh: "遵循零编造、证据绑定与不确定性保留原则，撰写严谨的课程论文、实验报告与学术笔记。",

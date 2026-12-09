@@ -22,6 +22,7 @@ pub enum ModelRole {
     Main,
     Reasoner,
     Vision,
+    Fast,
 }
 
 impl ModelRole {
@@ -30,6 +31,7 @@ impl ModelRole {
             Self::Main => "main",
             Self::Reasoner => "reasoner",
             Self::Vision => "vision",
+            Self::Fast => "fast",
         }
     }
 }
@@ -218,5 +220,33 @@ mod tests {
         };
         let err = set_settings(&conn, &bad).unwrap_err();
         assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
+    fn model_role_fast_roundtrip_and_legacy_settings_compatibility() {
+        let conn = open_memory().unwrap();
+        // Existing persisted settings without "fast" must deserialize cleanly
+        let legacy_json = r#"{"uiLang":"en-US","outputLang":null,"theme":"dark","roles":{"main":{"providerId":"p1","model":"gpt-4o"}}}"#;
+        let legacy: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.roles.len(), 1);
+        assert!(!legacy.roles.contains_key(&ModelRole::Fast));
+
+        let mut roles = legacy.roles;
+        roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: "p1".to_string(),
+                model: "gpt-4o-mini".to_string(),
+            },
+        );
+        let updated = AppSettings { roles, ..legacy };
+        set_settings(&conn, &updated).unwrap();
+
+        let reloaded = get_settings(&conn).unwrap();
+        assert_eq!(ModelRole::Fast.as_str(), "fast");
+        assert_eq!(
+            reloaded.roles.get(&ModelRole::Fast).map(|r| r.model.as_str()),
+            Some("gpt-4o-mini")
+        );
     }
 }

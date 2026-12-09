@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use rusqlite::Connection;
 
 use crate::db::now_millis;
@@ -5,16 +7,39 @@ use crate::error::{AppError, AppResult};
 use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::{
-    plan_section_batches, resolve_role_target, resolve_scope_context_with_options_and_papers,
+    ResolvedRoleTarget, build_paper_map_items, parse_model_role, plan_section_batches,
+    resolve_role_target, resolve_scope_context_with_options_and_papers,
 };
 use crate::skills::loader::{SkillStepDef, StepKind, get_skill_bundle, resolve_addon_skill_guidance};
-use crate::skills::template::resolve_out_lang;
+use crate::skills::template::{eval_when, resolve_out_lang};
 use crate::tasks::types::{CostEstimate, RunSkillRequest};
+
+fn is_fact_check_step_id(id: &str) -> bool {
+    matches!(id, "check" | "fact_check")
+}
 
 fn skill_has_fact_check_step(steps: &[SkillStepDef]) -> bool {
     steps.iter().any(|s| {
-        s.id == "fact_check" || (s.step_use == StepKind::Map && skill_has_fact_check_step(&s.steps))
+        is_fact_check_step_id(&s.id)
+            || (matches!(s.step_use, StepKind::Map | StepKind::Parallel)
+                && skill_has_fact_check_step(&s.steps))
     })
+}
+
+fn step_is_active_for_detail(
+    env: &minijinja::Environment<'_>,
+    when_expr: Option<&str>,
+    detail_ctx: &serde_json::Value,
+) -> bool {
+    match when_expr {
+        Some(expr) => eval_when(env, expr, detail_ctx).unwrap_or(true),
+        None => true,
+    }
+}
+
+fn is_deepseek_target(target: &ResolvedRoleTarget) -> bool {
+    target.config.kind.as_str() == "deepseek"
+        || target.model.to_ascii_lowercase().contains("deepseek")
 }
 
 pub fn estimate_skill_cost(
@@ -80,10 +105,10 @@ pub fn estimate_skill_cost_with_addons_and_papers(
         paper_ids,
     )?;
     if skill.definition.id == "ks.research.compare-matrix"
-        && !(2..=12).contains(&scope.paper_ids.len())
+        && !(2..=50).contains(&scope.paper_ids.len())
     {
         return Err(AppError::invalid_input(format!(
-            "ks.research.compare-matrix requires 2 to 12 selected papers (got {})",
+            "ks.research.compare-matrix requires 2 to 50 selected papers (got {})",
             scope.paper_ids.len()
         )));
     }
@@ -101,6 +126,201 @@ pub fn estimate_skill_cost_with_addons_and_papers(
     } else {
         raw_content_tokens
     };
+
+    let uses_v2_dag = skill.definition.steps.iter().any(|s| {
+        s.step_use == StepKind::Parallel
+            || (s.step_use == StepKind::Map && s.over.as_deref() == Some("papers"))
+            || (s.step_use == StepKind::Reduce
+                && s.with.get("mode").and_then(|v| v.as_str()) == Some("llm_synthesize"))
+    });
+
+    if uses_v2_dag {
+        let now = now_millis();
+        let when_env = minijinja::Environment::new();
+        let detail_ctx = serde_json::json!({ "detail": detail });
+
+        let mut step_count = 0usize;
+        let mut total_prompt = 0u64;
+        let mut total_completion = 0u64;
+        let mut total_cost = 0.0f64;
+        let mut used_roles: Vec<String> = Vec::new();
+        let mut used_models: Vec<String> = Vec::new();
+        let mut is_deepseek = false;
+        let mut map_out_tokens: HashMap<String, u64> = HashMap::new();
+        let mut parallel_out_tokens: HashMap<String, u64> = HashMap::new();
+
+        let mut record_call = |role_raw: Option<&str>,
+                               step_id: &str,
+                               base_prompt: u64,
+                               completion: u64|
+         -> AppResult<()> {
+            let role_req = parse_model_role(role_raw).unwrap_or(ModelRole::Main);
+            let target = resolve_role_target(conn, secrets, role_req)?;
+            let addon_extra = if is_fact_check_step_id(step_id) {
+                0
+            } else {
+                addon_tokens_per_call
+            };
+            let prompt = base_prompt + addon_extra;
+            total_prompt += prompt;
+            total_completion += completion;
+            total_cost += providers::estimate_usage_cost_cny(
+                Some(target.config.kind.as_str()),
+                &target.model,
+                prompt,
+                completion,
+                now,
+            );
+            if is_deepseek_target(&target) {
+                is_deepseek = true;
+            }
+            let r_str = target.role.as_str().to_string();
+            if !used_roles.contains(&r_str) {
+                used_roles.push(r_str);
+            }
+            if !used_models.contains(&target.model) {
+                used_models.push(target.model);
+            }
+            Ok(())
+        };
+
+        for step in &skill.definition.steps {
+            if !step_is_active_for_detail(&when_env, step.when.as_deref(), &detail_ctx) {
+                continue;
+            }
+            match step.step_use {
+                StepKind::Map => {
+                    let over = step.over.as_deref().unwrap_or("sections");
+                    let items = if over == "papers" {
+                        build_paper_map_items(conn, &scope)?
+                    } else if over == "batches" {
+                        let max_tokens = step
+                            .with
+                            .get("max_batch_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(20_000) as usize;
+                        plan_section_batches(&scope.sections, max_tokens)
+                    } else {
+                        scope.sections.clone()
+                    };
+                    let mut out_sum = 0u64;
+                    for item in &items {
+                        let item_ctx = (item.est_tokens as u64).clamp(350, 6_000);
+                        for sub in &step.steps {
+                            if !step_is_active_for_detail(&when_env, sub.when.as_deref(), &detail_ctx) {
+                                continue;
+                            }
+                            step_count += 1;
+                            if sub.step_use == StepKind::Llm {
+                                let p = item_ctx + 400;
+                                let c = ((item_ctx as f64) * 0.25).ceil().clamp(280.0, 900.0) as u64;
+                                record_call(sub.role.as_deref(), &sub.id, p, c)?;
+                                out_sum += c;
+                            }
+                        }
+                    }
+                    map_out_tokens.insert(step.id.clone(), out_sum);
+                }
+                StepKind::Reduce => {
+                    step_count += 1;
+                    let mode = step
+                        .with
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("concat");
+                    if mode == "llm_synthesize" {
+                        let from_id = step.with.get("from").and_then(|v| v.as_str()).unwrap_or("");
+                        let mapped_in = map_out_tokens
+                            .get(from_id)
+                            .copied()
+                            .unwrap_or(content_tokens);
+                        let item_count = scope
+                            .paper_ids
+                            .len()
+                            .max(scope.sections.len())
+                            .max(1) as u64;
+                        let p = mapped_in + 600;
+                        let c = match detail.as_str() {
+                            "brief" => (item_count * 180).max(500),
+                            "deep" => (item_count * 450).max(1_400),
+                            _ => (item_count * 300).max(900),
+                        };
+                        record_call(step.role.as_deref(), &step.id, p, c)?;
+                    }
+                }
+                StepKind::Parallel => {
+                    let mut branch_out_sum = 0u64;
+                    for branch in &step.steps {
+                        if !step_is_active_for_detail(&when_env, branch.when.as_deref(), &detail_ctx) {
+                            continue;
+                        }
+                        step_count += 1;
+                        if branch.step_use == StepKind::Llm {
+                            let p = content_tokens + 450;
+                            let c = ((content_tokens as f64) * 0.45)
+                                .ceil()
+                                .clamp(450.0, 1_800.0) as u64;
+                            record_call(branch.role.as_deref(), &branch.id, p, c)?;
+                            branch_out_sum += c;
+                        }
+                    }
+                    parallel_out_tokens.insert(step.id.clone(), branch_out_sum);
+                }
+                StepKind::Llm => {
+                    step_count += 1;
+                    let (p, c) = if is_fact_check_step_id(&step.id) {
+                        let evidence = map_out_tokens
+                            .values()
+                            .sum::<u64>()
+                            .max(content_tokens);
+                        let draft_est = (evidence / 2).max(600);
+                        (evidence + draft_est + 500, draft_est.max(800))
+                    } else if !parallel_out_tokens.is_empty() {
+                        let branch_sum: u64 = parallel_out_tokens.values().sum();
+                        let p = content_tokens.min(8_000) + branch_sum + 550;
+                        let c = ((branch_sum as f64) * 0.65).ceil().max(900.0) as u64;
+                        (p, c)
+                    } else {
+                        let (out_ratio, min_out) = match detail.as_str() {
+                            "brief" => (0.35, 350u64),
+                            "deep" => (0.95, 900u64),
+                            _ => (0.65, 600u64),
+                        };
+                        (
+                            content_tokens + 450,
+                            ((content_tokens as f64) * out_ratio).ceil() as u64 + min_out,
+                        )
+                    };
+                    record_call(step.role.as_deref(), &step.id, p, c)?;
+                }
+                StepKind::Retrieve | StepKind::Validate | StepKind::Render | StepKind::Vision => {
+                    step_count += 1;
+                }
+            }
+        }
+
+        let role_used = if used_roles.is_empty() {
+            main_target.role.as_str().to_string()
+        } else {
+            used_roles.join("+")
+        };
+        let model_used = if used_models.is_empty() {
+            main_target.model
+        } else {
+            used_models.join("+")
+        };
+
+        return Ok(CostEstimate {
+            prompt_tokens: total_prompt,
+            completion_tokens: total_completion,
+            estimated_cost_cny: total_cost,
+            currency: "CNY".to_string(),
+            step_count,
+            role_used,
+            model_used,
+            is_deepseek_pricing: is_deepseek,
+        });
+    }
 
     let (step_count, prompt_tokens, completion_tokens) = if skill.definition.id == "ks.learn.extract-kp" {
         let max_batch_tokens = skill
@@ -337,5 +557,168 @@ mod tests {
             addon_est.prompt_tokens,
             base_est.prompt_tokens
         );
+    }
+
+    #[test]
+    fn estimator_recognizes_check_step_alias_and_estimates_parallel_and_map_papers_dags() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        crate::skills::seed_research_skills(&conn).unwrap();
+        crate::skills::seed_community_skills(&conn).unwrap();
+        let secrets = MemoryStore::new();
+
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key: Some("sk-test".to_string()),
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "gpt-4o-mini".to_string(),
+            },
+        );
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "gpt-4o".to_string(),
+            },
+        );
+        roles.insert(
+            ModelRole::Reasoner,
+            ModelRef {
+                provider_id: prov.id,
+                model: "o4-mini".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Verify lecture-notes `id: check` is recognized as a fact-check step
+        let ln_bundle = get_skill_bundle(&conn, "ks.learn.lecture-notes").unwrap();
+        assert!(
+            skill_has_fact_check_step(&ln_bundle.definition.steps),
+            "expected lecture-notes 'check' step to be recognized as fact-check"
+        );
+
+        // 2. Peer-review standard (single-pass reasoner) vs deep (3-persona parallel + meta-review)
+        let paper = crate::research::research_paper_create(
+            &conn,
+            crate::research::PaperCreateInput {
+                title: "Scaling Laws for Neural Language Models".to_string(),
+                authors: Some(vec!["Jared Kaplan".to_string()]),
+                year: Some(2020),
+                abstract_text: Some("We study empirical scaling laws for language model performance.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let std_est = estimate_skill_cost(
+            &conn,
+            &secrets,
+            &RunSkillRequest {
+                skill_id: "ks.research.peer-review".to_string(),
+                scope_kind: "paper".to_string(),
+                scope_id: paper.id.clone(),
+                section_ids: None,
+                detail: Some("standard".to_string()),
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+        )
+        .unwrap();
+        let deep_est = estimate_skill_cost(
+            &conn,
+            &secrets,
+            &RunSkillRequest {
+                skill_id: "ks.research.peer-review".to_string(),
+                scope_kind: "paper".to_string(),
+                scope_id: paper.id.clone(),
+                section_ids: None,
+                detail: Some("deep".to_string()),
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(std_est.step_count, 2); // ctx + review
+        assert_eq!(std_est.role_used, "reasoner");
+        assert!(std_est.estimated_cost_cny > 0.0, "OpenAI o4-mini cost should be non-zero");
+
+        assert_eq!(deep_est.step_count, 5); // ctx + 3 parallel critics + meta_review
+        assert_eq!(deep_est.role_used, "main+reasoner");
+        assert!(deep_est.prompt_tokens > std_est.prompt_tokens * 2);
+        assert!(deep_est.estimated_cost_cny > std_est.estimated_cost_cny * 2.0);
+
+        // 3. Compare-matrix supports up to 50 papers (lifted from 12) and uses fast+main Map-Reduce
+        let proj = crate::research::research_project_upsert(
+            &conn,
+            crate::research::ResearchProjectInput {
+                id: None,
+                title: "LLM Scaling Survey".to_string(),
+                description: None,
+                field: None,
+                tags: None,
+                status: None,
+            },
+        )
+        .unwrap();
+        let mut paper_ids = Vec::new();
+        for i in 0..15 {
+            let p = crate::research::research_paper_create(
+                &conn,
+                crate::research::PaperCreateInput {
+                    project_id: Some(proj.id.clone()),
+                    title: format!("Paper {i}"),
+                    year: Some(2024),
+                    abstract_text: Some(format!("Abstract for paper {i}.")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            paper_ids.push(p.id);
+        }
+
+        let cm_est = estimate_skill_cost_with_addons_and_papers(
+            &conn,
+            &secrets,
+            &RunSkillRequest {
+                skill_id: "ks.research.compare-matrix".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: proj.id,
+                section_ids: None,
+                detail: None,
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+            None,
+            Some(&paper_ids),
+        )
+        .unwrap();
+        // 15 papers * (ctx + extract) + 1 reduce = 31 steps
+        assert_eq!(cm_est.step_count, 31);
+        assert_eq!(cm_est.role_used, "fast+main");
+        assert!(cm_est.estimated_cost_cny > 0.0);
     }
 }

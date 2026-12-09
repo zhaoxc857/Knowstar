@@ -492,7 +492,25 @@ impl ChatProvider for AnthropicProvider {
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
         let _permit = acquire_permit(&self.limiter, &cancel).await?;
-        let (system, messages) = split_text_messages(&req.messages)?;
+        let (mut system, mut messages) = split_text_messages(&req.messages)?;
+
+        let mut prefilled_brace = false;
+        if req.json_mode {
+            const JSON_MODE_DIRECTIVE: &str = "Respond ONLY with valid raw JSON matching the requested schema. Do not wrap the response in markdown code fences or include any prose before or after the JSON.";
+            system = Some(match system {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{existing}\n\n{JSON_MODE_DIRECTIVE}")
+                }
+                _ => JSON_MODE_DIRECTIVE.to_string(),
+            });
+            if messages.last().is_some_and(|m| m.role == "user") {
+                messages.push(AnthropicWireMessage {
+                    role: "assistant",
+                    content: serde_json::Value::String("{".to_string()),
+                });
+                prefilled_brace = true;
+            }
+        }
 
         let mut payload = json!({
             "model": req.model,
@@ -524,13 +542,23 @@ impl ChatProvider for AnthropicProvider {
 
         let parsed: AnthropicMessageResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| AppError::http(format!("Invalid Anthropic completion response: {e}")))?;
-        let content = parsed
+        let mut content = parsed
             .content
             .into_iter()
             .filter(|b| b.kind == "text")
             .filter_map(|b| b.text)
             .collect::<Vec<_>>()
             .join("");
+        if prefilled_brace {
+            let trimmed = content.trim_start();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('{')
+                && !trimmed.starts_with('[')
+                && !trimmed.starts_with("```")
+            {
+                content = format!("{{{content}");
+            }
+        }
         let usage = parsed.usage.map(|u| Usage {
             prompt_tokens: u.input_tokens.unwrap_or(0),
             completion_tokens: u.output_tokens.unwrap_or(0),
@@ -944,5 +972,101 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "network");
         assert!(err.message.contains("stalled"));
+    }
+
+    #[tokio::test]
+    async fn complete_text_json_mode_enforces_directive_prefill_and_reassembles_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .and(body_partial_json(serde_json::json!({
+                "model": "claude-sonnet-4-20250514",
+                "messages": [
+                    {"role": "user", "content": "Return key/value JSON."},
+                    {"role": "assistant", "content": "{"}
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [
+                    {"type": "text", "text": "\"status\": \"ok\", \"count\": 3}"}
+                ],
+                "usage": {"input_tokens": 42, "output_tokens": 11}
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let resp = provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![
+                        ChatMessage {
+                            role: ChatRole::System,
+                            content: "Extract metadata.".to_string(),
+                        },
+                        ChatMessage {
+                            role: ChatRole::User,
+                            content: "Return key/value JSON.".to_string(),
+                        },
+                    ],
+                    json_mode: true,
+                    temperature: Some(0.1),
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let parsed: serde_json::Value = serde_json::from_str(&resp.content).unwrap();
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["count"], 3);
+        assert_eq!(
+            resp.usage,
+            Some(Usage {
+                prompt_tokens: 42,
+                completion_tokens: 11
+            })
+        );
+
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        let sys = body["system"].as_str().unwrap_or("");
+        assert!(sys.contains("Extract metadata."));
+        assert!(sys.contains("Respond ONLY with valid raw JSON"));
+
+        // If an upstream proxy ignores prefill and returns a full JSON object, do not double-prepend '{'.
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [
+                    {"type": "text", "text": "{\"already\": \"wrapped\"}"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let resp2 = provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "Return JSON".to_string(),
+                    }],
+                    json_mode: true,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let parsed2: serde_json::Value = serde_json::from_str(&resp2.content).unwrap();
+        assert_eq!(parsed2["already"], "wrapped");
     }
 }

@@ -76,11 +76,52 @@ pub struct TestResult {
     pub model_count: usize,
 }
 
+/// Default context window fallback per known model family when `ModelCaps.context_window` is `None`.
+pub fn default_context_window_for_model(model_id: &str) -> Option<u32> {
+    let id = model_id.to_ascii_lowercase();
+    if id.contains("claude-") || id.contains("claude_") {
+        Some(200_000)
+    } else if id.contains("gemini-1.5")
+        || id.contains("gemini-2")
+        || id.contains("gemini-3")
+        || id.contains("gpt-4.1")
+    {
+        Some(1_000_000)
+    } else if id.contains("gpt-5")
+        || id.starts_with("o1")
+        || id.contains("/o1")
+        || id.starts_with("o3")
+        || id.contains("/o3")
+        || id.starts_with("o4")
+        || id.contains("/o4")
+        || id.contains("-o1")
+        || id.contains("-o3")
+        || id.contains("-o4")
+    {
+        Some(200_000)
+    } else if id.contains("gpt-4o") || id.contains("gpt-4-turbo") || id.contains("qwen") {
+        Some(128_000)
+    } else if id.contains("deepseek") {
+        Some(64_000)
+    } else {
+        None
+    }
+}
+
+/// Resolves an effective context window for prompt budgeting, falling back to model-family defaults
+/// and finally a conservative 32K floor when the provider omits `context_window`.
+pub fn effective_context_window(caps: &ModelCaps, model_id: &str) -> u32 {
+    caps.context_window
+        .or_else(|| default_context_window_for_model(model_id))
+        .unwrap_or(32_000)
+}
+
 pub fn guess_model_caps(model_id: &str) -> ModelCaps {
     let id = model_id.to_ascii_lowercase();
     let vision = id.contains("vl")
         || id.contains("vision")
         || id.contains("4o")
+        || id.contains("4.1")
         || id.contains("omni")
         || id.contains("gemini")
         || id.contains("claude");
@@ -97,15 +138,7 @@ pub fn guess_model_caps(model_id: &str) -> ModelCaps {
         || id.contains("claude-sonnet-4")
         || id.contains("claude-opus-4")
         || id.contains("claude-haiku-4");
-    let context_window = if id.contains("claude-") {
-        Some(200_000)
-    } else if id.contains("gemini-1.5") || id.contains("gemini-2") {
-        Some(1_000_000)
-    } else if id.contains("deepseek") {
-        Some(64_000)
-    } else {
-        None
-    };
+    let context_window = default_context_window_for_model(model_id);
 
     ModelCaps {
         vision,
@@ -503,7 +536,83 @@ fn is_deepseek_peak_beijing(created_at_ms: i64) -> bool {
     weekday < 5 && ((9..12).contains(&hour) || (14..18).contains(&hour))
 }
 
-/// Estimates request cost in CNY using DeepSeek official peak/off-peak per-1M-token rates.
+/// Reference FX rate used to convert USD-billed provider pricing tables into CNY estimates.
+const USD_TO_CNY: f64 = 7.25;
+
+/// Returns `(input_usd_per_1m, output_usd_per_1m)` for non-DeepSeek model families
+/// (OpenAI, Anthropic, Gemini) when recognized by model ID or provider kind.
+fn usd_rates_per_1m(provider_kind: Option<&str>, model_lower: &str) -> Option<(f64, f64)> {
+    // Anthropic Claude (3.5 / 3.7 / 4 Sonnet, Haiku, Opus)
+    if provider_kind == Some("anthropic") || model_lower.contains("claude") {
+        return Some(if model_lower.contains("opus") {
+            (15.0, 75.0)
+        } else if model_lower.contains("haiku") {
+            if model_lower.contains("haiku-4") || model_lower.contains("4-5-haiku") {
+                (1.0, 5.0)
+            } else {
+                (0.80, 4.0)
+            }
+        } else {
+            // Sonnet 3.5 / 3.7 / 4 default
+            (3.0, 15.0)
+        });
+    }
+
+    // Google Gemini (1.5 / 2.0 / 2.5 Flash & Pro)
+    if provider_kind == Some("gemini") || model_lower.contains("gemini") {
+        return Some(if model_lower.contains("2.5-pro") {
+            (1.25, 10.0)
+        } else if model_lower.contains("2.5-flash-lite") {
+            (0.10, 0.40)
+        } else if model_lower.contains("2.5-flash") {
+            (0.30, 2.50)
+        } else if model_lower.contains("2.0-flash-lite") {
+            (0.075, 0.30)
+        } else if model_lower.contains("2.0-flash") {
+            (0.10, 0.40)
+        } else if model_lower.contains("1.5-pro") {
+            (1.25, 5.0)
+        } else if model_lower.contains("pro") {
+            (1.25, 10.0)
+        } else {
+            (0.15, 0.60)
+        });
+    }
+
+    // OpenAI GPT-4o / GPT-4.1 / o1 / o3 / o4-mini (including OpenAI-compatible gateways/proxies)
+    let is_openai_o_series = |prefix: &str| {
+        model_lower == prefix
+            || model_lower.starts_with(&format!("{prefix}-"))
+            || model_lower.contains(&format!("/{prefix}"))
+    };
+
+    if model_lower.contains("gpt-4.1-nano") {
+        Some((0.10, 0.40))
+    } else if model_lower.contains("gpt-4.1-mini") {
+        Some((0.40, 1.60))
+    } else if model_lower.contains("gpt-4o-mini") {
+        Some((0.15, 0.60))
+    } else if model_lower.contains("gpt-4o") {
+        Some((2.50, 10.0))
+    } else if is_openai_o_series("o4-mini")
+        || model_lower.contains("o4-mini")
+        || is_openai_o_series("o3-mini")
+        || model_lower.contains("o3-mini")
+        || is_openai_o_series("o1-mini")
+        || model_lower.contains("o1-mini")
+    {
+        Some((1.10, 4.40))
+    } else if model_lower.contains("gpt-4.1") || is_openai_o_series("o3") {
+        Some((2.0, 8.0))
+    } else if is_openai_o_series("o1") {
+        Some((15.0, 60.0))
+    } else {
+        None
+    }
+}
+
+/// Estimates request cost in CNY across DeepSeek (official peak/off-peak CNY rates) and
+/// OpenAI, Anthropic, and Gemini model families (converted from standard USD per-1M-token rates).
 pub(crate) fn estimate_usage_cost_cny(
     provider_kind: Option<&str>,
     model: &str,
@@ -514,27 +623,34 @@ pub(crate) fn estimate_usage_cost_cny(
     let model_lower = model.to_ascii_lowercase();
     let is_deepseek =
         provider_kind == Some("deepseek") || model_lower.contains("deepseek");
-    if !is_deepseek {
-        return 0.0;
+    if is_deepseek {
+        // Peak CNY prices per 1M tokens: (input_cache_miss, output)
+        let (in_peak, out_peak) = if model_lower.contains("v4-pro") || model_lower.contains("pro") {
+            (9.0, 27.0)
+        } else if model_lower.contains("reasoner") || model_lower.contains("r1") {
+            (4.0, 16.0)
+        } else {
+            // deepseek-flash / deepseek-chat default
+            (2.0, 8.0)
+        };
+
+        let factor = if is_deepseek_peak_beijing(created_at_ms) {
+            1.0
+        } else {
+            0.5
+        };
+
+        return ((prompt_tokens as f64) * in_peak + (completion_tokens as f64) * out_peak) * factor
+            / 1_000_000.0;
     }
 
-    // Peak CNY prices per 1M tokens: (input_cache_miss, output)
-    let (in_peak, out_peak) = if model_lower.contains("v4-pro") || model_lower.contains("pro") {
-        (9.0, 27.0)
-    } else if model_lower.contains("reasoner") || model_lower.contains("r1") {
-        (4.0, 16.0)
-    } else {
-        // deepseek-flash / deepseek-chat default
-        (2.0, 8.0)
-    };
+    if let Some((in_usd, out_usd)) = usd_rates_per_1m(provider_kind, &model_lower) {
+        let usd = ((prompt_tokens as f64) * in_usd + (completion_tokens as f64) * out_usd)
+            / 1_000_000.0;
+        return usd * USD_TO_CNY;
+    }
 
-    let factor = if is_deepseek_peak_beijing(created_at_ms) {
-        1.0
-    } else {
-        0.5
-    };
-
-    ((prompt_tokens as f64) * in_peak + (completion_tokens as f64) * out_peak) * factor / 1_000_000.0
+    0.0
 }
 
 pub fn get_usage_summary(conn: &Connection, since_ms: Option<i64>) -> AppResult<UsageSummary> {
@@ -935,5 +1051,76 @@ mod tests {
         assert!(g_flash.vision);
         assert!(g_flash.reasoning);
         assert_eq!(g_flash.context_window, Some(1_000_000));
+    }
+
+    #[test]
+    fn multi_provider_cost_estimation_and_context_window_fallbacks() {
+        let ts = 352_800_i64 * 1000;
+
+        // OpenAI GPT-4o / GPT-4.1 / o3 / o4-mini
+        let gpt4o = estimate_usage_cost_cny(Some("openai_compatible"), "gpt-4o", 1_000_000, 1_000_000, ts);
+        assert!((gpt4o - 12.5 * USD_TO_CNY).abs() < 1e-6);
+
+        let gpt4o_mini = estimate_usage_cost_cny(Some("openai_compatible"), "gpt-4o-mini", 1_000_000, 1_000_000, ts);
+        assert!((gpt4o_mini - 0.75 * USD_TO_CNY).abs() < 1e-6);
+
+        let gpt41 = estimate_usage_cost_cny(Some("openai_compatible"), "gpt-4.1", 1_000_000, 1_000_000, ts);
+        assert!((gpt41 - 10.0 * USD_TO_CNY).abs() < 1e-6);
+
+        let o4_mini = estimate_usage_cost_cny(Some("openai_compatible"), "o4-mini", 1_000_000, 1_000_000, ts);
+        assert!((o4_mini - 5.5 * USD_TO_CNY).abs() < 1e-6);
+
+        let o3_mini = estimate_usage_cost_cny(Some("openai_compatible"), "o3-mini", 1_000_000, 1_000_000, ts);
+        assert!((o3_mini - 5.5 * USD_TO_CNY).abs() < 1e-6);
+
+        let o3 = estimate_usage_cost_cny(Some("openai_compatible"), "o3", 1_000_000, 1_000_000, ts);
+        assert!((o3 - 10.0 * USD_TO_CNY).abs() < 1e-6);
+
+        // Anthropic Sonnet / Haiku / Opus
+        let sonnet = estimate_usage_cost_cny(Some("anthropic"), "claude-sonnet-4-20250514", 1_000_000, 1_000_000, ts);
+        assert!((sonnet - 18.0 * USD_TO_CNY).abs() < 1e-6);
+
+        let haiku = estimate_usage_cost_cny(Some("anthropic"), "claude-3-5-haiku-20241022", 1_000_000, 1_000_000, ts);
+        assert!((haiku - 4.8 * USD_TO_CNY).abs() < 1e-6);
+
+        let opus = estimate_usage_cost_cny(Some("anthropic"), "claude-opus-4-20250514", 1_000_000, 1_000_000, ts);
+        assert!((opus - 90.0 * USD_TO_CNY).abs() < 1e-6);
+
+        // Gemini 2.0 Flash / 2.5 Flash / 2.5 Pro
+        let g20 = estimate_usage_cost_cny(Some("gemini"), "gemini-2.0-flash", 1_000_000, 1_000_000, ts);
+        assert!((g20 - 0.50 * USD_TO_CNY).abs() < 1e-6);
+
+        let g25_flash = estimate_usage_cost_cny(Some("gemini"), "gemini-2.5-flash", 1_000_000, 1_000_000, ts);
+        assert!((g25_flash - 2.80 * USD_TO_CNY).abs() < 1e-6);
+
+        let g25_pro = estimate_usage_cost_cny(Some("gemini"), "gemini-2.5-pro", 1_000_000, 1_000_000, ts);
+        assert!((g25_pro - 11.25 * USD_TO_CNY).abs() < 1e-6);
+
+        // Unknown local model returns 0.0
+        let local = estimate_usage_cost_cny(Some("openai_compatible"), "my-local-model", 1_000_000, 1_000_000, ts);
+        assert_eq!(local, 0.0);
+
+        // Context window fallbacks when ModelCaps.context_window is None
+        let empty_caps = ModelCaps {
+            vision: false,
+            json: true,
+            tools: false,
+            reasoning: false,
+            context_window: None,
+        };
+        assert_eq!(effective_context_window(&empty_caps, "gpt-4o"), 128_000);
+        assert_eq!(effective_context_window(&empty_caps, "gpt-4.1-mini"), 1_000_000);
+        assert_eq!(effective_context_window(&empty_caps, "o4-mini"), 200_000);
+        assert_eq!(effective_context_window(&empty_caps, "claude-3-7-sonnet-20250219"), 200_000);
+        assert_eq!(effective_context_window(&empty_caps, "gemini-2.5-flash"), 1_000_000);
+        assert_eq!(effective_context_window(&empty_caps, "deepseek-chat"), 64_000);
+        assert_eq!(effective_context_window(&empty_caps, "unknown-local"), 32_000);
+
+        // Explicit caps.context_window takes precedence
+        let explicit_caps = ModelCaps {
+            context_window: Some(16_384),
+            ..empty_caps
+        };
+        assert_eq!(effective_context_window(&explicit_caps, "gpt-4o"), 16_384);
     }
 }

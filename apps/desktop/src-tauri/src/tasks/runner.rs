@@ -11,12 +11,15 @@ use crate::error::{AppError, AppResult};
 use crate::learning::mastery::build_mastery_summary_sorted;
 use crate::learning::mistakes::{MistakeListFilter, mistake_get, mistakes_list};
 use crate::learning::preview::build_prereq_context;
-use crate::research::{PaperTldrCard, PaperView, ReproChecklistItem, research_paper_get, research_paper_get_by_material};
+use crate::research::{
+    PaperNoteView, PaperTldrCard, PaperView, ReproChecklistItem,
+    research_note_list, research_paper_get, research_paper_get_by_material,
+};
 use crate::settings;
 use crate::skills::executor::{
     FlashcardsEnvelope, KnowledgePointsEnvelope, QuestionsEnvelope, ReduceInputs, ScopeContext,
-    ScopeSectionItem, execute_llm_step, execute_reduce_step, execute_render_step,
-    execute_retrieve_step, execute_validate_step, execute_vision_step,
+    ScopeSectionItem, build_paper_map_items, execute_llm_step, execute_reduce_step,
+    execute_render_step, execute_retrieve_step, execute_validate_step, execute_vision_step,
     persist_document_artifact_with_options, persist_flashcards_from_skill,
     persist_knowledge_points, persist_mistake_classification, persist_questions_from_skill,
     persist_questions_from_skill_returning_ids, plan_section_batches, resolve_ctx_ref,
@@ -82,6 +85,7 @@ pub(crate) fn resolve_detail_param(def: &SkillDefinition, req: &RunSkillRequest)
 }
 
 fn materialize_steps(
+    conn: &rusqlite::Connection,
     def: &SkillDefinition,
     scope: &ScopeContext,
     detail: &str,
@@ -93,6 +97,15 @@ fn materialize_steps(
         if step.step_use == StepKind::Map {
             let over = step.over.as_deref().unwrap_or("sections");
             let items: Vec<ScopeSectionItem> = match over {
+                "papers" => {
+                    let paper_items = build_paper_map_items(conn, scope)?;
+                    if paper_items.is_empty() {
+                        return Err(AppError::invalid_input(
+                            "No papers found in target scope for 'over: papers' map step",
+                        ));
+                    }
+                    paper_items
+                }
                 "batches" => {
                     let max_tokens = step
                         .with
@@ -127,6 +140,26 @@ fn materialize_steps(
                     });
                     ord += 1;
                 }
+            }
+        } else if step.step_use == StepKind::Parallel {
+            let branch_count = step.steps.len();
+            for (idx, branch) in step.steps.iter().enumerate() {
+                let step_key = format!("{}:{}", step.id, branch.id);
+                let input_json = serde_json::to_string(&serde_json::json!({
+                    "parallelStepId": step.id,
+                    "branchId": branch.id,
+                    "branchIndex": idx,
+                    "branchCount": branch_count,
+                }))?;
+                out.push(NewTaskStep {
+                    id: Uuid::now_v7().to_string(),
+                    step_key,
+                    ord,
+                    title: format!("{}: {}", step.id, branch.id),
+                    step_kind: branch.step_use.as_str().to_string(),
+                    input_json,
+                });
+                ord += 1;
             }
         } else {
             let input_json = serde_json::to_string(&serde_json::json!({
@@ -170,7 +203,197 @@ fn extract_paper_ids_from_extra_params(extra: &serde_json::Value) -> Option<Vec<
     if ids.is_empty() { None } else { Some(ids) }
 }
 
-fn format_single_paper_context(p: &PaperView) -> String {
+fn truncate_context_str(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn format_paper_citation_label(p: &PaperView) -> String {
+    let author_part = if let Some(first) = p.authors.first() {
+        let surname = first
+            .split(',')
+            .next()
+            .and_then(|part| part.split_whitespace().last())
+            .unwrap_or(first.trim());
+        match p.authors.len() {
+            1 => surname.to_string(),
+            2 => {
+                let second = p.authors[1]
+                    .split(',')
+                    .next()
+                    .and_then(|part| part.split_whitespace().last())
+                    .unwrap_or(p.authors[1].trim());
+                format!("{surname} & {second}")
+            }
+            _ => format!("{surname} et al."),
+        }
+    } else {
+        truncate_context_str(&p.title, 40)
+    };
+    match p.year {
+        Some(y) => format!("{author_part}, {y}"),
+        None => author_part,
+    }
+}
+
+fn format_tldr_summary(tldr_json: Option<&str>) -> Option<String> {
+    let raw = tldr_json?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(card) = serde_json::from_str::<PaperTldrCard>(raw) {
+        let mut parts = Vec::new();
+        if !card.research_question.trim().is_empty() {
+            parts.push(format!(
+                "  - Research Question: {}",
+                truncate_context_str(&card.research_question, 260)
+            ));
+        }
+        if !card.core_hypothesis.trim().is_empty() {
+            parts.push(format!(
+                "  - Core Hypothesis: {}",
+                truncate_context_str(&card.core_hypothesis, 260)
+            ));
+        }
+        if !card.methodology.trim().is_empty() {
+            parts.push(format!(
+                "  - Methodology: {}",
+                truncate_context_str(&card.methodology, 360)
+            ));
+        }
+        if !card.datasets_and_baselines.is_empty() {
+            parts.push(format!(
+                "  - Datasets & Baselines: {}",
+                truncate_context_str(&card.datasets_and_baselines.join("; "), 260)
+            ));
+        }
+        if !card.key_findings.is_empty() {
+            parts.push(format!(
+                "  - Key Findings: {}",
+                truncate_context_str(&card.key_findings.join("; "), 360)
+            ));
+        }
+        if !card.novelty.is_empty() {
+            parts.push(format!(
+                "  - Novelty: {}",
+                truncate_context_str(&card.novelty.join("; "), 260)
+            ));
+        }
+        if !card.limitations.is_empty() {
+            parts.push(format!(
+                "  - Limitations: {}",
+                truncate_context_str(&card.limitations.join("; "), 300)
+            ));
+        }
+        if !card.code_and_data_links.is_empty() {
+            parts.push(format!(
+                "  - Code/Data: {}",
+                truncate_context_str(&card.code_and_data_links.join(", "), 200)
+            ));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        return Some(format!("Saved Quick-Card (TL;DR):\n{}", parts.join("\n")));
+    }
+    Some(format!(
+        "Saved Quick-Card (TL;DR): {}",
+        truncate_context_str(raw, 600)
+    ))
+}
+
+fn format_repro_checklist_summary(
+    repro_json: Option<&str>,
+    max_items: usize,
+) -> Option<String> {
+    let raw = repro_json?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(items) = serde_json::from_str::<Vec<ReproChecklistItem>>(raw)
+        && !items.is_empty()
+    {
+        let present = items
+            .iter()
+            .filter(|i| i.checked || i.status.eq_ignore_ascii_case("present"))
+            .count();
+        let mut lines = vec![format!(
+            "Saved Reproducibility Checklist ({present}/{} present):",
+            items.len()
+        )];
+        for item in items.iter().take(max_items) {
+            let status = if !item.status.trim().is_empty() {
+                item.status.trim()
+            } else if item.checked {
+                "present"
+            } else {
+                "missing"
+            };
+            let cat = if item.category.trim().is_empty() {
+                "General"
+            } else {
+                item.category.trim()
+            };
+            let cite = item
+                .evidence_citation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!(" {c}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  - [{status}] ({cat}) {}{cite}",
+                truncate_context_str(&item.item, 180)
+            ));
+        }
+        if items.len() > max_items {
+            lines.push(format!("  - ... ({} more items)", items.len() - max_items));
+        }
+        return Some(lines.join("\n"));
+    }
+    Some(format!(
+        "Saved Reproducibility Checklist: {}",
+        truncate_context_str(raw, 600)
+    ))
+}
+
+fn format_paper_notes_summary(notes: &[PaperNoteView], max_notes: usize) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("Saved Paper Notes ({}):", notes.len())];
+    for note in notes.iter().take(max_notes) {
+        let kind = note.note_kind.as_str();
+        let quote_seg = note
+            .quote_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|q| format!(" Quote: \"{}\" |", truncate_context_str(q, 160)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  - [p.{} | {kind}]{quote_seg} Note: {}",
+            note.page_number.max(1),
+            truncate_context_str(&note.content_md, 320)
+        ));
+    }
+    if notes.len() > max_notes {
+        lines.push(format!("  - ... ({} more notes)", notes.len() - max_notes));
+    }
+    Some(lines.join("\n"))
+}
+
+fn format_single_paper_context_with_limits(
+    p: &PaperView,
+    notes: &[PaperNoteView],
+    max_notes: usize,
+    max_repro_items: usize,
+) -> String {
     let mut lines = vec![format!("Title: {}", p.title)];
     if !p.authors.is_empty() {
         lines.push(format!("Authors: {}", p.authors.join(", ")));
@@ -189,19 +412,47 @@ fn format_single_paper_context(p: &PaperView) -> String {
     }
     lines.push(format!(
         "PDF Indexed: {}",
-        if p.material_id.is_some() { "yes" } else { "no (metadata-only)" }
+        if p.material_id.is_some() {
+            "yes"
+        } else {
+            "no (metadata-only)"
+        }
     ));
-    if let Some(ref ab) = p.abstract_text {
+    if let Some(ref ab) = p.abstract_text
+        && !ab.trim().is_empty()
+    {
         lines.push(format!("Abstract: {}", ab.trim()));
+    }
+    if let Some(tldr) = format_tldr_summary(p.tldr_json.as_deref()) {
+        lines.push(tldr);
+    }
+    if let Some(repro) =
+        format_repro_checklist_summary(p.repro_checklist_json.as_deref(), max_repro_items)
+    {
+        lines.push(repro);
+    }
+    if let Some(notes_block) = format_paper_notes_summary(notes, max_notes) {
+        lines.push(notes_block);
     }
     lines.join("\n")
 }
 
-fn format_multi_papers_context(papers: &[PaperView]) -> String {
+pub(crate) fn format_single_paper_context(p: &PaperView, notes: &[PaperNoteView]) -> String {
+    format_single_paper_context_with_limits(p, notes, 12, 16)
+}
+
+pub(crate) fn format_multi_papers_context(papers: &[(PaperView, Vec<PaperNoteView>)]) -> String {
+    let (max_notes, max_repro) = if papers.len() > 12 { (3, 6) } else { (6, 10) };
     papers
         .iter()
         .enumerate()
-        .map(|(idx, p)| format!("[P{}]\n{}", idx + 1, format_single_paper_context(p)))
+        .map(|(idx, (p, notes))| {
+            format!(
+                "[P{}]\n{}",
+                idx + 1,
+                format_single_paper_context_with_limits(p, notes, max_notes, max_repro)
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n---\n\n")
 }
@@ -453,7 +704,7 @@ fn create_and_prepare_task(
             extra_params,
         };
         let params_json = serde_json::to_string(&persisted_params)?;
-        let steps = materialize_steps(&skill.definition, &scope, &detail)?;
+        let steps = materialize_steps(&conn, &skill.definition, &scope, &detail)?;
         let task_id = Uuid::now_v7().to_string();
 
         let view = create_task_with_steps(
@@ -802,10 +1053,12 @@ async fn execute_single_step_record(
         )
         .await
         .map(|(out, usage, cost)| (out, usage.prompt_tokens, usage.completion_tokens, cost)),
-        StepKind::Map | StepKind::Reduce => Err(AppError::skill_invalid(format!(
-            "Unexpected nested step kind '{}' in single step runner",
-            step_def.step_use.as_str()
-        ))),
+        StepKind::Map | StepKind::Reduce | StepKind::Parallel => {
+            Err(AppError::skill_invalid(format!(
+                "Unexpected nested step kind '{}' in single step runner",
+                step_def.step_use.as_str()
+            )))
+        }
     };
 
     match exec_result {
@@ -909,6 +1162,10 @@ async fn execute_task_loop(
                 "skillId".to_string(),
                 serde_json::Value::String(skill_bundle.definition.id.clone()),
             );
+            extra_map.insert(
+                "skillStage".to_string(),
+                serde_json::Value::String(skill_bundle.definition.stage.clone()),
+            );
             let raw_addon_ids = extract_addon_ids_from_extra_params(&persisted.extra_params);
             let resolved_addons = resolve_addon_skill_guidance(
                 &conn,
@@ -978,7 +1235,10 @@ async fn execute_task_loop(
                 );
             }
 
-            if matches!(skill_bundle.definition.stage.as_str(), "review" | "mistakes") {
+            if matches!(
+                skill_bundle.definition.stage.as_str(),
+                "learn" | "practice" | "review" | "mistakes"
+            ) {
                 if let Ok(summary) = build_mastery_summary_sorted(
                     &conn,
                     scope.course_id.as_deref(),
@@ -1044,21 +1304,27 @@ async fn execute_task_loop(
                 if let Some(ref pid) = resolved_single_paper_id
                     && let Ok(paper) = research_paper_get(&conn, pid)
                 {
+                    let notes = research_note_list(&conn, &paper.id, None).unwrap_or_default();
                     extra_map.insert(
                         "resolvedPaperId".to_string(),
                         serde_json::Value::String(paper.id.clone()),
                     );
                     extra_map.insert(
                         "paperContext".to_string(),
-                        serde_json::Value::String(format_single_paper_context(&paper)),
+                        serde_json::Value::String(format_single_paper_context(&paper, &notes)),
+                    );
+                    extra_map.insert(
+                        "paperNotes".to_string(),
+                        serde_json::to_value(&notes).unwrap_or_default(),
                     );
                 }
 
                 if persisted.request.scope_kind == "research_project" {
-                    let mut proj_papers = Vec::new();
+                    let mut proj_papers: Vec<(PaperView, Vec<PaperNoteView>)> = Vec::new();
                     for pid in &scope.paper_ids {
                         if let Ok(p) = research_paper_get(&conn, pid) {
-                            proj_papers.push(p);
+                            let notes = research_note_list(&conn, &p.id, None).unwrap_or_default();
+                            proj_papers.push((p, notes));
                         }
                     }
                     extra_map.insert(
@@ -1109,6 +1375,7 @@ async fn execute_task_loop(
             "count": 5,
             "questionTypes": [],
             "kpIds": [],
+            "step_outputs": {},
         });
         if let Some(extra_obj) = persisted.extra_params.as_object()
             && let Some(root_obj) = root_ctx.as_object_mut()
@@ -1145,6 +1412,27 @@ async fn execute_task_loop(
                                 && rec.view.status != TaskStepStatus::Skipped
                         })
                         .map(|(_, rec)| rec)
+                        .collect();
+                    to_skip.sort_by_key(|rec| rec.view.ord);
+                    if !to_skip.is_empty() {
+                        let mut conn =
+                            state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                        for rec in to_skip {
+                            checkpoint_step_skipped(&mut conn, task_id, &rec.view.id)?;
+                        }
+                    }
+                } else if step_def.step_use == StepKind::Parallel {
+                    let mut to_skip: Vec<&TaskStepRecord> = step_def
+                        .steps
+                        .iter()
+                        .filter_map(|branch| {
+                            let key = format!("{}:{}", step_def.id, branch.id);
+                            step_by_key.get(&key)
+                        })
+                        .filter(|rec| {
+                            rec.view.status != TaskStepStatus::Completed
+                                && rec.view.status != TaskStepStatus::Skipped
+                        })
                         .collect();
                     to_skip.sort_by_key(|rec| rec.view.ord);
                     if !to_skip.is_empty() {
@@ -1226,6 +1514,92 @@ async fn execute_task_loop(
                                         );
                                     }
 
+                                    // For `over: "papers"`, inject this paper's metadata, TLDR,
+                                    // reproducibility checklist, and saved paper notes.
+                                    if let Some(ref pid) = item.paper_id {
+                                        let loaded = {
+                                            let conn = state
+                                                .db
+                                                .lock()
+                                                .map_err(|_| AppError::db("DB lock poisoned"));
+                                            match conn {
+                                                Ok(guard) => research_paper_get(&guard, pid).map(|p| {
+                                                    let notes = research_note_list(&guard, &p.id, None)
+                                                        .unwrap_or_default();
+                                                    (p, notes)
+                                                }),
+                                                Err(e) => Err(e),
+                                            }
+                                        };
+                                        match loaded {
+                                            Ok((paper, notes)) => {
+                                                let paper_ctx_str =
+                                                    format_single_paper_context(&paper, &notes);
+                                                let cite_label =
+                                                    format_paper_citation_label(&paper);
+                                                let tldr_val = paper
+                                                    .tldr_json
+                                                    .as_deref()
+                                                    .and_then(|s| {
+                                                        serde_json::from_str::<PaperTldrCard>(s).ok()
+                                                    })
+                                                    .and_then(|c| serde_json::to_value(c).ok())
+                                                    .unwrap_or(serde_json::Value::Null);
+                                                let repro_val = paper
+                                                    .repro_checklist_json
+                                                    .as_deref()
+                                                    .and_then(|s| {
+                                                        serde_json::from_str::<
+                                                            Vec<ReproChecklistItem>,
+                                                        >(s)
+                                                        .ok()
+                                                    })
+                                                    .and_then(|c| serde_json::to_value(c).ok())
+                                                    .unwrap_or(serde_json::Value::Null);
+                                                if let Some(obj) = item_ctx.as_object_mut() {
+                                                    obj.insert(
+                                                        "paper".to_string(),
+                                                        serde_json::to_value(&paper)
+                                                            .unwrap_or_default(),
+                                                    );
+                                                    obj.insert(
+                                                        "paperId".to_string(),
+                                                        serde_json::Value::String(paper.id.clone()),
+                                                    );
+                                                    obj.insert(
+                                                        "paperIndex".to_string(),
+                                                        serde_json::Value::from(idx + 1),
+                                                    );
+                                                    obj.insert(
+                                                        "paperCitationLabel".to_string(),
+                                                        serde_json::Value::String(cite_label),
+                                                    );
+                                                    obj.insert(
+                                                        "paperHasPdf".to_string(),
+                                                        serde_json::Value::Bool(
+                                                            !item.material_id.trim().is_empty(),
+                                                        ),
+                                                    );
+                                                    obj.insert(
+                                                        "paperContext".to_string(),
+                                                        serde_json::Value::String(paper_ctx_str),
+                                                    );
+                                                    obj.insert(
+                                                        "paperNotes".to_string(),
+                                                        serde_json::to_value(&notes)
+                                                            .unwrap_or_default(),
+                                                    );
+                                                    obj.insert("paperTldr".to_string(), tldr_val);
+                                                    obj.insert(
+                                                        "paperReproChecklist".to_string(),
+                                                        repro_val,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => return (idx, Err(e)),
+                                        }
+                                    }
+
                                     let mut last_output: Option<serde_json::Value> = None;
                                     for sub_def in sub_defs.iter() {
                                         let Some(sub_rec) = subs.get(&sub_def.id) else {
@@ -1271,6 +1645,8 @@ async fn execute_task_loop(
                                         idx,
                                         Ok(serde_json::json!({
                                             "itemIndex": idx,
+                                            "itemTitle": item.title,
+                                            "paperId": item.paper_id,
                                             "output": last_output.unwrap_or(serde_json::Value::Null),
                                         })),
                                     )
@@ -1298,7 +1674,159 @@ async fn execute_task_loop(
                     if let Some(e) = first_err {
                         return Err(e);
                     }
+                    let formatted_map_text = collected
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, entry)| {
+                            let title = entry
+                                .get("itemTitle")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Item");
+                            let body = match entry.get("output").unwrap_or(entry) {
+                                serde_json::Value::String(s) => s.trim().to_string(),
+                                serde_json::Value::Null => String::new(),
+                                other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                            };
+                            if body.is_empty() {
+                                None
+                            } else {
+                                Some(format!("### [P{}] {title}\n{body}", i + 1))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n---\n\n");
+                    if let Some(obj) = root_ctx.as_object_mut() {
+                        obj.insert(
+                            step_def.id.clone(),
+                            serde_json::json!({
+                                "output": collected,
+                                "text": formatted_map_text,
+                            }),
+                        );
+                        if let Some(step_outputs) =
+                            obj.get_mut("step_outputs").and_then(|v| v.as_object_mut())
+                        {
+                            step_outputs.insert(
+                                step_def.id.clone(),
+                                serde_json::Value::Array(collected.clone()),
+                            );
+                        }
+                    }
                     map_results.insert(step_def.id.clone(), collected);
+                }
+                StepKind::Parallel => {
+                    let concurrency = step_def
+                        .with
+                        .get("max_concurrency")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1, 8))
+                        .unwrap_or(MAP_CONCURRENCY);
+
+                    let mut branches: Vec<(usize, SkillStepDef, TaskStepRecord)> =
+                        Vec::with_capacity(step_def.steps.len());
+                    for (idx, branch_def) in step_def.steps.iter().enumerate() {
+                        let key = format!("{}:{}", step_def.id, branch_def.id);
+                        let rec = step_by_key.get(&key).cloned().ok_or_else(|| {
+                            AppError::db(format!(
+                                "Missing materialized parallel branch task_step '{key}'"
+                            ))
+                        })?;
+                        branches.push((idx, branch_def.clone(), rec));
+                    }
+
+                    let base_ctx_arc = Arc::new(root_ctx.clone());
+                    let scope_arc = Arc::new(scope.clone());
+
+                    let branch_outcomes: Vec<(usize, String, AppResult<Option<serde_json::Value>>)> =
+                        stream::iter(branches)
+                            .map(|(idx, branch_def, branch_rec)| {
+                                let state = Arc::clone(state);
+                                let env = Arc::clone(&env);
+                                let base_ctx = Arc::clone(&base_ctx_arc);
+                                let scope_ref = Arc::clone(&scope_arc);
+                                let cancel = cancel.clone();
+                                let emit = Arc::clone(&emit);
+                                let tid = task_id.to_string();
+                                let branch_id = branch_def.id.clone();
+
+                                async move {
+                                    let res = execute_single_step_record(
+                                        &state,
+                                        StepExecArgs {
+                                            task_id: &tid,
+                                            step_rec: &branch_rec,
+                                            step_def: &branch_def,
+                                            scope: &scope_ref,
+                                            item: None,
+                                            env: &env,
+                                            ctx_val: &base_ctx,
+                                            cancel: &cancel,
+                                            emit: &emit,
+                                        },
+                                    )
+                                    .await;
+                                    (idx, branch_id, res)
+                                }
+                            })
+                            .buffer_unordered(concurrency)
+                            .collect()
+                            .await;
+
+                    let mut sorted_outcomes = branch_outcomes;
+                    sorted_outcomes.sort_by_key(|(idx, _, _)| *idx);
+
+                    let mut first_err: Option<AppError> = None;
+                    let mut branch_outputs = serde_json::Map::new();
+                    let mut parallel_entry = serde_json::Map::new();
+                    for (_idx, branch_id, res) in sorted_outcomes {
+                        match res {
+                            Ok(Some(val)) => {
+                                branch_outputs.insert(branch_id.clone(), val.clone());
+                                parallel_entry.insert(
+                                    branch_id,
+                                    serde_json::json!({ "output": val }),
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = first_err {
+                        return Err(e);
+                    }
+
+                    parallel_entry.insert(
+                        "output".to_string(),
+                        serde_json::Value::Object(branch_outputs.clone()),
+                    );
+                    if let Some(obj) = root_ctx.as_object_mut() {
+                        obj.insert(
+                            step_def.id.clone(),
+                            serde_json::Value::Object(parallel_entry),
+                        );
+                        if let Some(step_outputs) =
+                            obj.get_mut("step_outputs").and_then(|v| v.as_object_mut())
+                        {
+                            for (bid, val) in &branch_outputs {
+                                step_outputs.insert(bid.clone(), val.clone());
+                                step_outputs
+                                    .insert(format!("{}:{bid}", step_def.id), val.clone());
+                            }
+                            step_outputs.insert(
+                                step_def.id.clone(),
+                                serde_json::Value::Object(branch_outputs.clone()),
+                            );
+                        }
+                        for (bid, val) in branch_outputs {
+                            if !obj.contains_key(&bid) {
+                                obj.insert(bid, serde_json::json!({ "output": val }));
+                            }
+                        }
+                    }
                 }
                 StepKind::Reduce => {
                     let rec = step_by_key.get(&step_def.id).ok_or_else(|| {
@@ -1408,6 +1936,11 @@ async fn execute_task_loop(
                             step_def.id.clone(),
                             serde_json::json!({ "output": out_ctx }),
                         );
+                        if let Some(step_outputs) =
+                            obj.get_mut("step_outputs").and_then(|v| v.as_object_mut())
+                        {
+                            step_outputs.insert(step_def.id.clone(), out_ctx);
+                        }
                     }
                 }
                 _ => {
@@ -1435,6 +1968,11 @@ async fn execute_task_loop(
                             step_def.id.clone(),
                             serde_json::json!({ "output": val }),
                         );
+                        if let Some(step_outputs) =
+                            obj.get_mut("step_outputs").and_then(|v| v.as_object_mut())
+                        {
+                            step_outputs.insert(step_def.id.clone(), val);
+                        }
                     }
                 }
             }
