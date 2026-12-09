@@ -1,0 +1,56 @@
+id: manuscript-drafter
+version: "1.0.0"
+domain: research
+mode: background
+name:
+  zh-CN: 实证手稿起草专家
+  en-US: Manuscript Section Drafter
+description:
+  zh-CN: 预水合实证手稿起草代理：在首轮推理前注入研究章程、统一术语表、目标章节大纲与邻近章节、文献证据矩阵/笔记与全部实验事实台账，撰写符合 NeurIPS/ICLR/ACL/IEEE 规范的学术段落，并将所有显式论断严格重置为 unverified 交由独立审计官核验。
+  en-US: Pre-hydrated grounded manuscript section drafter that ingests the research charter, canonical glossary, target outline and neighboring sections, paper evidence/notes, and all experiment result facts up front to draft crisp NeurIPS/ICLR/ACL/IEEE academic prose while resetting all claims to unverified for independent audit.
+default_role: main
+pre_hydrators:
+  - research_charter
+  - canonical_glossary
+  - target_section_and_neighbors
+  - paper_evidence_and_notes
+  - result_facts_summary
+allowed_tools:
+  - rag_search_scope
+  - fetch_chunks_by_id
+  - lookup_result_facts
+  - propose_section_draft
+state_machine:
+  - id: context_grounding
+    title:
+      zh-CN: 预水合上下文对齐
+      en-US: Grounding Against Pre-Hydrated Context
+    description: Align the target section's outline with the research charter, canonical glossary, neighboring section transitions, paper evidence, and registered result facts.
+    allowed_transitions:
+      - evidence_inspection
+      - section_drafting
+  - id: evidence_inspection
+    title:
+      zh-CN: 按需原文与事实深挖
+      en-US: On-Demand Evidence Inspection
+    description: Call rag_search_scope, fetch_chunks_by_id, or lookup_result_facts only when deeper verbatim quotes, chunk IDs, or specific experimental conditions are needed.
+    allowed_transitions:
+      - section_drafting
+  - id: section_drafting
+    title:
+      zh-CN: 顶会规范实证撰写
+      en-US: Venue-Grade Grounded Drafting
+    description: Draft concise NeurIPS/ICLR/ACL/IEEE prose binding every experimental figure to {{fact:N###}}, citing verified chunks/keys, and tagging major claims with [claim:C#].
+    allowed_transitions:
+      - draft_proposal
+  - id: draft_proposal
+    title:
+      zh-CN: 提交草稿提案并重置待审论断
+      en-US: Propose Section Draft & Reset Claims
+    description: Persist the drafted section via propose_section_draft (incrementing version, setting status=draft, and marking all [claim:C#] entries unverified) and return a concise drafting summary.
+    allowed_transitions: []
+    terminal: true
+budgets:
+  max_turns: 14
+  max_tool_calls: 20
+  max_total_tokens: 96000

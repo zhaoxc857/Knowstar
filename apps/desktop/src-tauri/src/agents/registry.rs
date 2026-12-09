@@ -127,6 +127,53 @@ pub const BUILTIN_AGENT_ASSETS: &[BuiltinAgentAsset] = &[
             ),
         ],
     },
+    // === P2 Research Agents ===
+    BuiltinAgentAsset {
+        id: "manuscript-drafter",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/manuscript-drafter/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/manuscript-drafter/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/manuscript-drafter/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    BuiltinAgentAsset {
+        id: "research-design-advisor",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/research-design-advisor/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/research-design-advisor/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/research-design-advisor/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -230,7 +277,7 @@ mod tests {
     #[test]
     fn builtin_registry_parses_all_builtin_agents_and_prompts() {
         let registry = AgentRegistry::try_builtin().expect("builtin agents must parse");
-        assert_eq!(registry.len(), 5);
+        assert_eq!(registry.len(), 7);
 
         let ids: Vec<&str> = registry.list().iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
@@ -243,13 +290,16 @@ mod tests {
                 // === End P2 Learning Agent ===
                 "literature-scout",
                 "claim-citation-auditor",
+                // === P2 Research Agents ===
+                "manuscript-drafter",
+                "research-design-advisor",
             ]
         );
 
         assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 3);
-        assert_eq!(registry.list_by_domain(AgentDomain::Research).len(), 2);
+        assert_eq!(registry.list_by_domain(AgentDomain::Research).len(), 4);
         assert_eq!(registry.list_by_mode(AgentMode::Interactive).len(), 3);
-        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 2);
+        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 4);
 
         let ctx = json!({
             "state": { "phase": "diagnose", "hint_tier": 1, "attempts": 1, "probe_count": 1, "turn_count": 1 },
@@ -451,4 +501,58 @@ mod tests {
         assert!(diag.state_machine.last().unwrap().terminal);
     }
     // === End P2 Learning Agent ===
+
+    // === P2 Research Agents ===
+    #[test]
+    fn p2_research_agents_have_expected_roles_allowlists_and_modes() {
+        let registry = AgentRegistry::builtin();
+
+        let drafter = registry.get("manuscript-drafter").unwrap();
+        assert_eq!(drafter.domain, AgentDomain::Research);
+        assert_eq!(drafter.mode, AgentMode::Background);
+        assert_eq!(drafter.default_role, ModelRole::Main);
+        assert_eq!(
+            drafter.allowed_tools,
+            vec![
+                "rag_search_scope",
+                "fetch_chunks_by_id",
+                "lookup_result_facts",
+                "propose_section_draft",
+            ]
+        );
+        assert!(
+            !drafter.allows_tool("record_claim_audit"),
+            "manuscript-drafter must NEVER hold record_claim_audit"
+        );
+
+        let advisor = registry.get("research-design-advisor").unwrap();
+        assert_eq!(advisor.domain, AgentDomain::Research);
+        assert_eq!(advisor.mode, AgentMode::Background);
+        assert_eq!(advisor.default_role, ModelRole::Main);
+        assert_eq!(advisor.escalation_role, Some(ModelRole::Reasoner));
+        assert_eq!(
+            advisor.allowed_tools,
+            vec![
+                "search_academic_providers",
+                "read_paper_summary",
+                "propose_charter_patch",
+            ]
+        );
+
+        for mode in ["scoping", "red_team"] {
+            let ctx = json!({
+                "advisorMode": mode,
+                "charterContext": "RQ: Sparse attention",
+                "paperEvidenceContext": "Baseline: FlashAttention-2",
+                "paperNotesContext": "Note 1",
+                "userQuestion": "Stress-test our evaluation protocol"
+            });
+            for locale in ["zh-CN", "en-US"] {
+                let rendered = advisor.render_prompt(locale, &ctx).unwrap();
+                assert!(rendered.contains("<!-- SYSTEM -->"));
+                assert!(rendered.contains("<!-- USER -->"));
+                assert!(rendered.contains(mode));
+            }
+        }
+    }
 }

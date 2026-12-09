@@ -6,8 +6,10 @@ import {
   Compass,
   Edit3,
   Loader2,
+  Lock,
   Plus,
   Save,
+  Scale,
   ShieldAlert,
   Sparkles,
   XCircle,
@@ -22,6 +24,8 @@ import { api, type PaperView } from "@/lib/ipc";
 import {
   researchWorkbenchApi,
   type CharterStatus,
+  type DesignAdvisorMode,
+  type DesignAdvisorRunResult,
   type PaperEvidence,
   type ResearchScreening,
   type ScreeningDecisionItem,
@@ -84,6 +88,11 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
   const [approvalNote, setApprovalNote] = useState("");
   const [scoutSummary, setScoutSummary] = useState<string | null>(null);
   const [activeScoutTask, setActiveScoutTask] = useState<WorkbenchTaskView | null>(null);
+
+  // P2 Research Design Advisor state (Scoping | Red-Team Protocol Critic)
+  const [advisorMode, setAdvisorMode] = useState<DesignAdvisorMode>("scoping");
+  const [advisorQuestion, setAdvisorQuestion] = useState("");
+  const [lastAdvisorRun, setLastAdvisorRun] = useState<DesignAdvisorRunResult | null>(null);
 
   // Evidence matrix editor state
   const [editingEvidence, setEditingEvidence] = useState<{
@@ -234,6 +243,45 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
         qc.invalidateQueries({ queryKey: ["researchScreening", projectId] }),
         qc.invalidateQueries({ queryKey: ["researchScoutTasks", projectId] }),
       ]);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const runDesignAdvisorMutation = useMutation({
+    mutationFn: () =>
+      researchWorkbenchApi.runDesignAdvisor(
+        {
+          projectId,
+          mode: advisorMode,
+          question: advisorQuestion.trim() || null,
+          outLang: i18n.language,
+        },
+        (ev) => applyTaskEventToCache(qc, ev),
+      ),
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSuccess: async (res) => {
+      setLastAdvisorRun(res);
+      if (res.patchApplied && res.charter) {
+        const c = res.charter;
+        setRq(c.rq ?? "");
+        setSubQuestionsText((c.subQuestions ?? []).join("\n"));
+        setScopeIn(c.scopeIn ?? "");
+        setScopeOut(c.scopeOut ?? "");
+        const crit = c.screeningCriteria ?? {};
+        setInclusionCriteria(typeof crit.inclusion === "string" ? crit.inclusion : "");
+        setExclusionCriteria(typeof crit.exclusion === "string" ? crit.exclusion : "");
+        setTargetVenue(c.targetVenue || "neurips");
+        setCharterStatus(c.status ?? "draft");
+        setNotice(t("p2Research.designAdvisor.appliedNotice", { mode: res.mode }));
+        await qc.invalidateQueries({ queryKey: ["researchCharter", projectId] });
+      } else if (res.charterLocked) {
+        setNotice(t("p2Research.designAdvisor.lockedNotice", { mode: res.mode }));
+      } else {
+        setNotice(t("p2Research.designAdvisor.completedNotice", { mode: res.mode }));
+      }
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -507,6 +555,136 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
               />
             </div>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* 1b. P2 Research Design Advisor (Socratic RQ Scoping & Red-Team Protocol Critic) */}
+      <Card data-testid="design-advisor-card">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+          <div>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Scale className="size-4 text-primary" />
+              {t("p2Research.designAdvisor.title")}
+            </CardTitle>
+            <CardDescription className="text-xs">
+              {t("p2Research.designAdvisor.desc")}
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant={advisorMode === "scoping" ? "default" : "outline"}
+              data-testid="advisor-mode-scoping"
+              onClick={() => setAdvisorMode("scoping")}
+              className="h-7 px-2.5 text-xs"
+            >
+              {t("p2Research.designAdvisor.modeScoping")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={advisorMode === "red_team" ? "destructive" : "outline"}
+              data-testid="advisor-mode-red-team"
+              onClick={() => setAdvisorMode("red_team")}
+              className="h-7 px-2.5 text-xs"
+            >
+              <ShieldAlert className="size-3.5" />
+              {t("p2Research.designAdvisor.modeRedTeam")}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          <div className="flex flex-wrap items-start gap-2">
+            <Textarea
+              data-testid="advisor-question-input"
+              rows={2}
+              value={advisorQuestion}
+              onChange={(e) => setAdvisorQuestion(e.target.value)}
+              placeholder={t("p2Research.designAdvisor.promptPlaceholder")}
+              className="min-w-[260px] flex-1 text-xs"
+            />
+            <Button
+              type="button"
+              size="sm"
+              data-testid="run-design-advisor-btn"
+              disabled={runDesignAdvisorMutation.isPending}
+              onClick={() => runDesignAdvisorMutation.mutate()}
+              className="shrink-0"
+            >
+              {runDesignAdvisorMutation.isPending ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Scale className="size-3.5" />
+              )}
+              {runDesignAdvisorMutation.isPending
+                ? t("p2Research.designAdvisor.running")
+                : t("p2Research.designAdvisor.runBtn")}
+            </Button>
+          </div>
+
+          {lastAdvisorRun && (
+            <div
+              data-testid="design-advisor-result"
+              className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-foreground">
+                  {t("p2Research.designAdvisor.critiqueTitle")}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge data-testid="advisor-role-badge" className="bg-muted text-[10px]">
+                    {t("p2Research.designAdvisor.roleBadge", { role: lastAdvisorRun.roleUsed })}
+                  </Badge>
+                  {lastAdvisorRun.patchApplied ? (
+                    <Badge
+                      data-testid="advisor-patch-status-badge"
+                      className="border-emerald-500/40 bg-emerald-500/15 text-[10px] text-emerald-700 dark:text-emerald-300"
+                    >
+                      <CheckCircle2 className="mr-1 size-3" />
+                      {t("p2Research.designAdvisor.patchAppliedBadge")}
+                    </Badge>
+                  ) : lastAdvisorRun.charterLocked ? (
+                    <Badge
+                      data-testid="advisor-patch-status-badge"
+                      className="border-amber-500/40 bg-amber-500/15 text-[10px] text-amber-800 dark:text-amber-200"
+                    >
+                      <Lock className="mr-1 size-3" />
+                      {t("p2Research.designAdvisor.charterLockedBadge")}
+                    </Badge>
+                  ) : (
+                    <Badge
+                      data-testid="advisor-patch-status-badge"
+                      className="bg-muted text-[10px] text-muted-foreground"
+                    >
+                      {t("p2Research.designAdvisor.noPatchBadge")}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              {lastAdvisorRun.outcome.finalText && (
+                <p
+                  data-testid="advisor-critique-text"
+                  className="whitespace-pre-wrap text-xs text-foreground"
+                >
+                  {lastAdvisorRun.outcome.finalText}
+                </p>
+              )}
+              {lastAdvisorRun.proposedPatch != null && (
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    {t("p2Research.designAdvisor.proposedPatchTitle")}
+                  </div>
+                  <pre
+                    data-testid="advisor-proposed-patch"
+                    className="max-h-48 overflow-auto rounded border border-border bg-background/80 p-2 font-mono text-[11px] text-foreground"
+                  >
+                    {JSON.stringify(lastAdvisorRun.proposedPatch, null, 2)}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
         </CardContent>
       </Card>
 

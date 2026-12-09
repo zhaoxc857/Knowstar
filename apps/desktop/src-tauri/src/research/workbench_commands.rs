@@ -13,8 +13,11 @@ use crate::error::{AppError, AppResult};
 use crate::export::preprocess::normalize_knowstar_markdown;
 use crate::research::agents_runner::{
     ApproveScoutCheckpointInput, ApproveScoutCheckpointResult, ClaimAuditorRunResult,
-    LiteratureScoutRunResult, RunClaimAuditorInput, RunLiteratureScoutInput,
-    approve_literature_scout_checkpoint, run_claim_citation_auditor, run_literature_scout,
+    DesignAdvisorRunResult, LiteratureScoutRunResult, ManuscriptDrafterRunResult,
+    PolishManuscriptSectionInput, PolishManuscriptSectionResult, RunClaimAuditorInput,
+    RunDesignAdvisorInput, RunLiteratureScoutInput, RunManuscriptDrafterInput,
+    approve_literature_scout_checkpoint, polish_manuscript_section_guarded,
+    run_claim_citation_auditor, run_design_advisor, run_literature_scout, run_manuscript_drafter,
 };
 use crate::research::library::{research_paper_list, research_project_get};
 use crate::research::linter::{ManuscriptLintReport, run_manuscript_linters};
@@ -699,6 +702,41 @@ pub fn research_manuscript_compile_artifact(
         .lock()
         .map_err(|_| AppError::db("DB lock poisoned"))?;
     compile_manuscript_to_artifact(&conn, input)
+}
+
+// --- P2 Research Writing & Design ---
+
+#[tauri::command]
+pub async fn research_run_manuscript_drafter(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: RunManuscriptDrafterInput,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<ManuscriptDrafterRunResult> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    run_manuscript_drafter(&state_arc, input, emit).await
+}
+
+#[tauri::command]
+pub async fn research_polish_manuscript_section(
+    state: State<'_, Arc<AppState>>,
+    input: PolishManuscriptSectionInput,
+) -> AppResult<PolishManuscriptSectionResult> {
+    let state_arc = Arc::clone(state.inner());
+    polish_manuscript_section_guarded(&state_arc, input).await
+}
+
+#[tauri::command]
+pub async fn research_run_design_advisor(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: RunDesignAdvisorInput,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<DesignAdvisorRunResult> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    run_design_advisor(&state_arc, input, emit).await
 }
 
 #[cfg(test)]

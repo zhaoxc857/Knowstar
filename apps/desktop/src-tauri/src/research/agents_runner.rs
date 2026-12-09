@@ -1,26 +1,35 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::agents::{AgentBudgets, AgentRegistry, is_prose_write_tool};
+use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::llm::{ChatMessage, TextCompletionRequest, Usage};
+use crate::providers;
+use crate::research::bibtex::build_academic_bibliography;
 use crate::research::library::{
-    create_or_dedup_paper, normalize_arxiv_id, normalize_doi, research_paper_list,
-    research_project_add_paper, research_project_get,
+    create_or_dedup_paper, normalize_arxiv_id, normalize_doi, research_note_list,
+    research_paper_list, research_project_add_paper, research_project_get,
 };
 use crate::research::linter::{ManuscriptLintReport, run_manuscript_linters};
-use crate::research::types::{PaperCreateInput, PaperListFilter, ProjectPaperRole};
+use crate::research::types::{
+    PaperCreateInput, PaperListFilter, PaperNoteView, PaperView, ProjectPaperRole,
+};
 use crate::research::workbench::{
-    ClaimAudit, ManuscriptSection, PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter,
-    ResearchScreening, ResultFact, ScreeningDecisionItem, ScreeningStage, batch_decide_screening,
-    get_charter, list_claim_audits, list_manuscript_sections, list_paper_evidence,
-    list_result_facts, list_screening, sha256_hex, upsert_paper_evidence,
+    CharterStatus, ClaimAudit, ClaimAuditStatus, ManuscriptSection, ManuscriptSectionStatus,
+    PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter, ResearchScreening, ResultFact,
+    ScreeningDecisionItem, ScreeningStage, batch_decide_screening, get_charter, list_claim_audits,
+    list_manuscript_sections, list_paper_evidence, list_result_facts, list_screening, sha256_hex,
+    upsert_paper_evidence,
 };
 use crate::settings::{self, ModelRole};
+use crate::skills::executor::resolve_role_target;
 use crate::skills::template::resolve_out_lang;
 use crate::state::AppState;
 use crate::tasks::agent_loop::{AgentLoopOutcome, AgentLoopRequest, run_agent_loop};
@@ -35,6 +44,7 @@ use crate::tasks::runner::{
 };
 use crate::tasks::types::{TaskEmitter, TaskEvent, TaskStatus, TaskView};
 use crate::tools::ToolRegistry;
+use crate::tools::research_tools::take_proposed_charter_patch;
 
 // ============================================================================
 // Request / Response Types
@@ -866,6 +876,7 @@ pub async fn run_claim_citation_auditor_with_tools(
         let existing_audits = list_claim_audits(&conn, &project_id, None)?;
         let existing_hashes: HashSet<String> = existing_audits
             .iter()
+            .filter(|a| a.audit_status != ClaimAuditStatus::Unverified)
             .map(|a| a.claim_hash.clone())
             .collect();
 
@@ -1183,6 +1194,2039 @@ pub async fn run_claim_citation_auditor_with_tools(
         llm_called: true,
         outcome: Some(outcome),
         audits,
+    })
+}
+
+// ============================================================================
+// P2 Research Writing & Design Types
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunManuscriptDrafterInput {
+    pub project_id: String,
+    pub section_id: String,
+    #[serde(default)]
+    pub user_focus: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub out_lang: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManuscriptDrafterRunResult {
+    pub task: TaskView,
+    pub outcome: AgentLoopOutcome,
+    pub section: ManuscriptSection,
+    pub lint_report: ManuscriptLintReport,
+    pub unverified_claims: Vec<ClaimAudit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishInvariantViolation {
+    pub category: String,
+    pub kind: String,
+    pub token: String,
+    pub before_count: usize,
+    pub after_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishInvariantCounts {
+    pub chunk_citations: usize,
+    pub bib_citations: usize,
+    pub fact_markers: usize,
+    pub claim_markers: usize,
+    pub math_formulas: usize,
+    pub numeric_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishInvariantReport {
+    pub passed: bool,
+    pub before_counts: PolishInvariantCounts,
+    pub after_counts: PolishInvariantCounts,
+    pub violations: Vec<PolishInvariantViolation>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishManuscriptSectionInput {
+    pub project_id: String,
+    pub section_id: String,
+    #[serde(default)]
+    pub target_venue: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub out_lang: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolishManuscriptSectionResult {
+    pub applied: bool,
+    pub retries_used: u32,
+    pub section: ManuscriptSection,
+    pub original_text: String,
+    pub candidate_text: String,
+    pub invariants: PolishInvariantReport,
+    pub violations: Vec<PolishInvariantViolation>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost_cny: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignAdvisorMode {
+    #[default]
+    Scoping,
+    RedTeam,
+}
+
+impl DesignAdvisorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scoping => "scoping",
+            Self::RedTeam => "red_team",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDesignAdvisorInput {
+    pub project_id: String,
+    #[serde(default)]
+    pub mode: DesignAdvisorMode,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub out_lang: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesignAdvisorRunResult {
+    pub task: TaskView,
+    pub mode: DesignAdvisorMode,
+    pub role_used: ModelRole,
+    pub outcome: AgentLoopOutcome,
+    pub charter: Option<ResearchCharter>,
+    pub charter_locked: bool,
+    pub patch_applied: bool,
+    pub proposed_patch: Option<serde_json::Value>,
+}
+
+// ============================================================================
+// P2 Pre-Hydration Formatters
+// ============================================================================
+
+fn truncate_text(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn format_full_charter_context(project_title: &str, charter: Option<&ResearchCharter>) -> String {
+    let mut base = format_charter_context(project_title, charter);
+    if let Some(c) = charter {
+        if !c.hypotheses.is_null() && c.hypotheses != json!([]) && c.hypotheses != json!({}) {
+            base.push_str(&format!(
+                "\nHypotheses JSON: {}",
+                serde_json::to_string(&c.hypotheses).unwrap_or_default()
+            ));
+        }
+        if !c.protocol.is_null() && c.protocol != json!({}) {
+            base.push_str(&format!(
+                "\nExperimental Protocol JSON: {}",
+                serde_json::to_string(&c.protocol).unwrap_or_default()
+            ));
+        }
+    }
+    base
+}
+
+fn build_ordered_sections(sections: &[ManuscriptSection]) -> Vec<ManuscriptSection> {
+    let known: HashSet<&str> = sections.iter().map(|s| s.id.as_str()).collect();
+    let mut by_parent: HashMap<Option<String>, Vec<&ManuscriptSection>> = HashMap::new();
+    for sec in sections {
+        let pid = sec
+            .parent_id
+            .as_deref()
+            .filter(|id| known.contains(id))
+            .map(ToOwned::to_owned);
+        by_parent.entry(pid).or_default().push(sec);
+    }
+    for kids in by_parent.values_mut() {
+        kids.sort_by(|a, b| a.ord.cmp(&b.ord).then_with(|| a.id.cmp(&b.id)));
+    }
+
+    let mut ordered = Vec::with_capacity(sections.len());
+    let mut visited = HashSet::new();
+
+    fn walk(
+        parent_id: Option<&str>,
+        by_parent: &HashMap<Option<String>, Vec<&ManuscriptSection>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<ManuscriptSection>,
+    ) {
+        let key = parent_id.map(ToOwned::to_owned);
+        if let Some(children) = by_parent.get(&key) {
+            for sec in children {
+                if visited.insert(sec.id.clone()) {
+                    out.push((*sec).clone());
+                    walk(Some(&sec.id), by_parent, visited, out);
+                }
+            }
+        }
+    }
+
+    walk(None, &by_parent, &mut visited, &mut ordered);
+    for sec in sections {
+        if visited.insert(sec.id.clone()) {
+            ordered.push(sec.clone());
+        }
+    }
+    ordered
+}
+
+fn format_canonical_glossary(
+    sections: &[ManuscriptSection],
+    target_section: &ManuscriptSection,
+) -> String {
+    let mut merged: BTreeMap<String, String> = BTreeMap::new();
+    for sec in sections {
+        for (k, v) in &sec.glossary {
+            merged.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    for (k, v) in &target_section.glossary {
+        merged.insert(k.clone(), v.clone());
+    }
+    if merged.is_empty() {
+        return "No canonical glossary entries defined yet.".to_string();
+    }
+    let json_str = serde_json::to_string_pretty(&merged).unwrap_or_else(|_| "{}".to_string());
+    format!("Canonical glossary_json ({} entries):\n{json_str}", merged.len())
+}
+
+fn format_target_section_and_neighbors(
+    ordered: &[ManuscriptSection],
+    target_idx: usize,
+) -> (String, String) {
+    let target = &ordered[target_idx];
+    let target_outline = serde_json::to_string_pretty(&target.outline).unwrap_or_else(|_| "[]".to_string());
+    let target_ctx = format!(
+        "Target Section ID: {}\nSlug: {}\nTitle: {}\nStatus: {} (v{})\nOutline JSON:\n{}\n\nCurrent Draft Markdown:\n{}",
+        target.id,
+        target.slug,
+        target.title,
+        target.status.as_str(),
+        target.version,
+        target_outline,
+        if target.draft_md.trim().is_empty() {
+            "(empty — draft from scratch based on outline and pre-hydrated evidence)".to_string()
+        } else {
+            target.draft_md.clone()
+        }
+    );
+
+    let mut neighbor_blocks = Vec::new();
+    if let Some(ref pid) = target.parent_id
+        && let Some(parent) = ordered.iter().find(|s| s.id == *pid)
+    {
+        neighbor_blocks.push(format!(
+            "### Parent Section: '{}' (slug={})\nOutline: {}\nExcerpt:\n{}",
+            parent.title,
+            parent.slug,
+            serde_json::to_string(&parent.outline).unwrap_or_default(),
+            truncate_text(&parent.draft_md, 1_000)
+        ));
+    }
+    if target_idx > 0 {
+        let prev = &ordered[target_idx - 1];
+        neighbor_blocks.push(format!(
+            "### Immediate Previous Section: '{}' (slug={})\nOutline: {}\nExcerpt:\n{}",
+            prev.title,
+            prev.slug,
+            serde_json::to_string(&prev.outline).unwrap_or_default(),
+            truncate_text(&prev.draft_md, 1_400)
+        ));
+    }
+    if target_idx + 1 < ordered.len() {
+        let next = &ordered[target_idx + 1];
+        neighbor_blocks.push(format!(
+            "### Immediate Next Section: '{}' (slug={})\nOutline: {}\nExcerpt:\n{}",
+            next.title,
+            next.slug,
+            serde_json::to_string(&next.outline).unwrap_or_default(),
+            truncate_text(&next.draft_md, 1_400)
+        ));
+    }
+
+    let neighbor_ctx = if neighbor_blocks.is_empty() {
+        "No neighboring manuscript sections exist yet.".to_string()
+    } else {
+        neighbor_blocks.join("\n\n")
+    };
+    (target_ctx, neighbor_ctx)
+}
+
+fn format_bibliography_context(papers: &[PaperView]) -> String {
+    if papers.is_empty() {
+        return "No project papers linked yet.".to_string();
+    }
+    let bib = build_academic_bibliography(papers);
+    let mut lines = vec![format!(
+        "Project papers with valid LaTeX/Pandoc citekeys ({}):",
+        papers.len()
+    )];
+    for paper in papers.iter().take(80) {
+        let key = bib
+            .paper_to_citekey
+            .get(&paper.id)
+            .map(String::as_str)
+            .unwrap_or(&paper.id);
+        let first_author = paper
+            .authors
+            .first()
+            .map(String::as_str)
+            .unwrap_or("Unknown");
+        let year = paper
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| "n.d.".to_string());
+        let venue = paper.venue.as_deref().unwrap_or("Unknown venue");
+        lines.push(format!(
+            "- \\cite{{{key}}} / @{key} — \"{}\" ({first_author}, {year}, {venue}; paperId={})",
+            paper.title, paper.id
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_paper_evidence_context(
+    papers: &[PaperView],
+    evidence: &[PaperEvidence],
+    notes_by_paper: &HashMap<String, Vec<PaperNoteView>>,
+    include_notes_inline: bool,
+) -> String {
+    let paper_map: HashMap<&str, &PaperView> = papers.iter().map(|p| (p.id.as_str(), p)).collect();
+    let bib = build_academic_bibliography(papers);
+    let mut blocks = Vec::new();
+
+    if !evidence.is_empty() {
+        blocks.push(format!("Structured paper_evidence rows ({}):", evidence.len()));
+        for ev in evidence.iter().take(60) {
+            let title = paper_map
+                .get(ev.paper_id.as_str())
+                .map(|p| p.title.as_str())
+                .unwrap_or(&ev.paper_id);
+            let citekey = bib
+                .paper_to_citekey
+                .get(&ev.paper_id)
+                .map(|k| format!(" [\\cite{{{k}}}]"))
+                .unwrap_or_default();
+            let mut fields = vec![format!(
+                "- Paper: \"{title}\"{citekey} (paperId={}, humanVerified={})",
+                ev.paper_id, ev.verified_by_human
+            )];
+            if let Some(ref s) = ev.problem {
+                fields.push(format!("  - Problem: {s}"));
+            }
+            if let Some(ref s) = ev.method {
+                fields.push(format!("  - Method: {s}"));
+            }
+            if let Some(ref s) = ev.assumptions {
+                fields.push(format!("  - Assumptions: {s}"));
+            }
+            if let Some(ref s) = ev.datasets {
+                fields.push(format!("  - Datasets: {s}"));
+            }
+            if let Some(ref s) = ev.baselines {
+                fields.push(format!("  - Baselines: {s}"));
+            }
+            if !ev.metrics.is_null() && ev.metrics != json!([]) && ev.metrics != json!({}) {
+                fields.push(format!(
+                    "  - Metrics: {}",
+                    serde_json::to_string(&ev.metrics).unwrap_or_default()
+                ));
+            }
+            if let Some(ref s) = ev.limitations {
+                fields.push(format!("  - Limitations: {s}"));
+            }
+            if let Some(ref s) = ev.risk_of_bias {
+                fields.push(format!("  - Risk of Bias: {s}"));
+            }
+            blocks.push(fields.join("\n"));
+        }
+    } else {
+        blocks.push("No structured paper_evidence matrix rows recorded yet.".to_string());
+    }
+
+    if include_notes_inline && !notes_by_paper.is_empty() {
+        let mut note_lines = Vec::new();
+        for paper in papers.iter().take(50) {
+            if let Some(notes) = notes_by_paper.get(&paper.id)
+                && !notes.is_empty()
+            {
+                note_lines.push(format!("Notes for \"{}\":", paper.title));
+                for n in notes.iter().take(6) {
+                    let quote = n
+                        .quote_text
+                        .as_deref()
+                        .map(|q| format!(" | quote=\"{}\"", truncate_text(q, 140)))
+                        .unwrap_or_default();
+                    note_lines.push(format!(
+                        "  - [p.{} | {}] {}{}",
+                        n.page_number,
+                        n.note_kind.as_str(),
+                        truncate_text(&n.content_md, 240),
+                        quote
+                    ));
+                }
+            }
+        }
+        if !note_lines.is_empty() {
+            blocks.push(format!("Paper Reading Notes:\n{}", note_lines.join("\n")));
+        }
+    }
+
+    blocks.join("\n\n")
+}
+
+fn format_paper_notes_context(
+    papers: &[PaperView],
+    notes_by_paper: &HashMap<String, Vec<PaperNoteView>>,
+) -> String {
+    let mut lines = Vec::new();
+    for paper in papers.iter().take(60) {
+        if let Some(notes) = notes_by_paper.get(&paper.id)
+            && !notes.is_empty()
+        {
+            lines.push(format!(
+                "### Paper: \"{}\" (paperId={})",
+                paper.title, paper.id
+            ));
+            for n in notes.iter().take(8) {
+                let quote = n
+                    .quote_text
+                    .as_deref()
+                    .map(|q| format!(" | quote=\"{}\"", truncate_text(q, 160)))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- [p.{} | {}] {}{}",
+                    n.page_number,
+                    n.note_kind.as_str(),
+                    truncate_text(&n.content_md, 280),
+                    quote
+                ));
+            }
+        }
+    }
+    if lines.is_empty() {
+        "No paper reading notes recorded yet.".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+// ============================================================================
+// 3. ManuscriptDrafterAgent Orchestrator (Pre-Hydrated Grounded Section Drafter)
+// ============================================================================
+
+pub async fn run_manuscript_drafter(
+    state: &Arc<AppState>,
+    req: RunManuscriptDrafterInput,
+    emit: TaskEmitter,
+) -> AppResult<ManuscriptDrafterRunResult> {
+    let tools = ToolRegistry::with_research_tools();
+    run_manuscript_drafter_with_tools(state, req, &tools, emit).await
+}
+
+pub async fn run_manuscript_drafter_with_tools(
+    state: &Arc<AppState>,
+    req: RunManuscriptDrafterInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+) -> AppResult<ManuscriptDrafterRunResult> {
+    let project_id = req.project_id.trim().to_string();
+    let section_id = req.section_id.trim().to_string();
+    if project_id.is_empty() || section_id.is_empty() {
+        return Err(AppError::invalid_input(
+            "projectId and sectionId cannot be empty",
+        ));
+    }
+
+    // Hard separation-of-powers invariant: drafter can NEVER self-approve claims!
+    let drafter_manifest = AgentRegistry::builtin()
+        .get("manuscript-drafter")
+        .cloned()
+        .ok_or_else(|| {
+            AppError::new("agent_not_found", "Missing built-in manuscript-drafter")
+        })?;
+    if drafter_manifest.allows_tool("record_claim_audit") {
+        return Err(AppError::new(
+            "tool_access_denied",
+            "manuscript-drafter manifest must NEVER include record_claim_audit",
+        ));
+    }
+
+    // 1. Deterministically pre-hydrate ALL mandatory context in Rust before turn 1
+    let (
+        out_lang,
+        charter_ctx,
+        glossary_ctx,
+        target_section_ctx,
+        neighbor_sections_ctx,
+        bibliography_ctx,
+        paper_evidence_ctx,
+        result_facts_summary,
+        task_view,
+        draft_step_id,
+        lint_step_id,
+    ) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let project = research_project_get(&conn, &project_id)?;
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
+        let charter = get_charter(&conn, &project_id)?;
+        let sections = list_manuscript_sections(&conn, &project_id)?;
+        let ordered = build_ordered_sections(&sections);
+        let target_idx = ordered
+            .iter()
+            .position(|s| s.id == section_id)
+            .ok_or_else(|| {
+                AppError::invalid_input(format!(
+                    "Manuscript section '{section_id}' not found in project '{project_id}'"
+                ))
+            })?;
+        let target_section = &ordered[target_idx];
+
+        let project_papers = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                project_id: Some(project_id.clone()),
+                limit: Some(200),
+                ..Default::default()
+            }),
+        )?
+        .items;
+        let evidence = list_paper_evidence(&conn, &project_id)?;
+        let mut notes_by_paper: HashMap<String, Vec<PaperNoteView>> = HashMap::new();
+        for p in project_papers.iter().take(60) {
+            if let Ok(notes) = research_note_list(&conn, &p.id, None)
+                && !notes.is_empty()
+            {
+                notes_by_paper.insert(p.id.clone(), notes);
+            }
+        }
+        let facts = list_result_facts(&conn, &project_id)?;
+
+        let charter_ctx = format_full_charter_context(&project.title, charter.as_ref());
+        let glossary_ctx = format_canonical_glossary(&ordered, target_section);
+        let (target_section_ctx, neighbor_sections_ctx) =
+            format_target_section_and_neighbors(&ordered, target_idx);
+        let bibliography_ctx = format_bibliography_context(&project_papers);
+        let paper_evidence_ctx =
+            format_paper_evidence_context(&project_papers, &evidence, &notes_by_paper, true);
+        let result_facts_summary = format_result_facts_summary(&facts);
+
+        let task_id = Uuid::now_v7().to_string();
+        let draft_step_id = Uuid::now_v7().to_string();
+        let lint_step_id = Uuid::now_v7().to_string();
+        let title = format!("Manuscript Drafter · {}", target_section.title);
+        let params_json = serde_json::to_string(&json!({
+            "agentId": "manuscript-drafter",
+            "projectId": &project_id,
+            "sectionId": &section_id,
+            "userFocus": &req.user_focus,
+            "outLang": &out_lang,
+        }))?;
+        let steps = vec![
+            NewTaskStep {
+                id: draft_step_id.clone(),
+                step_key: "manuscript_draft".to_string(),
+                ord: 0,
+                title: format!("Draft Section: {}", target_section.title),
+                step_kind: "agent_loop".to_string(),
+                input_json: json!({
+                    "agentId": "manuscript-drafter",
+                    "projectId": &project_id,
+                    "sectionId": &section_id,
+                })
+                .to_string(),
+            },
+            NewTaskStep {
+                id: lint_step_id.clone(),
+                step_key: "deterministic_lint".to_string(),
+                ord: 1,
+                title: "Deterministic Manuscript Linters".to_string(),
+                step_kind: "validate".to_string(),
+                input_json: json!({ "projectId": &project_id }).to_string(),
+            },
+        ];
+
+        let task_view = create_task_with_steps(
+            &mut conn,
+            &task_id,
+            "agent",
+            Some("manuscript-drafter"),
+            "research_project",
+            &project_id,
+            &title,
+            &params_json,
+            4_500,
+            2_500,
+            0.0,
+            &steps,
+        )?;
+
+        (
+            out_lang,
+            charter_ctx,
+            glossary_ctx,
+            target_section_ctx,
+            neighbor_sections_ctx,
+            bibliography_ctx,
+            paper_evidence_ctx,
+            result_facts_summary,
+            task_view,
+            draft_step_id,
+            lint_step_id,
+        )
+    };
+
+    let task_id = task_view.id.clone();
+    let cancel = register_resume_token(state, &task_id)?;
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        checkpoint_step_running(&conn, &task_id, &draft_step_id)?;
+    }
+    emit(TaskEvent::StepStarted {
+        task_id: task_id.clone(),
+        step_id: draft_step_id.clone(),
+        step_key: "manuscript_draft".to_string(),
+        title: "Manuscript Section Drafter".to_string(),
+        completed_steps: 0,
+        total_steps: 2,
+    });
+
+    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
+        Some(AgentBudgets {
+            max_turns: req.max_turns.unwrap_or(0),
+            max_tool_calls: req.max_tool_calls.unwrap_or(0),
+            max_total_tokens: 0,
+        })
+    } else {
+        None
+    };
+
+    let loop_res = run_agent_loop(
+        state,
+        AgentLoopRequest {
+            agent_id: "manuscript-drafter".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: project_id.clone(),
+            task_id: Some(task_id.clone()),
+            step_id: Some(draft_step_id.clone()),
+            session_id: None,
+            role_override: Some(ModelRole::Main),
+            out_lang,
+            prompt_context: json!({
+                "charterContext": charter_ctx,
+                "glossaryContext": glossary_ctx,
+                "targetSectionContext": target_section_ctx,
+                "neighborSectionsContext": neighbor_sections_ctx,
+                "bibliographyContext": bibliography_ctx,
+                "paperEvidenceContext": paper_evidence_ctx,
+                "resultFactsSummary": result_facts_summary,
+                "userFocus": req.user_focus,
+                "customPrompt": req.custom_prompt,
+            }),
+            budgets_override,
+            temperature: Some(0.25),
+            max_tokens_per_turn: None,
+        },
+        tool_registry,
+        &cancel,
+    )
+    .await;
+
+    let outcome = match loop_res {
+        Ok(o) => o,
+        Err(err) => {
+            unregister_task_token(state, &task_id);
+            if err.code == "cancelled" || cancel.is_cancelled() {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    mark_task_cancelled(&mut conn, &task_id)?
+                };
+                emit(TaskEvent::Cancelled { task: view });
+            } else {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let _ = checkpoint_step_failed(
+                        &mut conn,
+                        &task_id,
+                        &draft_step_id,
+                        err.code,
+                        &err.message,
+                    );
+                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
+                };
+                emit(TaskEvent::Failed {
+                    task: view,
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    unregister_task_token(state, &task_id);
+
+    // 2. Finalize draft step, run automatic zero-token Rust linter, and reload updated section + unverified claims
+    let outcome_json = serde_json::to_string(&outcome)?;
+    let (draft_done, total_steps, lint_report, updated_section, unverified_claims, completed_view) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (draft_done, total_steps) = checkpoint_step_completed(
+            &mut conn,
+            &task_id,
+            &draft_step_id,
+            &outcome_json,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.cost_cny,
+        )?;
+        let lint_report = run_manuscript_linters(&conn, &project_id)?;
+        let lint_json = serde_json::to_string(&lint_report)?;
+        let _ = checkpoint_step_completed(&mut conn, &task_id, &lint_step_id, &lint_json, 0, 0, 0.0)?;
+        let completed_view = finalize_task_completed(&conn, &task_id, None)?;
+
+        let sections = list_manuscript_sections(&conn, &project_id)?;
+        let updated_section = sections
+            .into_iter()
+            .find(|s| s.id == section_id)
+            .ok_or_else(|| {
+                AppError::invalid_input(format!(
+                    "Manuscript section '{section_id}' disappeared after drafting"
+                ))
+            })?;
+        let unverified_claims = list_claim_audits(&conn, &project_id, Some(&section_id))?;
+
+        (
+            draft_done,
+            total_steps,
+            lint_report,
+            updated_section,
+            unverified_claims,
+            completed_view,
+        )
+    };
+
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.clone(),
+        step_id: draft_step_id,
+        step_key: "manuscript_draft".to_string(),
+        completed_steps: draft_done,
+        total_steps,
+    });
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.clone(),
+        step_id: lint_step_id,
+        step_key: "deterministic_lint".to_string(),
+        completed_steps: total_steps,
+        total_steps,
+    });
+    emit(TaskEvent::Completed {
+        task: completed_view.clone(),
+        artifact_id: None,
+    });
+
+    Ok(ManuscriptDrafterRunResult {
+        task: completed_view,
+        outcome,
+        section: updated_section,
+        lint_report,
+        unverified_claims,
+    })
+}
+
+// ============================================================================
+// 4. Deterministic Invariant-Guarded De-AI Academic Polish
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct ExtractedPolishTokens {
+    chunk_citations: BTreeMap<String, usize>,
+    bib_citations: BTreeSet<String>,
+    fact_markers: BTreeMap<String, usize>,
+    claim_markers: BTreeMap<String, usize>,
+    math_formulas: BTreeMap<String, usize>,
+    numeric_tokens: BTreeMap<String, usize>,
+}
+
+impl ExtractedPolishTokens {
+    fn counts(&self) -> PolishInvariantCounts {
+        PolishInvariantCounts {
+            chunk_citations: self.chunk_citations.values().sum(),
+            bib_citations: self.bib_citations.len(),
+            fact_markers: self.fact_markers.values().sum(),
+            claim_markers: self.claim_markers.values().sum(),
+            math_formulas: self.math_formulas.values().sum(),
+            numeric_tokens: self.numeric_tokens.values().sum(),
+        }
+    }
+}
+
+fn strip_code_fences_and_inline_code(md: &str) -> String {
+    let mut lines_out = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            if count >= 3 {
+                if !in_fence {
+                    in_fence = true;
+                    fence_char = first;
+                    fence_len = count;
+                    lines_out.push(String::new());
+                    continue;
+                } else if first == fence_char
+                    && count >= fence_len
+                    && trimmed[count..].trim().is_empty()
+                {
+                    in_fence = false;
+                    lines_out.push(String::new());
+                    continue;
+                }
+            }
+        }
+        if in_fence {
+            lines_out.push(String::new());
+            continue;
+        }
+        // Strip inline backtick code spans
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i] == '`' {
+                let mut ticks = 0usize;
+                while i + ticks < chars.len() && chars[i + ticks] == '`' {
+                    ticks += 1;
+                }
+                let mut j = i + ticks;
+                let mut found_end = None;
+                while j < chars.len() {
+                    if chars[j] == '`' {
+                        let mut end_ticks = 0usize;
+                        while j + end_ticks < chars.len() && chars[j + end_ticks] == '`' {
+                            end_ticks += 1;
+                        }
+                        if end_ticks == ticks {
+                            found_end = Some(j + end_ticks);
+                            break;
+                        }
+                        j += end_ticks;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if let Some(end_idx) = found_end {
+                    out.push(' ');
+                    i = end_idx;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        lines_out.push(out);
+    }
+
+    lines_out.join("\n")
+}
+
+fn extract_and_mask_math(text: &str, out_formulas: &mut BTreeMap<String, usize>) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'$' {
+            masked.push_str("\\$");
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            let is_display = i + 1 < len && bytes[i + 1] == b'$';
+            let delim_len = if is_display { 2 } else { 1 };
+            let mut j = i + delim_len;
+            let mut closed = None;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if is_display {
+                    if j + 1 < len && bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                        closed = Some((j, j + 2));
+                        break;
+                    }
+                } else {
+                    if j + 1 < len && bytes[j] == b'\n' && bytes[j + 1] == b'\n' {
+                        break;
+                    }
+                    if bytes[j] == b'$' {
+                        closed = Some((j, j + 1));
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if let Some((body_end, span_end)) = closed {
+                let raw_body = &text[i + delim_len..body_end];
+                let norm = raw_body.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !norm.is_empty() {
+                    let canonical = if is_display {
+                        format!("$${norm}$$")
+                    } else {
+                        format!("${norm}$")
+                    };
+                    *out_formulas.entry(canonical).or_insert(0) += 1;
+                }
+                masked.push(' ');
+                i = span_end;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        masked.push(ch);
+        i += ch.len_utf8();
+    }
+
+    masked
+}
+
+fn extract_and_mask_bracket_marker(
+    text: &str,
+    open: &str,
+    close: &str,
+    mut on_match: impl FnMut(&str),
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(open) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + open.len()..];
+        if let Some(end) = after.find(close) {
+            on_match(&after[..end]);
+            out.push(' ');
+            rest = &after[end + close.len()..];
+        } else {
+            out.push_str(open);
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn scan_polish_citekey_ident(rest: &str) -> Option<&str> {
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (idx, ch) in chars {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.') {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let token = rest[..end].trim_end_matches(['.', ':', '-']);
+    if token.len() < 2 { None } else { Some(token) }
+}
+
+fn is_polish_crossref_key(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("fig:")
+        || lower.starts_with("tbl:")
+        || lower.starts_with("sec:")
+        || lower.starts_with("eq:")
+        || lower.starts_with("lst:")
+        || lower.starts_with("alg:")
+        || lower.starts_with("thm:")
+        || lower.starts_with("app:")
+}
+
+fn looks_like_polish_citekey(token: &str) -> bool {
+    if is_polish_crossref_key(token) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "override"
+            | "param"
+            | "return"
+            | "returns"
+            | "author"
+            | "todo"
+            | "deprecated"
+            | "dataclass"
+            | "property"
+            | "staticmethod"
+            | "classmethod"
+            | "abstractmethod"
+            | "all"
+            | "here"
+            | "channel"
+            | "media"
+            | "import"
+            | "keyframes"
+    ) {
+        return false;
+    }
+    let bytes = token.as_bytes();
+    for w in bytes.windows(4) {
+        if w.iter().all(u8::is_ascii_digit)
+            && ((w[0] == b'1' && w[1] == b'9') || (w[0] == b'2' && w[1] == b'0'))
+        {
+            return true;
+        }
+    }
+    let has_alpha = token.chars().any(|c| c.is_ascii_alphabetic());
+    let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
+    has_alpha && digit_count >= 2 && !token.contains('.')
+}
+
+fn extract_and_mask_bib_citations(text: &str, out_keys: &mut BTreeSet<String>) -> String {
+    const CMDS: &[&str] = &[
+        "\\citep",
+        "\\citet",
+        "\\citealt",
+        "\\citealp",
+        "\\citeauthor",
+        "\\citeyear",
+        "\\autocite",
+        "\\textcite",
+        "\\cite",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < len {
+        if bytes[i] == b'\\' {
+            let tail = &text[i..];
+            let matched = CMDS.iter().copied().find(|cmd| {
+                tail.strip_prefix(cmd).is_some_and(|after| {
+                    after
+                        .chars()
+                        .next()
+                        .is_some_and(|c| matches!(c, '{' | '[' | '*' | ' '))
+                })
+            });
+            if let Some(cmd) = matched {
+                let mut pos = i + cmd.len();
+                if pos < len && bytes[pos] == b'*' {
+                    pos += 1;
+                }
+                for _ in 0..2 {
+                    while pos < len && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos < len && bytes[pos] == b'[' {
+                        if let Some(rel_end) = text[pos + 1..].find(']') {
+                            pos = pos + 1 + rel_end + 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                while pos < len && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < len
+                    && bytes[pos] == b'{'
+                    && let Some(rel_end) = text[pos + 1..].find('}')
+                {
+                    let inner = &text[pos + 1..pos + 1 + rel_end];
+                    for raw_key in inner.split(',') {
+                        let k = raw_key.trim();
+                        if !k.is_empty() {
+                            out_keys.insert(k.to_string());
+                        }
+                    }
+                    out.push(' ');
+                    i = pos + 1 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+        } else if bytes[i] == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if bytes[i] == b'@' {
+            let prev_char = if i > 0 {
+                text[..i].chars().next_back()
+            } else {
+                None
+            };
+            let boundary_ok = match prev_char {
+                None => true,
+                Some(c) => {
+                    !c.is_ascii_alphanumeric()
+                        && !matches!(c, '.' | '_' | '%' | '+' | '-' | '\\')
+                }
+            };
+            if boundary_ok && let Some(ident) = scan_polish_citekey_ident(&text[i + 1..]) {
+                let in_pandoc_bracket = bracket_depth > 0
+                    && matches!(prev_char, Some('[' | ';' | ' ' | '\t' | ','));
+                if !is_polish_crossref_key(ident)
+                    && (in_pandoc_bracket || looks_like_polish_citekey(ident))
+                {
+                    out_keys.insert(ident.to_string());
+                    out.push(' ');
+                    i += 1 + ident.len();
+                    continue;
+                }
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn extract_experimental_numeric_tokens(text: &str, out_nums: &mut BTreeMap<String, usize>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Optional leading UTF-8 `±` (0xC2 0xB1) or ASCII `+`/`-`
+        let (has_sign, sign_bytes) = if i + 2 < len
+            && bytes[i] == 0xC2
+            && bytes[i + 1] == 0xB1
+            && bytes[i + 2].is_ascii_digit()
+        {
+            (true, 2usize)
+        } else if (bytes[i] == b'+' || bytes[i] == b'-')
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+        {
+            (true, 1usize)
+        } else if bytes[i].is_ascii_digit() {
+            (false, 0usize)
+        } else {
+            i += 1;
+            continue;
+        };
+
+        // Left boundary: skip digits glued inside identifiers (e.g., `v2.1`, `GPT-4.0`, `Llama-3.1`)
+        if i > 0 {
+            let prev = bytes[i - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'/' | b':') {
+                i += 1;
+                continue;
+            }
+            if prev == b'-' && i >= 2 && bytes[i - 2].is_ascii_alphabetic() {
+                i += 1;
+                continue;
+            }
+        }
+
+        let start = i;
+        i += sign_bytes;
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let mut dot_count = 0usize;
+        while i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            dot_count += 1;
+            i += 1;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        // Skip semver like `3.10.2`
+        if dot_count > 1 {
+            continue;
+        }
+
+        let mut is_sci = false;
+        if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+            let mut j = i + 1;
+            if j < len && (bytes[j] == b'+' || bytes[j] == b'-') {
+                j += 1;
+            }
+            if j < len && bytes[j].is_ascii_digit() {
+                while j < len && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+                is_sci = true;
+            }
+        }
+
+        let is_percent = i < len && bytes[i] == b'%';
+        let end = if is_percent {
+            i += 1;
+            i
+        } else {
+            i
+        };
+
+        // Reject if immediately followed by letter/underscore (e.g. `16GB`, `32B`, `4k`) unless `%`
+        if !is_percent && end < len && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+            continue;
+        }
+
+        let has_decimal = dot_count == 1;
+        let is_signed_delta = has_sign && (has_decimal || is_percent);
+        if is_percent || has_decimal || is_sci || is_signed_delta {
+            let token = text[start..end].to_string();
+            *out_nums.entry(token).or_insert(0) += 1;
+        }
+    }
+}
+
+fn extract_polish_tokens(md: &str) -> ExtractedPolishTokens {
+    let mut tokens = ExtractedPolishTokens::default();
+    let no_code = strip_code_fences_and_inline_code(md);
+
+    // 1. Extract & mask inline `$...$` and display `$$...$$` math formulas first
+    let no_math = extract_and_mask_math(&no_code, &mut tokens.math_formulas);
+
+    // 2. Extract & mask `[[cite:<chunkId>|p.<N>]]` markers
+    let no_chunk_cites = extract_and_mask_bracket_marker(&no_math, "[[cite:", "]]", |inner| {
+        let normalized = inner
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("|");
+        if !normalized.is_empty() {
+            *tokens
+                .chunk_citations
+                .entry(format!("[[cite:{normalized}]]"))
+                .or_insert(0) += 1;
+        }
+    });
+
+    // 3. Extract & mask `{{fact:N###}}` markers
+    let no_facts = extract_and_mask_bracket_marker(&no_chunk_cites, "{{fact:", "}}", |inner| {
+        let code = inner.trim().to_ascii_uppercase();
+        if !code.is_empty() {
+            *tokens
+                .fact_markers
+                .entry(format!("{{{{fact:{code}}}}}"))
+                .or_insert(0) += 1;
+        }
+    });
+
+    // 4. Extract & mask `[claim:C#]` markers
+    let no_claims = extract_and_mask_bracket_marker(&no_facts, "[claim:", "]", |inner| {
+        let code = inner.trim();
+        if !code.is_empty() {
+            *tokens
+                .claim_markers
+                .entry(format!("[claim:{code}]"))
+                .or_insert(0) += 1;
+        }
+    });
+
+    // 5. Extract & mask `@citekey` and `\cite*` bibliography keys
+    let prose_only = extract_and_mask_bib_citations(&no_claims, &mut tokens.bib_citations);
+
+    // 6. Extract experimental numeric tokens (percentages, decimals, scientific notation)
+    extract_experimental_numeric_tokens(&prose_only, &mut tokens.numeric_tokens);
+
+    tokens
+}
+
+fn diff_multiset(
+    category: &str,
+    before: &BTreeMap<String, usize>,
+    after: &BTreeMap<String, usize>,
+    violations: &mut Vec<PolishInvariantViolation>,
+) {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for k in before.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in after.keys() {
+        keys.insert(k.as_str());
+    }
+    for key in keys {
+        let bc = before.get(key).copied().unwrap_or(0);
+        let ac = after.get(key).copied().unwrap_or(0);
+        if bc != ac {
+            let (kind, message) = if ac == 0 {
+                (
+                    "missing",
+                    format!("Dropped {category} token '{key}' (expected {bc}, found 0)"),
+                )
+            } else if bc == 0 {
+                (
+                    "added",
+                    format!("Unexpectedly introduced {category} token '{key}' (expected 0, found {ac})"),
+                )
+            } else {
+                (
+                    "count_mismatch",
+                    format!("{category} token '{key}' count changed from {bc} to {ac}"),
+                )
+            };
+            violations.push(PolishInvariantViolation {
+                category: category.to_string(),
+                kind: kind.to_string(),
+                token: key.to_string(),
+                before_count: bc,
+                after_count: ac,
+                message,
+            });
+        }
+    }
+}
+
+fn diff_set(
+    category: &str,
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+    violations: &mut Vec<PolishInvariantViolation>,
+) {
+    for key in before.difference(after) {
+        violations.push(PolishInvariantViolation {
+            category: category.to_string(),
+            kind: "missing".to_string(),
+            token: key.clone(),
+            before_count: 1,
+            after_count: 0,
+            message: format!("Dropped {category} key '{key}'"),
+        });
+    }
+    for key in after.difference(before) {
+        violations.push(PolishInvariantViolation {
+            category: category.to_string(),
+            kind: "added".to_string(),
+            token: key.clone(),
+            before_count: 0,
+            after_count: 1,
+            message: format!("Unexpectedly introduced {category} key '{key}'"),
+        });
+    }
+}
+
+/// Pure-Rust Token Conservation Invariant Checker for De-AI Academic Polishing.
+/// Extracts and compares multisets/sets of:
+/// - `[[cite:<chunkId>|p.<N>]]` markers
+/// - `@citekey` and `\cite{...}` / `\citep{...}` / `\citet{...}` keys
+/// - `{{fact:N###}}` markers
+/// - `[claim:C#]` markers
+/// - Inline `$...$` and display `$$...$$` math formulas
+/// - Experimental numeric tokens (percentages/decimals/scientific notation)
+pub fn check_polish_invariants(before: &str, after: &str) -> PolishInvariantReport {
+    let b = extract_polish_tokens(before);
+    let a = extract_polish_tokens(after);
+    let mut violations = Vec::new();
+
+    diff_multiset(
+        "chunk_citation",
+        &b.chunk_citations,
+        &a.chunk_citations,
+        &mut violations,
+    );
+    diff_set(
+        "bib_citation",
+        &b.bib_citations,
+        &a.bib_citations,
+        &mut violations,
+    );
+    diff_multiset(
+        "fact_marker",
+        &b.fact_markers,
+        &a.fact_markers,
+        &mut violations,
+    );
+    diff_multiset(
+        "claim_marker",
+        &b.claim_markers,
+        &a.claim_markers,
+        &mut violations,
+    );
+    diff_multiset(
+        "math_formula",
+        &b.math_formulas,
+        &a.math_formulas,
+        &mut violations,
+    );
+    diff_multiset(
+        "numeric_token",
+        &b.numeric_tokens,
+        &a.numeric_tokens,
+        &mut violations,
+    );
+
+    PolishInvariantReport {
+        passed: violations.is_empty(),
+        before_counts: b.counts(),
+        after_counts: a.counts(),
+        violations,
+    }
+}
+
+fn unwrap_accidental_markdown_fence(original: &str, candidate: &str) -> String {
+    let trimmed = candidate.trim();
+    if original.trim_start().starts_with("```") {
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some(first_nl) = rest.find('\n')
+    {
+        let lang_hint = rest[..first_nl].trim().to_ascii_lowercase();
+        let body_and_tail = &rest[first_nl + 1..];
+        if (lang_hint.is_empty()
+            || lang_hint == "markdown"
+            || lang_hint == "md"
+            || lang_hint == "latex"
+            || lang_hint == "tex")
+            && let Some(stripped) = body_and_tail.trim_end().strip_suffix("```")
+        {
+            return stripped.trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub async fn polish_manuscript_section_guarded(
+    state: &Arc<AppState>,
+    req: PolishManuscriptSectionInput,
+) -> AppResult<PolishManuscriptSectionResult> {
+    let project_id = req.project_id.trim().to_string();
+    let section_id = req.section_id.trim().to_string();
+    if project_id.is_empty() || section_id.is_empty() {
+        return Err(AppError::invalid_input(
+            "projectId and sectionId cannot be empty",
+        ));
+    }
+
+    // 1. Load target section, venue, locale, and ModelRole::Main target (short-lived DB lock)
+    let (section, target_venue, out_lang, target) = {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
+        let charter = get_charter(&conn, &project_id)?;
+        let target_venue = req
+            .target_venue
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
+            .or_else(|| {
+                charter
+                    .as_ref()
+                    .map(|c| c.target_venue.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "NEURIPS".to_string());
+
+        let sections = list_manuscript_sections(&conn, &project_id)?;
+        let section = sections
+            .into_iter()
+            .find(|s| s.id == section_id)
+            .ok_or_else(|| {
+                AppError::invalid_input(format!(
+                    "Manuscript section '{section_id}' not found in project '{project_id}'"
+                ))
+            })?;
+        if section.draft_md.trim().is_empty() {
+            return Err(AppError::invalid_input(
+                "Cannot polish an empty manuscript section draft",
+            ));
+        }
+        let target = resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Main)?;
+        (section, target_venue, out_lang, target)
+    };
+
+    let original_text = section.draft_md.clone();
+    let is_zh = out_lang.to_ascii_lowercase().starts_with("zh");
+    let sys_prompt = if is_zh {
+        format!(
+            "你是 {target_venue} 计算机顶会资深学术文字编辑。请将下方手稿章节润色为紧凑、清晰、客观的顶会学术文风，彻底消除 AI 套话（如“深入探讨”“日新月异”“值得注意的是”“扮演至关重要的角色”等空洞修辞），绝不改变事实含义。\n\
+             【绝对守恒红线】以下所有标记与数值必须原封不动、一个不漏、一个不增地保留：\n\
+             1. 所有分块引用 `[[cite:<chunkId>|p.<N>]]`\n\
+             2. 所有文献引用键 `@citekey`、`\\cite{{...}}`、`\\citep{{...}}`、`\\citet{{...}}`\n\
+             3. 所有实验事实占位符 `{{{{fact:N###}}}}`\n\
+             4. 所有论断标记 `[claim:C#]`\n\
+             5. 所有行内 `$...$` 与行间 `$$...$$` 数学公式\n\
+             6. 所有实验数字（百分比、小数、科学计数法）\n\
+             仅输出润色后的 Markdown/LaTeX 正文，不要添加解释说明或外层代码块围栏。"
+        )
+    } else {
+        format!(
+            "You are a senior {target_venue} copy-editor. Tighten the manuscript section below into crisp, active, publication-grade CS academic prose, eliminating AI-isms (e.g. 'delve into', 'tapestry', 'testament to', 'in the ever-evolving landscape', 'pivotal', 'it is worth noting that', filler transitions) without altering scientific claims.\n\
+             STRICT TOKEN CONSERVATION CONTRACT — You MUST preserve EVERY SINGLE ONE of the following verbatim (zero drops, zero alterations, zero additions):\n\
+             1. All chunk citations `[[cite:<chunkId>|p.<N>]]`\n\
+             2. All bibliography citation keys `@citekey`, `\\cite{{...}}`, `\\citep{{...}}`, `\\citet{{...}}`\n\
+             3. All experiment fact placeholders `{{{{fact:N###}}}}`\n\
+             4. All explicit claim tags `[claim:C#]`\n\
+             5. All inline `$...$` and display `$$...$$` math formulas\n\
+             6. All experimental numeric tokens (percentages, decimals, scientific notation)\n\
+             Output ONLY the polished Markdown/LaTeX section text with no preamble or surrounding code fences."
+        )
+    };
+
+    let mut user_prompt = format!(
+        "Section title: {}\nTarget venue: {}\n\nOriginal section draft:\n{}",
+        section.title, target_venue, original_text
+    );
+    if let Some(extra) = req.custom_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        user_prompt.push_str(&format!("\n\nAdditional polishing instructions:\n{extra}"));
+    }
+
+    let provider = state
+        .llm
+        .provider_for(&target.config, target.model_caps.clone());
+    let cancel = CancellationToken::new();
+
+    let mut messages = vec![
+        ChatMessage::system(sys_prompt),
+        ChatMessage::user(user_prompt),
+    ];
+
+    let mut prompt_tokens: u64 = 0;
+    let mut completion_tokens: u64 = 0;
+    let mut cost_cny: f64 = 0.0;
+
+    let mut record_call_usage = |usage_opt: Option<&Usage>| {
+        if let Some(u) = usage_opt {
+            prompt_tokens = prompt_tokens.saturating_add(u.prompt_tokens);
+            completion_tokens = completion_tokens.saturating_add(u.completion_tokens);
+            cost_cny += providers::estimate_usage_cost_cny(
+                Some(target.config.kind.as_str()),
+                &target.model,
+                u.prompt_tokens,
+                u.completion_tokens,
+                now_millis(),
+            );
+            if (u.prompt_tokens > 0 || u.completion_tokens > 0)
+                && let Ok(conn) = state.db.lock()
+            {
+                let _ = providers::record_usage_for_task(
+                    &conn,
+                    &target.config.id,
+                    &target.model,
+                    target.role,
+                    u,
+                    None,
+                    None,
+                );
+            }
+        }
+    };
+
+    // Attempt 1
+    let resp1 = provider
+        .complete_text(
+            TextCompletionRequest {
+                model: target.model.clone(),
+                messages: messages.clone(),
+                json_mode: false,
+                temperature: Some(0.2),
+                max_tokens: None,
+            },
+            cancel.clone(),
+        )
+        .await?;
+    record_call_usage(resp1.usage.as_ref());
+
+    let mut candidate_text = unwrap_accidental_markdown_fence(&original_text, &resp1.content);
+    let mut report = check_polish_invariants(&original_text, &candidate_text);
+    let mut retries_used = 0u32;
+
+    // Automatic strict repair retry (at most 1 retry) if any invariant failed
+    if !report.passed || candidate_text.trim().is_empty() {
+        retries_used = 1;
+        let violation_lines = if report.violations.is_empty() {
+            "- Output was empty; return the full polished section.".to_string()
+        } else {
+            report
+                .violations
+                .iter()
+                .map(|v| format!("- [{}] {}", v.category, v.message))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        messages.push(ChatMessage::assistant(candidate_text.clone()));
+        messages.push(ChatMessage::user(format!(
+            "INVARIANT CHECK FAILED. Your polished draft violated strict token conservation:\n\
+             {violation_lines}\n\n\
+             Repair your polished draft now so EVERY citation, `{{{{fact:N###}}}}`, `[claim:C#]`, math formula, and numeric token from the original draft is preserved verbatim with ZERO drops and ZERO additions. Output ONLY the repaired Markdown/LaTeX section text."
+        )));
+
+        let resp2 = provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: target.model.clone(),
+                    messages,
+                    json_mode: false,
+                    temperature: Some(0.0),
+                    max_tokens: None,
+                },
+                cancel,
+            )
+            .await?;
+        record_call_usage(resp2.usage.as_ref());
+
+        candidate_text = unwrap_accidental_markdown_fence(&original_text, &resp2.content);
+        report = check_polish_invariants(&original_text, &candidate_text);
+    }
+
+    // Final hard gate: NEVER overwrite manuscript_section.draft_md if invariants fail!
+    if report.passed && !candidate_text.trim().is_empty() {
+        let updated_section = {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let new_version = section.version + 1;
+            let new_status = if section.status == ManuscriptSectionStatus::Outline {
+                ManuscriptSectionStatus::Draft
+            } else {
+                section.status
+            };
+            let now = now_millis();
+            conn.execute(
+                "UPDATE manuscript_section
+                 SET draft_md = ?1, version = ?2, status = ?3, updated_at = ?4
+                 WHERE id = ?5 AND project_id = ?6",
+                params![
+                    &candidate_text,
+                    new_version,
+                    new_status.as_str(),
+                    now,
+                    &section.id,
+                    &project_id
+                ],
+            )?;
+            ManuscriptSection {
+                draft_md: candidate_text.clone(),
+                version: new_version,
+                status: new_status,
+                updated_at: now,
+                ..section
+            }
+        };
+
+        Ok(PolishManuscriptSectionResult {
+            applied: true,
+            retries_used,
+            section: updated_section,
+            original_text,
+            candidate_text,
+            violations: Vec::new(),
+            invariants: report,
+            prompt_tokens,
+            completion_tokens,
+            cost_cny,
+        })
+    } else {
+        let violations = report.violations.clone();
+        Ok(PolishManuscriptSectionResult {
+            applied: false,
+            retries_used,
+            section,
+            original_text,
+            candidate_text,
+            invariants: report,
+            violations,
+            prompt_tokens,
+            completion_tokens,
+            cost_cny,
+        })
+    }
+}
+
+// ============================================================================
+// 5. ResearchDesignAdvisorAgent Orchestrator (Scoping + Red-Team Protocol Critic)
+// ============================================================================
+
+pub async fn run_design_advisor(
+    state: &Arc<AppState>,
+    req: RunDesignAdvisorInput,
+    emit: TaskEmitter,
+) -> AppResult<DesignAdvisorRunResult> {
+    let tools = ToolRegistry::with_research_tools();
+    run_design_advisor_with_tools(state, req, &tools, emit).await
+}
+
+pub async fn run_design_advisor_with_tools(
+    state: &Arc<AppState>,
+    req: RunDesignAdvisorInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+) -> AppResult<DesignAdvisorRunResult> {
+    let project_id = req.project_id.trim().to_string();
+    if project_id.is_empty() {
+        return Err(AppError::invalid_input("projectId cannot be empty"));
+    }
+
+    let role_used = match req.mode {
+        DesignAdvisorMode::Scoping => ModelRole::Main,
+        DesignAdvisorMode::RedTeam => ModelRole::Reasoner,
+    };
+    let temperature = match req.mode {
+        DesignAdvisorMode::Scoping => Some(0.3),
+        DesignAdvisorMode::RedTeam => Some(0.15),
+    };
+
+    // 1. Pre-hydrate current research_charter, all paper_evidence (baselines & limitations!), and paper_notes
+    let (
+        out_lang,
+        charter_before,
+        charter_ctx,
+        paper_evidence_ctx,
+        paper_notes_ctx,
+        task_view,
+        advisor_step_id,
+    ) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let project = research_project_get(&conn, &project_id)?;
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
+        let charter = get_charter(&conn, &project_id)?;
+        let project_papers = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                project_id: Some(project_id.clone()),
+                limit: Some(200),
+                ..Default::default()
+            }),
+        )?
+        .items;
+        let evidence = list_paper_evidence(&conn, &project_id)?;
+        let mut notes_by_paper: HashMap<String, Vec<PaperNoteView>> = HashMap::new();
+        for p in project_papers.iter().take(60) {
+            if let Ok(notes) = research_note_list(&conn, &p.id, None)
+                && !notes.is_empty()
+            {
+                notes_by_paper.insert(p.id.clone(), notes);
+            }
+        }
+
+        let charter_ctx = format_full_charter_context(&project.title, charter.as_ref());
+        let paper_evidence_ctx =
+            format_paper_evidence_context(&project_papers, &evidence, &notes_by_paper, false);
+        let paper_notes_ctx = format_paper_notes_context(&project_papers, &notes_by_paper);
+
+        let task_id = Uuid::now_v7().to_string();
+        let advisor_step_id = Uuid::now_v7().to_string();
+        let mode_label = match req.mode {
+            DesignAdvisorMode::Scoping => "RQ Scoping",
+            DesignAdvisorMode::RedTeam => "Red-Team Protocol Critic",
+        };
+        let title = format!("Design Advisor ({mode_label}) · {}", project.title);
+        let params_json = serde_json::to_string(&json!({
+            "agentId": "research-design-advisor",
+            "projectId": &project_id,
+            "mode": req.mode.as_str(),
+            "roleUsed": role_used,
+            "question": &req.question,
+            "outLang": &out_lang,
+        }))?;
+        let steps = vec![NewTaskStep {
+            id: advisor_step_id.clone(),
+            step_key: "design_advisor".to_string(),
+            ord: 0,
+            title: format!("Research Design Advisor ({mode_label})"),
+            step_kind: "agent_loop".to_string(),
+            input_json: json!({
+                "agentId": "research-design-advisor",
+                "projectId": &project_id,
+                "mode": req.mode.as_str(),
+            })
+            .to_string(),
+        }];
+
+        let task_view = create_task_with_steps(
+            &mut conn,
+            &task_id,
+            "agent",
+            Some("research-design-advisor"),
+            "research_project",
+            &project_id,
+            &title,
+            &params_json,
+            3_500,
+            2_000,
+            0.0,
+            &steps,
+        )?;
+
+        (
+            out_lang,
+            charter,
+            charter_ctx,
+            paper_evidence_ctx,
+            paper_notes_ctx,
+            task_view,
+            advisor_step_id,
+        )
+    };
+
+    let task_id = task_view.id.clone();
+    let cancel = register_resume_token(state, &task_id)?;
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        checkpoint_step_running(&conn, &task_id, &advisor_step_id)?;
+    }
+    emit(TaskEvent::StepStarted {
+        task_id: task_id.clone(),
+        step_id: advisor_step_id.clone(),
+        step_key: "design_advisor".to_string(),
+        title: "Research Design Advisor".to_string(),
+        completed_steps: 0,
+        total_steps: 1,
+    });
+
+    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
+        Some(AgentBudgets {
+            max_turns: req.max_turns.unwrap_or(0),
+            max_tool_calls: req.max_tool_calls.unwrap_or(0),
+            max_total_tokens: 0,
+        })
+    } else {
+        None
+    };
+
+    let default_question = match req.mode {
+        DesignAdvisorMode::Scoping => {
+            "Review the research charter for falsifiability, novelty against prior art, and crisp scope_in/scope_out boundaries; ask Socratic scoping questions and propose concrete charter refinements."
+                .to_string()
+        }
+        DesignAdvisorMode::RedTeam => {
+            "Act as a strict top-venue Reviewer #2 / Area Chair and red-team our hypotheses, baselines, datasets, ablations, leakage risks, and statistical controls."
+                .to_string()
+        }
+    };
+    let user_question = req
+        .question
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(default_question);
+
+    let loop_res = run_agent_loop(
+        state,
+        AgentLoopRequest {
+            agent_id: "research-design-advisor".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: project_id.clone(),
+            task_id: Some(task_id.clone()),
+            step_id: Some(advisor_step_id.clone()),
+            session_id: None,
+            role_override: Some(role_used),
+            out_lang,
+            prompt_context: json!({
+                "advisorMode": req.mode.as_str(),
+                "charterContext": charter_ctx,
+                "paperEvidenceContext": paper_evidence_ctx,
+                "paperNotesContext": paper_notes_ctx,
+                "userQuestion": user_question,
+                "customPrompt": req.custom_prompt,
+            }),
+            budgets_override,
+            temperature,
+            max_tokens_per_turn: None,
+        },
+        tool_registry,
+        &cancel,
+    )
+    .await;
+
+    let outcome = match loop_res {
+        Ok(o) => o,
+        Err(err) => {
+            let _ = take_proposed_charter_patch(&task_id);
+            unregister_task_token(state, &task_id);
+            if err.code == "cancelled" || cancel.is_cancelled() {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    mark_task_cancelled(&mut conn, &task_id)?
+                };
+                emit(TaskEvent::Cancelled { task: view });
+            } else {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let _ = checkpoint_step_failed(
+                        &mut conn,
+                        &task_id,
+                        &advisor_step_id,
+                        err.code,
+                        &err.message,
+                    );
+                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
+                };
+                emit(TaskEvent::Failed {
+                    task: view,
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    unregister_task_token(state, &task_id);
+    let recorded_patch = take_proposed_charter_patch(&task_id);
+
+    let outcome_json = serde_json::to_string(&outcome)?;
+    let (done_cnt, total_cnt, completed_view, charter_after) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (done_cnt, total_cnt) = checkpoint_step_completed(
+            &mut conn,
+            &task_id,
+            &advisor_step_id,
+            &outcome_json,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.cost_cny,
+        )?;
+        let completed_view = finalize_task_completed(&conn, &task_id, None)?;
+        let charter_after = get_charter(&conn, &project_id)?;
+        (done_cnt, total_cnt, completed_view, charter_after)
+    };
+
+    let charter_locked = charter_after
+        .as_ref()
+        .is_some_and(|c| c.status == CharterStatus::Locked);
+    let patch_applied = recorded_patch
+        .as_ref()
+        .map(|r| r.applied)
+        .unwrap_or_else(|| charter_after != charter_before);
+    let proposed_patch = recorded_patch.map(|r| {
+        if let Some(rationale) = r.rationale {
+            json!({
+                "patch": r.patch,
+                "rationale": rationale,
+                "applied": r.applied,
+                "locked": r.locked,
+            })
+        } else {
+            r.patch
+        }
+    });
+
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.clone(),
+        step_id: advisor_step_id,
+        step_key: "design_advisor".to_string(),
+        completed_steps: done_cnt,
+        total_steps: total_cnt,
+    });
+    emit(TaskEvent::Completed {
+        task: completed_view.clone(),
+        artifact_id: None,
+    });
+
+    Ok(DesignAdvisorRunResult {
+        task: completed_view,
+        mode: req.mode,
+        role_used,
+        outcome,
+        charter: charter_after,
+        charter_locked,
+        patch_applied,
+        proposed_patch,
     })
 }
 
@@ -1769,5 +3813,709 @@ mod tests {
         assert!(!res2.llm_called);
         assert_eq!(res2.skipped_claims_count, 2);
         assert_eq!(res2.delta_claims_count, 0);
+    }
+
+    #[tokio::test]
+    async fn manuscript_drafter_prehydrates_context_resets_claims_unverified_and_blocks_self_audit() {
+        let llm_server = MockServer::start().await;
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+
+        let (project_id, target_sec_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Sparse Flash Routing Study".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: p.id.clone(),
+                    rq: Some("Can block-sparse routing halve 128k prefill latency?".to_string()),
+                    hypotheses: Some(json!([{"id": "H1", "statement": ">=2x speedup with <0.5% drop"}])),
+                    target_venue: Some("iclr".to_string()),
+                    status: Some(CharterStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let paper = crate::research::library::research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    project_id: Some(p.id.clone()),
+                    title: "FlashAttention-3: Fast Attention".to_string(),
+                    authors: Some(vec!["Jay Shah".to_string(), "Tri Dao".to_string()]),
+                    year: Some(2024),
+                    venue: Some("NeurIPS".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_paper_evidence(
+                &conn,
+                PaperEvidenceUpsertInput {
+                    project_id: p.id.clone(),
+                    paper_id: paper.id.clone(),
+                    problem: Some("Dense attention quadratic bottleneck".to_string()),
+                    method: Some("Warp-specialized asynchronous GEMM".to_string()),
+                    baselines: Some("FlashAttention-2, RingAttention".to_string()),
+                    limitations: Some("Requires Hopper FP8 hardware".to_string()),
+                    verified_by_human: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::research::library::research_note_upsert(
+                &conn,
+                crate::research::types::PaperNoteUpsertInput {
+                    id: None,
+                    paper_id: paper.id.clone(),
+                    page_number: Some(6),
+                    quote_text: Some("Up to 1.8x faster than FA-2 on H100".to_string()),
+                    content_md: "Key baseline reference for prefill latency.".to_string(),
+                    note_kind: Some(crate::research::types::PaperNoteKind::Method),
+                },
+            )
+            .unwrap();
+            upsert_result_fact(
+                &conn,
+                ResultFactUpsertInput {
+                    project_id: p.id.clone(),
+                    fact_code: Some("N001".to_string()),
+                    metric: "Prefill Speedup".to_string(),
+                    value: "2.15".to_string(),
+                    unit: Some("x".to_string()),
+                    condition: Some("128k context, H100".to_string()),
+                    status: Some(ResultFactStatus::Observed),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut intro_glossary = BTreeMap::new();
+            intro_glossary.insert("BSR".to_string(), "Block-Sparse Routing".to_string());
+            let _sec_prev = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(0),
+                    slug: "introduction".to_string(),
+                    title: "Introduction".to_string(),
+                    draft_md: Some("PRECEDING_SECTION_ANCHOR: We introduce BSR for long contexts.".to_string()),
+                    glossary: Some(intro_glossary),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec_target = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(1),
+                    slug: "experiments".to_string(),
+                    title: "Experiments".to_string(),
+                    outline: Some(json!(["Compare BSR against FlashAttention-3", "Report N001 speedup"])),
+                    draft_md: Some("[claim:C1] Old approved draft.".to_string()),
+                    status: Some(ManuscriptSectionStatus::Audited),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let _sec_next = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(2),
+                    slug: "conclusion".to_string(),
+                    title: "Conclusion".to_string(),
+                    draft_md: Some("FOLLOWING_SECTION_ANCHOR: We summarize limitations and future work.".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Pre-approve C1 to prove propose_section_draft strictly resets it to unverified!
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    id: None,
+                    project_id: p.id.clone(),
+                    section_id: Some(sec_target.id.clone()),
+                    claim_code: "C1".to_string(),
+                    claim_text: "Old approved draft.".to_string(),
+                    claim_hash: None,
+                    evidence_links: Some(json!(["fact:N001"])),
+                    audit_status: Some(ClaimAuditStatus::Supported),
+                    auditor_note: Some("Old approval".to_string()),
+                    review_items: None,
+                },
+            )
+            .unwrap();
+            (p.id, sec_target.id)
+        };
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let draft_args = json!({
+            "sectionId": target_sec_id,
+            "draftMd": "[claim:C1] BSR achieves a {{fact:N001}} prefill speedup over FlashAttention-3 \\cite{shah2024flashattention3}.\n[claim:C2] Unlike Hopper-only kernels, BSR generalizes across attention heads."
+        })
+        .to_string();
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::new(AtomicUsize::new(0)),
+                captured_prompts: Arc::clone(&captured),
+                bodies: vec![
+                    // Turn 1: Drafter calls propose_section_draft AND attempts forbidden record_claim_audit
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "dr_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "propose_section_draft",
+                                            "arguments": draft_args
+                                        }
+                                    },
+                                    {
+                                        "id": "dr_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "record_claim_audit",
+                                            "arguments": "{\"claimCode\":\"C1\",\"claimText\":\"Self approved\",\"auditStatus\":\"supported\"}"
+                                        }
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 320, "completion_tokens": 90 }
+                    }),
+                    // Turn 2: Final summary
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Drafted Experiments section binding {{fact:N001}} and tagged C1, C2 for independent audit."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 410, "completion_tokens": 30 }
+                    }),
+                ],
+            })
+            .expect(2)
+            .mount(&llm_server)
+            .await;
+
+        let tools = ToolRegistry::with_research_tools();
+        let res = run_manuscript_drafter_with_tools(
+            &state,
+            RunManuscriptDrafterInput {
+                project_id: project_id.clone(),
+                section_id: target_sec_id.clone(),
+                user_focus: Some("Highlight H1 speedup against FlashAttention-3".to_string()),
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.task.status, TaskStatus::Completed);
+        assert_eq!(res.outcome.denied_tool_calls, 1, "record_claim_audit must be denied by RBAC");
+        assert_eq!(res.section.version, 2);
+        assert_eq!(res.section.status, ManuscriptSectionStatus::Draft);
+        assert!(res.section.draft_md.contains("{{fact:N001}}"));
+        assert_eq!(res.lint_report.target_venue, "iclr");
+        assert_eq!(res.unverified_claims.len(), 2);
+        assert!(
+            res.unverified_claims
+                .iter()
+                .all(|c| c.audit_status == ClaimAuditStatus::Unverified),
+            "All drafted [claim:C#] markers must be strictly reset to unverified"
+        );
+
+        // Verify Turn 1 prompt was deterministically pre-hydrated with ALL mandatory context!
+        let prompts = captured.lock().unwrap();
+        let turn1 = &prompts[0];
+        assert!(turn1.contains("Can block-sparse routing halve 128k prefill latency?"));
+        assert!(turn1.contains("Block-Sparse Routing"));
+        assert!(turn1.contains("PRECEDING_SECTION_ANCHOR"));
+        assert!(turn1.contains("FOLLOWING_SECTION_ANCHOR"));
+        assert!(turn1.contains("Warp-specialized asynchronous GEMM"));
+        assert!(turn1.contains("Key baseline reference for prefill latency."));
+        assert!(turn1.contains("{{fact:N001}}"));
+        assert!(turn1.contains("Highlight H1 speedup against FlashAttention-3"));
+    }
+
+    #[test]
+    fn check_polish_invariants_enforces_strict_conservation_across_all_token_categories() {
+        let before = "[claim:C1] In the ever-evolving landscape, our method achieves {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] with $O(n \\log n)$ complexity \\cite{vaswani2017attention} and @shah2024fast.\n\n$$\n\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\ell_i\n$$\n\nLearning rate is 1e-4 with dropout 0.15.";
+
+        // 1. Faithful academic tightening passes cleanly (even changing \cite -> \citep and rewrapping display math)
+        let faithful_after = "[claim:C1] Our method achieves {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] at $O(n \\log n)$ complexity \\citep{vaswani2017attention} and @shah2024fast.\n\n$$\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\ell_i$$\n\nWe train with learning rate 1e-4 and dropout 0.15.";
+        let ok_rep = check_polish_invariants(before, faithful_after);
+        assert!(ok_rep.passed, "Faithful polish must pass: {:?}", ok_rep.violations);
+        assert_eq!(ok_rep.before_counts.chunk_citations, 1);
+        assert_eq!(ok_rep.before_counts.bib_citations, 2);
+        assert_eq!(ok_rep.before_counts.fact_markers, 1);
+        assert_eq!(ok_rep.before_counts.claim_markers, 1);
+        assert_eq!(ok_rep.before_counts.math_formulas, 2);
+        assert_eq!(ok_rep.before_counts.numeric_tokens, 3); // 94.2%, 1e-4, 0.15
+
+        // 2. Dropped {{fact:N001}} -> rejected
+        let dropped_fact = faithful_after.replace("{{fact:N001}}", "strong");
+        let rep_fact = check_polish_invariants(before, &dropped_fact);
+        assert!(!rep_fact.passed);
+        assert!(rep_fact.violations.iter().any(|v| v.category == "fact_marker" && v.token == "{{fact:N001}}"));
+
+        // 3. Dropped [[cite:ck_1|p.4]] -> rejected
+        let dropped_cite = faithful_after.replace("[[cite:ck_1|p.4]]", "");
+        let rep_cite = check_polish_invariants(before, &dropped_cite);
+        assert!(!rep_cite.passed);
+        assert!(rep_cite.violations.iter().any(|v| v.category == "chunk_citation"));
+
+        // 4. Altered math formula -> rejected
+        let altered_math = faithful_after.replace("$O(n \\log n)$", "$O(n^2)$");
+        let rep_math = check_polish_invariants(before, &altered_math);
+        assert!(!rep_math.passed);
+        assert!(rep_math.violations.iter().any(|v| v.category == "math_formula"));
+
+        // 5. Mutated numeric token 94.2% -> 95.8% -> rejected
+        let mutated_num = faithful_after.replace("94.2%", "95.8%");
+        let rep_num = check_polish_invariants(before, &mutated_num);
+        assert!(!rep_num.passed);
+        assert!(rep_num.violations.iter().any(|v| v.category == "numeric_token" && v.token == "94.2%"));
+
+        // 6. Dropped [claim:C1] and hallucinated bib key -> rejected
+        let bad_claim_bib = faithful_after
+            .replace("[claim:C1]", "")
+            .replace("@shah2024fast", "@hallucinated2025");
+        let rep_cb = check_polish_invariants(before, &bad_claim_bib);
+        assert!(!rep_cb.passed);
+        assert!(rep_cb.violations.iter().any(|v| v.category == "claim_marker"));
+        assert!(rep_cb.violations.iter().any(|v| v.category == "bib_citation" && v.kind == "added"));
+    }
+
+    #[tokio::test]
+    async fn polish_manuscript_section_guarded_retries_once_and_hard_rejects_broken_invariants() {
+        let llm_server = MockServer::start().await;
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+
+        let original_draft = "[claim:C1] It is worth noting that we delve into sparse routing achieving {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] with $O(n \\log n)$ complexity \\cite{vaswani2017}.";
+
+        let (project_id, section_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Polish Guard Study".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    slug: "results".to_string(),
+                    title: "Results".to_string(),
+                    draft_md: Some(original_draft.to_string()),
+                    status: Some(ManuscriptSectionStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p.id, sec.id)
+        };
+
+        // Scenario 1: Attempt 1 drops {{fact:N001}}, Attempt 2 STILL mutates $O(n \log n)$ -> HARD REJECT!
+        let captured_reject = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::new(AtomicUsize::new(0)),
+                captured_prompts: Arc::clone(&captured_reject),
+                bodies: vec![
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "[claim:C1] Sparse routing achieves 94.2% accuracy [[cite:ck_1|p.4]] with $O(n \\log n)$ complexity \\cite{vaswani2017}."
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 40 }
+                    }),
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "[claim:C1] Sparse routing achieves {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] with $O(n^2)$ complexity \\cite{vaswani2017}."
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 200, "completion_tokens": 42 }
+                    }),
+                ],
+            })
+            .expect(2)
+            .mount(&llm_server)
+            .await;
+
+        let rejected = polish_manuscript_section_guarded(
+            &state,
+            PolishManuscriptSectionInput {
+                project_id: project_id.clone(),
+                section_id: section_id.clone(),
+                target_venue: Some("neurips".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!rejected.applied, "Broken math invariant MUST be hard-rejected");
+        assert_eq!(rejected.retries_used, 1);
+        assert!(rejected.violations.iter().any(|v| v.category == "math_formula"));
+        assert!(rejected.candidate_text.contains("$O(n^2)$"));
+        // Verify repair retry prompt specifically called out the dropped {{fact:N001}}!
+        assert!(captured_reject.lock().unwrap()[1].contains("{{fact:N001}}"));
+
+        // Verify SQLite draft_md & version were NEVER overwritten!
+        {
+            let conn = state.db.lock().unwrap();
+            let stored = list_manuscript_sections(&conn, &project_id).unwrap();
+            assert_eq!(stored[0].draft_md, original_draft);
+            assert_eq!(stored[0].version, 1);
+        }
+
+        // Scenario 2: Attempt 1 drops [[cite:ck_1|p.4]], Attempt 2 repairs faithfully -> APPLIES CLEANLY!
+        llm_server.reset().await;
+        let faithful_polish = "[claim:C1] Sparse routing reaches {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] at $O(n \\log n)$ complexity \\citep{vaswani2017}.";
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::new(AtomicUsize::new(0)),
+                captured_prompts: Arc::new(Mutex::new(Vec::new())),
+                bodies: vec![
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "[claim:C1] Sparse routing reaches {{fact:N001}} (94.2%) accuracy at $O(n \\log n)$ complexity \\citep{vaswani2017}."
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 35 }
+                    }),
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": faithful_polish
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 190, "completion_tokens": 38 }
+                    }),
+                ],
+            })
+            .expect(2)
+            .mount(&llm_server)
+            .await;
+
+        let applied = polish_manuscript_section_guarded(
+            &state,
+            PolishManuscriptSectionInput {
+                project_id: project_id.clone(),
+                section_id: section_id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(applied.applied);
+        assert_eq!(applied.retries_used, 1);
+        assert!(applied.violations.is_empty());
+        assert!(applied.invariants.passed);
+        assert_eq!(applied.section.version, 2);
+        assert_eq!(applied.section.draft_md, faithful_polish);
+    }
+
+    #[tokio::test]
+    async fn design_advisor_supports_scoping_and_red_team_roles_and_honors_locked_charter() {
+        let llm_server = MockServer::start().await;
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+
+        // Configure distinct model names for Main vs Reasoner so we verify exact role routing!
+        let project_id = {
+            let conn = state.db.lock().unwrap();
+            let mut app_settings = settings::get_settings(&conn).unwrap();
+            let prov_id = app_settings
+                .roles
+                .get(&ModelRole::Main)
+                .unwrap()
+                .provider_id
+                .clone();
+            set_model_caps(
+                &conn,
+                &prov_id,
+                "main-scoping-model",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: true,
+                    reasoning: false,
+                    context_window: Some(64_000),
+                },
+            )
+            .unwrap();
+            set_model_caps(
+                &conn,
+                &prov_id,
+                "reasoner-redteam-model",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: true,
+                    reasoning: true,
+                    context_window: Some(64_000),
+                },
+            )
+            .unwrap();
+            app_settings.roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov_id.clone(),
+                    model: "main-scoping-model".to_string(),
+                },
+            );
+            app_settings.roles.insert(
+                ModelRole::Reasoner,
+                ModelRef {
+                    provider_id: prov_id,
+                    model: "reasoner-redteam-model".to_string(),
+                },
+            );
+            set_settings(&conn, &app_settings).unwrap();
+
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Speculative Verification Protocol".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: p.id.clone(),
+                    rq: Some("Initial broad RQ on faster decoding".to_string()),
+                    target_venue: Some("neurips".to_string()),
+                    status: Some(CharterStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let paper = crate::research::library::research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    project_id: Some(p.id.clone()),
+                    title: "Medusa: Multi-Head Speculative Decoding".to_string(),
+                    year: Some(2024),
+                    venue: Some("ICML".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_paper_evidence(
+                &conn,
+                PaperEvidenceUpsertInput {
+                    project_id: p.id.clone(),
+                    paper_id: paper.id.clone(),
+                    baselines: Some("EAGLE-2, Vanilla Speculative Decoding".to_string()),
+                    limitations: Some("Degrades under high sampling temperature T>0.8".to_string()),
+                    verified_by_human: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::research::library::research_note_upsert(
+                &conn,
+                crate::research::types::PaperNoteUpsertInput {
+                    id: None,
+                    paper_id: paper.id,
+                    page_number: Some(8),
+                    quote_text: None,
+                    content_md: "Must match tree-attention compute budget fairly.".to_string(),
+                    note_kind: Some(crate::research::types::PaperNoteKind::Critique),
+                },
+            )
+            .unwrap();
+            p.id
+        };
+
+        // 1. Run `scoping` mode (ModelRole::Main) on DRAFT charter -> applies charter patch!
+        let captured_scoping = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::new(AtomicUsize::new(0)),
+                captured_prompts: Arc::clone(&captured_scoping),
+                bodies: vec![
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "adv_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "propose_charter_patch",
+                                        "arguments": "{\"rq\":\"Can adaptive tree verification improve lossless decoding throughput by >=1.4x at T=0.8?\",\"scopeOut\":\"Lossy quantization\",\"rationale\":\"Sharpen falsifiable threshold\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 200, "completion_tokens": 60 }
+                    }),
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Scoping complete: sharpened RQ with falsifiable 1.4x threshold at T=0.8."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 260, "completion_tokens": 25 }
+                    }),
+                ],
+            })
+            .expect(2)
+            .mount(&llm_server)
+            .await;
+
+        let tools = ToolRegistry::with_research_tools();
+        let scoping_res = run_design_advisor_with_tools(
+            &state,
+            RunDesignAdvisorInput {
+                project_id: project_id.clone(),
+                mode: DesignAdvisorMode::Scoping,
+                question: Some("Help narrow our RQ to be falsifiable".to_string()),
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(scoping_res.mode, DesignAdvisorMode::Scoping);
+        assert_eq!(scoping_res.role_used, ModelRole::Main);
+        assert!(!scoping_res.charter_locked);
+        assert!(scoping_res.patch_applied);
+        assert!(scoping_res.proposed_patch.is_some());
+        assert_eq!(
+            scoping_res.charter.as_ref().unwrap().rq.as_deref(),
+            Some("Can adaptive tree verification improve lossless decoding throughput by >=1.4x at T=0.8?")
+        );
+        let scoping_wire = captured_scoping.lock().unwrap()[0].clone();
+        assert!(scoping_wire.contains("main-scoping-model"));
+        assert!(scoping_wire.contains("EAGLE-2, Vanilla Speculative Decoding"));
+        assert!(scoping_wire.contains("Must match tree-attention compute budget fairly."));
+
+        // Lock charter before running Red-Team critic!
+        {
+            let conn = state.db.lock().unwrap();
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: project_id.clone(),
+                    status: Some(CharterStatus::Locked),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 2. Run `red_team` mode (ModelRole::Reasoner) on LOCKED charter -> physically refuses DB mutation!
+        llm_server.reset().await;
+        let captured_redteam = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::new(AtomicUsize::new(0)),
+                captured_prompts: Arc::clone(&captured_redteam),
+                bodies: vec![
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "rt_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "propose_charter_patch",
+                                        "arguments": "{\"rq\":\"MUTATED_LOCKED_RQ\",\"protocol\":{\"requiredBaselines\":[\"EAGLE-2\",\"Medusa\"]},\"rationale\":\"Add EAGLE-2 baseline to avoid Reviewer #2 rejection\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 250, "completion_tokens": 70 }
+                    }),
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Red-Team Critique: Charter is locked; recommending EAGLE-2 baseline & 3-seed CI."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 330, "completion_tokens": 30 }
+                    }),
+                ],
+            })
+            .expect(2)
+            .mount(&llm_server)
+            .await;
+
+        let redteam_res = run_design_advisor_with_tools(
+            &state,
+            RunDesignAdvisorInput {
+                project_id: project_id.clone(),
+                mode: DesignAdvisorMode::RedTeam,
+                question: Some("Attack our baselines and evaluation protocol".to_string()),
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(redteam_res.mode, DesignAdvisorMode::RedTeam);
+        assert_eq!(redteam_res.role_used, ModelRole::Reasoner);
+        assert!(redteam_res.charter_locked);
+        assert!(!redteam_res.patch_applied, "Locked charter must NEVER be mutated");
+        assert!(redteam_res.proposed_patch.is_some());
+        // Verify charter RQ in DB remained the locked scoping RQ, NOT MUTATED_LOCKED_RQ!
+        assert_eq!(
+            redteam_res.charter.as_ref().unwrap().rq.as_deref(),
+            Some("Can adaptive tree verification improve lossless decoding throughput by >=1.4x at T=0.8?")
+        );
+        let rt_wire = captured_redteam.lock().unwrap()[0].clone();
+        assert!(rt_wire.contains("reasoner-redteam-model"));
+        assert!(rt_wire.contains("Degrades under high sampling temperature T>0.8"));
     }
 }

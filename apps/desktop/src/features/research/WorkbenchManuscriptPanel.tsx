@@ -8,9 +8,12 @@ import {
   FileText,
   Info,
   Loader2,
+  PenTool,
   Plus,
   Save,
+  ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -28,9 +31,11 @@ import {
   type ClaimAuditStatus,
   type ClaimAuditorRunResult,
   type LintSeverity,
+  type ManuscriptDrafterRunResult,
   type ManuscriptLintReport,
   type ManuscriptSection,
   type ManuscriptSectionStatus,
+  type PolishManuscriptSectionResult,
 } from "@/lib/researchWorkbenchIpc";
 import { cn } from "@/lib/utils";
 
@@ -166,6 +171,14 @@ export function WorkbenchManuscriptPanel({
   const [forceRecheck, setForceRecheck] = useState(false);
   const [lastAuditRun, setLastAuditRun] = useState<ClaimAuditorRunResult | null>(null);
 
+  // P2 Grounded Drafter & Guarded Academic Polish state
+  const [drafterFocus, setDrafterFocus] = useState("");
+  const [lastDrafterRun, setLastDrafterRun] = useState<ManuscriptDrafterRunResult | null>(null);
+  const [lastPolishResult, setLastPolishResult] = useState<PolishManuscriptSectionResult | null>(
+    null,
+  );
+  const [showRejectedCandidate, setShowRejectedCandidate] = useState(false);
+
   const charterQuery = useQuery({
     queryKey: ["researchCharter", projectId],
     queryFn: () => researchWorkbenchApi.charterGet(projectId),
@@ -232,6 +245,9 @@ export function WorkbenchManuscriptPanel({
     setStatus("draft");
     setDraftMd("");
     setGlossaryText("");
+    setLastDrafterRun(null);
+    setLastPolishResult(null);
+    setShowRejectedCandidate(false);
     setActionError(null);
     setNotice(null);
   };
@@ -239,6 +255,9 @@ export function WorkbenchManuscriptPanel({
   const selectExistingSection = (sec: ManuscriptSection) => {
     setCreatingNew(false);
     setSelectedSectionId(sec.id);
+    setLastDrafterRun(null);
+    setLastPolishResult(null);
+    setShowRejectedCandidate(false);
     setActionError(null);
   };
 
@@ -340,6 +359,75 @@ export function WorkbenchManuscriptPanel({
     onSuccess: async (compiled) => {
       await qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
       onExportCompiledArtifact(compiled.summary, targetVenue);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const runDrafterMutation = useMutation({
+    mutationFn: () => {
+      if (!activeSection) throw new Error("Select a saved section first");
+      return researchWorkbenchApi.runManuscriptDrafter(
+        {
+          projectId,
+          sectionId: activeSection.id,
+          userFocus: drafterFocus.trim() || null,
+          outLang: i18n.language,
+        },
+        (ev) => applyTaskEventToCache(qc, ev),
+      );
+    },
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+      setLastPolishResult(null);
+    },
+    onSuccess: async (res) => {
+      setLastDrafterRun(res);
+      setDraftMd(res.section.draftMd);
+      setStatus(res.section.status);
+      setGlossaryText(glossaryToLines(res.section.glossary ?? {}));
+      setLintReport(res.lintReport);
+      setNotice(
+        t("p2Research.drafter.draftSuccessNotice", {
+          version: res.section.version,
+          claims: res.unverifiedClaims.length,
+        }),
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] }),
+        qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] }),
+      ]);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const runPolishMutation = useMutation({
+    mutationFn: () => {
+      if (!activeSection) throw new Error("Select a saved section first");
+      return researchWorkbenchApi.polishManuscriptSection({
+        projectId,
+        sectionId: activeSection.id,
+        targetVenue,
+        outLang: i18n.language,
+      });
+    },
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+      setShowRejectedCandidate(false);
+    },
+    onSuccess: async (res) => {
+      setLastPolishResult(res);
+      if (res.applied) {
+        setDraftMd(res.section.draftMd);
+        setStatus(res.section.status);
+        setNotice(
+          t("p2Research.polish.passedNotice", {
+            version: res.section.version,
+          }),
+        );
+        await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
+      }
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -693,6 +781,173 @@ export function WorkbenchManuscriptPanel({
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {/* P2 Grounded Section Drafter & Guarded Academic Polish */}
+                {!creatingNew && activeSection && (
+                  <div
+                    data-testid="section-ai-writing-bar"
+                    className="space-y-2 rounded-lg border border-border bg-muted/20 p-2.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        data-testid="drafter-focus-input"
+                        value={drafterFocus}
+                        onChange={(e) => setDrafterFocus(e.target.value)}
+                        placeholder={t("p2Research.drafter.focusPlaceholder")}
+                        className="h-8 min-w-[220px] flex-1 bg-background text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="run-manuscript-drafter-btn"
+                        disabled={runDrafterMutation.isPending || runPolishMutation.isPending}
+                        onClick={() => runDrafterMutation.mutate()}
+                      >
+                        {runDrafterMutation.isPending ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <PenTool className="size-3.5" />
+                        )}
+                        {runDrafterMutation.isPending
+                          ? t("p2Research.drafter.drafting")
+                          : t("p2Research.drafter.draftSectionBtn")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        data-testid="run-guarded-polish-btn"
+                        disabled={
+                          runPolishMutation.isPending ||
+                          runDrafterMutation.isPending ||
+                          !draftMd.trim()
+                        }
+                        onClick={() => runPolishMutation.mutate()}
+                      >
+                        {runPolishMutation.isPending ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="size-3.5" />
+                        )}
+                        {runPolishMutation.isPending
+                          ? t("p2Research.polish.polishing")
+                          : t("p2Research.polish.polishSectionBtn")}
+                      </Button>
+                    </div>
+
+                    {lastDrafterRun && (
+                      <div
+                        data-testid="drafter-result-banner"
+                        className="space-y-1 rounded-md border border-blue-500/30 bg-blue-500/10 p-2.5 text-[11px] text-blue-800 dark:text-blue-200"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
+                          <span>{t("p2Research.drafter.summaryTitle")}</span>
+                          <Badge className="bg-background/80 text-[10px]">
+                            v{lastDrafterRun.section.version} · {lastDrafterRun.section.status}
+                          </Badge>
+                        </div>
+                        {lastDrafterRun.outcome.finalText && (
+                          <p className="whitespace-pre-wrap">{lastDrafterRun.outcome.finalText}</p>
+                        )}
+                        <p className="text-muted-foreground">
+                          {t("p2Research.drafter.unverifiedResetHint", {
+                            claims: lastDrafterRun.unverifiedClaims.length,
+                          })}
+                        </p>
+                      </div>
+                    )}
+
+                    {lastPolishResult && lastPolishResult.applied && (
+                      <div
+                        data-testid="polish-invariant-passed-badge"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-700 dark:text-emerald-300"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge className="border-emerald-500/40 bg-emerald-500/20 text-[10px] text-emerald-800 dark:text-emerald-200">
+                            <CheckCircle2 className="mr-1 size-3" />
+                            {t("p2Research.polish.passedBadge")}
+                          </Badge>
+                          <span>
+                            {t("p2Research.polish.passedCounts", {
+                              cites: lastPolishResult.invariants.afterCounts.chunkCitations,
+                              bibs: lastPolishResult.invariants.afterCounts.bibCitations,
+                              facts: lastPolishResult.invariants.afterCounts.factMarkers,
+                              claims: lastPolishResult.invariants.afterCounts.claimMarkers,
+                              math: lastPolishResult.invariants.afterCounts.mathFormulas,
+                              nums: lastPolishResult.invariants.afterCounts.numericTokens,
+                            })}
+                          </span>
+                        </div>
+                        {lastPolishResult.retriesUsed > 0 && (
+                          <Badge className="bg-background/80 text-[10px]">
+                            {t("p2Research.polish.retriesLabel", {
+                              count: lastPolishResult.retriesUsed,
+                            })}
+                          </Badge>
+                        )}
+                      </div>
+                    )}
+
+                    {lastPolishResult && !lastPolishResult.applied && (
+                      <div
+                        role="alert"
+                        data-testid="polish-invariant-rejected-banner"
+                        className="space-y-2 rounded-md border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-700 dark:text-rose-300"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                          <span className="flex items-center gap-1.5">
+                            <ShieldAlert className="size-3.5 shrink-0" />
+                            {t("p2Research.polish.rejectedTitle")}
+                          </span>
+                          <Badge className="border-rose-500/40 bg-rose-500/20 text-[10px]">
+                            {t("p2Research.polish.retriesLabel", {
+                              count: lastPolishResult.retriesUsed,
+                            })}
+                          </Badge>
+                        </div>
+                        <p>
+                          {t("p2Research.polish.rejectedDesc", {
+                            count: lastPolishResult.violations.length,
+                          })}
+                        </p>
+                        <ul className="list-disc space-y-0.5 pl-4 font-mono text-[10px]">
+                          {lastPolishResult.violations.map((v, idx) => (
+                            <li
+                              key={`${v.category}-${v.token}-${idx}`}
+                              data-testid="polish-violation-item"
+                            >
+                              {t("p2Research.polish.violationFormat", {
+                                category: v.category,
+                                message: v.message,
+                              })}
+                            </li>
+                          ))}
+                        </ul>
+                        {lastPolishResult.candidateText && (
+                          <div>
+                            <button
+                              type="button"
+                              data-testid="polish-toggle-candidate-btn"
+                              onClick={() => setShowRejectedCandidate((prev) => !prev)}
+                              className="underline hover:opacity-80"
+                            >
+                              {t("p2Research.polish.candidatePreviewToggle")}
+                            </button>
+                            {showRejectedCandidate && (
+                              <pre
+                                data-testid="polish-rejected-candidate"
+                                className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded border border-rose-500/30 bg-background/80 p-2 font-mono text-[10px] text-foreground"
+                              >
+                                {lastPolishResult.candidateText}
+                              </pre>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 

@@ -266,6 +266,10 @@ pub fn run() {
             research::workbench_commands::research_claim_audits_list,
             research::workbench_commands::research_run_claim_auditor,
             research::workbench_commands::research_manuscript_compile_artifact,
+            // === P2 Research Writing & Design ===
+            research::workbench_commands::research_run_manuscript_drafter,
+            research::workbench_commands::research_polish_manuscript_section,
+            research::workbench_commands::research_run_design_advisor,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

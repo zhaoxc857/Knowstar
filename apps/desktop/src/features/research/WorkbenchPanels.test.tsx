@@ -512,4 +512,388 @@ describe("Research Workbench Panels", () => {
       );
     });
   });
+
+  it("WorkbenchManuscriptPanel supports Grounded Section Drafting and Guarded Academic Polish (pass badge + hard-reject warning)", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let sections: ManuscriptSection[] = [
+      {
+        id: "sec_exp",
+        projectId: PROJECT_ID,
+        parentId: null,
+        ord: 0,
+        slug: "experiments",
+        title: "Experiments",
+        outline: ["Compare against FlashAttention-3"],
+        draftMd: "[claim:C1] Initial draft.",
+        glossary: { BSR: "Block-Sparse Routing" },
+        version: 1,
+        status: "outline",
+        updatedAt: 1700000000000,
+      },
+    ];
+    let audits: ClaimAudit[] = [];
+    let polishCall = 0;
+    const capturedDraftInputs: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") {
+        return {
+          projectId: PROJECT_ID,
+          rq: "Does BSR accelerate 128k prefill?",
+          subQuestions: [],
+          scopeIn: null,
+          scopeOut: null,
+          screeningCriteria: {},
+          hypotheses: [],
+          protocol: {},
+          targetVenue: "neurips",
+          status: "draft",
+          updatedAt: 1700000000000,
+        } satisfies ResearchCharter;
+      }
+      if (cmd === "research_manuscript_list") return sections;
+      if (cmd === "research_result_facts_list") return [];
+      if (cmd === "research_claim_audits_list") return audits;
+      if (cmd === "research_run_manuscript_drafter") {
+        const { input } = args as { input: Record<string, unknown> };
+        capturedDraftInputs.push(input);
+        const draftedMd =
+          "[claim:C1] BSR achieves {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] with $O(n \\log n)$ complexity.";
+        sections = [
+          {
+            ...sections[0],
+            draftMd: draftedMd,
+            version: 2,
+            status: "draft",
+          },
+        ];
+        audits = [
+          {
+            id: "aud_unv_1",
+            projectId: PROJECT_ID,
+            sectionId: "sec_exp",
+            claimCode: "C1",
+            claimText: "BSR achieves {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] with $O(n \\log n)$ complexity.",
+            claimHash: "hash_unv_1",
+            evidenceLinks: [],
+            auditStatus: "unverified",
+            auditorNote: null,
+            reviewItems: [],
+            updatedAt: 1700000000000,
+          },
+        ];
+        return {
+          task: {
+            ...AWAITING_SCOUT_TASK,
+            id: "task_draft_1",
+            skillId: "manuscript-drafter",
+            status: "completed",
+          },
+          outcome: {
+            agentId: "manuscript-drafter",
+            text: "Drafted Experiments section binding N001.",
+            finalText: "Drafted Experiments section binding N001.",
+            stopReason: "completed",
+            turnsUsed: 2,
+            toolCallsUsed: 1,
+            deniedToolCalls: 0,
+            promptTokens: 300,
+            completionTokens: 110,
+            totalTokens: 410,
+            costCny: 0.01,
+            toolTrace: [],
+          },
+          section: sections[0],
+          lintReport: {
+            projectId: PROJECT_ID,
+            targetVenue: "neurips",
+            sectionCount: 1,
+            errorCount: 0,
+            warningCount: 0,
+            infoCount: 0,
+            issues: [],
+          },
+          unverifiedClaims: audits,
+        };
+      }
+      if (cmd === "research_polish_manuscript_section") {
+        polishCall += 1;
+        if (polishCall === 1) {
+          // 1st call: faithful polish passes invariants
+          const polishedMd =
+            "[claim:C1] BSR attains {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] at $O(n \\log n)$ cost.";
+          sections = [{ ...sections[0], draftMd: polishedMd, version: 3 }];
+          return {
+            applied: true,
+            retriesUsed: 0,
+            section: sections[0],
+            originalText: sections[0].draftMd,
+            candidateText: polishedMd,
+            invariants: {
+              passed: true,
+              beforeCounts: {
+                chunkCitations: 1,
+                bibCitations: 0,
+                factMarkers: 1,
+                claimMarkers: 1,
+                mathFormulas: 1,
+                numericTokens: 1,
+              },
+              afterCounts: {
+                chunkCitations: 1,
+                bibCitations: 0,
+                factMarkers: 1,
+                claimMarkers: 1,
+                mathFormulas: 1,
+                numericTokens: 1,
+              },
+              violations: [],
+            },
+            violations: [],
+            promptTokens: 150,
+            completionTokens: 60,
+            costCny: 0.004,
+          };
+        }
+        // 2nd call: dropped {{fact:N001}} -> hard-rejected, original draft preserved!
+        const violation = {
+          category: "fact_marker",
+          kind: "missing",
+          token: "{{fact:N001}}",
+          beforeCount: 1,
+          afterCount: 0,
+          message: "Dropped fact_marker token '{{fact:N001}}' (expected 1, found 0)",
+        };
+        return {
+          applied: false,
+          retriesUsed: 1,
+          section: sections[0],
+          originalText: sections[0].draftMd,
+          candidateText: "[claim:C1] BSR attains great accuracy [[cite:ck_1|p.4]].",
+          invariants: {
+            passed: false,
+            beforeCounts: {
+              chunkCitations: 1,
+              bibCitations: 0,
+              factMarkers: 1,
+              claimMarkers: 1,
+              mathFormulas: 1,
+              numericTokens: 1,
+            },
+            afterCounts: {
+              chunkCitations: 1,
+              bibCitations: 0,
+              factMarkers: 0,
+              claimMarkers: 1,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            violations: [violation],
+          },
+          violations: [violation],
+          promptTokens: 280,
+          completionTokens: 90,
+          costCny: 0.008,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <WorkbenchManuscriptPanel projectId={PROJECT_ID} onExportCompiledArtifact={vi.fn()} />,
+    );
+
+    await screen.findByTestId("section-tree-item-sec_exp");
+
+    // 1. Draft Section (Grounded) with focus instruction
+    fireEvent.change(screen.getByTestId("drafter-focus-input"), {
+      target: { value: "Focus on N001 speedup" },
+    });
+    fireEvent.click(screen.getByTestId("run-manuscript-drafter-btn"));
+
+    await screen.findByTestId("drafter-result-banner");
+    expect(capturedDraftInputs[0]).toMatchObject({
+      projectId: PROJECT_ID,
+      sectionId: "sec_exp",
+      userFocus: "Focus on N001 speedup",
+    });
+    expect(screen.getByTestId("section-draft-textarea")).toHaveValue(
+      "[claim:C1] BSR achieves {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] with $O(n \\log n)$ complexity.",
+    );
+    await screen.findByTestId("claim-verdict-C1");
+    expect(screen.getByTestId("claim-verdict-C1")).toHaveTextContent("Unverified");
+
+    // 2. Guarded Academic Polish -> passes invariants and shows green preserved counts badge
+    fireEvent.click(screen.getByTestId("run-guarded-polish-btn"));
+    await screen.findByTestId("polish-invariant-passed-badge");
+    expect(screen.getByTestId("polish-invariant-passed-badge")).toHaveTextContent(
+      "Token Invariants Preserved",
+    );
+    expect(screen.getByTestId("section-draft-textarea")).toHaveValue(
+      "[claim:C1] BSR attains {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] at $O(n \\log n)$ cost.",
+    );
+
+    // 3. Guarded Academic Polish hard-reject -> shows violation warning and keeps draft untouched!
+    fireEvent.click(screen.getByTestId("run-guarded-polish-btn"));
+    await screen.findByTestId("polish-invariant-rejected-banner");
+    expect(screen.getByTestId("polish-invariant-rejected-banner")).toHaveTextContent(
+      "{{fact:N001}}",
+    );
+    expect(screen.getByTestId("section-draft-textarea")).toHaveValue(
+      "[claim:C1] BSR attains {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.4]] at $O(n \\log n)$ cost.",
+    );
+    fireEvent.click(screen.getByTestId("polish-toggle-candidate-btn"));
+    expect(screen.getByTestId("polish-rejected-candidate")).toHaveTextContent("great accuracy");
+  });
+
+  it("WorkbenchScoutPanel Design Advisor supports Scoping (Main, applies draft patch) and Red-Team (Reasoner, respects locked charter)", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let savedCharter: ResearchCharter = {
+      projectId: PROJECT_ID,
+      rq: "Broad initial RQ",
+      subQuestions: [],
+      scopeIn: null,
+      scopeOut: null,
+      screeningCriteria: {},
+      hypotheses: [],
+      protocol: {},
+      targetVenue: "neurips",
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+    const advisorCalls: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") return savedCharter;
+      if (cmd === "research_screening_list") return [];
+      if (cmd === "research_evidence_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "research_run_design_advisor") {
+        const { input } = args as { input: Record<string, unknown> };
+        advisorCalls.push(input);
+        if (input.mode === "scoping") {
+          savedCharter = {
+            ...savedCharter,
+            rq: "Can adaptive verification yield >=1.4x lossless speedup at T=0.8?",
+            scopeOut: "Lossy quantization",
+          };
+          return {
+            task: {
+              ...AWAITING_SCOUT_TASK,
+              id: "task_adv_1",
+              skillId: "research-design-advisor",
+              status: "completed",
+            },
+            mode: "scoping",
+            roleUsed: "main",
+            outcome: {
+              agentId: "research-design-advisor",
+              text: "Socratic RQ Diagnosis: sharpened falsifiable 1.4x threshold.",
+              finalText: "Socratic RQ Diagnosis: sharpened falsifiable 1.4x threshold.",
+              stopReason: "completed",
+              turnsUsed: 2,
+              toolCallsUsed: 1,
+              deniedToolCalls: 0,
+              promptTokens: 200,
+              completionTokens: 80,
+              totalTokens: 280,
+              costCny: 0.005,
+              toolTrace: [],
+            },
+            charter: savedCharter,
+            charterLocked: false,
+            patchApplied: true,
+            proposedPatch: {
+              rq: savedCharter.rq,
+              scopeOut: "Lossy quantization",
+            },
+          };
+        }
+        // Red-team on locked charter
+        savedCharter = { ...savedCharter, status: "locked" };
+        return {
+          task: {
+            ...AWAITING_SCOUT_TASK,
+            id: "task_adv_2",
+            skillId: "research-design-advisor",
+            status: "completed",
+          },
+          mode: "red_team",
+          roleUsed: "reasoner",
+          outcome: {
+            agentId: "research-design-advisor",
+            text: "Reviewer #2 Critique: missing EAGLE-2 baseline and 3-seed CI.",
+            finalText: "Reviewer #2 Critique: missing EAGLE-2 baseline and 3-seed CI.",
+            stopReason: "completed",
+            turnsUsed: 2,
+            toolCallsUsed: 1,
+            deniedToolCalls: 0,
+            promptTokens: 320,
+            completionTokens: 120,
+            totalTokens: 440,
+            costCny: 0.015,
+            toolTrace: [],
+          },
+          charter: savedCharter,
+          charterLocked: true,
+          patchApplied: false,
+          proposedPatch: {
+            patch: { protocol: { requiredBaselines: ["EAGLE-2"] } },
+            locked: true,
+            applied: false,
+          },
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <WorkbenchScoutPanel projectId={PROJECT_ID} projectPapers={[SAMPLE_PAPER]} />,
+    );
+
+    await screen.findByDisplayValue("Broad initial RQ");
+
+    // 1. Scoping mode (default) applies patch to draft charter and updates RQ field live
+    fireEvent.change(screen.getByTestId("advisor-question-input"), {
+      target: { value: "Make our RQ falsifiable" },
+    });
+    fireEvent.click(screen.getByTestId("run-design-advisor-btn"));
+
+    await screen.findByTestId("design-advisor-result");
+    expect(advisorCalls[0]).toMatchObject({
+      projectId: PROJECT_ID,
+      mode: "scoping",
+      question: "Make our RQ falsifiable",
+    });
+    expect(screen.getByTestId("advisor-role-badge")).toHaveTextContent("main");
+    expect(screen.getByTestId("advisor-patch-status-badge")).toHaveTextContent(
+      "Charter Patch Applied",
+    );
+    expect(screen.getByTestId("charter-rq-input")).toHaveValue(
+      "Can adaptive verification yield >=1.4x lossless speedup at T=0.8?",
+    );
+
+    // 2. Switch to Red-Team Protocol Critic -> invokes reasoner & displays Locked recommendation badge
+    fireEvent.click(screen.getByTestId("advisor-mode-red-team"));
+    fireEvent.change(screen.getByTestId("advisor-question-input"), {
+      target: { value: "Attack our baselines" },
+    });
+    fireEvent.click(screen.getByTestId("run-design-advisor-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("advisor-role-badge")).toHaveTextContent("reasoner");
+    });
+    expect(advisorCalls[1]).toMatchObject({
+      projectId: PROJECT_ID,
+      mode: "red_team",
+      question: "Attack our baselines",
+    });
+    expect(screen.getByTestId("advisor-patch-status-badge")).toHaveTextContent(
+      "Charter Locked — Recommendation Only",
+    );
+    expect(screen.getByTestId("advisor-critique-text")).toHaveTextContent("EAGLE-2");
+    expect(screen.getByTestId("advisor-proposed-patch")).toHaveTextContent("requiredBaselines");
+  });
 });

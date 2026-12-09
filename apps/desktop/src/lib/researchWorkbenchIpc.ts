@@ -291,6 +291,97 @@ export interface CompileManuscriptInput {
   includeGlossary?: boolean;
 }
 
+// ============================================================================
+// P2 Research Writing & Design Types
+// ============================================================================
+
+export interface RunManuscriptDrafterInput {
+  projectId: string;
+  sectionId: string;
+  userFocus?: string | null;
+  customPrompt?: string | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+}
+
+export interface ManuscriptDrafterRunResult {
+  task: WorkbenchTaskView;
+  outcome: AgentLoopOutcome;
+  section: ManuscriptSection;
+  lintReport: ManuscriptLintReport;
+  unverifiedClaims: ClaimAudit[];
+}
+
+export interface PolishInvariantViolation {
+  category: string;
+  kind: string;
+  token: string;
+  beforeCount: number;
+  afterCount: number;
+  message: string;
+}
+
+export interface PolishInvariantCounts {
+  chunkCitations: number;
+  bibCitations: number;
+  factMarkers: number;
+  claimMarkers: number;
+  mathFormulas: number;
+  numericTokens: number;
+}
+
+export interface PolishInvariantReport {
+  passed: boolean;
+  beforeCounts: PolishInvariantCounts;
+  afterCounts: PolishInvariantCounts;
+  violations: PolishInvariantViolation[];
+}
+
+export interface PolishManuscriptSectionInput {
+  projectId: string;
+  sectionId: string;
+  targetVenue?: string | null;
+  customPrompt?: string | null;
+  outLang?: string | null;
+}
+
+export interface PolishManuscriptSectionResult {
+  applied: boolean;
+  retriesUsed: number;
+  section: ManuscriptSection;
+  originalText: string;
+  candidateText: string;
+  invariants: PolishInvariantReport;
+  violations: PolishInvariantViolation[];
+  promptTokens: number;
+  completionTokens: number;
+  costCny: number;
+}
+
+export type DesignAdvisorMode = "scoping" | "red_team";
+
+export interface RunDesignAdvisorInput {
+  projectId: string;
+  mode: DesignAdvisorMode;
+  question?: string | null;
+  customPrompt?: string | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+}
+
+export interface DesignAdvisorRunResult {
+  task: WorkbenchTaskView;
+  mode: DesignAdvisorMode;
+  roleUsed: string;
+  outcome: AgentLoopOutcome;
+  charter: ResearchCharter | null;
+  charterLocked: boolean;
+  patchApplied: boolean;
+  proposedPatch: unknown;
+}
+
 export function normalizeAcademicVenue(raw: string | null | undefined): AcademicVenue {
   const lower = (raw ?? "").trim().toLowerCase();
   if (lower === "neurips" || lower === "iclr" || lower === "acl" || lower === "ieee") {
@@ -393,4 +484,30 @@ export const researchWorkbenchApi = {
   },
   manuscriptCompileArtifact: (input: CompileManuscriptInput) =>
     invoke<ArtifactDetail>("research_manuscript_compile_artifact", { input }),
+
+  // P2 Research Writing & Design
+  runManuscriptDrafter: (
+    input: RunManuscriptDrafterInput,
+    onEvent?: (ev: TaskEvent) => void,
+  ) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent ?? (() => {});
+    return invoke<ManuscriptDrafterRunResult>("research_run_manuscript_drafter", {
+      input,
+      onEvent: channel,
+    });
+  },
+  polishManuscriptSection: (input: PolishManuscriptSectionInput) =>
+    invoke<PolishManuscriptSectionResult>("research_polish_manuscript_section", { input }),
+  runDesignAdvisor: (
+    input: RunDesignAdvisorInput,
+    onEvent?: (ev: TaskEvent) => void,
+  ) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent ?? (() => {});
+    return invoke<DesignAdvisorRunResult>("research_run_design_advisor", {
+      input,
+      onEvent: channel,
+    });
+  },
 };

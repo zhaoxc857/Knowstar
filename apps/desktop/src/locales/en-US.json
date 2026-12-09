@@ -1782,5 +1782,45 @@
     "inputPlaceholderDiagnostician": "Walk through why you chose your original answer, or test the repaired rule...",
     "transferDefenseBadge": "Transfer Defense",
     "inputPlaceholderDefense": "Defend your cross-KP synthesis, pinpoint the planted flaw, and give a counterexample..."
+  },
+  "p2Research": {
+    "drafter": {
+      "focusPlaceholder": "Optional section focus (e.g. compare BSR vs FlashAttention-3 using N001)...",
+      "draftSectionBtn": "Draft Section (Grounded)",
+      "drafting": "Drafting grounded section...",
+      "draftSuccessNotice": "Grounded draft saved (v{{version}}). {{claims}} claim(s) reset to unverified for independent audit.",
+      "summaryTitle": "Grounded Drafter Summary",
+      "unverifiedResetHint": "{{claims}} [claim:C#] tag(s) strictly set to unverified — run Claim & Citation Auditor to verify."
+    },
+    "polish": {
+      "polishSectionBtn": "Guarded Academic Polish",
+      "polishing": "Polishing & checking invariants...",
+      "passedBadge": "Token Invariants Preserved",
+      "passedNotice": "Guarded Academic Polish applied (v{{version}}): all citations, facts, claims, math, and numbers preserved.",
+      "passedCounts": "Preserved: {{cites}} chunk cite(s) · {{bibs}} bib key(s) · {{facts}} fact(s) · {{claims}} claim(s) · {{math}} math · {{nums}} numeric token(s)",
+      "retriesLabel": "Repair retries: {{count}}",
+      "rejectedTitle": "Guarded Polish Hard-Rejected (Original Draft Preserved)",
+      "rejectedDesc": "Invariant checker blocked overwriting the section because {{count}} conserved token(s) were dropped or altered after repair retry.",
+      "candidatePreviewToggle": "Inspect rejected candidate text",
+      "violationFormat": "[{{category}}] {{message}}"
+    },
+    "designAdvisor": {
+      "title": "Design Advisor: Scope RQ / Red-Team Protocol",
+      "desc": "Pre-hydrates charter, paper evidence baselines/limitations, and notes. Scoping runs on Main; Red-Team escalates to Reasoner.",
+      "modeScoping": "Scope RQ (Socratic · Main)",
+      "modeRedTeam": "Red-Team Protocol Critic (Reasoner)",
+      "promptPlaceholder": "Ask a design scoping question or target specific baselines, ablations, or leakage risks...",
+      "runBtn": "Run Design Advisor",
+      "running": "Analyzing design...",
+      "roleBadge": "Role: {{role}}",
+      "patchAppliedBadge": "Charter Patch Applied",
+      "charterLockedBadge": "Charter Locked — Recommendation Only",
+      "noPatchBadge": "Advisory Only (No Patch)",
+      "critiqueTitle": "Design Advisor Critique & Prior-Art Notes",
+      "proposedPatchTitle": "Structured Charter Patch",
+      "appliedNotice": "Design Advisor completed ({{mode}}) and updated the draft Research Charter.",
+      "lockedNotice": "Design Advisor completed ({{mode}}). Research Charter is locked — proposed patch returned as a non-mutating recommendation only.",
+      "completedNotice": "Design Advisor completed ({{mode}})."
+    }
   }
 }

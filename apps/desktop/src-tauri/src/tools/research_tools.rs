@@ -1,10 +1,12 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::research::citations::fetch_citation_graph_with_endpoints;
 use crate::research::library::{
@@ -20,9 +22,10 @@ use crate::research::types::{
     AcademicProviderId, CitationEdgeKind, CitationGraphFetchInput, PaperSearchInput,
 };
 use crate::research::workbench::{
-    ClaimAuditStatus, ClaimAuditUpsertInput, ResearchScreeningUpsertInput, ResultFactStatus,
-    ScreeningStage, list_result_facts, list_screening, sha256_hex, upsert_claim_audit,
-    upsert_screening,
+    CharterStatus, ClaimAuditStatus, ClaimAuditUpsertInput, ManuscriptSection,
+    ManuscriptSectionStatus, ResearchCharterUpsertInput, ResearchScreeningUpsertInput,
+    ResultFactStatus, ScreeningStage, get_charter, list_manuscript_sections, list_result_facts,
+    list_screening, sha256_hex, upsert_charter, upsert_claim_audit, upsert_screening,
 };
 use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput, ToolRegistry};
 
@@ -1692,6 +1695,592 @@ impl AgentTool for RecordClaimAuditTool {
 }
 
 // ============================================================================
+// 9. propose_section_draft (MutateState — resets [claim:C#] audits to unverified)
+// ============================================================================
+
+/// Extracts all explicit `[claim:C#]` markers from drafted markdown prose (skipping fenced code
+/// blocks and heading lines), returning `(claim_code, claim_text, claim_hash)` tuples compatible
+/// with `extract_manuscript_claims` in `research::agents_runner`.
+pub fn extract_explicit_claims_from_markdown(draft_md: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    let mut in_fence = false;
+
+    for raw_line in draft_md.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Collect all `[claim:...]` spans on this line
+        let mut markers: Vec<(usize, usize, String)> = Vec::new();
+        let mut offset = 0usize;
+        while let Some(rel) = trimmed[offset..].find("[claim:") {
+            let start = offset + rel;
+            let after = &trimmed[start + "[claim:".len()..];
+            let Some(end_rel) = after.find(']') else {
+                break;
+            };
+            let code = after[..end_rel].trim();
+            let end = start + "[claim:".len() + end_rel + 1;
+            if !code.is_empty() {
+                markers.push((start, end, code.to_string()));
+            }
+            offset = end;
+        }
+
+        if markers.is_empty() {
+            continue;
+        }
+
+        if markers.len() == 1 {
+            let (start, end, ref code) = markers[0];
+            let before_marker = trimmed[..start].trim();
+            let after_marker = trimmed[end..].trim();
+            let combined = match (before_marker.is_empty(), after_marker.is_empty()) {
+                (true, false) => after_marker.to_string(),
+                (false, true) => before_marker.to_string(),
+                (false, false) => format!("{before_marker} {after_marker}"),
+                (true, true) => trimmed.to_string(),
+            };
+            let clean = combined.trim().to_string();
+            if !clean.is_empty() {
+                let hash = sha256_hex(clean.as_bytes());
+                if seen_keys.insert((code.clone(), hash.clone())) {
+                    out.push((code.clone(), clean, hash));
+                }
+            }
+        } else {
+            let leading = trimmed[..markers[0].0].trim();
+            for (idx, (_start, end, code)) in markers.iter().enumerate() {
+                let next_start = markers.get(idx + 1).map_or(trimmed.len(), |m| m.0);
+                let seg = trimmed[*end..next_start].trim();
+                let clean = if idx == 0 && !leading.is_empty() {
+                    if seg.is_empty() {
+                        leading.to_string()
+                    } else {
+                        format!("{leading} {seg}")
+                    }
+                } else {
+                    seg.to_string()
+                };
+                if !clean.is_empty() {
+                    let hash = sha256_hex(clean.as_bytes());
+                    if seen_keys.insert((code.clone(), hash.clone())) {
+                        out.push((code.clone(), clean, hash));
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub struct ProposeSectionDraftTool;
+
+#[async_trait]
+impl AgentTool for ProposeSectionDraftTool {
+    fn name(&self) -> &'static str {
+        "propose_section_draft"
+    }
+
+    fn description(&self) -> &'static str {
+        "Persist a grounded manuscript section draft into manuscript_section (incrementing version and setting status='draft') and strictly insert/reset all [claim:C#] markers in the prose to claim_audit.audit_status='unverified' for independent verification."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Research project ID (defaults to current tool scope)."
+                },
+                "sectionId": {
+                    "type": "string",
+                    "description": "Target manuscript_section ID (or slug within the project)."
+                },
+                "draftMd": {
+                    "type": "string",
+                    "description": "Complete drafted Markdown/LaTeX prose for the section using {{fact:N###}}, [[cite:<chunkId>|p.<N>]] or \\cite{key}, and [claim:C#] markers."
+                },
+                "glossary": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Optional acronym/term definitions to merge into the section glossary."
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "Optional brief drafting rationale or summary of evidence bindings."
+                }
+            },
+            "required": ["sectionId", "draftMd"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let section_ref = opt_str(&args, &["sectionId", "section_id", "slug"])
+            .ok_or_else(|| AppError::invalid_input("propose_section_draft requires 'sectionId'"))?
+            .to_string();
+        let draft_md = opt_str(&args, &["draftMd", "draft_md", "contentMd", "content"])
+            .ok_or_else(|| {
+                AppError::invalid_input("propose_section_draft requires non-empty 'draftMd'")
+            })?
+            .to_string();
+        let rationale = opt_str(&args, &["rationale"]).map(ToOwned::to_owned);
+
+        let glossary_patch: Option<BTreeMap<String, String>> =
+            args.get("glossary").and_then(|v| v.as_object()).map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| {
+                        let k_t = k.trim();
+                        let v_t = val.as_str()?.trim();
+                        if k_t.is_empty() || v_t.is_empty() {
+                            None
+                        } else {
+                            Some((k_t.to_string(), v_t.to_string()))
+                        }
+                    })
+                    .collect()
+            });
+
+        let parsed_claims = extract_explicit_claims_from_markdown(&draft_md);
+
+        let (updated_section, reset_claims) = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let sections = list_manuscript_sections(&conn, &project_id)?;
+            let existing = sections
+                .into_iter()
+                .find(|s| s.id == section_ref || s.slug.eq_ignore_ascii_case(&section_ref))
+                .ok_or_else(|| {
+                    AppError::invalid_input(format!(
+                        "Manuscript section '{section_ref}' not found in project '{project_id}'"
+                    ))
+                })?;
+
+            let mut merged_glossary = existing.glossary.clone();
+            if let Some(patch) = glossary_patch {
+                for (k, v) in patch {
+                    merged_glossary.insert(k, v);
+                }
+            }
+            let glossary_json = serde_json::to_string(&merged_glossary)?;
+            let new_version = existing.version + 1;
+            let now = now_millis();
+
+            conn.execute(
+                "UPDATE manuscript_section
+                 SET draft_md = ?1, glossary_json = ?2, version = ?3, status = 'draft', updated_at = ?4
+                 WHERE id = ?5 AND project_id = ?6",
+                params![
+                    &draft_md,
+                    &glossary_json,
+                    new_version,
+                    now,
+                    &existing.id,
+                    &project_id
+                ],
+            )?;
+
+            let updated_section = ManuscriptSection {
+                id: existing.id.clone(),
+                project_id: existing.project_id.clone(),
+                parent_id: existing.parent_id.clone(),
+                ord: existing.ord,
+                slug: existing.slug.clone(),
+                title: existing.title.clone(),
+                outline: existing.outline.clone(),
+                draft_md: draft_md.clone(),
+                glossary: merged_glossary,
+                version: new_version,
+                status: ManuscriptSectionStatus::Draft,
+                updated_at: now,
+            };
+
+            let mut reset_claims = Vec::with_capacity(parsed_claims.len());
+            for (claim_code, claim_text, claim_hash) in &parsed_claims {
+                let existing_audit_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM claim_audit
+                         WHERE project_id = ?1 AND section_id = ?2 AND claim_code = ?3
+                         LIMIT 1",
+                        params![&project_id, &updated_section.id, claim_code],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .or_else(|| {
+                        conn.query_row(
+                            "SELECT id FROM claim_audit
+                             WHERE project_id = ?1 AND claim_hash = ?2
+                             LIMIT 1",
+                            params![&project_id, claim_hash],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                    });
+
+                let audit = upsert_claim_audit(
+                    &conn,
+                    ClaimAuditUpsertInput {
+                        id: existing_audit_id,
+                        project_id: project_id.clone(),
+                        section_id: Some(updated_section.id.clone()),
+                        claim_code: claim_code.clone(),
+                        claim_text: claim_text.clone(),
+                        claim_hash: Some(claim_hash.clone()),
+                        evidence_links: Some(json!([])),
+                        audit_status: Some(ClaimAuditStatus::Unverified),
+                        auditor_note: None,
+                        review_items: Some(json!([])),
+                    },
+                )?;
+                reset_claims.push(audit);
+            }
+
+            (updated_section, reset_claims)
+        };
+
+        let text = format!(
+            "Saved draft for section '{}' (id={}, v{}, status=draft) and registered/reset {} [claim:C#] audit row(s) strictly to 'unverified'.",
+            updated_section.title,
+            updated_section.id,
+            updated_section.version,
+            reset_claims.len()
+        );
+        Ok(ToolOutput::ok(
+            text,
+            Some(json!({
+                "section": updated_section,
+                "resetClaimCount": reset_claims.len(),
+                "claims": reset_claims,
+                "rationale": rationale,
+            })),
+        ))
+    }
+}
+
+// ============================================================================
+// 10. propose_charter_patch (ProposeWrite — HARD LOCK GUARD when locked)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposedCharterPatchRecord {
+    pub applied: bool,
+    pub locked: bool,
+    pub patch: serde_json::Value,
+    pub rationale: Option<String>,
+}
+
+static TASK_CHARTER_PATCH_CACHE: OnceLock<Mutex<HashMap<String, ProposedCharterPatchRecord>>> =
+    OnceLock::new();
+
+fn record_task_charter_patch(task_id: Option<&str>, record: ProposedCharterPatchRecord) {
+    let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let cache = TASK_CHARTER_PATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut map) = cache.lock() {
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(tid.to_string(), record);
+    }
+}
+
+pub fn take_proposed_charter_patch(task_id: &str) -> Option<ProposedCharterPatchRecord> {
+    let cache = TASK_CHARTER_PATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cache.lock().ok()?.remove(task_id.trim())
+}
+
+fn parse_optional_json_value(
+    args: &serde_json::Value,
+    keys: &[&str],
+) -> AppResult<Option<serde_json::Value>> {
+    let Some(val) = keys.iter().find_map(|k| args.get(*k)) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            AppError::invalid_input(format!(
+                "Invalid JSON string for '{}': {e}",
+                keys[0]
+            ))
+        })?;
+        return Ok(Some(parsed));
+    }
+    Ok(Some(val.clone()))
+}
+
+fn merge_json_objects(
+    existing: Option<&serde_json::Value>,
+    patch: serde_json::Value,
+) -> serde_json::Value {
+    match (existing.and_then(|v| v.as_object()), patch) {
+        (Some(base), serde_json::Value::Object(delta)) => {
+            let mut merged = base.clone();
+            for (k, v) in delta {
+                merged.insert(k, v);
+            }
+            serde_json::Value::Object(merged)
+        }
+        (_, other) => other,
+    }
+}
+
+pub struct ProposeCharterPatchTool;
+
+#[async_trait]
+impl AgentTool for ProposeCharterPatchTool {
+    fn name(&self) -> &'static str {
+        "propose_charter_patch"
+    }
+
+    fn description(&self) -> &'static str {
+        "Propose a structured patch to research_charter (rq, subQuestions, scopeIn, scopeOut, screeningCriteria, hypotheses, protocol, targetVenue). HARD LOCK GUARD: if research_charter.status == 'locked', physically refuses mutation (charter_locked) and returns the proposal as a non-mutating recommendation only."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Research project ID (defaults to current tool scope)."
+                },
+                "rq": {
+                    "type": "string",
+                    "description": "Refined primary research question."
+                },
+                "subQuestions": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Updated list of falsifiable sub-questions."
+                },
+                "scopeIn": {
+                    "type": "string",
+                    "description": "Explicit in-scope boundaries."
+                },
+                "scopeOut": {
+                    "type": "string",
+                    "description": "Explicit out-of-scope exclusions."
+                },
+                "screeningCriteria": {
+                    "type": "object",
+                    "description": "Structured PRISMA inclusion/exclusion screening criteria object."
+                },
+                "hypotheses": {
+                    "description": "Structured testable hypotheses array or object."
+                },
+                "protocol": {
+                    "type": "object",
+                    "description": "Structured experimental protocol (datasets, baselines, ablations, metrics, statistical controls)."
+                },
+                "targetVenue": {
+                    "type": "string",
+                    "description": "Optional target CS venue (neurips|iclr|acl|ieee|generic)."
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "Concise rationale explaining why these charter changes tighten scope or fix protocol flaws."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ProposeWrite
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let rq = opt_str(&args, &["rq"]).map(ToOwned::to_owned);
+        let scope_in = opt_str(&args, &["scopeIn", "scope_in"]).map(ToOwned::to_owned);
+        let scope_out = opt_str(&args, &["scopeOut", "scope_out"]).map(ToOwned::to_owned);
+        let target_venue = opt_str(&args, &["targetVenue", "target_venue"]).map(ToOwned::to_owned);
+        let rationale = opt_str(&args, &["rationale"]).map(ToOwned::to_owned);
+
+        let sub_questions: Option<Vec<String>> = match parse_optional_json_value(
+            &args,
+            &["subQuestions", "sub_questions", "sub_questions_json"],
+        )? {
+            Some(serde_json::Value::Array(arr)) => Some(
+                arr.into_iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                    })
+                    .collect(),
+            ),
+            Some(_) => {
+                return Err(AppError::invalid_input(
+                    "propose_charter_patch 'subQuestions' must be an array of strings",
+                ));
+            }
+            None => None,
+        };
+
+        let screening_criteria = parse_optional_json_value(
+            &args,
+            &[
+                "screeningCriteria",
+                "screening_criteria",
+                "screening_criteria_json",
+            ],
+        )?;
+        let hypotheses =
+            parse_optional_json_value(&args, &["hypotheses", "hypotheses_json"])?;
+        let protocol = parse_optional_json_value(&args, &["protocol", "protocol_json"])?;
+
+        let mut patch_map = serde_json::Map::new();
+        if let Some(ref v) = rq {
+            patch_map.insert("rq".to_string(), json!(v));
+        }
+        if let Some(ref v) = sub_questions {
+            patch_map.insert("subQuestions".to_string(), json!(v));
+        }
+        if let Some(ref v) = scope_in {
+            patch_map.insert("scopeIn".to_string(), json!(v));
+        }
+        if let Some(ref v) = scope_out {
+            patch_map.insert("scopeOut".to_string(), json!(v));
+        }
+        if let Some(ref v) = screening_criteria {
+            patch_map.insert("screeningCriteria".to_string(), v.clone());
+        }
+        if let Some(ref v) = hypotheses {
+            patch_map.insert("hypotheses".to_string(), v.clone());
+        }
+        if let Some(ref v) = protocol {
+            patch_map.insert("protocol".to_string(), v.clone());
+        }
+        if let Some(ref v) = target_venue {
+            patch_map.insert("targetVenue".to_string(), json!(v));
+        }
+
+        if patch_map.is_empty() {
+            return Err(AppError::invalid_input(
+                "propose_charter_patch requires at least one charter field to update",
+            ));
+        }
+        let patch_json = serde_json::Value::Object(patch_map);
+
+        let result = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let existing = get_charter(&conn, &project_id)?;
+
+            // HARD LOCK GUARD: physically refuse mutation when research_charter.status == 'locked'
+            if let Some(ref locked_charter) = existing
+                && locked_charter.status == CharterStatus::Locked
+            {
+                record_task_charter_patch(
+                    ctx.task_id.as_deref(),
+                    ProposedCharterPatchRecord {
+                        applied: false,
+                        locked: true,
+                        patch: patch_json.clone(),
+                        rationale: rationale.clone(),
+                    },
+                );
+                let msg = format!(
+                    "charter_locked: Research charter for project '{project_id}' has status='locked'; mutation physically refused. Returning proposed patch as a non-mutating recommendation only: {}",
+                    serde_json::to_string(&patch_json).unwrap_or_default()
+                );
+                return Ok(ToolOutput::ok(
+                    msg,
+                    Some(json!({
+                        "applied": false,
+                        "locked": true,
+                        "code": "charter_locked",
+                        "recommendationOnly": true,
+                        "proposedPatch": patch_json,
+                        "rationale": rationale,
+                        "charter": locked_charter,
+                    })),
+                ));
+            }
+
+            let merged_criteria = screening_criteria
+                .map(|delta| merge_json_objects(existing.as_ref().map(|c| &c.screening_criteria), delta));
+            let merged_protocol = protocol
+                .map(|delta| merge_json_objects(existing.as_ref().map(|c| &c.protocol), delta));
+
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: project_id.clone(),
+                    rq,
+                    sub_questions,
+                    scope_in,
+                    scope_out,
+                    screening_criteria: merged_criteria,
+                    hypotheses,
+                    protocol: merged_protocol,
+                    target_venue,
+                    status: Some(CharterStatus::Draft),
+                },
+            )?
+        };
+
+        record_task_charter_patch(
+            ctx.task_id.as_deref(),
+            ProposedCharterPatchRecord {
+                applied: true,
+                locked: false,
+                patch: patch_json.clone(),
+                rationale: rationale.clone(),
+            },
+        );
+
+        let text = format!(
+            "Applied structured patch to draft research_charter for project '{}' (status={}).",
+            result.project_id,
+            result.status.as_str()
+        );
+        Ok(ToolOutput::ok(
+            text,
+            Some(json!({
+                "applied": true,
+                "locked": false,
+                "recommendationOnly": false,
+                "proposedPatch": patch_json,
+                "rationale": rationale,
+                "charter": result,
+            })),
+        ))
+    }
+}
+
+// ============================================================================
 // Registry Builder Extension (Core + Research Tools; ZERO prose-write tools)
 // ============================================================================
 
@@ -1708,6 +2297,8 @@ pub fn register_research_tools(reg: &mut ToolRegistry, endpoints: ProviderEndpoi
     reg.register(Arc::new(LookupResultFactsTool));
     reg.register(Arc::new(VerifyDoiMetadataTool::with_endpoints(endpoints)));
     reg.register(Arc::new(RecordClaimAuditTool));
+    reg.register(Arc::new(ProposeSectionDraftTool));
+    reg.register(Arc::new(ProposeCharterPatchTool));
 }
 
 pub fn with_research_tools() -> ToolRegistry {
@@ -1814,7 +2405,12 @@ mod tests {
             );
         }
 
-        for agent_id in ["literature-scout", "claim-citation-auditor"] {
+        for agent_id in [
+            "literature-scout",
+            "claim-citation-auditor",
+            "manuscript-drafter",
+            "research-design-advisor",
+        ] {
             let manifest = agents.get(agent_id).unwrap();
             let defs = reg.tool_defs_for_allowlist(&manifest.allowed_tools);
             assert_eq!(
@@ -2191,5 +2787,247 @@ mod tests {
         let conn = state.db.lock().unwrap();
         let stored_audits = list_claim_audits(&conn, &project_id, None).unwrap();
         assert_eq!(stored_audits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn propose_section_draft_resets_claims_to_unverified_and_blocks_self_approval() {
+        let (state, _dir) = test_state();
+        let (project_id, section_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Draft Tool Test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    slug: "method".to_string(),
+                    title: "Method".to_string(),
+                    draft_md: Some("[claim:C1] Old supported claim.".to_string()),
+                    status: Some(ManuscriptSectionStatus::Audited),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    id: None,
+                    project_id: p.id.clone(),
+                    section_id: Some(sec.id.clone()),
+                    claim_code: "C1".to_string(),
+                    claim_text: "Old supported claim.".to_string(),
+                    claim_hash: None,
+                    evidence_links: Some(json!(["fact:N001"])),
+                    audit_status: Some(ClaimAuditStatus::Supported),
+                    auditor_note: Some("Previously approved".to_string()),
+                    review_items: None,
+                },
+            )
+            .unwrap();
+            (p.id, sec.id)
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let drafter_allowed = &agents.get("manuscript-drafter").unwrap().allowed_tools;
+        let auditor_allowed = &agents.get("claim-citation-auditor").unwrap().allowed_tools;
+
+        let drafter_ctx = project_ctx(&state, &project_id, "manuscript-drafter");
+        let auditor_ctx = project_ctx(&state, &project_id, "claim-citation-auditor");
+
+        // Drafter persists new draft -> version increments, status resets to draft, C1 & C2 set strictly to unverified!
+        let out = reg
+            .dispatch_allowed(
+                drafter_allowed,
+                &ToolCall {
+                    id: "d1".to_string(),
+                    name: "propose_section_draft".to_string(),
+                    arguments_json: json!({
+                        "sectionId": section_id,
+                        "draftMd": "[claim:C1] Updated method reaches {{fact:N001}} accuracy.\n[claim:C2] Latency drops by {{fact:N002}}.",
+                        "glossary": { "SFA": "Sparse Flash Attention" }
+                    })
+                    .to_string(),
+                },
+                &drafter_ctx,
+            )
+            .await
+            .unwrap();
+        let payload = out.structured.unwrap();
+        assert_eq!(payload["section"]["version"], 2);
+        assert_eq!(payload["section"]["status"], "draft");
+        assert_eq!(payload["resetClaimCount"], 2);
+
+        // Drafter is physically denied record_claim_audit (cannot self-approve!)
+        let denied_self_audit = reg
+            .dispatch_allowed(
+                drafter_allowed,
+                &ToolCall {
+                    id: "d2".to_string(),
+                    name: "record_claim_audit".to_string(),
+                    arguments_json: json!({
+                        "claimCode": "C1",
+                        "claimText": "Updated method",
+                        "auditStatus": "supported"
+                    })
+                    .to_string(),
+                },
+                &drafter_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_self_audit.code, "tool_access_denied");
+
+        // Auditor is physically denied propose_section_draft
+        let denied_auditor_draft = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "a_deny".to_string(),
+                    name: "propose_section_draft".to_string(),
+                    arguments_json: json!({
+                        "sectionId": section_id,
+                        "draftMd": "Unauthorized edit"
+                    })
+                    .to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(denied_auditor_draft.code, "tool_access_denied");
+
+        let conn = state.db.lock().unwrap();
+        let audits = list_claim_audits(&conn, &project_id, Some(&section_id)).unwrap();
+        assert_eq!(audits.len(), 2);
+        assert!(audits.iter().all(|a| a.audit_status == ClaimAuditStatus::Unverified));
+        assert!(audits.iter().all(|a| a.auditor_note.is_none()));
+    }
+
+    #[tokio::test]
+    async fn propose_charter_patch_updates_draft_and_hard_blocks_locked_charter() {
+        let (state, _dir) = test_state();
+        let project_id = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Charter Patch Test".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: p.id.clone(),
+                    rq: Some("Broad initial RQ".to_string()),
+                    protocol: Some(json!({ "datasets": ["LongBench"] })),
+                    status: Some(CharterStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            p.id
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let advisor_allowed = &agents.get("research-design-advisor").unwrap().allowed_tools;
+        let ctx = project_ctx(&state, &project_id, "research-design-advisor");
+
+        // 1. Draft charter accepts structured patch & merges protocol keys
+        let out_draft = reg
+            .dispatch_allowed(
+                advisor_allowed,
+                &ToolCall {
+                    id: "cp_1".to_string(),
+                    name: "propose_charter_patch".to_string(),
+                    arguments_json: json!({
+                        "rq": "Does sparse routing cut prefill latency by >30% at 128k context?",
+                        "subQuestions": ["What is accuracy retention on Needle-in-a-Haystack?"],
+                        "scopeOut": "Training from scratch",
+                        "hypotheses": [{"id": "H1", "statement": ">=30% latency reduction"}],
+                        "protocol": {"ablations": ["dense-baseline", "random-routing"]}
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let body1 = out_draft.structured.unwrap();
+        assert_eq!(body1["applied"], true);
+        assert_eq!(body1["locked"], false);
+
+        {
+            let conn = state.db.lock().unwrap();
+            let c = get_charter(&conn, &project_id).unwrap().unwrap();
+            assert_eq!(
+                c.rq.as_deref(),
+                Some("Does sparse routing cut prefill latency by >30% at 128k context?")
+            );
+            assert_eq!(c.protocol["datasets"], json!(["LongBench"]));
+            assert_eq!(
+                c.protocol["ablations"],
+                json!(["dense-baseline", "random-routing"])
+            );
+
+            // Lock the charter!
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: project_id.clone(),
+                    status: Some(CharterStatus::Locked),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 2. Locked charter physically refuses mutation (`charter_locked`) and returns non-mutating recommendation only!
+        let out_locked = reg
+            .dispatch_allowed(
+                advisor_allowed,
+                &ToolCall {
+                    id: "cp_2".to_string(),
+                    name: "propose_charter_patch".to_string(),
+                    arguments_json: json!({
+                        "rq": "OVERWRITTEN RQ THAT MUST NOT PERSIST",
+                        "protocol": { "seeds": [42, 43, 44] },
+                        "rationale": "Recommend 3 seeds for statistical significance"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out_locked.content.contains("charter_locked"));
+        let body2 = out_locked.structured.unwrap();
+        assert_eq!(body2["applied"], false);
+        assert_eq!(body2["locked"], true);
+        assert_eq!(body2["code"], "charter_locked");
+        assert_eq!(body2["recommendationOnly"], true);
+        assert_eq!(
+            body2["proposedPatch"]["rq"],
+            "OVERWRITTEN RQ THAT MUST NOT PERSIST"
+        );
+
+        // Verify DB remained 100% untouched!
+        let conn = state.db.lock().unwrap();
+        let c_after = get_charter(&conn, &project_id).unwrap().unwrap();
+        assert_eq!(c_after.status, CharterStatus::Locked);
+        assert_eq!(
+            c_after.rq.as_deref(),
+            Some("Does sparse routing cut prefill latency by >30% at 128k context?")
+        );
+        assert!(c_after.protocol.get("seeds").is_none());
     }
 }

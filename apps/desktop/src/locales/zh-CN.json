@@ -1782,5 +1782,45 @@
     "inputPlaceholderDiagnostician": "请说说当时为什么这样想，或用修复后的不变规律做一步验证……",
     "transferDefenseBadge": "迁移答辩模式",
     "inputPlaceholderDefense": "请陈述跨知识点综合思路、指出推导漏洞所在步骤并给出反例……"
+  },
+  "p2Research": {
+    "drafter": {
+      "focusPlaceholder": "可选起草重点（如：结合 N001 对比 BSR 与 FlashAttention-3 的延迟收益）…",
+      "draftSectionBtn": "实证起草本节",
+      "drafting": "正在实证起草…",
+      "draftSuccessNotice": "实证草稿已落库（v{{version}}），{{claims}} 条论断已严格重置为 unverified 待独立审计。",
+      "summaryTitle": "实证起草摘要",
+      "unverifiedResetHint": "{{claims}} 条 [claim:C#] 标记已重置为未核验，请运行独立论断与引用审计官核验。"
+    },
+    "polish": {
+      "polishSectionBtn": "守恒校验润色",
+      "polishing": "正在去 AI 味润色与守恒校验…",
+      "passedBadge": "守恒校验通过",
+      "passedNotice": "守恒校验润色已应用（v{{version}}）：所有引用、事实、论断、公式与实验数字均原样保留。",
+      "passedCounts": "完整守恒：{{cites}} 分块引用 · {{bibs}} 文献键 · {{facts}} 实验事实 · {{claims}} 论断 · {{math}} 公式 · {{nums}} 数值",
+      "retriesLabel": "自动修复重试：{{count}} 次",
+      "rejectedTitle": "守恒校验润色已强拦截（原草稿未覆盖）",
+      "rejectedDesc": "经自动修复重试后仍有 {{count}} 项守恒标记或数值丢失/篡改，系统已物理拒绝覆盖原章节。",
+      "candidatePreviewToggle": "查看被拦截的候选润色文本",
+      "violationFormat": "[{{category}}] {{message}}"
+    },
+    "designAdvisor": {
+      "title": "研究设计顾问：RQ 聚焦 / 红队协议审查",
+      "desc": "预注入研究章程、文献证据基线/局限与精读笔记。RQ 聚焦使用 Main 模型；红队协议审查升级为 Reasoner 模型。",
+      "modeScoping": "RQ 聚焦（苏格拉底 · Main）",
+      "modeRedTeam": "红队协议审查（Reasoner）",
+      "promptPlaceholder": "输入研究聚焦问题，或指定要攻击检查的基线、消融实验与数据泄露风险…",
+      "runBtn": "运行研究设计顾问",
+      "running": "正在审查研究设计…",
+      "roleBadge": "模型角色：{{role}}",
+      "patchAppliedBadge": "章程补丁已应用",
+      "charterLockedBadge": "章程已锁定（仅作建议）",
+      "noPatchBadge": "仅顾问建议（无补丁）",
+      "critiqueTitle": "研究设计审查与在先文献笔记",
+      "proposedPatchTitle": "结构化章程修改提案",
+      "appliedNotice": "研究设计顾问已完成（{{mode}}），已更新草稿状态的研究章程。",
+      "lockedNotice": "研究设计顾问已完成（{{mode}}）。研究章程已锁定，修改提案仅以非写入建议返回。",
+      "completedNotice": "研究设计顾问已完成（{{mode}}）。"
+    }
   }
 }
