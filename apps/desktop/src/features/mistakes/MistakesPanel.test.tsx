@@ -325,4 +325,99 @@ describe("MistakesPanel", () => {
     expect(card2).toHaveTextContent("拍照 OCR 录入（可点击“AI 归因”分析错因）");
     expect(card2).not.toHaveTextContent("photo_ocr");
   });
+
+  it("opens Misconception Diagnostician via Deep Diagnose button, surfaces flawed->invariant rule tags, and jumps to variant practice", async () => {
+    const startInputs: Array<Record<string, unknown>> = [];
+    const onOpenPractice = vi.fn();
+
+    mockIPC((cmd, args) => {
+      if (cmd === "mistakes_list") return [BASE_MISTAKE];
+      if (cmd === "knowledge_points_list") {
+        return [{ id: "kp1", title: "Chain Rule", summary: "d/dx f(g(x))" }];
+      }
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: Record<string, unknown> }).input;
+        startInputs.push(input);
+        return {
+          session: {
+            id: "sess_diag_1",
+            title: "错因深度诊治师: Chain Rule",
+            scopeType: "mistake",
+            scopeId: "mis1",
+            materialId: "m1",
+            kpId: "kp1",
+            mistakeId: "mis1",
+            artifactId: null,
+            providerId: null,
+            modelId: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          agentId: "misconception-diagnostician",
+          agentName: "错因深度诊治师",
+          messages: [
+            {
+              id: "msg_1",
+              sessionId: "sess_diag_1",
+              role: "assistant",
+              content: "请说说当时为什么漏掉了内层导数 $2x$？",
+              citations: [],
+              citationsJson: "[]",
+              contextSnippet: null,
+              tokenIn: 15,
+              tokenOut: 12,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+          phase: "gate_with_variant",
+          phaseTitle: "变式验证门控",
+          hintLevel: 0,
+          maxHintLevel: 0,
+          turnCount: 1,
+          completed: false,
+          revealUnlocked: false,
+          canUnlockReveal: false,
+          toolEvents: [],
+          summary: null,
+          mistakeId: "mis1",
+          flawedRule: "复合函数求导忽略内层导数",
+          invariantRule: "(f(g(x)))' = f'(g(x)) · g'(x)",
+          mistakeResolved: false,
+          verifiedByAttemptId: null,
+          defenseMode: false,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <MistakesPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+        onOpenPractice={onOpenPractice}
+      />,
+    );
+
+    await screen.findByTestId("mistake-card-mis1");
+    fireEvent.click(screen.getByTestId("mistake-deep-diagnose-mis1"));
+
+    expect(await screen.findByTestId("specialized-agent-modal")).toBeInTheDocument();
+    await waitFor(() => expect(startInputs).toHaveLength(1));
+    expect(startInputs[0]).toMatchObject({
+      agentId: "misconception-diagnostician",
+      mistakeId: "mis1",
+      kpId: "kp1",
+    });
+
+    // Flawed -> Invariant rule insight tags now surface on the mistake card
+    const insightRow = await screen.findByTestId("mistake-rule-insights-mis1");
+    expect(insightRow).toHaveTextContent("复合函数求导忽略内层导数");
+    expect(insightRow).toHaveTextContent("(f(g(x)))' = f'(g(x)) · g'(x)");
+
+    // Clicking variant practice inside variant-gate closes modal and opens linked variant question
+    fireEvent.click(screen.getByTestId("diagnostician-practice-variant-btn"));
+    expect(onOpenPractice).toHaveBeenCalledWith({ source: "variant", questionId: "vq1" });
+  });
 });

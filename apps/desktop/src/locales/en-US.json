@@ -1756,5 +1756,31 @@
         "unverified": "Unverified"
       }
     }
+  },
+  "p2Learning": {
+    "diagnosticianBadge": "Misconception Diagnostician",
+    "deepDiagnoseBtn": "Deep Diagnose",
+    "clinicalPhaseLabel": "Clinical Refutation",
+    "phases": {
+      "elicit_reasoning": "Elicit",
+      "diagnose_root_cause": "Diagnose",
+      "trace_prereq": "Prereqs",
+      "refutation_repair": "Refute",
+      "gate_with_variant": "Variant Gate",
+      "conclude": "Conclude"
+    },
+    "ruleRepairTitle": "Cognitive Rule Repair",
+    "flawedRuleLabel": "Flawed Rule",
+    "invariantRuleLabel": "Invariant Rule",
+    "variantGateLockedTitle": "Variant-Pass Resolution Gate Locked",
+    "variantGateLockedDesc": "Passing a linked variant question is required before this mistake can be marked resolved.",
+    "variantGateVerifiedTitle": "Variant Pass Verified — Resolved",
+    "variantGateVerifiedDesc": "Verified by passing variant attempt {{attemptId}}.",
+    "checkVariantGateBtn": "Check Variant Gate",
+    "checkVariantGatePrompt": "Please summarize the diagnosed flawed vs. invariant rule and verify whether I can resolve this mistake or need a variant drill.",
+    "practiceVariantNowBtn": "Practice / Generate Variant",
+    "inputPlaceholderDiagnostician": "Walk through why you chose your original answer, or test the repaired rule...",
+    "transferDefenseBadge": "Transfer Defense",
+    "inputPlaceholderDefense": "Defend your cross-KP synthesis, pinpoint the planted flaw, and give a counterexample..."
   }
 }

@@ -56,6 +56,31 @@ pub const BUILTIN_AGENT_ASSETS: &[BuiltinAgentAsset] = &[
             ),
         ],
     },
+    // === P2 Learning Agent ===
+    BuiltinAgentAsset {
+        id: "misconception-diagnostician",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../agents/misconception-diagnostician/agent.yaml"
+        )),
+        prompts: &[
+            (
+                "zh-CN",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/misconception-diagnostician/prompts/zh-CN.md.j2"
+                )),
+            ),
+            (
+                "en-US",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../agents/misconception-diagnostician/prompts/en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    // === End P2 Learning Agent ===
     BuiltinAgentAsset {
         id: "literature-scout",
         yaml: include_str!(concat!(
@@ -203,9 +228,9 @@ mod tests {
     use crate::settings::ModelRole;
 
     #[test]
-    fn builtin_registry_parses_all_four_p1_agents_and_prompts() {
+    fn builtin_registry_parses_all_builtin_agents_and_prompts() {
         let registry = AgentRegistry::try_builtin().expect("builtin agents must parse");
-        assert_eq!(registry.len(), 4);
+        assert_eq!(registry.len(), 5);
 
         let ids: Vec<&str> = registry.list().iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
@@ -213,21 +238,25 @@ mod tests {
             vec![
                 "socratic-coach",
                 "feynman-examiner",
+                // === P2 Learning Agent ===
+                "misconception-diagnostician",
+                // === End P2 Learning Agent ===
                 "literature-scout",
                 "claim-citation-auditor",
             ]
         );
 
-        assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 2);
+        assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 3);
         assert_eq!(registry.list_by_domain(AgentDomain::Research).len(), 2);
-        assert_eq!(registry.list_by_mode(AgentMode::Interactive).len(), 2);
+        assert_eq!(registry.list_by_mode(AgentMode::Interactive).len(), 3);
         assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 2);
 
         let ctx = json!({
-            "state": { "phase": "diagnose", "hint_tier": 1, "attempts": 1, "probe_count": 1 },
+            "state": { "phase": "diagnose", "hint_tier": 1, "attempts": 1, "probe_count": 1, "turn_count": 1 },
             "preHydratedContext": "Course context",
             "targetQuestion": "Derive backpropagation",
             "targetKnowledgePoint": "Chain Rule",
+            "targetMistake": "Missed inner derivative of sin(x^2)",
             "learnerInput": "I think gradients multiply.",
             "charterContext": "RQ: Agentic workflows",
             "existingPapersContext": "Paper A",
@@ -383,4 +412,43 @@ mod tests {
             "agent_manifest_invalid"
         );
     }
+
+    // === P2 Learning Agent ===
+    #[test]
+    fn misconception_diagnostician_manifest_has_expected_phases_roles_and_tools() {
+        let registry = AgentRegistry::builtin();
+        let diag = registry
+            .get("misconception-diagnostician")
+            .expect("misconception-diagnostician must be registered");
+        assert_eq!(diag.domain, AgentDomain::Learning);
+        assert_eq!(diag.mode, AgentMode::Interactive);
+        assert_eq!(diag.default_role, ModelRole::Main);
+        assert_eq!(diag.escalation_role, Some(ModelRole::Reasoner));
+        assert_eq!(
+            diag.allowed_tools,
+            vec![
+                "rag_search_scope",
+                "get_kp_mastery_and_prereqs",
+                "list_past_mistakes_for_kp",
+                "update_mistake_root_cause",
+                "queue_variant_drill",
+                "create_gap_flashcards",
+                "resolve_mistake_guarded",
+            ]
+        );
+        let phase_ids: Vec<&str> = diag.state_machine.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            phase_ids,
+            vec![
+                "elicit_reasoning",
+                "diagnose_root_cause",
+                "trace_prereq",
+                "refutation_repair",
+                "gate_with_variant",
+                "conclude",
+            ]
+        );
+        assert!(diag.state_machine.last().unwrap().terminal);
+    }
+    // === End P2 Learning Agent ===
 }

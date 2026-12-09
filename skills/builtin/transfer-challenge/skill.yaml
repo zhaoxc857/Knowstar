@@ -1,0 +1,42 @@
+id: ks.practice.transfer-challenge
+version: "1.0.0"
+name:
+  zh-CN: 跨知识点迁移与找错挑战
+  en-US: Cross-KP Transfer & Spot-the-Flaw Challenge
+description:
+  zh-CN: 基于薄弱知识点与未解决错题生成无章节提示的跨知识点综合迁移案例，并设计暗藏 1-2 处隐蔽陷阱的“找错挑战”推导与评分量规。
+  en-US: Generates an unlabeled multi-KP real-world transfer case challenge (no chapter hints) plus a plausible "Spot the Flaw" derivation with 1-2 subtle planted bugs targeting weak KPs and open mistakes, complete with defense rubric and hidden flaw answer key.
+stage: practice
+scope:
+  - course
+  - plan
+  - material
+params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: ctx
+    use: retrieve
+    with:
+      top_k: 40
+      include_neighbors: true
+  - id: generate
+    use: llm
+    role: reasoner
+    prompt: "prompts/generate.{{ out_lang }}.md.j2"
+    output:
+      format: ks-markdown
+output:
+  type: document
+  from: "{{ generate.output }}"

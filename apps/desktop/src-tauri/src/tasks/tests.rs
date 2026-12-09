@@ -219,7 +219,7 @@ fn skill_yaml_validation_and_template_helpers() {
     let conn = open_memory().unwrap();
     seed_builtin_skills(&conn).unwrap();
     let skills = skill_list(&conn).unwrap();
-    assert_eq!(skills.len(), 12);
+    assert_eq!(skills.len(), crate::skills::registry::BUILTIN_SKILLS.len());
     for id in [
         "ks.learn.extract-kp",
         "ks.learn.lecture-notes",
@@ -227,6 +227,7 @@ fn skill_yaml_validation_and_template_helpers() {
         "ks.preview.prereq-check",
         "ks.preview.diagnostic-quiz",
         "ks.practice.generate",
+        "ks.practice.transfer-challenge",
         "ks.practice.parse-exam",
         "ks.practice.grade-subjective",
         "ks.mistakes.classify",

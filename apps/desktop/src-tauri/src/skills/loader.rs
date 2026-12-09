@@ -3222,11 +3222,11 @@ mod tests {
     fn seed_community_skills_seeds_10_disabled_with_attribution_and_preserves_enabled() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        assert_eq!(skill_list(&conn).unwrap().len(), 12);
+        assert_eq!(skill_list(&conn).unwrap().len(), BUILTIN_SKILLS.len());
 
         seed_community_skills(&conn).unwrap();
         let all = skill_list(&conn).unwrap();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), BUILTIN_SKILLS.len() + COMMUNITY_SKILLS.len());
 
         let community: Vec<&SkillView> = all.iter().filter(|s| s.source == "community").collect();
         assert_eq!(community.len(), 12);
@@ -3503,7 +3503,10 @@ mod tests {
         seed_community_skills(&conn).unwrap();
 
         let all = skill_list(&conn).unwrap();
-        assert_eq!(all.len(), 32);
+        assert_eq!(
+            all.len(),
+            BUILTIN_SKILLS.len() + COMMUNITY_SKILLS.len() + RESEARCH_SKILLS.len()
+        );
         let research: Vec<&SkillView> = all.iter().filter(|s| s.source == "research").collect();
         assert_eq!(research.len(), 8);
         for sk in &research {

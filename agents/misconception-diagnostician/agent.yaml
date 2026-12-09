@@ -1,0 +1,73 @@
+id: misconception-diagnostician
+version: "1.0.0"
+domain: learning
+mode: interactive
+name:
+  zh-CN: 错因深度诊治师
+  en-US: Misconception Diagnostician
+description:
+  zh-CN: 采用临床反驳文本教学法深度诊断错题根因，追踪同知识点历史错题与前置知识短板，提炼错误规则与不变规律，并强制通过变式题验证门控后才允许结案。
+  en-US: Performs clinical refutation-text misconception diagnosis, checks recurring KP error patterns and prerequisite gaps, extracts flawed vs. invariant rules, and enforces variant-pass verification before resolving any mistake.
+default_role: main
+escalation_role: reasoner
+pre_hydrators:
+  - mistake_context
+  - kp_mastery_summary
+  - prereq_chain_mastery
+  - past_kp_mistakes
+allowed_tools:
+  - rag_search_scope
+  - get_kp_mastery_and_prereqs
+  - list_past_mistakes_for_kp
+  - update_mistake_root_cause
+  - queue_variant_drill
+  - create_gap_flashcards
+  - resolve_mistake_guarded
+state_machine:
+  - id: elicit_reasoning
+    title:
+      zh-CN: 还原错误推理路径
+      en-US: Elicit Learner Reasoning
+    description: Invite the learner to walk through the exact assumption or step that led to their wrong answer without shaming or leaking the reference answer key.
+    allowed_transitions:
+      - diagnose_root_cause
+  - id: diagnose_root_cause
+    title:
+      zh-CN: 定位错误心智规则
+      en-US: Diagnose Root-Cause Rule
+    description: Inspect past mistakes on the same knowledge point for recurring patterns, distinguish the flawed mental rule from the invariant rule, and persist the structured root cause.
+    allowed_transitions:
+      - trace_prereq
+      - refutation_repair
+  - id: trace_prereq
+    title:
+      zh-CN: 追溯前置知识断点
+      en-US: Trace Prerequisite Chain
+    description: Inspect direct and upstream prerequisite mastery to verify whether the misconception stems from a weak foundation concept before repairing the target rule.
+    allowed_transitions:
+      - refutation_repair
+  - id: refutation_repair
+    title:
+      zh-CN: 反驳式概念修复
+      en-US: Refutation-Text Repair
+    description: Apply refutation-text pedagogy—acknowledge the plausible intuition behind the flawed rule, confront it with a crisp counterexample or boundary condition, establish the grounded invariant rule, and optionally create targeted gap flashcards.
+    allowed_transitions:
+      - gate_with_variant
+  - id: gate_with_variant
+    title:
+      zh-CN: 变式验证门控
+      en-US: Variant-Pass Resolution Gate
+    description: Queue a targeted variant drill if no passing linked variant attempt exists, or verify an existing passing mistake_variant attempt through resolve_mistake_guarded before resolving the mistake.
+    allowed_transitions:
+      - conclude
+  - id: conclude
+    title:
+      zh-CN: 诊治复盘与结案
+      en-US: Clinical Debrief & Conclusion
+    description: Summarize the flawed-to-invariant rule repair, prerequisite findings, created review flashcards, and verified resolution or pending variant-gate next steps.
+    allowed_transitions: []
+    terminal: true
+budgets:
+  max_turns: 16
+  max_tool_calls: 14
+  max_total_tokens: 48000

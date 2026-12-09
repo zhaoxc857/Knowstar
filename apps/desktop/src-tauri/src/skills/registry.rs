@@ -233,6 +233,29 @@ pub const BUILTIN_SKILLS: &[BuiltinSkillAsset] = &[
         ],
     },
     BuiltinSkillAsset {
+        slug: "ks.practice.transfer-challenge",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../skills/builtin/transfer-challenge/skill.yaml"
+        )),
+        templates: &[
+            (
+                "prompts/generate.zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/transfer-challenge/prompts/generate.zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/generate.en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/transfer-challenge/prompts/generate.en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    BuiltinSkillAsset {
         slug: "ks.practice.parse-exam",
         yaml: include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -380,4 +403,102 @@ pub fn builtin_templates_map(slug: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::db::open_memory;
+    use crate::skills::loader::{
+        get_skill_bundle, parse_and_validate_skill_yaml, seed_builtin_skills,
+        validate_skill_templates,
+    };
+    use crate::skills::template::{build_jinja_env, render_named_template, split_system_user_messages};
+
+    #[test]
+    fn transfer_challenge_skill_manifest_and_bilingual_prompts_load_and_render() {
+        let asset = BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.slug == "ks.practice.transfer-challenge")
+            .expect("ks.practice.transfer-challenge must be registered");
+
+        let def = parse_and_validate_skill_yaml(asset.yaml)
+            .expect("transfer-challenge skill.yaml must validate");
+        assert_eq!(def.id, "ks.practice.transfer-challenge");
+        assert_eq!(def.stage, "practice");
+        assert_eq!(def.scope, vec!["course", "plan", "material"]);
+        assert_eq!(def.output.output_type, "document");
+        let llm_step = def
+            .steps
+            .iter()
+            .find(|s| s.id == "generate")
+            .expect("generate step must exist");
+        assert_eq!(llm_step.role.as_deref(), Some("reasoner"));
+
+        let templates = builtin_templates_map("ks.practice.transfer-challenge");
+        validate_skill_templates(&def, &templates).expect("templates must validate");
+
+        let env = build_jinja_env(&templates).expect("jinja env must build");
+        let render_ctx = json!({
+            "detail_instructions": "Standard depth",
+            "masterySummary": [
+                {
+                    "kpId": "kp_eigen",
+                    "title": "Eigenvalues",
+                    "masteryPct": 35,
+                    "tier": "weak",
+                    "openMistakeCount": 2,
+                    "summary": "Av = lambda v with v != 0"
+                }
+            ],
+            "openMistakes": [
+                {
+                    "errorType": "concept_unclear",
+                    "stem": "Zero vector as eigenvector?",
+                    "errorReason": "Forgot v != 0",
+                    "diagnosis": "Must exclude zero vector"
+                }
+            ],
+            "ctx": {
+                "output": {
+                    "formattedContext": "[chunk:ck_1|p.4] Every eigenvector is nonzero."
+                }
+            },
+            "custom_prompt": "Emphasize SVD and orthogonality"
+        });
+
+        for lang in ["zh-CN", "en-US"] {
+            let tmpl_name = format!("prompts/generate.{lang}.md.j2");
+            let rendered = render_named_template(&env, &tmpl_name, &render_ctx)
+                .expect("transfer-challenge prompt must render");
+            let msgs = split_system_user_messages(&rendered);
+            assert_eq!(msgs.len(), 2, "expected system + user messages for {lang}");
+            let sys = &msgs[0].content;
+            let usr = &msgs[1].content;
+            assert!(!sys.is_empty(), "system prompt missing for {lang}");
+            assert!(!usr.is_empty(), "user prompt missing for {lang}");
+            assert!(
+                sys.contains("Spot the Flaw") || sys.contains("找错挑战"),
+                "prompt ({lang}) must include Spot the Flaw challenge instructions"
+            );
+            assert!(
+                sys.contains("<details>"),
+                "prompt ({lang}) must wrap answer key in collapsible details"
+            );
+            assert!(usr.contains("Eigenvalues"));
+            assert!(usr.contains("Zero vector as eigenvector?"));
+            assert!(usr.contains("[chunk:ck_1|p.4]"));
+        }
+
+        // Verify seeding & bundle lookup via SQLite
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        let bundle = get_skill_bundle(&conn, "ks.practice.transfer-challenge").unwrap();
+        assert_eq!(bundle.source, "builtin");
+        assert_eq!(bundle.definition.id, "ks.practice.transfer-challenge");
+        assert!(bundle.templates.contains_key("prompts/generate.zh-CN.md.j2"));
+        assert!(bundle.templates.contains_key("prompts/generate.en-US.md.j2"));
+    }
 }

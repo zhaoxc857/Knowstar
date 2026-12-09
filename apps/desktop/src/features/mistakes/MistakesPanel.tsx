@@ -3,12 +3,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
+  ArrowRight,
   Camera,
   Download,
   Eye,
   FolderOpen,
   Play,
   Sparkles,
+  Stethoscope,
   Wand2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -20,6 +22,8 @@ import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
+import type { AgentSessionSnapshot } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
@@ -111,6 +115,24 @@ export function MistakesPanel({
 
   // Export modal state
   const [exportOpen, setExportOpen] = useState(false);
+
+  // Misconception Diagnostician modal & session-discovered rule insights
+  const [diagnoseTarget, setDiagnoseTarget] = useState<MistakeView | null>(null);
+  const [ruleInsights, setRuleInsights] = useState<
+    Record<string, { flawedRule?: string | null; invariantRule?: string | null }>
+  >({});
+
+  const captureRuleInsights = (mistakeId: string, snapshot: AgentSessionSnapshot) => {
+    if (snapshot.flawedRule?.trim() || snapshot.invariantRule?.trim()) {
+      setRuleInsights((prev) => ({
+        ...prev,
+        [mistakeId]: {
+          flawedRule: snapshot.flawedRule ?? prev[mistakeId]?.flawedRule ?? null,
+          invariantRule: snapshot.invariantRule ?? prev[mistakeId]?.invariantRule ?? null,
+        },
+      }));
+    }
+  };
 
   const mistakesQuery = useQuery({
     queryKey: [
@@ -523,6 +545,17 @@ export function MistakesPanel({
                         type="button"
                         size="sm"
                         variant="outline"
+                        data-testid={`mistake-deep-diagnose-${m.id}`}
+                        onClick={() => setDiagnoseTarget(m)}
+                      >
+                        <Stethoscope className="size-3.5 text-rose-600 dark:text-rose-400" />
+                        {t("p2Learning.deepDiagnoseBtn")}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
                         data-testid={`mistake-classify-${m.id}`}
                         disabled={classifyOneMutation.isPending}
                         onClick={() => classifyOneMutation.mutate(m.id)}
@@ -634,6 +667,45 @@ export function MistakesPanel({
                     </div>
                   )}
 
+                  {(() => {
+                    const ext = m as MistakeView & {
+                      flawedRule?: string | null;
+                      invariantRule?: string | null;
+                    };
+                    const flawed = ruleInsights[m.id]?.flawedRule ?? ext.flawedRule ?? null;
+                    const invariant =
+                      ruleInsights[m.id]?.invariantRule ?? ext.invariantRule ?? null;
+                    if (!flawed?.trim() && !invariant?.trim()) return null;
+                    return (
+                      <div
+                        data-testid={`mistake-rule-insights-${m.id}`}
+                        className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs"
+                      >
+                        {flawed?.trim() && (
+                          <Badge className="border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200">
+                            <span className="mr-1 font-semibold">
+                              {t("p2Learning.flawedRuleLabel")}:
+                            </span>
+                            <span className="line-through decoration-rose-500/60">
+                              {flawed.trim()}
+                            </span>
+                          </Badge>
+                        )}
+                        {flawed?.trim() && invariant?.trim() && (
+                          <ArrowRight className="size-3.5 shrink-0 text-muted-foreground" />
+                        )}
+                        {invariant?.trim() && (
+                          <Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200">
+                            <span className="mr-1 font-semibold">
+                              {t("p2Learning.invariantRuleLabel")}:
+                            </span>
+                            <span>{invariant.trim()}</span>
+                          </Badge>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {(m.answerKey || m.explanation) && (
                     <details className="rounded-lg border border-border bg-muted/30 p-3 text-xs">
                       <summary className="cursor-pointer font-medium">
@@ -712,6 +784,45 @@ export function MistakesPanel({
           })}
         </div>
       )}
+
+      <SpecializedAgentModal
+        isOpen={Boolean(diagnoseTarget)}
+        onClose={() => setDiagnoseTarget(null)}
+        agentId="misconception-diagnostician"
+        title={diagnoseTarget?.kpTitle ?? diagnoseTarget?.stem.slice(0, 48) ?? null}
+        scopeKind="mistake"
+        scopeId={diagnoseTarget?.id ?? null}
+        questionId={diagnoseTarget?.questionId ?? null}
+        kpId={diagnoseTarget?.kpId ?? null}
+        mistakeId={diagnoseTarget?.id ?? null}
+        learnerDraft={diagnoseTarget?.notes ?? null}
+        onSnapshotUpdate={(snap) => {
+          if (diagnoseTarget) {
+            captureRuleInsights(diagnoseTarget.id, snap);
+          }
+        }}
+        onCompleted={(snap) => {
+          if (diagnoseTarget) {
+            captureRuleInsights(diagnoseTarget.id, snap);
+          }
+        }}
+        onStartVariantPractice={
+          diagnoseTarget
+            ? () => {
+                const target = diagnoseTarget;
+                setDiagnoseTarget(null);
+                if (target.variantQuestionIds.length > 0 && onOpenPractice) {
+                  onOpenPractice({
+                    source: "variant",
+                    questionId: target.variantQuestionIds[0],
+                  });
+                } else {
+                  variantMutation.mutate(target.id);
+                }
+              }
+            : undefined
+        }
+      />
 
       <ExportDialog
         isOpen={exportOpen}

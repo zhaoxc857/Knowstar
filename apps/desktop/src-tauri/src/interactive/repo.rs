@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use crate::interactive::types::{
     CreateInteractiveArtifactInput, InteractiveTemplateDetail, InteractiveTemplateView,
     SaveInteractiveTemplateInput,
 };
+use crate::learning::mastery::compute_kp_mastery_for_ids;
 use crate::llm::repair::complete_json_with_repair;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::materials;
@@ -332,42 +333,399 @@ fn validate_generated_ks_data(schema_str: &str, raw_json: &str) -> Result<Value,
     Ok(val)
 }
 
+const INTERACTIVE_CONTEXT_CHAR_BUDGET: usize = 3_000;
+const INTERACTIVE_MAX_CHUNKS: usize = 16;
+const INTERACTIVE_PER_CHUNK_MAX_CHARS: usize = 420;
+
+fn append_within_budget(
+    sections: &mut Vec<String>,
+    used_chars: &mut usize,
+    budget: usize,
+    entry: String,
+) -> bool {
+    let sep_len = if sections.is_empty() { 0 } else { 5 }; // "\n---\n"
+    let entry_len = entry.chars().count();
+    if *used_chars + sep_len >= budget {
+        return false;
+    }
+    let remaining = budget - *used_chars - sep_len;
+    if remaining < 48 {
+        return false;
+    }
+    let final_entry = if entry_len <= remaining {
+        entry
+    } else {
+        let clipped: String = entry.chars().take(remaining.saturating_sub(1)).collect();
+        format!("{clipped}…")
+    };
+    *used_chars += sep_len + final_entry.chars().count();
+    sections.push(final_entry);
+    true
+}
+
+fn select_evenly_spaced<T>(items: Vec<T>, max_items: usize) -> Vec<T> {
+    let total = items.len();
+    if total <= max_items || max_items == 0 {
+        return items;
+    }
+    if max_items == 1 {
+        return items.into_iter().take(1).collect();
+    }
+    let mut keep_indices = HashSet::with_capacity(max_items);
+    for slot in 0..max_items {
+        let idx = slot * (total - 1) / (max_items - 1);
+        keep_indices.insert(idx);
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| keep_indices.contains(&idx).then_some(item))
+        .collect()
+}
+
 fn load_scope_context_excerpt(
     conn: &Connection,
     course_id: Option<&str>,
     material_id: Option<&str>,
+    plan_id: Option<&str>,
+    kp_id: Option<&str>,
 ) -> String {
-    let mut snippets = Vec::new();
-    if let Some(mid) = material_id {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT c.text
-             FROM chunk c
-             JOIN material m ON m.id = c.material_id
-             WHERE c.material_id = ?1 AND m.deleted_at IS NULL
-             ORDER BY c.ord ASC
-             LIMIT 6",
-        ) && let Ok(rows) = stmt.query_map([mid], |r| r.get::<_, String>(0))
+    let mut target_kp_ids: Vec<String> = Vec::new();
+    let mut kp_titles: HashMap<String, String> = HashMap::new();
+
+    if let Some(explicit_kp) = kp_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Some(title)) = conn
+            .query_row(
+                "SELECT kp.title
+                 FROM knowledge_point kp
+                 JOIN course c ON c.id = kp.course_id
+                 LEFT JOIN material m ON m.id = kp.material_id
+                 WHERE kp.id = ?1
+                   AND kp.deleted_at IS NULL
+                   AND c.deleted_at IS NULL
+                   AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
+                [explicit_kp],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
         {
-            for r in rows.flatten() {
-                snippets.push(r.chars().take(400).collect::<String>());
+            target_kp_ids.push(explicit_kp.to_string());
+            kp_titles.insert(explicit_kp.to_string(), title);
+
+            // Include direct prerequisites as secondary context if budget allows
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT pkp.id, pkp.title
+                 FROM knowledge_point_prereq kpp
+                 JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
+                 JOIN course pc ON pc.id = pkp.course_id
+                 LEFT JOIN material pm ON pm.id = pkp.material_id
+                 WHERE kpp.kp_id = ?1
+                   AND kpp.prereq_kp_id != kpp.kp_id
+                   AND pkp.deleted_at IS NULL
+                   AND pc.deleted_at IS NULL
+                   AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
+                 ORDER BY kpp.strength DESC, pkp.importance DESC
+                 LIMIT 3",
+            ) && let Ok(rows) =
+                stmt.query_map([explicit_kp], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (pid, ptitle) in rows.flatten() {
+                    if !target_kp_ids.contains(&pid) {
+                        target_kp_ids.push(pid.clone());
+                        kp_titles.insert(pid, ptitle);
+                    }
+                }
             }
         }
-    } else if let Some(cid) = course_id
-        && let Ok(mut stmt) = conn.prepare(
-            "SELECT c.text
-             FROM chunk c
-             JOIN material m ON m.id = c.material_id
-             WHERE m.course_id = ?1 AND m.deleted_at IS NULL
-             ORDER BY m.created_at DESC, c.ord ASC
-             LIMIT 6",
-        )
-        && let Ok(rows) = stmt.query_map([cid], |r| r.get::<_, String>(0))
-    {
-        for r in rows.flatten() {
-            snippets.push(r.chars().take(400).collect::<String>());
+    } else {
+        // Auto-discover KPs in scope and prioritize weakest mastery + open mistakes
+        let mut candidate_kps: Vec<(String, String, i64)> = Vec::new();
+        if let Some(mid) = material_id {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT kp.id, kp.title, kp.importance
+                 FROM knowledge_point kp
+                 JOIN knowledge_point_chunk kpc ON kpc.kp_id = kp.id
+                 JOIN chunk ch ON ch.id = kpc.chunk_id
+                 JOIN material m ON m.id = ch.material_id
+                 WHERE kp.deleted_at IS NULL
+                   AND m.deleted_at IS NULL
+                   AND ch.material_id = ?1",
+            ) && let Ok(rows) = stmt.query_map([mid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                candidate_kps.extend(rows.flatten());
+            }
+        } else if let Some(pid) = plan_id {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT kp.id, kp.title, kp.importance
+                 FROM knowledge_point kp
+                 JOIN knowledge_point_chunk kpc ON kpc.kp_id = kp.id
+                 JOIN chunk ch ON ch.id = kpc.chunk_id
+                 JOIN plan_material pm ON pm.material_id = ch.material_id
+                 JOIN material m ON m.id = ch.material_id
+                 WHERE pm.plan_id = ?1
+                   AND kp.deleted_at IS NULL
+                   AND m.deleted_at IS NULL",
+            ) && let Ok(rows) = stmt.query_map([pid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+                candidate_kps.extend(rows.flatten());
+            }
+        } else if let Some(cid) = course_id
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT kp.id, kp.title, kp.importance
+                 FROM knowledge_point kp
+                 JOIN knowledge_point_chunk kpc ON kpc.kp_id = kp.id
+                 JOIN chunk ch ON ch.id = kpc.chunk_id
+                 JOIN material m ON m.id = ch.material_id
+                 WHERE kp.course_id = ?1
+                   AND kp.deleted_at IS NULL
+                   AND m.deleted_at IS NULL",
+            )
+            && let Ok(rows) = stmt.query_map([cid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+        {
+            candidate_kps.extend(rows.flatten());
+        }
+
+        if !candidate_kps.is_empty() {
+            let ids: Vec<String> = candidate_kps.iter().map(|(id, _, _)| id.clone()).collect();
+            let metrics = compute_kp_mastery_for_ids(conn, &ids, now_millis()).unwrap_or_default();
+            candidate_kps.sort_by(|a, b| {
+                let ma = metrics.get(&a.0);
+                let mb = metrics.get(&b.0);
+                let open_a = ma.map(|m| m.open_mistake_count).unwrap_or(0);
+                let open_b = mb.map(|m| m.open_mistake_count).unwrap_or(0);
+                let score_a = ma.map(|m| m.mastery_score).unwrap_or(0.0);
+                let score_b = mb.map(|m| m.mastery_score).unwrap_or(0.0);
+                score_a
+                    .total_cmp(&score_b)
+                    .then_with(|| open_b.cmp(&open_a))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            for (kid, title, _) in candidate_kps.into_iter().take(6) {
+                target_kp_ids.push(kid.clone());
+                kp_titles.insert(kid, title);
+            }
         }
     }
-    snippets.join("\n---\n")
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut seen_chunk_ids: HashSet<String> = HashSet::new();
+    let mut chunks_added = 0usize;
+
+    // 1. Prioritize knowledge_point_chunk passages for target/weak KPs
+    if !target_kp_ids.is_empty() {
+        let mut stmt_opt = conn.prepare(
+            "SELECT ch.id, m.title, ch.page_start, ch.text
+             FROM knowledge_point_chunk kpc
+             JOIN chunk ch ON ch.id = kpc.chunk_id
+             JOIN material m ON m.id = ch.material_id
+             WHERE kpc.kp_id = ?1
+               AND m.deleted_at IS NULL
+               AND (?2 IS NULL OR ch.material_id = ?2)
+             ORDER BY kpc.relevance DESC, ch.ord ASC
+             LIMIT 6",
+        );
+        let restrict_material = if kp_id.is_some() { None } else { material_id };
+
+        if let Ok(ref mut stmt) = stmt_opt {
+            'kp_loop: for kid in &target_kp_ids {
+                let kp_label = kp_titles
+                    .get(kid)
+                    .map(String::as_str)
+                    .unwrap_or(kid.as_str());
+                if let Ok(rows) = stmt.query_map(params![kid, restrict_material], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        if chunks_added >= INTERACTIVE_MAX_CHUNKS {
+                            break 'kp_loop;
+                        }
+                        let (cid, mat_title, page_start, text) = row;
+                        if !seen_chunk_ids.insert(cid) {
+                            continue;
+                        }
+                        let page = page_start.max(1);
+                        let snippet: String =
+                            text.trim().chars().take(INTERACTIVE_PER_CHUNK_MAX_CHARS).collect();
+                        let entry = format!("[KP: {kp_label}] ({mat_title}, p.{page})\n{snippet}");
+                        if !append_within_budget(
+                            &mut sections,
+                            &mut used_chars,
+                            INTERACTIVE_CONTEXT_CHAR_BUDGET,
+                            entry,
+                        ) {
+                            break 'kp_loop;
+                        }
+                        chunks_added += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Append related open mistakes for the selected KPs if budget permits
+        if used_chars + 120 < INTERACTIVE_CONTEXT_CHAR_BUDGET {
+            let mut mistake_lines: Vec<String> = Vec::new();
+            let mut seen_mistakes: HashSet<String> = HashSet::new();
+            if let Ok(mut mk_stmt) = conn.prepare(
+                "SELECT id, error_type, stem, COALESCE(flawed_rule, ''), COALESCE(invariant_rule, ''), COALESCE(diagnosis, '')
+                 FROM mistake
+                 WHERE kp_id = ?1 AND status = 'open' AND deleted_at IS NULL
+                 ORDER BY updated_at DESC
+                 LIMIT 3",
+            ) {
+                'mk_loop: for kid in &target_kp_ids {
+                    if let Ok(rows) = mk_stmt.query_map([kid], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    }) {
+                        for (mid, et, stem, flawed, inv, diag) in rows.flatten() {
+                            if !seen_mistakes.insert(mid) {
+                                continue;
+                            }
+                            let stem_short: String = stem.trim().chars().take(120).collect();
+                            let mut line = format!("- [{et}] {stem_short}");
+                            if !flawed.trim().is_empty() {
+                                line.push_str(&format!(" | Flawed rule: {}", flawed.trim()));
+                            }
+                            if !inv.trim().is_empty() {
+                                line.push_str(&format!(" | Invariant: {}", inv.trim()));
+                            } else if !diag.trim().is_empty() {
+                                let d_short: String = diag.trim().chars().take(100).collect();
+                                line.push_str(&format!(" | Diagnosis: {d_short}"));
+                            }
+                            mistake_lines.push(line);
+                            if mistake_lines.len() >= 4 {
+                                break 'mk_loop;
+                            }
+                        }
+                    }
+                }
+            }
+            if !mistake_lines.is_empty() {
+                let block = format!(
+                    "Related Open Mistakes / Misconceptions:\n{}",
+                    mistake_lines.join("\n")
+                );
+                let _ = append_within_budget(
+                    &mut sections,
+                    &mut used_chars,
+                    INTERACTIVE_CONTEXT_CHAR_BUDGET,
+                    block,
+                );
+            }
+        }
+    }
+
+    // 3. Graceful balanced fallback when no KP-linked chunks exist in scope
+    if chunks_added == 0 {
+        let mut raw_chunks: Vec<(String, String, i32, String)> = Vec::new();
+        if let Some(mid) = material_id {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT c.id, m.title, c.page_start, c.text
+                 FROM chunk c
+                 JOIN material m ON m.id = c.material_id
+                 WHERE c.material_id = ?1 AND m.deleted_at IS NULL
+                 ORDER BY c.ord ASC
+                 LIMIT 128",
+            ) && let Ok(rows) = stmt.query_map([mid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                raw_chunks.extend(rows.flatten());
+            }
+        } else if let Some(pid) = plan_id {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT c.id, m.title, c.page_start, c.text
+                 FROM chunk c
+                 JOIN plan_material pm ON pm.material_id = c.material_id
+                 JOIN material m ON m.id = c.material_id
+                 WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL
+                 ORDER BY pm.ord ASC, c.ord ASC
+                 LIMIT 128",
+            ) && let Ok(rows) = stmt.query_map([pid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                raw_chunks.extend(rows.flatten());
+            }
+        } else if let Some(cid) = course_id
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT c.id, m.title, c.page_start, c.text
+                 FROM chunk c
+                 JOIN material m ON m.id = c.material_id
+                 WHERE m.course_id = ?1 AND m.deleted_at IS NULL
+                 ORDER BY m.created_at DESC, c.ord ASC
+                 LIMIT 128",
+            )
+            && let Ok(rows) = stmt.query_map([cid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+        {
+            raw_chunks.extend(rows.flatten());
+        }
+
+        let balanced = select_evenly_spaced(raw_chunks, INTERACTIVE_MAX_CHUNKS);
+        for (cid, mat_title, page_start, text) in balanced {
+            if !seen_chunk_ids.insert(cid) {
+                continue;
+            }
+            let page = page_start.max(1);
+            let snippet: String =
+                text.trim().chars().take(INTERACTIVE_PER_CHUNK_MAX_CHARS).collect();
+            let entry = format!("({mat_title}, p.{page})\n{snippet}");
+            if !append_within_budget(
+                &mut sections,
+                &mut used_chars,
+                INTERACTIVE_CONTEXT_CHAR_BUDGET,
+                entry,
+            ) {
+                break;
+            }
+        }
+    }
+
+    sections.join("\n---\n")
 }
 
 pub async fn create_interactive_artifact(
@@ -397,6 +755,12 @@ pub async fn create_interactive_artifact(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let raw_kp_id = input
+        .kp_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let template_slug = input
         .template_slug
         .as_deref()
@@ -416,11 +780,38 @@ pub async fn create_interactive_artifact(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let (course_id, material_id, plan_id, out_lang, template_opt, context_excerpt) = {
+    let (course_id, material_id, plan_id, kp_id, out_lang, template_opt, context_excerpt) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let mut resolved_course_id = raw_course_id.clone();
+        let mut resolved_material_id = raw_material_id.clone();
 
-        if let Some(ref mid) = raw_material_id {
+        if let Some(ref kid) = raw_kp_id {
+            let kp_row: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT kp.course_id, kp.material_id
+                     FROM knowledge_point kp
+                     JOIN course c ON c.id = kp.course_id
+                     LEFT JOIN material m ON m.id = kp.material_id
+                     WHERE kp.id = ?1
+                       AND kp.deleted_at IS NULL
+                       AND c.deleted_at IS NULL
+                       AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
+                    [kid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (kp_cid, kp_mid) = kp_row.ok_or_else(|| {
+                AppError::invalid_input(format!("Knowledge point not found: {kid}"))
+            })?;
+            if resolved_course_id.is_none() {
+                resolved_course_id = Some(kp_cid);
+            }
+            if resolved_material_id.is_none() {
+                resolved_material_id = kp_mid;
+            }
+        }
+
+        if let Some(ref mid) = resolved_material_id {
             let (mat, _) = materials::get_material(&conn, mid)?;
             if resolved_course_id.is_none() {
                 resolved_course_id = Some(mat.course_id);
@@ -480,7 +871,9 @@ pub async fn create_interactive_artifact(
             load_scope_context_excerpt(
                 &conn,
                 resolved_course_id.as_deref(),
-                raw_material_id.as_deref(),
+                resolved_material_id.as_deref(),
+                raw_plan_id.as_deref(),
+                raw_kp_id.as_deref(),
             )
         } else {
             String::new()
@@ -488,8 +881,9 @@ pub async fn create_interactive_artifact(
 
         (
             resolved_course_id,
-            raw_material_id,
+            resolved_material_id,
             raw_plan_id,
+            raw_kp_id,
             out_lang,
             template_opt,
             excerpt,
@@ -599,6 +993,7 @@ pub async fn create_interactive_artifact(
     };
     let metadata_json = serde_json::to_string(&json!({
         "templateSlug": used_slug,
+        "kpId": kp_id,
         "ksData": ks_data_val,
         "repairRounds": 0,
         "lastRuntimeError": null,
@@ -793,6 +1188,7 @@ mod tests {
                 course_id: Some(course.id.clone()),
                 material_id: None,
                 plan_id: None,
+                kp_id: None,
                 template_slug: Some("flashcards".to_string()),
                 title: "Newton Flashcards".to_string(),
                 ks_data_json: None,
@@ -814,6 +1210,7 @@ mod tests {
                 course_id: Some(course.id),
                 material_id: None,
                 plan_id: None,
+                kp_id: None,
                 template_slug: None,
                 title: "Custom Demo".to_string(),
                 ks_data_json: None,
@@ -882,6 +1279,7 @@ mod tests {
                 course_id: None,
                 material_id: None,
                 plan_id: Some(plan.id),
+                kp_id: None,
                 template_slug: None,
                 title: "Plan Fallback".to_string(),
                 ks_data_json: None,
@@ -893,5 +1291,150 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(art.summary.course_id.as_deref(), Some(course.id.as_str()));
+    }
+
+    #[test]
+    fn load_scope_context_excerpt_prioritizes_explicit_and_weak_kp_chunks_over_first_six() {
+        let conn = open_memory().unwrap();
+        let course = materials::course_create(&conn, "Linear Algebra", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_kp_scope', ?1, 'pdf', 'LA_Book.pdf', 'la.pdf', 'sha-la', 'ready', ?2, ?2)",
+            params![&course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, title, level, ord, page_start, page_end)
+             VALUES ('sec_kp_scope', 'mat_kp_scope', 'Linear Algebra Chapters', 1, 1, 1, 12)",
+            [],
+        )
+        .unwrap();
+
+        // Insert 12 chunks: chunks 1..=6 are irrelevant preface filler; chunks 9 & 11 hold target KP theory
+        for ord in 1..=12i64 {
+            let cid = format!("ck_{ord}");
+            let text = match ord {
+                9 => "TARGET_SPECTRAL_THEOREM: Every real symmetric matrix is orthogonally diagonalizable.".to_string(),
+                10 => "STRONG_KP_PASSAGE: Vector addition is commutative and associative.".to_string(),
+                11 => "TARGET_SVD_PROOF: Every rectangular matrix admits U Sigma V^T.".to_string(),
+                12 => "LATE_CHAPTER_SUMMARY: Condition numbers govern numerical stability.".to_string(),
+                _ => format!("PREFACE_FILLER_CHUNK_{ord}: Course syllabus and grading policy."),
+            };
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES (?1, 'mat_kp_scope', 'sec_kp_scope', ?2, ?2, ?2, ?3, 20)",
+                params![&cid, ord, &text],
+            )
+            .unwrap();
+        }
+
+        // Seed 2 KPs: kp_strong (mastered) and kp_weak (0% mastery + open mistake)
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_strong', ?1, 'mat_kp_scope', 'Vector Addition', 'Basic axioms', 1, 2, ?2, ?2)",
+            params![&course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_weak', ?1, 'mat_kp_scope', 'Spectral Theorem & SVD', 'Orthogonal factorization', 4, 5, ?2, ?2)",
+            params![&course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES ('kp_strong', 'ck_10', 0.9)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES ('kp_weak', 'ck_9', 0.98)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES ('kp_weak', 'ck_11', 0.92)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO learning_evidence (id, kp_id, source_kind, score, difficulty_weight, hints_used, metadata_json, created_at)
+             VALUES ('ev_strong', 'kp_strong', 'teachback', 1.0, 1.0, 0, '{}', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, status, error_type, stem, flawed_rule, invariant_rule, created_at, updated_at)
+             VALUES ('mis_svd_open', ?1, 'kp_weak', 'open', 'concept_unclear', 'Apply spectral theorem to non-symmetric matrix', 'Any square matrix is orthogonally diagonalizable', 'Real orthogonal diagonalization requires A = A^T', ?2, ?2)",
+            params![&course.id, now],
+        )
+        .unwrap();
+
+        // 1. Explicit kp_id selects KP-linked chunks (9 & 11) + related open mistake, NOT preface filler chunks 1..=6!
+        let explicit_excerpt = load_scope_context_excerpt(
+            &conn,
+            Some(&course.id),
+            Some("mat_kp_scope"),
+            None,
+            Some("kp_weak"),
+        );
+        assert!(explicit_excerpt.contains("TARGET_SPECTRAL_THEOREM"));
+        assert!(explicit_excerpt.contains("TARGET_SVD_PROOF"));
+        assert!(explicit_excerpt.contains("Any square matrix is orthogonally diagonalizable"));
+        assert!(!explicit_excerpt.contains("PREFACE_FILLER_CHUNK_1"));
+        assert!(explicit_excerpt.chars().count() <= INTERACTIVE_CONTEXT_CHAR_BUDGET);
+
+        // 2. Auto weak-KP retrieval (kp_id = None) prioritizes kp_weak BEFORE kp_strong and skips first-6 filler!
+        let auto_excerpt = load_scope_context_excerpt(
+            &conn,
+            Some(&course.id),
+            Some("mat_kp_scope"),
+            None,
+            None,
+        );
+        let weak_pos = auto_excerpt
+            .find("TARGET_SPECTRAL_THEOREM")
+            .expect("weak KP passage must be selected");
+        let strong_pos = auto_excerpt
+            .find("STRONG_KP_PASSAGE")
+            .expect("strong KP passage can follow within budget");
+        assert!(
+            weak_pos < strong_pos,
+            "weak KP chunks must be prioritized ahead of mastered KP chunks"
+        );
+        assert!(!auto_excerpt.contains("PREFACE_FILLER_CHUNK_1"));
+
+        // 3. Graceful balanced fallback when material has ZERO KPs: reaches late chapters (chunk 12), not blind LIMIT 6!
+        let course_nokp = materials::course_create(&conn, "No KP Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_nokp', ?1, 'pdf', 'Raw.pdf', 'raw.pdf', 'sha-raw', 'ready', ?2, ?2)",
+            params![&course_nokp.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, title, level, ord, page_start, page_end)
+             VALUES ('sec_nokp', 'mat_nokp', 'Raw Chapters', 1, 1, 1, 14)",
+            [],
+        )
+        .unwrap();
+        for ord in 1..=14i64 {
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES (?1, 'mat_nokp', 'sec_nokp', ?2, ?2, ?2, ?3, 15)",
+                params![format!("raw_ck_{ord}"), ord, format!("RAW_CHUNK_MARKER_{ord}")],
+            )
+            .unwrap();
+        }
+        let fallback_excerpt = load_scope_context_excerpt(
+            &conn,
+            Some(&course_nokp.id),
+            Some("mat_nokp"),
+            None,
+            None,
+        );
+        assert!(fallback_excerpt.contains("RAW_CHUNK_MARKER_1"));
+        assert!(fallback_excerpt.contains("RAW_CHUNK_MARKER_14"));
+        assert!(fallback_excerpt.chars().count() <= INTERACTIVE_CONTEXT_CHAR_BUDGET);
     }
 }

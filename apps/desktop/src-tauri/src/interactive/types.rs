@@ -58,6 +58,8 @@ pub struct CreateInteractiveArtifactInput {
     #[serde(default)]
     pub plan_id: Option<String>,
     #[serde(default)]
+    pub kp_id: Option<String>,
+    #[serde(default)]
     pub template_slug: Option<String>,
     pub title: String,
     #[serde(default)]

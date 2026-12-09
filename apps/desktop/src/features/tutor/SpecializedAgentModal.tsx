@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ArrowRight,
   Brain,
   CheckCircle2,
   GraduationCap,
@@ -10,8 +11,10 @@ import {
   Quote,
   RefreshCw,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Stethoscope,
   Unlock,
   User,
   Wrench,
@@ -42,12 +45,25 @@ export interface SpecializedAgentModalProps {
   scopeId?: string | null;
   questionId?: string | null;
   kpId?: string | null;
+  mistakeId?: string | null;
   selectedText?: string | null;
   learnerDraft?: string | null;
+  defenseMode?: boolean;
+  transferContext?: string | null;
+  onSnapshotUpdate?: (snapshot: AgentSessionSnapshot) => void;
+  onStartVariantPractice?: () => void;
   onCompleted?: (snapshot: AgentSessionSnapshot) => void;
 }
 
 const HINT_TIERS = [1, 2, 3, 4] as const;
+const DIAGNOSTICIAN_PHASES = [
+  "elicit_reasoning",
+  "diagnose_root_cause",
+  "trace_prereq",
+  "refutation_repair",
+  "gate_with_variant",
+  "conclude",
+] as const;
 
 function AgentMessageBubble({
   message,
@@ -83,13 +99,17 @@ function AgentMessageBubble({
             ? "border-primary/30 bg-primary/10 text-primary"
             : agentId === "socratic-coach"
               ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-              : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+              : agentId === "misconception-diagnostician"
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
         )}
       >
         {isUser ? (
           <User className="size-3.5" />
         ) : agentId === "socratic-coach" ? (
           <Sparkles className="size-3.5" />
+        ) : agentId === "misconception-diagnostician" ? (
+          <Stethoscope className="size-3.5" />
         ) : (
           <GraduationCap className="size-3.5" />
         )}
@@ -108,7 +128,9 @@ function AgentMessageBubble({
             ? t("agentsLearning.youLabel")
             : agentId === "socratic-coach"
               ? t("agentsLearning.socraticBadge")
-              : t("agentsLearning.feynmanBadge")}
+              : agentId === "misconception-diagnostician"
+                ? t("p2Learning.diagnosticianBadge")
+                : t("agentsLearning.feynmanBadge")}
         </div>
         {isUser ? (
           <div className="whitespace-pre-wrap break-words">{message.content}</div>
@@ -136,8 +158,13 @@ export function SpecializedAgentModal({
   scopeId,
   questionId,
   kpId,
+  mistakeId,
   selectedText,
   learnerDraft,
+  defenseMode,
+  transferContext,
+  onSnapshotUpdate,
+  onStartVariantPractice,
   onCompleted,
 }: SpecializedAgentModalProps) {
   const { t, i18n } = useTranslation();
@@ -157,13 +184,19 @@ export function SpecializedAgentModal({
   errorTextRef.current = errorText;
   const onCompletedRef = useRef(onCompleted);
   onCompletedRef.current = onCompleted;
+  const onSnapshotUpdateRef = useRef(onSnapshotUpdate);
+  onSnapshotUpdateRef.current = onSnapshotUpdate;
   const learnerDraftRef = useRef(learnerDraft);
   learnerDraftRef.current = learnerDraft;
+  const transferContextRef = useRef(transferContext);
+  transferContextRef.current = transferContext;
   const langRef = useRef(i18n.language);
   langRef.current = i18n.language;
 
   const isSocratic = agentId === "socratic-coach";
   const isFeynman = agentId === "feynman-examiner";
+  const isDiagnostician = agentId === "misconception-diagnostician";
+  const isTransferDefense = isFeynman && Boolean(defenseMode || snapshot?.defenseMode);
 
   const invalidateLearningQueries = useCallback(async () => {
     await Promise.all([
@@ -180,6 +213,7 @@ export function SpecializedAgentModal({
   const handleSnapshotUpdate = useCallback(
     async (next: AgentSessionSnapshot) => {
       setSnapshot(next);
+      onSnapshotUpdateRef.current?.(next);
       if (
         next.completed &&
         notifiedCompletedSessionRef.current !== next.session.id
@@ -207,8 +241,11 @@ export function SpecializedAgentModal({
         scopeId: scopeId ?? null,
         questionId: questionId ?? null,
         kpId: kpId ?? null,
+        mistakeId: mistakeId ?? null,
         selectedText: selectedText ?? null,
         learnerDraft: learnerDraftRef.current ?? null,
+        defenseMode: defenseMode || undefined,
+        transferContext: transferContextRef.current ?? null,
         outLang: langRef.current,
         generateOpening: true,
       });
@@ -224,8 +261,10 @@ export function SpecializedAgentModal({
     }
   }, [
     agentId,
+    defenseMode,
     handleSnapshotUpdate,
     kpId,
+    mistakeId,
     questionId,
     scopeId,
     scopeKind,
@@ -309,7 +348,21 @@ export function SpecializedAgentModal({
   const displayTitle =
     title?.trim() ||
     snapshot?.session.title ||
-    (isSocratic ? t("agentsLearning.socraticBadge") : t("agentsLearning.feynmanBadge"));
+    (isSocratic
+      ? t("agentsLearning.socraticBadge")
+      : isDiagnostician
+        ? t("p2Learning.diagnosticianBadge")
+        : t("agentsLearning.feynmanBadge"));
+  const currentDiagPhaseIdx = isDiagnostician
+    ? DIAGNOSTICIAN_PHASES.indexOf(
+        (snapshot?.phase ?? "elicit_reasoning") as (typeof DIAGNOSTICIAN_PHASES)[number],
+      )
+    : -1;
+  const hasVariantGateBlockedEvent = Boolean(
+    snapshot?.toolEvents.some(
+      (ev) => ev.toolName === "resolve_mistake_guarded" && ev.isError,
+    ),
+  );
 
   return (
     <div
@@ -337,18 +390,34 @@ export function SpecializedAgentModal({
                 className={
                   isSocratic
                     ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"
-                    : "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+                    : isDiagnostician
+                      ? "border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-300"
+                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
                 }
               >
                 {isSocratic ? (
                   <Sparkles className="mr-1 size-3" />
+                ) : isDiagnostician ? (
+                  <Stethoscope className="mr-1 size-3" />
                 ) : (
                   <Brain className="mr-1 size-3" />
                 )}
                 {isSocratic
                   ? t("agentsLearning.socraticBadge")
-                  : t("agentsLearning.feynmanBadge")}
+                  : isDiagnostician
+                    ? t("p2Learning.diagnosticianBadge")
+                    : t("agentsLearning.feynmanBadge")}
               </Badge>
+
+              {isTransferDefense && (
+                <Badge
+                  data-testid="feynman-defense-mode-badge"
+                  className="border-indigo-500/40 bg-indigo-500/10 text-indigo-800 dark:text-indigo-300"
+                >
+                  <ShieldCheck className="mr-1 size-3" />
+                  {t("p2Learning.transferDefenseBadge")}
+                </Badge>
+              )}
 
               {snapshot && (
                 <Badge data-testid="agent-phase-pill" className="bg-muted text-foreground">
@@ -473,7 +542,9 @@ export function SpecializedAgentModal({
         {isFeynman && snapshot && !snapshot.completed && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-5 py-2 text-xs">
             <span className="text-muted-foreground">
-              {t("agentsLearning.inputPlaceholderFeynman")}
+              {isTransferDefense
+                ? t("p2Learning.inputPlaceholderDefense")
+                : t("agentsLearning.inputPlaceholderFeynman")}
             </span>
             <Button
               type="button"
@@ -490,6 +561,140 @@ export function SpecializedAgentModal({
               <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
               {t("agentsLearning.finishAuditBtn")}
             </Button>
+          </div>
+        )}
+
+        {/* Misconception Diagnostician Clinical Refutation Phase Bar & Variant Gate */}
+        {isDiagnostician && snapshot && (
+          <div
+            data-testid="diagnostician-phase-bar"
+            className="space-y-2 border-b border-border bg-muted/30 px-5 py-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-1 flex-wrap items-center gap-1.5">
+                <span className="font-medium text-muted-foreground">
+                  {t("p2Learning.clinicalPhaseLabel")}:
+                </span>
+                {DIAGNOSTICIAN_PHASES.map((phaseKey, idx) => {
+                  const isCurrent = snapshot.phase === phaseKey;
+                  const isDone =
+                    snapshot.completed ||
+                    (currentDiagPhaseIdx >= 0 && idx < currentDiagPhaseIdx);
+                  return (
+                    <div
+                      key={phaseKey}
+                      data-testid={`diagnostician-phase-step-${phaseKey}`}
+                      data-active={isCurrent ? "true" : "false"}
+                      data-done={isDone ? "true" : "false"}
+                      className={cn(
+                        "flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                        isCurrent
+                          ? "border-rose-500/50 bg-rose-500/15 text-rose-800 dark:text-rose-200"
+                          : isDone
+                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                            : "border-border bg-background text-muted-foreground",
+                      )}
+                    >
+                      <span>{idx + 1}.</span>
+                      <span>{t(`p2Learning.phases.${phaseKey}`)}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {!snapshot.mistakeResolved && !snapshot.completed && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="diagnostician-check-gate-btn"
+                  disabled={snapshot.turnCount < 1 || isSending}
+                  onClick={() =>
+                    void sendMessage(t("p2Learning.checkVariantGatePrompt"), {
+                      finishAudit: true,
+                    })
+                  }
+                >
+                  <ShieldCheck className="size-3.5 text-rose-600 dark:text-rose-400" />
+                  {t("p2Learning.checkVariantGateBtn")}
+                </Button>
+              )}
+            </div>
+
+            {/* Flawed Rule -> Invariant Rule Clinical Repair Card */}
+            {(snapshot.flawedRule?.trim() || snapshot.invariantRule?.trim()) && (
+              <div
+                data-testid="diagnostician-rule-repair-card"
+                className="grid gap-2 rounded-lg border border-border bg-card/80 p-2.5 sm:grid-cols-[1fr_auto_1fr] sm:items-center"
+              >
+                <div className="space-y-0.5 rounded-md border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-rose-700 dark:text-rose-300">
+                    {t("p2Learning.flawedRuleLabel")}
+                  </div>
+                  <div className="text-xs text-foreground line-through decoration-rose-500/60">
+                    {snapshot.flawedRule?.trim() || "—"}
+                  </div>
+                </div>
+                <ArrowRight className="mx-auto hidden size-4 text-muted-foreground sm:block" />
+                <div className="space-y-0.5 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                    {t("p2Learning.invariantRuleLabel")}
+                  </div>
+                  <div className="text-xs font-medium text-foreground">
+                    {snapshot.invariantRule?.trim() || "—"}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Deterministic Variant-Pass Resolution Gate Guidance */}
+            {(snapshot.mistakeResolved ||
+              snapshot.phase === "gate_with_variant" ||
+              hasVariantGateBlockedEvent) && (
+              <div
+                data-testid="diagnostician-variant-gate"
+                data-verified={snapshot.mistakeResolved ? "true" : "false"}
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs",
+                  snapshot.mistakeResolved
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+                )}
+              >
+                <div className="flex items-start gap-2">
+                  {snapshot.mistakeResolved ? (
+                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  )}
+                  <div>
+                    <div className="font-semibold">
+                      {snapshot.mistakeResolved
+                        ? t("p2Learning.variantGateVerifiedTitle")
+                        : t("p2Learning.variantGateLockedTitle")}
+                    </div>
+                    <div className="opacity-90">
+                      {snapshot.mistakeResolved && snapshot.verifiedByAttemptId
+                        ? t("p2Learning.variantGateVerifiedDesc", {
+                            attemptId: snapshot.verifiedByAttemptId,
+                          })
+                        : t("p2Learning.variantGateLockedDesc")}
+                    </div>
+                  </div>
+                </div>
+                {!snapshot.mistakeResolved && onStartVariantPractice && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="diagnostician-practice-variant-btn"
+                    onClick={onStartVariantPractice}
+                  >
+                    {t("p2Learning.practiceVariantNowBtn")}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -643,7 +848,11 @@ export function SpecializedAgentModal({
               placeholder={
                 isSocratic
                   ? t("agentsLearning.inputPlaceholderSocratic")
-                  : t("agentsLearning.inputPlaceholderFeynman")
+                  : isDiagnostician
+                    ? t("p2Learning.inputPlaceholderDiagnostician")
+                    : isTransferDefense
+                      ? t("p2Learning.inputPlaceholderDefense")
+                      : t("agentsLearning.inputPlaceholderFeynman")
               }
               className="min-h-12 flex-1 resize-none text-sm"
             />

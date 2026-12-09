@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -914,6 +914,11 @@ impl AgentTool for RecordTeachbackEvidenceTool {
                 "summary": {
                     "type": "string",
                     "description": "Optional concise rubric debrief summary."
+                },
+                "source_kind": {
+                    "type": "string",
+                    "enum": ["teachback", "transfer"],
+                    "description": "Optional evidence source kind: 'teachback' (default) or 'transfer' when evaluating a cross-KP transfer / Spot-the-Flaw defense."
                 }
             },
             "required": ["kp_id", "score"]
@@ -943,6 +948,13 @@ impl AgentTool for RecordTeachbackEvidenceTool {
         let misconceptions = get_opt_string_vec(&args, &["misconceptions"]);
         let strengths = get_opt_string_vec(&args, &["strengths"]);
         let summary = get_opt_str(&args, &["summary"]).map(ToOwned::to_owned);
+        let explicit_source = get_opt_str(&args, &["source_kind", "sourceKind"]).map(|s| {
+            if s.eq_ignore_ascii_case("transfer") {
+                LearningEvidenceSource::Transfer
+            } else {
+                LearningEvidenceSource::Teachback
+            }
+        });
 
         let metadata = json!({
             "agentId": ctx.agent_id,
@@ -962,11 +974,39 @@ impl AgentTool for RecordTeachbackEvidenceTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let source_kind = match explicit_source {
+                Some(kind) => kind,
+                None => {
+                    let is_defense_session = ctx
+                        .session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|sid| {
+                            conn.query_row(
+                                "SELECT state_json FROM tutor_session WHERE id = ?1",
+                                [sid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()
+                            .ok()
+                            .flatten()
+                        })
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .and_then(|v| v.get("defenseMode").and_then(|b| b.as_bool()))
+                        .unwrap_or(false);
+                    if is_defense_session {
+                        LearningEvidenceSource::Transfer
+                    } else {
+                        LearningEvidenceSource::Teachback
+                    }
+                }
+            };
             let record = record_learning_evidence(
                 &conn,
                 LearningEvidenceInput {
                     kp_id: kp_id.clone(),
-                    source_kind: LearningEvidenceSource::Teachback,
+                    source_kind,
                     score,
                     difficulty_weight: Some(1.0),
                     hints_used: Some(0),
@@ -988,6 +1028,7 @@ impl AgentTool for RecordTeachbackEvidenceTool {
             "tool": "record_teachback_evidence",
             "evidenceId": record.id,
             "kpId": record.kp_id,
+            "sourceKind": record.source_kind.as_str(),
             "score": record.score,
             "confidence": record.confidence,
             "updatedMasteryPct": mastery_pct,
@@ -995,8 +1036,13 @@ impl AgentTool for RecordTeachbackEvidenceTool {
         });
         Ok(ToolOutput::ok(
             format!(
-                "Recorded teach-back evidence {} for KP {} (score={:.2}, updated mastery={}% [{}]).",
-                record.id, record.kp_id, record.score, mastery_pct, mastery_tier
+                "Recorded {} evidence {} for KP {} (score={:.2}, updated mastery={}% [{}]).",
+                record.source_kind.as_str(),
+                record.id,
+                record.kp_id,
+                record.score,
+                mastery_pct,
+                mastery_tier
             ),
             Some(structured),
         ))
@@ -1108,8 +1154,13 @@ impl AgentTool for CreateGapFlashcardsTool {
                 })
                 .unwrap_or_default();
             let mut seen: HashSet<String> = tags.iter().cloned().collect();
-            if seen.insert("feynman-gap".to_string()) {
-                tags.push("feynman-gap".to_string());
+            let default_tag = if ctx.agent_id == "misconception-diagnostician" {
+                "misconception-repair"
+            } else {
+                "feynman-gap"
+            };
+            if seen.insert(default_tag.to_string()) {
+                tags.push(default_tag.to_string());
             }
             parsed_cards.push((front, back, tags));
         }
@@ -1300,6 +1351,533 @@ impl AgentTool for CreateMistakeRecordTool {
     }
 }
 
+fn resolve_mistake_id_arg(ctx: &ToolContext, args: &Value) -> Option<String> {
+    if let Some(mid) = get_opt_str(args, &["mistake_id", "mistakeId"]) {
+        return Some(mid.to_string());
+    }
+    let scope_kind = ctx.scope_kind.trim().to_ascii_lowercase();
+    let scope_id = ctx.scope_id.trim();
+    if scope_kind == "mistake" && !scope_id.is_empty() {
+        return Some(scope_id.to_string());
+    }
+    None
+}
+
+pub struct ListPastMistakesForKpTool;
+
+#[async_trait]
+impl AgentTool for ListPastMistakesForKpTool {
+    fn name(&self) -> &'static str {
+        "list_past_mistakes_for_kp"
+    }
+
+    fn description(&self) -> &'static str {
+        "List recent open, reviewed, and resolved mistakes for the same knowledge point (including error types, flawed_rule, invariant_rule, and dates) to detect recurring misconception patterns."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "kp_id": {
+                    "type": "string",
+                    "description": "Knowledge point ID to inspect past mistakes for."
+                },
+                "exclude_mistake_id": {
+                    "type": "string",
+                    "description": "Optional mistake ID to omit from the historical list."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of past mistakes to return (1-20, default 10).",
+                    "minimum": 1,
+                    "maximum": 20
+                }
+            },
+            "required": ["kp_id"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
+        let kp_id = resolve_kp_id_arg(ctx, &args).ok_or_else(|| {
+            AppError::invalid_input("list_past_mistakes_for_kp requires non-empty 'kp_id'")
+        })?;
+        let exclude_mistake_id =
+            get_opt_str(&args, &["exclude_mistake_id", "excludeMistakeId"]).map(ToOwned::to_owned);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 20) as i64)
+            .unwrap_or(10);
+
+        let (content, structured) = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let (_, kp_title, _, _) = load_active_kp_meta(&conn, &kp_id)?;
+
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.status, m.error_type, m.error_reason, m.diagnosis,
+                        m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
+                        m.stem, m.created_at, m.updated_at
+                 FROM mistake m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.deleted_at IS NULL
+                   AND c.deleted_at IS NULL
+                   AND (
+                     m.kp_id = ?1
+                     OR EXISTS (
+                       SELECT 1 FROM question_kp qk
+                       WHERE qk.question_id = m.question_id AND qk.kp_id = ?1
+                     )
+                   )
+                   AND (?2 IS NULL OR m.id != ?2)
+                 ORDER BY m.updated_at DESC, m.created_at DESC
+                 LIMIT ?3",
+            )?;
+
+            let rows = stmt.query_map(params![&kp_id, &exclude_mistake_id, limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            })?;
+
+            let mut items_json = Vec::new();
+            let mut lines = Vec::new();
+            let mut error_type_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut flawed_rules: Vec<String> = Vec::new();
+
+            for row in rows {
+                let (
+                    id,
+                    status,
+                    error_type,
+                    error_reason,
+                    diagnosis,
+                    flawed_rule,
+                    invariant_rule,
+                    verified_by_attempt_id,
+                    stem,
+                    created_at,
+                    updated_at,
+                ) = row?;
+
+                *error_type_counts.entry(error_type.clone()).or_insert(0) += 1;
+                if let Some(ref fr) = flawed_rule
+                    && !fr.trim().is_empty()
+                {
+                    flawed_rules.push(fr.trim().to_string());
+                }
+
+                let (stem_short, _) = truncate_chars(stem.trim(), 160);
+                let mut line = format!(
+                    "- [{status}] ({error_type}) id={id} updated_ms={updated_at} | stem: {stem_short}"
+                );
+                if let Some(ref fr) = flawed_rule
+                    && !fr.trim().is_empty()
+                {
+                    line.push_str(&format!(" | flawed_rule: {}", fr.trim()));
+                }
+                if let Some(ref ir) = invariant_rule
+                    && !ir.trim().is_empty()
+                {
+                    line.push_str(&format!(" | invariant_rule: {}", ir.trim()));
+                }
+                if let Some(ref diag) = diagnosis
+                    && !diag.trim().is_empty()
+                {
+                    let (diag_short, _) = truncate_chars(diag.trim(), 120);
+                    line.push_str(&format!(" | diagnosis: {diag_short}"));
+                }
+                lines.push(line);
+
+                items_json.push(json!({
+                    "mistakeId": id,
+                    "status": status,
+                    "errorType": error_type,
+                    "errorReason": error_reason,
+                    "diagnosis": diagnosis,
+                    "flawedRule": flawed_rule,
+                    "invariantRule": invariant_rule,
+                    "verifiedByAttemptId": verified_by_attempt_id,
+                    "stem": stem_short,
+                    "createdAt": created_at,
+                    "updatedAt": updated_at,
+                }));
+            }
+
+            let content = if lines.is_empty() {
+                format!("No past mistakes recorded for knowledge point '{kp_title}' ({kp_id}).")
+            } else {
+                let summary_counts: Vec<String> = error_type_counts
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                format!(
+                    "Past mistakes for '{kp_title}' ({kp_id}) [total={}, errorTypes: {}]:\n{}",
+                    items_json.len(),
+                    summary_counts.join(", "),
+                    lines.join("\n")
+                )
+            };
+
+            let structured = json!({
+                "tool": "list_past_mistakes_for_kp",
+                "kpId": kp_id,
+                "kpTitle": kp_title,
+                "totalReturned": items_json.len(),
+                "errorTypeCounts": error_type_counts,
+                "observedFlawedRules": flawed_rules,
+                "mistakes": items_json,
+            });
+            (content, structured)
+        };
+
+        Ok(ToolOutput::ok(content, Some(structured)))
+    }
+}
+
+pub struct UpdateMistakeRootCauseTool;
+
+#[async_trait]
+impl AgentTool for UpdateMistakeRootCauseTool {
+    fn name(&self) -> &'static str {
+        "update_mistake_root_cause"
+    }
+
+    fn description(&self) -> &'static str {
+        "Persist structured cognitive root-cause diagnosis on a mistake record: error_type, flawed_rule, invariant_rule, diagnosis, and optional error_reason. Never marks a mistake as resolved."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "mistake_id": {
+                    "type": "string",
+                    "description": "Target mistake ID to update."
+                },
+                "error_type": {
+                    "type": "string",
+                    "enum": ["concept_unclear", "misread_question", "calculation_error", "method_unknown", "knowledge_gap"],
+                    "description": "Canonical mistake error category."
+                },
+                "flawed_rule": {
+                    "type": "string",
+                    "description": "Concise formulation of the flawed mental rule or overgeneralization the learner used."
+                },
+                "invariant_rule": {
+                    "type": "string",
+                    "description": "Precise, condition-bounded invariant principle that repairs the flawed rule."
+                },
+                "diagnosis": {
+                    "type": "string",
+                    "description": "Clinical root-cause explanation connecting the learner's reasoning to the conceptual breakdown."
+                },
+                "error_reason": {
+                    "type": "string",
+                    "description": "Optional concise summary of the immediate error reason."
+                }
+            },
+            "required": ["mistake_id"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
+        let mistake_id = resolve_mistake_id_arg(ctx, &args).ok_or_else(|| {
+            AppError::invalid_input("update_mistake_root_cause requires non-empty 'mistake_id'")
+        })?;
+        let raw_error_type = get_opt_str(&args, &["error_type", "errorType"]);
+        let error_type = match raw_error_type {
+            Some(raw) => Some(normalize_error_type(raw).ok_or_else(|| {
+                AppError::invalid_input(format!(
+                    "update_mistake_root_cause unsupported error_type: '{raw}'"
+                ))
+            })?),
+            None => None,
+        };
+        let flawed_rule = get_opt_str(&args, &["flawed_rule", "flawedRule"]).map(ToOwned::to_owned);
+        let invariant_rule =
+            get_opt_str(&args, &["invariant_rule", "invariantRule"]).map(ToOwned::to_owned);
+        let diagnosis = get_opt_str(&args, &["diagnosis"]).map(ToOwned::to_owned);
+        let error_reason =
+            get_opt_str(&args, &["error_reason", "errorReason"]).map(ToOwned::to_owned);
+
+        if error_type.is_none()
+            && flawed_rule.is_none()
+            && invariant_rule.is_none()
+            && diagnosis.is_none()
+            && error_reason.is_none()
+        {
+            return Err(AppError::invalid_input(
+                "update_mistake_root_cause requires at least one of error_type, flawed_rule, invariant_rule, diagnosis, or error_reason",
+            ));
+        }
+
+        let (status, final_error_type, final_flawed, final_invariant, final_diag, final_reason) = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                    [&mistake_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let course_id = existing.ok_or_else(|| {
+                AppError::invalid_input(format!("Mistake not found: {mistake_id}"))
+            })?;
+            let _ = ensure_study_course_id(&conn, &course_id)?;
+            let now = now_millis();
+
+            conn.execute(
+                "UPDATE mistake
+                 SET error_type = COALESCE(?1, error_type),
+                     flawed_rule = COALESCE(?2, flawed_rule),
+                     invariant_rule = COALESCE(?3, invariant_rule),
+                     diagnosis = COALESCE(?4, diagnosis),
+                     error_reason = COALESCE(?5, error_reason),
+                     updated_at = ?6
+                 WHERE id = ?7 AND deleted_at IS NULL",
+                params![
+                    error_type,
+                    &flawed_rule,
+                    &invariant_rule,
+                    &diagnosis,
+                    &error_reason,
+                    now,
+                    &mistake_id,
+                ],
+            )?;
+
+            conn.query_row(
+                "SELECT status, error_type, flawed_rule, invariant_rule, diagnosis, error_reason
+                 FROM mistake
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                [&mistake_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )?
+        };
+
+        let structured = json!({
+            "tool": "update_mistake_root_cause",
+            "mistakeId": mistake_id,
+            "status": status,
+            "errorType": final_error_type,
+            "flawedRule": final_flawed,
+            "invariantRule": final_invariant,
+            "diagnosis": final_diag,
+            "errorReason": final_reason,
+        });
+        Ok(ToolOutput::ok(
+            format!(
+                "Updated root cause on mistake {mistake_id} (error_type={final_error_type}, status={status})."
+            ),
+            Some(structured),
+        ))
+    }
+}
+
+pub struct ResolveMistakeGuardedTool;
+
+#[async_trait]
+impl AgentTool for ResolveMistakeGuardedTool {
+    fn name(&self) -> &'static str {
+        "resolve_mistake_guarded"
+    }
+
+    fn description(&self) -> &'static str {
+        "Deterministically resolve a mistake ONLY after verifying in SQLite that verified_by_attempt_id is a passing attempt (is_correct == 1 or score >= max_score * 0.6) on a question linked to mistake_id via mistake_variant."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "mistake_id": {
+                    "type": "string",
+                    "description": "Target mistake ID to resolve."
+                },
+                "verified_by_attempt_id": {
+                    "type": "string",
+                    "description": "Attempt ID proving the learner passed a linked mistake_variant question."
+                }
+            },
+            "required": ["mistake_id", "verified_by_attempt_id"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
+        let mistake_id = resolve_mistake_id_arg(ctx, &args).ok_or_else(|| {
+            AppError::invalid_input("resolve_mistake_guarded requires non-empty 'mistake_id'")
+        })?;
+        let attempt_id_opt = get_opt_str(
+            &args,
+            &[
+                "verified_by_attempt_id",
+                "verifiedByAttemptId",
+                "attempt_id",
+                "attemptId",
+            ],
+        )
+        .map(ToOwned::to_owned);
+
+        let guard_refusal = |reason: &str, attempt_id_val: Option<&str>| -> ToolOutput {
+            ToolOutput {
+                content: format!(
+                    "variant_verification_required: learner must pass a linked mistake_variant attempt before resolving this mistake ({reason})"
+                ),
+                structured: Some(json!({
+                    "tool": "resolve_mistake_guarded",
+                    "code": "variant_verification_required",
+                    "mistakeId": mistake_id,
+                    "verifiedByAttemptId": attempt_id_val,
+                    "verified": false,
+                    "reason": reason,
+                })),
+                is_error: true,
+            }
+        };
+
+        let Some(verified_by_attempt_id) = attempt_id_opt else {
+            return Ok(guard_refusal("missing verified_by_attempt_id", None));
+        };
+
+        let verification_outcome = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                    [&mistake_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let course_id = existing.ok_or_else(|| {
+                AppError::invalid_input(format!("Mistake not found: {mistake_id}"))
+            })?;
+            let _ = ensure_study_course_id(&conn, &course_id)?;
+
+            let attempt_row: Option<(String, String, i64, f64, f64, Option<String>)> = conn
+                .query_row(
+                    "SELECT a.id, a.question_id, a.is_correct, a.score, a.max_score, mv.mistake_id
+                     FROM attempt a
+                     JOIN question q ON q.id = a.question_id AND q.deleted_at IS NULL
+                     LEFT JOIN mistake_variant mv
+                       ON mv.question_id = a.question_id AND mv.mistake_id = ?1
+                     WHERE a.id = ?2 AND a.deleted_at IS NULL",
+                    params![&mistake_id, &verified_by_attempt_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            match attempt_row {
+                None => Err("attempt not found or deleted".to_string()),
+                Some((_, question_id, is_correct, score, max_score, linked_mistake_id)) => {
+                    if linked_mistake_id.as_deref() != Some(mistake_id.as_str()) {
+                        Err(format!(
+                            "attempt '{verified_by_attempt_id}' is on question '{question_id}', which is not linked to mistake '{mistake_id}' via mistake_variant"
+                        ))
+                    } else {
+                        let passed = is_correct == 1
+                            || (score.is_finite()
+                                && max_score.is_finite()
+                                && max_score > 0.0
+                                && score + 1e-9 >= max_score * 0.6);
+                        if !passed {
+                            Err(format!(
+                                "attempt '{verified_by_attempt_id}' did not pass (is_correct={is_correct}, score={score:.2}/{max_score:.2}, required >= 60%)"
+                            ))
+                        } else {
+                            let now = now_millis();
+                            conn.execute(
+                                "UPDATE mistake
+                                 SET status = 'resolved',
+                                     verified_by_attempt_id = ?1,
+                                     updated_at = ?2
+                                 WHERE id = ?3 AND deleted_at IS NULL",
+                                params![&verified_by_attempt_id, now, &mistake_id],
+                            )?;
+                            Ok((question_id, is_correct == 1, score, max_score))
+                        }
+                    }
+                }
+            }
+        };
+
+        match verification_outcome {
+            Err(reason) => Ok(guard_refusal(&reason, Some(&verified_by_attempt_id))),
+            Ok((variant_question_id, is_correct, score, max_score)) => {
+                let structured = json!({
+                    "tool": "resolve_mistake_guarded",
+                    "mistakeId": mistake_id,
+                    "verifiedByAttemptId": verified_by_attempt_id,
+                    "variantQuestionId": variant_question_id,
+                    "status": "resolved",
+                    "verified": true,
+                    "isCorrect": is_correct,
+                    "score": score,
+                    "maxScore": max_score,
+                });
+                Ok(ToolOutput::ok(
+                    format!(
+                        "Verified passing variant attempt {verified_by_attempt_id} (score={score:.2}/{max_score:.2}) on variant question {variant_question_id}; mistake {mistake_id} is now resolved."
+                    ),
+                    Some(structured),
+                ))
+            }
+        }
+    }
+}
+
 impl ToolRegistry {
     pub fn with_learning_tools() -> Self {
         let mut reg = Self::with_core_tools();
@@ -1310,6 +1888,9 @@ impl ToolRegistry {
         reg.register(Arc::new(RecordTeachbackEvidenceTool));
         reg.register(Arc::new(CreateGapFlashcardsTool));
         reg.register(Arc::new(CreateMistakeRecordTool));
+        reg.register(Arc::new(ListPastMistakesForKpTool));
+        reg.register(Arc::new(UpdateMistakeRootCauseTool));
+        reg.register(Arc::new(ResolveMistakeGuardedTool));
         reg
     }
 }
@@ -1694,5 +2275,293 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(denied.code, "tool_access_denied");
+    }
+
+    #[tokio::test]
+    async fn misconception_tools_enforce_deterministic_variant_pass_resolution_guard() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("guard.db")).unwrap();
+        let (course_id, kp_id, _prereq_kp_id, _chunk_id, q_id) = seed_learning_fixtures(&conn);
+        let now = now_millis();
+
+        let mistake_open_id = "mis_target_1".to_string();
+        let mistake_past_resolved_id = "mis_past_1".to_string();
+        let variant_q_id = "q_variant_1".to_string();
+        let orig_pass_attempt_id = "att_orig_pass".to_string();
+        let var_fail_attempt_id = "att_var_fail".to_string();
+        let var_pass_attempt_id = "att_var_pass".to_string();
+
+        // Insert a historical resolved mistake and the current open mistake on the same KP
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, diagnosis, stem, flawed_rule, invariant_rule, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'resolved', 'concept_unclear', 'Past zero-vector confusion', 'Past stem', 'v=0 is an eigenvector', 'v must be nonzero', ?5, ?5)",
+            params![&mistake_past_resolved_id, &course_id, &q_id, &kp_id, now - 10_000],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', 'knowledge_gap', 'Find eigenvalues of [[2,0],[0,3]].', ?5, ?5)",
+            params![&mistake_open_id, &course_id, &q_id, &kp_id, now],
+        )
+        .unwrap();
+
+        // Create a linked variant question via mistake_variant
+        conn.execute(
+            "INSERT INTO question (id, course_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES (?1, ?2, 'variant', 'short_answer', 'intermediate', 'Variant: find eigenvalues of [[4,0],[0,5]].', '[]', '4 and 5', ?3, ?3)",
+            params![&variant_q_id, &course_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake_variant (mistake_id, question_id, created_at) VALUES (?1, ?2, ?3)",
+            params![&mistake_open_id, &variant_q_id, now],
+        )
+        .unwrap();
+
+        // Attempts:
+        // 1) Passing attempt on ORIGINAL question (NOT linked via mistake_variant)
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES (?1, ?2, '\"2 and 3\"', 1, 1.0, 1.0, ?3, ?3)",
+            params![&orig_pass_attempt_id, &q_id, now],
+        )
+        .unwrap();
+        // 2) Failing attempt on linked VARIANT question (score 0.4 < 0.6)
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES (?1, ?2, '\"0 and 5\"', 0, 0.4, 1.0, ?3, ?3)",
+            params![&var_fail_attempt_id, &variant_q_id, now],
+        )
+        .unwrap();
+        // 3) Passing subjective attempt on linked VARIANT question (score 0.75 / 1.0 >= 0.6)
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES (?1, ?2, '\"4 and 5\"', 0, 0.75, 1.0, ?3, ?3)",
+            params![&var_pass_attempt_id, &variant_q_id, now],
+        )
+        .unwrap();
+
+        let state = test_state(conn, dir.path());
+        let reg = ToolRegistry::with_learning_tools();
+        assert_eq!(
+            reg.get("list_past_mistakes_for_kp").unwrap().access(),
+            ToolAccess::ReadOnly
+        );
+        assert_eq!(
+            reg.get("update_mistake_root_cause").unwrap().access(),
+            ToolAccess::MutateState
+        );
+        assert_eq!(
+            reg.get("resolve_mistake_guarded").unwrap().access(),
+            ToolAccess::MutateState
+        );
+
+        let ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "mistake".to_string(),
+            scope_id: mistake_open_id.clone(),
+            session_id: None,
+            task_id: None,
+            agent_id: "misconception-diagnostician".to_string(),
+        };
+        let allowlist = vec![
+            "list_past_mistakes_for_kp".to_string(),
+            "update_mistake_root_cause".to_string(),
+            "resolve_mistake_guarded".to_string(),
+            "record_teachback_evidence".to_string(),
+        ];
+
+        // 1. list_past_mistakes_for_kp returns historical resolved & open mistakes
+        let past = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "m1".into(),
+                    name: "list_past_mistakes_for_kp".into(),
+                    arguments_json: json!({
+                        "kp_id": kp_id,
+                        "exclude_mistake_id": mistake_open_id
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!past.is_error);
+        assert_eq!(past.structured.as_ref().unwrap()["totalReturned"], 1);
+        assert!(past.content.contains("v=0 is an eigenvector"));
+
+        // 2. update_mistake_root_cause updates columns without resolving status
+        let upd = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "m2".into(),
+                    name: "update_mistake_root_cause".into(),
+                    arguments_json: json!({
+                        "mistake_id": mistake_open_id,
+                        "error_type": "concept_unclear",
+                        "flawed_rule": "Zero vector satisfies Av=lambda v so 0 is always an eigenvector",
+                        "invariant_rule": "Eigenvectors must be nonzero; eigenvalues solve det(A - lambda I) = 0",
+                        "diagnosis": "Recurring confusion about trivial v=0 solution"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!upd.is_error);
+        {
+            let conn = state.db.lock().unwrap();
+            let (st, et, fr, ir): (String, String, Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, error_type, flawed_rule, invariant_rule FROM mistake WHERE id = ?1",
+                    [&mistake_open_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "open");
+            assert_eq!(et, "concept_unclear");
+            assert!(fr.unwrap().contains("Zero vector"));
+            assert!(ir.unwrap().contains("det(A - lambda I) = 0"));
+        }
+
+        // 3. resolve_mistake_guarded PHYSICALLY BLOCKS unverified attempts:
+        // (a) nonexistent attempt
+        let bad_missing = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "g1".into(),
+                    name: "resolve_mistake_guarded".into(),
+                    arguments_json: json!({
+                        "mistake_id": mistake_open_id,
+                        "verified_by_attempt_id": "att_fake_999"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_missing.is_error);
+        assert!(bad_missing.content.contains("variant_verification_required"));
+
+        // (b) passing attempt on ORIGINAL (non-variant) question
+        let bad_orig = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "g2".into(),
+                    name: "resolve_mistake_guarded".into(),
+                    arguments_json: json!({
+                        "mistake_id": mistake_open_id,
+                        "verified_by_attempt_id": orig_pass_attempt_id
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_orig.is_error);
+        assert!(bad_orig.content.contains("variant_verification_required"));
+
+        // (c) failing attempt on linked mistake_variant question
+        let bad_fail = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "g3".into(),
+                    name: "resolve_mistake_guarded".into(),
+                    arguments_json: json!({
+                        "mistake_id": mistake_open_id,
+                        "verified_by_attempt_id": var_fail_attempt_id
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(bad_fail.is_error);
+        assert!(bad_fail.content.contains("variant_verification_required"));
+
+        // Confirm mistake is STILL open after all 3 blocked attempts
+        {
+            let conn = state.db.lock().unwrap();
+            let (st, ver): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, verified_by_attempt_id FROM mistake WHERE id = ?1",
+                    [&mistake_open_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "open");
+            assert!(ver.is_none());
+        }
+
+        // 4. resolve_mistake_guarded SUCCEEDS on a real passing linked mistake_variant attempt!
+        let ok_res = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "g4".into(),
+                    name: "resolve_mistake_guarded".into(),
+                    arguments_json: json!({
+                        "mistake_id": mistake_open_id,
+                        "verified_by_attempt_id": var_pass_attempt_id
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!ok_res.is_error);
+        assert_eq!(ok_res.structured.as_ref().unwrap()["verified"], true);
+        assert_eq!(ok_res.structured.as_ref().unwrap()["status"], "resolved");
+        {
+            let conn = state.db.lock().unwrap();
+            let (st, ver): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, verified_by_attempt_id FROM mistake WHERE id = ?1",
+                    [&mistake_open_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "resolved");
+            assert_eq!(ver.as_deref(), Some(var_pass_attempt_id.as_str()));
+        }
+
+        // 5. record_teachback_evidence supports source_kind = "transfer"
+        let tr_out = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "t1".into(),
+                    name: "record_teachback_evidence".into(),
+                    arguments_json: json!({
+                        "kp_id": kp_id,
+                        "score": 0.92,
+                        "source_kind": "transfer",
+                        "transfer_score": 0.95
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!tr_out.is_error);
+        assert_eq!(tr_out.structured.as_ref().unwrap()["sourceKind"], "transfer");
+        {
+            let conn = state.db.lock().unwrap();
+            let evs = list_learning_evidence_for_kp(&conn, &kp_id, None).unwrap();
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].source_kind.as_str(), "transfer");
+        }
     }
 }

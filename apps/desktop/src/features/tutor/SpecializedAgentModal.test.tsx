@@ -401,4 +401,206 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     expect(startCalls[0].agentId).toBe("socratic-coach");
     expect(startCalls[0].selectedText).toBe("Cayley-Hamilton theorem");
   });
+
+  it("renders Misconception Diagnostician 6-phase bar, flawed-vs-invariant repair card, and locked-then-verified variant gate", async () => {
+    const startInputs: AgentSessionStartInput[] = [];
+    const sendInputs: AgentSessionSendInput[] = [];
+    const onStartVariantPractice = vi.fn();
+    let sendCount = 0;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: AgentSessionStartInput }).input;
+        startInputs.push(input);
+        return makeSnapshot({
+          agentId: "misconception-diagnostician",
+          agentName: "错因深度诊治师",
+          phase: "elicit_reasoning",
+          phaseTitle: "还原错误推理路径",
+          maxHintLevel: 0,
+          mistakeId: input.mistakeId ?? "mis_42",
+          mistakeResolved: false,
+          messages: [
+            {
+              id: "m_diag_open",
+              sessionId: "sess_agent_1",
+              role: "assistant",
+              content: "请先说说你当时计算 $\\frac{d}{dx}\\sin(x^2)$ 时是怎么拆分的？",
+              citations: [],
+              citationsJson: "[]",
+              contextSnippet: null,
+              tokenIn: 20,
+              tokenOut: 15,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+        });
+      }
+      if (cmd === "agent_session_send") {
+        const input = (args as { input: AgentSessionSendInput }).input;
+        sendInputs.push(input);
+        sendCount += 1;
+        if (sendCount === 1) {
+          return makeSnapshot({
+            agentId: "misconception-diagnostician",
+            agentName: "错因深度诊治师",
+            phase: "gate_with_variant",
+            phaseTitle: "变式验证门控",
+            turnCount: 1,
+            maxHintLevel: 0,
+            mistakeId: "mis_42",
+            flawedRule: "复合函数求导只对外层函数求导",
+            invariantRule: "链式法则必须乘以内层导数 $g'(x)$",
+            mistakeResolved: false,
+            completed: false,
+            toolEvents: [
+              {
+                toolName: "update_mistake_root_cause",
+                summary: "已更新错因根因与不变规律",
+                isError: false,
+              },
+              {
+                toolName: "resolve_mistake_guarded",
+                summary: "变式验证门控拦截：需先通过关联变式题作答才允许结案",
+                isError: true,
+              },
+            ],
+            messages: [
+              ...makeSnapshot().messages,
+              {
+                id: "m_diag_u1",
+                sessionId: "sess_agent_1",
+                role: "user",
+                content: input.content,
+                citations: [],
+                citationsJson: null,
+                contextSnippet: null,
+                tokenIn: 0,
+                tokenOut: 0,
+                createdAt: "2026-01-01T00:00:02.000Z",
+              },
+              {
+                id: "m_diag_a1",
+                sessionId: "sess_agent_1",
+                role: "assistant",
+                content: "已定位你的错误规则。结案前请先完成一道变式验证题。",
+                citations: [],
+                citationsJson: "[]",
+                contextSnippet: null,
+                tokenIn: 30,
+                tokenOut: 25,
+                createdAt: "2026-01-01T00:00:03.000Z",
+              },
+            ],
+          });
+        }
+        return makeSnapshot({
+          agentId: "misconception-diagnostician",
+          agentName: "错因深度诊治师",
+          phase: "conclude",
+          phaseTitle: "诊治复盘与结案",
+          turnCount: 2,
+          maxHintLevel: 0,
+          mistakeId: "mis_42",
+          flawedRule: "复合函数求导只对外层函数求导",
+          invariantRule: "链式法则必须乘以内层导数 $g'(x)$",
+          mistakeResolved: true,
+          verifiedByAttemptId: "att_variant_pass_9",
+          completed: true,
+          toolEvents: [
+            {
+              toolName: "resolve_mistake_guarded",
+              summary: "变式验证通过：错题已受保护结案",
+              isError: false,
+            },
+          ],
+          summary: "变式验证通过：错题已受保护结案",
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <SpecializedAgentModal
+        isOpen
+        onClose={vi.fn()}
+        agentId="misconception-diagnostician"
+        mistakeId="mis_42"
+        kpId="kp_1"
+        onStartVariantPractice={onStartVariantPractice}
+      />,
+    );
+
+    expect(await screen.findByTestId("diagnostician-phase-bar")).toBeInTheDocument();
+    await waitFor(() => expect(startInputs).toHaveLength(1));
+    expect(startInputs[0].agentId).toBe("misconception-diagnostician");
+    expect(startInputs[0].mistakeId).toBe("mis_42");
+    expect(screen.getByTestId("diagnostician-phase-step-elicit_reasoning")).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+
+    // Turn 1: shows Flawed -> Invariant repair card & locked variant gate
+    fireEvent.change(screen.getByTestId("agent-modal-input"), {
+      target: { value: "我直接把 sin 变成 cos 就结束了" },
+    });
+    fireEvent.click(screen.getByTestId("agent-modal-send-btn"));
+
+    const repairCard = await screen.findByTestId("diagnostician-rule-repair-card");
+    expect(repairCard).toHaveTextContent("复合函数求导只对外层函数求导");
+    expect(repairCard).toHaveTextContent("链式法则必须乘以内层导数 $g'(x)$");
+
+    const lockedGate = screen.getByTestId("diagnostician-variant-gate");
+    expect(lockedGate).toHaveAttribute("data-verified", "false");
+    fireEvent.click(screen.getByTestId("diagnostician-practice-variant-btn"));
+    expect(onStartVariantPractice).toHaveBeenCalledTimes(1);
+
+    // Turn 2: check gate button -> resolves after passing variant attempt
+    fireEvent.click(screen.getByTestId("diagnostician-check-gate-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("diagnostician-variant-gate")).toHaveAttribute(
+        "data-verified",
+        "true",
+      ),
+    );
+    expect(screen.getByTestId("diagnostician-variant-gate")).toHaveTextContent(
+      "att_variant_pass_9",
+    );
+    expect(screen.getByTestId("agent-completed-banner")).toBeInTheDocument();
+    expect(sendInputs[1].finishAudit).toBe(true);
+  });
+
+  it("supports Feynman Examiner Transfer Defense mode with transferContext", async () => {
+    const startInputs: AgentSessionStartInput[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: AgentSessionStartInput }).input;
+        startInputs.push(input);
+        return makeSnapshot({
+          agentId: "feynman-examiner",
+          agentName: "费曼互教考官",
+          phase: "elicit_explanation",
+          phaseTitle: "引导费曼复述",
+          defenseMode: true,
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <SpecializedAgentModal
+        isOpen
+        onClose={vi.fn()}
+        agentId="feynman-examiner"
+        kpId="kp_svd"
+        defenseMode
+        transferContext="Spot the Flaw Step 3 applied eigendecomposition to a rectangular matrix."
+      />,
+    );
+
+    expect(await screen.findByTestId("feynman-defense-mode-badge")).toBeInTheDocument();
+    await waitFor(() => expect(startInputs).toHaveLength(1));
+    expect(startInputs[0].defenseMode).toBe(true);
+    expect(startInputs[0].transferContext).toContain("Spot the Flaw Step 3");
+  });
 });

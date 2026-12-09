@@ -1756,5 +1756,31 @@
         "unverified": "尚未核验"
       }
     }
+  },
+  "p2Learning": {
+    "diagnosticianBadge": "错因深度诊治师",
+    "deepDiagnoseBtn": "错因深度诊治",
+    "clinicalPhaseLabel": "临床诊治流程",
+    "phases": {
+      "elicit_reasoning": "还原推理",
+      "diagnose_root_cause": "定位根因",
+      "trace_prereq": "追溯前置",
+      "refutation_repair": "反驳修复",
+      "gate_with_variant": "变式门控",
+      "conclude": "验证结案"
+    },
+    "ruleRepairTitle": "认知规则修复卡",
+    "flawedRuleLabel": "错误规则",
+    "invariantRuleLabel": "不变规律",
+    "variantGateLockedTitle": "变式题验证门控已启用",
+    "variantGateLockedDesc": "必须先通过一道关联变式题作答，才允许将本错题正式结案。",
+    "variantGateVerifiedTitle": "变式验证通过 · 已正式结案",
+    "variantGateVerifiedDesc": "已由通过的变式题作答 {{attemptId}} 完成确定性核验。",
+    "checkVariantGateBtn": "核验变式结案",
+    "checkVariantGatePrompt": "请汇总定位到的错误规则与不变规律，并核查变式题通过状态或安排变式巩固。",
+    "practiceVariantNowBtn": "去刷/生成变式题",
+    "inputPlaceholderDiagnostician": "请说说当时为什么这样想，或用修复后的不变规律做一步验证……",
+    "transferDefenseBadge": "迁移答辩模式",
+    "inputPlaceholderDefense": "请陈述跨知识点综合思路、指出推导漏洞所在步骤并给出反例……"
   }
 }

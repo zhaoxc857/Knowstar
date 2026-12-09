@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -101,6 +102,8 @@ pub struct AgentSessionState {
     #[serde(default)]
     pub kp_id: Option<String>,
     #[serde(default)]
+    pub mistake_id: Option<String>,
+    #[serde(default)]
     pub target_title: Option<String>,
     #[serde(default)]
     pub target_prompt_text: Option<String>,
@@ -108,6 +111,20 @@ pub struct AgentSessionState {
     pub learner_draft: Option<String>,
     #[serde(default)]
     pub selected_text: Option<String>,
+    #[serde(default)]
+    pub flawed_rule: Option<String>,
+    #[serde(default)]
+    pub invariant_rule: Option<String>,
+    #[serde(default)]
+    pub mistake_error_type: Option<String>,
+    #[serde(default)]
+    pub mistake_resolved: bool,
+    #[serde(default)]
+    pub verified_by_attempt_id: Option<String>,
+    #[serde(default)]
+    pub defense_mode: bool,
+    #[serde(default)]
+    pub transfer_context: Option<String>,
     #[serde(default)]
     pub private_answer_key: Option<String>,
     #[serde(default)]
@@ -149,6 +166,13 @@ pub struct AgentSessionSnapshot {
     pub can_unlock_reveal: bool,
     pub tool_events: Vec<AgentToolEvent>,
     pub summary: Option<String>,
+    pub mistake_id: Option<String>,
+    pub flawed_rule: Option<String>,
+    pub invariant_rule: Option<String>,
+    pub mistake_error_type: Option<String>,
+    pub mistake_resolved: bool,
+    pub verified_by_attempt_id: Option<String>,
+    pub defense_mode: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -166,9 +190,15 @@ pub struct AgentSessionStartInput {
     #[serde(default)]
     pub kp_id: Option<String>,
     #[serde(default)]
+    pub mistake_id: Option<String>,
+    #[serde(default)]
     pub selected_text: Option<String>,
     #[serde(default)]
     pub learner_draft: Option<String>,
+    #[serde(default)]
+    pub defense_mode: Option<bool>,
+    #[serde(default)]
+    pub transfer_context: Option<String>,
     #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
@@ -196,9 +226,12 @@ pub struct AgentSessionSendInput {
 
 fn resolve_learning_manifest(agent_id: &str) -> AppResult<AgentManifest> {
     let clean = agent_id.trim();
-    if !matches!(clean, "socratic-coach" | "feynman-examiner") {
+    if !matches!(
+        clean,
+        "socratic-coach" | "feynman-examiner" | "misconception-diagnostician"
+    ) {
         return Err(AppError::invalid_input(format!(
-            "Unsupported interactive learning agent: '{agent_id}'. Expected 'socratic-coach' or 'feynman-examiner'."
+            "Unsupported interactive learning agent: '{agent_id}'. Expected 'socratic-coach', 'feynman-examiner', or 'misconception-diagnostician'."
         )));
     }
     let registry = AgentRegistry::builtin();
@@ -257,6 +290,44 @@ fn build_snapshot(
         && (state.hint_level >= SOCRATIC_REVEAL_UNLOCK_MIN_HINTS
             || state.turn_count >= SOCRATIC_REVEAL_UNLOCK_MIN_HINTS);
 
+    let mut flawed_rule = state.flawed_rule.clone();
+    let mut invariant_rule = state.invariant_rule.clone();
+    let mut mistake_error_type = state.mistake_error_type.clone();
+    let mut mistake_resolved = state.mistake_resolved;
+    let mut verified_by_attempt_id = state.verified_by_attempt_id.clone();
+
+    if let Some(ref mid) = state.mistake_id
+        && let Ok(Some((status, error_type, db_flawed, db_invariant, db_verified))) = conn
+            .query_row(
+                "SELECT status, error_type, flawed_rule, invariant_rule, verified_by_attempt_id
+                 FROM mistake
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                [mid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()
+    {
+        mistake_resolved = status == "resolved";
+        mistake_error_type = Some(error_type);
+        if db_flawed.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            flawed_rule = db_flawed;
+        }
+        if db_invariant.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            invariant_rule = db_invariant;
+        }
+        if db_verified.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            verified_by_attempt_id = db_verified;
+        }
+    }
+
     Ok(AgentSessionSnapshot {
         session: row.session.clone(),
         agent_id: manifest.id.clone(),
@@ -272,6 +343,13 @@ fn build_snapshot(
         can_unlock_reveal,
         tool_events: state.tool_events.clone(),
         summary: state.summary.clone(),
+        mistake_id: state.mistake_id.clone(),
+        flawed_rule,
+        invariant_rule,
+        mistake_error_type,
+        mistake_resolved,
+        verified_by_attempt_id,
+        defense_mode: state.defense_mode,
     })
 }
 
@@ -418,6 +496,228 @@ fn hydrate_kp_ground_truth_chunks(conn: &Connection, kp_id: &str) -> AppResult<S
     Ok(blocks.join("\n\n---\n\n"))
 }
 
+fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Option<String>> {
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(kp_id.to_string());
+
+    let mut hop1: Vec<(String, f64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT kpp.prereq_kp_id, kpp.strength
+             FROM knowledge_point_prereq kpp
+             JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
+             JOIN course pc ON pc.id = pkp.course_id
+             LEFT JOIN material pm ON pm.id = pkp.material_id
+             WHERE kpp.kp_id = ?1
+               AND kpp.prereq_kp_id != kpp.kp_id
+               AND pkp.deleted_at IS NULL
+               AND pc.deleted_at IS NULL
+               AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
+             ORDER BY kpp.strength DESC, pkp.title ASC",
+        )?;
+        let rows = stmt.query_map([kp_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        for row in rows {
+            let (pid, strength) = row?;
+            if visited.insert(pid.clone()) {
+                hop1.push((pid, strength));
+            }
+        }
+    }
+
+    if hop1.is_empty() {
+        return Ok(None);
+    }
+
+    let mut hop2: Vec<(String, String, f64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT kpp.prereq_kp_id, kpp.strength
+             FROM knowledge_point_prereq kpp
+             JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
+             JOIN course pc ON pc.id = pkp.course_id
+             LEFT JOIN material pm ON pm.id = pkp.material_id
+             WHERE kpp.kp_id = ?1
+               AND kpp.prereq_kp_id != kpp.kp_id
+               AND pkp.deleted_at IS NULL
+               AND pc.deleted_at IS NULL
+               AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
+             ORDER BY kpp.strength DESC, pkp.title ASC",
+        )?;
+        for (parent_id, _) in &hop1 {
+            let rows = stmt.query_map([parent_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            })?;
+            for row in rows {
+                let (grand_id, strength) = row?;
+                if visited.insert(grand_id.clone()) {
+                    hop2.push((parent_id.clone(), grand_id, strength));
+                }
+            }
+        }
+    }
+
+    let all_ids: Vec<String> = hop1
+        .iter()
+        .map(|(id, _)| id.clone())
+        .chain(hop2.iter().map(|(_, id, _)| id.clone()))
+        .collect();
+    let metrics = compute_kp_mastery_for_ids(conn, &all_ids, now_millis())?;
+
+    let mut lines = vec!["Prerequisite Chain Mastery (check weak upstream foundations):".to_string()];
+    for (pid, strength) in &hop1 {
+        if let Some(m) = metrics.get(pid) {
+            lines.push(format!(
+                "- [Direct] {} (kp_id={}): mastery={}%, tier={}, openMistakes={}, strength={:.2}",
+                m.title, m.kp_id, m.mastery_pct, m.tier, m.open_mistake_count, strength
+            ));
+        }
+    }
+    for (parent_id, gid, strength) in &hop2 {
+        if let Some(m) = metrics.get(gid) {
+            let parent_title = metrics
+                .get(parent_id)
+                .map(|p| p.title.as_str())
+                .unwrap_or(parent_id.as_str());
+            lines.push(format!(
+                "  - [Upstream of {parent_title}] {} (kp_id={}): mastery={}%, tier={}, openMistakes={}, strength={:.2}",
+                m.title, m.kp_id, m.mastery_pct, m.tier, m.open_mistake_count, strength
+            ));
+        }
+    }
+
+    Ok(Some(lines.join("\n")))
+}
+
+fn hydrate_past_mistakes_block(
+    conn: &Connection,
+    kp_id: &str,
+    exclude_mistake_id: &str,
+) -> AppResult<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.status, m.error_type, m.stem,
+                COALESCE(m.flawed_rule, ''), COALESCE(m.invariant_rule, ''), COALESCE(m.diagnosis, '')
+         FROM mistake m
+         JOIN course c ON c.id = m.course_id
+         WHERE m.deleted_at IS NULL
+           AND c.deleted_at IS NULL
+           AND m.id != ?2
+           AND (
+             m.kp_id = ?1
+             OR EXISTS (
+               SELECT 1 FROM question_kp qk
+               WHERE qk.question_id = m.question_id AND qk.kp_id = ?1
+             )
+           )
+         ORDER BY m.updated_at DESC, m.created_at DESC
+         LIMIT 8",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![kp_id, exclude_mistake_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    })?;
+
+    let mut lines = Vec::new();
+    for row in rows {
+        let (id, status, err_type, stem, flawed, inv, diag) = row?;
+        let stem_short: String = stem.trim().chars().take(120).collect();
+        let mut entry = format!("- [{status}] ({err_type}) id={id}: {stem_short}");
+        if !flawed.trim().is_empty() {
+            entry.push_str(&format!(" | flawed_rule: {}", flawed.trim()));
+        }
+        if !inv.trim().is_empty() {
+            entry.push_str(&format!(" | invariant_rule: {}", inv.trim()));
+        }
+        if !diag.trim().is_empty() {
+            let d_short: String = diag.trim().chars().take(100).collect();
+            entry.push_str(&format!(" | diagnosis: {d_short}"));
+        }
+        lines.push(entry);
+    }
+
+    if lines.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!(
+            "Past Mistakes on Same KP (open & resolved, for recurring pattern detection):\n{}",
+            lines.join("\n")
+        )))
+    }
+}
+
+fn hydrate_mistake_variant_attempts_block(
+    conn: &Connection,
+    mistake_id: &str,
+) -> AppResult<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT mv.question_id, q.stem, a.id, a.is_correct, a.score, a.max_score
+         FROM mistake_variant mv
+         JOIN question q ON q.id = mv.question_id AND q.deleted_at IS NULL
+         LEFT JOIN attempt a ON a.question_id = mv.question_id AND a.deleted_at IS NULL
+         WHERE mv.mistake_id = ?1
+         ORDER BY a.created_at DESC, mv.created_at DESC
+         LIMIT 10",
+    )?;
+    let rows = stmt.query_map([mistake_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, Option<f64>>(4)?,
+            r.get::<_, Option<f64>>(5)?,
+        ))
+    })?;
+
+    let mut lines = Vec::new();
+    let mut has_passing = false;
+    for row in rows {
+        let (qid, stem, att_id, is_correct, score, max_score) = row?;
+        let stem_short: String = stem.trim().chars().take(100).collect();
+        match att_id {
+            Some(aid) => {
+                let ic = is_correct.unwrap_or(0);
+                let sc = score.unwrap_or(0.0);
+                let mx = max_score.unwrap_or(1.0);
+                let passed = ic == 1 || (mx > 0.0 && sc + 1e-9 >= mx * 0.6);
+                if passed {
+                    has_passing = true;
+                }
+                lines.push(format!(
+                    "- Variant q={qid} ({stem_short}) | attempt_id=`{aid}` | passed={passed} (is_correct={ic}, score={sc:.2}/{mx:.2})"
+                ));
+            }
+            None => {
+                lines.push(format!(
+                    "- Variant q={qid} ({stem_short}) | no attempts yet"
+                ));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        Ok(Some(
+            "Linked Variant Verification Gate Status: NO linked mistake_variant questions exist yet. You MUST NOT claim this mistake is resolved; call `queue_variant_drill` and guide the learner to pass a generated variant.".to_string(),
+        ))
+    } else {
+        let gate_note = if has_passing {
+            "A passing linked mistake_variant attempt exists above — you may call `resolve_mistake_guarded` with that exact `verified_by_attempt_id` once refutation repair is confirmed."
+        } else {
+            "No passing linked mistake_variant attempt exists yet — `resolve_mistake_guarded` will physically block resolution until the learner passes a linked variant."
+        };
+        Ok(Some(format!(
+            "Linked Variant Verification Gate Status ({gate_note}):\n{}",
+            lines.join("\n")
+        )))
+    }
+}
+
 struct HydratedInit {
     create_input: CreateTutorSessionInput,
     state: AgentSessionState,
@@ -437,15 +737,23 @@ fn pre_hydrate_session_init(
     let mut scope_type = normalize_opt(input.scope_kind.as_deref());
     let mut scope_id = normalize_opt(input.scope_id.as_deref());
     let mut kp_id = normalize_opt(input.kp_id.as_deref());
+    let mut mistake_id = normalize_opt(input.mistake_id.as_deref());
     let mut material_id: Option<String> = None;
     let mut course_id: Option<String> = None;
 
-    let question_id = normalize_opt(input.question_id.as_deref());
+    let mut question_id = normalize_opt(input.question_id.as_deref());
     let selected_text = normalize_opt(input.selected_text.as_deref());
     let learner_draft = normalize_opt(input.learner_draft.as_deref());
+    let transfer_context = normalize_opt(input.transfer_context.as_deref());
+    let defense_mode = input.defense_mode.unwrap_or(false) || transfer_context.is_some();
 
     let mut target_title: Option<String> = None;
     let mut target_prompt_text: Option<String> = None;
+    let mut flawed_rule: Option<String> = None;
+    let mut invariant_rule: Option<String> = None;
+    let mut mistake_error_type: Option<String> = None;
+    let mut mistake_resolved = false;
+    let mut verified_by_attempt_id: Option<String> = None;
     let mut private_answer_key: Option<String> = None;
     let mut private_explanation: Option<String> = None;
     let mut private_rubric: Option<String> = None;
@@ -539,63 +847,322 @@ fn pre_hydrate_session_init(
         {
             kp_id = scope_id.clone();
         }
-        let resolved_kp_id = kp_id.clone().ok_or_else(|| {
-            AppError::invalid_input("feynman-examiner requires a valid 'kpId'")
-        })?;
-
-        let kp_row: Option<(String, String, String, Option<String>)> = conn
-            .query_row(
-                "SELECT kp.title, kp.summary, kp.course_id, kp.material_id
-                 FROM knowledge_point kp
-                 JOIN course c ON c.id = kp.course_id
-                 LEFT JOIN material m ON m.id = kp.material_id
-                 WHERE kp.id = ?1
-                   AND kp.deleted_at IS NULL
-                   AND c.deleted_at IS NULL
-                   AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
-                [&resolved_kp_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()?;
-        let (kp_title, kp_summary, kp_course_id, kp_material_id) = kp_row.ok_or_else(|| {
-            AppError::invalid_input(format!("Knowledge point not found: {resolved_kp_id}"))
-        })?;
-
-        course_id = Some(kp_course_id);
-        material_id = kp_material_id;
-        if scope_type.is_none() {
-            scope_type = Some("kp".to_string());
-            scope_id = Some(resolved_kp_id.clone());
-        }
-
-        target_title = Some(kp_title.clone());
-        target_prompt_text = Some(kp_title.clone());
-
-        if let Some(kp_block) = hydrate_kp_mastery_block(conn, &resolved_kp_id)? {
-            pre_hydrated_sections.push(kp_block);
-        }
-        let ground_truth = hydrate_kp_ground_truth_chunks(conn, &resolved_kp_id)?;
-        let mut rubric_parts = Vec::new();
-        if !kp_summary.trim().is_empty() {
-            rubric_parts.push(format!("Authoritative KP Summary:\n{}", kp_summary.trim()));
-        }
-        if !ground_truth.trim().is_empty() {
-            rubric_parts.push(format!(
-                "Authoritative Course Ground-Truth Chunks (cite verbatim in debrief):\n{ground_truth}"
+        if kp_id.is_none() && !defense_mode {
+            return Err(AppError::invalid_input(
+                "feynman-examiner requires a valid 'kpId'",
             ));
         }
-        if !rubric_parts.is_empty() {
-            let joined = rubric_parts.join("\n\n");
-            private_ground_truth = Some(joined.clone());
-            pre_hydrated_sections.push(joined);
+
+        if let Some(resolved_kp_id) = kp_id.clone() {
+            let kp_row: Option<(String, String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT kp.title, kp.summary, kp.course_id, kp.material_id
+                     FROM knowledge_point kp
+                     JOIN course c ON c.id = kp.course_id
+                     LEFT JOIN material m ON m.id = kp.material_id
+                     WHERE kp.id = ?1
+                       AND kp.deleted_at IS NULL
+                       AND c.deleted_at IS NULL
+                       AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
+                    [&resolved_kp_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let (kp_title, kp_summary, kp_course_id, kp_material_id) = kp_row.ok_or_else(|| {
+                AppError::invalid_input(format!("Knowledge point not found: {resolved_kp_id}"))
+            })?;
+
+            course_id = Some(kp_course_id);
+            material_id = kp_material_id;
+            if scope_type.is_none() {
+                scope_type = Some("kp".to_string());
+                scope_id = Some(resolved_kp_id.clone());
+            }
+
+            target_title = Some(if defense_mode {
+                if out_lang.starts_with("zh") {
+                    format!("迁移答辩：{kp_title}")
+                } else {
+                    format!("Transfer Defense: {kp_title}")
+                }
+            } else {
+                kp_title.clone()
+            });
+            target_prompt_text = Some(kp_title);
+
+            if let Some(kp_block) = hydrate_kp_mastery_block(conn, &resolved_kp_id)? {
+                pre_hydrated_sections.push(kp_block);
+            }
+            let ground_truth = hydrate_kp_ground_truth_chunks(conn, &resolved_kp_id)?;
+            let mut rubric_parts = Vec::new();
+            if !kp_summary.trim().is_empty() {
+                rubric_parts.push(format!("Authoritative KP Summary:\n{}", kp_summary.trim()));
+            }
+            if !ground_truth.trim().is_empty() {
+                rubric_parts.push(format!(
+                    "Authoritative Course Ground-Truth Chunks (cite verbatim in debrief):\n{ground_truth}"
+                ));
+            }
+            if !rubric_parts.is_empty() {
+                let joined = rubric_parts.join("\n\n");
+                private_ground_truth = Some(joined.clone());
+                pre_hydrated_sections.push(joined);
+            }
+        } else {
+            // Transfer-defense mode without a single pinned kpId (course/material scope)
+            if scope_type.as_deref() == Some("course") {
+                course_id = scope_id.clone();
+            } else if scope_type.as_deref() == Some("material")
+                && let Some(ref mid) = scope_id
+            {
+                material_id = Some(mid.clone());
+                course_id = conn
+                    .query_row(
+                        "SELECT course_id FROM material WHERE id = ?1 AND deleted_at IS NULL",
+                        [mid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            }
+            let fallback_title = if out_lang.starts_with("zh") {
+                "跨知识点迁移与找错答辩".to_string()
+            } else {
+                "Cross-KP Transfer & Spot-the-Flaw Defense".to_string()
+            };
+            target_title = Some(fallback_title.clone());
+            target_prompt_text = Some(fallback_title);
+            if let Some(ref cid) = course_id
+                && let Some(outline) = hydrate_course_outline_block(conn, cid)?
+            {
+                pre_hydrated_sections.push(outline);
+            }
         }
+
+        if let Some(ref tc) = transfer_context {
+            pre_hydrated_sections.push(format!(
+                "Cross-KP Transfer / Spot-the-Flaw Defense Context:\n{tc}"
+            ));
+            let base_prompt = target_prompt_text.take().unwrap_or_default();
+            target_prompt_text = Some(if base_prompt.is_empty() {
+                tc.clone()
+            } else {
+                format!("{base_prompt}\n\nTransfer Challenge Context:\n{tc}")
+            });
+        }
+    } else if manifest.id == "misconception-diagnostician" {
+        if mistake_id.is_none() && scope_type.as_deref() == Some("mistake") {
+            mistake_id = scope_id.clone();
+        }
+        let resolved_mistake_id = mistake_id.clone().ok_or_else(|| {
+            AppError::invalid_input("misconception-diagnostician requires a valid 'mistakeId'")
+        })?;
+
+        #[allow(clippy::type_complexity)]
+        let mistake_row: Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = conn
+            .query_row(
+                "SELECT m.course_id, m.question_id, m.attempt_id, m.kp_id, m.status, m.error_type,
+                        m.error_reason, m.diagnosis, m.stem, m.notes,
+                        m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id
+                 FROM mistake m
+                 JOIN course c ON c.id = m.course_id
+                 WHERE m.id = ?1
+                   AND m.deleted_at IS NULL
+                   AND c.deleted_at IS NULL",
+                [&resolved_mistake_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            m_course_id,
+            m_question_id,
+            m_attempt_id,
+            m_kp_id,
+            m_status,
+            m_error_type,
+            m_error_reason,
+            m_diagnosis,
+            m_stem,
+            m_notes,
+            m_flawed_rule,
+            m_invariant_rule,
+            m_verified_by_attempt_id,
+        ) = mistake_row.ok_or_else(|| {
+            AppError::invalid_input(format!("Mistake not found: {resolved_mistake_id}"))
+        })?;
+
+        course_id = Some(m_course_id.clone());
+        if question_id.is_none() {
+            question_id = m_question_id.clone();
+        }
+        if kp_id.is_none() {
+            kp_id = m_kp_id.clone();
+        }
+        mistake_error_type = Some(m_error_type.clone());
+        flawed_rule = m_flawed_rule.filter(|s| !s.trim().is_empty());
+        invariant_rule = m_invariant_rule.filter(|s| !s.trim().is_empty());
+        mistake_resolved = m_status == "resolved";
+        verified_by_attempt_id = m_verified_by_attempt_id.filter(|s| !s.trim().is_empty());
+
+        let mut prompt_lines = vec![format!("Mistake Question Stem:\n{}", m_stem.trim())];
+
+        // Load linked question for options + STRICTLY server-side private answer key / explanation / rubric
+        if let Some(ref qid) = question_id
+            && let Ok(q) = question_get(conn, qid)
+        {
+            if material_id.is_none() {
+                material_id = q.material_id.clone();
+            }
+            if kp_id.is_none() {
+                kp_id = q.kp_id.clone();
+            }
+            if !q.options.is_empty() {
+                prompt_lines.push("Options:".to_string());
+                for (idx, opt) in q.options.iter().enumerate() {
+                    let letter = (b'A' + (idx.min(25) as u8)) as char;
+                    prompt_lines.push(format!("{letter}. {}", opt.trim()));
+                }
+            }
+            if !q.answer_key.trim().is_empty() {
+                private_answer_key = Some(q.answer_key);
+            }
+            private_explanation = q.explanation.filter(|s| !s.trim().is_empty());
+            private_rubric = q.rubric.filter(|s| !s.trim().is_empty());
+        }
+
+        // Load learner's wrong answer from the original attempt if available
+        if let Some(ref aid) = m_attempt_id
+            && let Ok(Some((ans_json, score, max_score, feedback))) = conn
+                .query_row(
+                    "SELECT answer_json, score, max_score, feedback
+                     FROM attempt
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    [aid],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, f64>(1)?,
+                            r.get::<_, f64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+        {
+            let formatted_ans = serde_json::from_str::<serde_json::Value>(&ans_json)
+                .ok()
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .unwrap_or(ans_json);
+            prompt_lines.push(format!(
+                "\nLearner's Original Wrong Answer (score {score:.2}/{max_score:.2}):\n{formatted_ans}"
+            ));
+            if !feedback.trim().is_empty() {
+                pre_hydrated_sections.push(format!(
+                    "Previous Grading Feedback (private clinical note): {}",
+                    feedback.trim()
+                ));
+            }
+        }
+        if let Some(ref draft) = learner_draft {
+            prompt_lines.push(format!("\nLearner's Additional Note/Reasoning:\n{draft}"));
+        }
+
+        let mut mistake_meta = vec![format!(
+            "Mistake Record: id={resolved_mistake_id} | status={m_status} | error_type={m_error_type}"
+        )];
+        if let Some(ref reason) = m_error_reason
+            && !reason.trim().is_empty()
+        {
+            mistake_meta.push(format!("Existing Error Reason: {}", reason.trim()));
+        }
+        if let Some(ref diag) = m_diagnosis
+            && !diag.trim().is_empty()
+        {
+            mistake_meta.push(format!("Existing Diagnosis: {}", diag.trim()));
+        }
+        if let Some(ref notes) = m_notes
+            && !notes.trim().is_empty()
+        {
+            mistake_meta.push(format!("Learner Notes: {}", notes.trim()));
+        }
+        if let Some(ref fr) = flawed_rule {
+            mistake_meta.push(format!("Existing Flawed Rule: {fr}"));
+        }
+        if let Some(ref ir) = invariant_rule {
+            mistake_meta.push(format!("Existing Invariant Rule: {ir}"));
+        }
+        pre_hydrated_sections.push(mistake_meta.join("\n"));
+
+        if let Some(ref kid) = kp_id {
+            if let Some(kp_block) = hydrate_kp_mastery_block(conn, kid)? {
+                pre_hydrated_sections.push(kp_block);
+            }
+            if let Some(prereq_chain) = hydrate_prereq_chain_block(conn, kid)? {
+                pre_hydrated_sections.push(prereq_chain);
+            }
+            if let Some(past_mistakes) =
+                hydrate_past_mistakes_block(conn, kid, &resolved_mistake_id)?
+            {
+                pre_hydrated_sections.push(past_mistakes);
+            }
+        }
+        if let Some(outline) = hydrate_course_outline_block(conn, &m_course_id)? {
+            pre_hydrated_sections.push(outline);
+        }
+
+        if scope_type.is_none() {
+            scope_type = Some("mistake".to_string());
+            scope_id = Some(resolved_mistake_id.clone());
+        }
+
+        let stem_preview: String = m_stem.trim().chars().take(48).collect();
+        target_title = Some(format!(
+            "{}: {stem_preview}",
+            manifest.name.resolve(&out_lang)
+        ));
+        target_prompt_text = Some(prompt_lines.join("\n"));
     }
 
     let final_scope_type = match scope_type.as_deref() {
         Some("knowledge_point") => Some("kp".to_string()),
         Some(other) => Some(other.to_string()),
         None => {
-            if kp_id.is_some() {
+            if mistake_id.is_some() {
+                Some("mistake".to_string())
+            } else if kp_id.is_some() {
                 Some("kp".to_string())
             } else if course_id.is_some() {
                 Some("course".to_string())
@@ -605,6 +1172,7 @@ fn pre_hydrate_session_init(
         }
     };
     let final_scope_id = scope_id.or_else(|| match final_scope_type.as_deref() {
+        Some("mistake") => mistake_id.clone(),
         Some("kp") => kp_id.clone(),
         Some("course") => course_id.clone(),
         Some("material") => material_id.clone(),
@@ -635,10 +1203,18 @@ fn pre_hydrate_session_init(
         course_id,
         question_id,
         kp_id: kp_id.clone(),
+        mistake_id: mistake_id.clone(),
         target_title: target_title.clone(),
         target_prompt_text,
         learner_draft,
         selected_text,
+        flawed_rule,
+        invariant_rule,
+        mistake_error_type,
+        mistake_resolved,
+        verified_by_attempt_id,
+        defense_mode,
+        transfer_context,
         private_answer_key,
         private_explanation,
         private_rubric,
@@ -655,7 +1231,7 @@ fn pre_hydrate_session_init(
         scope_id: final_scope_id,
         material_id,
         kp_id,
-        mistake_id: None,
+        mistake_id,
         artifact_id: None,
         provider_id: input.provider_id.clone(),
         model_id: input.model_id.clone(),
@@ -680,6 +1256,7 @@ fn render_agent_prompts(
     manifest: &AgentManifest,
     state: &AgentSessionState,
     latest_learner_input: Option<&str>,
+    live_variant_status: Option<&str>,
 ) -> AppResult<(String, String)> {
     let mut pre_hydrated = state.pre_hydrated_context.clone().unwrap_or_default();
 
@@ -689,6 +1266,9 @@ fn render_agent_prompts(
     }
     if let Some(ref qid) = state.question_id {
         entity_lines.push(format!("- question_id: `{qid}`"));
+    }
+    if let Some(ref mid) = state.mistake_id {
+        entity_lines.push(format!("- mistake_id: `{mid}`"));
     }
     if let Some(ref cid) = state.course_id {
         entity_lines.push(format!("- course_id: `{cid}`"));
@@ -737,22 +1317,84 @@ fn render_agent_prompts(
     } else if manifest.id == "feynman-examiner" {
         let phase_directive = match state.phase.as_str() {
             "elicit_explanation" => {
-                "Phase is `elicit_explanation`: warmly invite the learner to explain the target knowledge point in plain language without leaking textbook text."
+                if state.defense_mode {
+                    "Phase is `elicit_explanation` [TRANSFER DEFENSE MODE]: Invite the learner to present their cross-KP transfer modeling and 'Spot the Flaw' diagnosis without leaking the hidden answer key."
+                } else {
+                    "Phase is `elicit_explanation`: warmly invite the learner to explain the target knowledge point in plain language without leaking textbook text."
+                }
             }
             "probe_mechanism" => {
-                "Phase is `probe_mechanism`: act as a curious peer and ask ONE sharp follow-up question probing a mechanism or skipped causal link. NEVER leak ground-truth text."
+                if state.defense_mode {
+                    "Phase is `probe_mechanism` [TRANSFER DEFENSE MODE]: Probe why they chose those specific knowledge points, test their flaw localization, and challenge any hand-waved causal step."
+                } else {
+                    "Phase is `probe_mechanism`: act as a curious peer and ask ONE sharp follow-up question probing a mechanism or skipped causal link. NEVER leak ground-truth text."
+                }
             }
             "stress_test_edge_case" => {
                 "Phase is `stress_test_edge_case`: pose ONE focused edge case, boundary condition, or counterexample test without leaking the answer."
             }
             "rubric_audit" | "debrief" => {
-                "Phase is `rubric_audit`: perform the hidden rubric audit against the pre-hydrated ground-truth chunks NOW. \
-                 Call `record_teachback_evidence` with calibrated score/sub-scores; call `create_gap_flashcards` for any gaps; \
-                 call `create_mistake_record` if a clear misconception surfaced. Then deliver the structured debrief with verbatim [[cite:<chunkId>|p.<page>]] citations."
+                if state.defense_mode {
+                    "Phase is `rubric_audit` [TRANSFER DEFENSE MODE]: Perform the rubric audit on the learner's transfer & Spot-the-Flaw defense NOW. \
+                     Call `record_teachback_evidence` with `source_kind: \"transfer\"` and calibrated score/transfer_score; call `create_gap_flashcards` for any gaps; \
+                     call `create_mistake_record` if a clear misconception surfaced. Then deliver the structured debrief with verbatim [[cite:<chunkId>|p.<page>]] citations."
+                } else {
+                    "Phase is `rubric_audit`: perform the hidden rubric audit against the pre-hydrated ground-truth chunks NOW. \
+                     Call `record_teachback_evidence` with calibrated score/sub-scores; call `create_gap_flashcards` for any gaps; \
+                     call `create_mistake_record` if a clear misconception surfaced. Then deliver the structured debrief with verbatim [[cite:<chunkId>|p.<page>]] citations."
+                }
             }
             _ => "Follow the dual-role examination protocol.",
         };
         pre_hydrated.push_str(&format!("\n\n### Runtime Phase Directive\n{phase_directive}"));
+    } else if manifest.id == "misconception-diagnostician" {
+        let phase_directive = match state.phase.as_str() {
+            "elicit_reasoning" => {
+                "Phase is `elicit_reasoning`: Warmly ask ONE clinical question inviting the learner to reconstruct the step or assumption behind their wrong answer. DO NOT reveal the private answer key or lecture the solution yet."
+            }
+            "diagnose_root_cause" => {
+                "Phase is `diagnose_root_cause`: Call `list_past_mistakes_for_kp` (when `kp_id` is available) to detect recurring patterns, distill the exact `error_type`, `flawed_rule`, and `invariant_rule`, and call `update_mistake_root_cause` immediately."
+            }
+            "trace_prereq" => {
+                "Phase is `trace_prereq`: Inspect the prerequisite chain mastery (calling `get_kp_mastery_and_prereqs` or `rag_search_scope` if helpful) to identify whether an upstream weak prerequisite explains the breakdown, and verify the learner's foundation."
+            }
+            "refutation_repair" => {
+                "Phase is `refutation_repair`: Deliver a crisp Refutation-Text repair (validate intuition -> counterexample/boundary breakdown -> grounded `invariant_rule` with [[cite:<chunkId>|p.<page>]]). Call `update_mistake_root_cause` if rules were refined, and optionally `create_gap_flashcards`."
+            }
+            "gate_with_variant" => {
+                "Phase is `gate_with_variant`: Enforce the deterministic Variant-Pass Resolution Guard. Only call `resolve_mistake_guarded` if a real passing linked `mistake_variant` attempt_id exists; otherwise call `queue_variant_drill` and tell the learner to pass a linked variant before resolution unlocks."
+            }
+            "conclude" => {
+                "Phase is `conclude`: Deliver a concise clinical debrief summarizing the repaired `flawed_rule` -> `invariant_rule`, prerequisite findings, and verified resolution status."
+            }
+            _ => "Follow the clinical refutation diagnosis protocol.",
+        };
+        pre_hydrated.push_str(&format!("\n\n### Runtime Phase Directive\n{phase_directive}"));
+
+        if let Some(variant_status) = live_variant_status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pre_hydrated.push_str("\n\n### Live Variant Verification Gate Status\n");
+            pre_hydrated.push_str(variant_status);
+        }
+
+        let mut private_ref = Vec::new();
+        if let Some(ref ans) = state.private_answer_key {
+            private_ref.push(format!(
+                "Private Answer Key (strictly server-side for diagnosis — NEVER dump verbatim during elicit_reasoning): {ans}"
+            ));
+        }
+        if let Some(ref rubric) = state.private_rubric {
+            private_ref.push(format!("Private Rubric: {rubric}"));
+        }
+        if let Some(ref expl) = state.private_explanation {
+            private_ref.push(format!("Private Explanation: {expl}"));
+        }
+        if !private_ref.is_empty() {
+            pre_hydrated.push_str("\n\n### Private Server-Side Reference (For Clinical Diagnosis Only)\n");
+            pre_hydrated.push_str(&private_ref.join("\n"));
+        }
     }
 
     let ctx = if manifest.id == "socratic-coach" {
@@ -767,14 +1409,32 @@ fn render_agent_prompts(
             "targetQuestion": state.target_prompt_text,
             "learnerInput": latest_learner_input,
         })
+    } else if manifest.id == "misconception-diagnostician" {
+        json!({
+            "state": {
+                "phase": state.phase,
+                "turn_count": state.turn_count,
+                "flawed_rule": state.flawed_rule,
+                "invariant_rule": state.invariant_rule,
+                "mistake_resolved": state.mistake_resolved,
+            },
+            "preHydratedContext": pre_hydrated,
+            "targetMistake": state.target_prompt_text,
+            "learnerInput": latest_learner_input,
+        })
     } else {
         json!({
             "state": {
                 "phase": state.phase,
                 "probe_count": state.probe_count,
+                "defense_mode": state.defense_mode,
             },
             "preHydratedContext": pre_hydrated,
-            "targetKnowledgePoint": state.target_title,
+            "targetKnowledgePoint": if state.defense_mode {
+                state.target_prompt_text.as_deref().or(state.target_title.as_deref())
+            } else {
+                state.target_title.as_deref()
+            },
             "learnerInput": latest_learner_input,
         })
     };
@@ -832,6 +1492,15 @@ fn summarize_tool_event(
 ) -> String {
     let is_zh = out_lang.to_ascii_lowercase().starts_with("zh");
     if is_error {
+        if tool_name == "resolve_mistake_guarded"
+            && raw_content.contains("variant_verification_required")
+        {
+            return if is_zh {
+                "变式验证门控拦截：需先通过关联变式题作答才允许结案".to_string()
+            } else {
+                "Variant verification required before resolving mistake".to_string()
+            };
+        }
         let brief: String = raw_content.chars().take(80).collect();
         return if is_zh {
             format!("{tool_name} 执行受阻：{brief}")
@@ -898,11 +1567,19 @@ fn summarize_tool_event(
             let pct = structured
                 .and_then(|v| v.get("updatedMasteryPct"))
                 .and_then(|v| v.as_i64());
-            match (is_zh, pct) {
-                (true, Some(p)) => format!("已记录费曼互教证据（最新掌握度 {p}%）"),
-                (false, Some(p)) => format!("Recorded teach-back evidence (mastery {p}%)"),
-                (true, None) => "已记录费曼互教证据".to_string(),
-                (false, None) => "Recorded teach-back evidence".to_string(),
+            let is_transfer = structured
+                .and_then(|v| v.get("sourceKind"))
+                .and_then(|v| v.as_str())
+                == Some("transfer");
+            match (is_zh, is_transfer, pct) {
+                (true, true, Some(p)) => format!("已记录跨知识点迁移答辩证据（最新掌握度 {p}%）"),
+                (false, true, Some(p)) => format!("Recorded transfer defense evidence (mastery {p}%)"),
+                (true, true, None) => "已记录跨知识点迁移答辩证据".to_string(),
+                (false, true, None) => "Recorded transfer defense evidence".to_string(),
+                (true, false, Some(p)) => format!("已记录费曼互教证据（最新掌握度 {p}%）"),
+                (false, false, Some(p)) => format!("Recorded teach-back evidence (mastery {p}%)"),
+                (true, false, None) => "已记录费曼互教证据".to_string(),
+                (false, false, None) => "Recorded teach-back evidence".to_string(),
             }
         }
         "create_gap_flashcards" => {
@@ -921,6 +1598,31 @@ fn summarize_tool_event(
                 "已记录迷思概念错题档案".to_string()
             } else {
                 "Created mistake record".to_string()
+            }
+        }
+        "list_past_mistakes_for_kp" => {
+            let count = structured
+                .and_then(|v| v.get("totalReturned"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if is_zh {
+                format!("已检索同知识点历史错题（{count} 条）")
+            } else {
+                format!("Checked {count} past mistake(s) on same KP")
+            }
+        }
+        "update_mistake_root_cause" => {
+            if is_zh {
+                "已更新错因根因与不变规律".to_string()
+            } else {
+                "Saved flawed-rule & invariant-rule diagnosis".to_string()
+            }
+        }
+        "resolve_mistake_guarded" => {
+            if is_zh {
+                "变式验证通过：错题已受保护结案".to_string()
+            } else {
+                "Variant pass verified: mistake resolved".to_string()
             }
         }
         _ => {
@@ -981,6 +1683,18 @@ fn advance_state_before_turn(
                 other => other.to_string(),
             };
         }
+    } else if manifest.id == "misconception-diagnostician" && !state.completed {
+        if finish_audit {
+            state.phase = "gate_with_variant".to_string();
+        } else {
+            state.phase = match state.phase.as_str() {
+                "elicit_reasoning" => "diagnose_root_cause".to_string(),
+                "diagnose_root_cause" => "trace_prereq".to_string(),
+                "trace_prereq" => "refutation_repair".to_string(),
+                "refutation_repair" => "gate_with_variant".to_string(),
+                other => other.to_string(),
+            };
+        }
     }
 }
 
@@ -994,16 +1708,31 @@ async fn execute_agent_llm_turn(
 ) -> AppResult<AgentSessionSnapshot> {
     let (provider_id, model, role, provider) =
         resolve_agent_provider(state, &row.session, manifest)?;
-    let (system_prompt, rendered_user_section) =
-        render_agent_prompts(manifest, session_state, latest_learner_input)?;
 
-    let prior_visible = {
+    let (prior_visible, live_variant_status) = {
         let conn = state
             .db
             .lock()
             .map_err(|_| AppError::db("DB lock poisoned"))?;
-        agent_messages_list_visible(&conn, &row.session.id)?
+        let visible = agent_messages_list_visible(&conn, &row.session.id)?;
+        let variant_status = if manifest.id == "misconception-diagnostician" {
+            if let Some(ref mid) = session_state.mistake_id {
+                hydrate_mistake_variant_attempts_block(&conn, mid)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (visible, variant_status)
     };
+
+    let (system_prompt, rendered_user_section) = render_agent_prompts(
+        manifest,
+        session_state,
+        latest_learner_input,
+        live_variant_status.as_deref(),
+    )?;
 
     let mut messages: Vec<ToolChatMessage> = Vec::new();
     messages.push(ToolChatMessage::system(system_prompt));
@@ -1016,6 +1745,18 @@ async fn execute_agent_llm_turn(
                 "请先简短肯定我的准备情况，不要剧透答案，直接提出 1 个最关键的诊断性引导问题开始。".to_string()
             } else {
                 "Start our Socratic session cleanly without spoiling the answer: ask 1 focused diagnostic question.".to_string()
+            }
+        } else if manifest.id == "misconception-diagnostician" {
+            if session_state.out_lang.starts_with("zh") {
+                "请不要直接讲标准答案，温和地向我提出 1 个诊断问题，帮我还原当时犯错的推理步骤与假设。".to_string()
+            } else {
+                "Without giving away the answer key, ask me 1 concise clinical question to help reconstruct the reasoning step behind my wrong answer.".to_string()
+            }
+        } else if session_state.defense_mode {
+            if session_state.out_lang.starts_with("zh") {
+                "请以严谨考官身份开启跨知识点迁移与找错答辩，邀请我先陈述我识别出的核心知识点与漏洞定位。".to_string()
+            } else {
+                "Open our cross-KP transfer & Spot-the-Flaw defense: invite me to state which concepts apply and where the subtle flaw lies.".to_string()
             }
         } else if session_state.out_lang.starts_with("zh") {
             "请以好奇同伴的身份简短开场，邀请我用通俗语言从零讲解该知识点。".to_string()
@@ -1059,6 +1800,8 @@ async fn execute_agent_llm_turn(
     let mut final_text = String::new();
     let mut logged_scaffolding = false;
     let mut recorded_teachback = false;
+    let mut resolved_mistake_verified = false;
+    let mut queued_variant_in_turn = false;
     let mut debrief_highlights: Vec<String> = Vec::new();
 
     for round in 0..=MAX_TOOL_ROUNDS_PER_TURN {
@@ -1185,13 +1928,53 @@ async fn execute_agent_llm_turn(
                             } else if call.name == "record_teachback_evidence" {
                                 recorded_teachback = true;
                                 debrief_highlights.push(summary.clone());
+                            } else if call.name == "update_mistake_root_cause" {
+                                if let Some(ref val) = output.structured {
+                                    if let Some(et) = val.get("errorType").and_then(|v| v.as_str()) {
+                                        session_state.mistake_error_type = Some(et.to_string());
+                                    }
+                                    if let Some(fr) = val
+                                        .get("flawedRule")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        session_state.flawed_rule = Some(fr.to_string());
+                                    }
+                                    if let Some(ir) = val
+                                        .get("invariantRule")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        session_state.invariant_rule = Some(ir.to_string());
+                                    }
+                                }
+                                debrief_highlights.push(summary.clone());
+                            } else if call.name == "resolve_mistake_guarded" {
+                                resolved_mistake_verified = true;
+                                session_state.mistake_resolved = true;
+                                if let Some(ref val) = output.structured
+                                    && let Some(aid) = val
+                                        .get("verifiedByAttemptId")
+                                        .and_then(|v| v.as_str())
+                                {
+                                    session_state.verified_by_attempt_id = Some(aid.to_string());
+                                }
+                                debrief_highlights.push(summary.clone());
+                            } else if call.name == "queue_variant_drill" {
+                                queued_variant_in_turn = true;
+                                debrief_highlights.push(summary.clone());
                             } else if matches!(
                                 call.name.as_str(),
-                                "create_gap_flashcards"
-                                    | "create_mistake_record"
-                                    | "queue_variant_drill"
+                                "create_gap_flashcards" | "create_mistake_record"
                             ) {
                                 debrief_highlights.push(summary.clone());
+                            }
+                        } else if call.name == "resolve_mistake_guarded" {
+                            session_state.mistake_resolved = false;
+                            if manifest.id == "misconception-diagnostician" {
+                                session_state.phase = "gate_with_variant".to_string();
                             }
                         }
                         session_state.tool_events.push(AgentToolEvent {
@@ -1260,6 +2043,19 @@ async fn execute_agent_llm_turn(
     if recorded_teachback && manifest.id == "feynman-examiner" {
         session_state.phase = "debrief".to_string();
         session_state.completed = true;
+    }
+    if manifest.id == "misconception-diagnostician" {
+        if resolved_mistake_verified {
+            session_state.phase = "conclude".to_string();
+            session_state.completed = true;
+        } else if queued_variant_in_turn
+            && matches!(
+                session_state.phase.as_str(),
+                "diagnose_root_cause" | "trace_prereq" | "refutation_repair"
+            )
+        {
+            session_state.phase = "gate_with_variant".to_string();
+        }
     }
     if !debrief_highlights.is_empty() {
         session_state.summary = Some(debrief_highlights.join(" · "));
@@ -1331,6 +2127,7 @@ pub async fn agent_session_start(
             if input.resume_existing.unwrap_or(false) {
                 let target_qid = normalize_opt(input.question_id.as_deref());
                 let target_kp = normalize_opt(input.kp_id.as_deref());
+                let target_mistake = normalize_opt(input.mistake_id.as_deref());
                 let recent = agent_session_list_recent(
                     &conn,
                     &manifest.id,
@@ -1343,6 +2140,7 @@ pub async fn agent_session_start(
                     if let Ok(parsed) = parse_session_state(&candidate.state_json, &manifest)
                         && !parsed.completed
                         && parsed.question_id == target_qid
+                        && parsed.mistake_id == target_mistake
                         && (target_kp.is_none() || parsed.kp_id == target_kp)
                     {
                         let vis = agent_messages_list_visible(&conn, &candidate.session.id)?;
@@ -2163,5 +2961,453 @@ mod tests {
         assert_eq!(t4.phase, "hint_tier_4");
         assert!(t4.reveal_unlocked);
         assert!(!t4.can_unlock_reveal);
+    }
+
+    #[tokio::test]
+    async fn misconception_diagnostician_hides_private_answer_blocks_unverified_and_resolves_on_variant_pass() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("diagnostician.db")).unwrap();
+        let (course_id, kp_id, q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let now = now_millis();
+
+        // Seed 2-hop prerequisite chain: kp_svd -> kp_psd -> kp_quad_form
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_psd', ?1, 'Positive Semidefinite Matrices', 'x^T M x >= 0', 3, 4, ?2, ?2)",
+            params![&course_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_quad_form', ?1, 'Quadratic Forms', 'Scalar x^T M x representation', 2, 3, ?2, ?2)",
+            params![&course_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength) VALUES (?1, 'kp_psd', 0.95)",
+            params![&kp_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength) VALUES ('kp_psd', 'kp_quad_form', 0.85)",
+            [],
+        )
+        .unwrap();
+
+        // Seed original wrong attempt + historical mistake + target open mistake
+        let wrong_att_id = "att_orig_wrong_1".to_string();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, feedback, created_at, updated_at)
+             VALUES (?1, ?2, '\"Because determinant can be positive\"', 0, 0.0, 1.0, 'Determinant sign does not guarantee PSD', ?3, ?3)",
+            params![&wrong_att_id, &q_id, now],
+        )
+        .unwrap();
+
+        let past_mistake_id = "mis_past_svd".to_string();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, flawed_rule, invariant_rule, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'resolved', 'concept_unclear', 'Past SVD sign confusion', 'Singular values equal raw eigenvalues of A', 'Singular values are sqrt of eigenvalues of A^T A >= 0', ?5, ?5)",
+            params![&past_mistake_id, &course_id, &q_id, &kp_id, now - 5000],
+        )
+        .unwrap();
+
+        let target_mistake_id = "mis_target_svd".to_string();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, attempt_id, kp_id, status, error_type, stem, notes, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'open', 'knowledge_gap', 'Why are singular values of A always non-negative?', 'Confused with eigenvalues', ?6, ?6)",
+            params![&target_mistake_id, &course_id, &q_id, &wrong_att_id, &kp_id, now],
+        )
+        .unwrap();
+
+        let variant_q_id = "q_var_svd_1".to_string();
+        let variant_pass_att_id = "att_var_svd_pass".to_string();
+
+        let state = test_state(conn, dir.path());
+        let server = MockServer::start().await;
+        configure_mock_provider(&state, &server.uri());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceJsonResponder {
+                calls: Arc::clone(&calls),
+                bodies: vec![
+                    // Call 0 (Turn 1): check past mistakes & save root cause
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "d_call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "list_past_mistakes_for_kp",
+                                            "arguments": json!({ "kp_id": kp_id, "exclude_mistake_id": target_mistake_id }).to_string()
+                                        }
+                                    },
+                                    {
+                                        "id": "d_call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "update_mistake_root_cause",
+                                            "arguments": json!({
+                                                "mistake_id": target_mistake_id,
+                                                "error_type": "concept_unclear",
+                                                "flawed_rule": "Singular values can be negative whenever A has negative eigenvalues",
+                                                "invariant_rule": "Singular values are sqrt(lambda_i(A^T A)) and x^T A^T A x = ||Ax||^2 >= 0",
+                                                "diagnosis": "Conflated raw eigenvalues of A with singular values derived from PSD A^T A"
+                                            }).to_string()
+                                        }
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 35}
+                    }),
+                    // Call 1 (Turn 1 final reply)
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "I spotted a recurring pattern: treating singular values like raw eigenvalues of $A$. Even for $A = -I$, $A^T A = I$ so singular values stay $+1$."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 30}
+                    }),
+                    // Call 2 (Turn 2): attempts premature resolve_mistake_guarded with wrong original attempt -> BLOCKED, plus queues drill
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "d_call_block",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "resolve_mistake_guarded",
+                                            "arguments": json!({
+                                                "mistake_id": target_mistake_id,
+                                                "verified_by_attempt_id": wrong_att_id
+                                            }).to_string()
+                                        }
+                                    },
+                                    {
+                                        "id": "d_call_drill",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "queue_variant_drill",
+                                            "arguments": json!({
+                                                "mistake_id": target_mistake_id,
+                                                "kp_id": kp_id,
+                                                "focus_concept": "Compute singular values of negative diagonal matrix -2I"
+                                            }).to_string()
+                                        }
+                                    }
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 70, "completion_tokens": 40}
+                    }),
+                    // Call 3 (Turn 2 final reply after guard blocked resolution)
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Resolution stays locked until you pass a linked variant question. I queued a variant drill targeting $A^T A$ positivity."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 80, "completion_tokens": 25}
+                    }),
+                    // Call 4 (Turn 3): resolves cleanly with real passing linked variant attempt!
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "d_call_ok",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "resolve_mistake_guarded",
+                                        "arguments": json!({
+                                            "mistake_id": target_mistake_id,
+                                            "verified_by_attempt_id": variant_pass_att_id
+                                        }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 85, "completion_tokens": 25}
+                    }),
+                    // Call 5 (Turn 3 final debrief)
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Verified! Your passing variant attempt confirms the invariant rule is locked in. Mistake resolved."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 90, "completion_tokens": 20}
+                    }),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "misconception-diagnostician".to_string(),
+                mistake_id: Some(target_mistake_id.clone()),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(started.phase, "elicit_reasoning");
+        assert_eq!(started.mistake_id.as_deref(), Some(target_mistake_id.as_str()));
+        assert!(!started.mistake_resolved);
+        let snap_json = serde_json::to_string(&started).unwrap();
+        assert!(!snap_json.contains("SECRET_KEY_SIGMA_SQRT_EIGEN_ATA"));
+        assert!(!snap_json.contains("SECRET_RUBRIC_PSD_CHECK"));
+        assert!(!snap_json.contains("SECRET_EXPL_ATA_IS_PSD"));
+
+        // Turn 1: updates root cause -> surfaced cleanly in snapshot
+        let t1 = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "I thought singular values could be negative if A has negative eigenvalues.".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(t1.phase, "diagnose_root_cause");
+        assert!(!t1.mistake_resolved);
+        assert!(
+            t1.flawed_rule
+                .as_deref()
+                .unwrap_or("")
+                .contains("negative eigenvalues")
+        );
+        assert!(
+            t1.invariant_rule
+                .as_deref()
+                .unwrap_or("")
+                .contains("||Ax||^2 >= 0")
+        );
+
+        // Turn 2: unverified resolve_mistake_guarded is PHYSICALLY BLOCKED!
+        let t2 = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "Got it, please mark this mistake resolved now!".to_string(),
+                finish_audit: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!t2.completed);
+        assert!(!t2.mistake_resolved);
+        assert_eq!(t2.phase, "gate_with_variant");
+        assert!(t2.tool_events.iter().any(|ev| ev.tool_name == "resolve_mistake_guarded" && ev.is_error));
+
+        // Simulate learner passing a linked mistake_variant question
+        {
+            let conn = state.db.lock().unwrap();
+            let status_before: String = conn
+                .query_row(
+                    "SELECT status FROM mistake WHERE id = ?1",
+                    [&target_mistake_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(status_before, "open");
+
+            conn.execute(
+                "INSERT INTO question (id, course_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES (?1, ?2, 'variant', 'short_answer', 'intermediate', 'Find singular values of -2I', '[]', '2', ?3, ?3)",
+                params![&variant_q_id, &course_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mistake_variant (mistake_id, question_id, created_at) VALUES (?1, ?2, ?3)",
+                params![&target_mistake_id, &variant_q_id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+                 VALUES (?1, ?2, '\"2\"', 1, 1.0, 1.0, ?3, ?3)",
+                params![&variant_pass_att_id, &variant_q_id, now],
+            )
+            .unwrap();
+        }
+
+        // Turn 3: resolve_mistake_guarded succeeds with verified variant attempt!
+        let t3 = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "I just passed the variant question (-2I has singular values 2)!".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(t3.completed);
+        assert!(t3.mistake_resolved);
+        assert_eq!(t3.phase, "conclude");
+        assert_eq!(
+            t3.verified_by_attempt_id.as_deref(),
+            Some(variant_pass_att_id.as_str())
+        );
+
+        let fetched = agent_session_get(state.as_ref(), &started.session.id).unwrap();
+        assert!(fetched.mistake_resolved);
+        assert_eq!(
+            fetched.verified_by_attempt_id.as_deref(),
+            Some(variant_pass_att_id.as_str())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+        // Verify Turn 3 actually received LIVE variant-gate status (not stale pre-hydrated snapshot!)
+        let recorded = server.received_requests().await.unwrap();
+        assert_eq!(recorded.len(), 6);
+        let turn1_body = String::from_utf8_lossy(&recorded[0].body);
+        assert!(
+            turn1_body.contains("NO linked mistake_variant questions exist yet"),
+            "Turn 1 should see no linked variants yet"
+        );
+        assert!(!turn1_body.contains(&variant_pass_att_id));
+
+        let turn3_body = String::from_utf8_lossy(&recorded[4].body);
+        assert!(
+            turn3_body.contains(&variant_pass_att_id),
+            "Turn 3 system prompt must include newly passed variant attempt id '{variant_pass_att_id}'"
+        );
+        assert!(
+            turn3_body.contains("passed=true"),
+            "Turn 3 system prompt must reflect live passed=true variant status"
+        );
+        assert!(
+            !turn3_body.contains("NO linked mistake_variant questions exist yet"),
+            "Turn 3 must NOT contain stale frozen no-variant text"
+        );
+    }
+
+    #[tokio::test]
+    async fn feynman_examiner_transfer_defense_mode_records_transfer_evidence() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("transfer_defense.db")).unwrap();
+        let (_course_id, kp_id, _q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let state = test_state(conn, dir.path());
+
+        let server = MockServer::start().await;
+        configure_mock_provider(&state, &server.uri());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceJsonResponder {
+                calls: Arc::clone(&calls),
+                bodies: vec![
+                    // Call 0: Turn 1 (finish_audit) calls record_teachback_evidence WITHOUT explicit source_kind
+                    // -> backend deterministically records source_kind = "transfer" because defenseMode == true!
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "td_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "record_teachback_evidence",
+                                        "arguments": json!({
+                                            "kp_id": kp_id,
+                                            "score": 0.91,
+                                            "transfer_score": 0.94,
+                                            "confidence": 5
+                                        }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 30}
+                    }),
+                    // Call 1: Final debrief
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Strong transfer defense! You caught the non-square assumption bug in Step 3."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 25}
+                    }),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "feynman-examiner".to_string(),
+                kp_id: Some(kp_id.clone()),
+                defense_mode: Some(true),
+                transfer_context: Some(
+                    "Spot the Flaw Step 3 claimed every m x n matrix admits eigendecomposition.".to_string(),
+                ),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(started.defense_mode);
+
+        let finished = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "Step 3 is flawed because eigendecomposition requires square matrices; we need SVD for rectangular m x n matrices.".to_string(),
+                finish_audit: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(finished.completed);
+        assert!(finished.defense_mode);
+        assert!(
+            finished
+                .tool_events
+                .iter()
+                .any(|ev| ev.summary.contains("transfer defense"))
+        );
+
+        let conn = state.db.lock().unwrap();
+        let evs = list_learning_evidence_for_kp(&conn, &kp_id, None).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].source_kind.as_str(), "transfer");
     }
 }
