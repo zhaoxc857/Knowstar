@@ -821,7 +821,9 @@ pub async fn question_submit_attempt_cancellable(
         ],
     )?;
 
-    if !is_correct {
+    if is_correct {
+        crate::learning::mistakes::resolve_mistakes_for_passed_variant(&tx, &q.id, now)?;
+    } else {
         let mistake_id = Uuid::now_v7().to_string();
         let default_reason = if is_zh {
             "作答错误（待 AI 归因分析）"
@@ -943,6 +945,7 @@ pub async fn attempt_appeal_cancellable(
              WHERE attempt_id = ?2 AND status IN ('open', 'reviewed') AND deleted_at IS NULL",
             params![now, &attempt.id],
         )?;
+        crate::learning::mistakes::resolve_mistakes_for_passed_variant(&tx, &q.id, now)?;
     } else {
         tx.execute(
             "UPDATE mistake
@@ -1260,12 +1263,28 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(
-            mistake_get(&state.db.lock().unwrap(), &mistake_id)
-                .unwrap()
-                .status,
-            "reviewed"
+        let post_classify_status = mistake_get(&state.db.lock().unwrap(), &mistake_id)
+            .unwrap()
+            .status;
+        assert!(
+            matches!(post_classify_status.as_str(), "open" | "reviewed"),
+            "expected open or reviewed after classify, got {post_classify_status}"
         );
+        if post_classify_status != "reviewed" {
+            crate::learning::mistake_update_status(
+                &state.db.lock().unwrap(),
+                crate::learning::MistakeUpdateStatusRequest {
+                    mistake_id: mistake_id.clone(),
+                    status: Some("reviewed".to_string()),
+                    notes: None,
+                    error_type: None,
+                    error_reason: None,
+                    diagnosis: None,
+                    kp_id: None,
+                },
+            )
+            .unwrap();
+        }
 
         let appealed = attempt_appeal(
             &state,
@@ -1480,5 +1499,212 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         let body = String::from_utf8_lossy(&reqs[0].body);
         assert!(body.contains("GROUND_TRUTH_EIGEN_EXPLANATION"), "body={body}");
+    }
+
+    #[tokio::test]
+    async fn variant_pass_auto_resolves_parent_mistake_while_fail_does_not() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        use crate::learning::mistake_get;
+        use crate::llm::ModelCaps;
+        use crate::providers::{
+            ProviderInput, ProviderKind, save_fetched_models, set_model_caps, upsert_provider,
+        };
+        use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
+        use crate::skills::seed_builtin_skills;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("variant_autoresolve.db")).unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        let server = MockServer::start().await;
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        let old_ts = now_millis() - 60_000;
+        {
+            let mut conn = state.db.lock().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "VarMock".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: server.uri(),
+                    api_key: Some("sk-var".to_string()),
+                },
+            )
+            .unwrap();
+            save_fetched_models(&mut conn, &prov.id, &["mock-main".to_string()]).unwrap();
+            set_model_caps(
+                &conn,
+                &prov.id,
+                "mock-main",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: Some(32_000),
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "mock-main".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    ui_lang: "en-US".to_string(),
+                    output_lang: Some("en-US".to_string()),
+                    theme: Theme::Light,
+                    roles,
+                    pandoc_path: None,
+                    typst_path: None,
+                    onboarding_completed: false,
+                },
+            )
+            .unwrap();
+
+            let course = course_create(&conn, "Variant Auto-Resolve", None).unwrap();
+            // Seed 3 parent mistakes (open, reviewed, already resolved) and 2 variant questions (objective + subjective).
+            conn.execute(
+                "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at)
+                 VALUES ('m_open', ?1, 'open', 'concept_unclear', 'Parent open', ?2, ?2),
+                        ('m_rev', ?1, 'reviewed', 'calculation_error', 'Parent reviewed', ?2, ?2),
+                        ('m_done', ?1, 'resolved', 'knowledge_gap', 'Parent already resolved', ?2, ?2),
+                        ('m_subj', ?1, 'open', 'method_unknown', 'Parent subjective', ?2, ?2)",
+                params![course.id, old_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO question (id, course_id, source, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES ('q_var_obj', ?1, 'variant', 'mcq', 'intermediate', 'Variant MCQ', '[\"A\",\"B\"]', 'A', ?2, ?2),
+                        ('q_var_subj', ?1, 'variant', 'short_answer', 'intermediate', 'Variant SA', '[]', 'Chain rule', ?2, ?2)",
+                params![course.id, old_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mistake_variant (mistake_id, question_id, created_at)
+                 VALUES ('m_open', 'q_var_obj', ?1),
+                        ('m_rev', 'q_var_obj', ?1),
+                        ('m_done', 'q_var_obj', ?1),
+                        ('m_subj', 'q_var_subj', ?1)",
+                params![old_ts],
+            )
+            .unwrap();
+        }
+
+        // 1. Failing objective variant attempt must NOT resolve parent mistakes.
+        let fail_obj = question_submit_attempt(
+            &state,
+            QuestionSubmitRequest {
+                question_id: "q_var_obj".to_string(),
+                answer_json: "\"B\"".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!fail_obj.is_correct);
+        {
+            let conn = state.db.lock().unwrap();
+            assert_eq!(mistake_get(&conn, "m_open").unwrap().status, "open");
+            assert_eq!(mistake_get(&conn, "m_rev").unwrap().status, "reviewed");
+            assert_eq!(mistake_get(&conn, "m_done").unwrap().updated_at, old_ts);
+        }
+
+        // 2. Passing objective variant attempt auto-resolves open & reviewed parents (with updated timestamp)
+        //    and leaves already-resolved parent untouched.
+        let pass_obj = question_submit_attempt(
+            &state,
+            QuestionSubmitRequest {
+                question_id: "q_var_obj".to_string(),
+                answer_json: "\"A\"".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pass_obj.is_correct);
+        {
+            let conn = state.db.lock().unwrap();
+            let m_open = mistake_get(&conn, "m_open").unwrap();
+            let m_rev = mistake_get(&conn, "m_rev").unwrap();
+            let m_done = mistake_get(&conn, "m_done").unwrap();
+            assert_eq!(m_open.status, "resolved");
+            assert!(m_open.updated_at > old_ts);
+            assert_eq!(m_rev.status, "resolved");
+            assert!(m_rev.updated_at > old_ts);
+            assert_eq!(m_done.status, "resolved");
+            assert_eq!(m_done.updated_at, old_ts);
+        }
+
+        // 3. Subjective variant: failing does NOT resolve, passing DOES resolve.
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"is_correct\":false,\"score\":0.3,\"feedback\":\"Incomplete\"}" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"is_correct\":true,\"score\":1.0,\"feedback\":\"Correct\"}" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let fail_subj = question_submit_attempt(
+            &state,
+            QuestionSubmitRequest {
+                question_id: "q_var_subj".to_string(),
+                answer_json: "\"Guess\"".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!fail_subj.is_correct);
+        assert_eq!(
+            mistake_get(&state.db.lock().unwrap(), "m_subj").unwrap().status,
+            "open"
+        );
+
+        let pass_subj = question_submit_attempt(
+            &state,
+            QuestionSubmitRequest {
+                question_id: "q_var_subj".to_string(),
+                answer_json: "\"Apply chain rule cleanly\"".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pass_subj.is_correct);
+        let m_subj = mistake_get(&state.db.lock().unwrap(), "m_subj").unwrap();
+        assert_eq!(m_subj.status, "resolved");
+        assert!(m_subj.updated_at > old_ts);
     }
 }

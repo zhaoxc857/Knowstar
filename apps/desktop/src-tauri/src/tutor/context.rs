@@ -1,13 +1,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 
+use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::learning;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::rag::chunker::estimate_tokens;
 use crate::rag::search;
+use crate::research::{PaperTldrCard, RESEARCH_LIBRARY_COURSE_ID, ReproChecklistItem};
 use crate::state::AppState;
 use crate::tasks;
 use crate::tutor::repo::{load_prior_messages, normalize_opt};
@@ -319,7 +322,429 @@ fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     format!("{out}…")
 }
 
-fn build_system_prompt(out_lang: &str, has_chunks: bool, addon_guidance: Option<&str>) -> String {
+fn format_attempt_answer_preview(answer_json: &str) -> Option<String> {
+    let trimmed = answer_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        match val {
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                let parts: Vec<String> = arr
+                    .into_iter()
+                    .filter_map(|v| match v {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            Some(s.trim().to_string())
+                        }
+                        serde_json::Value::Number(n) => Some(n.to_string()),
+                        serde_json::Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(", "))
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for key in ["text", "answer", "selected", "value"] {
+                    if let Some(v) = map.get(key) {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            return Some(s.to_string());
+                        }
+                        if let Some(arr) = v.as_array() {
+                            let parts: Vec<String> = arr
+                                .iter()
+                                .filter_map(|item| item.as_str().map(str::trim))
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect();
+                            if !parts.is_empty() {
+                                return Some(parts.join(", "));
+                            }
+                        }
+                    }
+                }
+                Some(trimmed.to_string())
+            }
+            other => Some(other.to_string()),
+        }
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn load_attempt_wrong_answer(conn: &Connection, attempt_id: &str) -> Option<String> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT answer_json FROM attempt WHERE id = ?1 AND deleted_at IS NULL",
+            [attempt_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    raw.as_deref().and_then(format_attempt_answer_preview)
+}
+
+fn format_deadline_label(deadline_ms: i64, now_ms: i64) -> String {
+    let ymd = DateTime::<Utc>::from_timestamp_millis(deadline_ms)
+        .unwrap_or_else(Utc::now)
+        .format("%Y-%m-%d")
+        .to_string();
+    let delta_days = deadline_ms.div_euclid(86_400_000) - now_ms.div_euclid(86_400_000);
+    if delta_days > 0 {
+        format!("{ymd} (in {delta_days} days)")
+    } else if delta_days == 0 {
+        format!("{ymd} (today)")
+    } else {
+        format!("{ymd} (overdue by {} days)", -delta_days)
+    }
+}
+
+fn build_learner_mastery_section(
+    conn: &Connection,
+    scope_type: &str,
+    scope_id: Option<&str>,
+    material_id: Option<&str>,
+    resolved_kp_id: Option<&str>,
+    kp_course_id: Option<&str>,
+    now_ms: i64,
+) -> AppResult<Option<String>> {
+    let is_plan_scope = matches!(scope_type, "plan" | "study_plan");
+    let is_kp_scope = matches!(scope_type, "kp" | "knowledge_point");
+    let is_learning_scope = matches!(
+        scope_type,
+        "course" | "plan" | "study_plan" | "material" | "kp" | "knowledge_point"
+    );
+    if !is_learning_scope {
+        return Ok(None);
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut scope_course_id: Option<&str> = None;
+    let mut scope_material_id: Option<&str> = None;
+    let mut scope_plan_id: Option<&str> = None;
+
+    if is_plan_scope
+        && let Some(pid) = scope_id.map(str::trim).filter(|s| !s.is_empty())
+    {
+        scope_plan_id = Some(pid);
+        if let Some((title, goal, deadline)) = conn
+            .query_row(
+                "SELECT title, goal, deadline
+                 FROM study_plan
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                [pid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            lines.push(format!("- Study plan: {title}"));
+            if let Some(g) = goal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("- Plan goal: {g}"));
+            }
+            if let Some(dl) = deadline {
+                lines.push(format!(
+                    "- Plan deadline: {}",
+                    format_deadline_label(dl, now_ms)
+                ));
+            }
+        }
+    } else if scope_type == "material" {
+        scope_material_id = material_id.or(scope_id).map(str::trim).filter(|s| !s.is_empty());
+    } else if scope_type == "course" {
+        let cid = scope_id.map(str::trim).filter(|s| !s.is_empty());
+        if cid == Some(RESEARCH_LIBRARY_COURSE_ID) {
+            return Ok(None);
+        }
+        scope_course_id = cid;
+    } else if is_kp_scope {
+        let cid = kp_course_id.map(str::trim).filter(|s| !s.is_empty());
+        if cid != Some(RESEARCH_LIBRARY_COURSE_ID) {
+            scope_course_id = cid;
+        }
+    }
+
+    if let Some(kid) = resolved_kp_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(map) = learning::mastery::compute_kp_mastery_for_ids(
+            conn,
+            std::slice::from_ref(&kid.to_string()),
+            now_ms,
+        )
+        && let Some(m) = map.get(kid)
+    {
+        lines.push(format!(
+            "- Current KP mastery: {} — {}% ({}, attempts: {}, open mistakes: {}, due cards: {})",
+            m.title, m.mastery_pct, m.tier, m.attempt_count, m.open_mistake_count, m.due_card_count
+        ));
+    }
+
+    if scope_course_id.is_some() || scope_material_id.is_some() || scope_plan_id.is_some() {
+        let summary = learning::mastery::build_mastery_summary_sorted(
+            conn,
+            scope_course_id,
+            scope_material_id,
+            scope_plan_id,
+        )?;
+        let scoped_open_mistakes = learning::mistakes_list(
+            conn,
+            &learning::MistakeListFilter {
+                course_id: scope_course_id.map(ToOwned::to_owned),
+                material_id: scope_material_id.map(ToOwned::to_owned),
+                plan_id: scope_plan_id.map(ToOwned::to_owned),
+                ..Default::default()
+            },
+        )
+        .map(|items| items.iter().filter(|m| m.status != "resolved").count() as i64)
+        .unwrap_or(0);
+
+        if !summary.is_empty() || scoped_open_mistakes > 0 {
+            let total = summary.len();
+            let mastered = summary.iter().filter(|m| m.tier == "mastered").count();
+            let learning_cnt = summary.iter().filter(|m| m.tier == "learning").count();
+            let weak_cnt = summary.iter().filter(|m| m.tier == "weak").count();
+            let kp_open_mistakes: i64 = summary.iter().map(|m| m.open_mistake_count).sum();
+            let open_mistakes = scoped_open_mistakes.max(kp_open_mistakes);
+            let due_cards: i64 = summary.iter().map(|m| m.due_card_count).sum();
+
+            lines.push(format!(
+                "- Mastery overview: {total} KPs ({mastered} mastered, {learning_cnt} learning, {weak_cnt} weak) | Open mistakes: {open_mistakes} | Due review cards: {due_cards}"
+            ));
+
+            let weak_items: Vec<String> = summary
+                .iter()
+                .filter(|m| m.tier == "weak")
+                .take(8)
+                .map(|m| {
+                    if m.open_mistake_count > 0 {
+                        format!(
+                            "{} ({}%, {}, {} open mistakes)",
+                            m.title, m.mastery_pct, m.tier, m.open_mistake_count
+                        )
+                    } else {
+                        format!("{} ({}%, {})", m.title, m.mastery_pct, m.tier)
+                    }
+                })
+                .collect();
+            if !weak_items.is_empty() {
+                lines.push(format!("- Weak KPs needing focus: {}", weak_items.join("; ")));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    let body = format!("### Learner Mastery Context\n{}", lines.join("\n"));
+    Ok(Some(truncate_to_tokens(&body, 500)))
+}
+
+fn format_tldr_summary(raw_json: &str, max_tokens: usize) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(card) = serde_json::from_str::<PaperTldrCard>(trimmed) {
+        if !card.research_question.trim().is_empty() {
+            parts.push(format!(
+                "- Research question: {}",
+                card.research_question.trim()
+            ));
+        }
+        if !card.core_hypothesis.trim().is_empty() {
+            parts.push(format!("- Core hypothesis: {}", card.core_hypothesis.trim()));
+        }
+        if !card.methodology.trim().is_empty() {
+            parts.push(format!("- Methodology: {}", card.methodology.trim()));
+        }
+        if !card.datasets_and_baselines.is_empty() {
+            parts.push(format!(
+                "- Datasets & baselines: {}",
+                card.datasets_and_baselines.join("; ")
+            ));
+        }
+        if !card.key_findings.is_empty() {
+            parts.push(format!("- Key findings: {}", card.key_findings.join("; ")));
+        }
+        if !card.novelty.is_empty() {
+            parts.push(format!("- Novelty: {}", card.novelty.join("; ")));
+        }
+        if !card.limitations.is_empty() {
+            parts.push(format!("- Limitations: {}", card.limitations.join("; ")));
+        }
+        if !card.code_and_data_links.is_empty() {
+            parts.push(format!(
+                "- Code & data: {}",
+                card.code_and_data_links.join("; ")
+            ));
+        }
+    }
+
+    if parts.is_empty() {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            for (k, v) in map {
+                if k == "generatedAt" || k == "generated_at" {
+                    continue;
+                }
+                match v {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => {
+                        parts.push(format!("- {k}: {}", s.trim()));
+                    }
+                    serde_json::Value::Array(arr) => {
+                        let vals: Vec<String> = arr
+                            .into_iter()
+                            .filter_map(|item| item.as_str().map(str::trim).map(ToOwned::to_owned))
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !vals.is_empty() {
+                            parts.push(format!("- {k}: {}", vals.join("; ")));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            parts.push(trimmed.to_string());
+        }
+    }
+
+    if parts.is_empty() {
+        return None;
+    }
+    Some(truncate_to_tokens(&parts.join("\n"), max_tokens))
+}
+
+fn format_repro_checklist_summary(raw_json: &str, max_tokens: usize) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let items: Option<Vec<ReproChecklistItem>> = serde_json::from_str(trimmed).ok().or_else(|| {
+        serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|v| v.get("items").cloned())
+            .and_then(|arr| serde_json::from_value(arr).ok())
+    });
+
+    let summary = if let Some(list) = items
+        && !list.is_empty()
+    {
+        let total = list.len();
+        let checked = list.iter().filter(|i| i.checked).count();
+        let mut lines = vec![format!("- Progress: {checked}/{total} items verified/checked")];
+        for item in list {
+            let mark = if item.checked { "x" } else { " " };
+            let cat = if item.category.trim().is_empty() {
+                "General"
+            } else {
+                item.category.trim()
+            };
+            let st = if item.status.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", item.status.trim())
+            };
+            let cite = item
+                .evidence_citation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default();
+            lines.push(format!("- [{mark}] [{cat}] {}{st}{cite}", item.item.trim()));
+        }
+        lines.join("\n")
+    } else {
+        trimmed.to_string()
+    };
+
+    if summary.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_to_tokens(&summary, max_tokens))
+    }
+}
+
+struct NoteEntry {
+    paper_title: Option<String>,
+    page_number: i32,
+    note_kind: String,
+    quote_text: Option<String>,
+    content_md: String,
+}
+
+fn format_paper_notes_budgeted(entries: &[NoteEntry], max_tokens: usize) -> Option<String> {
+    if entries.is_empty() || max_tokens == 0 {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut used_tokens = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, note) in entries.iter().enumerate() {
+        let prefix = match note.paper_title.as_deref() {
+            Some(title) => format!("[{title} | p.{} | {}]", note.page_number, note.note_kind),
+            None => format!("[p.{} | {}]", note.page_number, note.note_kind),
+        };
+        let quote_suffix = note
+            .quote_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|q| {
+                let compact = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short = truncate_to_tokens(&compact, 35);
+                format!(" (quote: \"{short}\")")
+            })
+            .unwrap_or_default();
+        let line = format!("- {prefix} {}{quote_suffix}", note.content_md.trim());
+        let tok = estimate_tokens(&line);
+
+        if !lines.is_empty() && used_tokens + tok > max_tokens {
+            omitted = entries.len() - idx;
+            break;
+        }
+        if lines.is_empty() && tok > max_tokens {
+            lines.push(truncate_to_tokens(&line, max_tokens));
+            omitted = entries.len().saturating_sub(1);
+            break;
+        }
+        used_tokens += tok;
+        lines.push(line);
+    }
+
+    if omitted > 0 {
+        lines.push(format!("- ... ({omitted} more notes omitted for token budget)"));
+    }
+    Some(lines.join("\n"))
+}
+
+fn build_system_prompt(
+    out_lang: &str,
+    has_chunks: bool,
+    has_mistake_context: bool,
+    addon_guidance: Option<&str>,
+) -> String {
     let citation_rule = if has_chunks {
         if out_lang == "zh-CN" {
             "引用规则：每条来自资料上下文的结论、公式或定义后，请原样附上引用标记 `[[cite:<chunkId>|p.<page>]]`（从上下文标签 `[chunk:<chunkId>|p.<page>]` 中逐字复制 chunkId 和页码）。绝对不要把 `[[cite:...]]` 放进 `$...$` 或 `$$...$$` 数学公式内部，也不要编造不存在的 chunkId；若参考资料未覆盖问题，请明确说明。"
@@ -345,6 +770,23 @@ fn build_system_prompt(out_lang: &str, has_chunks: bool, addon_guidance: Option<
              {citation_rule}"
         )
     };
+
+    if has_mistake_context {
+        if out_lang == "zh-CN" {
+            prompt.push_str(
+                "\n\n错题辅导防剧透规则（严格遵守）：\n\
+                 - 先采用苏格拉底式启发引导，帮助学习者自行定位错误原因与关键思路，**不要**在学习者未明确要求时直接泄露最终参考答案或完整解答。\n\
+                 - 若上下文包含标有“PRIVATE REFERENCE — DO NOT REVEAL UNLESS LEARNER EXPLICITLY ASKS TO SEE THE ANSWER”的参考答案或解析，仅限内部核验学习者推理与设计阶梯提示，除非学习者明确要求揭晓答案/查看完整解析，否则严禁直接输出。",
+            );
+        } else {
+            prompt.push_str(
+                "\n\nAnti-Spoiler Socratic Rule (strictly enforced for mistake tutoring):\n\
+                 - Guide the learner Socratic-style first with targeted diagnostic questions and step-by-step hints so they can spot the mistake and derive the fix themselves.\n\
+                 - Withhold the final answer, answer key, and full worked solution unless the learner explicitly asks to reveal/see the answer.\n\
+                 - Treat any block labeled \"PRIVATE REFERENCE — DO NOT REVEAL UNLESS LEARNER EXPLICITLY ASKS TO SEE THE ANSWER\" strictly as private grading reference; never quote or leak it prematurely.",
+            );
+        }
+    }
 
     if let Some(guidance) = addon_guidance.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str(&format!(
@@ -391,13 +833,34 @@ pub async fn build_tutor_context_with_addons(
     let user_query = params.user_query;
     let out_lang = params.out_lang;
     let exclude_msg_ids = params.exclude_msg_ids;
-    let eff_material_id =
-        normalize_opt(params.focus_material_id).or_else(|| session.material_id.clone());
-    let eff_kp_id = normalize_opt(params.focus_kp_id).or_else(|| session.kp_id.clone());
-    let eff_mistake_id =
-        normalize_opt(params.focus_mistake_id).or_else(|| session.mistake_id.clone());
-    let eff_artifact_id =
-        normalize_opt(params.focus_artifact_id).or_else(|| session.artifact_id.clone());
+    let eff_material_id = normalize_opt(params.focus_material_id)
+        .or_else(|| session.material_id.clone())
+        .or_else(|| {
+            (session.scope_type == "material")
+                .then(|| session.scope_id.clone())
+                .flatten()
+        });
+    let eff_kp_id = normalize_opt(params.focus_kp_id)
+        .or_else(|| session.kp_id.clone())
+        .or_else(|| {
+            matches!(session.scope_type.as_str(), "kp" | "knowledge_point")
+                .then(|| session.scope_id.clone())
+                .flatten()
+        });
+    let eff_mistake_id = normalize_opt(params.focus_mistake_id)
+        .or_else(|| session.mistake_id.clone())
+        .or_else(|| {
+            (session.scope_type == "mistake")
+                .then(|| session.scope_id.clone())
+                .flatten()
+        });
+    let eff_artifact_id = normalize_opt(params.focus_artifact_id)
+        .or_else(|| session.artifact_id.clone())
+        .or_else(|| {
+            (session.scope_type == "artifact")
+                .then(|| session.scope_id.clone())
+                .flatten()
+        });
     let clean_snippet = normalize_opt(params.context_snippet);
     let clamped_k = params.top_k.clamp(1, 20);
     let cw = params.context_window.unwrap_or(32_768) as usize;
@@ -413,6 +876,8 @@ pub async fn build_tutor_context_with_addons(
     };
     let chunk_budget = (((effective_cw as f64) * 0.45) as usize).clamp(1_500, 16_000);
     let history_budget = (((effective_cw as f64) * 0.35) as usize).clamp(1_000, 16_000);
+    let research_notes_budget = (((effective_cw as f64) * 0.08) as usize).clamp(200, 1_000);
+    let project_papers_budget = (((effective_cw as f64) * 0.10) as usize).clamp(300, 1_400);
 
     // Phase 1: DB read for entity context, RAG scope resolution & prior messages
     let (
@@ -423,11 +888,15 @@ pub async fn build_tutor_context_with_addons(
         entity_sections,
         priority_chunk_ids,
         prior_messages,
+        has_mistake_context,
     ) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let now = now_millis();
         let mut entity_sections: Vec<String> = Vec::new();
         let mut priority_chunk_ids: Vec<String> = Vec::new();
         let mut resolved_kp_id = eff_kp_id.clone();
+        let mut resolved_kp_course_id: Option<String> = None;
+        let mut has_mistake_context = session.scope_type == "mistake";
 
         let mut rag_course_id: Option<String> = None;
         let mut rag_material_id: Option<String> = eff_material_id.clone();
@@ -437,7 +906,7 @@ pub async fn build_tutor_context_with_addons(
         if rag_material_id.is_none() {
             match session.scope_type.as_str() {
                 "course" => rag_course_id = session.scope_id.clone(),
-                "plan" => rag_plan_id = session.scope_id.clone(),
+                "plan" | "study_plan" => rag_plan_id = session.scope_id.clone(),
                 _ => {}
             }
         }
@@ -469,15 +938,64 @@ pub async fn build_tutor_context_with_addons(
                 lines.push(format!("- Abstract: {}", ab.trim()));
             }
             entity_sections.push(lines.join("\n"));
+
+            if let Some(ref tldr_raw) = paper.tldr_json
+                && let Some(tldr_summary) = format_tldr_summary(tldr_raw, 450)
+            {
+                entity_sections.push(format!("### [Paper TL;DR Summary]\n{tldr_summary}"));
+            }
+
+            if let Some(ref repro_raw) = paper.repro_checklist_json
+                && let Some(repro_summary) = format_repro_checklist_summary(repro_raw, 350)
+            {
+                entity_sections.push(format!(
+                    "### [Reproducibility Checklist]\n{repro_summary}"
+                ));
+            }
+
+            if let Ok(notes) = crate::research::research_note_list(&conn, pid, None) {
+                let entries: Vec<NoteEntry> = notes
+                    .into_iter()
+                    .map(|n| NoteEntry {
+                        paper_title: None,
+                        page_number: n.page_number,
+                        note_kind: n.note_kind.as_str().to_string(),
+                        quote_text: n.quote_text,
+                        content_md: n.content_md,
+                    })
+                    .collect();
+                if let Some(notes_block) =
+                    format_paper_notes_budgeted(&entries, research_notes_budget)
+                {
+                    entity_sections.push(format!("### [Saved Paper Notes]\n{notes_block}"));
+                }
+            }
         } else if session.scope_type == "research_project"
             && let Some(ref proj_id) = session.scope_id
         {
+            if let Ok(proj) = crate::research::research_project_get(&conn, proj_id) {
+                let mut proj_lines = vec![format!("### [Research Project]\n- Title: {}", proj.title)];
+                if let Some(ref field) = proj.field {
+                    proj_lines.push(format!("- Field: {field}"));
+                }
+                if let Some(ref desc) = proj.description {
+                    proj_lines.push(format!("- Description: {}", desc.trim()));
+                }
+                entity_sections.push(proj_lines.join("\n"));
+            }
+
             let mut stmt = conn.prepare(
-                "SELECT p.id, p.title, p.year, p.material_id
+                "SELECT p.id, p.title, p.year, p.material_id, p.tldr_json, p.repro_checklist_json, rpp.role
                  FROM research_project_paper rpp
                  JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
                  WHERE rpp.project_id = ?1
-                 ORDER BY rpp.added_at ASC",
+                 ORDER BY CASE rpp.role
+                            WHEN 'core' THEN 0
+                            WHEN 'baseline' THEN 1
+                            WHEN 'survey' THEN 2
+                            ELSE 3
+                          END ASC,
+                          rpp.added_at ASC",
             )?;
             let rows = stmt.query_map([proj_id], |r| {
                 Ok((
@@ -485,33 +1003,54 @@ pub async fn build_tutor_context_with_addons(
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<i32>>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?;
             let mut proj_mat_ids = Vec::new();
             let mut summary_lines = vec!["### [Research Project Papers]".to_string()];
+            let mut used_paper_tokens = 0usize;
             for r in rows.flatten() {
-                let (_pid, ptitle, pyear, mat_opt) = r;
-                if let Some(mid) = mat_opt {
-                    let ready: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(
-                                SELECT 1 FROM material m
-                                JOIN course c ON c.id = m.course_id
-                                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
-                             )",
-                            [&mid],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(false);
-                    if ready {
-                        proj_mat_ids.push(mid);
-                    }
+                let (_pid, ptitle, pyear, mat_opt, tldr_opt, repro_opt, role) = r;
+                if let Some(mid) = mat_opt
+                    && is_material_ready(&conn, &mid)
+                {
+                    proj_mat_ids.push(mid);
                 }
-                if let Some(y) = pyear {
-                    summary_lines.push(format!("- {ptitle} ({y})"));
+                let mut entry = if let Some(y) = pyear {
+                    format!("- {ptitle} ({y}, role: {role})")
                 } else {
-                    summary_lines.push(format!("- {ptitle}"));
+                    format!("- {ptitle} (role: {role})")
+                };
+                if let Some(ref tldr_raw) = tldr_opt
+                    && let Some(tldr_sum) = format_tldr_summary(tldr_raw, 120)
+                {
+                    let compact = tldr_sum.lines().collect::<Vec<_>>().join(" | ");
+                    entry.push_str(&format!("\n  - TL;DR: {compact}"));
                 }
+                if let Some(ref repro_raw) = repro_opt
+                    && let Some(repro_sum) = format_repro_checklist_summary(repro_raw, 90)
+                {
+                    let compact = repro_sum.lines().collect::<Vec<_>>().join(" | ");
+                    entry.push_str(&format!("\n  - Repro Checklist: {compact}"));
+                }
+                let entry_tok = estimate_tokens(&entry);
+                if summary_lines.len() > 1 && used_paper_tokens + entry_tok > project_papers_budget
+                {
+                    let compact_line = if let Some(y) = pyear {
+                        format!("- {ptitle} ({y}, role: {role})")
+                    } else {
+                        format!("- {ptitle} (role: {role})")
+                    };
+                    if used_paper_tokens + estimate_tokens(&compact_line) <= project_papers_budget {
+                        used_paper_tokens += estimate_tokens(&compact_line);
+                        summary_lines.push(compact_line);
+                    }
+                    continue;
+                }
+                used_paper_tokens += entry_tok;
+                summary_lines.push(entry);
             }
             if rag_material_id.is_none() {
                 rag_material_ids = Some(proj_mat_ids);
@@ -519,21 +1058,60 @@ pub async fn build_tutor_context_with_addons(
             if summary_lines.len() > 1 {
                 entity_sections.push(summary_lines.join("\n"));
             }
+
+            let mut note_stmt = conn.prepare(
+                "SELECT p.title, pn.page_number, pn.note_kind, pn.quote_text, pn.content_md
+                 FROM paper_note pn
+                 JOIN research_project_paper rpp ON rpp.paper_id = pn.paper_id
+                 JOIN paper p ON p.id = pn.paper_id AND p.deleted_at IS NULL
+                 WHERE rpp.project_id = ?1
+                   AND pn.deleted_at IS NULL
+                 ORDER BY CASE rpp.role
+                            WHEN 'core' THEN 0
+                            WHEN 'baseline' THEN 1
+                            WHEN 'survey' THEN 2
+                            ELSE 3
+                          END ASC,
+                          p.title ASC,
+                          pn.page_number ASC,
+                          pn.created_at ASC",
+            )?;
+            let note_entries: Vec<NoteEntry> = note_stmt
+                .query_map([proj_id], |r| {
+                    Ok(NoteEntry {
+                        paper_title: Some(r.get(0)?),
+                        page_number: r.get(1)?,
+                        note_kind: r.get(2)?,
+                        quote_text: r.get(3)?,
+                        content_md: r.get(4)?,
+                    })
+                })?
+                .flatten()
+                .collect();
+            if let Some(notes_block) =
+                format_paper_notes_budgeted(&note_entries, research_notes_budget)
+            {
+                entity_sections.push(format!("### [Saved Research Notes]\n{notes_block}"));
+            }
         }
 
         if let Some(ref msid) = eff_mistake_id
             && let Ok(mv) = learning::mistake_get(&conn, msid)
         {
+            has_mistake_context = true;
             if resolved_kp_id.is_none() {
                 resolved_kp_id = mv.kp_id.clone();
             }
             if rag_material_id.is_none() && rag_course_id.is_none() && rag_plan_id.is_none() {
                 rag_course_id = Some(mv.course_id.clone());
             }
-            let mut lines = vec![
-                format!("### Mistake Context\n- Stem: {}", mv.stem),
-                format!("- Error type: {}", mv.error_type),
-            ];
+            let mut lines = vec![format!("### Mistake Context\n- Stem: {}", mv.stem)];
+            if let Some(ref att_id) = mv.attempt_id
+                && let Some(wrong_ans) = load_attempt_wrong_answer(&conn, att_id)
+            {
+                lines.push(format!("- Learner's wrong answer: {wrong_ans}"));
+            }
+            lines.push(format!("- Error type: {}", mv.error_type));
             if let Some(ref kp_t) = mv.kp_title {
                 lines.push(format!("- Knowledge point: {kp_t}"));
             }
@@ -543,21 +1121,33 @@ pub async fn build_tutor_context_with_addons(
             if let Some(ref diag) = mv.diagnosis {
                 lines.push(format!("- Diagnosis: {diag}"));
             }
-            if let Some(ref ans) = mv.answer_key {
-                lines.push(format!("- Answer key: {ans}"));
-            }
-            if let Some(ref expl) = mv.explanation {
-                lines.push(format!("- Explanation: {expl}"));
-            }
             if let Some(ref notes) = mv.notes {
                 lines.push(format!("- Learner notes: {notes}"));
             }
             entity_sections.push(lines.join("\n"));
+
+            let ref_ans = mv.answer_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let ref_expl = mv.explanation.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if ref_ans.is_some() || ref_expl.is_some() {
+                let mut priv_lines = vec![
+                    "### [PRIVATE REFERENCE — DO NOT REVEAL UNLESS LEARNER EXPLICITLY ASKS TO SEE THE ANSWER]".to_string(),
+                    "Use strictly to check the learner's reasoning and craft Socratic hints. Do NOT disclose or paraphrase the final answer until the learner explicitly requests to see it.".to_string(),
+                ];
+                if let Some(ans) = ref_ans {
+                    priv_lines.push(format!("- Reference answer: {ans}"));
+                }
+                if let Some(expl) = ref_expl {
+                    priv_lines.push(format!("- Reference explanation: {expl}"));
+                }
+                priv_lines.push("### [END PRIVATE REFERENCE]".to_string());
+                entity_sections.push(priv_lines.join("\n"));
+            }
         }
 
         if let Some(ref kid) = resolved_kp_id
             && let Some(kp) = load_kp_context(&conn, kid)?
         {
+            resolved_kp_course_id = Some(kp.course_id.clone());
             if rag_material_id.is_none() && rag_plan_id.is_none() {
                 if let Some(ref km) = kp.material_id {
                     rag_material_id = Some(km.clone());
@@ -574,6 +1164,18 @@ pub async fn build_tutor_context_with_addons(
                 lines.push(format!("- Prerequisites: {}", kp.prereq_titles.join(", ")));
             }
             entity_sections.push(lines.join("\n"));
+        }
+
+        if let Some(mastery_block) = build_learner_mastery_section(
+            &conn,
+            &session.scope_type,
+            session.scope_id.as_deref(),
+            rag_material_id.as_deref(),
+            resolved_kp_id.as_deref(),
+            resolved_kp_course_id.as_deref(),
+            now,
+        )? {
+            entity_sections.push(mastery_block);
         }
 
         if let Some(ref aid) = eff_artifact_id
@@ -607,6 +1209,7 @@ pub async fn build_tutor_context_with_addons(
             entity_sections,
             priority_chunk_ids,
             prior_messages,
+            has_mistake_context,
         )
     };
 
@@ -701,7 +1304,12 @@ pub async fn build_tutor_context_with_addons(
     let mut messages = Vec::new();
     messages.push(ChatMessage {
         role: ChatRole::System,
-        content: build_system_prompt(out_lang, !kept_chunks.is_empty(), addon_guidance),
+        content: build_system_prompt(
+            out_lang,
+            !kept_chunks.is_empty(),
+            has_mistake_context,
+            addon_guidance,
+        ),
     });
 
     let mut history_kept: Vec<ChatMessage> = Vec::new();
@@ -926,12 +1534,22 @@ mod addon_tests {
 
     #[test]
     fn build_system_prompt_injects_addon_guidance_and_preserves_rules() {
-        let base_en = build_system_prompt("en-US", true, None);
+        let base_en = build_system_prompt("en-US", true, false, None);
         assert!(!base_en.contains("Optional Add-on Skill Guidelines"));
+        assert!(!base_en.contains("Anti-Spoiler Socratic Rule"));
+
+        let mistake_en = build_system_prompt("en-US", true, true, None);
+        assert!(mistake_en.contains("Anti-Spoiler Socratic Rule"));
+        assert!(mistake_en.contains("PRIVATE REFERENCE"));
+
+        let mistake_zh = build_system_prompt("zh-CN", false, true, None);
+        assert!(mistake_zh.contains("错题辅导防剧透规则"));
+        assert!(mistake_zh.contains("苏格拉底"));
 
         let with_addon_en = build_system_prompt(
             "en-US",
             true,
+            false,
             Some("#### Add-on Skill: community.brainstorming\nAsk one question at a time."),
         );
         assert!(with_addon_en.contains("### Optional Add-on Skill Guidelines"));
@@ -942,10 +1560,509 @@ mod addon_tests {
         let with_addon_zh = build_system_prompt(
             "zh-CN",
             false,
+            false,
             Some("#### Add-on Skill: community.i-have-adhd\n先给结论，每组不超过 5 项。"),
         );
         assert!(with_addon_zh.contains("KnowStar 专属 AI 学习助教"));
         assert!(with_addon_zh.contains("先给结论，每组不超过 5 项。"));
         assert!(with_addon_zh.contains("`zh-CN`"));
+    }
+
+    fn build_test_state(conn: rusqlite::Connection, data_dir: std::path::PathBuf) -> std::sync::Arc<crate::state::AppState> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        let http = reqwest::Client::new();
+        Arc::new(crate::state::AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(crate::secrets::MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(crate::llm::gateway::LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(crate::sidecar::SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    #[tokio::test]
+    async fn mistake_scope_applies_anti_spoiler_guard_and_includes_wrong_answer() {
+        use super::{BuildTutorContextParams, build_tutor_context};
+        use crate::materials::course_create;
+        use crate::tutor::repo::tutor_session_create;
+        use crate::tutor::types::CreateTutorSessionInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Calculus", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, explanation, created_at, updated_at)
+             VALUES ('q_spoiler', ?1, 'short_answer', 'intermediate', 'Compute d/dx sin(x^2)', '[]', '2x cos(x^2)', 'Apply the chain rule to outer sin and inner x^2.', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('att_wrong_1', 'q_spoiler', '{\"text\":\"cos(x^2)\"}', 0, 0.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, attempt_id, status, error_type, error_reason, diagnosis, stem, notes, created_at, updated_at)
+             VALUES ('ms_spoiler', ?1, 'q_spoiler', 'att_wrong_1', 'open', 'method_unknown', 'Forgot inner derivative', 'Practice chain rule', 'Compute d/dx sin(x^2)', 'Check inner term', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let session = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("mistake".to_string()),
+                scope_id: Some("ms_spoiler".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = build_test_state(conn, tmp.path().to_path_buf());
+        let assembled = build_tutor_context(
+            &state,
+            BuildTutorContextParams {
+                session: &session,
+                user_query: "Help me understand why my answer is wrong",
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 4,
+                context_window: Some(32_000),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+        )
+        .await
+        .unwrap();
+
+        let sys = &assembled.messages[0].content;
+        let user = &assembled.messages.last().unwrap().content;
+        assert!(sys.contains("Anti-Spoiler Socratic Rule"), "sys={sys}");
+        assert!(sys.contains("Withhold the final answer"), "sys={sys}");
+        assert!(user.contains("Learner's wrong answer: cos(x^2)"), "user={user}");
+        assert!(user.contains("Forgot inner derivative"), "user={user}");
+        assert!(
+            !user.contains("- Answer key:"),
+            "raw answer key must not be dumped directly in visible mistake context: {user}"
+        );
+        assert!(
+            !user.contains("- Explanation:"),
+            "raw explanation must not be dumped directly in visible mistake context: {user}"
+        );
+        assert!(
+            user.contains("PRIVATE REFERENCE — DO NOT REVEAL UNLESS LEARNER EXPLICITLY ASKS TO SEE THE ANSWER"),
+            "reference answer must be gated under strict anti-spoiler private reference block: {user}"
+        );
+    }
+
+    #[tokio::test]
+    async fn learning_scopes_inject_mastery_summary_and_study_plan_metadata() {
+        use super::{BuildTutorContextParams, build_tutor_context};
+        use crate::materials::{StudyPlanInput, course_create, plan_upsert};
+        use crate::tutor::repo::tutor_session_create;
+        use crate::tutor::types::CreateTutorSessionInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Linear Algebra", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_la_ctx', ?1, 'pdf', 'LA.pdf', '/tmp/la.pdf', 'sha-la-ctx', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_weak_svd', ?1, 'mat_la_ctx', 'SVD Decomposition', 'Singular values', 4, 5, ?2, ?2),
+                    ('kp_strong_det', ?1, 'mat_la_ctx', 'Determinants', 'Square matrix scalar', 2, 4, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_det', ?1, 'mat_la_ctx', 'short_answer', 'challenge', 'det(I)=?', '[]', '1', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id) VALUES ('q_det', 'kp_strong_det')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_det', 'q_det', '\"1\"', 1, 1.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('ms_svd', ?1, 'kp_weak_svd', 'open', 'concept_unclear', 'Compute SVD', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Midterm Prep".to_string(),
+                goal: Some("Score 95+ on Linear Algebra midterm".to_string()),
+                deadline: Some(now + 5 * 86_400_000),
+                course_id: Some(course.id.clone()),
+                material_ids: vec!["mat_la_ctx".to_string()],
+            },
+        )
+        .unwrap();
+
+        let s_plan = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("plan".to_string()),
+                scope_id: Some(plan.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_course = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("course".to_string()),
+                scope_id: Some(course.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_mat = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("material".to_string()),
+                scope_id: Some("mat_la_ctx".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_kp = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("kp".to_string()),
+                scope_id: Some("kp_weak_svd".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = build_test_state(conn, tmp.path().to_path_buf());
+
+        // Plan scope includes goal, deadline, mastery overview, weak KPs, open mistake count
+        let plan_prompt = build_tutor_context(
+            &state,
+            BuildTutorContextParams {
+                session: &s_plan,
+                user_query: "What should I focus on next?",
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 4,
+                context_window: Some(32_000),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let plan_user = &plan_prompt.messages.last().unwrap().content;
+        assert!(plan_user.contains("### Learner Mastery Context"), "plan_user={plan_user}");
+        assert!(plan_user.contains("Score 95+ on Linear Algebra midterm"), "plan_user={plan_user}");
+        assert!(plan_user.contains("Plan deadline:"), "plan_user={plan_user}");
+        assert!(plan_user.contains("SVD Decomposition"), "plan_user={plan_user}");
+        assert!(plan_user.contains("Open mistakes: 1"), "plan_user={plan_user}");
+
+        // Course, Material, and KP scopes all receive Learner Mastery Context
+        for (label, sess) in [("course", &s_course), ("material", &s_mat), ("kp", &s_kp)] {
+            let prompt = build_tutor_context(
+                &state,
+                BuildTutorContextParams {
+                    session: sess,
+                    user_query: "Explain SVD",
+                    context_snippet: None,
+                    focus_material_id: None,
+                    focus_kp_id: None,
+                    focus_mistake_id: None,
+                    focus_artifact_id: None,
+                    top_k: 4,
+                    context_window: Some(32_000),
+                    out_lang: "en-US",
+                    exclude_msg_ids: &[],
+                },
+            )
+            .await
+            .unwrap();
+            let user_msg = &prompt.messages.last().unwrap().content;
+            assert!(
+                user_msg.contains("### Learner Mastery Context"),
+                "{label} missing Learner Mastery Context: {user_msg}"
+            );
+            assert!(
+                user_msg.contains("SVD Decomposition"),
+                "{label} missing weak KP SVD Decomposition: {user_msg}"
+            );
+            if label == "kp" {
+                assert!(
+                    user_msg.contains("Current KP mastery: SVD Decomposition"),
+                    "kp scope missing focused KP mastery: {user_msg}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn research_scopes_inject_paper_notes_tldr_and_repro_checklist() {
+        use super::{BuildTutorContextParams, build_tutor_context};
+        use crate::research::{
+            PaperNoteKind, PaperNoteUpsertInput, PaperTldrCard, PaperUpdateInput,
+            ReproChecklistItem, research_note_upsert, research_paper_update,
+        };
+        use crate::tutor::repo::tutor_session_create;
+        use crate::tutor::types::CreateTutorSessionInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        ensure_research_library_course(&conn).unwrap();
+
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                id: None,
+                title: "Transformer Scaling Project".to_string(),
+                field: Some("NLP".to_string()),
+                description: Some("Study attention efficiency".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let paper = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                project_id: Some(proj.id.clone()),
+                title: "FlashAttention-2".to_string(),
+                year: Some(2023),
+                venue: Some("ICLR".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let tldr = PaperTldrCard {
+            research_question: "How to improve GPU occupancy of IO-aware attention?".to_string(),
+            core_hypothesis: "Parallelizing over sequence length reduces non-matmul FLOPs."
+                .to_string(),
+            methodology: "Work partitioning across thread blocks and warps.".to_string(),
+            datasets_and_baselines: vec!["GPT-3 1.3B vs FlashAttention-1".to_string()],
+            key_findings: vec!["2x speedup over FlashAttention-1 on A100.".to_string()],
+            novelty: vec!["Split-Q warp partitioning".to_string()],
+            limitations: vec!["Hardware-specific SRAM sizing".to_string()],
+            code_and_data_links: vec!["https://github.com/Dao-AILab/flash-attention".to_string()],
+            generated_at: now_millis(),
+        };
+        let repro = vec![
+            ReproChecklistItem {
+                id: "r1".to_string(),
+                category: "Code".to_string(),
+                item: "Official CUDA kernel repository linked".to_string(),
+                status: "verified".to_string(),
+                checked: true,
+                evidence_citation: Some("p.2".to_string()),
+            },
+            ReproChecklistItem {
+                id: "r2".to_string(),
+                category: "Hardware".to_string(),
+                item: "A100 80GB benchmark specs reported".to_string(),
+                status: "missing".to_string(),
+                checked: false,
+                evidence_citation: None,
+            },
+        ];
+
+        research_paper_update(
+            &conn,
+            PaperUpdateInput {
+                id: paper.id.clone(),
+                tldr_json: Some(serde_json::to_string(&tldr).unwrap()),
+                repro_checklist_json: Some(serde_json::to_string(&repro).unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        research_note_upsert(
+            &conn,
+            PaperNoteUpsertInput {
+                id: None,
+                paper_id: paper.id.clone(),
+                page_number: Some(4),
+                quote_text: Some("Reduce shared memory reads/writes".to_string()),
+                content_md: "KEY_INSIGHT_WARP_SPLIT avoids inter-warp communication.".to_string(),
+                note_kind: Some(PaperNoteKind::Method),
+            },
+        )
+        .unwrap();
+
+        let s_paper = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(paper.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_proj = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("research_project".to_string()),
+                scope_id: Some(proj.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = build_test_state(conn, tmp.path().to_path_buf());
+
+        // 1. Paper scope injects TL;DR, Repro Checklist, and Saved Paper Notes
+        let paper_prompt = build_tutor_context(
+            &state,
+            BuildTutorContextParams {
+                session: &s_paper,
+                user_query: "Summarize the key speedup and open reproducibility gaps",
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 4,
+                context_window: Some(32_000),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let paper_user = &paper_prompt.messages.last().unwrap().content;
+        assert!(paper_user.contains("### [Paper TL;DR Summary]"), "paper_user={paper_user}");
+        assert!(
+            paper_user.contains("2x speedup over FlashAttention-1"),
+            "paper_user={paper_user}"
+        );
+        assert!(
+            paper_user.contains("### [Reproducibility Checklist]"),
+            "paper_user={paper_user}"
+        );
+        assert!(
+            paper_user.contains("1/2 items verified/checked"),
+            "paper_user={paper_user}"
+        );
+        assert!(
+            paper_user.contains("Official CUDA kernel repository linked"),
+            "paper_user={paper_user}"
+        );
+        assert!(paper_user.contains("### [Saved Paper Notes]"), "paper_user={paper_user}");
+        assert!(
+            paper_user.contains("KEY_INSIGHT_WARP_SPLIT"),
+            "paper_user={paper_user}"
+        );
+
+        // 2. Research project scope injects project papers with TL;DR, Repro Checklist, and Saved Research Notes
+        let proj_prompt = build_tutor_context(
+            &state,
+            BuildTutorContextParams {
+                session: &s_proj,
+                user_query: "Compare methodology insights across the project",
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 4,
+                context_window: Some(32_000),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let proj_user = &proj_prompt.messages.last().unwrap().content;
+        assert!(proj_user.contains("Transformer Scaling Project"), "proj_user={proj_user}");
+        assert!(proj_user.contains("TL;DR:"), "proj_user={proj_user}");
+        assert!(proj_user.contains("Repro Checklist:"), "proj_user={proj_user}");
+        assert!(proj_user.contains("### [Saved Research Notes]"), "proj_user={proj_user}");
+        assert!(proj_user.contains("KEY_INSIGHT_WARP_SPLIT"), "proj_user={proj_user}");
+
+        // 3. Token-budget bounding on paper_note entries: many verbose notes are truncated cleanly.
+        {
+            let conn = state.db.lock().unwrap();
+            for i in 0..25 {
+                research_note_upsert(
+                    &conn,
+                    PaperNoteUpsertInput {
+                        id: None,
+                        paper_id: paper.id.clone(),
+                        page_number: Some(i + 5),
+                        quote_text: None,
+                        content_md: format!(
+                            "VERBOSE_NOTE_{i:02}: {}",
+                            "detailed analysis of memory hierarchy and warp scheduling ".repeat(6)
+                        ),
+                        note_kind: Some(PaperNoteKind::Insight),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let tight_prompt = build_tutor_context(
+            &state,
+            BuildTutorContextParams {
+                session: &s_paper,
+                user_query: "Check notes",
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 2,
+                context_window: Some(4_096),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let tight_user = &tight_prompt.messages.last().unwrap().content;
+        assert!(tight_user.contains("### [Saved Paper Notes]"), "tight_user={tight_user}");
+        assert!(
+            tight_user.contains("more notes omitted for token budget"),
+            "expected verbose notes to be bounded by token budget: {tight_user}"
+        );
+        assert!(
+            !tight_user.contains("VERBOSE_NOTE_24"),
+            "tail note should be omitted under tight budget"
+        );
     }
 }

@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -40,7 +40,21 @@ fn add_days_ymd(base_ms: i64, offset_days: i64) -> String {
     target.format("%Y-%m-%d").to_string()
 }
 
-fn compute_kp_depths(conn: &Connection, kp_ids: &[String]) -> AppResult<HashMap<String, usize>> {
+#[derive(Debug, Clone, Copy)]
+struct FsrsDueInfo {
+    earliest_due_at: i64,
+    due_today_count: i64,
+}
+
+struct KpPrereqGraph {
+    prereqs: HashMap<String, Vec<String>>,
+    depths: HashMap<String, usize>,
+}
+
+fn compute_kp_prereqs_and_depths(
+    conn: &Connection,
+    kp_ids: &[String],
+) -> AppResult<KpPrereqGraph> {
     let kp_set: HashSet<String> = kp_ids.iter().cloned().collect();
     let mut prereqs: HashMap<String, Vec<String>> = HashMap::new();
 
@@ -48,7 +62,7 @@ fn compute_kp_depths(conn: &Connection, kp_ids: &[String]) -> AppResult<HashMap<
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (kp, pre) = row?;
-        if kp_set.contains(&kp) && kp_set.contains(&pre) {
+        if kp != pre && kp_set.contains(&kp) && kp_set.contains(&pre) {
             prereqs.entry(kp).or_default().push(pre);
         }
     }
@@ -84,7 +98,65 @@ fn compute_kp_depths(conn: &Connection, kp_ids: &[String]) -> AppResult<HashMap<
     for id in kp_ids {
         dfs(id, &prereqs, &mut memo, &mut visiting);
     }
-    Ok(memo)
+    Ok(KpPrereqGraph {
+        prereqs,
+        depths: memo,
+    })
+}
+
+fn query_kp_fsrs_due_info(
+    conn: &Connection,
+    kp_ids: &[String],
+    end_of_today_ms: i64,
+) -> AppResult<HashMap<String, FsrsDueInfo>> {
+    if kp_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders_shifted = (0..kp_ids.len())
+        .map(|idx| format!("?{}", idx + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT COALESCE(rc.kp_id, fc.kp_id) AS effective_kp_id,
+                MIN(rc.due_at),
+                SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END)
+         FROM review_card rc
+         JOIN course c ON c.id = rc.course_id
+         LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
+         LEFT JOIN knowledge_point kp_raw ON kp_raw.id = COALESCE(rc.kp_id, fc.kp_id)
+         LEFT JOIN material km ON km.id = kp_raw.material_id
+         WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({placeholders_shifted})
+           AND rc.deleted_at IS NULL
+           AND c.deleted_at IS NULL
+           AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+           AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
+         GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
+    );
+    let mut bind = Vec::with_capacity(kp_ids.len() + 1);
+    bind.push(SqlValue::Integer(end_of_today_ms));
+    for id in kp_ids {
+        bind.push(SqlValue::Text(id.clone()));
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (kp_id, earliest_due_at, due_today_count) = row?;
+        out.insert(
+            kp_id,
+            FsrsDueInfo {
+                earliest_due_at,
+                due_today_count,
+            },
+        );
+    }
+    Ok(out)
 }
 
 struct DraftDailyItem {
@@ -92,7 +164,11 @@ struct DraftDailyItem {
     kp_id: Option<String>,
     stage: &'static str,
     title: String,
-    stage_weight: usize,
+    day_offset: usize,
+    is_fsrs_due: bool,
+    fsrs_earliest_due_at: Option<i64>,
+    kp_depth: usize,
+    kp_order: usize,
 }
 
 fn stage_order_weight(stage: &str) -> usize {
@@ -104,6 +180,152 @@ fn stage_order_weight(stage: &str) -> usize {
         "review" => 4,
         _ => 2,
     }
+}
+
+fn order_day_items_interleaved(items: Vec<DraftDailyItem>) -> Vec<DraftDailyItem> {
+    let mut fsrs_due: Vec<DraftDailyItem> = Vec::new();
+    let mut practice_mistakes: Vec<DraftDailyItem> = Vec::new();
+    let mut acquisition: Vec<DraftDailyItem> = Vec::new();
+    let mut spaced_review: Vec<DraftDailyItem> = Vec::new();
+
+    for item in items {
+        if item.is_fsrs_due {
+            fsrs_due.push(item);
+        } else {
+            match item.stage {
+                "practice" | "mistakes" => practice_mistakes.push(item),
+                "preview" | "learn" => acquisition.push(item),
+                _ => spaced_review.push(item),
+            }
+        }
+    }
+
+    fsrs_due.sort_by(|a, b| {
+        a.fsrs_earliest_due_at
+            .unwrap_or(i64::MAX)
+            .cmp(&b.fsrs_earliest_due_at.unwrap_or(i64::MAX))
+            .then_with(|| a.kp_depth.cmp(&b.kp_depth))
+            .then_with(|| a.kp_order.cmp(&b.kp_order))
+    });
+    practice_mistakes.sort_by(|a, b| {
+        a.kp_depth
+            .cmp(&b.kp_depth)
+            .then_with(|| a.kp_order.cmp(&b.kp_order))
+            .then_with(|| stage_order_weight(a.stage).cmp(&stage_order_weight(b.stage)))
+    });
+    acquisition.sort_by(|a, b| {
+        a.kp_depth
+            .cmp(&b.kp_depth)
+            .then_with(|| a.kp_order.cmp(&b.kp_order))
+            .then_with(|| stage_order_weight(a.stage).cmp(&stage_order_weight(b.stage)))
+    });
+    spaced_review.sort_by(|a, b| {
+        a.kp_depth
+            .cmp(&b.kp_depth)
+            .then_with(|| a.kp_order.cmp(&b.kp_order))
+    });
+
+    let mut pending_acq_by_kp: HashMap<String, usize> = HashMap::new();
+    for item in &acquisition {
+        if let Some(ref kid) = item.kp_id {
+            *pending_acq_by_kp.entry(kid.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut pending_prac_by_kp: HashMap<String, usize> = HashMap::new();
+    for item in &practice_mistakes {
+        if let Some(ref kid) = item.kp_id {
+            *pending_prac_by_kp.entry(kid.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut prac_q: VecDeque<DraftDailyItem> = practice_mistakes.into();
+    let mut acq_q: VecDeque<DraftDailyItem> = acquisition.into();
+    let mut rev_q: VecDeque<DraftDailyItem> = spaced_review.into();
+
+    let mut out = Vec::with_capacity(fsrs_due.len() + prac_q.len() + acq_q.len() + rev_q.len());
+    // 1. Prioritize overdue / due-today FSRS review cards at the front of the day's queue.
+    out.extend(fsrs_due);
+
+    // 2. Round-robin interleave practice/mistakes, new acquisition (preview/learn), and spaced reviews
+    //    while preserving intra-KP ordering (preview -> learn -> practice -> mistakes -> review).
+    while !prac_q.is_empty() || !acq_q.is_empty() || !rev_q.is_empty() {
+        let mut progressed = false;
+
+        if let Some(pos) = prac_q.iter().position(|it| {
+            let acq_done = it
+                .kp_id
+                .as_ref()
+                .map(|k| pending_acq_by_kp.get(k).copied().unwrap_or(0) == 0)
+                .unwrap_or(true);
+            if !acq_done {
+                return false;
+            }
+            if it.stage == "mistakes"
+                && let Some(ref kid) = it.kp_id
+            {
+                let has_pending_practice = prac_q
+                    .iter()
+                    .any(|o| o.stage == "practice" && o.kp_id.as_deref() == Some(kid.as_str()));
+                return !has_pending_practice;
+            }
+            true
+        }) {
+            let item = prac_q.remove(pos).unwrap();
+            if let Some(ref kid) = item.kp_id
+                && let Some(cnt) = pending_prac_by_kp.get_mut(kid)
+            {
+                *cnt = cnt.saturating_sub(1);
+            }
+            out.push(item);
+            progressed = true;
+        }
+
+        if let Some(item) = acq_q.pop_front() {
+            if let Some(ref kid) = item.kp_id
+                && let Some(cnt) = pending_acq_by_kp.get_mut(kid)
+            {
+                *cnt = cnt.saturating_sub(1);
+            }
+            out.push(item);
+            progressed = true;
+        }
+
+        if let Some(pos) = rev_q.iter().position(|it| {
+            it.kp_id
+                .as_ref()
+                .map(|k| {
+                    pending_acq_by_kp.get(k).copied().unwrap_or(0) == 0
+                        && pending_prac_by_kp.get(k).copied().unwrap_or(0) == 0
+                })
+                .unwrap_or(true)
+        }) {
+            let item = rev_q.remove(pos).unwrap();
+            out.push(item);
+            progressed = true;
+        }
+
+        if !progressed {
+            if let Some(item) = acq_q.pop_front() {
+                if let Some(ref kid) = item.kp_id
+                    && let Some(cnt) = pending_acq_by_kp.get_mut(kid)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                out.push(item);
+            } else if let Some(item) = prac_q.pop_front() {
+                if let Some(ref kid) = item.kp_id
+                    && let Some(cnt) = pending_prac_by_kp.get_mut(kid)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                out.push(item);
+            } else if let Some(item) = rev_q.pop_front() {
+                out.push(item);
+            }
+        }
+    }
+
+    out
 }
 
 fn resolve_schedule_is_zh(conn: &Connection, locale: Option<&str>) -> AppResult<bool> {
@@ -207,18 +429,25 @@ pub fn plan_generate_schedule_with_locale(
 
     let now = now_millis();
     let today_days = now.div_euclid(86_400_000);
+    let end_of_today_ms = (today_days + 1) * 86_400_000 - 1;
     let end_days = deadline_ms
         .map(|ms| ms.div_euclid(86_400_000))
         .unwrap_or(today_days + 6);
     // If deadline is already past/today, compress into 1 day (today); otherwise up to 90 days.
     let total_days = (end_days - today_days + 1).clamp(1, 90) as usize;
+    let last_day = total_days - 1;
 
     let kp_ids = collect_scoped_kp_ids(conn, plan_course_id.as_deref(), None, Some(trimmed))?;
     let mut drafts: Vec<DraftDailyItem> = Vec::new();
+    let is_kp_mode = !kp_ids.is_empty();
 
-    if !kp_ids.is_empty() {
+    if is_kp_mode {
         let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now)?;
-        let depths = compute_kp_depths(conn, &kp_ids)?;
+        let KpPrereqGraph {
+            prereqs: prereq_map,
+            depths,
+        } = compute_kp_prereqs_and_depths(conn, &kp_ids)?;
+        let fsrs_due_map = query_kp_fsrs_due_info(conn, &kp_ids, end_of_today_ms)?;
 
         let mut kp_course_map: HashMap<String, String> = HashMap::new();
         {
@@ -247,11 +476,43 @@ pub fn plan_generate_schedule_with_locale(
                 .then_with(|| a.title.cmp(&b.title))
         });
 
-        for kp in sorted_kps {
+        let active_kp_total = sorted_kps
+            .iter()
+            .filter(|kp| kp.tier != "mastered")
+            .count()
+            .max(1);
+        let intro_span = if total_days <= 1 {
+            0
+        } else if total_days == 2 {
+            1
+        } else {
+            (total_days - 2).max(1)
+        };
+        let review_gap = (total_days / 3).clamp(1, 3);
+
+        let mut kp_ready_day: HashMap<String, usize> = HashMap::new();
+        let mut active_idx = 0usize;
+        let mut deferred_mastered_idx = 0usize;
+
+        for (kp_order, kp) in sorted_kps.into_iter().enumerate() {
             let cid = kp_course_map
                 .get(&kp.kp_id)
                 .cloned()
                 .or_else(|| plan_course_id.clone());
+            let depth = depths.get(&kp.kp_id).copied().unwrap_or(0);
+            let fsrs_info = fsrs_due_map.get(&kp.kp_id).copied();
+
+            let prereq_min_day = prereq_map
+                .get(&kp.kp_id)
+                .and_then(|pres| pres.iter().filter_map(|p| kp_ready_day.get(p).copied()).max())
+                .map(|pre_day| {
+                    if total_days > 1 {
+                        (pre_day + 1).min(last_day)
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
 
             let stages: Vec<&'static str> = match kp.tier.as_str() {
                 "weak" => {
@@ -273,14 +534,100 @@ pub fn plan_generate_schedule_with_locale(
                 _ => vec!["review"],
             };
 
+            let (start_day, learn_day, practice_day, mistakes_day, last_active_day) =
+                match kp.tier.as_str() {
+                    "weak" => {
+                        let base = if intro_span == 0 {
+                            0
+                        } else {
+                            (active_idx * intro_span) / active_kp_total
+                        };
+                        active_idx += 1;
+                        let start = base.max(prereq_min_day).min(last_day);
+                        let learn = start;
+                        let prac = (learn + usize::from(total_days > 1)).min(last_day);
+                        let mis = (prac + usize::from(total_days >= 5)).min(last_day);
+                        kp_ready_day.insert(kp.kp_id.clone(), learn);
+                        (start, learn, prac, mis, if kp.open_mistake_count > 0 { mis } else { prac })
+                    }
+                    "learning" => {
+                        let base = if intro_span == 0 {
+                            0
+                        } else {
+                            (active_idx * intro_span) / active_kp_total
+                        };
+                        active_idx += 1;
+                        let prac = base.max(prereq_min_day).min(last_day);
+                        let mis = (prac + usize::from(total_days >= 4)).min(last_day);
+                        // Already past initial acquisition, so dependents aren't blocked by learning KPs.
+                        kp_ready_day.insert(kp.kp_id.clone(), 0);
+                        (prac, prac, prac, mis, if kp.open_mistake_count > 0 { mis } else { prac })
+                    }
+                    _ => {
+                        kp_ready_day.insert(kp.kp_id.clone(), 0);
+                        (0, 0, 0, 0, 0)
+                    }
+                };
+
             for stage in stages {
                 let stage_prefix = localized_stage_prefix(stage, is_zh);
+                let (day_offset, is_fsrs_due, fsrs_earliest_due_at) = match stage {
+                    "preview" => (start_day, false, None),
+                    "learn" => (learn_day, false, None),
+                    "practice" => (practice_day, false, None),
+                    "mistakes" => (mistakes_day, false, None),
+                    "review" => {
+                        if let Some(info) = fsrs_info {
+                            if info.due_today_count > 0 {
+                                // Overdue or due-today FSRS review cards are pinned immediately to Day 0.
+                                (0, true, Some(info.earliest_due_at))
+                            } else {
+                                let due_days = info.earliest_due_at.div_euclid(86_400_000) - today_days;
+                                if due_days >= 0 && (due_days as usize) < total_days {
+                                    (due_days as usize, true, Some(info.earliest_due_at))
+                                } else if kp.tier == "mastered" {
+                                    let d = if total_days <= 1 {
+                                        0
+                                    } else {
+                                        let half = total_days / 2;
+                                        let span = (total_days - half).max(1);
+                                        let offset = half + (deferred_mastered_idx % span);
+                                        deferred_mastered_idx += 1;
+                                        offset.min(last_day)
+                                    };
+                                    (d, false, Some(info.earliest_due_at))
+                                } else {
+                                    ((last_active_day + review_gap).min(last_day), false, Some(info.earliest_due_at))
+                                }
+                            }
+                        } else if kp.tier == "mastered" {
+                            let d = if total_days <= 1 {
+                                0
+                            } else {
+                                let half = total_days / 2;
+                                let span = (total_days - half).max(1);
+                                let offset = half + (deferred_mastered_idx % span);
+                                deferred_mastered_idx += 1;
+                                offset.min(last_day)
+                            };
+                            (d, false, None)
+                        } else {
+                            ((last_active_day + review_gap).min(last_day), false, None)
+                        }
+                    }
+                    _ => (practice_day, false, None),
+                };
+
                 drafts.push(DraftDailyItem {
                     course_id: cid.clone(),
                     kp_id: Some(kp.kp_id.clone()),
                     stage,
                     title: format!("{stage_prefix}{}", kp.title),
-                    stage_weight: stage_order_weight(stage),
+                    day_offset,
+                    is_fsrs_due,
+                    fsrs_earliest_due_at,
+                    kp_depth: depth,
+                    kp_order,
                 });
             }
         }
@@ -315,7 +662,7 @@ pub fn plan_generate_schedule_with_locale(
             Vec::new()
         };
 
-        for (cid, label) in targets {
+        for (target_idx, (cid, label)) in targets.into_iter().enumerate() {
             for stage in ["preview", "learn", "practice", "mistakes", "review"] {
                 let stage_prefix = localized_stage_prefix(stage, is_zh);
                 drafts.push(DraftDailyItem {
@@ -323,19 +670,15 @@ pub fn plan_generate_schedule_with_locale(
                     kp_id: None,
                     stage,
                     title: format!("{stage_prefix}{label}"),
-                    stage_weight: stage_order_weight(stage),
+                    day_offset: 0,
+                    is_fsrs_due: false,
+                    fsrs_earliest_due_at: None,
+                    kp_depth: 0,
+                    kp_order: target_idx,
                 });
             }
         }
     }
-
-    // Sort monotonically by stage progression within KP order so preview/learn land earlier and review lands later
-    let mut indexed_drafts: Vec<(usize, DraftDailyItem)> = drafts.into_iter().enumerate().collect();
-    indexed_drafts.sort_by(|(ia, a), (ib, b)| {
-        a.stage_weight.cmp(&b.stage_weight).then_with(|| ia.cmp(ib))
-    });
-
-    let mut day_counts: HashMap<usize, i64> = HashMap::new();
 
     let tx = conn.transaction()?;
     tx.execute(
@@ -371,9 +714,8 @@ pub fn plan_generate_schedule_with_locale(
         }
     }
 
-    let remaining_drafts: Vec<DraftDailyItem> = indexed_drafts
+    let remaining_drafts: Vec<DraftDailyItem> = drafts
         .into_iter()
-        .map(|(_, item)| item)
         .filter(|item| {
             if let Some(ref kid) = item.kp_id {
                 !completed_kp_stages.contains(&(kid.clone(), item.stage.to_string()))
@@ -386,32 +728,56 @@ pub fn plan_generate_schedule_with_locale(
         })
         .collect();
 
-    let total_items = remaining_drafts.len().max(1);
-    for (idx, item) in remaining_drafts.into_iter().enumerate() {
-        let day_offset = ((idx * total_days) / total_items).min(total_days - 1);
-        let scheduled_date = add_days_ymd(now, day_offset as i64);
-        let ord_entry = day_counts.entry(day_offset).or_insert(0);
-        let ord = *ord_entry;
-        *ord_entry += 1;
+    let mut by_day: Vec<Vec<DraftDailyItem>> = (0..total_days).map(|_| Vec::new()).collect();
+    if is_kp_mode {
+        for item in remaining_drafts {
+            let d = item.day_offset.min(last_day);
+            by_day[d].push(item);
+        }
+    } else {
+        let mut fallback = remaining_drafts;
+        fallback.sort_by(|a, b| {
+            stage_order_weight(a.stage)
+                .cmp(&stage_order_weight(b.stage))
+                .then_with(|| a.kp_order.cmp(&b.kp_order))
+        });
+        let total_items = fallback.len().max(1);
+        for (idx, item) in fallback.into_iter().enumerate() {
+            let d = ((idx * total_days) / total_items).min(last_day);
+            by_day[d].push(item);
+        }
+    }
 
-        let task_id = Uuid::now_v7().to_string();
-        tx.execute(
-            "INSERT INTO plan_daily_task (
-                id, plan_id, course_id, kp_id, stage, title,
-                scheduled_date, ord, completed, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
-            params![
-                &task_id,
-                trimmed,
-                &item.course_id,
-                &item.kp_id,
-                item.stage,
-                &item.title,
-                &scheduled_date,
-                ord,
-                now,
-            ],
-        )?;
+    for (day_offset, day_items) in by_day.into_iter().enumerate() {
+        if day_items.is_empty() {
+            continue;
+        }
+        let ordered = if is_kp_mode {
+            order_day_items_interleaved(day_items)
+        } else {
+            day_items
+        };
+        let scheduled_date = add_days_ymd(now, day_offset as i64);
+        for (ord_idx, item) in ordered.into_iter().enumerate() {
+            let task_id = Uuid::now_v7().to_string();
+            tx.execute(
+                "INSERT INTO plan_daily_task (
+                    id, plan_id, course_id, kp_id, stage, title,
+                    scheduled_date, ord, completed, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9)",
+                params![
+                    &task_id,
+                    trimmed,
+                    &item.course_id,
+                    &item.kp_id,
+                    item.stage,
+                    &item.title,
+                    &scheduled_date,
+                    ord_idx as i64,
+                    now,
+                ],
+            )?;
+        }
     }
 
     tx.commit()?;
@@ -764,5 +1130,141 @@ mod tests {
 
         let bad = plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("fr-FR")).unwrap_err();
         assert_eq!(bad.code, "invalid_input");
+    }
+
+    #[test]
+    fn scheduler_prioritizes_due_fsrs_cards_and_interleaves_stages_with_prereq_order() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("sched_fsrs_interleave.db")).unwrap();
+        let now = now_millis();
+        let day_ms = 86_400_000_i64;
+        let today = add_days_ymd(now, 0);
+        let day2 = add_days_ymd(now, 2);
+
+        let course = course_create(&conn, "Algorithms", None).unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_base', ?1, 'Recursion', 'Base prereq', 2, 5, ?2, ?2),
+                    ('kp_dep', ?1, 'Dynamic Programming', 'Depends on Recursion', 4, 5, ?2, ?2),
+                    ('kp_due_fc', ?1, 'Binary Search', 'Mastered KP with overdue card via flashcard.kp_id', 2, 4, ?2, ?2),
+                    ('kp_due_day2', ?1, 'Hash Tables', 'Mastered KP with card due on day 2', 2, 4, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+             VALUES ('kp_dep', 'kp_base', 1.0)",
+            [],
+        )
+        .unwrap();
+
+        // Make kp_due_fc and kp_due_day2 mastered via fresh challenge attempts.
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_bs', ?1, 'short_answer', 'challenge', 'BS proof', '[]', 'A', ?2, ?2),
+                    ('q_ht', ?1, 'short_answer', 'challenge', 'HT proof', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id)
+             VALUES ('q_bs', 'kp_due_fc'), ('q_ht', 'kp_due_day2')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_bs', 'q_bs', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_ht', 'q_ht', '\"A\"', 1, 1.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        // Seed overdue FSRS card linked ONLY through flashcard.kp_id (review_card.kp_id IS NULL)
+        // plus an upcoming FSRS card due on day +2.
+        conn.execute(
+            "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, created_at, updated_at)
+             VALUES ('fc_bs', ?1, 'kp_due_fc', 'BS complexity?', 'O(log n)', '[]', ?2, ?2),
+                    ('fc_ht', ?1, 'kp_due_day2', 'Hash lookup?', 'O(1) avg', '[]', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
+             VALUES ('rc_bs_overdue', ?1, 'fc_bs', NULL, 'BS complexity?', 'O(log n)', 'review', 3, 0, 12.0, 4.0, ?2, ?3, ?3),
+                    ('rc_ht_day2', ?1, 'fc_ht', 'kp_due_day2', 'Hash lookup?', 'O(1) avg', 'review', 2, 0, 10.0, 4.5, ?4, ?3, ?3)",
+            params![course.id, now - 2 * day_ms, now, now + 2 * day_ms],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Algo 6-Day Plan".to_string(),
+                goal: Some("Ace algorithms".to_string()),
+                deadline: Some(now + 5 * day_ms),
+                course_id: Some(course.id),
+                material_ids: vec![],
+            },
+        )
+        .unwrap();
+
+        let tasks = plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("en-US")).unwrap();
+        assert!(!tasks.is_empty());
+
+        // 1. Overdue FSRS review (linked via flashcard.kp_id) MUST land on Day 0 at the front (ord == 0),
+        //    NOT pushed to the end of the plan!
+        let due_fc_review = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_due_fc") && t.stage == "review")
+            .expect("expected review task for kp_due_fc");
+        assert_eq!(due_fc_review.scheduled_date, today);
+        assert_eq!(due_fc_review.ord, 0);
+
+        // 2. Upcoming FSRS card due on day +2 lands on day +2.
+        let due_day2_review = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_due_day2") && t.stage == "review")
+            .expect("expected review task for kp_due_day2");
+        assert_eq!(due_day2_review.scheduled_date, day2);
+
+        // 3. Day 0 interleaves due review with new acquisition (not massed preview-only).
+        let day0_stages: HashSet<&str> = tasks
+            .iter()
+            .filter(|t| t.scheduled_date == today)
+            .map(|t| t.stage.as_str())
+            .collect();
+        assert!(day0_stages.contains("review"));
+        assert!(day0_stages.contains("preview") || day0_stages.contains("learn"));
+
+        // 4. Prerequisite topological depth respected: kp_base learn happens strictly before kp_dep learn.
+        let base_learn = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_base") && t.stage == "learn")
+            .unwrap();
+        let dep_learn = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_dep") && t.stage == "learn")
+            .unwrap();
+        assert!(
+            base_learn.scheduled_date < dep_learn.scheduled_date,
+            "prereq kp_base ({}) must be learned before dependent kp_dep ({})",
+            base_learn.scheduled_date,
+            dep_learn.scheduled_date
+        );
+
+        // 5. Anti-massing check: kp_base practice happens before kp_dep preview/learn finishes
+        //    (so stages are interleaved across the schedule rather than all preview -> all learn -> all practice -> all review).
+        let base_practice = tasks
+            .iter()
+            .find(|t| t.kp_id.as_deref() == Some("kp_base") && t.stage == "practice")
+            .unwrap();
+        assert!(
+            base_practice.scheduled_date <= dep_learn.scheduled_date,
+            "practice on kp_base ({}) should interleave with or precede kp_dep learn ({})",
+            base_practice.scheduled_date,
+            dep_learn.scheduled_date
+        );
     }
 }

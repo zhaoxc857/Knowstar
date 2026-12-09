@@ -1075,6 +1075,32 @@ pub fn mistake_variants_list(conn: &Connection, mistake_id: &str) -> AppResult<V
     Ok(out)
 }
 
+/// Automatically marks any linked parent mistake (`open` or `reviewed`) as `resolved`
+/// with `updated_at = now_ms` when a learner passes a variant question linked via `mistake_variant`.
+pub(crate) fn resolve_mistakes_for_passed_variant(
+    conn: &Connection,
+    question_id: &str,
+    now_ms: i64,
+) -> AppResult<usize> {
+    let trimmed = question_id.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let changed = conn.execute(
+        "UPDATE mistake
+         SET status = 'resolved', updated_at = ?1
+         WHERE id IN (
+             SELECT mv.mistake_id
+             FROM mistake_variant mv
+             WHERE mv.question_id = ?2
+         )
+           AND status IN ('open', 'reviewed')
+           AND deleted_at IS NULL",
+        params![now_ms, trimmed],
+    )?;
+    Ok(changed)
+}
+
 pub async fn mistake_classify(
     state: Arc<AppState>,
     mistake_id: String,

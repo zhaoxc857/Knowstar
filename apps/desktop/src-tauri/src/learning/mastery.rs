@@ -57,6 +57,10 @@ pub struct KnowledgeGraph {
     pub edges: Vec<KnowledgeGraphEdge>,
 }
 
+const ATTEMPT_RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
+const BASIC_ONLY_ATTEMPT_CAP: f64 = 0.75;
+const PREREQ_GATED_MAX_SCORE: f64 = 0.75;
+
 pub fn tier_for_score(score: f64) -> &'static str {
     if score >= 0.78 {
         "mastered"
@@ -67,6 +71,28 @@ pub fn tier_for_score(score: f64) -> &'static str {
     }
 }
 
+fn attempt_difficulty_weight(difficulty: &str) -> f64 {
+    match difficulty.trim().to_ascii_lowercase().as_str() {
+        "basic" | "easy" => 0.7,
+        "intermediate" | "medium" => 1.0,
+        "challenge" | "hard" => 1.3,
+        _ => 1.0,
+    }
+}
+
+fn attempt_recency_weight(now_ms: i64, created_at: i64) -> f64 {
+    let age_days = ((now_ms - created_at).max(0) as f64) / 86_400_000.0;
+    0.5_f64.powf(age_days / ATTEMPT_RECENCY_HALF_LIFE_DAYS)
+}
+
+#[derive(Default)]
+struct AttemptAccumulator {
+    count: i64,
+    weighted_score_sum: f64,
+    weight_sum: f64,
+    has_non_basic: bool,
+}
+
 struct KpRawRow {
     id: String,
     title: String,
@@ -75,17 +101,24 @@ struct KpRawRow {
     importance: i32,
 }
 
-pub fn compute_kp_mastery_for_ids(
+fn compute_raw_kp_mastery_for_ids(
     conn: &Connection,
     kp_ids: &[String],
     now_ms: i64,
 ) -> AppResult<HashMap<String, KpMasteryMetric>> {
-    if kp_ids.is_empty() {
+    let mut unique_ids = Vec::with_capacity(kp_ids.len());
+    let mut seen_ids = HashSet::with_capacity(kp_ids.len());
+    for id in kp_ids {
+        if seen_ids.insert(id.clone()) {
+            unique_ids.push(id.clone());
+        }
+    }
+    if unique_ids.is_empty() {
         return Ok(HashMap::new());
     }
 
-    let placeholders = vec!["?"; kp_ids.len()].join(", ");
-    let bind: Vec<SqlValue> = kp_ids.iter().cloned().map(SqlValue::Text).collect();
+    let placeholders = vec!["?"; unique_ids.len()].join(", ");
+    let bind: Vec<SqlValue> = unique_ids.iter().cloned().map(SqlValue::Text).collect();
 
     let kp_sql = format!(
         "SELECT kp.id, kp.title, kp.summary, kp.difficulty, kp.importance
@@ -115,15 +148,14 @@ pub fn compute_kp_mastery_for_ids(
         return Ok(HashMap::new());
     }
 
-    let mut attempt_stats: HashMap<String, (i64, f64)> = HashMap::new();
+    let mut attempt_stats: HashMap<String, AttemptAccumulator> = HashMap::new();
     {
         let sql = format!(
             "SELECT qk.kp_id,
-                    COUNT(a.id),
-                    AVG(CASE
-                        WHEN a.max_score > 0.0 THEN MIN(1.0, MAX(0.0, a.score / a.max_score))
-                        ELSE MIN(1.0, MAX(0.0, a.score))
-                    END)
+                    q.difficulty,
+                    a.score,
+                    a.max_score,
+                    a.created_at
              FROM question_kp qk
              JOIN question q ON q.id = qk.question_id
              JOIN course c ON c.id = q.course_id
@@ -133,33 +165,47 @@ pub fn compute_kp_mastery_for_ids(
                AND q.deleted_at IS NULL
                AND c.deleted_at IS NULL
                AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
-               AND a.deleted_at IS NULL
-             GROUP BY qk.kp_id"
+               AND a.deleted_at IS NULL"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?,
             ))
         })?;
         for row in rows {
-            let (kp_id, cnt, avg_opt) = row?;
-            if cnt > 0 {
-                attempt_stats.insert(kp_id, (cnt, avg_opt.unwrap_or(0.0)));
+            let (kp_id, difficulty, score, max_score, created_at) = row?;
+            let norm_score = if max_score > 0.0 {
+                (score / max_score).clamp(0.0, 1.0)
+            } else {
+                score.clamp(0.0, 1.0)
+            };
+            let diff_w = attempt_difficulty_weight(&difficulty);
+            let recency_w = attempt_recency_weight(now_ms, created_at);
+            let w = recency_w * diff_w;
+
+            let entry = attempt_stats.entry(kp_id).or_default();
+            entry.count += 1;
+            entry.weighted_score_sum += norm_score * w;
+            entry.weight_sum += w;
+            if diff_w >= 1.0 {
+                entry.has_non_basic = true;
             }
         }
     }
 
     let mut card_stats: HashMap<String, (i64, f64, i64)> = HashMap::new();
     {
-        let placeholders_shifted = (0..kp_ids.len())
+        let placeholders_shifted = (0..unique_ids.len())
             .map(|idx| format!("?{}", idx + 2))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT rc.kp_id,
+            "SELECT COALESCE(rc.kp_id, fc.kp_id) AS effective_kp_id,
                     SUM(CASE WHEN rc.reps > 0 THEN 1 ELSE 0 END),
                     AVG(CASE WHEN rc.reps > 0 THEN rc.stability ELSE NULL END),
                     SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END)
@@ -168,14 +214,14 @@ pub fn compute_kp_mastery_for_ids(
              LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
              LEFT JOIN knowledge_point fkp ON fkp.id = fc.kp_id
              LEFT JOIN material fkm ON fkm.id = fkp.material_id
-             WHERE rc.kp_id IN ({placeholders_shifted})
+             WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({placeholders_shifted})
                AND rc.deleted_at IS NULL
                AND c.deleted_at IS NULL
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
                AND (fc.id IS NULL OR fkp.id IS NULL OR fkp.material_id IS NULL OR fkm.deleted_at IS NULL)
-             GROUP BY rc.kp_id"
+             GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
         );
-        let mut all_bind = Vec::with_capacity(kp_ids.len() + 1);
+        let mut all_bind = Vec::with_capacity(unique_ids.len() + 1);
         all_bind.push(SqlValue::Integer(now_ms));
         all_bind.extend(bind.clone());
         let mut stmt = conn.prepare(&sql)?;
@@ -195,7 +241,7 @@ pub fn compute_kp_mastery_for_ids(
 
     let mut mistake_stats: HashMap<String, (i64, f64)> = HashMap::new();
     {
-        let kp_placeholders = (1..=kp_ids.len())
+        let kp_placeholders = (1..=unique_ids.len())
             .map(|idx| format!("?{idx}"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -271,9 +317,19 @@ pub fn compute_kp_mastery_for_ids(
 
     let mut out = HashMap::with_capacity(raw_kps.len());
     for kp in raw_kps {
-        let (attempt_count, accuracy_opt) = match attempt_stats.get(&kp.id) {
-            Some((cnt, acc)) => (*cnt, Some(*acc)),
-            None => (0, None),
+        let (attempt_count, accuracy_opt, attempt_component) = match attempt_stats.get(&kp.id) {
+            Some(acc) if acc.count > 0 && acc.weight_sum > 0.0 => {
+                let weighted_acc = (acc.weighted_score_sum / acc.weight_sum).clamp(0.0, 1.0);
+                // Scale by recency+difficulty evidence so 1 basic MCQ (weight 0.7) or stale-only
+                // attempts cannot trivially yield mastered, and cap basic-only attempt evidence.
+                let evidence_factor = acc.weight_sum.clamp(0.0, 1.0);
+                let mut component = weighted_acc * evidence_factor;
+                if !acc.has_non_basic {
+                    component = component.min(BASIC_ONLY_ATTEMPT_CAP);
+                }
+                (acc.count, Some(weighted_acc), component)
+            }
+            _ => (0, None, 0.0),
         };
         let (reviewed_card_count, avg_stability, due_card_count) =
             card_stats.get(&kp.id).copied().unwrap_or((0, 0.0, 0));
@@ -287,8 +343,8 @@ pub fn compute_kp_mastery_for_ids(
         };
 
         let base_score = match (attempt_count > 0, reviewed_card_count > 0) {
-            (true, true) => 0.55 * accuracy_opt.unwrap_or(0.0) + 0.45 * stability_norm,
-            (true, false) => accuracy_opt.unwrap_or(0.0),
+            (true, true) => 0.55 * attempt_component + 0.45 * stability_norm,
+            (true, false) => attempt_component,
             (false, true) => stability_norm,
             (false, false) => 0.0,
         };
@@ -321,6 +377,81 @@ pub fn compute_kp_mastery_for_ids(
                 chunk_ids: chunk_map.remove(&kp.id).unwrap_or_default(),
             },
         );
+    }
+
+    Ok(out)
+}
+
+pub fn compute_kp_mastery_for_ids(
+    conn: &Connection,
+    kp_ids: &[String],
+    now_ms: i64,
+) -> AppResult<HashMap<String, KpMasteryMetric>> {
+    let mut out = compute_raw_kp_mastery_for_ids(conn, kp_ids, now_ms)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+
+    // Prerequisite gating cap: query active direct prerequisites for all computed KPs.
+    // If any direct prerequisite is weak (raw score < 0.45), cap dependent KP below mastered.
+    let active_ids: Vec<String> = out.keys().cloned().collect();
+    let placeholders = vec!["?"; active_ids.len()].join(", ");
+    let bind: Vec<SqlValue> = active_ids.iter().cloned().map(SqlValue::Text).collect();
+    let prereq_sql = format!(
+        "SELECT kpp.kp_id, kpp.prereq_kp_id
+         FROM knowledge_point_prereq kpp
+         JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
+         JOIN course pc ON pc.id = pkp.course_id
+         LEFT JOIN material pm ON pm.id = pkp.material_id
+         WHERE kpp.kp_id IN ({placeholders})
+           AND kpp.prereq_kp_id != kpp.kp_id
+           AND pkp.deleted_at IS NULL
+           AND pc.deleted_at IS NULL
+           AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)"
+    );
+    let mut prereq_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut missing_prereq_ids: Vec<String> = Vec::new();
+    let mut seen_missing: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(&prereq_sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kp_id, prereq_id) = row?;
+            if !out.contains_key(&prereq_id) && seen_missing.insert(prereq_id.clone()) {
+                missing_prereq_ids.push(prereq_id.clone());
+            }
+            prereq_map.entry(kp_id).or_default().push(prereq_id);
+        }
+    }
+
+    if !prereq_map.is_empty() {
+        let external_prereq_metrics = if missing_prereq_ids.is_empty() {
+            HashMap::new()
+        } else {
+            compute_raw_kp_mastery_for_ids(conn, &missing_prereq_ids, now_ms)?
+        };
+
+        // Snapshot weak status before applying any caps (capping never creates a weak KP,
+        // so weak membership is invariant to prerequisite gating).
+        let weak_prereqs: HashSet<String> = out
+            .iter()
+            .chain(external_prereq_metrics.iter())
+            .filter(|(_, m)| m.tier == "weak")
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for (kp_id, prereqs) in prereq_map {
+            if prereqs.iter().any(|pid| weak_prereqs.contains(pid))
+                && let Some(metric) = out.get_mut(&kp_id)
+                && (metric.tier == "mastered" || metric.mastery_score > PREREQ_GATED_MAX_SCORE)
+            {
+                metric.mastery_score = metric.mastery_score.min(PREREQ_GATED_MAX_SCORE);
+                metric.mastery_pct = (metric.mastery_score * 100.0).round() as i64;
+                metric.tier = tier_for_score(metric.mastery_score).to_string();
+            }
+        }
     }
 
     Ok(out)
@@ -1094,5 +1225,254 @@ mod tests {
 
         let err = knowledge_graph_get_scoped(&conn, None, None, None).unwrap_err();
         assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
+    fn mastery_applies_attempt_recency_decay() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("mastery_recency.db")).unwrap();
+        let now = now_millis();
+        let day_ms = 86_400_000_i64;
+        let course = course_create(&conn, "Recency Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('kp_improving', ?1, 'Improving', 'Old fail then recent pass', ?2, ?2),
+                    ('kp_regressing', ?1, 'Regressing', 'Old pass then recent fail', ?2, ?2),
+                    ('kp_stale_only', ?1, 'Stale Only', 'Single old pass 45 days ago', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_imp', ?1, 'short_answer', 'intermediate', 'Q1', '[]', 'A', ?2, ?2),
+                    ('q_reg', ?1, 'short_answer', 'intermediate', 'Q2', '[]', 'A', ?2, ?2),
+                    ('q_stale', ?1, 'short_answer', 'challenge', 'Q3', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id)
+             VALUES ('q_imp', 'kp_improving'),
+                    ('q_reg', 'kp_regressing'),
+                    ('q_stale', 'kp_stale_only')",
+            [],
+        )
+        .unwrap();
+
+        // kp_improving: failed 28 days ago (recency = 0.25), aced today (recency = 1.0) -> weighted acc = 1.0 / 1.25 = 0.80
+        // kp_regressing: aced 28 days ago (recency = 0.25), failed today (recency = 1.0) -> weighted acc = 0.25 / 1.25 = 0.20
+        // kp_stale_only: aced 42 days ago (recency = 0.125 * 1.3 = 0.1625) -> decayed evidence, cannot remain mastered
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_imp_old', 'q_imp', '\"x\"', 0, 0.0, 1.0, ?1, ?1),
+                    ('a_imp_new', 'q_imp', '\"A\"', 1, 1.0, 1.0, ?2, ?2),
+                    ('a_reg_old', 'q_reg', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_reg_new', 'q_reg', '\"x\"', 0, 0.0, 1.0, ?2, ?2),
+                    ('a_stale', 'q_stale', '\"A\"', 1, 1.0, 1.0, ?3, ?3)",
+            params![now - 28 * day_ms, now, now - 42 * day_ms],
+        )
+        .unwrap();
+
+        let metrics = compute_kp_mastery_for_ids(
+            &conn,
+            &[
+                "kp_improving".to_string(),
+                "kp_regressing".to_string(),
+                "kp_stale_only".to_string(),
+            ],
+            now,
+        )
+        .unwrap();
+
+        let imp = metrics.get("kp_improving").unwrap();
+        let reg = metrics.get("kp_regressing").unwrap();
+        let stale = metrics.get("kp_stale_only").unwrap();
+
+        assert!(
+            (imp.accuracy.unwrap() - 0.8).abs() < 1e-4,
+            "expected recency-weighted accuracy ~0.80, got {:?}",
+            imp.accuracy
+        );
+        assert!(
+            (reg.accuracy.unwrap() - 0.2).abs() < 1e-4,
+            "expected recency-weighted accuracy ~0.20, got {:?}",
+            reg.accuracy
+        );
+        assert!(imp.mastery_score > reg.mastery_score + 0.5);
+        assert_eq!(imp.tier, "mastered");
+        assert_eq!(reg.tier, "weak");
+
+        assert!(
+            stale.mastery_score < 0.45 && stale.tier == "weak",
+            "stale 42-day-old single attempt should decay below mastered, got score={} tier={}",
+            stale.mastery_score,
+            stale.tier
+        );
+    }
+
+    #[test]
+    fn mastery_applies_difficulty_weighting_and_prevents_trivial_basic_mastery() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("mastery_diff.db")).unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Difficulty Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('kp_one_basic', ?1, 'One Basic', 'Single basic MCQ', ?2, ?2),
+                    ('kp_many_basic', ?1, 'Many Basic', 'Three basic MCQs', ?2, ?2),
+                    ('kp_one_challenge', ?1, 'One Challenge', 'Single challenge', ?2, ?2),
+                    ('kp_pass_hard_fail_basic', ?1, 'Pass Hard Fail Basic', 'Mixed A', ?2, ?2),
+                    ('kp_pass_basic_fail_hard', ?1, 'Pass Basic Fail Hard', 'Mixed B', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_b1', ?1, 'mcq', 'basic', 'Basic 1', '[]', 'A', ?2, ?2),
+                    ('q_b2', ?1, 'mcq', 'basic', 'Basic 2', '[]', 'A', ?2, ?2),
+                    ('q_ch1', ?1, 'proof', 'challenge', 'Challenge 1', '[]', 'A', ?2, ?2),
+                    ('q_m1_b', ?1, 'mcq', 'basic', 'Mix1 Basic', '[]', 'A', ?2, ?2),
+                    ('q_m1_h', ?1, 'proof', 'challenge', 'Mix1 Hard', '[]', 'A', ?2, ?2),
+                    ('q_m2_b', ?1, 'mcq', 'basic', 'Mix2 Basic', '[]', 'A', ?2, ?2),
+                    ('q_m2_h', ?1, 'proof', 'challenge', 'Mix2 Hard', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id)
+             VALUES ('q_b1', 'kp_one_basic'),
+                    ('q_b2', 'kp_many_basic'),
+                    ('q_ch1', 'kp_one_challenge'),
+                    ('q_m1_b', 'kp_pass_hard_fail_basic'),
+                    ('q_m1_h', 'kp_pass_hard_fail_basic'),
+                    ('q_m2_b', 'kp_pass_basic_fail_hard'),
+                    ('q_m2_h', 'kp_pass_basic_fail_hard')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_b1', 'q_b1', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_b2_1', 'q_b2', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_b2_2', 'q_b2', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_b2_3', 'q_b2', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_ch1', 'q_ch1', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_m1_b', 'q_m1_b', '\"B\"', 0, 0.0, 1.0, ?1, ?1),
+                    ('a_m1_h', 'q_m1_h', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_m2_b', 'q_m2_b', '\"A\"', 1, 1.0, 1.0, ?1, ?1),
+                    ('a_m2_h', 'q_m2_h', '\"B\"', 0, 0.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let ids: Vec<String> = [
+            "kp_one_basic",
+            "kp_many_basic",
+            "kp_one_challenge",
+            "kp_pass_hard_fail_basic",
+            "kp_pass_basic_fail_hard",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let metrics = compute_kp_mastery_for_ids(&conn, &ids, now).unwrap();
+
+        let one_basic = metrics.get("kp_one_basic").unwrap();
+        let many_basic = metrics.get("kp_many_basic").unwrap();
+        let one_challenge = metrics.get("kp_one_challenge").unwrap();
+        let pass_hard = metrics.get("kp_pass_hard_fail_basic").unwrap();
+        let pass_basic = metrics.get("kp_pass_basic_fail_hard").unwrap();
+
+        assert_eq!(one_basic.tier, "learning");
+        assert!((one_basic.mastery_score - 0.7).abs() < 1e-6);
+        assert_eq!(many_basic.tier, "learning");
+        assert!(many_basic.mastery_score <= BASIC_ONLY_ATTEMPT_CAP + 1e-6);
+        assert_eq!(one_challenge.tier, "mastered");
+        assert!((one_challenge.mastery_score - 1.0).abs() < 1e-6);
+
+        // challenge weight (1.3) > basic weight (0.7): 1.3/2.0 = 0.65 vs 0.7/2.0 = 0.35
+        assert!((pass_hard.mastery_score - 0.65).abs() < 1e-6);
+        assert!((pass_basic.mastery_score - 0.35).abs() < 1e-6);
+        assert!(pass_hard.mastery_score > pass_basic.mastery_score);
+    }
+
+    #[test]
+    fn mastery_prerequisite_gating_caps_dependent_kp_when_direct_prereq_is_weak() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("mastery_prereq_gate.db")).unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Prereq Gating Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('kp_pre_weak', ?1, 'Limits', 'Prereq', ?2, ?2),
+                    ('kp_dep', ?1, 'Derivatives', 'Dependent', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+             VALUES ('kp_dep', 'kp_pre_weak', 1.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_dep', ?1, 'proof', 'challenge', 'Hard deriv', '[]', 'A', ?2, ?2),
+                    ('q_pre', ?1, 'short_answer', 'intermediate', 'Limit Q', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id)
+             VALUES ('q_dep', 'kp_dep'), ('q_pre', 'kp_pre_weak')",
+            [],
+        )
+        .unwrap();
+        // Dependent KP aces a challenge question, while direct prereq has 0 attempts (weak).
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_dep', 'q_dep', '\"A\"', 1, 1.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        // Both batch query and single-KP query must apply the prerequisite gating cap!
+        let batch = compute_kp_mastery_for_ids(
+            &conn,
+            &["kp_pre_weak".to_string(), "kp_dep".to_string()],
+            now,
+        )
+        .unwrap();
+        assert_eq!(batch.get("kp_pre_weak").unwrap().tier, "weak");
+        let dep_batch = batch.get("kp_dep").unwrap();
+        assert_eq!(dep_batch.tier, "learning");
+        assert!(dep_batch.mastery_score <= PREREQ_GATED_MAX_SCORE + 1e-6);
+        assert_eq!(dep_batch.mastery_pct, 75);
+
+        let single = compute_kp_mastery_for_ids(&conn, &["kp_dep".to_string()], now).unwrap();
+        let dep_single = single.get("kp_dep").unwrap();
+        assert_eq!(dep_single.tier, "learning");
+        assert!(dep_single.mastery_score <= PREREQ_GATED_MAX_SCORE + 1e-6);
+
+        // Once direct prerequisite becomes non-weak (e.g. learning/mastered), cap lifts.
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_pre', 'q_pre', '\"A\"', 1, 0.6, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let after = compute_kp_mastery_for_ids(
+            &conn,
+            &["kp_pre_weak".to_string(), "kp_dep".to_string()],
+            now,
+        )
+        .unwrap();
+        assert_eq!(after.get("kp_pre_weak").unwrap().tier, "learning");
+        let dep_after = after.get("kp_dep").unwrap();
+        assert_eq!(dep_after.tier, "mastered");
+        assert!((dep_after.mastery_score - 1.0).abs() < 1e-6);
     }
 }
