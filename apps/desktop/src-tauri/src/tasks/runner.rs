@@ -35,12 +35,15 @@ use crate::skills::template::{
 use crate::state::AppState;
 use crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers;
 use crate::tasks::repo::{
-    NewTaskStep, TaskStepRecord, checkpoint_step_completed, checkpoint_step_failed,
-    checkpoint_step_running, checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
+    NewTaskStep, TaskStepRecord, approve_checkpoint_and_claim, checkpoint_step_awaiting_approval,
+    checkpoint_step_completed, checkpoint_step_failed, checkpoint_step_running,
+    checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
     finalize_task_completed, finalize_task_failed, get_task_record, get_task_step_records,
     get_task_view, mark_task_cancelled, reset_failed_steps_and_claim,
 };
-use crate::tasks::types::{RunSkillRequest, TaskEmitter, TaskEvent, TaskStepStatus, TaskView};
+use crate::tasks::types::{
+    RunSkillRequest, TaskEmitter, TaskEvent, TaskStatus, TaskStepStatus, TaskView,
+};
 
 const MAP_CONCURRENCY: usize = 4;
 
@@ -941,6 +944,140 @@ pub async fn retry_failed_task_to_completion(
     res
 }
 
+pub async fn task_approve_checkpoint(
+    state: &Arc<AppState>,
+    task_id: &str,
+    decision_json: &str,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let cancel = register_resume_token(state, task_id)?;
+    let claim_res = {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        ensure_task_skill_enabled(&conn, task_id)
+            .and_then(|()| approve_checkpoint_and_claim(&mut conn, task_id, decision_json))
+    };
+    let (task_view, approved_step, done_cnt, total_cnt) = match claim_res {
+        Ok(v) => v,
+        Err(e) => {
+            unregister_task_token(state, task_id);
+            return Err(e);
+        }
+    };
+
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.to_string(),
+        step_id: approved_step.view.id,
+        step_key: approved_step.view.step_key,
+        completed_steps: done_cnt,
+        total_steps: total_cnt,
+    });
+    emit(TaskEvent::Started { task: task_view });
+
+    let res = execute_task_loop(state, task_id, cancel, emit).await;
+    unregister_task_token(state, task_id);
+    res
+}
+
+pub async fn task_approve_checkpoint_bg(
+    state: Arc<AppState>,
+    task_id: String,
+    decision_json: String,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    let cancel = register_resume_token(&state, &task_id)?;
+    let claim_res = {
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        ensure_task_skill_enabled(&conn, &task_id)
+            .and_then(|()| approve_checkpoint_and_claim(&mut conn, &task_id, &decision_json))
+    };
+    let (task_view, approved_step, done_cnt, total_cnt) = match claim_res {
+        Ok(v) => v,
+        Err(e) => {
+            unregister_task_token(&state, &task_id);
+            return Err(e);
+        }
+    };
+
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.clone(),
+        step_id: approved_step.view.id,
+        step_key: approved_step.view.step_key,
+        completed_steps: done_cnt,
+        total_steps: total_cnt,
+    });
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    let state_bg = Arc::clone(&state);
+    let tid = task_id.clone();
+    tokio::spawn(async move {
+        let _ = execute_task_loop(&state_bg, &tid, cancel, emit).await;
+        unregister_task_token(&state_bg, &tid);
+    });
+
+    Ok(task_view)
+}
+
+fn render_checkpoint_payload_value(
+    val: &serde_json::Value,
+    env: &minijinja::Environment<'_>,
+    ctx_val: &serde_json::Value,
+) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => {
+            if let Some(resolved) = resolve_ctx_ref(s, ctx_val) {
+                resolved
+            } else if s.contains("{{") || s.contains("{%") {
+                match render_inline_template(env, s, ctx_val) {
+                    Ok(rendered) => serde_json::Value::String(rendered),
+                    Err(_) => serde_json::Value::String(s.clone()),
+                }
+            } else {
+                serde_json::Value::String(s.clone())
+            }
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|item| render_checkpoint_payload_value(item, env, ctx_val))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), render_checkpoint_payload_value(v, env, ctx_val));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn build_checkpoint_payload_json(
+    step_def: &SkillStepDef,
+    env: &minijinja::Environment<'_>,
+    ctx_val: &serde_json::Value,
+) -> AppResult<String> {
+    let mut rendered = render_checkpoint_payload_value(&step_def.with, env, ctx_val);
+    match &mut rendered {
+        serde_json::Value::Object(map) => {
+            map.entry("stepId".to_string())
+                .or_insert_with(|| serde_json::Value::String(step_def.id.clone()));
+        }
+        serde_json::Value::Null => {
+            rendered = serde_json::json!({ "stepId": step_def.id });
+        }
+        other => {
+            let payload = other.clone();
+            rendered = serde_json::json!({
+                "stepId": step_def.id,
+                "payload": payload,
+            });
+        }
+    }
+    Ok(serde_json::to_string(&rendered)?)
+}
+
 pub fn cancel_task(state: &Arc<AppState>, task_id: &str, emit: &TaskEmitter) -> AppResult<TaskView> {
     let token = {
         let mut tasks = state
@@ -1053,12 +1190,15 @@ async fn execute_single_step_record(
         )
         .await
         .map(|(out, usage, cost)| (out, usage.prompt_tokens, usage.completion_tokens, cost)),
-        StepKind::Map | StepKind::Reduce | StepKind::Parallel => {
+        StepKind::Map | StepKind::Reduce | StepKind::Parallel | StepKind::Checkpoint => {
             Err(AppError::skill_invalid(format!(
                 "Unexpected nested step kind '{}' in single step runner",
                 step_def.step_use.as_str()
             )))
         }
+        StepKind::AgentLoop => Err(AppError::skill_invalid(
+            "StepKind::AgentLoop execution runtime is not enabled in this build",
+        )),
     };
 
     match exec_result {
@@ -1943,6 +2083,57 @@ async fn execute_task_loop(
                         }
                     }
                 }
+                StepKind::Checkpoint => {
+                    let rec = step_by_key.get(&step_def.id).ok_or_else(|| {
+                        AppError::db(format!("Missing checkpoint step '{}'", step_def.id))
+                    })?;
+                    if rec.view.status == TaskStepStatus::Completed {
+                        let raw_decision = rec
+                            .view
+                            .checkpoint_decision_json
+                            .as_deref()
+                            .or(rec.output_json.as_deref())
+                            .unwrap_or("{}");
+                        let decision_val = step_output_for_context(raw_decision);
+                        if let Some(obj) = root_ctx.as_object_mut() {
+                            obj.insert(
+                                step_def.id.clone(),
+                                serde_json::json!({
+                                    "output": decision_val,
+                                    "decision": decision_val,
+                                }),
+                            );
+                            if let Some(step_outputs) =
+                                obj.get_mut("step_outputs").and_then(|v| v.as_object_mut())
+                            {
+                                step_outputs.insert(step_def.id.clone(), decision_val);
+                            }
+                        }
+                    } else if rec.view.status == TaskStepStatus::Skipped {
+                        continue;
+                    } else {
+                        let payload_json = build_checkpoint_payload_json(step_def, &env, &root_ctx)?;
+                        let awaiting_view = {
+                            let mut conn =
+                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            checkpoint_step_awaiting_approval(
+                                &mut conn,
+                                task_id,
+                                &rec.view.id,
+                                &payload_json,
+                            )?
+                        };
+                        emit(TaskEvent::StepStarted {
+                            task_id: task_id.to_string(),
+                            step_id: rec.view.id.clone(),
+                            step_key: rec.view.step_key.clone(),
+                            title: rec.view.title.clone(),
+                            completed_steps: awaiting_view.completed_steps,
+                            total_steps: awaiting_view.total_steps,
+                        });
+                        return Ok(awaiting_view);
+                    }
+                }
                 _ => {
                     let rec = step_by_key.get(&step_def.id).ok_or_else(|| {
                         AppError::db(format!("Missing task_step '{}'", step_def.id))
@@ -2117,8 +2308,10 @@ async fn execute_task_loop(
 
     match run_res {
         Ok(view) => {
-            if view.status == crate::tasks::types::TaskStatus::Cancelled {
+            if view.status == TaskStatus::Cancelled {
                 emit(TaskEvent::Cancelled { task: view.clone() });
+            } else if view.status == TaskStatus::AwaitingApproval {
+                // Task paused cleanly at HITL checkpoint; progress event already emitted.
             } else {
                 let aid = view.artifact_id.clone();
                 emit(TaskEvent::Completed {

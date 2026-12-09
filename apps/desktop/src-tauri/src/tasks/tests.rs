@@ -36,7 +36,8 @@ use crate::tasks::{
     artifact_get, artifacts_list, cancel_task, chunks_resolve, estimate_skill_cost,
     knowledge_points_list, noop_emitter, recover_interrupted_tasks, resume_task_bg,
     resume_task_to_completion, retry_failed_task_bg, retry_failed_task_to_completion,
-    run_skill_task_to_completion, start_skill_task_bg, task_get, task_list,
+    run_skill_task_to_completion, start_skill_task_bg, task_approve_checkpoint, task_get,
+    task_list,
 };
 
 fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
@@ -3643,4 +3644,266 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
             "expected {label} prompt to include open mistake diagnosis"
         );
     }
+}
+
+#[tokio::test]
+async fn task_runner_checkpoint_pauses_at_awaiting_approval_and_resumes_with_decision() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_db(&data_dir.path().join("hitl_checkpoint.db")).unwrap();
+    seed_builtin_skills(&conn).unwrap();
+
+    let now = now_millis();
+    let course = course_create(&conn, "HITL Research Course", None).unwrap();
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, warnings_json, created_at, updated_at)
+         VALUES ('mat_hitl', ?1, 'pdf', 'Notes', '/tmp/n.pdf', 'sha_hitl', 2, 'ready', '[]', ?2, ?2)",
+        params![course.id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+         VALUES ('sec_hitl', 'mat_hitl', NULL, 0, 1, 'Intro', 1, 2)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO chunk (id, section_id, material_id, ord, page_start, page_end, text, token_count)
+         VALUES ('chk_hitl_1', 'sec_hitl', 'mat_hitl', 0, 1, 1, 'Transformer scaling laws improve with data quality.', 18)",
+        [],
+    )
+    .unwrap();
+
+    // Register a custom HITL skill with retrieve -> llm -> checkpoint -> render
+    let yaml = r#"
+id: custom.hitl-checkpoint-test
+version: "2.0.0"
+name:
+  zh-CN: "检查点测试"
+  en-US: "Checkpoint Test"
+description:
+  zh-CN: "测试人工审批暂停与恢复"
+  en-US: "Test HITL checkpoint pause and resume"
+stage: learn
+scope:
+  - material
+steps:
+  - id: ctx
+    use: retrieve
+  - id: draft
+    use: llm
+    role: main
+    prompt: "prompts/draft-{{ out_lang }}.md.j2"
+  - id: approve_outline
+    use: checkpoint
+    with:
+      kind: outline_approval
+      prompt: "Please approve the outline below"
+      candidateDraft: "{{ draft.output }}"
+  - id: finalize
+    use: render
+    with:
+      template: |
+        # Final Document
+        Draft: {{ draft.output }}
+        Approved: {{ step_outputs.approve_outline.approved }}
+        Reviewer Note: {{ step_outputs.approve_outline.reviewerNote }}
+output:
+  type: document
+  from: "{{ finalize.output }}"
+"#;
+    let prompts_json = serde_json::json!({
+        "prompts/draft-en-US.md.j2": "<!-- KS_SYSTEM -->\nDraft a concise outline.\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}",
+        "prompts/draft-zh-CN.md.j2": "<!-- KS_SYSTEM -->\n起草简要大纲。\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}"
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO skill (
+            id, slug, version, source, stage, scope_json,
+            name_json, description_json, definition_yaml, prompt_templates_json,
+            enabled, created_at, updated_at
+         ) VALUES (
+            'sk_hitl_1', 'custom.hitl-checkpoint-test', '2.0.0', 'custom', 'learn', '[\"material\"]',
+            '{\"zh-CN\":\"检查点测试\",\"en-US\":\"Checkpoint Test\"}',
+            '{\"zh-CN\":\"测试\",\"en-US\":\"Test\"}',
+            ?1, ?2, 1, ?3, ?3
+         )",
+        params![yaml, prompts_json, now],
+    )
+    .unwrap();
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let server = MockServer::start().await;
+    {
+        let counter = Arc::clone(&llm_calls);
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_req: &Request| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{ "message": { "content": "Outline v1: Scaling & Data Quality" } }],
+                    "usage": { "prompt_tokens": 40, "completion_tokens": 20 }
+                }))
+            })
+            .mount(&server)
+            .await;
+    }
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    let events_phase1: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let emit1: TaskEmitter = {
+        let log = Arc::clone(&events_phase1);
+        Arc::new(move |ev: TaskEvent| {
+            let tag = match ev {
+                TaskEvent::Started { .. } => "Started",
+                TaskEvent::StepStarted { .. } => "StepStarted",
+                TaskEvent::StepCompleted { .. } => "StepCompleted",
+                TaskEvent::StepFailed { .. } => "StepFailed",
+                TaskEvent::Completed { .. } => "Completed",
+                TaskEvent::Failed { .. } => "Failed",
+                TaskEvent::Cancelled { .. } => "Cancelled",
+            };
+            log.lock().unwrap().push(tag.to_string());
+        })
+    };
+
+    // Phase 1: Run until HITL checkpoint pause
+    let paused_view = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "custom.hitl-checkpoint-test".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_hitl".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: Some("HITL Doc".to_string()),
+        },
+        emit1,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(paused_view.status, TaskStatus::AwaitingApproval);
+    assert!(paused_view.error_code.is_none());
+    assert!(paused_view.artifact_id.is_none());
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+
+    let p1_events = events_phase1.lock().unwrap().clone();
+    assert!(p1_events.contains(&"StepStarted".to_string()));
+    assert!(!p1_events.contains(&"Completed".to_string()));
+    assert!(!p1_events.contains(&"Failed".to_string()));
+
+    // Verify checkpoint_payload_json persisted cleanly on the paused checkpoint step
+    {
+        let conn = state.db.lock().unwrap();
+        let detail = task_get(&conn, &paused_view.id).unwrap();
+        assert_eq!(detail.task.status, TaskStatus::AwaitingApproval);
+        let cp_step = detail
+            .steps
+            .iter()
+            .find(|s| s.step_key == "approve_outline")
+            .unwrap();
+        assert_eq!(cp_step.status, TaskStepStatus::Paused);
+        assert!(cp_step.checkpoint_decision_json.is_none());
+        let payload_raw = cp_step.checkpoint_payload_json.as_deref().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(payload_raw).unwrap();
+        assert_eq!(payload["kind"], "outline_approval");
+        assert_eq!(payload["candidateDraft"], "Outline v1: Scaling & Data Quality");
+
+        // Crash recovery must NOT overwrite `awaiting_approval` with crash-recovery `paused`!
+        let recovered = recover_interrupted_tasks(&conn).unwrap();
+        assert_eq!(recovered, 0);
+        assert_eq!(
+            task_get(&conn, &paused_view.id).unwrap().task.status,
+            TaskStatus::AwaitingApproval
+        );
+    }
+
+    // Standard resume must reject awaiting_approval (must approve via task_approve_checkpoint)
+    let bad_resume =
+        resume_task_to_completion(Arc::clone(&state), paused_view.id.clone(), noop_emitter()).await;
+    assert_eq!(bad_resume.unwrap_err().code, "task_invalid_state");
+
+    // Phase 2: Approve checkpoint with human decision and resume cleanly to completion
+    let decision_json = serde_json::json!({
+        "approved": true,
+        "reviewerNote": "Emphasize data filtering ablation"
+    })
+    .to_string();
+    let completed_view = task_approve_checkpoint(
+        &state,
+        &paused_view.id,
+        &decision_json,
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(completed_view.status, TaskStatus::Completed);
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        1,
+        "already-completed upstream LLM step must NOT be re-executed on checkpoint resume"
+    );
+
+    let aid = completed_view.artifact_id.expect("final artifact should be persisted");
+    {
+        let conn = state.db.lock().unwrap();
+        let detail = task_get(&conn, &paused_view.id).unwrap();
+        let cp_step = detail
+            .steps
+            .iter()
+            .find(|s| s.step_key == "approve_outline")
+            .unwrap();
+        assert_eq!(cp_step.status, TaskStepStatus::Completed);
+        assert_eq!(
+            cp_step.checkpoint_decision_json.as_deref(),
+            Some(decision_json.as_str())
+        );
+
+        let artifact = artifact_get(&conn, &aid).unwrap();
+        assert!(
+            artifact.content_md.contains("Outline v1: Scaling & Data Quality"),
+            "unexpected content_md:\n{}",
+            artifact.content_md
+        );
+        assert!(
+            artifact.content_md.contains("Approved: True")
+                || artifact.content_md.contains("Approved: true"),
+            "unexpected content_md:\n{}",
+            artifact.content_md
+        );
+        assert!(
+            artifact
+                .content_md
+                .contains("Reviewer Note: Emphasize data filtering ablation"),
+            "unexpected content_md:\n{}",
+            artifact.content_md
+        );
+    }
+
+    // Phase 3: Also verify an `awaiting_approval` task can be cancelled cleanly
+    let paused2 = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "custom.hitl-checkpoint-test".to_string(),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_hitl".to_string(),
+            section_ids: None,
+            detail: None,
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: Some("HITL Cancel Test".to_string()),
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(paused2.status, TaskStatus::AwaitingApproval);
+
+    let cancelled = cancel_task(&state, &paused2.id, &noop_emitter()).unwrap();
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
 }

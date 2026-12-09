@@ -4,18 +4,70 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
-const MIGRATIONS: &[(i32, &str)] = &[
-    (1, include_str!("../migrations/0001_init.sql")),
-    (2, include_str!("../migrations/0002_m1.sql")),
-    (3, include_str!("../migrations/0003_m2.sql")),
-    (4, include_str!("../migrations/0004_m3.sql")),
-    (5, include_str!("../migrations/0005_m4_tutor.sql")),
-    (6, include_str!("../migrations/0006_m5_skills.sql")),
-    (7, include_str!("../migrations/0007_community_skills.sql")),
-    (8, include_str!("../migrations/0008_interactive_and_skills.sql")),
-    (9, include_str!("../migrations/0009_research_hub.sql")),
+struct Migration {
+    version: i32,
+    sql: &'static str,
+    disable_foreign_keys: bool,
+}
+
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("../migrations/0001_init.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("../migrations/0002_m1.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("../migrations/0003_m2.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 4,
+        sql: include_str!("../migrations/0004_m3.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 5,
+        sql: include_str!("../migrations/0005_m4_tutor.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 6,
+        sql: include_str!("../migrations/0006_m5_skills.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 7,
+        sql: include_str!("../migrations/0007_community_skills.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 8,
+        sql: include_str!("../migrations/0008_interactive_and_skills.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 9,
+        sql: include_str!("../migrations/0009_research_hub.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 10,
+        sql: include_str!("../migrations/0010_agent_runtime_and_mastery.sql"),
+        disable_foreign_keys: true,
+    },
+    Migration {
+        version: 11,
+        sql: include_str!("../migrations/0011_research_workbench.sql"),
+        disable_foreign_keys: false,
+    },
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -66,12 +118,44 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
 
     let current_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
 
-    for &(version, sql) in MIGRATIONS {
-        if current_version < version {
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.pragma_update(None, "user_version", version)?;
-            tx.commit()?;
+    for migration in MIGRATIONS {
+        if current_version < migration.version {
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                let res: AppResult<()> = (|| {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(migration.sql)?;
+                    let fk_violations: Vec<(String, i64, String, i64)> = {
+                        let mut stmt = tx.prepare("PRAGMA foreign_key_check;")?;
+                        let rows = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                            ))
+                        })?;
+                        rows.collect::<Result<Vec<_>, _>>()?
+                    };
+                    if !fk_violations.is_empty() {
+                        return Err(AppError::db(format!(
+                            "Foreign key check failed during migration v{}: {:?}",
+                            migration.version, fk_violations
+                        )));
+                    }
+                    tx.pragma_update(None, "user_version", migration.version)?;
+                    tx.commit()?;
+                    Ok(())
+                })();
+                let reenable_res = conn.execute_batch("PRAGMA foreign_keys = ON;");
+                res?;
+                reenable_res?;
+            } else {
+                let tx = conn.transaction()?;
+                tx.execute_batch(migration.sql)?;
+                tx.pragma_update(None, "user_version", migration.version)?;
+                tx.commit()?;
+            }
         }
     }
 
@@ -89,7 +173,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 11);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -136,6 +220,13 @@ mod tests {
             "research_project_paper",
             "paper_citation_edge",
             "paper_note",
+            "learning_evidence",
+            "research_charter",
+            "research_screening",
+            "paper_evidence",
+            "result_fact",
+            "manuscript_section",
+            "claim_audit",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -157,7 +248,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 9);
+        assert_eq!(version_after, 11);
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {
@@ -301,10 +392,10 @@ mod tests {
         )
         .unwrap();
 
-        for &(version, sql) in &MIGRATIONS[..5] {
+        for migration in &MIGRATIONS[..5] {
             let tx = conn.transaction().unwrap();
-            tx.execute_batch(sql).unwrap();
-            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.execute_batch(migration.sql).unwrap();
+            tx.pragma_update(None, "user_version", migration.version).unwrap();
             tx.commit().unwrap();
         }
         let ver_v5: i32 = conn
@@ -328,11 +419,11 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("upgrading v5 -> v9 should succeed");
-        let ver_v9: i32 = conn
+        run_migrations(&mut conn).expect("upgrading v5 -> v11 should succeed");
+        let ver_latest: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_v9, 9);
+        assert_eq!(ver_latest, 11);
 
         let (slug, pt_json, skill_md, attribution_json): (
             String,
@@ -362,10 +453,10 @@ mod tests {
         )
         .unwrap();
 
-        for &(version, sql) in &MIGRATIONS[..8] {
+        for migration in &MIGRATIONS[..8] {
             let tx = conn.transaction().unwrap();
-            tx.execute_batch(sql).unwrap();
-            tx.pragma_update(None, "user_version", version).unwrap();
+            tx.execute_batch(migration.sql).unwrap();
+            tx.pragma_update(None, "user_version", migration.version).unwrap();
             tx.commit().unwrap();
         }
         let ver_v8: i32 = conn
@@ -373,11 +464,11 @@ mod tests {
             .unwrap();
         assert_eq!(ver_v8, 8);
 
-        run_migrations(&mut conn).expect("upgrading v8 -> v9 should succeed");
-        let ver_v9: i32 = conn
+        run_migrations(&mut conn).expect("upgrading v8 -> v11 should succeed");
+        let ver_latest: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_v9, 9);
+        assert_eq!(ver_latest, 11);
 
         for table in [
             "research_project",
@@ -385,6 +476,13 @@ mod tests {
             "research_project_paper",
             "paper_citation_edge",
             "paper_note",
+            "learning_evidence",
+            "research_charter",
+            "research_screening",
+            "paper_evidence",
+            "result_fact",
+            "manuscript_section",
+            "claim_audit",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -395,5 +493,225 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "missing upgraded table {table}");
         }
+    }
+
+    #[test]
+    fn upgrade_populated_v9_db_to_v11_preserves_all_rows_and_fk_integrity() {
+        ensure_sqlite_vec();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+        for migration in &MIGRATIONS[..9] {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(migration.sql).unwrap();
+            tx.pragma_update(None, "user_version", migration.version).unwrap();
+            tx.commit().unwrap();
+        }
+        let ver_v9: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v9, 9);
+
+        let now = now_millis();
+        // Populate existing v9 rows across task, task_step, artifact, tutor_session,
+        // tutor_message, course, knowledge_point, mistake, and research_project.
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c_v9', 'Algorithms', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('kp_v9', 'c_v9', 'Dynamic Programming', 'DP fundamentals', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task (
+                id, kind, skill_id, scope_kind, scope_id, title, status, params_json,
+                total_steps, completed_steps, created_at, updated_at
+             ) VALUES (
+                't_v9', 'skill', 'ks.learn.guide', 'course', 'c_v9', 'Existing Task', 'completed', '{}',
+                1, 1, ?1, ?1
+             )",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO task_step (
+                id, task_id, step_key, ord, title, step_kind, status, input_json, output_json,
+                created_at, updated_at
+             ) VALUES (
+                'ts_v9', 't_v9', 'draft', 0, 'Draft', 'llm', 'completed', '{}', '{\"text\":\"ok\"}',
+                ?1, ?1
+             )",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artifact (
+                id, course_id, task_id, skill_id, stage, output_type, title, content_md,
+                out_lang, created_at, updated_at
+             ) VALUES (
+                'art_v9', 'c_v9', 't_v9', 'ks.learn.guide', 'learn', 'guide', 'Guide', '# Hi',
+                'en-US', ?1, ?1
+             )",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tutor_session (id, title, scope_type, scope_id, created_at, updated_at)
+             VALUES ('sess_v9', 'Existing Tutor', 'course', 'c_v9', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tutor_message (
+                id, session_id, role, content, token_in, token_out, created_at, auto_selected_skills_json
+             ) VALUES (
+                'msg_v9', 'sess_v9', 'assistant', 'Hello student', 10, 20, '2026-01-01T00:00:01Z', '[\"ks.learn.guide\"]'
+             )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('m_v9', 'c_v9', 'kp_v9', 'open', 'knowledge_gap', 'What is O(n)?', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO research_project (id, title, status, created_at, updated_at)
+             VALUES ('rp_v9', 'LLM Reasoning Survey', 'active', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        // Confirm v9 rejects `awaiting_approval` and `tool` BEFORE upgrade
+        assert!(
+            conn.execute(
+                "INSERT INTO task (id, kind, scope_kind, scope_id, status, created_at, updated_at)
+                 VALUES ('t_bad', 'skill', 'course', 'c_v9', 'awaiting_approval', ?1, ?1)",
+                [now]
+            )
+            .is_err()
+        );
+        assert!(
+            conn.execute(
+                "INSERT INTO tutor_message (id, session_id, role, content, created_at)
+                 VALUES ('msg_bad', 'sess_v9', 'tool', '{}', '2026-01-01T00:00:02Z')",
+                []
+            )
+            .is_err()
+        );
+
+        // Upgrade v9 -> v11
+        run_migrations(&mut conn).expect("upgrading populated v9 -> v11 should succeed");
+
+        let ver_after: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_after, 11);
+
+        let fk_on: i32 = conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1, "PRAGMA foreign_keys must remain ON after migration");
+
+        let fk_errors: i64 = conn
+            .prepare("PRAGMA foreign_key_check;")
+            .unwrap()
+            .query_map([], |_| Ok(1i64))
+            .unwrap()
+            .count() as i64;
+        assert_eq!(fk_errors, 0, "foreign_key_check must pass with 0 violations");
+
+        // Verify ZERO data loss and preserved foreign keys (NOT cascade-deleted / NOT nulled)
+        let step_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_step WHERE id = 'ts_v9' AND task_id = 't_v9'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(step_count, 1, "existing task_step row must not be cascade-deleted");
+
+        let art_task_id: Option<String> = conn
+            .query_row("SELECT task_id FROM artifact WHERE id = 'art_v9'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(art_task_id.as_deref(), Some("t_v9"), "artifact.task_id must not be nulled");
+
+        let (agent_id, state_json): (String, String) = conn
+            .query_row("SELECT agent_id, state_json FROM tutor_session WHERE id = 'sess_v9'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(agent_id, "general_tutor");
+        assert_eq!(state_json, "{}");
+
+        let (msg_content, auto_skills, visibility): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT content, auto_selected_skills_json, visibility FROM tutor_message WHERE id = 'msg_v9'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(msg_content, "Hello student");
+        assert_eq!(auto_skills.as_deref(), Some("[\"ks.learn.guide\"]"));
+        assert_eq!(visibility, "visible");
+
+        // Verify new v10 constraints accept `awaiting_approval` and `tool`
+        conn.execute(
+            "INSERT INTO task (id, kind, scope_kind, scope_id, status, created_at, updated_at)
+             VALUES ('t_wait', 'skill', 'course', 'c_v9', 'awaiting_approval', ?1, ?1)",
+            [now],
+        )
+        .expect("task.status='awaiting_approval' should be accepted in v10+");
+
+        conn.execute(
+            "INSERT INTO tutor_message (id, session_id, role, content, tool_calls_json, tool_call_id, visibility, created_at)
+             VALUES ('msg_tool', 'sess_v9', 'tool', '{\"ok\":true}', NULL, 'call_1', 'internal', '2026-01-01T00:00:02Z')",
+            [],
+        )
+        .expect("tutor_message.role='tool' and visibility='internal' should be accepted in v10+");
+
+        // Verify new v10 mistake columns and learning_evidence FK work
+        conn.execute(
+            "UPDATE mistake SET flawed_rule = 'forgot base case', invariant_rule = 'check n=0', verified_by_attempt_id = 'att_1' WHERE id = 'm_v9'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO learning_evidence (id, kp_id, source_kind, score, difficulty_weight, hints_used, confidence, metadata_json, created_at)
+             VALUES ('ev_1', 'kp_v9', 'teachback', 0.9, 1.2, 0, 5, '{}', ?1)",
+            [now],
+        )
+        .unwrap();
+
+        // Verify v11 ON DELETE CASCADE from research_project
+        conn.execute(
+            "INSERT INTO research_charter (project_id, rq, target_venue, status, updated_at)
+             VALUES ('rp_v9', 'How does CoT scale?', 'acl', 'draft', ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO result_fact (id, project_id, fact_code, metric, value, status, created_at, updated_at)
+             VALUES ('rf_1', 'rp_v9', 'N001', 'accuracy', '94.2', 'observed', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM research_project WHERE id = 'rp_v9'", [])
+            .unwrap();
+        let charter_left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM research_charter WHERE project_id = 'rp_v9'", [], |r| r.get(0))
+            .unwrap();
+        let facts_left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM result_fact WHERE project_id = 'rp_v9'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(charter_left, 0);
+        assert_eq!(facts_left, 0);
+
+        // Re-running migrations again is a clean no-op
+        run_migrations(&mut conn).unwrap();
     }
 }

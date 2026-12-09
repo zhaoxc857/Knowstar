@@ -27,6 +27,8 @@ pub enum StepKind {
     Validate,
     Render,
     Vision,
+    Checkpoint,
+    AgentLoop,
 }
 
 impl StepKind {
@@ -40,6 +42,8 @@ impl StepKind {
             Self::Validate => "validate",
             Self::Render => "render",
             Self::Vision => "vision",
+            Self::Checkpoint => "checkpoint",
+            Self::AgentLoop => "agent_loop",
         }
     }
 }
@@ -380,7 +384,7 @@ fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> App
             for branch in &step.steps {
                 if matches!(
                     branch.step_use,
-                    StepKind::Map | StepKind::Reduce | StepKind::Parallel
+                    StepKind::Map | StepKind::Reduce | StepKind::Parallel | StepKind::Checkpoint
                 ) {
                     return Err(AppError::skill_invalid(format!(
                         "Parallel step '{}' cannot nest '{}' branch '{}'",
@@ -494,7 +498,7 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
                     ))
                 })?;
             match step.step_use {
-                StepKind::Llm => {
+                StepKind::Llm | StepKind::AgentLoop => {
                     let fmt = step
                         .output
                         .as_ref()
@@ -568,7 +572,8 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
                 | StepKind::Retrieve
                 | StepKind::Map
                 | StepKind::Parallel
-                | StepKind::Vision => {
+                | StepKind::Vision
+                | StepKind::Checkpoint => {
                     return Err(AppError::skill_invalid(format!(
                         "Structured output.type '{}' cannot use '{}' step '{}' as final output",
                         def.output.output_type,
@@ -3772,6 +3777,62 @@ output: { type: document, from: "{{ r.output }}" }
 "#;
         assert_eq!(
             parse_and_validate_skill_yaml(bad_reduce).unwrap_err().code,
+            "skill_invalid"
+        );
+    }
+
+    #[test]
+    fn skill_yaml_parses_checkpoint_and_agent_loop_steps_cleanly() {
+        let yaml = r#"
+id: custom.hitl-workflow
+version: "2.0.0"
+name: { zh-CN: "人工检查点", en-US: "HITL Workflow" }
+description: { zh-CN: "测试 Checkpoint 与 AgentLoop", en-US: "Test Checkpoint and AgentLoop" }
+stage: research
+scope: [research_project]
+steps:
+  - id: loop_step
+    use: agent_loop
+    role: main
+    with:
+      agent: literature-scout
+      maxTurns: 4
+  - id: gate
+    use: checkpoint
+    with:
+      kind: screening_review
+      prompt: "Review candidate papers before drafting"
+  - id: finalize
+    use: render
+    with:
+      template: "Approved: {{ step_outputs.gate.approved }}"
+output:
+  type: document
+  from: "{{ finalize.output }}"
+"#;
+        let def = parse_and_validate_skill_yaml(yaml).unwrap();
+        assert_eq!(def.steps[0].step_use, StepKind::AgentLoop);
+        assert_eq!(def.steps[1].step_use, StepKind::Checkpoint);
+        assert_eq!(def.steps[2].step_use, StepKind::Render);
+
+        // Nesting checkpoint inside parallel must fail validation
+        let bad_nested_cp = r#"
+id: custom.bad-cp
+version: "2.0.0"
+name: { zh-CN: "坏", en-US: "Bad" }
+description: { zh-CN: "坏", en-US: "Bad" }
+stage: research
+scope: [research_project]
+steps:
+  - id: par
+    use: parallel
+    steps:
+      - id: cp
+        use: checkpoint
+output: { type: document, from: "{{ par.output }}" }
+"#;
+        assert_eq!(
+            parse_and_validate_skill_yaml(bad_nested_cp).unwrap_err().code,
             "skill_invalid"
         );
     }

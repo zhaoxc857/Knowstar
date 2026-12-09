@@ -88,6 +88,8 @@ fn map_task_step_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskStepRecord
             attempts: row.get(11)?,
             error_code: row.get(12)?,
             error_message: row.get(13)?,
+            checkpoint_payload_json: row.get(16)?,
+            checkpoint_decision_json: row.get(17)?,
             created_at: row.get(14)?,
             updated_at: row.get(15)?,
         },
@@ -210,7 +212,8 @@ pub fn get_task_step_records(conn: &Connection, task_id: &str) -> AppResult<Vec<
     let mut stmt = conn.prepare(
         "SELECT id, task_id, step_key, ord, title, step_kind, status,
                 input_json, output_json, prompt_tokens, completion_tokens, attempts,
-                error_code, error_message, created_at, updated_at
+                error_code, error_message, created_at, updated_at,
+                checkpoint_payload_json, checkpoint_decision_json
          FROM task_step
          WHERE task_id = ?1
          ORDER BY ord ASC",
@@ -363,7 +366,7 @@ pub fn mark_task_cancelled(conn: &mut Connection, task_id: &str) -> AppResult<Ta
                  current_step_id = NULL,
                  finished_at = ?2,
                  updated_at = ?2
-             WHERE id = ?1 AND deleted_at IS NULL AND status IN ('queued', 'running', 'paused', 'failed')",
+             WHERE id = ?1 AND deleted_at IS NULL AND status IN ('queued', 'running', 'paused', 'awaiting_approval', 'failed')",
             params![task_id, now],
         )?;
     }
@@ -511,6 +514,141 @@ pub fn checkpoint_step_failed(
     let _ = recompute_task_progress(&tx, task_id, now)?;
     tx.commit()?;
     Ok(())
+}
+
+pub fn checkpoint_step_awaiting_approval(
+    conn: &mut Connection,
+    task_id: &str,
+    step_id: &str,
+    payload_json: &str,
+) -> AppResult<TaskView> {
+    let now = now_millis();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE task_step
+         SET status = 'paused',
+             checkpoint_payload_json = ?2,
+             attempts = attempts + 1,
+             error_code = NULL,
+             error_message = NULL,
+             started_at = COALESCE(started_at, ?3),
+             updated_at = ?3
+         WHERE id = ?1",
+        params![step_id, payload_json, now],
+    )?;
+    let changed = tx.execute(
+        "UPDATE task
+         SET status = 'awaiting_approval',
+             current_step_id = ?2,
+             error_code = NULL,
+             error_message = NULL,
+             updated_at = ?3
+         WHERE id = ?1 AND deleted_at IS NULL AND status = 'running'",
+        params![task_id, step_id, now],
+    )?;
+    if changed == 0 {
+        return Err(AppError::task_invalid_state(format!(
+            "Cannot pause task '{task_id}' for checkpoint approval (not running)"
+        )));
+    }
+    let _ = recompute_task_progress(&tx, task_id, now)?;
+    tx.commit()?;
+    get_task_view(conn, task_id)
+}
+
+pub fn approve_checkpoint_and_claim(
+    conn: &mut Connection,
+    task_id: &str,
+    decision_json: &str,
+) -> AppResult<(TaskView, TaskStepRecord, i64, i64)> {
+    serde_json::from_str::<serde_json::Value>(decision_json).map_err(|e| {
+        AppError::json_invalid(format!("Invalid checkpoint decision JSON: {e}"))
+    })?;
+
+    let current = get_task_view(conn, task_id)?;
+    if current.status != TaskStatus::AwaitingApproval {
+        return Err(AppError::task_invalid_state(format!(
+            "Cannot approve checkpoint for task in status '{}'",
+            current.status.as_str()
+        )));
+    }
+
+    let current_step_id: Option<String> = conn
+        .query_row(
+            "SELECT current_step_id FROM task WHERE id = ?1 AND deleted_at IS NULL",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    let steps = get_task_step_records(conn, task_id)?;
+    let target_step = current_step_id
+        .as_deref()
+        .and_then(|cid| {
+            steps
+                .iter()
+                .find(|s| s.view.id == cid && s.view.status == TaskStepStatus::Paused)
+        })
+        .or_else(|| {
+            steps.iter().find(|s| {
+                s.view.step_kind == "checkpoint" && s.view.status == TaskStepStatus::Paused
+            })
+        })
+        .cloned()
+        .ok_or_else(|| {
+            AppError::task_invalid_state(format!(
+                "No checkpoint step awaiting approval for task '{task_id}'"
+            ))
+        })?;
+
+    let now = now_millis();
+    let tx = conn.transaction()?;
+    let step_changed = tx.execute(
+        "UPDATE task_step
+         SET status = 'completed',
+             checkpoint_decision_json = ?2,
+             output_json = ?2,
+             error_code = NULL,
+             error_message = NULL,
+             finished_at = ?3,
+             updated_at = ?3
+         WHERE id = ?1 AND status = 'paused'",
+        params![&target_step.view.id, decision_json, now],
+    )?;
+    if step_changed == 0 {
+        return Err(AppError::task_invalid_state(
+            "Checkpoint step state changed concurrently before approval",
+        ));
+    }
+
+    let task_changed = tx.execute(
+        "UPDATE task
+         SET status = 'running',
+             current_step_id = NULL,
+             error_code = NULL,
+             error_message = NULL,
+             finished_at = NULL,
+             updated_at = ?2
+         WHERE id = ?1 AND deleted_at IS NULL AND status = 'awaiting_approval'",
+        params![task_id, now],
+    )?;
+    if task_changed == 0 {
+        return Err(AppError::task_invalid_state(
+            "Task state changed concurrently before checkpoint approval",
+        ));
+    }
+
+    let (done_cnt, total_cnt) = recompute_task_progress(&tx, task_id, now)?;
+    tx.commit()?;
+
+    let updated_view = get_task_view(conn, task_id)?;
+    let updated_step = get_task_step_records(conn, task_id)?
+        .into_iter()
+        .find(|s| s.view.id == target_step.view.id)
+        .unwrap_or(target_step);
+
+    Ok((updated_view, updated_step, done_cnt, total_cnt))
 }
 
 pub fn finalize_task_completed(

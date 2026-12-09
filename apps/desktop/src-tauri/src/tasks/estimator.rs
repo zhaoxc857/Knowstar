@@ -128,8 +128,10 @@ pub fn estimate_skill_cost_with_addons_and_papers(
     };
 
     let uses_v2_dag = skill.definition.steps.iter().any(|s| {
-        s.step_use == StepKind::Parallel
-            || (s.step_use == StepKind::Map && s.over.as_deref() == Some("papers"))
+        matches!(
+            s.step_use,
+            StepKind::Parallel | StepKind::Checkpoint | StepKind::AgentLoop
+        ) || (s.step_use == StepKind::Map && s.over.as_deref() == Some("papers"))
             || (s.step_use == StepKind::Reduce
                 && s.with.get("mode").and_then(|v| v.as_str()) == Some("llm_synthesize"))
     });
@@ -293,8 +295,16 @@ pub fn estimate_skill_cost_with_addons_and_papers(
                     };
                     record_call(step.role.as_deref(), &step.id, p, c)?;
                 }
-                StepKind::Retrieve | StepKind::Validate | StepKind::Render | StepKind::Vision => {
+                StepKind::Retrieve
+                | StepKind::Validate
+                | StepKind::Render
+                | StepKind::Vision
+                | StepKind::Checkpoint => {
                     step_count += 1;
+                }
+                StepKind::AgentLoop => {
+                    step_count += 1;
+                    record_call(step.role.as_deref(), &step.id, content_tokens + 600, 800)?;
                 }
             }
         }

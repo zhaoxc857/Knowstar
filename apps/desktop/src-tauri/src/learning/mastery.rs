@@ -5,6 +5,9 @@ use serde::Serialize;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::learning::evidence::{
+    LearningEvidenceSource, effective_evidence_score, evidence_source_weight,
+};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +62,7 @@ pub struct KnowledgeGraph {
 
 const ATTEMPT_RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
 const BASIC_ONLY_ATTEMPT_CAP: f64 = 0.75;
+const SCAFFOLDING_ONLY_EVIDENCE_CAP: f64 = 0.72;
 const PREREQ_GATED_MAX_SCORE: f64 = 0.75;
 
 pub fn tier_for_score(score: f64) -> &'static str {
@@ -91,6 +95,14 @@ struct AttemptAccumulator {
     weighted_score_sum: f64,
     weight_sum: f64,
     has_non_basic: bool,
+}
+
+#[derive(Default)]
+struct EvidenceAccumulator {
+    count: i64,
+    weighted_score_sum: f64,
+    weight_sum: f64,
+    has_non_scaffolding: bool,
 }
 
 struct KpRawRow {
@@ -291,6 +303,54 @@ fn compute_raw_kp_mastery_for_ids(
         }
     }
 
+    let mut evidence_stats: HashMap<String, EvidenceAccumulator> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT le.kp_id,
+                    le.source_kind,
+                    le.score,
+                    le.difficulty_weight,
+                    le.hints_used,
+                    le.created_at
+             FROM learning_evidence le
+             WHERE le.kp_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (kp_id, source_raw, score, difficulty_weight, hints_used, created_at) = row?;
+            let Ok(source_kind) = LearningEvidenceSource::from_db(&source_raw) else {
+                continue;
+            };
+            let eff_score = effective_evidence_score(source_kind, score, hints_used);
+            let recency_w = attempt_recency_weight(now_ms, created_at);
+            let source_w = evidence_source_weight(source_kind);
+            let diff_w = if difficulty_weight.is_finite() && difficulty_weight > 0.0 {
+                difficulty_weight
+            } else {
+                1.0
+            };
+            let w = recency_w * diff_w * source_w;
+
+            let entry = evidence_stats.entry(kp_id).or_default();
+            entry.count += 1;
+            entry.weighted_score_sum += eff_score * w;
+            entry.weight_sum += w;
+            if source_kind != LearningEvidenceSource::Scaffolding {
+                entry.has_non_scaffolding = true;
+            }
+        }
+    }
+
     let mut chunk_map: HashMap<String, Vec<String>> = HashMap::new();
     {
         let sql = format!(
@@ -342,11 +402,30 @@ fn compute_raw_kp_mastery_for_ids(
             0.0
         };
 
-        let base_score = match (attempt_count > 0, reviewed_card_count > 0) {
-            (true, true) => 0.55 * attempt_component + 0.45 * stability_norm,
-            (true, false) => attempt_component,
-            (false, true) => stability_norm,
-            (false, false) => 0.0,
+        let (evidence_count, evidence_component) = match evidence_stats.get(&kp.id) {
+            Some(acc) if acc.count > 0 && acc.weight_sum > 0.0 => {
+                let weighted_score = (acc.weighted_score_sum / acc.weight_sum).clamp(0.0, 1.0);
+                let evidence_factor = acc.weight_sum.clamp(0.0, 1.0);
+                let mut component = weighted_score * evidence_factor;
+                if !acc.has_non_scaffolding {
+                    component = component.min(SCAFFOLDING_ONLY_EVIDENCE_CAP);
+                }
+                (acc.count, component)
+            }
+            _ => (0, 0.0),
+        };
+
+        let base_score = match (attempt_count > 0, reviewed_card_count > 0, evidence_count > 0) {
+            (true, true, false) => 0.55 * attempt_component + 0.45 * stability_norm,
+            (true, false, false) => attempt_component,
+            (false, true, false) => stability_norm,
+            (false, false, false) => 0.0,
+            (false, false, true) => evidence_component,
+            (true, false, true) => 0.60 * attempt_component + 0.40 * evidence_component,
+            (false, true, true) => 0.55 * evidence_component + 0.45 * stability_norm,
+            (true, true, true) => {
+                0.40 * attempt_component + 0.30 * stability_norm + 0.30 * evidence_component
+            }
         };
 
         let mistake_penalty = if open_mistake_count > 0 {
@@ -1474,5 +1553,161 @@ mod tests {
         let dep_after = after.get("kp_dep").unwrap();
         assert_eq!(dep_after.tier, "mastered");
         assert!((dep_after.mastery_score - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mastery_integrates_teachback_transfer_and_scaffolding_hints_discount() {
+        use crate::learning::evidence::{
+            LearningEvidenceInput, LearningEvidenceSource, record_learning_evidence,
+        };
+
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("mastery_evidence.db")).unwrap();
+        let now = now_millis();
+        let day_ms = 86_400_000_i64;
+        let course = course_create(&conn, "Evidence Mastery Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('kp_tb', ?1, 'Teachback KP', 'Feynman teach-back', ?2, ?2),
+                    ('kp_tr_stale', ?1, 'Stale Transfer KP', 'Old transfer', ?2, ?2),
+                    ('kp_scaf_clean', ?1, 'Scaffolding No Hints', '0 hints', ?2, ?2),
+                    ('kp_scaf_hinted', ?1, 'Scaffolding Many Hints', '4 hints', ?2, ?2),
+                    ('kp_blend', ?1, 'Basic Attempt + Transfer', 'Blended', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        // 1. Fresh teachback evidence with score 0.92 achieves mastered
+        record_learning_evidence(
+            &conn,
+            LearningEvidenceInput {
+                kp_id: "kp_tb".to_string(),
+                source_kind: LearningEvidenceSource::Teachback,
+                score: 0.92,
+                difficulty_weight: Some(1.0),
+                hints_used: Some(0),
+                confidence: Some(5),
+                metadata_json: None,
+                created_at: Some(now),
+            },
+        )
+        .unwrap();
+
+        // 2. Stale 42-day-old transfer evidence decays below mastered
+        record_learning_evidence(
+            &conn,
+            LearningEvidenceInput {
+                kp_id: "kp_tr_stale".to_string(),
+                source_kind: LearningEvidenceSource::Transfer,
+                score: 1.0,
+                difficulty_weight: Some(1.0),
+                hints_used: Some(0),
+                confidence: Some(4),
+                metadata_json: None,
+                created_at: Some(now - 42 * day_ms),
+            },
+        )
+        .unwrap();
+
+        // 3. Scaffolding with 0 hints vs 4 hints (two sessions so weight_sum >= 1.0)
+        for _ in 0..2 {
+            record_learning_evidence(
+                &conn,
+                LearningEvidenceInput {
+                    kp_id: "kp_scaf_clean".to_string(),
+                    source_kind: LearningEvidenceSource::Scaffolding,
+                    score: 1.0,
+                    difficulty_weight: Some(1.0),
+                    hints_used: Some(0),
+                    confidence: None,
+                    metadata_json: None,
+                    created_at: Some(now),
+                },
+            )
+            .unwrap();
+            record_learning_evidence(
+                &conn,
+                LearningEvidenceInput {
+                    kp_id: "kp_scaf_hinted".to_string(),
+                    source_kind: LearningEvidenceSource::Scaffolding,
+                    score: 1.0,
+                    difficulty_weight: Some(1.0),
+                    hints_used: Some(4),
+                    confidence: None,
+                    metadata_json: None,
+                    created_at: Some(now),
+                },
+            )
+            .unwrap();
+        }
+
+        // 4. Basic MCQ attempt (capped at 0.70 alone) + strong transfer lifts into mastered
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_blend', ?1, 'mcq', 'basic', 'Basic Q', '[]', 'A', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id) VALUES ('q_blend', 'kp_blend')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('a_blend', 'q_blend', '\"A\"', 1, 1.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        record_learning_evidence(
+            &conn,
+            LearningEvidenceInput {
+                kp_id: "kp_blend".to_string(),
+                source_kind: LearningEvidenceSource::Transfer,
+                score: 0.95,
+                difficulty_weight: Some(1.0),
+                hints_used: Some(0),
+                confidence: Some(5),
+                metadata_json: None,
+                created_at: Some(now),
+            },
+        )
+        .unwrap();
+
+        let ids: Vec<String> = [
+            "kp_tb",
+            "kp_tr_stale",
+            "kp_scaf_clean",
+            "kp_scaf_hinted",
+            "kp_blend",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let metrics = compute_kp_mastery_for_ids(&conn, &ids, now).unwrap();
+
+        let tb = metrics.get("kp_tb").unwrap();
+        assert_eq!(tb.tier, "mastered");
+        assert!((tb.mastery_score - 0.92).abs() < 1e-6);
+
+        let stale = metrics.get("kp_tr_stale").unwrap();
+        assert_eq!(stale.tier, "weak");
+        assert!(stale.mastery_score < 0.25);
+
+        let scaf_clean = metrics.get("kp_scaf_clean").unwrap();
+        let scaf_hinted = metrics.get("kp_scaf_hinted").unwrap();
+        assert_eq!(scaf_clean.tier, "learning", "scaffolding-only should cap below mastered");
+        assert!(scaf_clean.mastery_score <= SCAFFOLDING_ONLY_EVIDENCE_CAP + 1e-6);
+        assert!(
+            scaf_clean.mastery_score > scaf_hinted.mastery_score + 0.15,
+            "scaffolding with 4 hints ({}) must be discounted below 0 hints ({})",
+            scaf_hinted.mastery_score,
+            scaf_clean.mastery_score
+        );
+
+        let blend = metrics.get("kp_blend").unwrap();
+        assert_eq!(blend.tier, "mastered");
+        assert!((blend.mastery_score - (0.60 * 0.70 + 0.40 * 0.95)).abs() < 1e-6);
     }
 }

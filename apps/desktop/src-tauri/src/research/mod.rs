@@ -3,8 +3,10 @@ pub mod citations;
 pub mod download;
 pub mod export;
 pub mod library;
+pub mod linter;
 pub mod providers;
 pub mod types;
+pub mod workbench;
 pub mod zotero;
 
 pub use bibtex::{
@@ -31,9 +33,21 @@ pub use library::{
     research_project_get, research_project_list, research_project_remove_paper,
     research_project_upsert, research_s2_key_set, research_s2_key_status,
 };
+pub use linter::{LintIssue, LintSeverity, ManuscriptLintReport, run_manuscript_linters};
 pub use providers::{
     ProviderEndpoints, import_by_identifier_with_endpoints, research_paper_import_by_identifier,
     research_paper_search, search_papers_with_endpoints,
 };
 pub use types::*;
+pub use workbench::{
+    CharterStatus, ClaimAudit, ClaimAuditStatus, ClaimAuditUpsertInput, ManuscriptSection,
+    ManuscriptSectionStatus, ManuscriptSectionUpsertInput, PaperEvidence, PaperEvidenceUpsertInput,
+    ResearchCharter, ResearchCharterUpsertInput, ResearchScreening, ResearchScreeningUpsertInput,
+    ResultFact, ResultFactImportReport, ResultFactStatus, ResultFactUpsertInput,
+    ScreeningDecisionItem, ScreeningStage, batch_decide_screening, get_charter,
+    import_result_facts_from_csv, import_result_facts_from_file, import_result_facts_from_json,
+    list_claim_audits, list_manuscript_sections, list_paper_evidence, list_result_facts,
+    list_screening, upsert_charter, upsert_claim_audit, upsert_manuscript_section,
+    upsert_paper_evidence, upsert_result_fact, upsert_screening,
+};
 pub use zotero::{research_paper_import_bib, research_zotero_scan_import};

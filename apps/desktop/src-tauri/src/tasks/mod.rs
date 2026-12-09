@@ -14,6 +14,7 @@ pub use repo::{
 pub use runner::{
     cancel_task, resume_task_bg, resume_task_to_completion, retry_failed_task_bg,
     retry_failed_task_to_completion, run_skill_task_to_completion, start_skill_task_bg,
+    task_approve_checkpoint, task_approve_checkpoint_bg,
 };
 pub use types::{
     ArtifactDetail, ArtifactSummary, CostEstimate, KnowledgePointView, ResolvedChunk,

@@ -1,3 +1,4 @@
+pub mod evidence;
 pub mod grading;
 pub mod mastery;
 pub mod mistakes;
@@ -12,6 +13,10 @@ mod m3b_tests;
 #[cfg(test)]
 mod tests;
 
+pub use evidence::{
+    KpEvidenceSummary, LearningEvidenceInput, LearningEvidenceRecord, LearningEvidenceSource,
+    list_learning_evidence_for_kp, record_learning_evidence, summarize_kp_evidence,
+};
 pub use grading::{
     AttemptAppealRequest, AttemptView, QuestionSubmitRequest, RubricCriterionItem, attempt_appeal,
     attempt_appeal_cancellable, question_submit_attempt, question_submit_attempt_cancellable,
