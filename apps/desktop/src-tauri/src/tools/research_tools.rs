@@ -24,8 +24,9 @@ use crate::research::types::{
 use crate::research::workbench::{
     CharterStatus, ClaimAuditStatus, ClaimAuditUpsertInput, ManuscriptSection,
     ManuscriptSectionStatus, ResearchCharterUpsertInput, ResearchScreeningUpsertInput,
-    ResultFactStatus, ScreeningStage, get_charter, list_manuscript_sections, list_result_facts,
-    list_screening, sha256_hex, upsert_charter, upsert_claim_audit, upsert_screening,
+    ResultFactStatus, ScreeningStage, get_charter, list_claim_audits, list_manuscript_sections,
+    list_result_facts, list_screening, sha256_hex, upsert_charter, upsert_claim_audit,
+    upsert_screening,
 };
 use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput, ToolRegistry};
 
@@ -789,9 +790,11 @@ impl AgentTool for ReadPaperSummaryTool {
                 let pool = list_screening(&conn, &ctx.scope_id, None)?;
                 let matched = pool.into_iter().find(|s| {
                     screening_id.as_deref().is_some_and(|sid| s.id == sid)
-                        || external_id
-                            .as_deref()
-                            .is_some_and(|ext| s.external_id.as_deref() == Some(ext))
+                        || external_id.as_deref().is_some_and(|ext| {
+                            s.external_id
+                                .as_deref()
+                                .is_some_and(|eid| eid.eq_ignore_ascii_case(ext))
+                        })
                         || title
                             .as_deref()
                             .is_some_and(|t| normalize_title_key(&s.title) == normalize_title_key(t))
@@ -1646,29 +1649,40 @@ impl AgentTool for RecordClaimAuditTool {
                 None
             };
 
-            // Reuse existing claim_audit row if matching (project_id, claim_hash) or (project_id, section_id, claim_code)
+            // Reuse existing claim_audit row scoped by (project_id, section_id, claim_hash | claim_code)
             let resolved_id = if explicit_id.is_some() {
                 explicit_id
-            } else {
+            } else if let Some(ref sid) = validated_section_id {
                 let by_hash: Option<String> = conn
                     .query_row(
-                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND claim_hash = ?2 LIMIT 1",
-                        params![&project_id, &claim_hash],
+                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND section_id = ?2 AND claim_hash = ?3 LIMIT 1",
+                        params![&project_id, sid, &claim_hash],
                         |r| r.get(0),
                     )
                     .optional()?;
                 if by_hash.is_some() {
                     by_hash
-                } else if let Some(ref sid) = validated_section_id {
+                } else {
                     conn.query_row(
                         "SELECT id FROM claim_audit WHERE project_id = ?1 AND section_id = ?2 AND claim_code = ?3 LIMIT 1",
                         params![&project_id, sid, &claim_code],
                         |r| r.get(0),
                     )
                     .optional()?
+                }
+            } else {
+                let by_hash: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND section_id IS NULL AND claim_hash = ?2 LIMIT 1",
+                        params![&project_id, &claim_hash],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if by_hash.is_some() {
+                    by_hash
                 } else {
                     conn.query_row(
-                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND claim_code = ?2 LIMIT 1",
+                        "SELECT id FROM claim_audit WHERE project_id = ?1 AND section_id IS NULL AND claim_code = ?2 LIMIT 1",
                         params![&project_id, &claim_code],
                         |r| r.get(0),
                     )
@@ -1883,6 +1897,13 @@ impl AgentTool for ProposeSectionDraftTool {
                     ))
                 })?;
 
+            if existing.status == ManuscriptSectionStatus::Locked {
+                return Err(AppError::invalid_input(format!(
+                    "Manuscript section '{}' ({}) is locked and cannot be drafted or modified",
+                    existing.title, existing.id
+                )));
+            }
+
             let mut merged_glossary = existing.glossary.clone();
             if let Some(patch) = glossary_patch {
                 for (k, v) in patch {
@@ -1936,9 +1957,9 @@ impl AgentTool for ProposeSectionDraftTool {
                     .or_else(|| {
                         conn.query_row(
                             "SELECT id FROM claim_audit
-                             WHERE project_id = ?1 AND claim_hash = ?2
+                             WHERE project_id = ?1 AND section_id = ?2 AND claim_hash = ?3
                              LIMIT 1",
-                            params![&project_id, claim_hash],
+                            params![&project_id, &updated_section.id, claim_hash],
                             |r| r.get(0),
                         )
                         .optional()
@@ -1962,6 +1983,22 @@ impl AgentTool for ProposeSectionDraftTool {
                     },
                 )?;
                 reset_claims.push(audit);
+            }
+
+            // Purge stale claim_audit rows for this section whose claim_code is no longer in draft_md
+            let active_codes: HashSet<&str> = parsed_claims
+                .iter()
+                .map(|(code, _, _)| code.as_str())
+                .collect();
+            let existing_section_audits =
+                list_claim_audits(&conn, &project_id, Some(&updated_section.id))?;
+            for old in existing_section_audits {
+                if !active_codes.contains(old.claim_code.as_str()) {
+                    conn.execute(
+                        "DELETE FROM claim_audit WHERE id = ?1 AND project_id = ?2",
+                        params![&old.id, &project_id],
+                    )?;
+                }
             }
 
             (updated_section, reset_claims)
@@ -2018,6 +2055,35 @@ fn record_task_charter_patch(task_id: Option<&str>, record: ProposedCharterPatch
 pub fn take_proposed_charter_patch(task_id: &str) -> Option<ProposedCharterPatchRecord> {
     let cache = TASK_CHARTER_PATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     cache.lock().ok()?.remove(task_id.trim())
+}
+
+fn parse_optional_json_or_string_list(
+    args: &serde_json::Value,
+    keys: &[&str],
+) -> AppResult<Option<serde_json::Value>> {
+    let Some(val) = keys.iter().find_map(|k| args.get(*k)) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                AppError::invalid_input(format!(
+                    "Invalid JSON string for '{}': {e}",
+                    keys[0]
+                ))
+            })?;
+            return Ok(Some(parsed));
+        }
+        return Ok(Some(json!([trimmed])));
+    }
+    Ok(Some(val.clone()))
 }
 
 fn parse_optional_json_value(
@@ -2134,7 +2200,7 @@ impl AgentTool for ProposeCharterPatchTool {
         let target_venue = opt_str(&args, &["targetVenue", "target_venue"]).map(ToOwned::to_owned);
         let rationale = opt_str(&args, &["rationale"]).map(ToOwned::to_owned);
 
-        let sub_questions: Option<Vec<String>> = match parse_optional_json_value(
+        let sub_questions: Option<Vec<String>> = match parse_optional_json_or_string_list(
             &args,
             &["subQuestions", "sub_questions", "sub_questions_json"],
         )? {
@@ -2165,7 +2231,7 @@ impl AgentTool for ProposeCharterPatchTool {
             ],
         )?;
         let hypotheses =
-            parse_optional_json_value(&args, &["hypotheses", "hypotheses_json"])?;
+            parse_optional_json_or_string_list(&args, &["hypotheses", "hypotheses_json"])?;
         let protocol = parse_optional_json_value(&args, &["protocol", "protocol_json"])?;
 
         let mut patch_map = serde_json::Map::new();
@@ -3064,5 +3130,416 @@ mod tests {
                 "expected '{expected}' in search_academic_providers schema enum"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r2_07_record_claim_audit_and_propose_section_draft_isolate_sections_and_purge_stale_claims() {
+        let (state, _dir) = test_state();
+        let (project_id, sec_a_id, sec_b_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Section Isolation & Purge".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sa = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(0),
+                    slug: "intro".to_string(),
+                    title: "Intro".to_string(),
+                    draft_md: Some("[claim:C1] Shared claim text.\n[claim:C2] Obsolete second claim.".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sb = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(1),
+                    slug: "method".to_string(),
+                    title: "Method".to_string(),
+                    draft_md: Some("[claim:C1] Shared claim text.".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p.id, sa.id, sb.id)
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let auditor_allowed = &agents.get("claim-citation-auditor").unwrap().allowed_tools;
+        let drafter_allowed = &agents.get("manuscript-drafter").unwrap().allowed_tools;
+        let auditor_ctx = project_ctx(&state, &project_id, "claim-citation-auditor");
+        let drafter_ctx = project_ctx(&state, &project_id, "manuscript-drafter");
+
+        let shared_hash = sha256_hex("Shared claim text.".as_bytes());
+
+        // Record identical claim_hash in sec_a and sec_b -> must create TWO separate rows!
+        for (cid, sid, status) in [
+            ("r_a", &sec_a_id, "supported"),
+            ("r_b", &sec_b_id, "overclaimed"),
+        ] {
+            reg.dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: cid.to_string(),
+                    name: "record_claim_audit".to_string(),
+                    arguments_json: json!({
+                        "sectionId": sid,
+                        "claimCode": "C1",
+                        "claimText": "Shared claim text.",
+                        "claimHash": shared_hash,
+                        "auditStatus": status,
+                    })
+                    .to_string(),
+                },
+                &auditor_ctx,
+            )
+            .await
+            .unwrap();
+        }
+        // Also record C2 in sec_a so we can verify stale purge on redraft
+        reg.dispatch_allowed(
+            auditor_allowed,
+            &ToolCall {
+                id: "r_a2".to_string(),
+                name: "record_claim_audit".to_string(),
+                arguments_json: json!({
+                    "sectionId": sec_a_id,
+                    "claimCode": "C2",
+                    "claimText": "Obsolete second claim.",
+                    "auditStatus": "supported",
+                })
+                .to_string(),
+            },
+            &auditor_ctx,
+        )
+        .await
+        .unwrap();
+
+        {
+            let conn = state.db.lock().unwrap();
+            let a_audits = list_claim_audits(&conn, &project_id, Some(&sec_a_id)).unwrap();
+            let b_audits = list_claim_audits(&conn, &project_id, Some(&sec_b_id)).unwrap();
+            assert_eq!(a_audits.len(), 2);
+            assert_eq!(b_audits.len(), 1);
+            assert_eq!(b_audits[0].audit_status, ClaimAuditStatus::Overclaimed);
+        }
+
+        // Redraft sec_a keeping only C1 -> C1 resets to unverified, C2 is purged, sec_b remains untouched!
+        reg.dispatch_allowed(
+            drafter_allowed,
+            &ToolCall {
+                id: "d_redraft".to_string(),
+                name: "propose_section_draft".to_string(),
+                arguments_json: json!({
+                    "sectionId": sec_a_id,
+                    "draftMd": "[claim:C1] Shared claim text."
+                })
+                .to_string(),
+            },
+            &drafter_ctx,
+        )
+        .await
+        .unwrap();
+
+        let conn = state.db.lock().unwrap();
+        let a_after = list_claim_audits(&conn, &project_id, Some(&sec_a_id)).unwrap();
+        let b_after = list_claim_audits(&conn, &project_id, Some(&sec_b_id)).unwrap();
+        assert_eq!(a_after.len(), 1);
+        assert_eq!(a_after[0].claim_code, "C1");
+        assert_eq!(a_after[0].audit_status, ClaimAuditStatus::Unverified);
+        assert_eq!(b_after.len(), 1);
+        assert_eq!(b_after[0].audit_status, ClaimAuditStatus::Overclaimed);
+    }
+
+    #[tokio::test]
+    async fn r2_09_read_paper_summary_matches_external_id_case_insensitively() {
+        let (state, _dir) = test_state();
+        let project_id = seed_project(&state, "Case Insensitive Screening");
+        {
+            let conn = state.db.lock().unwrap();
+            upsert_screening(
+                &conn,
+                ResearchScreeningUpsertInput {
+                    id: None,
+                    project_id: project_id.clone(),
+                    paper_id: None,
+                    external_id: Some("DOI:10.48550/ArXiv.2407.08608".to_string()),
+                    title: "FlashAttention-3 Case Study".to_string(),
+                    authors: Some(vec!["Jay Shah".to_string()]),
+                    year: Some(2024),
+                    venue: Some("NeurIPS".to_string()),
+                    query_provenance: Some("openalex:fa3".to_string()),
+                    stage: Some(ScreeningStage::Candidate),
+                    reason: None,
+                    decided_by: Some("agent".to_string()),
+                },
+            )
+            .unwrap();
+        }
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let scout_allowed = &agents
+            .get("literature-scout")
+            .unwrap()
+            .allowed_tools;
+        let ctx = project_ctx(&state, &project_id, "literature-scout");
+
+        let out = reg
+            .dispatch_allowed(
+                scout_allowed,
+                &ToolCall {
+                    id: "rps_case".to_string(),
+                    name: "read_paper_summary".to_string(),
+                    arguments_json: json!({
+                        "externalId": "doi:10.48550/arxiv.2407.08608"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let val = out.structured.unwrap();
+        assert_eq!(val["source"], "screening_candidate");
+        assert_eq!(val["screening"]["title"], "FlashAttention-3 Case Study");
+    }
+
+    #[tokio::test]
+    async fn r2_10_propose_section_draft_rejects_locked_section() {
+        let (state, _dir) = test_state();
+        let (project_id, locked_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Locked Draft Guard".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(0),
+                    slug: "intro".to_string(),
+                    title: "Intro".to_string(),
+                    draft_md: Some("Locked immutable prose.".to_string()),
+                    status: Some(ManuscriptSectionStatus::Locked),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p.id, sec.id)
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let drafter_allowed = &agents
+            .get("manuscript-drafter")
+            .unwrap()
+            .allowed_tools;
+        let ctx = project_ctx(&state, &project_id, "manuscript-drafter");
+
+        let err = reg
+            .dispatch_allowed(
+                drafter_allowed,
+                &ToolCall {
+                    id: "d_lock".to_string(),
+                    name: "propose_section_draft".to_string(),
+                    arguments_json: json!({
+                        "sectionId": locked_id,
+                        "draftMd": "Attempted overwrite"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(err.message.contains("locked"));
+
+        let conn = state.db.lock().unwrap();
+        let sections = list_manuscript_sections(&conn, &project_id).unwrap();
+        assert_eq!(sections[0].draft_md, "Locked immutable prose.");
+        assert_eq!(sections[0].status, ManuscriptSectionStatus::Locked);
+    }
+
+    #[tokio::test]
+    async fn r2_11_propose_charter_patch_coerces_plain_strings_and_rejects_malformed_json() {
+        let (state, _dir) = test_state();
+        let project_id = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Hypotheses Coercion".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_charter(
+                &conn,
+                ResearchCharterUpsertInput {
+                    project_id: p.id.clone(),
+                    status: Some(CharterStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            p.id
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let advisor_allowed = &agents
+            .get("research-design-advisor")
+            .unwrap()
+            .allowed_tools;
+        let ctx = project_ctx(&state, &project_id, "research-design-advisor");
+
+        let ok_out = reg
+            .dispatch_allowed(
+                advisor_allowed,
+                &ToolCall {
+                    id: "cp_plain".to_string(),
+                    name: "propose_charter_patch".to_string(),
+                    arguments_json: json!({
+                        "hypotheses": "H1: Sparse routing reduces prefill latency by >= 30%",
+                        "subQuestions": "Q1: What is accuracy drop at 128k?"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_out.structured.unwrap()["applied"], true);
+
+        {
+            let conn = state.db.lock().unwrap();
+            let c = get_charter(&conn, &project_id).unwrap().unwrap();
+            assert_eq!(
+                c.hypotheses,
+                json!(["H1: Sparse routing reduces prefill latency by >= 30%"])
+            );
+            assert_eq!(
+                c.sub_questions,
+                vec!["Q1: What is accuracy drop at 128k?".to_string()]
+            );
+        }
+
+        // Malformed JSON starting with '[' or '{' still returns invalid_input
+        let err = reg
+            .dispatch_allowed(
+                advisor_allowed,
+                &ToolCall {
+                    id: "cp_bad".to_string(),
+                    name: "propose_charter_patch".to_string(),
+                    arguments_json: json!({
+                        "hypotheses": "[unclosed json array"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn m2_unscoped_record_claim_audit_does_not_overwrite_section_scoped_row() {
+        let (state, _dir) = test_state();
+        let (project_id, sec_a_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Unscoped Claim Isolation".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(0),
+                    slug: "intro".to_string(),
+                    title: "Intro".to_string(),
+                    draft_md: Some("[claim:C1] Original section A claim.".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    id: None,
+                    project_id: p.id.clone(),
+                    section_id: Some(sec.id.clone()),
+                    claim_code: "C1".to_string(),
+                    claim_text: "Original section A claim.".to_string(),
+                    claim_hash: None,
+                    evidence_links: Some(json!(["chunk:ck_1"])),
+                    audit_status: Some(ClaimAuditStatus::Supported),
+                    auditor_note: Some("Section A verified".to_string()),
+                    review_items: None,
+                },
+            )
+            .unwrap();
+            (p.id, sec.id)
+        };
+
+        let reg = ToolRegistry::with_research_tools();
+        let agents = AgentRegistry::builtin();
+        let auditor_allowed = &agents.get("claim-citation-auditor").unwrap().allowed_tools;
+        let ctx = project_ctx(&state, &project_id, "claim-citation-auditor");
+
+        // Unscoped record_claim_audit (sectionId omitted) with same claimCode="C1"
+        let out = reg
+            .dispatch_allowed(
+                auditor_allowed,
+                &ToolCall {
+                    id: "u_c1".to_string(),
+                    name: "record_claim_audit".to_string(),
+                    arguments_json: json!({
+                        "claimCode": "C1",
+                        "claimText": "Unscoped global claim text.",
+                        "auditStatus": "overclaimed",
+                        "auditorNote": "Unscoped verdict"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!out.is_error);
+
+        let conn = state.db.lock().unwrap();
+        let sec_a_audits = list_claim_audits(&conn, &project_id, Some(&sec_a_id)).unwrap();
+        assert_eq!(sec_a_audits.len(), 1);
+        assert_eq!(sec_a_audits[0].section_id.as_deref(), Some(sec_a_id.as_str()));
+        assert_eq!(sec_a_audits[0].claim_text, "Original section A claim.");
+        assert_eq!(sec_a_audits[0].audit_status, ClaimAuditStatus::Supported);
+
+        let all_audits = list_claim_audits(&conn, &project_id, None).unwrap();
+        assert_eq!(all_audits.len(), 2);
+        let unscoped = all_audits.iter().find(|a| a.section_id.is_none()).unwrap();
+        assert_eq!(unscoped.claim_text, "Unscoped global claim text.");
+        assert_eq!(unscoped.audit_status, ClaimAuditStatus::Overclaimed);
     }
 }

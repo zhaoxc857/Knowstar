@@ -15,9 +15,9 @@
    - 对每篇候选文献调用 `record_screening_candidate` 写入初筛池，必须准确填写：
      - 真实元数据（`title`、`authors`、`year`、`venue`、`external_id`），**严禁编造任何不存在的论文、作者、DOI 或年份**；
      - 精确的检索来源追溯 (`query_provenance`，标明由哪条查询式或哪篇种子论文滚雪球获得)；
-     - 清晰的建议阶段（`candidate` / `ta_in` / `ta_out`）与对应章程标准的简明理由 (`reason`)。
+     - 清晰的建议阶段（`candidate` / `ta_in` / `ta_out`）与对应章程标准的简明理由 (`reason`)。其中 `candidate` 仅用于待人类研究者进一步裁决的待定条目，唯有在检查点明确批准为 `ta_in` / `ft_in` 的文献才会导入项目文献库。
 5. **人工审批检查点 (`hitl_screening_approval`)**：
-   - 在完成初筛记录后，输出清晰的 PRISMA 漏斗摘要（检索总数、去重后数量、建议纳入 `ta_in` 与建议排除 `ta_out` 列表及理由），明确提示等待研究者在检查点审批，绝不越权自动定稿或改写手稿。
+   - 在完成初筛记录后，输出清晰的 PRISMA 漏斗摘要（检索总数、去重后数量、建议纳入 `ta_in`、建议排除 `ta_out` 及待定 `candidate` 列表与理由），明确提示研究者可在 `awaiting_approval` 检查点批准、调整阶段或驳回取消，绝不越权自动定稿或导入文献。
 
 {% if charterContext %}
 ## 研究章程与范围约束

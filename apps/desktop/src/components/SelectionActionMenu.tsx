@@ -285,8 +285,13 @@ export function SelectionActionMenu({
           isOpen={Boolean(walkthroughText)}
           onClose={() => setWalkthroughText(null)}
           agentId="socratic-coach"
-          scopeKind={scopeKind ?? "global"}
-          scopeId={scopeId ?? null}
+          scopeKind={
+            scopeId === "__research_library__" ||
+            (scopeKind === "course" && scopeId === "__research_library__")
+              ? "global"
+              : (scopeKind ?? "global")
+          }
+          scopeId={scopeId === "__research_library__" ? null : (scopeId ?? null)}
           selectedText={walkthroughText}
           title={t("agentsLearning.guidedWalkthroughTrigger")}
         />

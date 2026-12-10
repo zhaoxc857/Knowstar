@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -599,8 +599,89 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     );
 
     expect(await screen.findByTestId("feynman-defense-mode-badge")).toBeInTheDocument();
+    expect(screen.getByTestId("feynman-transfer-context-banner")).toHaveTextContent(
+      "Spot the Flaw Step 3 applied eigendecomposition to a rectangular matrix.",
+    );
     await waitFor(() => expect(startInputs).toHaveLength(1));
     expect(startInputs[0].defenseMode).toBe(true);
     expect(startInputs[0].transferContext).toContain("Spot the Flaw Step 3");
+  });
+
+  it("displays transferContext banner only in defenseMode and resets modal state cleanly on close", async () => {
+    const startInputs: AgentSessionStartInput[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: AgentSessionStartInput }).input;
+        startInputs.push(input);
+        return makeSnapshot({
+          session: {
+            ...makeSnapshot().session,
+            id: `sess_${startInputs.length}`,
+          },
+          agentId: "feynman-examiner",
+          agentName: "费曼互教考官",
+          phase: "elicit_explanation",
+          phaseTitle: "引导费曼复述",
+          defenseMode: Boolean(input.defenseMode),
+        });
+      }
+      return undefined;
+    });
+
+    function ModalHarness() {
+      const [isOpen, setIsOpen] = useState(true);
+      const [defenseMode, setDefenseMode] = useState(true);
+      const [transferContext, setTransferContext] = useState(
+        "Cross-KP transfer check: connect SVD to PCA covariance.",
+      );
+      return (
+        <div>
+          <button
+            type="button"
+            data-testid="harness-close"
+            onClick={() => {
+              setIsOpen(false);
+              setDefenseMode(false);
+              setTransferContext("Should not show when defenseMode=false");
+            }}
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            data-testid="harness-reopen"
+            onClick={() => setIsOpen(true)}
+          >
+            Reopen
+          </button>
+          <SpecializedAgentModal
+            isOpen={isOpen}
+            onClose={() => setIsOpen(false)}
+            agentId="feynman-examiner"
+            kpId="kp_svd"
+            defenseMode={defenseMode}
+            transferContext={transferContext}
+          />
+        </div>
+      );
+    }
+
+    renderWithProviders(<ModalHarness />);
+
+    const banner = await screen.findByTestId("feynman-transfer-context-banner");
+    expect(banner).toHaveTextContent("Cross-KP transfer check: connect SVD to PCA covariance.");
+    const inputBox = await screen.findByTestId("agent-modal-input");
+    fireEvent.change(inputBox, { target: { value: "unsent draft text" } });
+    expect(inputBox).toHaveValue("unsent draft text");
+
+    // Close modal -> resets unsent input and unmounts modal
+    fireEvent.click(screen.getByTestId("harness-close"));
+    expect(screen.queryByTestId("specialized-agent-modal")).not.toBeInTheDocument();
+
+    // Reopen with defenseMode=false -> input cleared, transfer banner hidden, fresh session started
+    fireEvent.click(screen.getByTestId("harness-reopen"));
+    await waitFor(() => expect(startInputs).toHaveLength(2));
+    expect(await screen.findByTestId("agent-modal-input")).toHaveValue("");
+    expect(screen.queryByTestId("feynman-transfer-context-banner")).not.toBeInTheDocument();
   });
 });

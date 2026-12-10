@@ -927,6 +927,29 @@ export function DocRenderer({
     [autoResolveCitations, effectiveCitations, onNavigateCitation, resolving],
   );
 
+  const selectionScope = useMemo<{ scopeKind: string; scopeId: string | null }>(() => {
+    const ctx = selectionContext;
+    const isResearchContext =
+      ctx?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+      Boolean(ctx?.paperId || ctx?.researchProjectId);
+    if (ctx?.paperId) {
+      return { scopeKind: "paper", scopeId: ctx.paperId };
+    }
+    if (ctx?.researchProjectId) {
+      return { scopeKind: "research_project", scopeId: ctx.researchProjectId };
+    }
+    if (ctx?.planId) {
+      return { scopeKind: "plan", scopeId: ctx.planId };
+    }
+    if (ctx?.materialId && !isResearchContext) {
+      return { scopeKind: "material", scopeId: ctx.materialId };
+    }
+    if (ctx?.courseId && ctx.courseId !== RESEARCH_LIBRARY_COURSE_ID) {
+      return { scopeKind: "course", scopeId: ctx.courseId };
+    }
+    return { scopeKind: "global", scopeId: null };
+  }, [selectionContext]);
+
   const handleSelectionAction = useCallback(
     (action: SelectionActionType, selectedText: string) => {
       if (action === "addFlashcard" || action === "saveResearchNote") {
@@ -985,6 +1008,8 @@ export function DocRenderer({
           <>
             <SelectionActionMenu
               containerRef={containerRef}
+              scopeKind={selectionScope.scopeKind}
+              scopeId={selectionScope.scopeId}
               onAction={handleSelectionAction}
             />
             <FlashcardQuickModal

@@ -867,9 +867,9 @@ fn check_fact_bindings_and_table_drift(
     facts: &[ResultFact],
     issues: &mut Vec<LintIssue>,
 ) {
-    let fact_map: HashMap<&str, &ResultFact> = facts
+    let fact_map: HashMap<String, &ResultFact> = facts
         .iter()
-        .map(|f| (f.fact_code.as_str(), f))
+        .map(|f| (f.fact_code.trim().to_ascii_uppercase(), f))
         .collect();
 
     // Track explicit numeric values paired with each fact_code in tables vs prose
@@ -890,8 +890,9 @@ fn check_fact_bindings_and_table_drift(
             }
             let candidates = extract_candidate_numbers(line);
 
-            for (code, m_start, m_end) in markers {
-                let Some(&fact) = fact_map.get(code.as_str()) else {
+            for (raw_code, m_start, m_end) in markers {
+                let norm_code = raw_code.trim().to_ascii_uppercase();
+                let Some(&fact) = fact_map.get(&norm_code) else {
                     issues.push(LintIssue {
                         severity: LintSeverity::Error,
                         code: "missing_result_fact".to_string(),
@@ -899,7 +900,7 @@ fn check_fact_bindings_and_table_drift(
                         section_title: Some(sec.title.clone()),
                         line: Some(pl.line_no),
                         message: format!(
-                            "Fact marker '{{{{fact:{code}}}}}' does not exist in project result_fact ledger"
+                            "Fact marker '{{{{fact:{raw_code}}}}}' does not exist in project result_fact ledger"
                         ),
                         snippet: Some(truncate_snippet(pl.raw, 120)),
                     });
@@ -915,7 +916,7 @@ fn check_fact_bindings_and_table_drift(
                             section_title: Some(sec.title.clone()),
                             line: Some(pl.line_no),
                             message: format!(
-                                "Fact '{{{{fact:{code}}}}}' ({}) is still marked 'pending'",
+                                "Fact '{{{{fact:{raw_code}}}}}' ({}) is still marked 'pending'",
                                 fact.metric
                             ),
                             snippet: Some(truncate_snippet(pl.raw, 120)),
@@ -929,7 +930,7 @@ fn check_fact_bindings_and_table_drift(
                             section_title: Some(sec.title.clone()),
                             line: Some(pl.line_no),
                             message: format!(
-                                "Fact '{{{{fact:{code}}}}}' ({}) has status 'null' (missing observation)",
+                                "Fact '{{{{fact:{raw_code}}}}}' ({}) has status 'null' (missing observation)",
                                 fact.metric
                             ),
                             snippet: Some(truncate_snippet(pl.raw, 120)),
@@ -956,14 +957,14 @@ fn check_fact_bindings_and_table_drift(
 
                         if let Some(adj) = adjacent_num {
                             if pl.is_table_row {
-                                table_values_by_fact.entry(code.clone()).or_default().push((
+                                table_values_by_fact.entry(norm_code.clone()).or_default().push((
                                     adj.value,
                                     sec.id.clone(),
                                     pl.line_no,
                                     adj.raw.clone(),
                                 ));
                             } else {
-                                prose_values_by_fact.entry(code.clone()).or_default().push((
+                                prose_values_by_fact.entry(norm_code.clone()).or_default().push((
                                     adj.value,
                                     sec.id.clone(),
                                     pl.line_no,
@@ -983,7 +984,7 @@ fn check_fact_bindings_and_table_drift(
                                         section_title: Some(sec.title.clone()),
                                         line: Some(pl.line_no),
                                         message: format!(
-                                            "Numeric literal '{}' next to '{{{{fact:{code}}}}}' conflicts with verified result_fact value '{}' ({})",
+                                            "Numeric literal '{}' next to '{{{{fact:{raw_code}}}}}' conflicts with verified result_fact value '{}' ({})",
                                             adj.raw, fact.value, fact.metric
                                         ),
                                         snippet: Some(truncate_snippet(pl.raw, 120)),
@@ -2007,5 +2008,57 @@ mod tests {
                 report.issues
             );
         }
+    }
+
+    #[test]
+    fn r2_08_fact_markers_resolve_case_insensitively_without_false_missing_error() {
+        let conn = open_memory().unwrap();
+        let (project_id, _) = seed_project_with_chunk_and_paper(&conn);
+
+        upsert_charter(
+            &conn,
+            ResearchCharterUpsertInput {
+                project_id: project_id.clone(),
+                target_venue: Some("generic".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_result_fact(
+            &conn,
+            ResultFactUpsertInput {
+                project_id: project_id.clone(),
+                fact_code: Some("N001".to_string()),
+                metric: "Accuracy".to_string(),
+                value: "94.2".to_string(),
+                unit: Some("%".to_string()),
+                status: Some(ResultFactStatus::Observed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                project_id: project_id.clone(),
+                ord: Some(0),
+                slug: "results".to_string(),
+                title: "Results".to_string(),
+                draft_md: Some(
+                    "Lowercase {{fact:n001}} (94.2%) and uppercase {{fact:N001}} (94.2%) both resolve."
+                        .to_string(),
+                ),
+                status: Some(ManuscriptSectionStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let report = run_manuscript_linters(&conn, &project_id).unwrap();
+        assert!(
+            !report.issues.iter().any(|i| i.code == "missing_result_fact"),
+            "lowercase {{fact:n001}} must not trigger missing_result_fact: {:?}",
+            report.issues
+        );
     }
 }

@@ -276,6 +276,8 @@ export function SpecializedAgentModal({
       reqSeqRef.current += 1;
       setInput("");
       setErrorMsg(null);
+      setIsStarting(false);
+      setIsSending(false);
       return;
     }
     void startSession();
@@ -698,8 +700,10 @@ export function SpecializedAgentModal({
           </div>
         )}
 
-        {/* Optional Selected Excerpt / Learner Draft Context Banner */}
-        {(selectedText?.trim() || learnerDraft?.trim()) && (
+        {/* Optional Selected Excerpt / Learner Draft / Transfer Defense Context Banner */}
+        {(selectedText?.trim() ||
+          learnerDraft?.trim() ||
+          (isTransferDefense && transferContext?.trim())) && (
           <div className="space-y-1.5 border-b border-border bg-muted/20 px-5 py-2.5 text-xs">
             {selectedText?.trim() && (
               <div className="flex items-start gap-2 text-muted-foreground">
@@ -720,6 +724,20 @@ export function SpecializedAgentModal({
                     {t("agentsLearning.learnerDraftLabel")}:
                   </span>
                   <span className="line-clamp-2">{learnerDraft.trim()}</span>
+                </div>
+              </div>
+            )}
+            {isTransferDefense && transferContext?.trim() && (
+              <div
+                data-testid="feynman-transfer-context-banner"
+                className="flex items-start gap-2 text-muted-foreground"
+              >
+                <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                <div className="min-w-0 flex-1">
+                  <span className="mr-1.5 font-medium text-foreground">
+                    {t("p2Learning.transferDefenseBadge")}:
+                  </span>
+                  <span className="line-clamp-2">{transferContext.trim()}</span>
                 </div>
               </div>
             )}

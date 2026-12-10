@@ -88,10 +88,11 @@ def _run_step(
             proc.returncode != 0
             and attempt < max_attempts
             and "failed to remove file" in proc.stderr
-            and "os error 5" in proc.stderr
+            and ("os error 5" in proc.stderr or "os error 32" in proc.stderr)
         ):
+            err_code = "os error 32" if "os error 32" in proc.stderr else "os error 5"
             print(
-                f"[{name}] Transient Windows file-lock (`os error 5`) during cargo build; "
+                f"[{name}] Transient Windows file-lock (`{err_code}`) during cargo build; "
                 f"retrying ({attempt}/{max_attempts - 1})...",
                 file=sys.stderr,
             )

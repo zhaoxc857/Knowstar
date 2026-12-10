@@ -896,4 +896,506 @@ describe("Research Workbench Panels", () => {
     expect(screen.getByTestId("advisor-critique-text")).toHaveTextContent("EAGLE-2");
     expect(screen.getByTestId("advisor-proposed-patch")).toHaveTextContent("requiredBaselines");
   });
+
+  it("WorkbenchScoutPanel isolates awaitingTask to literature-scout, preserves candidate stage, supports HITL cancel, and edits hypotheses/protocol (R2-09, R2-11)", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let savedCharter: ResearchCharter = {
+      projectId: PROJECT_ID,
+      rq: "Initial RQ",
+      subQuestions: [],
+      scopeIn: null,
+      scopeOut: null,
+      screeningCriteria: {},
+      hypotheses: [{ id: "H1", statement: "Sparse routing cuts latency by 30%" }],
+      protocol: { datasets: ["LongBench"], seeds: [42, 43] },
+      targetVenue: "neurips",
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+    const screenings: ResearchScreening[] = [
+      {
+        id: "scr_cand",
+        projectId: PROJECT_ID,
+        paperId: null,
+        externalId: "doi:10.1000/cand",
+        title: "Untriaged Candidate Paper",
+        authors: ["Alice"],
+        year: 2024,
+        venue: "ICML",
+        queryProvenance: "openalex:sparse",
+        stage: "candidate",
+        reason: "Needs human triage",
+        decidedBy: "agent",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+      {
+        id: "scr_tain",
+        projectId: PROJECT_ID,
+        paperId: null,
+        externalId: "doi:10.1000/tain",
+        title: "Included Paper",
+        authors: ["Bob"],
+        year: 2024,
+        venue: "NeurIPS",
+        queryProvenance: "openalex:sparse",
+        stage: "ta_in",
+        reason: "Strong match",
+        decidedBy: "agent",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+    ];
+    let tasks: WorkbenchTaskView[] = [
+      {
+        ...AWAITING_SCOUT_TASK,
+        id: "task_unrelated_auditor",
+        skillId: "claim-citation-auditor",
+        status: "awaiting_approval",
+      },
+    ];
+    const approvedPayloads: Array<Record<string, unknown>> = [];
+    const cancelledTaskIds: string[] = [];
+    const charterSaves: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") return savedCharter;
+      if (cmd === "research_charter_upsert") {
+        const { input } = args as { input: Record<string, unknown> };
+        charterSaves.push(input);
+        savedCharter = { ...savedCharter, ...input } as ResearchCharter;
+        return savedCharter;
+      }
+      if (cmd === "research_screening_list") return screenings;
+      if (cmd === "research_evidence_list") return [];
+      if (cmd === "task_list") return tasks;
+      if (cmd === "research_approve_scout_checkpoint") {
+        const { input } = args as { input: Record<string, unknown> };
+        approvedPayloads.push(input);
+        tasks = [{ ...AWAITING_SCOUT_TASK, status: "completed" }];
+        return {
+          task: tasks[0],
+          updatedScreenings: screenings,
+          seededEvidence: [],
+        };
+      }
+      if (cmd === "task_cancel") {
+        const { taskId } = args as { taskId: string };
+        cancelledTaskIds.push(taskId);
+        tasks = [{ ...AWAITING_SCOUT_TASK, id: taskId, status: "cancelled" }];
+        return tasks[0];
+      }
+      return undefined;
+    });
+
+    const first = renderWithProviders(
+      <WorkbenchScoutPanel projectId={PROJECT_ID} projectPapers={[SAMPLE_PAPER]} />,
+    );
+
+    // 1. Renders hypotheses & protocol from charter and saves updated hypotheses/protocol
+    await screen.findByDisplayValue("Initial RQ");
+    const hypInput = screen.getByTestId("charter-hypotheses-input");
+    const protoInput = screen.getByTestId("charter-protocol-input");
+    await waitFor(() => {
+      expect((hypInput as HTMLTextAreaElement).value).toContain("Sparse routing cuts latency by 30%");
+    });
+    expect((protoInput as HTMLTextAreaElement).value).toContain("LongBench");
+
+    // Non-scout awaiting_approval task must NOT hijack the Scout HITL banner!
+    expect(screen.queryByTestId("scout-hitl-banner")).not.toBeInTheDocument();
+
+    fireEvent.change(hypInput, {
+      target: { value: '["H1: Updated hypothesis"]' },
+    });
+    fireEvent.change(protoInput, {
+      target: { value: '{"datasets":["MMLU"],"seeds":[1,2,3]}' },
+    });
+    fireEvent.click(screen.getByTestId("charter-save-btn"));
+    await waitFor(() => expect(charterSaves).toHaveLength(1));
+    expect(charterSaves[0].hypotheses).toEqual(["H1: Updated hypothesis"]);
+    expect(charterSaves[0].protocol).toEqual({ datasets: ["MMLU"], seeds: [1, 2, 3] });
+    first.unmount();
+
+    // 2. With a real literature-scout awaiting_approval task:
+    // Approving preserves untouched "candidate" stage (does NOT coerce to "ta_in")
+    tasks = [AWAITING_SCOUT_TASK];
+    const second = renderWithProviders(
+      <WorkbenchScoutPanel projectId={PROJECT_ID} projectPapers={[SAMPLE_PAPER]} />,
+    );
+    await screen.findByTestId("scout-hitl-banner");
+    fireEvent.click(screen.getByTestId("scout-approve-checkpoint-btn"));
+    await waitFor(() => expect(approvedPayloads).toHaveLength(1));
+    const decisions = approvedPayloads[0].decisions as Array<{
+      screeningId: string;
+      stage: string;
+    }>;
+    const candDecision = decisions.find((d) => d.screeningId === "scr_cand");
+    const taInDecision = decisions.find((d) => d.screeningId === "scr_tain");
+    expect(candDecision?.stage).toBe("candidate");
+    expect(taInDecision?.stage).toBe("ta_in");
+    second.unmount();
+
+    // 3. Cancel checkpoint button invokes task_cancel and dismisses HITL banner
+    tasks = [AWAITING_SCOUT_TASK];
+    renderWithProviders(
+      <WorkbenchScoutPanel projectId={PROJECT_ID} projectPapers={[SAMPLE_PAPER]} />,
+    );
+    await screen.findByTestId("scout-hitl-banner");
+    fireEvent.click(screen.getByTestId("scout-cancel-checkpoint-btn"));
+    await waitFor(() => expect(cancelledTaskIds).toEqual(["task_scout_1"]));
+    await waitFor(() =>
+      expect(screen.queryByTestId("scout-hitl-banner")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("WorkbenchManuscriptPanel disables Draft/Polish when locked and flush-saves dirty draftMd before Guarded Polish (R2-10)", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const draftSection: ManuscriptSection = {
+      id: "sec_draft_1",
+      projectId: PROJECT_ID,
+      parentId: null,
+      ord: 0,
+      slug: "method",
+      title: "Method",
+      outline: [],
+      draftMd: "Original saved draft.",
+      glossary: {},
+      version: 1,
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+    const lockedSection: ManuscriptSection = {
+      id: "sec_locked_2",
+      projectId: PROJECT_ID,
+      parentId: null,
+      ord: 1,
+      slug: "results",
+      title: "Results",
+      outline: [],
+      draftMd: "Locked final prose.",
+      glossary: {},
+      version: 3,
+      status: "locked",
+      updatedAt: 1700000000000,
+    };
+    let sections: ManuscriptSection[] = [draftSection, lockedSection];
+    const callOrder: string[] = [];
+    const upsertedDrafts: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") {
+        return {
+          projectId: PROJECT_ID,
+          rq: "Test RQ",
+          subQuestions: [],
+          scopeIn: null,
+          scopeOut: null,
+          screeningCriteria: {},
+          hypotheses: [],
+          protocol: {},
+          targetVenue: "neurips",
+          status: "draft",
+          updatedAt: 1700000000000,
+        } satisfies ResearchCharter;
+      }
+      if (cmd === "research_manuscript_list") return sections;
+      if (cmd === "research_result_facts_list") return [];
+      if (cmd === "research_claim_audits_list") return [];
+      if (cmd === "research_manuscript_upsert") {
+        const { input } = args as { input: { draftMd?: string } };
+        callOrder.push("upsert");
+        upsertedDrafts.push(input.draftMd ?? "");
+        sections = sections.map((s) =>
+          s.id === "sec_draft_1"
+            ? { ...s, draftMd: input.draftMd ?? s.draftMd, version: s.version + 1 }
+            : s,
+        );
+        return sections[0];
+      }
+      if (cmd === "research_polish_manuscript_section") {
+        callOrder.push("polish");
+        return {
+          section: { ...sections[0], draftMd: "Polished unsaved edit.", version: 3 },
+          applied: true,
+          retriesUsed: 0,
+          candidateText: "Polished unsaved edit.",
+          invariants: {
+            beforeCounts: {
+              chunkCitations: 0,
+              bibCitations: 0,
+              factMarkers: 0,
+              claimMarkers: 0,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            afterCounts: {
+              chunkCitations: 0,
+              bibCitations: 0,
+              factMarkers: 0,
+              claimMarkers: 0,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            passed: true,
+            violations: [],
+          },
+          violations: [],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <WorkbenchManuscriptPanel projectId={PROJECT_ID} onExportCompiledArtifact={vi.fn()} />,
+    );
+
+    // 1. Edit draftMd without clicking Save -> clicking Guarded Polish flush-saves via manuscriptUpsert first!
+    const editor = await screen.findByDisplayValue("Original saved draft.");
+    fireEvent.change(editor, { target: { value: "Dirty unsaved edit in textarea." } });
+    fireEvent.click(screen.getByTestId("run-guarded-polish-btn"));
+
+    await screen.findByTestId("polish-invariant-passed-badge");
+    expect(callOrder).toEqual(["upsert", "polish"]);
+    expect(upsertedDrafts).toEqual(["Dirty unsaved edit in textarea."]);
+
+    // 2. Switch to locked section -> Draft & Polish disabled and locked banner visible
+    fireEvent.click(screen.getByTestId("section-tree-item-sec_locked_2"));
+    expect(await screen.findByTestId("section-locked-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("run-manuscript-drafter-btn")).toBeDisabled();
+    expect(screen.getByTestId("run-guarded-polish-btn")).toBeDisabled();
+  });
+
+  it("WorkbenchScoutPanel round-trips [H1]/[H2] hypotheses tags and still rejects malformed JSON (M2 edge-case)", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let savedCharter: ResearchCharter = {
+      projectId: PROJECT_ID,
+      rq: "Latency Study",
+      subQuestions: [],
+      scopeIn: null,
+      scopeOut: null,
+      screeningCriteria: {},
+      hypotheses: ["[H1] Sparse routing cuts latency", "[H2] Accuracy holds"],
+      protocol: {},
+      targetVenue: "neurips",
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+    const charterSaves: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") return savedCharter;
+      if (cmd === "research_charter_upsert") {
+        const { input } = args as { input: Record<string, unknown> };
+        charterSaves.push(input);
+        savedCharter = { ...savedCharter, ...input } as ResearchCharter;
+        return savedCharter;
+      }
+      if (cmd === "research_screening_list") return [];
+      if (cmd === "research_evidence_list") return [];
+      if (cmd === "task_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(
+      <WorkbenchScoutPanel projectId={PROJECT_ID} projectPapers={[SAMPLE_PAPER]} />,
+    );
+
+    const hypInput = await screen.findByTestId("charter-hypotheses-input");
+    await waitFor(() => {
+      expect((hypInput as HTMLTextAreaElement).value).toBe(
+        JSON.stringify(["[H1] Sparse routing cuts latency", "[H2] Accuracy holds"], null, 2),
+      );
+    });
+
+    // Save loaded [H1]/[H2] lines cleanly without invalidHypothesesJson error
+    fireEvent.click(screen.getByTestId("charter-save-btn"));
+    await screen.findByText("Research Charter saved.");
+    expect(charterSaves[0].hypotheses).toEqual([
+      "[H1] Sparse routing cuts latency",
+      "[H2] Accuracy holds",
+    ]);
+
+    // Manually enter [H1] foo\n[H2] bar -> saves as array
+    fireEvent.change(hypInput, { target: { value: "[H1] foo\n[H2] bar" } });
+    fireEvent.click(screen.getByTestId("charter-save-btn"));
+    await waitFor(() => expect(charterSaves).toHaveLength(2));
+    expect(charterSaves[1].hypotheses).toEqual(["[H1] foo", "[H2] bar"]);
+
+    // Malformed JSON array still triggers invalidHypothesesJson error
+    fireEvent.change(hypInput, { target: { value: '["unclosed' } });
+    fireEvent.click(screen.getByTestId("charter-save-btn"));
+    await waitFor(() => {
+      expect(screen.getByText(/Invalid JSON|hypotheses/i)).toBeInTheDocument();
+    });
+    expect(charterSaves).toHaveLength(2);
+  });
+
+  it("WorkbenchManuscriptPanel avoids cross-section clobbering, locks immediately on status='locked', and flushes dirty title before polish (M2 edge-case)", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const secA: ManuscriptSection = {
+      id: "sec_a",
+      projectId: PROJECT_ID,
+      parentId: null,
+      ord: 0,
+      slug: "intro",
+      title: "Introduction",
+      outline: [],
+      draftMd: "Section A original draft.",
+      glossary: {},
+      version: 1,
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+    const secB: ManuscriptSection = {
+      id: "sec_b",
+      projectId: PROJECT_ID,
+      parentId: null,
+      ord: 1,
+      slug: "method",
+      title: "Method",
+      outline: [],
+      draftMd: "Section B must stay intact.",
+      glossary: {},
+      version: 1,
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+    let sections: ManuscriptSection[] = [secA, secB];
+    let resolvePolishA!: (val: unknown) => void;
+    const callOrder: string[] = [];
+    const upsertedTitles: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") {
+        return {
+          projectId: PROJECT_ID,
+          rq: "Test RQ",
+          subQuestions: [],
+          scopeIn: null,
+          scopeOut: null,
+          screeningCriteria: {},
+          hypotheses: [],
+          protocol: {},
+          targetVenue: "neurips",
+          status: "draft",
+          updatedAt: 1700000000000,
+        } satisfies ResearchCharter;
+      }
+      if (cmd === "research_manuscript_list") return sections;
+      if (cmd === "research_result_facts_list") return [];
+      if (cmd === "research_claim_audits_list") return [];
+      if (cmd === "research_manuscript_upsert") {
+        const { input } = args as { input: { id?: string; title?: string } };
+        callOrder.push("upsert");
+        upsertedTitles.push(input.title ?? "");
+        sections = sections.map((s) =>
+          s.id === input.id ? { ...s, title: input.title ?? s.title, version: s.version + 1 } : s,
+        );
+        return sections.find((s) => s.id === input.id) ?? sections[0];
+      }
+      if (cmd === "research_polish_manuscript_section") {
+        const { input } = args as { input: { sectionId: string } };
+        callOrder.push(`polish:${input.sectionId}`);
+        if (input.sectionId === "sec_a") {
+          return new Promise((resolve) => {
+            resolvePolishA = resolve;
+          });
+        }
+        return {
+          section: { ...secB, draftMd: "Section B polished cleanly.", version: 2 },
+          applied: true,
+          retriesUsed: 0,
+          candidateText: "Section B polished cleanly.",
+          invariants: {
+            beforeCounts: {
+              chunkCitations: 0,
+              bibCitations: 0,
+              factMarkers: 0,
+              claimMarkers: 0,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            afterCounts: {
+              chunkCitations: 0,
+              bibCitations: 0,
+              factMarkers: 0,
+              claimMarkers: 0,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            passed: true,
+            violations: [],
+          },
+          violations: [],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <WorkbenchManuscriptPanel projectId={PROJECT_ID} onExportCompiledArtifact={vi.fn()} />,
+    );
+
+    await screen.findByDisplayValue("Section A original draft.");
+
+    // 1. Start Guarded Polish on Section A (deferred), then switch to Section B before it resolves
+    fireEvent.click(screen.getByTestId("run-guarded-polish-btn"));
+    await waitFor(() => expect(callOrder).toEqual(["polish:sec_a"]));
+
+    fireEvent.click(screen.getByTestId("section-tree-item-sec_b"));
+    const editorB = await screen.findByDisplayValue("Section B must stay intact.");
+    expect(editorB).toHaveValue("Section B must stay intact.");
+
+    // Resolve Section A's polish -> Section B's draftMd must NOT be overwritten!
+    resolvePolishA({
+      section: { ...secA, draftMd: "Section A polished LATE", version: 2 },
+      applied: true,
+      retriesUsed: 0,
+      candidateText: "Section A polished LATE",
+      invariants: {
+        beforeCounts: {
+          chunkCitations: 0,
+          bibCitations: 0,
+          factMarkers: 0,
+          claimMarkers: 0,
+          mathFormulas: 0,
+          numericTokens: 0,
+        },
+        afterCounts: {
+          chunkCitations: 0,
+          bibCitations: 0,
+          factMarkers: 0,
+          claimMarkers: 0,
+          mathFormulas: 0,
+          numericTokens: 0,
+        },
+        passed: true,
+        violations: [],
+      },
+      violations: [],
+    });
+
+    await screen.findByTestId("polish-invariant-passed-badge");
+    expect(screen.getByTestId("section-draft-textarea")).toHaveValue("Section B must stay intact.");
+
+    // 2. Edit title (without changing draftMd) -> Polish flush-saves via manuscriptUpsert first!
+    fireEvent.change(screen.getByTestId("section-title-input"), {
+      target: { value: "Method Updated Title" },
+    });
+    fireEvent.click(screen.getByTestId("run-guarded-polish-btn"));
+    await waitFor(() => expect(callOrder).toEqual(["polish:sec_a", "upsert", "polish:sec_b"]));
+    expect(upsertedTitles).toEqual(["Method Updated Title"]);
+
+    // 3. Changing status dropdown to 'locked' (even before saving) immediately disables Draft/Polish & shows banner
+    fireEvent.change(screen.getByTestId("section-status-select"), {
+      target: { value: "locked" },
+    });
+    expect(await screen.findByTestId("section-locked-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("run-manuscript-drafter-btn")).toBeDisabled();
+    expect(screen.getByTestId("run-guarded-polish-btn")).toBeDisabled();
+  });
 });

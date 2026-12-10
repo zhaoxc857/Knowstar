@@ -57,6 +57,90 @@ function stageBadgeClass(stage: ScreeningStage): string {
   }
 }
 
+function formatHypothesesForInput(value: unknown): string {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "";
+    if (
+      value.every((item) => typeof item === "string") &&
+      !value.some((item) => {
+        const t = item.trim();
+        return t.startsWith("[") || t.startsWith("{");
+      })
+    ) {
+      return value.join("\n");
+    }
+    return JSON.stringify(value, null, 2);
+  }
+  if (typeof value === "object") {
+    if (Object.keys(value as Record<string, unknown>).length === 0) return "";
+    return JSON.stringify(value, null, 2);
+  }
+  return String(value);
+}
+
+function looksLikeIntendedJsonArray(trimmed: string): boolean {
+  if (/^\[\s*(?:"|\{)/.test(trimmed)) return true;
+  if (/^\[[^\]]+\]\s+\S/.test(trimmed)) return false;
+  if (/^\[\s*(?:null|true|false|-?\d)/.test(trimmed)) return true;
+  if (!trimmed.includes("\n") && (trimmed.includes('"') || trimmed.includes("{"))) {
+    return true;
+  }
+  return false;
+}
+
+function parseHypothesesFromInput(text: string, invalidJsonMsg: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("{")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      throw new Error(invalidJsonMsg);
+    }
+  }
+  if (trimmed.startsWith("[")) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      if (looksLikeIntendedJsonArray(trimmed)) {
+        throw new Error(invalidJsonMsg);
+      }
+    }
+  }
+  return trimmed
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function formatProtocolForInput(value: Record<string, unknown> | null | undefined): string {
+  if (!value || Object.keys(value).length === 0) return "";
+  return JSON.stringify(value, null, 2);
+}
+
+function parseProtocolFromInput(
+  text: string,
+  invalidJsonMsg: string,
+): Record<string, unknown> {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(invalidJsonMsg);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(invalidJsonMsg);
+    }
+    return parsed as Record<string, unknown>;
+  }
+  return { notes: trimmed };
+}
+
 export interface WorkbenchScoutPanelProps {
   projectId: string;
   projectPapers: PaperView[];
@@ -77,6 +161,8 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
   const [scopeOut, setScopeOut] = useState("");
   const [inclusionCriteria, setInclusionCriteria] = useState("");
   const [exclusionCriteria, setExclusionCriteria] = useState("");
+  const [hypothesesText, setHypothesesText] = useState("");
+  const [protocolText, setProtocolText] = useState("");
   const [targetVenue, setTargetVenue] = useState<string>("neurips");
   const [charterStatus, setCharterStatus] = useState<CharterStatus>("draft");
   const [charterHydrated, setCharterHydrated] = useState(false);
@@ -140,6 +226,8 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
       const crit = c.screeningCriteria ?? {};
       setInclusionCriteria(typeof crit.inclusion === "string" ? crit.inclusion : "");
       setExclusionCriteria(typeof crit.exclusion === "string" ? crit.exclusion : "");
+      setHypothesesText(formatHypothesesForInput(c.hypotheses));
+      setProtocolText(formatProtocolForInput(c.protocol));
       setTargetVenue(c.targetVenue || "neurips");
       setCharterStatus(c.status ?? "draft");
     }
@@ -147,7 +235,11 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
   }, [charterHydrated, charterQuery.data, charterQuery.isLoading]);
 
   const awaitingTask = useMemo<WorkbenchTaskView | null>(() => {
-    if (activeScoutTask && activeScoutTask.status === "awaiting_approval") {
+    if (
+      activeScoutTask &&
+      activeScoutTask.status === "awaiting_approval" &&
+      activeScoutTask.skillId === "literature-scout"
+    ) {
       return activeScoutTask;
     }
     const list = (projectTasksQuery.data ?? []) as WorkbenchTaskView[];
@@ -155,7 +247,7 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
       list.find(
         (task) =>
           task.status === "awaiting_approval" &&
-          (task.skillId === "literature-scout" || task.kind === "agent"),
+          task.skillId === "literature-scout",
       ) ?? null
     );
   }, [activeScoutTask, projectTasksQuery.data]);
@@ -190,8 +282,16 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
   }, [projectPapers]);
 
   const saveCharterMutation = useMutation({
-    mutationFn: () =>
-      researchWorkbenchApi.charterUpsert({
+    mutationFn: () => {
+      const hypotheses = parseHypothesesFromInput(
+        hypothesesText,
+        t("researchWorkbench.scout.invalidHypothesesJson"),
+      );
+      const protocol = parseProtocolFromInput(
+        protocolText,
+        t("researchWorkbench.scout.invalidProtocolJson"),
+      );
+      return researchWorkbenchApi.charterUpsert({
         projectId,
         rq: rq.trim() || null,
         subQuestions: subQuestionsText
@@ -204,9 +304,12 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
           ...(inclusionCriteria.trim() ? { inclusion: inclusionCriteria.trim() } : {}),
           ...(exclusionCriteria.trim() ? { exclusion: exclusionCriteria.trim() } : {}),
         },
+        hypotheses,
+        protocol,
         targetVenue,
         status: charterStatus,
-      }),
+      });
+    },
     onMutate: () => {
       setActionError(null);
       setNotice(null);
@@ -273,6 +376,8 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
         const crit = c.screeningCriteria ?? {};
         setInclusionCriteria(typeof crit.inclusion === "string" ? crit.inclusion : "");
         setExclusionCriteria(typeof crit.exclusion === "string" ? crit.exclusion : "");
+        setHypothesesText(formatHypothesesForInput(c.hypotheses));
+        setProtocolText(formatProtocolForInput(c.protocol));
         setTargetVenue(c.targetVenue || "neurips");
         setCharterStatus(c.status ?? "draft");
         setNotice(t("p2Research.designAdvisor.appliedNotice", { mode: res.mode }));
@@ -304,14 +409,12 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
       for (const [screeningId, stage] of Object.entries(pendingDecisions)) {
         decisionMap.set(screeningId, { screeningId, stage, decidedBy: "human" });
       }
-      // Also confirm any agent-proposed rows so every reviewed row records human sign-off
+      // Also confirm any agent-proposed rows while preserving untouched "candidate" stages
       for (const row of screenings) {
         if (!decisionMap.has(row.id) && row.decidedBy === "agent") {
-          const confirmedStage: ScreeningStage =
-            row.stage === "candidate" ? "ta_in" : row.stage;
           decisionMap.set(row.id, {
             screeningId: row.id,
-            stage: confirmedStage,
+            stage: row.stage,
             decidedBy: "human",
           });
         }
@@ -344,6 +447,28 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
         qc.invalidateQueries({ queryKey: ["researchScreening", projectId] }),
         qc.invalidateQueries({ queryKey: ["researchEvidence", projectId] }),
         qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+        qc.invalidateQueries({ queryKey: ["researchScoutTasks", projectId] }),
+      ]);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
+  const cancelCheckpointMutation = useMutation({
+    mutationFn: async () => {
+      if (!awaitingTask) throw new Error("No checkpoint awaiting approval");
+      return api.taskCancel(awaitingTask.id);
+    },
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSuccess: async (cancelled) => {
+      setActiveScoutTask(cancelled as WorkbenchTaskView);
+      setPendingDecisions({});
+      setApprovalNote("");
+      setNotice(t("researchWorkbench.scout.checkpointCancelledNotice"));
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchScreening", projectId] }),
         qc.invalidateQueries({ queryKey: ["researchScoutTasks", projectId] }),
       ]);
     },
@@ -555,6 +680,34 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
               />
             </div>
           </div>
+          <div className="space-y-1">
+            <Label htmlFor="charter-hypotheses" className="text-xs">
+              {t("researchWorkbench.scout.hypothesesLabel")}
+            </Label>
+            <Textarea
+              id="charter-hypotheses"
+              data-testid="charter-hypotheses-input"
+              rows={3}
+              value={hypothesesText}
+              onChange={(e) => setHypothesesText(e.target.value)}
+              placeholder={t("researchWorkbench.scout.hypothesesPlaceholder")}
+              className="font-mono text-xs"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="charter-protocol" className="text-xs">
+              {t("researchWorkbench.scout.protocolLabel")}
+            </Label>
+            <Textarea
+              id="charter-protocol"
+              data-testid="charter-protocol-input"
+              rows={3}
+              value={protocolText}
+              onChange={(e) => setProtocolText(e.target.value)}
+              placeholder={t("researchWorkbench.scout.protocolPlaceholder")}
+              className="font-mono text-xs"
+            />
+          </div>
         </CardContent>
       </Card>
 
@@ -751,8 +904,27 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
                   <Button
                     type="button"
                     size="sm"
+                    variant="outline"
+                    data-testid="scout-cancel-checkpoint-btn"
+                    disabled={
+                      cancelCheckpointMutation.isPending || approveCheckpointMutation.isPending
+                    }
+                    onClick={() => cancelCheckpointMutation.mutate()}
+                  >
+                    {cancelCheckpointMutation.isPending ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <XCircle className="size-3.5" />
+                    )}
+                    {t("researchWorkbench.scout.cancelCheckpointBtn")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
                     data-testid="scout-approve-checkpoint-btn"
-                    disabled={approveCheckpointMutation.isPending}
+                    disabled={
+                      approveCheckpointMutation.isPending || cancelCheckpointMutation.isPending
+                    }
                     onClick={() => approveCheckpointMutation.mutate()}
                   >
                     {approveCheckpointMutation.isPending ? (

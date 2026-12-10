@@ -39,6 +39,8 @@ interface TextReaderProps {
   scrollNonce?: number;
   onSelectSection?: (section: SectionNode) => void;
   enableSelectionMenu?: boolean;
+  scopeKind?: string | null;
+  scopeId?: string | null;
   onSelectionAction?: (action: SelectionActionType, selectedText: string) => void;
 }
 
@@ -86,6 +88,8 @@ export function TextReader({
   scrollNonce = 0,
   onSelectSection,
   enableSelectionMenu = false,
+  scopeKind,
+  scopeId,
   onSelectionAction,
 }: TextReaderProps) {
   const { t } = useTranslation();
@@ -253,6 +257,8 @@ export function TextReader({
       {enableSelectionMenu && onSelectionAction && (
         <SelectionActionMenu
           containerRef={containerRef}
+          scopeKind={scopeKind}
+          scopeId={scopeId}
           onAction={onSelectionAction}
         />
       )}

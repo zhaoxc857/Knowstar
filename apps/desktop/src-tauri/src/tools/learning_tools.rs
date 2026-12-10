@@ -460,7 +460,7 @@ impl AgentTool for LogScaffoldingSessionTool {
             "properties": {
                 "kp_id": {
                     "type": "string",
-                    "description": "Knowledge point ID for which scaffolding occurred."
+                    "description": "Knowledge point ID for which scaffolding occurred (optional when session is scoped to a KP, question, or material)."
                 },
                 "score": {
                     "type": "number",
@@ -492,7 +492,7 @@ impl AgentTool for LogScaffoldingSessionTool {
                     "description": "Optional concise session debrief note."
                 }
             },
-            "required": ["kp_id", "score", "hints_used"]
+            "required": ["score", "hints_used"]
         })
     }
 
@@ -519,15 +519,18 @@ impl AgentTool for LogScaffoldingSessionTool {
         let question_id = get_opt_str(&args, &["question_id", "questionId"]).map(ToOwned::to_owned);
         let kp_id_opt = resolve_kp_id_arg(ctx, &args);
 
-        let (record, mastery_pct) = {
+        let (record_opt, mastery_pct, degraded_scope) = {
             let conn = ctx
                 .state
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
 
-            let kp_id = match kp_id_opt {
-                Some(kid) => kid,
+            let mut degraded_material_id: Option<String> = None;
+            let mut degraded_course_id: Option<String> = None;
+
+            let kp_id_resolved: Option<String> = match kp_id_opt {
+                Some(kid) => Some(kid),
                 None => {
                     if let Some(ref qid) = question_id {
                         let linked: Option<String> = conn
@@ -541,60 +544,254 @@ impl AgentTool for LogScaffoldingSessionTool {
                                 |r| r.get(0),
                             )
                             .optional()?;
-                        linked.ok_or_else(|| {
+                        Some(linked.ok_or_else(|| {
                             AppError::invalid_input(
                                 "log_scaffolding_session requires a valid 'kp_id'",
                             )
-                        })?
+                        })?)
                     } else {
-                        return Err(AppError::invalid_input(
-                            "log_scaffolding_session requires non-empty 'kp_id'",
-                        ));
+                        let mut mat_candidate: Option<String> = None;
+                        let mut course_candidate: Option<String> = None;
+                        let mut session_kp_candidate: Option<String> = None;
+
+                        let scope_kind = ctx.scope_kind.trim().to_ascii_lowercase();
+                        let scope_id = ctx.scope_id.trim();
+                        if scope_kind == "material" && !scope_id.is_empty() {
+                            mat_candidate = Some(scope_id.to_string());
+                        } else if scope_kind == "course" && !scope_id.is_empty() {
+                            course_candidate = Some(scope_id.to_string());
+                        }
+
+                        if let Some(sid) = ctx
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && let Some((s_kp, s_mat, s_scope_type, s_scope_id, s_state_json)) = conn
+                                .query_row(
+                                    "SELECT kp_id, material_id, scope_type, scope_id, state_json
+                                     FROM tutor_session
+                                     WHERE id = ?1",
+                                    [sid],
+                                    |r| {
+                                        Ok((
+                                            r.get::<_, Option<String>>(0)?,
+                                            r.get::<_, Option<String>>(1)?,
+                                            r.get::<_, String>(2)?,
+                                            r.get::<_, Option<String>>(3)?,
+                                            r.get::<_, String>(4)?,
+                                        ))
+                                    },
+                                )
+                                .optional()?
+                        {
+                            session_kp_candidate =
+                                s_kp.filter(|s| !s.trim().is_empty());
+                            if mat_candidate.is_none() {
+                                mat_candidate = s_mat
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or_else(|| {
+                                        (s_scope_type == "material")
+                                            .then_some(s_scope_id.clone())
+                                            .flatten()
+                                            .filter(|s| !s.trim().is_empty())
+                                    });
+                            }
+                            if course_candidate.is_none() {
+                                if s_scope_type == "course" {
+                                    course_candidate =
+                                        s_scope_id.filter(|s| !s.trim().is_empty());
+                                }
+                                if course_candidate.is_none()
+                                    && let Ok(parsed) =
+                                        serde_json::from_str::<Value>(&s_state_json)
+                                {
+                                    course_candidate = parsed
+                                        .get("courseId")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToOwned::to_owned);
+                                }
+                            }
+                        }
+
+                        let mut valid_mat: Option<String> = None;
+                        let mut valid_course: Option<String> = None;
+
+                        if let Some(ref mid) = mat_candidate
+                            && let Some(mat_course) = conn
+                                .query_row(
+                                    "SELECT m.course_id
+                                     FROM material m
+                                     JOIN course c ON c.id = m.course_id
+                                     WHERE m.id = ?1
+                                       AND m.deleted_at IS NULL
+                                       AND c.deleted_at IS NULL
+                                       AND c.is_implicit != 2",
+                                    [mid],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()?
+                            && mat_course != RESEARCH_LIBRARY_COURSE_ID
+                        {
+                            valid_mat = Some(mid.clone());
+                            valid_course = Some(mat_course);
+                        }
+
+                        if valid_course.is_none()
+                            && let Some(ref cid) = course_candidate
+                            && cid != RESEARCH_LIBRARY_COURSE_ID
+                            && conn
+                                .query_row(
+                                    "SELECT id
+                                     FROM course
+                                     WHERE id = ?1 AND deleted_at IS NULL AND is_implicit != 2",
+                                    [cid],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()?
+                                .is_some()
+                        {
+                            valid_course = Some(cid.clone());
+                        }
+
+                        let mut resolved: Option<String> = None;
+                        if let Some(ref kid) = session_kp_candidate {
+                            resolved = conn
+                                .query_row(
+                                    "SELECT kp.id
+                                     FROM knowledge_point kp
+                                     JOIN course c ON c.id = kp.course_id
+                                     WHERE kp.id = ?1
+                                       AND kp.deleted_at IS NULL
+                                       AND c.deleted_at IS NULL
+                                       AND c.is_implicit != 2",
+                                    [kid],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                        }
+                        if resolved.is_none()
+                            && let Some(ref mid) = valid_mat
+                        {
+                            resolved = conn
+                                .query_row(
+                                    "SELECT kp.id
+                                     FROM knowledge_point kp
+                                     JOIN course c ON c.id = kp.course_id
+                                     LEFT JOIN knowledge_point_chunk kpc ON kpc.kp_id = kp.id
+                                     LEFT JOIN chunk ch ON ch.id = kpc.chunk_id
+                                     WHERE (kp.material_id = ?1 OR ch.material_id = ?1)
+                                       AND kp.deleted_at IS NULL
+                                       AND c.deleted_at IS NULL
+                                       AND c.is_implicit != 2
+                                     ORDER BY kp.importance DESC, kp.updated_at DESC
+                                     LIMIT 1",
+                                    [mid],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                        }
+                        if resolved.is_none()
+                            && let Some(ref cid) = valid_course
+                        {
+                            resolved = conn
+                                .query_row(
+                                    "SELECT kp.id
+                                     FROM knowledge_point kp
+                                     JOIN course c ON c.id = kp.course_id
+                                     LEFT JOIN material m ON m.id = kp.material_id
+                                     WHERE kp.course_id = ?1
+                                       AND kp.deleted_at IS NULL
+                                       AND c.deleted_at IS NULL
+                                       AND c.is_implicit != 2
+                                       AND (kp.material_id IS NULL OR m.deleted_at IS NULL)
+                                     ORDER BY kp.importance DESC, kp.updated_at DESC
+                                     LIMIT 1",
+                                    [cid],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                        }
+
+                        if resolved.is_none() {
+                            if valid_mat.is_none() && valid_course.is_none() {
+                                return Err(AppError::invalid_input(
+                                    "log_scaffolding_session requires non-empty 'kp_id'",
+                                ));
+                            }
+                            degraded_material_id = valid_mat;
+                            degraded_course_id = valid_course;
+                        }
+                        resolved
                     }
                 }
             };
 
-            let metadata = json!({
-                "agentId": ctx.agent_id,
-                "sessionId": ctx.session_id,
-                "questionId": question_id,
-                "breakpoint_step": breakpoint_step,
-                "invariant_rule": invariant_rule,
-                "notes": notes,
-            });
-            let record = record_learning_evidence(
-                &conn,
-                LearningEvidenceInput {
-                    kp_id: kp_id.clone(),
-                    source_kind: LearningEvidenceSource::Scaffolding,
-                    score,
-                    difficulty_weight: Some(1.0),
-                    hints_used: Some(hints_used),
-                    confidence,
-                    metadata_json: Some(metadata.to_string()),
-                    created_at: None,
-                },
-            )?;
-            let metrics = compute_kp_mastery_for_ids(&conn, &[kp_id], now_millis())?;
-            let mastery_pct = metrics.values().next().map(|m| m.mastery_pct).unwrap_or(0);
-            (record, mastery_pct)
+            if let Some(kp_id) = kp_id_resolved {
+                let metadata = json!({
+                    "agentId": ctx.agent_id,
+                    "sessionId": ctx.session_id,
+                    "questionId": question_id,
+                    "breakpoint_step": breakpoint_step,
+                    "invariant_rule": invariant_rule,
+                    "notes": notes,
+                });
+                let record = record_learning_evidence(
+                    &conn,
+                    LearningEvidenceInput {
+                        kp_id: kp_id.clone(),
+                        source_kind: LearningEvidenceSource::Scaffolding,
+                        score,
+                        difficulty_weight: Some(1.0),
+                        hints_used: Some(hints_used),
+                        confidence,
+                        metadata_json: Some(metadata.to_string()),
+                        created_at: None,
+                    },
+                )?;
+                let metrics = compute_kp_mastery_for_ids(&conn, &[kp_id], now_millis())?;
+                let mastery_pct = metrics.values().next().map(|m| m.mastery_pct).unwrap_or(0);
+                (Some(record), mastery_pct, None)
+            } else {
+                (None, 0, Some((degraded_material_id, degraded_course_id)))
+            }
         };
 
-        let structured = json!({
-            "tool": "log_scaffolding_session",
-            "evidenceId": record.id,
-            "kpId": record.kp_id,
-            "score": record.score,
-            "hintsUsed": record.hints_used,
-            "updatedMasteryPct": mastery_pct,
-        });
-        Ok(ToolOutput::ok(
-            format!(
-                "Logged scaffolding evidence {} for KP {} (score={:.2}, hints_used={}, updated mastery={}%).",
-                record.id, record.kp_id, record.score, record.hints_used, mastery_pct
-            ),
-            Some(structured),
-        ))
+        if let Some(record) = record_opt {
+            let structured = json!({
+                "tool": "log_scaffolding_session",
+                "logged": true,
+                "evidenceId": record.id,
+                "kpId": record.kp_id,
+                "score": record.score,
+                "hintsUsed": record.hints_used,
+                "updatedMasteryPct": mastery_pct,
+            });
+            Ok(ToolOutput::ok(
+                format!(
+                    "Logged scaffolding evidence {} for KP {} (score={:.2}, hints_used={}, updated mastery={}%).",
+                    record.id, record.kp_id, record.score, record.hints_used, mastery_pct
+                ),
+                Some(structured),
+            ))
+        } else {
+            let (mat_id, cid) = degraded_scope.unwrap_or((None, None));
+            let structured = json!({
+                "tool": "log_scaffolding_session",
+                "logged": false,
+                "reason": "no_knowledge_point_linked",
+                "materialId": mat_id,
+                "courseId": cid,
+                "score": score,
+                "hintsUsed": hints_used,
+            });
+            Ok(ToolOutput::ok(
+                "No knowledge point is linked to this material/course yet; scaffolding session completed without writing learning_evidence.",
+                Some(structured),
+            ))
+        }
     }
 }
 
@@ -2563,5 +2760,140 @@ mod tests {
             assert_eq!(evs.len(), 1);
             assert_eq!(evs[0].source_kind.as_str(), "transfer");
         }
+    }
+
+    #[tokio::test]
+    async fn r2_03_log_scaffolding_session_resolves_material_kp_degrades_with_zero_kps_and_rejects_unscoped() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("r2_03_tools.db")).unwrap();
+        let (course_id, kp_id, _prereq_kp_id, _chunk_id, _q_id) = seed_learning_fixtures(&conn);
+        let now = now_millis();
+
+        // Create a second course + material with 0 knowledge points
+        let empty_course = course_create(&conn, "Empty Course", None).unwrap();
+        let empty_mat_id = "mat_zero_kps".to_string();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pdf', 'Empty Notes.pdf', '/tmp/empty.pdf', 'sha-empty', 5, 'ready', ?3, ?3)",
+            params![&empty_mat_id, &empty_course.id, now],
+        )
+        .unwrap();
+
+        let state = test_state(conn, dir.path());
+        let reg = ToolRegistry::with_learning_tools();
+        let allowlist = vec!["log_scaffolding_session".to_string()];
+
+        // 1. Material-scoped context with empty kp_id and question_id -> resolves active linked kp_id from material
+        let mat_ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "material".to_string(),
+            scope_id: "mat_la".to_string(),
+            session_id: None,
+            task_id: None,
+            agent_id: "socratic-coach".to_string(),
+        };
+        let resolved_out = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "r2_mat_1".into(),
+                    name: "log_scaffolding_session".into(),
+                    arguments_json: json!({
+                        "score": 0.85,
+                        "hints_used": 1,
+                        "invariant_rule": "Av = lambda v with v != 0"
+                    })
+                    .to_string(),
+                },
+                &mat_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!resolved_out.is_error);
+        let resolved_json = resolved_out.structured.unwrap();
+        assert_eq!(resolved_json["logged"], true);
+        assert_eq!(resolved_json["kpId"], kp_id);
+
+        // 2. Valid material with 0 KPs -> returns non-error degraded JSON acknowledgment
+        let empty_mat_ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "material".to_string(),
+            scope_id: empty_mat_id.clone(),
+            session_id: None,
+            task_id: None,
+            agent_id: "socratic-coach".to_string(),
+        };
+        let degraded_out = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "r2_mat_0kp".into(),
+                    name: "log_scaffolding_session".into(),
+                    arguments_json: json!({
+                        "score": 0.8,
+                        "hints_used": 2
+                    })
+                    .to_string(),
+                },
+                &empty_mat_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!degraded_out.is_error);
+        let degraded_json = degraded_out.structured.unwrap();
+        assert_eq!(degraded_json["logged"], false);
+        assert_eq!(degraded_json["reason"], "no_knowledge_point_linked");
+        assert_eq!(degraded_json["materialId"], empty_mat_id);
+        assert_eq!(degraded_json["courseId"], empty_course.id);
+
+        // 3. Global / unscoped without kp_id, question_id, or valid material/course -> AppError::invalid_input
+        let global_ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "global".to_string(),
+            scope_id: String::new(),
+            session_id: None,
+            task_id: None,
+            agent_id: "socratic-coach".to_string(),
+        };
+        let err = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "r2_global_err".into(),
+                    name: "log_scaffolding_session".into(),
+                    arguments_json: json!({
+                        "score": 0.7,
+                        "hints_used": 1
+                    })
+                    .to_string(),
+                },
+                &global_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+
+        // Verify valid course scope still resolves KP when material scope wasn't used
+        let course_ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "course".to_string(),
+            scope_id: course_id,
+            session_id: None,
+            task_id: None,
+            agent_id: "socratic-coach".to_string(),
+        };
+        let course_out = reg
+            .dispatch_allowed(
+                &allowlist,
+                &ToolCall {
+                    id: "r2_course_ok".into(),
+                    name: "log_scaffolding_session".into(),
+                    arguments_json: json!({ "score": 0.9, "hints_used": 0 }).to_string(),
+                },
+                &course_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(course_out.structured.unwrap()["logged"], true);
     }
 }

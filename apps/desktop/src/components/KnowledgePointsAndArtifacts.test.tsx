@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route, useLocation, useParams } from "react-router";
 import { ArtifactDetailPage } from "@/features/artifacts/ArtifactDetailPage";
 import { PlanDetailPage } from "@/features/plans/PlanDetailPage";
+import type { AgentSessionStartInput } from "@/lib/agentIpc";
 import type {
   ArtifactDetail,
   ArtifactSummary,
@@ -534,5 +535,110 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     await screen.findByTestId("artifact-detail-page");
     fireEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(await screen.findByTestId("research-fallback")).toHaveTextContent("/research");
+  });
+
+  it("launches Feynman Examiner in Transfer Defense mode from KnowledgePointsPanel (R2-04)", async () => {
+    const prereqKp: KnowledgePointView = {
+      id: "kp_pre",
+      courseId: "c1",
+      materialId: "m1",
+      sectionId: "s1",
+      title: "Orthogonal Matrices",
+      summary: "Q^T Q = I.",
+      difficulty: 2,
+      importance: 4,
+      tags: ["linear-algebra"],
+      chunkIds: [],
+      prereqIds: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const targetKp: KnowledgePointView = {
+      id: "kp_svd_def",
+      courseId: "c1",
+      materialId: "m1",
+      sectionId: "s2",
+      title: "Singular Value Decomposition",
+      summary: "Factorization A = U Sigma V^T for rectangular matrices.",
+      difficulty: 4,
+      importance: 5,
+      tags: ["svd"],
+      chunkIds: ["ck_svd"],
+      prereqIds: ["kp_pre"],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const startCalls: AgentSessionStartInput[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return [prereqKp, targetKp];
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: AgentSessionStartInput }).input;
+        startCalls.push(input);
+        return {
+          session: {
+            id: "sess_td_kp",
+            title: "Transfer Defense",
+            scopeType: "kp",
+            scopeId: targetKp.id,
+            materialId: "m1",
+            kpId: targetKp.id,
+            mistakeId: null,
+            artifactId: null,
+            providerId: null,
+            modelId: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          agentId: "feynman-examiner",
+          agentName: "费曼互教考官",
+          messages: [
+            {
+              id: "msg_td_1",
+              sessionId: "sess_td_kp",
+              role: "assistant",
+              content: "请开始你的跨知识点迁移答辩。",
+              citations: [],
+              citationsJson: "[]",
+              contextSnippet: null,
+              tokenIn: 10,
+              tokenOut: 10,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+          phase: "elicit_explanation",
+          phaseTitle: "引导费曼复述",
+          hintLevel: 0,
+          maxHintLevel: 0,
+          turnCount: 0,
+          completed: false,
+          revealUnlocked: false,
+          canUnlockReveal: false,
+          toolEvents: [],
+          summary: null,
+          mistakeId: null,
+          flawedRule: null,
+          invariantRule: null,
+          mistakeResolved: false,
+          verifiedByAttemptId: null,
+          defenseMode: true,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<KnowledgePointsPanel courseId="c1" />);
+    const btn = await screen.findByTestId("kp-transfer-defense-btn-kp_svd_def");
+    expect(btn).toHaveTextContent("迁移答辩模式");
+    fireEvent.click(btn);
+
+    expect(await screen.findByTestId("specialized-agent-modal")).toBeInTheDocument();
+    expect(await screen.findByTestId("feynman-defense-mode-badge")).toBeInTheDocument();
+    await waitFor(() => expect(startCalls).toHaveLength(1));
+    expect(startCalls[0].agentId).toBe("feynman-examiner");
+    expect(startCalls[0].defenseMode).toBe(true);
+    expect(startCalls[0].kpId).toBe("kp_svd_def");
+    expect(startCalls[0].transferContext).toContain("Singular Value Decomposition");
+    expect(startCalls[0].transferContext).toContain("Orthogonal Matrices");
   });
 });

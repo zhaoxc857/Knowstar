@@ -3,6 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Route, useNavigate } from "react-router";
 import i18n from "@/i18n";
+import type { AgentSessionStartInput } from "@/lib/agentIpc";
 import type { Material, MaterialDetail, SearchHit } from "@/lib/ipc";
 import { loadPdfDocument } from "@/lib/pdf";
 import { renderWithProviders } from "@/test/testUtils";
@@ -863,5 +864,127 @@ describe("MaterialReaderPage", () => {
       expect(enBanner).not.toHaveTextContent(reason);
       unmount();
     }
+  });
+
+  it("propagates material scopeKind/scopeId into SelectionActionMenu and guards __research_library__ (R2-03)", async () => {
+    const startCalls: AgentSessionStartInput[] = [];
+    const courseMat: MaterialDetail = {
+      material: makeMaterial({
+        id: "m_course_sel",
+        courseId: "c_la_1",
+        kind: "md",
+        title: "Course Notes.md",
+        pageCount: 1,
+      }),
+      sections: [],
+      slideImages: [],
+      textContent: "Eigenvalues solve the characteristic equation det(A - lambda I) = 0.",
+    };
+    const researchLibMat: MaterialDetail = {
+      material: makeMaterial({
+        id: "m_res_sel",
+        courseId: "__research_library__",
+        kind: "md",
+        title: "Unlinked Research PDF.md",
+        pageCount: 1,
+      }),
+      sections: [],
+      slideImages: [],
+      textContent: "Attention mechanisms weight token interactions across sequence length.",
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "material_get") {
+        const { id } = args as { id: string };
+        return id === "m_res_sel" ? researchLibMat : courseMat;
+      }
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: AgentSessionStartInput }).input;
+        startCalls.push(input);
+        return {
+          session: {
+            id: `sess_mr_${startCalls.length}`,
+            title: "Socratic",
+            scopeType: input.scopeKind ?? "global",
+            scopeId: input.scopeId ?? null,
+            materialId: input.scopeKind === "material" ? (input.scopeId ?? null) : null,
+            kpId: null,
+            mistakeId: null,
+            artifactId: null,
+            providerId: null,
+            modelId: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          agentId: "socratic-coach",
+          agentName: "苏格拉底引导教练",
+          messages: [],
+          phase: "diagnose",
+          phaseTitle: "定位知识断点",
+          hintLevel: 0,
+          maxHintLevel: 4,
+          turnCount: 0,
+          completed: false,
+          revealUnlocked: false,
+          canUnlockReveal: false,
+          toolEvents: [],
+          summary: null,
+          mistakeId: null,
+          flawedRule: null,
+          invariantRule: null,
+          mistakeResolved: false,
+          verifiedByAttemptId: null,
+          defenseMode: false,
+        };
+      }
+      return undefined;
+    });
+
+    const selectFirstText = (container: HTMLElement) => {
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      const textNode = walker.nextNode()!;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, 16);
+      range.getBoundingClientRect = () =>
+        ({
+          top: 100,
+          left: 120,
+          bottom: 120,
+          right: 220,
+          width: 100,
+          height: 20,
+          x: 120,
+          y: 100,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      fireEvent.mouseUp(container);
+    };
+
+    const first = renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_course_sel",
+      path: "/reader/:materialId",
+    });
+    const reader1 = await screen.findByTestId("text-reader");
+    selectFirstText(reader1);
+    fireEvent.click(await screen.findByTestId("selection-action-socratic-walkthrough"));
+    await waitFor(() => expect(startCalls).toHaveLength(1));
+    expect(startCalls[0].scopeKind).toBe("material");
+    expect(startCalls[0].scopeId).toBe("m_course_sel");
+    first.unmount();
+
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_res_sel",
+      path: "/reader/:materialId",
+    });
+    const reader2 = await screen.findByTestId("text-reader");
+    selectFirstText(reader2);
+    fireEvent.click(await screen.findByTestId("selection-action-socratic-walkthrough"));
+    await waitFor(() => expect(startCalls).toHaveLength(2));
+    expect(startCalls[1].scopeKind).toBe("global");
+    expect(startCalls[1].scopeId).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookMarked, Brain, ExternalLink, Search } from "lucide-react";
+import { BookMarked, Brain, ExternalLink, Search, ShieldCheck } from "lucide-react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
@@ -16,6 +16,26 @@ export interface KnowledgePointsPanelProps {
   materialId?: string;
   materialIds?: string[];
   onRefresh?: () => void;
+}
+
+function buildTransferContext(
+  kp: KnowledgePointView,
+  prereqs: KnowledgePointView[],
+): string {
+  const parts = [`Target KP: ${kp.title}`];
+  if (kp.summary.trim()) {
+    parts.push(`Summary: ${kp.summary.trim()}`);
+  }
+  if (prereqs.length > 0) {
+    parts.push(`Prerequisites: ${prereqs.map((p) => p.title).join(", ")}.`);
+  }
+  if (kp.tags.length > 0) {
+    parts.push(`Tags: ${kp.tags.join(", ")}.`);
+  }
+  parts.push(
+    "Cross-KP Transfer & Spot-the-Flaw Defense: connect this concept with its prerequisites or neighboring topics, diagnose subtle assumption violations, and defend against counterexamples.",
+  );
+  return parts.join(" ");
 }
 
 export function KnowledgePointsPanel({
@@ -35,7 +55,10 @@ export function KnowledgePointsPanel({
   >({});
   const [resolvingKpId, setResolvingKpId] = useState<string | null>(null);
   const [resolveError, setResolveError] = useState<string | null>(null);
-  const [feynmanKp, setFeynmanKp] = useState<KnowledgePointView | null>(null);
+  const [feynmanLaunch, setFeynmanLaunch] = useState<{
+    kp: KnowledgePointView;
+    defenseMode: boolean;
+  } | null>(null);
 
   const uniqueMaterialIds = useMemo(
     () => Array.from(new Set((materialIds ?? []).filter(Boolean))),
@@ -244,10 +267,20 @@ export function KnowledgePointsPanel({
                         size="sm"
                         variant="outline"
                         data-testid={`kp-feynman-btn-${kp.id}`}
-                        onClick={() => setFeynmanKp(kp)}
+                        onClick={() => setFeynmanLaunch({ kp, defenseMode: false })}
                       >
                         <Brain className="size-3.5 text-emerald-600 dark:text-emerald-400" />
                         {t("agentsLearning.feynmanTeachBackTrigger")}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid={`kp-transfer-defense-btn-${kp.id}`}
+                        onClick={() => setFeynmanLaunch({ kp, defenseMode: true })}
+                      >
+                        <ShieldCheck className="size-3.5 text-indigo-600 dark:text-indigo-400" />
+                        {t("p2Learning.transferDefenseBadge")}
                       </Button>
                     </div>
 
@@ -290,13 +323,24 @@ export function KnowledgePointsPanel({
       )}
 
       <SpecializedAgentModal
-        isOpen={Boolean(feynmanKp)}
-        onClose={() => setFeynmanKp(null)}
+        isOpen={Boolean(feynmanLaunch)}
+        onClose={() => setFeynmanLaunch(null)}
         agentId="feynman-examiner"
-        title={feynmanKp?.title ?? null}
+        title={feynmanLaunch?.kp.title ?? null}
         scopeKind="kp"
-        scopeId={feynmanKp?.id ?? null}
-        kpId={feynmanKp?.id ?? null}
+        scopeId={feynmanLaunch?.kp.id ?? null}
+        kpId={feynmanLaunch?.kp.id ?? null}
+        defenseMode={feynmanLaunch?.defenseMode ?? false}
+        transferContext={
+          feynmanLaunch?.defenseMode
+            ? buildTransferContext(
+                feynmanLaunch.kp,
+                feynmanLaunch.kp.prereqIds
+                  .map((pid) => kpById.get(pid))
+                  .filter((p): p is KnowledgePointView => Boolean(p)),
+              )
+            : null
+        }
         onCompleted={handleFeynmanCompleted}
       />
     </div>

@@ -1639,6 +1639,12 @@
       "subQuestionsPlaceholder": "RQ1: Memory bandwidth trade-offs\nRQ2: Hardware kernel efficiency",
       "scopeInLabel": "In Scope",
       "scopeOutLabel": "Out of Scope",
+      "hypothesesLabel": "Testable Hypotheses (one per line or JSON)",
+      "hypothesesPlaceholder": "H1: Block-sparse routing reduces 128k prefill latency by >=30% with <0.5% accuracy drop",
+      "protocolLabel": "Experimental Protocol (JSON or notes)",
+      "protocolPlaceholder": "{\"datasets\": [\"LongBench\"], \"baselines\": [\"FlashAttention-3\"], \"ablations\": [\"random-routing\"]}",
+      "invalidHypothesesJson": "Invalid JSON syntax in Hypotheses field.",
+      "invalidProtocolJson": "Experimental Protocol JSON must be a valid JSON object.",
       "prismaTitle": "Literature Scout & PRISMA Screening",
       "prismaDesc": "Adaptive multi-provider search + citation snowballing with mandatory human-in-the-loop (HITL) screening approval.",
       "scoutPromptPlaceholder": "Optional focus instructions for Literature Scout…",
@@ -1648,7 +1654,9 @@
       "awaitingApprovalBadge": "Awaiting Approval",
       "approvalNotePlaceholder": "Optional approval note…",
       "approvePrismaBtn": "Approve & Finalize PRISMA Decisions",
+      "cancelCheckpointBtn": "Cancel Checkpoint",
       "checkpointApprovedNotice": "Approved {{count}} PRISMA decision(s) as human and seeded {{seeded}} new Evidence Matrix row(s).",
+      "checkpointCancelledNotice": "Literature Scout checkpoint cancelled.",
       "filterAll": "All",
       "stages": {
         "candidate": "Candidate",
@@ -1792,7 +1800,8 @@
       "drafting": "Drafting grounded section...",
       "draftSuccessNotice": "Grounded draft saved (v{{version}}). {{claims}} claim(s) reset to unverified for independent audit.",
       "summaryTitle": "Grounded Drafter Summary",
-      "unverifiedResetHint": "{{claims}} [claim:C#] tag(s) strictly set to unverified — run Claim & Citation Auditor to verify."
+      "unverifiedResetHint": "{{claims}} [claim:C#] tag(s) strictly set to unverified — run Claim & Citation Auditor to verify.",
+      "lockedSectionHint": "Section is locked. Change status from Locked and save before drafting or polishing."
     },
     "polish": {
       "polishSectionBtn": "Guarded Academic Polish",

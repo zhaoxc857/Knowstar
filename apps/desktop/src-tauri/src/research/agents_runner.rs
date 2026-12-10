@@ -44,7 +44,9 @@ use crate::tasks::runner::{
 };
 use crate::tasks::types::{TaskEmitter, TaskEvent, TaskStatus, TaskView};
 use crate::tools::ToolRegistry;
-use crate::tools::research_tools::take_proposed_charter_patch;
+use crate::tools::research_tools::{
+    extract_explicit_claims_from_markdown, take_proposed_charter_patch,
+};
 
 // ============================================================================
 // Request / Response Types
@@ -710,25 +712,6 @@ pub async fn approve_literature_scout_checkpoint(
 // 2. ClaimCitationAuditorAgent Orchestrator (Deterministic -> Delta -> Isolated)
 // ============================================================================
 
-fn extract_explicit_claim_marker(line: &str) -> Option<(String, String)> {
-    let start = line.find("[claim:")?;
-    let after = &line[start + "[claim:".len()..];
-    let end_rel = after.find(']')?;
-    let code = after[..end_rel].trim();
-    if code.is_empty() {
-        return None;
-    }
-    let before_marker = line[..start].trim();
-    let after_marker = after[end_rel + 1..].trim();
-    let combined = match (before_marker.is_empty(), after_marker.is_empty()) {
-        (true, false) => after_marker.to_string(),
-        (false, true) => before_marker.to_string(),
-        (false, false) => format!("{before_marker} {after_marker}"),
-        (true, true) => line.trim().to_string(),
-    };
-    Some((code.to_string(), combined))
-}
-
 fn line_has_evidence_binding(line: &str) -> bool {
     line.contains("[[cite:")
         || line.contains("{{fact:")
@@ -742,7 +725,8 @@ fn line_has_evidence_binding(line: &str) -> bool {
 /// computing a canonical SHA-256 `claim_hash` for delta-only auditing.
 pub fn extract_manuscript_claims(sections: &[ManuscriptSection]) -> Vec<ExtractedManuscriptClaim> {
     let mut out = Vec::new();
-    let mut seen_hashes = HashSet::new();
+    let mut seen_explicit: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_implicit: HashSet<(String, String)> = HashSet::new();
     let mut auto_seq: usize = 1;
 
     for sec in sections {
@@ -757,11 +741,10 @@ pub fn extract_manuscript_claims(sections: &[ManuscriptSection]) -> Vec<Extracte
                 continue;
             }
 
-            if let Some((code, claim_text)) = extract_explicit_claim_marker(trimmed) {
-                let clean = claim_text.trim().to_string();
-                if !clean.is_empty() {
-                    let hash = sha256_hex(clean.as_bytes());
-                    if seen_hashes.insert(hash.clone()) {
+            let explicit_claims = extract_explicit_claims_from_markdown(trimmed);
+            if !explicit_claims.is_empty() {
+                for (code, clean, hash) in explicit_claims {
+                    if seen_explicit.insert((sec.id.clone(), code.clone(), hash.clone())) {
                         out.push(ExtractedManuscriptClaim {
                             section_id: sec.id.clone(),
                             section_title: sec.title.clone(),
@@ -782,7 +765,7 @@ pub fn extract_manuscript_claims(sections: &[ManuscriptSection]) -> Vec<Extracte
                     .to_string();
                 if !clean.is_empty() {
                     let hash = sha256_hex(clean.as_bytes());
-                    if seen_hashes.insert(hash.clone()) {
+                    if seen_implicit.insert((sec.id.clone(), hash.clone())) {
                         let code = format!("C{auto_seq:03}");
                         auto_seq += 1;
                         out.push(ExtractedManuscriptClaim {
@@ -849,6 +832,7 @@ pub async fn run_claim_citation_auditor_with_tools(
         all_claims,
         delta_claims,
         skipped_claims_count,
+        all_sections_empty,
         sections_snapshot,
         task_view,
         lint_step_id,
@@ -873,18 +857,26 @@ pub async fn run_claim_citation_auditor_with_tools(
             sections.retain(|s| allowed_set.contains(s.id.as_str()));
         }
 
+        let all_sections_empty = sections.iter().all(|s| s.draft_md.trim().is_empty());
+
         let existing_audits = list_claim_audits(&conn, &project_id, None)?;
-        let existing_hashes: HashSet<String> = existing_audits
+        let existing_hashes: HashSet<(String, String)> = existing_audits
             .iter()
             .filter(|a| a.audit_status != ClaimAuditStatus::Unverified)
-            .map(|a| a.claim_hash.clone())
+            .filter_map(|a| {
+                a.section_id
+                    .as_ref()
+                    .map(|sid| (sid.clone(), a.claim_hash.clone()))
+            })
             .collect();
 
         let all_claims = extract_manuscript_claims(&sections);
         let mut delta_claims = Vec::new();
         let mut skipped = 0usize;
         for claim in &all_claims {
-            if !req.force_recheck && existing_hashes.contains(&claim.claim_hash) {
+            if !req.force_recheck
+                && existing_hashes.contains(&(claim.section_id.clone(), claim.claim_hash.clone()))
+            {
                 skipped += 1;
             } else {
                 delta_claims.push(claim.clone());
@@ -980,6 +972,7 @@ pub async fn run_claim_citation_auditor_with_tools(
             all_claims,
             delta_claims,
             skipped,
+            all_sections_empty,
             sections_snapshot,
             task_view,
             lint_step_id,
@@ -999,9 +992,12 @@ pub async fn run_claim_citation_auditor_with_tools(
         total_steps: 2,
     });
 
-    // Delta-only short-circuit: if every extracted claim already matches its SHA-256 audit
-    // and force_recheck is false, skip the LLM loop completely (zero tokens spent)!
-    if delta_claims.is_empty() && (!all_claims.is_empty() || !req.force_recheck) {
+    // Delta-only short-circuit: skip LLM ONLY when delta_claims is empty AND
+    // either (we have unchanged audited claims and !force_recheck) OR all targeted sections are empty.
+    // If all_claims is empty but non-empty prose exists, fall through to unannotated-prose audit.
+    if delta_claims.is_empty()
+        && ((!all_claims.is_empty() && !req.force_recheck) || all_sections_empty)
+    {
         let (completed_view, audits) = {
             let mut conn = state
                 .db
@@ -1727,6 +1723,12 @@ pub async fn run_manuscript_drafter_with_tools(
                 ))
             })?;
         let target_section = &ordered[target_idx];
+        if target_section.status == ManuscriptSectionStatus::Locked {
+            return Err(AppError::invalid_input(format!(
+                "Manuscript section '{}' ({}) is locked and cannot be drafted",
+                target_section.title, target_section.id
+            )));
+        }
 
         let project_papers = research_paper_list(
             &conn,
@@ -2708,6 +2710,12 @@ pub async fn polish_manuscript_section_guarded(
                     "Manuscript section '{section_id}' not found in project '{project_id}'"
                 ))
             })?;
+        if section.status == ManuscriptSectionStatus::Locked {
+            return Err(AppError::invalid_input(format!(
+                "Manuscript section '{}' ({}) is locked and cannot be polished",
+                section.title, section.id
+            )));
+        }
         if section.draft_md.trim().is_empty() {
             return Err(AppError::invalid_input(
                 "Cannot polish an empty manuscript section draft",
@@ -4517,5 +4525,327 @@ mod tests {
         let rt_wire = captured_redteam.lock().unwrap()[0].clone();
         assert!(rt_wire.contains("reasoner-redteam-model"));
         assert!(rt_wire.contains("Degrades under high sampling temperature T>0.8"));
+    }
+
+    #[test]
+    fn r2_07_extract_manuscript_claims_matches_tool_on_multi_claim_lines_and_keeps_sections_distinct() {
+        let multi_line = "Preliminary framing: [claim:C1] Flash routing cuts latency by 2.1x {{fact:N001}}. [claim:C2] Accuracy remains within 0.2% [[cite:ck_1|p.3]].";
+        let shared_claim = "[claim:C1] Identical empirical claim across two sections {{fact:N001}}.";
+
+        let tool_pairs = extract_explicit_claims_from_markdown(multi_line);
+        assert_eq!(tool_pairs.len(), 2);
+
+        let sec_a = ManuscriptSection {
+            id: "sec_a".to_string(),
+            project_id: "proj_1".to_string(),
+            parent_id: None,
+            ord: 0,
+            slug: "intro".to_string(),
+            title: "Intro".to_string(),
+            outline: json!([]),
+            draft_md: format!("{multi_line}\n{shared_claim}"),
+            glossary: BTreeMap::new(),
+            version: 1,
+            status: ManuscriptSectionStatus::Draft,
+            updated_at: 0,
+        };
+        let sec_b = ManuscriptSection {
+            id: "sec_b".to_string(),
+            project_id: "proj_1".to_string(),
+            parent_id: None,
+            ord: 1,
+            slug: "results".to_string(),
+            title: "Results".to_string(),
+            outline: json!([]),
+            draft_md: shared_claim.to_string(),
+            glossary: BTreeMap::new(),
+            version: 1,
+            status: ManuscriptSectionStatus::Draft,
+            updated_at: 0,
+        };
+
+        let extracted = extract_manuscript_claims(&[sec_a, sec_b]);
+        assert_eq!(extracted.len(), 4);
+
+        // Multi-claim line matches extract_explicit_claims_from_markdown 1:1
+        assert_eq!(extracted[0].claim_code, tool_pairs[0].0);
+        assert_eq!(extracted[0].claim_text, tool_pairs[0].1);
+        assert_eq!(extracted[0].claim_hash, tool_pairs[0].2);
+        assert_eq!(extracted[1].claim_code, tool_pairs[1].0);
+        assert_eq!(extracted[1].claim_text, tool_pairs[1].1);
+        assert_eq!(extracted[1].claim_hash, tool_pairs[1].2);
+
+        // Identical claim across sec_a and sec_b is NOT deduplicated away
+        assert_eq!(extracted[2].section_id, "sec_a");
+        assert_eq!(extracted[3].section_id, "sec_b");
+        assert_eq!(extracted[2].claim_hash, extracted[3].claim_hash);
+    }
+
+    #[tokio::test]
+    async fn r2_07_auditor_cross_section_isolation_and_unannotated_prose_fallback() {
+        let llm_server = MockServer::start().await;
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+
+        let shared_line = "[claim:C1] Our sparse router cuts latency by 40% without accuracy loss.";
+        let (project_id, sec_a_id, sec_b_id, empty_proj_id, unannotated_proj_id) = {
+            let conn = state.db.lock().unwrap();
+            // Project 1: two sections with identical claim text; only sec_a is already Supported
+            let p1 = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Cross-Section Audit".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sa = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p1.id.clone(),
+                    ord: Some(0),
+                    slug: "intro".to_string(),
+                    title: "Intro".to_string(),
+                    draft_md: Some(shared_line.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sb = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p1.id.clone(),
+                    ord: Some(1),
+                    slug: "discussion".to_string(),
+                    title: "Discussion".to_string(),
+                    draft_md: Some(shared_line.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let clean_shared = "Our sparse router cuts latency by 40% without accuracy loss.";
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    id: None,
+                    project_id: p1.id.clone(),
+                    section_id: Some(sa.id.clone()),
+                    claim_code: "C1".to_string(),
+                    claim_text: clean_shared.to_string(),
+                    claim_hash: Some(sha256_hex(clean_shared.as_bytes())),
+                    evidence_links: Some(json!([])),
+                    audit_status: Some(ClaimAuditStatus::Supported),
+                    auditor_note: Some("Audited in intro".to_string()),
+                    review_items: None,
+                },
+            )
+            .unwrap();
+
+            // Project 2: all sections empty -> should short-circuit with llm_called=false
+            let p2 = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Empty Draft".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p2.id.clone(),
+                    ord: Some(0),
+                    slug: "intro".to_string(),
+                    title: "Intro".to_string(),
+                    draft_md: Some("   \n  ".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // Project 3: unannotated empirical prose (0 [claim:C#] tags, non-empty draft) -> must invoke LLM fallback!
+            let p3 = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Unannotated Prose".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p3.id.clone(),
+                    ord: Some(0),
+                    slug: "results".to_string(),
+                    title: "Results".to_string(),
+                    draft_md: Some("Our kernel outperforms all prior baselines on every dataset without citations.".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            (p1.id, sa.id, sb.id, p2.id, p3.id)
+        };
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::clone(&call_count),
+                captured_prompts: Arc::clone(&captured),
+                bodies: vec![
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Audited delta claim in discussion section."
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 15 }
+                    }),
+                ],
+            })
+            .mount(&llm_server)
+            .await;
+
+        let tools = ToolRegistry::with_research_tools();
+
+        // 1. Empty sections short-circuit without calling LLM
+        let empty_res = run_claim_citation_auditor_with_tools(
+            &state,
+            RunClaimAuditorInput {
+                project_id: empty_proj_id,
+                force_recheck: false,
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap();
+        assert!(!empty_res.llm_called);
+        assert_eq!(call_count.load(Ordering::SeqCst), 0);
+
+        // 2. Identical claim in sec_b is NOT skipped by sec_a's audit!
+        let cross_res = run_claim_citation_auditor_with_tools(
+            &state,
+            RunClaimAuditorInput {
+                project_id,
+                force_recheck: false,
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap();
+        assert!(cross_res.llm_called);
+        assert_eq!(cross_res.extracted_claims_count, 2);
+        assert_eq!(cross_res.skipped_claims_count, 1);
+        assert_eq!(cross_res.delta_claims_count, 1);
+        let first_prompt = captured.lock().unwrap().first().unwrap().clone();
+        assert!(first_prompt.contains(&sec_b_id));
+        assert!(!first_prompt.contains(&format!("sectionId={sec_a_id}")));
+
+        // 3. Unannotated non-empty prose reaches LLM fallback even when force_recheck=false
+        let calls_before_unannotated = call_count.load(Ordering::SeqCst);
+        let unannotated_res = run_claim_citation_auditor_with_tools(
+            &state,
+            RunClaimAuditorInput {
+                project_id: unannotated_proj_id,
+                force_recheck: false,
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap();
+        assert!(unannotated_res.llm_called);
+        assert_eq!(unannotated_res.extracted_claims_count, 0);
+        assert_eq!(call_count.load(Ordering::SeqCst), calls_before_unannotated + 1);
+    }
+
+    #[tokio::test]
+    async fn r2_10_locked_section_blocks_drafter_and_polish_before_llm() {
+        let llm_server = MockServer::start().await;
+        let call_count = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqResponder {
+                idx: Arc::clone(&call_count),
+                captured_prompts: Arc::clone(&captured),
+                bodies: vec![json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "should never run" },
+                        "finish_reason": "stop"
+                    }]
+                })],
+            })
+            .mount(&llm_server)
+            .await;
+
+        let (project_id, locked_sec_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Locked Section Guard".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sec = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(0),
+                    slug: "method".to_string(),
+                    title: "Method".to_string(),
+                    draft_md: Some("[claim:C1] Locked baseline prose.".to_string()),
+                    status: Some(ManuscriptSectionStatus::Locked),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p.id, sec.id)
+        };
+
+        let tools = ToolRegistry::with_research_tools();
+        let draft_err = run_manuscript_drafter_with_tools(
+            &state,
+            RunManuscriptDrafterInput {
+                project_id: project_id.clone(),
+                section_id: locked_sec_id.clone(),
+                ..Default::default()
+            },
+            &tools,
+            noop_emitter(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(draft_err.code, "invalid_input");
+        assert!(draft_err.message.contains("locked"));
+
+        let polish_err = polish_manuscript_section_guarded(
+            &state,
+            PolishManuscriptSectionInput {
+                project_id,
+                section_id: locked_sec_id,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(polish_err.code, "invalid_input");
+        assert!(polish_err.message.contains("locked"));
+
+        // Neither call reached the LLM
+        assert_eq!(call_count.load(Ordering::SeqCst), 0);
     }
 }

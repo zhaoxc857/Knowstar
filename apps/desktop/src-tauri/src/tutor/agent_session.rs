@@ -463,6 +463,78 @@ fn hydrate_course_outline_block(conn: &Connection, course_id: &str) -> AppResult
     }
 }
 
+fn hydrate_candidate_kps_block(
+    conn: &Connection,
+    material_id: Option<&str>,
+    course_id: Option<&str>,
+) -> AppResult<Option<String>> {
+    let mut rows: Vec<(String, String, i32)> = Vec::new();
+    if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT kp.id, kp.title, kp.difficulty
+             FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
+             LEFT JOIN knowledge_point_chunk kpc ON kpc.kp_id = kp.id
+             LEFT JOIN chunk ch ON ch.id = kpc.chunk_id
+             WHERE (kp.material_id = ?1 OR ch.material_id = ?1)
+               AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND c.is_implicit != 2
+             ORDER BY kp.importance DESC, kp.updated_at DESC
+             LIMIT 12",
+        )?;
+        rows = stmt
+            .query_map([mid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+
+    if rows.is_empty()
+        && let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty())
+        && cid != crate::research::RESEARCH_LIBRARY_COURSE_ID
+    {
+        let mut stmt = conn.prepare(
+            "SELECT kp.id, kp.title, kp.difficulty
+             FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
+             LEFT JOIN material m ON m.id = kp.material_id
+             WHERE kp.course_id = ?1
+               AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND c.is_implicit != 2
+               AND (kp.material_id IS NULL OR m.deleted_at IS NULL)
+             ORDER BY kp.importance DESC, kp.updated_at DESC
+             LIMIT 12",
+        )?;
+        rows = stmt
+            .query_map([cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let kp_ids: Vec<String> = rows.iter().map(|(id, _, _)| id.clone()).collect();
+    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now_millis())?;
+
+    let mut lines = vec![
+        "Candidate Knowledge Points (use an exact `kp_id` below when recording evidence or queuing drills):"
+            .to_string(),
+    ];
+    for (id, title, difficulty) in rows {
+        if let Some(m) = metrics.get(&id) {
+            lines.push(format!(
+                "- {title} (kp_id={id}, difficulty={difficulty}, mastery_score={:.2} [{}% / {}])",
+                m.mastery_score, m.mastery_pct, m.tier
+            ));
+        } else {
+            lines.push(format!("- {title} (kp_id={id}, difficulty={difficulty})"));
+        }
+    }
+
+    Ok(Some(lines.join("\n")))
+}
+
 fn hydrate_kp_ground_truth_chunks(conn: &Connection, kp_id: &str) -> AppResult<String> {
     let mut stmt = conn.prepare(
         "SELECT ch.id, m.title, COALESCE(s.title, ''), ch.page_start, ch.text
@@ -819,6 +891,38 @@ fn pre_hydrate_session_init(
         if course_id.is_none() && scope_type.as_deref() == Some("course") {
             course_id = scope_id.clone();
         }
+        if material_id.is_none() && scope_type.as_deref() == Some("material") {
+            material_id = scope_id.clone();
+        }
+        if scope_type.as_deref() == Some("material")
+            && course_id.is_none()
+            && let Some(ref mid) = material_id
+            && let Some(mat_course) = conn
+                .query_row(
+                    "SELECT course_id FROM material WHERE id = ?1 AND deleted_at IS NULL",
+                    [mid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            && mat_course != crate::research::RESEARCH_LIBRARY_COURSE_ID
+        {
+            course_id = Some(mat_course);
+        }
+        if scope_type.as_deref() == Some("plan")
+            && course_id.is_none()
+            && let Some(ref pid) = scope_id
+            && let Some(plan_course) = conn
+                .query_row(
+                    "SELECT course_id FROM study_plan WHERE id = ?1 AND deleted_at IS NULL",
+                    [pid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+            && plan_course != crate::research::RESEARCH_LIBRARY_COURSE_ID
+        {
+            course_id = Some(plan_course);
+        }
 
         if let Some(ref kid) = kp_id {
             if let Some(kp_course) = conn
@@ -835,8 +939,14 @@ fn pre_hydrate_session_init(
             if let Some(kp_block) = hydrate_kp_mastery_block(conn, kid)? {
                 pre_hydrated_sections.push(kp_block);
             }
+        } else if (material_id.is_some() || course_id.is_some())
+            && let Some(kps_block) =
+                hydrate_candidate_kps_block(conn, material_id.as_deref(), course_id.as_deref())?
+        {
+            pre_hydrated_sections.push(kps_block);
         }
         if let Some(ref cid) = course_id
+            && cid != crate::research::RESEARCH_LIBRARY_COURSE_ID
             && let Some(outline) = hydrate_course_outline_block(conn, cid)?
         {
             pre_hydrated_sections.push(outline);
@@ -932,9 +1042,15 @@ fn pre_hydrate_session_init(
             target_title = Some(fallback_title.clone());
             target_prompt_text = Some(fallback_title);
             if let Some(ref cid) = course_id
+                && cid != crate::research::RESEARCH_LIBRARY_COURSE_ID
                 && let Some(outline) = hydrate_course_outline_block(conn, cid)?
             {
                 pre_hydrated_sections.push(outline);
+            }
+            if let Some(kps_block) =
+                hydrate_candidate_kps_block(conn, material_id.as_deref(), course_id.as_deref())?
+            {
+                pre_hydrated_sections.push(kps_block);
             }
         }
 
@@ -1333,7 +1449,7 @@ fn render_agent_prompts(
             "stress_test_edge_case" => {
                 "Phase is `stress_test_edge_case`: pose ONE focused edge case, boundary condition, or counterexample test without leaking the answer."
             }
-            "rubric_audit" | "debrief" => {
+            "rubric_audit" => {
                 if state.defense_mode {
                     "Phase is `rubric_audit` [TRANSFER DEFENSE MODE]: Perform the rubric audit on the learner's transfer & Spot-the-Flaw defense NOW. \
                      Call `record_teachback_evidence` with `source_kind: \"transfer\"` and calibrated score/transfer_score; call `create_gap_flashcards` for any gaps; \
@@ -1342,6 +1458,17 @@ fn render_agent_prompts(
                     "Phase is `rubric_audit`: perform the hidden rubric audit against the pre-hydrated ground-truth chunks NOW. \
                      Call `record_teachback_evidence` with calibrated score/sub-scores; call `create_gap_flashcards` for any gaps; \
                      call `create_mistake_record` if a clear misconception surfaced. Then deliver the structured debrief with verbatim [[cite:<chunkId>|p.<page>]] citations."
+                }
+            }
+            "debrief" => {
+                if state.defense_mode {
+                    "Phase is `debrief` [TRANSFER DEFENSE MODE]: The transfer defense rubric audit and evidence have ALREADY been recorded. \
+                     Do NOT call `record_teachback_evidence` again. Synthesize any remaining rubric gaps, counterexample takeaways, or created flashcards, \
+                     and answer the learner's follow-up questions with verbatim [[cite:<chunkId>|p.<page>]] citations."
+                } else {
+                    "Phase is `debrief`: The rubric audit and teach-back evidence have ALREADY been recorded. \
+                     Do NOT call `record_teachback_evidence` again. Synthesize any remaining rubric gaps or created flashcards, \
+                     and answer the learner's follow-up questions with verbatim [[cite:<chunkId>|p.<page>]] citations."
                 }
             }
             _ => "Follow the dual-role examination protocol.",
@@ -1443,16 +1570,39 @@ fn render_agent_prompts(
     Ok(split_rendered_prompt(&rendered))
 }
 
+fn effective_role_for_turn(manifest: &AgentManifest, session_state: &AgentSessionState) -> ModelRole {
+    let should_escalate = match manifest.id.as_str() {
+        "socratic-coach" => matches!(
+            session_state.phase.as_str(),
+            "hint_tier_4" | "verify_transfer"
+        ),
+        "feynman-examiner" => {
+            session_state.defense_mode || session_state.phase.as_str() == "rubric_audit"
+        }
+        "misconception-diagnostician" => matches!(
+            session_state.phase.as_str(),
+            "diagnose_root_cause" | "refutation_repair"
+        ),
+        _ => false,
+    };
+    if should_escalate {
+        manifest.escalation_role.unwrap_or(manifest.default_role)
+    } else {
+        manifest.default_role
+    }
+}
+
 fn resolve_agent_provider(
     state: &Arc<AppState>,
     session: &TutorSession,
     manifest: &AgentManifest,
+    session_state: &AgentSessionState,
 ) -> AppResult<(String, String, ModelRole, Arc<dyn ChatProvider>)> {
     let conn = state
         .db
         .lock()
         .map_err(|_| AppError::db("DB lock poisoned"))?;
-    let role = manifest.default_role;
+    let role = effective_role_for_turn(manifest, session_state);
 
     let explicit_provider = normalize_opt(session.provider_id.as_deref());
     let explicit_model = normalize_opt(session.model_id.as_deref());
@@ -1546,6 +1696,19 @@ fn summarize_tool_event(
             }
         }
         "log_scaffolding_session" => {
+            if structured
+                .and_then(|v| v.get("logged"))
+                .and_then(|v| v.as_bool())
+                == Some(false)
+            {
+                return if is_zh {
+                    "已完成脚手架引导（当前资料暂无关联知识点，未写入掌握度记录）"
+                        .to_string()
+                } else {
+                    "Completed scaffolding session (no linked KP yet; skipped mastery write)"
+                        .to_string()
+                };
+            }
             let pct = structured
                 .and_then(|v| v.get("updatedMasteryPct"))
                 .and_then(|v| v.as_i64());
@@ -1707,7 +1870,7 @@ async fn execute_agent_llm_turn(
     is_opening: bool,
 ) -> AppResult<AgentSessionSnapshot> {
     let (provider_id, model, role, provider) =
-        resolve_agent_provider(state, &row.session, manifest)?;
+        resolve_agent_provider(state, &row.session, manifest, session_state)?;
 
     let (prior_visible, live_variant_status) = {
         let conn = state
@@ -1738,9 +1901,7 @@ async fn execute_agent_llm_turn(
     messages.push(ToolChatMessage::system(system_prompt));
 
     if is_opening {
-        let opening_prompt = if !rendered_user_section.trim().is_empty() {
-            rendered_user_section
-        } else if manifest.id == "socratic-coach" {
+        let persona_opening = if manifest.id == "socratic-coach" {
             if session_state.out_lang.starts_with("zh") {
                 "请先简短肯定我的准备情况，不要剧透答案，直接提出 1 个最关键的诊断性引导问题开始。".to_string()
             } else {
@@ -1762,6 +1923,12 @@ async fn execute_agent_llm_turn(
             "请以好奇同伴的身份简短开场，邀请我用通俗语言从零讲解该知识点。".to_string()
         } else {
             "Open the Feynman teach-back warmly as a curious peer and invite me to explain the target knowledge point in plain language.".to_string()
+        };
+        let user_ctx = rendered_user_section.trim();
+        let opening_prompt = if user_ctx.is_empty() {
+            persona_opening
+        } else {
+            format!("{user_ctx}\n\n{persona_opening}")
         };
         messages.push(ToolChatMessage::user(opening_prompt));
     } else {
@@ -1798,11 +1965,13 @@ async fn execute_agent_llm_turn(
     let cancel = CancellationToken::new();
     let mut total_usage = Usage::default();
     let mut final_text = String::new();
+    let mut last_non_empty_assistant_text = String::new();
     let mut logged_scaffolding = false;
     let mut recorded_teachback = false;
     let mut resolved_mistake_verified = false;
     let mut queued_variant_in_turn = false;
     let mut debrief_highlights: Vec<String> = Vec::new();
+    let mut turn_tool_summaries: Vec<String> = Vec::new();
 
     for round in 0..=MAX_TOOL_ROUNDS_PER_TURN {
         let remaining_budget = manifest
@@ -1845,6 +2014,12 @@ async fn execute_agent_llm_turn(
             && let Ok(conn) = state.db.lock()
         {
             let _ = providers::record_usage(&conn, &provider_id, &model, role, &resp.usage);
+        }
+
+        if let Some(ref content) = resp.content
+            && !content.trim().is_empty()
+        {
+            last_non_empty_assistant_text = content.clone();
         }
 
         if resp.tool_calls.is_empty() || !allow_tools_this_round {
@@ -1979,9 +2154,10 @@ async fn execute_agent_llm_turn(
                         }
                         session_state.tool_events.push(AgentToolEvent {
                             tool_name: call.name.clone(),
-                            summary,
+                            summary: summary.clone(),
                             is_error: output.is_error,
                         });
+                        turn_tool_summaries.push(summary);
                         output.to_tool_result(call)
                     }
                     Err(err) => {
@@ -2059,6 +2235,21 @@ async fn execute_agent_llm_turn(
     }
     if !debrief_highlights.is_empty() {
         session_state.summary = Some(debrief_highlights.join(" · "));
+    }
+
+    if final_text.trim().is_empty() {
+        if !last_non_empty_assistant_text.trim().is_empty() {
+            final_text = last_non_empty_assistant_text;
+        } else if !debrief_highlights.is_empty() {
+            final_text = debrief_highlights.join(" · ");
+        } else if !turn_tool_summaries.is_empty() {
+            final_text = turn_tool_summaries.join(" · ");
+        } else if session_state.out_lang.starts_with("zh") {
+            final_text = "已完成本轮工具处理，请继续分享你的思路或提问。".to_string();
+        } else {
+            final_text =
+                "Completed this step. Please share your next thought or question.".to_string();
+        }
     }
 
     let normalized_content = normalize_tutor_citations(final_text.trim());
@@ -3409,5 +3600,571 @@ mod tests {
         let evs = list_learning_evidence_for_kp(&conn, &kp_id, None).unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].source_kind.as_str(), "transfer");
+    }
+
+    #[tokio::test]
+    async fn r2_01_opening_turns_combine_rendered_user_section_with_persona_opening() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("r2_01.db")).unwrap();
+        let (_course_id, kp_id, q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let mistake_id = "mis_r2_01".to_string();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, error_reason, stem, created_at, updated_at)
+             VALUES (?1, (SELECT course_id FROM question WHERE id = ?2), ?2, ?3, 'open', 'wrong_attempt', 'wrong_attempt', 'Why are singular values non-negative?', ?4, ?4)",
+            params![&mistake_id, &q_id, &kp_id, now],
+        )
+        .unwrap();
+        let state = test_state(conn, dir.path());
+        let server = MockServer::start().await;
+        configure_mock_provider(&state, &server.uri());
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Opening question." },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+            })))
+            .mount(&server)
+            .await;
+
+        // 1. Socratic Coach with question_id (non-empty user section)
+        agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "socratic-coach".to_string(),
+                question_id: Some(q_id.clone()),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Feynman Examiner standard mode with kp_id
+        agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "feynman-examiner".to_string(),
+                kp_id: Some(kp_id.clone()),
+                defense_mode: Some(false),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. Feynman Examiner transfer defense mode
+        agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "feynman-examiner".to_string(),
+                kp_id: Some(kp_id.clone()),
+                defense_mode: Some(true),
+                transfer_context: Some("Spot-the-Flaw Step 2 matrix inverse assumption".to_string()),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 4. Misconception Diagnostician with mistake_id
+        agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "misconception-diagnostician".to_string(),
+                mistake_id: Some(mistake_id),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 4);
+        let bodies: Vec<String> = reqs
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .collect();
+
+        assert!(bodies[0].contains("Why are singular values of A always non-negative?"));
+        assert!(bodies[0].contains("Start our Socratic session cleanly without spoiling the answer"));
+
+        assert!(bodies[1].contains("Singular Value Decomposition"));
+        assert!(bodies[1].contains("Open the Feynman teach-back warmly as a curious peer"));
+
+        assert!(bodies[2].contains("Spot-the-Flaw Step 2 matrix inverse assumption"));
+        assert!(bodies[2].contains("Open our cross-KP transfer & Spot-the-Flaw defense"));
+
+        assert!(bodies[3].contains("Why are singular values non-negative?"));
+        assert!(bodies[3].contains("ask me 1 concise clinical question to help reconstruct"));
+    }
+
+    #[tokio::test]
+    async fn r2_02_escalation_role_uses_reasoner_on_high_stakes_and_falls_back_to_main() {
+        let registry = AgentRegistry::builtin();
+        let socratic = registry.get("socratic-coach").unwrap();
+        let feynman = registry.get("feynman-examiner").unwrap();
+        let diag = registry.get("misconception-diagnostician").unwrap();
+
+        let mut st = AgentSessionState {
+            phase: "diagnose".to_string(),
+            hint_level: 0,
+            max_hint_level: 4,
+            turn_count: 0,
+            probe_count: 0,
+            completed: false,
+            reveal_unlocked: false,
+            out_lang: "en-US".to_string(),
+            course_id: None,
+            kp_id: None,
+            question_id: None,
+            mistake_id: None,
+            target_title: None,
+            target_prompt_text: None,
+            learner_draft: None,
+            selected_text: None,
+            flawed_rule: None,
+            invariant_rule: None,
+            mistake_error_type: None,
+            mistake_resolved: false,
+            verified_by_attempt_id: None,
+            defense_mode: false,
+            transfer_context: None,
+            private_answer_key: None,
+            private_explanation: None,
+            private_rubric: None,
+            private_ground_truth: None,
+            pre_hydrated_context: None,
+            tool_calls_used: 0,
+            tool_events: Vec::new(),
+            summary: None,
+        };
+
+        assert_eq!(effective_role_for_turn(socratic, &st), ModelRole::Main);
+        st.phase = "hint_tier_4".to_string();
+        assert_eq!(effective_role_for_turn(socratic, &st), ModelRole::Reasoner);
+        st.phase = "verify_transfer".to_string();
+        assert_eq!(effective_role_for_turn(socratic, &st), ModelRole::Reasoner);
+
+        st.phase = "elicit_explanation".to_string();
+        st.defense_mode = false;
+        assert_eq!(effective_role_for_turn(feynman, &st), ModelRole::Main);
+        st.phase = "rubric_audit".to_string();
+        assert_eq!(effective_role_for_turn(feynman, &st), ModelRole::Reasoner);
+        st.phase = "elicit_explanation".to_string();
+        st.defense_mode = true;
+        assert_eq!(effective_role_for_turn(feynman, &st), ModelRole::Reasoner);
+
+        st.defense_mode = false;
+        st.phase = "elicit_reasoning".to_string();
+        assert_eq!(effective_role_for_turn(diag, &st), ModelRole::Main);
+        st.phase = "diagnose_root_cause".to_string();
+        assert_eq!(effective_role_for_turn(diag, &st), ModelRole::Reasoner);
+        st.phase = "refutation_repair".to_string();
+        assert_eq!(effective_role_for_turn(diag, &st), ModelRole::Reasoner);
+
+        // Verify resolve_agent_provider falls back to Main when Reasoner is unconfigured,
+        // and uses Reasoner when Reasoner IS configured.
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("r2_02.db")).unwrap();
+        let (_course_id, kp_id, _q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let state = test_state(conn, dir.path());
+        configure_mock_provider(&state, "http://127.0.0.1:9");
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "feynman-examiner".to_string(),
+                kp_id: Some(kp_id),
+                defense_mode: Some(true),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (row, parsed_state) = {
+            let conn = state.db.lock().unwrap();
+            let row = agent_session_get_row(&conn, &started.session.id).unwrap();
+            let parsed = parse_session_state(&row.state_json, feynman).unwrap();
+            (row, parsed)
+        };
+
+        // Only Main configured -> resolves Main's model cleanly instead of erroring
+        let (_pid1, model1, role1, _prov1) =
+            resolve_agent_provider(&state, &row.session, feynman, &parsed_state).unwrap();
+        assert_eq!(role1, ModelRole::Reasoner);
+        assert_eq!(model1, "mock-agent-model");
+
+        // Configure distinct Reasoner model -> escalates to reasoner model
+        {
+            let conn = state.db.lock().unwrap();
+            let mut app_settings = crate::settings::get_settings(&conn).unwrap();
+            let main_ref = app_settings.roles.get(&ModelRole::Main).unwrap().clone();
+            set_model_caps(
+                &conn,
+                &main_ref.provider_id,
+                "reasoner-model-v2",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: true,
+                    reasoning: true,
+                    context_window: Some(64_000),
+                },
+            )
+            .unwrap();
+            app_settings.roles.insert(
+                ModelRole::Reasoner,
+                ModelRef {
+                    provider_id: main_ref.provider_id,
+                    model: "reasoner-model-v2".to_string(),
+                },
+            );
+            set_settings(&conn, &app_settings).unwrap();
+        }
+        let (_pid2, model2, role2, _prov2) =
+            resolve_agent_provider(&state, &row.session, feynman, &parsed_state).unwrap();
+        assert_eq!(role2, ModelRole::Reasoner);
+        assert_eq!(model2, "reasoner-model-v2");
+    }
+
+    #[tokio::test]
+    async fn r2_03_material_scope_socratic_hydrates_course_and_kps_and_ignores_research_library() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("r2_03_sess.db")).unwrap();
+        let (course_id, kp_id, _q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let now = now_millis();
+
+        // Also seed a research library material that must NOT resolve course_id
+        conn.execute(
+            "INSERT OR IGNORE INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES (?1, 'Research Library', 2, ?2, ?2)",
+            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('mat_res_lib', ?1, 'pdf', 'Arxiv Paper.pdf', '/tmp/arx.pdf', 'sha-arx', 10, 'ready', ?2, ?2)",
+            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+
+        let state = test_state(conn, dir.path());
+        let registry = AgentRegistry::builtin();
+        let socratic = registry.get("socratic-coach").unwrap();
+
+        let hydrated = {
+            let conn = state.db.lock().unwrap();
+            pre_hydrate_session_init(
+                &conn,
+                socratic,
+                &AgentSessionStartInput {
+                    agent_id: "socratic-coach".to_string(),
+                    scope_kind: Some("material".to_string()),
+                    scope_id: Some("mat_la_agent".to_string()),
+                    selected_text: Some("Every real matrix admits an SVD.".to_string()),
+                    out_lang: Some("en-US".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        assert_eq!(hydrated.create_input.material_id.as_deref(), Some("mat_la_agent"));
+        assert_eq!(hydrated.state.course_id.as_deref(), Some(course_id.as_str()));
+        let ctx = hydrated.state.pre_hydrated_context.as_deref().unwrap_or("");
+        assert!(ctx.contains(&kp_id), "expected hydrated KP id in context: {ctx}");
+        assert!(ctx.contains("Singular Value Decomposition"));
+        assert!(ctx.contains("Course: Linear Algebra"));
+
+        // Research library material must NOT hydrate __research_library__ as course_id
+        let res_hydrated = {
+            let conn = state.db.lock().unwrap();
+            pre_hydrate_session_init(
+                &conn,
+                socratic,
+                &AgentSessionStartInput {
+                    agent_id: "socratic-coach".to_string(),
+                    scope_kind: Some("material".to_string()),
+                    scope_id: Some("mat_res_lib".to_string()),
+                    selected_text: Some("Attention excerpt".to_string()),
+                    out_lang: Some("en-US".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert!(res_hydrated.state.course_id.is_none());
+        assert!(
+            !res_hydrated
+                .state
+                .pre_hydrated_context
+                .as_deref()
+                .unwrap_or("")
+                .contains("__research_library__")
+        );
+    }
+
+    #[test]
+    fn r2_04_course_scope_defense_hydrates_kps_and_feynman_templates_render_defense_mode() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("r2_04.db")).unwrap();
+        let (course_id, kp_id, _q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let registry = AgentRegistry::builtin();
+        let feynman = registry.get("feynman-examiner").unwrap();
+
+        let hydrated = pre_hydrate_session_init(
+            &conn,
+            feynman,
+            &AgentSessionStartInput {
+                agent_id: "feynman-examiner".to_string(),
+                scope_kind: Some("course".to_string()),
+                scope_id: Some(course_id.clone()),
+                defense_mode: Some(true),
+                transfer_context: Some("Spot the flaw in rank-1 SVD truncation".to_string()),
+                out_lang: Some("en-US".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(hydrated.state.defense_mode);
+        assert_eq!(hydrated.state.course_id.as_deref(), Some(course_id.as_str()));
+        let pre = hydrated.state.pre_hydrated_context.as_deref().unwrap_or("");
+        assert!(pre.contains(&kp_id), "expected course KP id in defense context: {pre}");
+        assert!(pre.contains("Singular Value Decomposition"));
+
+        for (lang, expected_defense_marker) in [
+            ("en-US", "Transfer Defense"),
+            ("zh-CN", "迁移答辩"),
+        ] {
+            let rendered_on = feynman
+                .render_prompt(
+                    lang,
+                    &json!({
+                        "state": { "phase": "elicit_explanation", "probe_count": 0, "defense_mode": true },
+                        "preHydratedContext": pre,
+                        "targetKnowledgePoint": "Cross-KP Defense",
+                        "learnerInput": null,
+                    }),
+                )
+                .unwrap();
+            assert!(
+                rendered_on.contains(expected_defense_marker),
+                "expected defense_mode block in {lang} template"
+            );
+
+            let rendered_off = feynman
+                .render_prompt(
+                    lang,
+                    &json!({
+                        "state": { "phase": "elicit_explanation", "probe_count": 0, "defense_mode": false },
+                        "preHydratedContext": pre,
+                        "targetKnowledgePoint": "SVD",
+                        "learnerInput": null,
+                    }),
+                )
+                .unwrap();
+            assert!(
+                !rendered_off.contains(expected_defense_marker),
+                "did not expect defense_mode block when defense_mode=false in {lang}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_05_debrief_directive_avoids_duplicate_record_and_empty_final_text_uses_fallback() {
+        let registry = AgentRegistry::builtin();
+        let feynman = registry.get("feynman-examiner").unwrap();
+
+        let make_state = |phase: &str, defense_mode: bool| AgentSessionState {
+            phase: phase.to_string(),
+            hint_level: 0,
+            max_hint_level: 0,
+            turn_count: 3,
+            probe_count: 2,
+            completed: phase == "debrief",
+            reveal_unlocked: false,
+            out_lang: "en-US".to_string(),
+            course_id: Some("c1".to_string()),
+            kp_id: Some("kp_svd".to_string()),
+            question_id: None,
+            mistake_id: None,
+            target_title: Some("SVD".to_string()),
+            target_prompt_text: Some("SVD".to_string()),
+            learner_draft: None,
+            selected_text: None,
+            flawed_rule: None,
+            invariant_rule: None,
+            mistake_error_type: None,
+            mistake_resolved: false,
+            verified_by_attempt_id: None,
+            defense_mode,
+            transfer_context: None,
+            private_answer_key: None,
+            private_explanation: None,
+            private_rubric: None,
+            private_ground_truth: None,
+            pre_hydrated_context: None,
+            tool_calls_used: 1,
+            tool_events: Vec::new(),
+            summary: None,
+        };
+
+        let (sys_audit, _) =
+            render_agent_prompts(feynman, &make_state("rubric_audit", false), Some("Done"), None)
+                .unwrap();
+        assert!(sys_audit.contains("Call `record_teachback_evidence`"));
+
+        for dm in [false, true] {
+            let (sys_debrief, _) = render_agent_prompts(
+                feynman,
+                &make_state("debrief", dm),
+                Some("Follow-up question about singular values?"),
+                None,
+            )
+            .unwrap();
+            assert!(
+                sys_debrief.contains("Do NOT call `record_teachback_evidence` again"),
+                "debrief (defense_mode={dm}) must prohibit duplicate record_teachback_evidence"
+            );
+        }
+
+        // Test empty final_text fallback in execute_agent_llm_turn:
+        // Case A: round 0 has non-empty assistant text + tool call, round 1 stops with empty string -> keeps round 0 text
+        // Case B: round 0 has null content + tool call, round 1 stops with whitespace -> falls back to tool summary
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("r2_05.db")).unwrap();
+        let (_course_id, kp_id, q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let state = test_state(conn, dir.path());
+        let server = MockServer::start().await;
+        configure_mock_provider(&state, &server.uri());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceJsonResponder {
+                calls: Arc::clone(&calls),
+                bodies: vec![
+                    // Case A Round 0: non-empty text + tool call
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Checking your prerequisite mastery before next hint.",
+                                "tool_calls": [{
+                                    "id": "tc_a1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_kp_mastery_and_prereqs",
+                                        "arguments": json!({ "kp_id": kp_id }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 30, "completion_tokens": 20 }
+                    }),
+                    // Case A Round 1: empty stop
+                    json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "   " },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 40, "completion_tokens": 1 }
+                    }),
+                    // Case B Round 0: null content + log_scaffolding_session
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc_b1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "log_scaffolding_session",
+                                        "arguments": json!({ "kp_id": kp_id, "score": 0.88, "hints_used": 1 }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 40, "completion_tokens": 20 }
+                    }),
+                    // Case B Round 1: empty stop
+                    json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": "" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 0 }
+                    }),
+                ],
+            })
+            .mount(&server)
+            .await;
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "socratic-coach".to_string(),
+                question_id: Some(q_id),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let turn_a = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "Can you check my prereqs?".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let last_a = turn_a.messages.last().unwrap();
+        assert_eq!(last_a.role, "assistant");
+        assert_eq!(
+            last_a.content,
+            "Checking your prerequisite mastery before next hint."
+        );
+
+        let turn_b = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "Got it, ||Ax||^2 >= 0!".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let last_b = turn_b.messages.last().unwrap();
+        assert_eq!(last_b.role, "assistant");
+        assert!(
+            !last_b.content.trim().is_empty(),
+            "empty tool-only stop must persist non-empty fallback summary"
+        );
+        assert!(last_b.content.contains("Logged scaffolding evidence"));
     }
 }

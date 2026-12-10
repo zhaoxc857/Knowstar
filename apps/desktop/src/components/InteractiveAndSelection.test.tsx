@@ -25,6 +25,7 @@ import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
 import { DocRenderer } from "./DocRenderer";
 import { FlashcardQuickModal } from "./FlashcardQuickModal";
+import type { AgentSessionStartInput } from "@/lib/agentIpc";
 import { InteractiveStudioModal } from "./InteractiveStudioModal";
 import { SelectionActionMenu } from "./SelectionActionMenu";
 
@@ -784,5 +785,104 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     const freshBanner = await screen.findByTestId("interactive-repair-banner");
     expect(freshBanner).toHaveTextContent("0 / 2");
     expect(screen.getByTestId("interactive-repair-btn")).toBeEnabled();
+  });
+
+  it("DocRenderer propagates material scopeKind/scopeId into SelectionActionMenu and guards __research_library__ (R2-03)", async () => {
+    const startCalls: AgentSessionStartInput[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        const input = (args as { input: AgentSessionStartInput }).input;
+        startCalls.push(input);
+        return {
+          session: {
+            id: `sess_doc_${startCalls.length}`,
+            title: "Socratic Walkthrough",
+            scopeType: input.scopeKind ?? "global",
+            scopeId: input.scopeId ?? null,
+            materialId: input.scopeKind === "material" ? (input.scopeId ?? null) : null,
+            kpId: null,
+            mistakeId: null,
+            artifactId: null,
+            providerId: null,
+            modelId: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          agentId: "socratic-coach",
+          agentName: "苏格拉底引导教练",
+          messages: [],
+          phase: "diagnose",
+          phaseTitle: "定位知识断点",
+          hintLevel: 0,
+          maxHintLevel: 4,
+          turnCount: 0,
+          completed: false,
+          revealUnlocked: false,
+          canUnlockReveal: false,
+          toolEvents: [],
+          summary: null,
+          mistakeId: null,
+          flawedRule: null,
+          invariantRule: null,
+          mistakeResolved: false,
+          verifiedByAttemptId: null,
+          defenseMode: false,
+        };
+      }
+      return undefined;
+    });
+
+    const selectRendererText = (container: HTMLElement) => {
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+      const textNode = walker.nextNode()!;
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, Math.min(18, textNode.textContent?.length ?? 0));
+      range.getBoundingClientRect = () =>
+        ({
+          top: 100,
+          left: 120,
+          bottom: 120,
+          right: 220,
+          width: 100,
+          height: 20,
+          x: 120,
+          y: 100,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      fireEvent.mouseUp(container);
+    };
+
+    const first = renderWithProviders(
+      <DocRenderer
+        content="Singular value decomposition applies to any matrix."
+        autoResolveCitations={false}
+        enableSelectionMenu
+        selectionContext={{ courseId: "c1", materialId: "mat_course_1" }}
+      />,
+    );
+    selectRendererText(screen.getByTestId("doc-renderer"));
+    fireEvent.click(await screen.findByTestId("selection-action-socratic-walkthrough"));
+    await waitFor(() => expect(startCalls).toHaveLength(1));
+    expect(startCalls[0].scopeKind).toBe("material");
+    expect(startCalls[0].scopeId).toBe("mat_course_1");
+    first.unmount();
+
+    renderWithProviders(
+      <DocRenderer
+        content="Research paper excerpt under __research_library__."
+        autoResolveCitations={false}
+        enableSelectionMenu
+        selectionContext={{ courseId: "__research_library__", materialId: "mat_res_1" }}
+      />,
+    );
+    selectRendererText(screen.getByTestId("doc-renderer"));
+    fireEvent.click(await screen.findByTestId("selection-action-socratic-walkthrough"));
+    await waitFor(() => expect(startCalls).toHaveLength(2));
+    expect(startCalls[1].scopeKind).toBe("global");
+    expect(startCalls[1].scopeId).toBeNull();
   });
 });

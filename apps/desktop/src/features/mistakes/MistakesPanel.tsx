@@ -117,7 +117,8 @@ export function MistakesPanel({
   const [exportOpen, setExportOpen] = useState(false);
 
   // Misconception Diagnostician modal & session-discovered rule insights
-  const [diagnoseTarget, setDiagnoseTarget] = useState<MistakeView | null>(null);
+  const [diagnoseTargetId, setDiagnoseTargetId] = useState<string | null>(null);
+  const [diagnoseSnapshot, setDiagnoseSnapshot] = useState<MistakeView | null>(null);
   const [ruleInsights, setRuleInsights] = useState<
     Record<string, { flawedRule?: string | null; invariantRule?: string | null }>
   >({});
@@ -302,6 +303,15 @@ export function MistakesPanel({
 
   const mistakes = useMemo(() => mistakesQuery.data ?? [], [mistakesQuery.data]);
   const knowledgePoints: KnowledgePointView[] = useMemo(() => kpQuery.data ?? [], [kpQuery.data]);
+  const liveDiagnoseTarget = useMemo(() => {
+    if (!diagnoseTargetId) return null;
+    return mistakes.find((m) => m.id === diagnoseTargetId) ?? diagnoseSnapshot;
+  }, [diagnoseSnapshot, diagnoseTargetId, mistakes]);
+
+  const closeDiagnoseModal = () => {
+    setDiagnoseTargetId(null);
+    setDiagnoseSnapshot(null);
+  };
 
   return (
     <div className="space-y-6" data-testid="mistakes-panel">
@@ -546,7 +556,10 @@ export function MistakesPanel({
                         size="sm"
                         variant="outline"
                         data-testid={`mistake-deep-diagnose-${m.id}`}
-                        onClick={() => setDiagnoseTarget(m)}
+                        onClick={() => {
+                          setDiagnoseTargetId(m.id);
+                          setDiagnoseSnapshot(m);
+                        }}
                       >
                         <Stethoscope className="size-3.5 text-rose-600 dark:text-rose-400" />
                         {t("p2Learning.deepDiagnoseBtn")}
@@ -782,31 +795,32 @@ export function MistakesPanel({
       )}
 
       <SpecializedAgentModal
-        isOpen={Boolean(diagnoseTarget)}
-        onClose={() => setDiagnoseTarget(null)}
+        isOpen={Boolean(liveDiagnoseTarget)}
+        onClose={closeDiagnoseModal}
         agentId="misconception-diagnostician"
-        title={diagnoseTarget?.kpTitle ?? diagnoseTarget?.stem.slice(0, 48) ?? null}
+        title={liveDiagnoseTarget?.kpTitle ?? liveDiagnoseTarget?.stem.slice(0, 48) ?? null}
         scopeKind="mistake"
-        scopeId={diagnoseTarget?.id ?? null}
-        questionId={diagnoseTarget?.questionId ?? null}
-        kpId={diagnoseTarget?.kpId ?? null}
-        mistakeId={diagnoseTarget?.id ?? null}
-        learnerDraft={diagnoseTarget?.notes ?? null}
+        scopeId={liveDiagnoseTarget?.id ?? null}
+        questionId={liveDiagnoseTarget?.questionId ?? null}
+        kpId={liveDiagnoseTarget?.kpId ?? null}
+        mistakeId={liveDiagnoseTarget?.id ?? null}
+        learnerDraft={liveDiagnoseTarget?.notes ?? null}
         onSnapshotUpdate={(snap) => {
-          if (diagnoseTarget) {
-            captureRuleInsights(diagnoseTarget.id, snap);
+          if (liveDiagnoseTarget) {
+            captureRuleInsights(liveDiagnoseTarget.id, snap);
           }
         }}
         onCompleted={(snap) => {
-          if (diagnoseTarget) {
-            captureRuleInsights(diagnoseTarget.id, snap);
+          if (liveDiagnoseTarget) {
+            captureRuleInsights(liveDiagnoseTarget.id, snap);
           }
         }}
         onStartVariantPractice={
-          diagnoseTarget
+          liveDiagnoseTarget
             ? () => {
-                const target = diagnoseTarget;
-                setDiagnoseTarget(null);
+                const target =
+                  mistakes.find((m) => m.id === liveDiagnoseTarget.id) ?? liveDiagnoseTarget;
+                closeDiagnoseModal();
                 if (target.variantQuestionIds.length > 0 && onOpenPractice) {
                   onOpenPractice({
                     source: "variant",

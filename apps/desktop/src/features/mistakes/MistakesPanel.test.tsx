@@ -464,4 +464,195 @@ describe("MistakesPanel", () => {
 
     expect(screen.queryByTestId("mistake-rule-insights-mis_no_rules")).toBeNull();
   });
+
+  it("reads live variantQuestionIds after mistakes refetch while SpecializedAgentModal is open (R2-06)", async () => {
+    let currentMistakes: MistakeView[] = [
+      {
+        ...BASE_MISTAKE,
+        id: "mis_live",
+        variantQuestionIds: [],
+        variantCount: 0,
+      },
+    ];
+    const generateVariantCalls: string[] = [];
+    const onOpenPractice = vi.fn();
+
+    mockIPC((cmd, args) => {
+      if (cmd === "mistakes_list") return currentMistakes;
+      if (cmd === "knowledge_points_list") {
+        return [{ id: "kp1", title: "Chain Rule", summary: "d/dx f(g(x))" }];
+      }
+      if (cmd === "mistake_generate_variant") {
+        const { mistakeId } = args as { mistakeId: string };
+        generateVariantCalls.push(mistakeId);
+        return undefined;
+      }
+      if (cmd === "agent_session_start") {
+        return {
+          session: {
+            id: "sess_live_var",
+            title: "Diagnostician",
+            scopeType: "mistake",
+            scopeId: "mis_live",
+            materialId: "m1",
+            kpId: "kp1",
+            mistakeId: "mis_live",
+            artifactId: null,
+            providerId: null,
+            modelId: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+          },
+          agentId: "misconception-diagnostician",
+          agentName: "错因深度诊治师",
+          messages: [
+            {
+              id: "msg_open",
+              sessionId: "sess_live_var",
+              role: "assistant",
+              content: "Tell me your reasoning step.",
+              citations: [],
+              citationsJson: "[]",
+              contextSnippet: null,
+              tokenIn: 10,
+              tokenOut: 10,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+          phase: "elicit_reasoning",
+          phaseTitle: "还原错误推理路径",
+          hintLevel: 0,
+          maxHintLevel: 0,
+          turnCount: 0,
+          completed: false,
+          revealUnlocked: false,
+          canUnlockReveal: false,
+          toolEvents: [],
+          summary: null,
+          mistakeId: "mis_live",
+          flawedRule: null,
+          invariantRule: null,
+          mistakeResolved: false,
+          verifiedByAttemptId: null,
+          defenseMode: false,
+        };
+      }
+      if (cmd === "agent_session_send") {
+        // Simulate queue_variant_drill populating variantQuestionIds in backend DB before query invalidation
+        currentMistakes = [
+          {
+            ...currentMistakes[0],
+            variantQuestionIds: ["vq_live_99"],
+            variantCount: 1,
+          },
+        ];
+        return {
+          session: {
+            id: "sess_live_var",
+            title: "Diagnostician",
+            scopeType: "mistake",
+            scopeId: "mis_live",
+            materialId: "m1",
+            kpId: "kp1",
+            mistakeId: "mis_live",
+            artifactId: null,
+            providerId: null,
+            modelId: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:05.000Z",
+          },
+          agentId: "misconception-diagnostician",
+          agentName: "错因深度诊治师",
+          messages: [
+            {
+              id: "msg_open",
+              sessionId: "sess_live_var",
+              role: "assistant",
+              content: "Tell me your reasoning step.",
+              citations: [],
+              citationsJson: "[]",
+              contextSnippet: null,
+              tokenIn: 10,
+              tokenOut: 10,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+            {
+              id: "msg_u1",
+              sessionId: "sess_live_var",
+              role: "user",
+              content: "I forgot the inner derivative.",
+              citations: [],
+              citationsJson: null,
+              contextSnippet: null,
+              tokenIn: 0,
+              tokenOut: 0,
+              createdAt: "2026-01-01T00:00:02.000Z",
+            },
+            {
+              id: "msg_a1",
+              sessionId: "sess_live_var",
+              role: "assistant",
+              content: "Queued a live variant drill for you.",
+              citations: [],
+              citationsJson: "[]",
+              contextSnippet: null,
+              tokenIn: 20,
+              tokenOut: 15,
+              createdAt: "2026-01-01T00:00:05.000Z",
+            },
+          ],
+          phase: "gate_with_variant",
+          phaseTitle: "变式验证门控",
+          hintLevel: 0,
+          maxHintLevel: 0,
+          turnCount: 1,
+          completed: false,
+          revealUnlocked: false,
+          canUnlockReveal: false,
+          toolEvents: [
+            {
+              toolName: "queue_variant_drill",
+              summary: "已安排变式迁移巩固练习",
+              isError: false,
+            },
+          ],
+          summary: null,
+          mistakeId: "mis_live",
+          flawedRule: "Omitted inner derivative",
+          invariantRule: "Multiply by g'(x)",
+          mistakeResolved: false,
+          verifiedByAttemptId: null,
+          defenseMode: false,
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <MistakesPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+        onOpenPractice={onOpenPractice}
+      />,
+    );
+
+    await screen.findByTestId("mistake-card-mis_live");
+    fireEvent.click(screen.getByTestId("mistake-deep-diagnose-mis_live"));
+    expect(await screen.findByTestId("specialized-agent-modal")).toBeInTheDocument();
+
+    fireEvent.change(await screen.findByTestId("agent-modal-input"), {
+      target: { value: "I forgot the inner derivative." },
+    });
+    fireEvent.click(screen.getByTestId("agent-modal-send-btn"));
+
+    // Wait for tool event invalidation to refetch mistakes_list -> card now shows variant button
+    await screen.findByTestId("mistake-practice-variant-vq_live_99");
+
+    // Clicking variant practice inside still-open modal uses live variantQuestionIds[0] ("vq_live_99")
+    fireEvent.click(screen.getByTestId("diagnostician-practice-variant-btn"));
+    expect(onOpenPractice).toHaveBeenCalledWith({ source: "variant", questionId: "vq_live_99" });
+    expect(generateVariantCalls).toEqual([]);
+  });
 });

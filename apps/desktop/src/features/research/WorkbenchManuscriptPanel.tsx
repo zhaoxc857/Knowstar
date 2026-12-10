@@ -8,6 +8,7 @@ import {
   FileText,
   Info,
   Loader2,
+  Lock,
   PenTool,
   Plus,
   Save,
@@ -209,6 +210,11 @@ export function WorkbenchManuscriptPanel({
     () => (creatingNew ? null : sections.find((s) => s.id === selectedSectionId) ?? null),
     [creatingNew, sections, selectedSectionId],
   );
+  const selectedSectionIdRef = useRef<string | null>(selectedSectionId);
+  useEffect(() => {
+    selectedSectionIdRef.current = selectedSectionId;
+  }, [selectedSectionId]);
+  const isLockedSection = activeSection?.status === "locked" || status === "locked";
 
   // Auto-select first section once loaded
   useEffect(() => {
@@ -237,6 +243,7 @@ export function WorkbenchManuscriptPanel({
 
   const startNewSection = () => {
     setCreatingNew(true);
+    selectedSectionIdRef.current = null;
     setSelectedSectionId(null);
     setTitle("");
     setSlug("");
@@ -254,6 +261,7 @@ export function WorkbenchManuscriptPanel({
 
   const selectExistingSection = (sec: ManuscriptSection) => {
     setCreatingNew(false);
+    selectedSectionIdRef.current = sec.id;
     setSelectedSectionId(sec.id);
     setLastDrafterRun(null);
     setLastPolishResult(null);
@@ -363,13 +371,46 @@ export function WorkbenchManuscriptPanel({
     onError: (err) => setActionError(errorText(err)),
   });
 
+  const flushDirtyDraftBeforeAction = async (
+    sec: ManuscriptSection,
+  ): Promise<ManuscriptSection> => {
+    const isDirty =
+      title !== sec.title ||
+      status !== sec.status ||
+      draftMd !== sec.draftMd ||
+      glossaryText !== glossaryToLines(sec.glossary ?? {});
+    if (!isDirty) return sec;
+    const cleanTitle = title.trim() || sec.title;
+    const cleanSlug = slug.trim() || sec.slug || slugifyTitle(cleanTitle);
+    const saved = await researchWorkbenchApi.manuscriptUpsert({
+      id: sec.id,
+      projectId,
+      parentId: parentId || null,
+      ord: Number.isFinite(ord) ? ord : sec.ord,
+      slug: cleanSlug,
+      title: cleanTitle,
+      draftMd,
+      glossary: linesToGlossary(glossaryText),
+      status,
+    });
+    await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
+    return saved;
+  };
+
   const runDrafterMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!activeSection) throw new Error("Select a saved section first");
+      if (activeSection.status === "locked" || status === "locked") {
+        throw new Error(t("p2Research.drafter.lockedSectionHint"));
+      }
+      const current = await flushDirtyDraftBeforeAction(activeSection);
+      if (current.status === "locked") {
+        throw new Error(t("p2Research.drafter.lockedSectionHint"));
+      }
       return researchWorkbenchApi.runManuscriptDrafter(
         {
           projectId,
-          sectionId: activeSection.id,
+          sectionId: current.id,
           userFocus: drafterFocus.trim() || null,
           outLang: i18n.language,
         },
@@ -383,9 +424,11 @@ export function WorkbenchManuscriptPanel({
     },
     onSuccess: async (res) => {
       setLastDrafterRun(res);
-      setDraftMd(res.section.draftMd);
-      setStatus(res.section.status);
-      setGlossaryText(glossaryToLines(res.section.glossary ?? {}));
+      if (selectedSectionIdRef.current === res.section.id) {
+        setDraftMd(res.section.draftMd);
+        setStatus(res.section.status);
+        setGlossaryText(glossaryToLines(res.section.glossary ?? {}));
+      }
       setLintReport(res.lintReport);
       setNotice(
         t("p2Research.drafter.draftSuccessNotice", {
@@ -402,11 +445,18 @@ export function WorkbenchManuscriptPanel({
   });
 
   const runPolishMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!activeSection) throw new Error("Select a saved section first");
+      if (activeSection.status === "locked" || status === "locked") {
+        throw new Error(t("p2Research.drafter.lockedSectionHint"));
+      }
+      const current = await flushDirtyDraftBeforeAction(activeSection);
+      if (current.status === "locked") {
+        throw new Error(t("p2Research.drafter.lockedSectionHint"));
+      }
       return researchWorkbenchApi.polishManuscriptSection({
         projectId,
-        sectionId: activeSection.id,
+        sectionId: current.id,
         targetVenue,
         outLang: i18n.language,
       });
@@ -419,8 +469,10 @@ export function WorkbenchManuscriptPanel({
     onSuccess: async (res) => {
       setLastPolishResult(res);
       if (res.applied) {
-        setDraftMd(res.section.draftMd);
-        setStatus(res.section.status);
+        if (selectedSectionIdRef.current === res.section.id) {
+          setDraftMd(res.section.draftMd);
+          setStatus(res.section.status);
+        }
         setNotice(
           t("p2Research.polish.passedNotice", {
             version: res.section.version,
@@ -803,7 +855,11 @@ export function WorkbenchManuscriptPanel({
                         size="sm"
                         variant="outline"
                         data-testid="run-manuscript-drafter-btn"
-                        disabled={runDrafterMutation.isPending || runPolishMutation.isPending}
+                        disabled={
+                          isLockedSection ||
+                          runDrafterMutation.isPending ||
+                          runPolishMutation.isPending
+                        }
                         onClick={() => runDrafterMutation.mutate()}
                       >
                         {runDrafterMutation.isPending ? (
@@ -821,6 +877,7 @@ export function WorkbenchManuscriptPanel({
                         variant="secondary"
                         data-testid="run-guarded-polish-btn"
                         disabled={
+                          isLockedSection ||
                           runPolishMutation.isPending ||
                           runDrafterMutation.isPending ||
                           !draftMd.trim()
@@ -837,6 +894,16 @@ export function WorkbenchManuscriptPanel({
                           : t("p2Research.polish.polishSectionBtn")}
                       </Button>
                     </div>
+
+                    {isLockedSection && (
+                      <div
+                        data-testid="section-locked-banner"
+                        className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                      >
+                        <Lock className="size-3.5 shrink-0" />
+                        <span>{t("p2Research.drafter.lockedSectionHint")}</span>
+                      </div>
+                    )}
 
                     {lastDrafterRun && (
                       <div

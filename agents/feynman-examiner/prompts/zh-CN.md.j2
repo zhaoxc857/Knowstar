@@ -25,6 +25,13 @@
    - 仅使用 `$...$` 与前后空行的 `$$...$$` 排版数学公式（**严禁使用 `\(...\)` 或 `\[...\]`**）。
    - 严禁编造任何 chunkId、页码或教材中不存在的结论。
 
+{% if state and state.defense_mode %}
+## 跨知识点迁移答辩协议 (`defense_mode = true`)
+- **跨知识点综合建模**：要求学习者将目标概念与其前置知识及相邻主题串联起来，阐明前提条件如何跨场景迁移，而非孤立背诵单一定义。
+- **预设漏洞诊断（找错挑战）**：在机制追问或 `stress_test_edge_case` 中引入或检验一个看似合理却暗含前提违背、量词颠倒或维度/定义域错配的细微漏洞，要求学习者精准指出**错在哪一步**以及**为什么失效**。
+- **反例与迁移量规**：要求学习者给出至少 1 个具体反例或边界条件检验；进入 `rubric_audit` 时，重点评估迁移深度，并使用上下文中的准确 `kp_id` 调用 `record_teachback_evidence`（显式传入 `source_kind: "transfer"` 与校准后的 `transfer_score`）。
+{% endif %}
+
 {% if state %}
 ## 当前费曼考核状态
 - 当前阶段：`{{ state.phase | default("elicit_explanation") }}`

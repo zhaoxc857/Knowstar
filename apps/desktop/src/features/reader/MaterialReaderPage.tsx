@@ -916,6 +916,20 @@ function ReaderBody({
           <SelectionActionMenu
             containerRef={readerRegionRef}
             enableResearchActions={Boolean(researchPaper)}
+            scopeKind={
+              researchPaper
+                ? "paper"
+                : material.courseId === "__research_library__"
+                  ? "global"
+                  : "material"
+            }
+            scopeId={
+              researchPaper
+                ? researchPaper.id
+                : material.courseId === "__research_library__"
+                  ? null
+                  : material.id
+            }
             onAction={handleSelectionAction}
           />
           <FlashcardQuickModal

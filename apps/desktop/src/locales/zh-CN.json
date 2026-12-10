@@ -1639,6 +1639,12 @@
       "subQuestionsPlaceholder": "RQ1：显存带宽与计算吞吐权衡\nRQ2：硬件算子融合效率",
       "scopeInLabel": "研究边界（包含）",
       "scopeOutLabel": "研究边界（排除）",
+      "hypothesesLabel": "可检验假设（每行一条或 JSON）",
+      "hypothesesPlaceholder": "H1：块稀疏路由在 128k 预填充阶段降低延迟 >=30%，精度损失 <0.5%",
+      "protocolLabel": "实验协议（JSON 或要点说明）",
+      "protocolPlaceholder": "{\"datasets\": [\"LongBench\"], \"baselines\": [\"FlashAttention-3\"], \"ablations\": [\"random-routing\"]}",
+      "invalidHypothesesJson": "假设 (Hypotheses) 字段的 JSON 语法无效。",
+      "invalidProtocolJson": "实验协议 (Protocol) 必须是合法的 JSON 对象。",
       "prismaTitle": "学术文献侦察员与 PRISMA 初筛",
       "prismaDesc": "多源自适应检索 + 引文滚雪球，在人工审批检查点（HITL）暂停等待研究者最终裁决。",
       "scoutPromptPlaceholder": "可选：补充检索方向或关键词要求…",
@@ -1648,7 +1654,9 @@
       "awaitingApprovalBadge": "待审批",
       "approvalNotePlaceholder": "可选审批备注…",
       "approvePrismaBtn": "批准并落库 PRISMA 裁决",
+      "cancelCheckpointBtn": "取消检查点",
       "checkpointApprovedNotice": "已以人工身份确认 {{count}} 条筛选裁决，并自动初始化 {{seeded}} 条证据矩阵记录。",
+      "checkpointCancelledNotice": "已取消文献侦察审批检查点。",
       "filterAll": "全部",
       "stages": {
         "candidate": "候选",
@@ -1792,7 +1800,8 @@
       "drafting": "正在实证起草…",
       "draftSuccessNotice": "实证草稿已落库（v{{version}}），{{claims}} 条论断已严格重置为 unverified 待独立审计。",
       "summaryTitle": "实证起草摘要",
-      "unverifiedResetHint": "{{claims}} 条 [claim:C#] 标记已重置为未核验，请运行独立论断与引用审计官核验。"
+      "unverifiedResetHint": "{{claims}} 条 [claim:C#] 标记已重置为未核验，请运行独立论断与引用审计官核验。",
+      "lockedSectionHint": "当前章节已锁定（Locked）。如需 AI 起草或润色，请先切换状态并保存解锁。"
     },
     "polish": {
       "polishSectionBtn": "守恒校验润色",
