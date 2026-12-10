@@ -433,7 +433,7 @@ def test_m0_13_ci_and_release_workflows() -> None:
 
     rel_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert '"v*"' in rel_yml or "'v*'" in rel_yml or "v*" in rel_yml
-    for runner in ("windows-latest", "macos-14", "macos-15-intel"):
+    for runner in ("windows-latest", "macos-15", "macos-15-intel"):
         assert runner in rel_yml, f"Release matrix missing {runner}"
     assert "--config src-tauri/tauri.release.conf.json" in rel_yml
     assert "uv run python build.py" in rel_yml
