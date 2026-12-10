@@ -5,74 +5,73 @@
 <h1 align="center">智星 KnowStar</h1>
 
 <p align="center">
-  <b>面向深度求知与实证科研的桌面认知运行时，让每一次思考与落笔都有据可查。</b><br>
-  <sub>启发不剧透 · 发散有边界 · 落笔有溯源 · 核查零写权</sub>
+  <b>本地优先的 AI 认知学习与全生命周期实证科研桌面工作台</b><br>
+  <sub>五阶段掌握度主动学习 · 五阶段黑板实证科研 · 双轨认识论防幻觉 · iOS 26 液态毛玻璃</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Desktop-Tauri%202%20%C2%B7%20Rust-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
-  <a href="https://react.dev/"><img src="https://img.shields.io/badge/UI-React%2019%20%C2%B7%20Liquid%20Glass-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
-  <a href="#九曜星图"><img src="https://img.shields.io/badge/Agents-9%20RBAC%20%E4%B8%93%E8%81%8C%E6%99%BA%E8%83%BD%E4%BD%93-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#双环认知运行时是怎么工作的"><img src="https://img.shields.io/badge/Blackboard-SQLite%20WAL%20%C2%B7%20FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
-  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Sidecar-Python%203.12%20%C2%B7%20ONNX-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
+  <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
+  <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
+  <a href="#9-大专职智能体与双轨防幻觉机制"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
+  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_v12-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_RapidOCR-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
 
 <p align="center">
-  <a href="#安装"><b>安装</b></a> ·
-  <a href="#双环认知运行时是怎么工作的"><b>原理</b></a> ·
-  <a href="#实证"><b>实证</b></a> ·
-  <a href="#九曜星图"><b>九曜星图</b></a> ·
-  <a href="#更多能力"><b>能力</b></a> ·
-  <a href="CONTRIBUTING.md"><b>开发</b></a>
+  <a href="#安装与启动"><b>安装</b></a> ·
+  <a href="#系统架构"><b>架构</b></a> ·
+  <a href="#9-大专职智能体与双轨防幻觉机制"><b>专职智能体</b></a> ·
+  <a href="#五阶段实证科研工作台"><b>科研工作台</b></a> ·
+  <a href="#认知掌握度与五阶段学习流"><b>认知学习</b></a> ·
+  <a href="#全链路性能与工程验证"><b>性能实测</b></a> ·
+  <a href="CONTRIBUTING.md"><b>参与开发</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <b>中文</b> · <a href="README.en.md">English</a>
 </p>
 
 <p align="center">
-  <img src="docs/brand/assets/readme-compare.svg" alt="收尾对比。左：普通文档聊天框工具直接续写伪造的 DOI 与 94.8% 准确率，声称可以直接放进论文。右：智星在 Grounded 强约束轨下由确定性守卫与零写权限审计员给出 RED 拦截幽灵引文和无源数字，绑定本地文献 chunk 与 SHA-256 实验事实后才给出 GREEN。" width="100%">
+  <img src="docs/brand/assets/readme-overview.svg" alt="智星双主线全景：左侧为五阶段认知掌握度学习工作台（预习、正式学习、课后练习、错题集、FSRS 复习与 3 个交互式学习智能体）；右侧为五阶段实证科研工作台（选题与文献、研究宪章、数据集构建、实验与事实、分节手稿与零写权限独立引文审计，配套 6 个科研智能体与双轨防幻觉机制）。" width="100%">
 </p>
 
-模型的**表达流畅度**不等于它的**知识可靠性**。把同一套大模型权重直接放进学习或科研对话框，它会顺手给出完整答案剥夺学习者的主动提取过程，会在跨周的课题推进中遗忘早期假设与数据集约束，更会在撰写综述与实验分析时顺滑地编造出并不存在的 DOI、页码和显著性指标，最后留下一句「章节已写好，可以直接投稿了」。
+把课件、电子书与学术论文放进同一个本地知识工作台：**智星（KnowStar）** 围绕**深度学习**与**实证科研**两条核心主线设计，不再把复杂的知识工程简化成单一的“文档聊天框”：
 
-**智星（KnowStar）** 是一个基于 **Rust (Tauri 2) + React 19 + Python ONNX Sidecar** 构建的本地优先（Local-First）学习与科研桌面运行时。它在概率大模型与本地知识资产之间建立了一层**双环认知与认识论执行环境**，把研究假设、文献证据、数据集冻结规范、实验事实、认知掌握度与工具权限从脆弱的聊天历史中剥离出来，交由本地 SQLite 账本与 Rust 内核持续接管：
-
-* **状态账本外部化**：科研侧由 **8 表 SQLite 科研黑板**（研究宪章、PRISMA 筛选、证据矩阵、数据集规格、SHA-256 实验事实库、实验消融计划、分节手稿、声明审计）持有全生命周期真相；学习侧由 **`learning_evidence` 认知掌握度引擎** 与 FSRS 排程器追踪前置依赖与时间衰减，不依赖模型「自己记得」。
-* **发散与严谨分轨的认识论契约**：运行时原生区分 `Exploration`（发散探索轨）与 `Grounded`（证据强约束轨）——头脑风暴与选题期鼓励大胆推演并自动挂牌 `[待验证假设]`、拦截假 DOI；综述与手稿期强制每处引文解析至在库文献、每个实验指标溯源至 `result_fact` 台账。
-* **撰写、校验、审计物理分离**：`manuscript-drafter` 负责预灌注起草与不变量守恒润色；Rust 零 Token Linter 执行确定性结构与数值扫描；独立的 `claim-citation-auditor` 在空白上下文中核查原文蕴含关系，且在 RBAC 层被剥夺全部正文写入与记忆修改权限。
+* **认知掌握度驱动的主动学习闭环**：导入多格式教材与课件后，通过 `learning_evidence` 证据账本记录时间衰减、难度权重与前置知识点依赖；串联**预习 → 正式学习 → 课后练习 → 错题集 → FSRS 间隔复习**五阶段，配合防剧透启发导师、费曼反向答辩与错因临床诊断，让 AI 辅助理解而不是替你思考。
+* **贯通五阶段的黑板实证科研流**：从 **① 选题与 7 源文献检索 → ② 定方向（研究宪章） → ③ 数据集构建与泄漏审查 → ④ 实验设计与 SHA-256 事实台账 → ⑤ 分节手稿撰写与声明引文审计**，由本地 **8 表 SQLite 科研黑板** 跨阶段持久化全部研究资产，一键导出 CS 顶会 LaTeX + BibTeX 源码包。
+* **既不扼杀发散灵感、又严防模型幻觉的双轨机制**：内置 `Exploration`（发散探索轨）与 `Grounded`（证据强约束轨）双模协议——选题与构思阶段鼓励跨学科假设推演（自动标记 `[待验证假设]` 并清洗伪造 DOI）；实验解读与论文撰写阶段强制每条引文绑定本地在库文献、每个实验指标溯源至 `result_fact` 事实台账，并由物理零写权限的 `claim-citation-auditor` 在独立空白上下文中完成原文蕴含核查。
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>−79.9%</b><br><sub>前端首屏主包体积收敛<br>2,292 kB → 461 kB</sub></td>
-    <td align="center" width="25%"><b>2,800×</b><br><sub>SHA-256 内容哈希缓存<br>PDF 重复解析实测加速</sub></td>
-    <td align="center" width="25%"><b>9 曜 + 33 技</b><br><sub>硬隔离 RBAC 专职智能体<br>与可编排本地 Skills</sub></td>
-    <td align="center" width="25%"><b>1,399 项</b><br><sub>跨层单测、契约审计<br>与里程碑 E2E 规范用例</sub></td>
+    <td align="center" width="25%"><b>9 大专职智能体</b><br><sub>3 学习交互 + 6 科研工作流<br>RBAC 工具白名单硬隔离</sub></td>
+    <td align="center" width="25%"><b>7 源 + 50 篇级</b><br><sub>学术联邦检索、Zotero 互通<br>与 Map-Reduce 对比综述</sub></td>
+    <td align="center" width="25%"><b>−79.9% / 2,800×</b><br><sub>首屏主包体积收敛至 461 kB<br>与 SHA-256 文档解析缓存加速</sub></td>
+    <td align="center" width="25%"><b>iOS 26 液态毛玻璃</b><br><sub>7 套主题 · 顶栏快捷调节浮窗<br>动态视频与 Wallpaper Engine 直连</sub></td>
   </tr>
 </table>
 
 > [!NOTE]
-> 智星坚持 **100% 本地优先（Local-First）**：所有课件、论文全文、`bge-m3` 向量索引、科研黑板与跨会话记忆均存储于本机 SQLite（WAL 模式）；各服务商 API Key 仅写入操作系统原生钥匙串，零明文落盘、零云端遥测。
+> **100% 本地优先（Local-First）**：所有导入文档、解析分块、`bge-m3` 向量索引、掌握度记录、科研黑板与三级跨会话智能体记忆均保存在本地 SQLite 数据库中；模型 API Key 仅加密存放于操作系统原生钥匙串（OS Keychain）。
 
 ## 目录
 
-- [安装](#安装)
-- [第一个任务](#第一个任务)
-- [双环认知运行时是怎么工作的](#双环认知运行时是怎么工作的)
-- [实证](#实证)
-- [九曜星图](#九曜星图)
-- [更多能力](#更多能力)
-- [支持的模型](#支持的模型)
-- [权限与安全](#权限与安全)
-- [参与开发](#参与开发)
-- [许可证](#许可证)
+- [安装与启动](#安装与启动)
+- [系统架构](#系统架构)
+- [9 大专职智能体与双轨防幻觉机制](#9-大专职智能体与双轨防幻觉机制)
+- [五阶段实证科研工作台](#五阶段实证科研工作台)
+- [认知掌握度与五阶段学习流](#认知掌握度与五阶段学习流)
+- [iOS 26 液态毛玻璃与动态壁纸引擎](#ios-26-液态毛玻璃与动态壁纸引擎)
+- [全链路性能与工程验证](#全链路性能与工程验证)
+- [多模型路由与安全边界](#多模型路由与安全边界)
+- [仓库结构与参与开发](#仓库结构与参与开发)
+- [开源许可](#开源许可)
 
-## 安装
+## 安装与启动
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-**从源码运行开发环境**（推荐开发者与科研定制）
+**本地源码开发启动**
 
 ```bash
 pnpm install
@@ -80,20 +79,20 @@ cd sidecar && uv sync && cd ..
 pnpm dev
 ```
 
-首次启动会自动打开三步引导向导：配置任意模型服务商 API Key（默认支持 DeepSeek）并测试连通性，即可进入工作台。
+启动后将同时拉起 Vite 前端热更新、Tauri 2 Rust 核心进程与 Python 算力 Sidecar。首次进入自动弹出引导向导配置模型 API Key。
 
 </td>
 <td width="50%" valign="top">
 
-**构建原生桌面安装包**（打包内置 Python Sidecar）
+**打包原生桌面安装包**
 
 ```bash
 pnpm build
 ```
 
-产物位于 `apps/desktop/src-tauri/target/release/bundle/`：
+自动冻结打包 Python Sidecar 并编译桌面安装程序（输出于 `apps/desktop/src-tauri/target/release/bundle/`）：
 
-- Windows 10 / 11：NSIS `-setup.exe` / `.msi`（WebView2）
+- Windows 10 / 11：NSIS `-setup.exe` / `.msi`
 - macOS 12+：`.dmg` / `.app`（Apple Silicon & Intel）
 - Linux x86_64：`.AppImage` / `.deb`
 
@@ -102,139 +101,109 @@ pnpm build
 </table>
 
 > [!WARNING]
-> **本地开发环境版本门槛**：源码开发需满足 **Node.js ≥ 22**、**pnpm ≥ 10**、**Rust stable** 以及 **Python 3.12 + [uv](https://docs.astral.sh/uv/)**。
-> Sidecar 首次运行 `uv sync` 时会拉取 `pymupdf`、`rapidocr` 与 `onnxruntime` 依赖；若需导出 DOCX 或复杂格式转换，建议本机 PATH 中可选安装 Pandoc / LibreOffice。
+> **开发环境前置要求**：**Node.js ≥ 22**、**pnpm ≥ 10**、**Rust stable** 工具链，以及 **Python 3.12 + [uv](https://docs.astral.sh/uv/)**。
+> 如需使用 Pandoc DOCX 导出或旧版二进制 `.ppt` / `.doc` 自动转换，可在系统 `PATH` 中按需配置 Pandoc 与 LibreOffice（也可运行 `scripts/fetch-export-bins.py` 获取导出工具链）。
 
 <details>
-<summary><b>各桌面平台运行与外观引擎说明</b></summary>
+<summary><b>各平台运行与动态壁纸注意事项</b></summary>
 
-- **Windows**：窗口渲染基于系统 WebView2，`ks-media://` 流媒体协议通过 `http://ks-media.localhost` 提供 HTTP `206 Partial Content` 分片视频流；若本机安装了 Steam 版 **Wallpaper Engine**，可在「设置 → 外观与主题」一键扫描 `workshop/content/431960` 工坊目录直连动态壁纸。
-- **macOS**：首次运行未公证的自编译 `.app` 包如遇 Gatekeeper 拦截，拖入「应用程序」后执行 `xattr -cr /Applications/KnowStar.app` 即可；API 密钥存放于 macOS Keychain。
-- **Linux**：需安装 `libwebkit2gtk-4.1`、`libgtk-3` 与 Secret Service 钥匙串后端（如 `gnome-keyring` 或 `kwallet`）。窗口失焦或最小化时，液态毛玻璃动态极光与视频壁纸均会自动暂停解码以节省电量。
+- **Windows**：基于系统 WebView2 渲染；本地 `.mp4` / `.webm` 动态视频壁纸与 Steam **Wallpaper Engine** 工坊资产经由内置 `http://ks-media.localhost` 自定义协议以 HTTP `206 Partial Content` 分片流式加载，无需拷贝巨型视频进内存。
+- **macOS**：自编译未公证的 `.app` 包首次打开如遇 Gatekeeper 提示，拖入「应用程序」后执行一次 `xattr -cr /Applications/KnowStar.app` 即可；API Key 存储于 macOS Keychain。
+- **Linux**：需安装 `libwebkit2gtk-4.1`、`libgtk-3` 及系统 Secret Service 凭据服务（如 `gnome-keyring`）。当窗口最小化或切至后台失焦时，动态视频壁纸与毛玻璃极光动画均会自动暂停以降低 GPU/CPU 占用。
 
 </details>
 
-## 第一个任务
-
-不论用于课程攻关还是课题研究，建议先用最小闭环感受智星的「状态驱动」工作方式：
-
-```text
-〉 学习流：新建课程 → 拖入一份 PDF 课件 → 在「预习」生成摸底诊断 → 唤起 socratic-coach 进行防剧透启发问答
-〉 科研流：新建科研课题 → ① 检索并纳入 5 篇核心文献 → ② 与 research-design-advisor 收敛研究宪章 → ⑤ 分节起草并运行独立引文审计
-```
-
-任务执行过程中与完成后，重点看三处运行时面板：
-
-| 看哪里 | 看什么 |
-|---|---|
-| **顶栏认识论轨道胶囊** | 当前处于 `Exploration`（发散探索轨，自动挂牌 `[待验证假设]` 并清洗假标识）还是 `Grounded`（证据强约束轨，零无源引文与数值）及实时校验报告 |
-| **五阶段科研黑板台账** | 课题顶部的阶段 KPI 与 8 张持久化表：PRISMA 纳排理由、处于 `frozen` 冻结保护的数据集 Schema、带 SHA-256 指纹的 `result_fact` 以及逐句审计状态 |
-| **三级记忆与任务抽屉** | `AgentMemoryModal` 中按 `global` / `course` / `research_project` 沉淀的关键假设与薄弱点画像；`TaskDrawer` 中支持断点续跑的异步步骤与 Token 配额账单 |
-
-## 双环认知运行时是怎么工作的
+## 系统架构
 
 <p align="center">
-  <img src="docs/brand/assets/readme-pipeline.svg" alt="智星双环流水线：多源输入写入 SQLite 科研黑板与认知掌握度账本，绑定九曜 RBAC 白名单与冻结前缀提示词进入 AgentLoopRuntime；经过 preHydrate、prefixFreeze、rbacToolExec、historyCompact、epistemicGuard 五个阶段，内环是模型推理，外环是 Rust 确定性监督；最终经独立审计门分级输出并沉淀到三级记忆。" width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite v12 WAL 数据库、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
 </p>
 
-通用大模型在长周期学术与学习任务中存在两种典型的结构性退化：**Epistemic Drift（认识论漂移）**——随着上下文拉长，早期未经证实的猜想在后续轮次被模型当作既定事实引用，甚至衍生出逼真的虚假 DOI 与实验数字；以及 **Spoiler Collapse（剧透坍缩）**——面对学习者的求助，RLHF 的“讨好先验”驱使模型直接倾倒最终答案，摧毁主动回忆所需的认知摩擦。单靠堆砌系统提示词无法根治这两类退化，因为提示词本身只是概率上下文的一部分。
+智星采用职责清晰的**三进程/三层本地优先桌面架构**：
 
-智星的做法是在模型概率推理之外套上一层 **Rust 确定性监督外环**。模型在内环负责联想、追问、归纳与行文；Rust 运行时在外环持有账本、裁剪工具、锁定前缀并校验每一个标识符与数值：
+1. **React 19 表现与交互层（`apps/desktop/src`）**：负责三层动态透明度液态毛玻璃渲染、纯净学习计划首页、双栏 PDF/PPTX 原文阅读器（支持页码定位与划词学术动作）、五阶段课程学习舱、五阶段实证科研工作台，以及运行于零 IPC 权限 `ks-sandbox://` 协议下的知识点交互式微组件。
+2. **Rust 确定性业务内核（`apps/desktop/src-tauri`）**：承载 SQLite 事务与 Schema 迁移、支持断点续跑的多步 `TaskRunner` 与 Skill 模板引擎、`FTS5 + Cosine` 混合 RAG 检索与指纹失效缓存、9 大 RBAC 专职智能体执行循环（`agent_loop`）、双轨认识论校验器（`epistemic.rs`）、7 源学术并发检索 Single-Flight 合并，以及 LaTeX / Typst / Pandoc / XMind 出版级导出器。
+3. **Python 3.12 离线算力 Sidecar（`sidecar/ks_sidecar`）**：通过 `stdio JSON-RPC` 与 Rust 内核通信，专职执行多格式文档结构化解析（`PyMuPDF` / `python-pptx` / `python-docx` / `ebooklib`）、扫描件 `RapidOCR` 识别、`bge-m3` INT8 ONNX 本地向量嵌入（按长度排序动态批处理）、SHA-256 内容哈希多级缓存与 `genanki` `.apkg` 闪卡打包。
 
-```text
-内环 · 模型概率认知  inquire → hypothesize → synthesize → draft → explain
-外环 · Rust 确定性监督  hydrate → freeze_prefix → rbac_gate → compact_pairs → epistemic_verify → commit / scrub / reject
-```
+## 9 大专职智能体与双轨防幻觉机制
 
-| 层 | 机制 | 作用 |
+<p align="center">
+  <img src="docs/brand/assets/readme-agents-workflow.svg" alt="智星 9 大专职智能体矩阵：上方为学习域 3 大交互式智能体（socratic-coach、feynman-examiner、misconception-diagnostician）；下方为科研域按五阶段接力的 6 大黑板智能体（literature-scout、research-design-advisor、dataset-architect、experiment-analyst、manuscript-drafter、claim-citation-auditor）。" width="100%">
+</p>
+
+智星将不同阶段的认知与科研任务拆解为 **9 个具备独立状态机（`agent.yaml`）、中英双语提示词模板与硬隔离 RBAC 工具白名单的专职智能体**，同时兼容原生 Function Calling 与跨模型 JSON-Action 回退：
+
+* **学习域（3 个交互式会话智能体）**
+  * `socratic-coach`（苏格拉底启发导师）：执行四阶防剧透脚手架，依据学习者当前知识点掌握度动态控制提示粒度，引导自主推导。
+  * `feynman-examiner`（费曼反向答辩考官）：由学习者用通俗语言讲授概念，考官针对隐含前提、边界反例与跨领域迁移连续追问，输出结构化掌握度证据。
+  * `misconception-diagnostician`（临床级错因诊断师）：对比剖析错误直觉（`flawed_rule`）与核心不变量（`invariant_rule`），**要求学习者实测答对生成的确定性变式题**后方可闭环销账。
+* **科研域（6 个五阶段黑板工作流智能体）**
+  * **① 选题与文献** `literature-scout`：7 源联邦检索、双向引文滚雪球与人机协同 PRISMA 纳排筛选入账（`research_screening`）。
+  * **② 定方向与设计** `research-design-advisor`：苏格拉底式研究问题聚焦、可证伪假设树构建、研究宪章补丁提议（`research_charter`）与红队方案挑刺。
+  * **③ 数据集构建** `dataset-architect`：数据源溯源与许可评估、采集/清洗/标注 JSON Schema 设计、分层/时序划分与训练-测试泄漏审查；写入 `research_dataset_spec` 并受 **`frozen` 冻结写保护锁** 约束。
+  * **④ 实验与实证** `experiment-analyst`：设计算力公平的基线对比矩阵、组件消融实验与统计显著性检验方案；**所有实证结果解读强制绑定 `result_fact` SHA-256 事实编号（`{{fact:N###}}`）**，杜绝编造指标与显著性。
+  * **⑤ 手稿撰写** `manuscript-drafter`：预灌注宪章、数据集规格、实验事实与 RAG 文献分块起草各章节，并提供确定性不变量守恒润色（严禁篡改引文锚点、数学公式与已绑定数值）。
+  * **⑤ 声明引文审计** `claim-citation-auditor`：结合零 Token Rust 确定性引文/数值 Linter 与独立空白上下文 `Reasoner` 原文蕴含核查；**在 RBAC 层物理剥夺一切正文写入与记忆修改权限**，确保审计绝对独立。
+
+### 双轨认识论防幻觉协议（`Exploration` vs `Grounded`）
+
+为了在**“保护科研早期的发散创造力”**与**“杜绝论文定稿阶段的模型幻觉”**之间取得工程平衡，智星在后端 `epistemic.rs` 与科研工作台顶栏实现了可随时切换的双轨契约：
+
+| 对比维度 | `Exploration` 发散探索轨（阶段 ①–③ 默认） | `Grounded` 证据强约束轨（阶段 ④–⑤ 默认） |
 |---|---|---|
-| 1 · 状态预灌注 (`preHydrate`) | 按智能体声明从 SQLite 读取宪章、证据摘要、掌握度与三级记忆 | 把长周期状态从聊天记录迁出，避免多轮对话遗忘核心约束 |
-| 2 · 前缀冻结 (`prefixFreeze`) | `messages[0]` 严格锁定静态指令与确定性工具序，动态契约退居 `messages[1]` | 零时间戳污染，最大化主流大模型服务端 KV-Cache 前缀命中率 |
-| 3 · 硬隔离 RBAC 与状态锁 | 编译期/运行期工具白名单 + 数据集 `frozen` 锁 + `boundFactCodes` 存在性核验 | 物理阻断越权写操作；已冻结的数据集基线禁止智能体静默篡改 |
-| 4 · 双轨后置守卫 (`epistemicGuard`) | `epistemic.rs` 正则与 AST 级扫描正文 DOI、`[[cite:...]]`、`\cite{}` 与实证数值 | 对照本地库与当轮工具真实输出，清洗幻觉标识或阻断无源实证断言 |
+| **核心定位** | 面向头脑风暴、选题构思、跨学科类比与新数据集设计，充分释放发散思维 | 面向实验结果分析、文献综述、论文正文起草与引文核查，执行零无源断言契约 |
+| **假设与未知处理** | 允许提出未经证实的推演，后置校验器自动核验并补齐 **`[待验证假设]`** / **`[Hypothesis]`** 标记 | 未完成的实验数据必须使用 `[TBD]` 或绑定 `pending` 事实占位符，禁止外推猜测 |
+| **Rust 确定性守卫** | 扫描正文中的所有 DOI、`[[cite:...]]`、`\cite{}` 与 `{{fact:...}}`，比对本地 SQLite 与当轮真实工具返回，**精准清洗伪造的外部标识符** | 强制校验每条文献引用均存在于本地文献库、每个 `{{fact:N###}}` 均为 `observed` 状态，并自动检测定量句子中未绑定的游离实验数字 |
 
-<details>
-<summary><b>双轨认识论协议对照：发散探索轨 vs 证据强约束轨</b></summary>
+### 三级跨会话记忆与 KV-Cache 前缀稳定化
 
-| 维度 | `Exploration` 发散探索轨（默认用于阶段 ①–③） | `Grounded` 证据强约束轨（默认用于阶段 ④–⑤） |
-|---|---|---|
-| **设计目标** | 保护早期科研的跨学科直觉、反直觉猜想与新架构构思，不因严苛规则扼杀灵感 | 确保实验解读、综述与论文正文的每一处引用和每一个数字都经得起同行评审溯源 |
-| **假设表达规范** | 允许提出尚未验证的机制推演，后置守卫自动校验并补齐 `[待验证假设]` / `[Hypothesis]` 标记 | 未完成的实验必须标注 `[TBD]` 或绑定 `pending` 事实占位符，严禁猜测数值或显著性 |
-| **标识符与数值门禁** | 比对本地 SQLite 与当轮 `tool_trace`，发现伪造 DOI 或不存在的 `chunkId`/`factCode` 立即脱敏拦截为 `[拦截未核实标识]` | 强制所有引文解析至在库有效记录、所有 `{{fact:N###}}` 处于 `observed` 状态，并扫描定量句子中的游离无源数字 |
+* **三级作用域记忆账本（`agent_memories`）**：按 `global`（全局偏好）、`course`（课程薄弱概念画像）与 `research_project`（课题核心假设、已确认数据集规范、关键实证结论）隔离持久化，支持智能体工具自主召回/保存以及前端 `AgentMemoryModal` 置顶、编辑与清理。
+* **静态前缀稳定化与历史无损折叠**：`agent_loop` 将纯静态系统提示词与固定顺序工具定义锁定在 `messages[0]`，将动态认识论契约与召回记忆置于 `messages[1]`，大幅提升服务端 KV-Cache 命中率；超长多轮工具历史在严格保持 `Assistant(tool_calls) ↔ Tool` 成对完整性的前提下自动摘要折叠。
 
-</details>
+## 五阶段实证科研工作台
 
-## 实证
+| 阶段与模块 | 核心工程能力 |
+|---|---|
+| **7 源联邦检索与安全入库** | 并发检索 **arXiv、DBLP、OpenAlex、Semantic Scholar、Crossref、PubMed、bioRxiv / medRxiv**（支持服务端年份过滤、跨源去重与并发 Single-Flight 请求合并）；提供带 SSRF 防护与逐跳 DNS 固定的 OA PDF 下载解析；支持 DOI / arXiv ID 直达、`.bib` / `.ris` / **Zotero 本地数据目录** 导入，以及 **BibTeX / RIS / APA 7th / GB/T 7714-2015** 标准引用导出 |
+| **8 表 SQLite 科研黑板** | 贯穿课题全周期的结构化协同台账：`research_charter`（研究宪章）、`research_screening`（PRISMA 纳排筛选）、`paper_evidence`（结构化证据提取）、`research_dataset_spec`（数据集策展与冻结锁）、`result_fact`（CSV/JSON 导入 + SHA-256 溯源实验事实库）、`research_experiment_plan`（基线消融与统计检验）、`manuscript_section`（分节手稿树）与 `claim_audit`（逐句声明审计） |
+| **50 篇级综述与同行盲审模拟** | 支持最高 **50 篇论文** 的 Map-Reduce 横向对比矩阵（`compare-matrix`，可交互筛选并导出 CSV / Markdown / DOCX / PDF）与双引用溯源综述（`literature-review`）；内置 **3 审稿人并行 `peer-review` + Area Chair 元审稿**、交互式 Rebuttal 答辩演练、实验复现性核查清单（Reproducibility Checklist）与灵感衍生（`idea-spark`） |
+| **深度精读与引文图谱** | 提供论文速读卡（TL;DR JSON）、Keshav 三遍精读法、双语公式与术语精读；阅读器划词即享学术翻译、公式拆解与页级科研笔记；本地缓存 1-hop / 2-hop 引文与被引图谱，支持按年份、引用量与边关系过滤及一键收藏抓取 OA PDF |
+| **顶会 LaTeX 与学术排版导出** | 一键导出 **CS 顶会（NeurIPS / ICLR / ACL / IEEE）LaTeX + BibTeX `.zip` 源码工程包**、Typst 参考文献排版 PDF、Pandoc DOCX、Markdown 及思维导图（HTML / XMind / OPML） |
 
-### 首屏分包与多级内容哈希缓存
+## 认知掌握度与五阶段学习流
+
+* **纯净学习计划首页与灵活工作区**：首页纯粹聚焦 **今日排程任务（Today's Tasks）** 与 **学习计划（Study Plans）**，无任何冗余干扰；同时支持按 **课程（Courses）**、**独立单文件（Single-File，支持一键升级或并入正式课程）** 与跨课程计划组织学习资料（PDF / PPTX / DOCX / EPUB / Markdown / TXT）。
+* **五阶段闭环学习路径**：
+  1. **预习（Preview）**：生成课程全局导读、前置知识就绪度自检与摸底诊断小测。
+  2. **正式学习（Study）**：生成精要 / 标准 / 深度三档讲义（含 KaTeX 数学公式、Mermaid 图表与可点击原文页码引用 `[[cite:chunkId|p.N]]`）、抽取知识点图谱，并支持在隔离沙箱中生成知识点级交互式微组件。
+  3. **课后练习（Practice）**：按学科特点加权出题、客观题自动判分、主观题 Rubric AI 细粒度批改与申诉复议、历年真题试卷解析导入，以及跨概念 `transfer-challenge`（“找茬 / Spot the Flaw”）。
+  4. **错题集（Mistakes）**：拍照或截图 OCR 录入、AI 错因分类、错因诊断智能体会话与针对性变式题训练。
+  5. **复习（Review）**：FSRS 间隔重复记忆闪卡（支持导出 **Anki `.apkg` / `.csv`**）、认知掌握度演化知识图谱与考前速记单。
+* **上下文 AI 助教**：基于 `bge-m3` + FTS5 混合 RAG 检索与掌握度防剧透感知的流式问答抽屉与独立模型游乐场（Playground），支持课程、计划、资料、知识点、错题、产物、论文与科研课题八大上下文作用域的持久化会话及原文页码一键跳转。
+* **Skills 管理器**：内置 **13 个学习 Skills**、**8 个科研 Skills** 与 **12 个社区精选开源 Skills**（共 33 个可复用工作流），支持启用/禁用切换、可视化与 YAML 双模自定义 Skill 编辑器，以及标准 **`SKILL.md`** 与 `.ksskill` 包导入导出。
+
+## iOS 26 液态毛玻璃与动态壁纸引擎
+
+* **全站统一三层液态毛玻璃（Liquid Glass Design System）**：基于 `--ks-glass-chrome-alpha`（导航与外层面板）、`--ks-glass-surface-alpha`（卡片与输入控件）与 `--ks-glass-dense-alpha`（浮层、抽屉与模态框）建立通透一致的层次秩序，配备顶部高光折射边（Specular Rim）、护眼对比度遮罩与 `reducedTransparency` 无障碍高对比降级。
+* **7 套主题预设与顶栏快捷外观浮窗（Quick Appearance HUD）**：内置 `iOS 26 冰晶`、`极夜星河`、`暖砂羊皮纸`、`深海琉璃`、`星云紫晶`、`极简纯境` 与 `自定义` 模式，支持亮色 / 暗色 / 跟随系统切换；点击顶栏外观按钮即可在任意页面实时拖动滑块调节组件透明度（`0.35–0.96`）、模糊半径（`0–40px`）、饱和度与壁纸暗角。
+* **动态视频壁纸与本地 Wallpaper Engine 工坊直连**：支持内置极光流体动画壁纸、本地高清图片及最高 `150 MiB` `.mp4` / `.webm` 动态视频壁纸（通过 `ks-media://` HTTP `206` 分片流式播放）；自动扫描本机 Steam 库（含跨盘 `libraryfolders.vdf`）下的 **Wallpaper Engine 工坊目录（`workshop/content/431960`）** 并安全解析 `project.json`（视频原生播放，Scene/Web 自动降级为高清封面 + 动态环境光晕）；窗口失焦或隐藏时自动暂停解码以节省系统功耗，且全程**零 Agent Token 开销**。
+
+## 全链路性能与工程验证
 
 <p align="center">
   <img src="docs/brand/assets/readme-evidence-chart.svg" alt="左：前端主入口 JS 从 2,292.1 kB 降至 461.3 kB（-79.9%），Gzip 从 650.2 kB 降至 128.7 kB（-80.2%）。右：Python Sidecar SHA-256 内容哈希缓存在数字 PDF 解析上提速 2,800.7 倍，扫描件 OCR 提速 1,753.9 倍，视觉图像预处理提速 363.8 倍，bge-m3 批量向量化提速 248.5 倍。" width="100%">
 </p>
 
-桌面科研工作台重度依赖 PDF 渲染（`pdfjs-dist`）、公式排版（`katex`）、流程图（`mermaid` / `elk`）与引文图谱（`cytoscape`）。智星将除首页外的 **12 条业务路由全部改造为可预热懒加载（`preloadRouteForPathname`）**，并将 `pdfjs-dist` 从顶层静态依赖剥离为按需异步 Vendor Chunk；同时在 Rust 与 Python Sidecar 之间建立覆盖解析、OCR、视觉缩放、向量化与 7 源学术检索的多级缓存管线：
-
-| 实测指标（Windows x64 · Vite 8.4 · Python 3.12 + ONNXRuntime） | 改造前基线 | 当前实测值 | 变化幅度 |
-|---|---|---|---|
-| 前端主入口 JS 包体积（Raw / Gzip） | `2,292.08 kB` / `650.18 kB` | **`461.29 kB` / `128.67 kB`** | **−79.87% / −80.21%** |
-| Sidecar 数字 PDF 解析延迟（SHA-256 缓存命中） | `711.51 ms` | **`0.254 ms`** | **2,800.7× 加速** |
-| Sidecar 扫描件 PDF + RapidOCR 解析延迟（命中） | `928.15 ms` | **`0.529 ms`** | **1,753.9× 加速** |
-| 高清图表视觉预处理（`2400×1600 → 1280px` JPEG 命中） | `113.02 ms` | **`0.311 ms`** | **363.8× 加速** |
-| `bge-m3` INT8 ONNX 16 段文本向量化（长度排序批处理 + 缓存） | `1,492.96 ms` | **`6.009 ms`** | **248.5× 加速** |
-
-### 存储、并发与流式帧率优化
-
-* **SQLite 低延迟事务底座**：启用 `WAL + synchronous=NORMAL + temp_store=MEMORY + cache_size=-32000 + mmap_size=256MB` 及高频复合索引；RAG 混合检索内置基于资料指纹（`updated_at + chunk_count + total_text_len`）自动失效的 `HybridSearchCache`，零陈旧命中。
-* **7 源学术联邦检索 Single-Flight 合并**：并发相同的检索请求通过 `INFLIGHT_SEARCHES`（`OnceCell` + RAII Drop 清理守卫）自动共享单次上游飞行请求，杜绝重复打满外部学术 API 速率配额。
-* **首包零延迟的 60fps 流式推送**：`tutor/stream.rs` 在首个有效推理/正文分片到达时 **0ms 立即直通推送**，随后的高频碎 Token 按 **16ms 时间窗（或 256 字节阈值）帧合并** 推送前端，彻底消除长文流式渲染抖动。
-* **工具配对无损历史折叠**：当多轮智能体会话超过 14 条消息或 48,000 字符时，`compact_agent_history` 自动保留首部前缀与尾部活跃窗口，在严格校验 `Assistant(tool_calls) ↔ Tool(tool_call_id)` 成对邻接不变量的前提下将中间工具轮次折叠为确定性摘要，杜绝跨服务商 `HTTP 400` 工具协议报错。
-
-### 工程与验证防线
-
-全仓当前通过 **`477` 项 Rust 核心测试**（开启 `cargo clippy --all-targets -- -D warnings` 严格零警告）、**`236` 项前端 Vitest 单元测试**、**`51` 项 Python Sidecar 测试**、**`38` 项跨栈三方静态契约审计**（自动校验全部 Rust `#[tauri::command]` ↔ `lib.rs` 注册表 ↔ TypeScript IPC 封装 ↔ `zh-CN`/`en-US` 双语键值与占位符 ↔ 9 智能体清单 100% 等价）、**`57` 项 Sidecar JSON-RPC 集成测试**、**`168` 项前端离线 E2E 视图测试（8/8 配置全绿）**，以及 **`597` 项里程碑 E2E 规范用例**。
-
-## 九曜星图
-
-<p align="center">
-  <img src="docs/brand/assets/readme-star-map.svg" alt="智星九曜专职智能体星图：中央为太一星核（SQLite 8 表科研黑板、掌握度证据与三级记忆），左翼为三垣求知星（启明 socratic-coach、问津 feynman-examiner、析微 misconception-diagnostician），右翼为六曜实证科研星（巡天 literature-scout、定盘 research-design-advisor、筑基 dataset-architect、格物 experiment-analyst、执笔 manuscript-drafter、司宪 claim-citation-auditor）。" width="100%">
-</p>
-
-智星不把所有诉求塞进一个全能角色，而是将认知学习与实证科研拆解为围绕中央 **SQLite 状态星核** 运转的 **九曜专职智能体**。每一颗星拥有独立的 YAML 有限状态机、双语提示词契约、专属预灌注器（Pre-Hydrators）与硬隔离工具白名单——负责写正文的智能体改不了审计结论，负责做审计的智能体连一个标点符号的正文写权限都没有。
-
-<details>
-<summary><b>展开九曜专职智能体完整权限与门禁矩阵</b></summary>
-
-| 星位 | 智能体 ID | 领域 / 阶段 | 核心机制与硬隔离 RBAC 边界 |
-|---|---|---|---|
-| **启明** | `socratic-coach` | 学习 · 启发解题 | 四阶防剧透脚手架（概念澄清 → 卡点定位 → 局部提示 → 结构复盘），读取掌握度动态抑制过早揭晓答案 |
-| **问津** | `feynman-examiner` | 学习 · 反向答辩 | 扮演挑剔的跨界听众质询概念边界与跨场景迁移，通过答辩后方可写入高权重 `learning_evidence` |
-| **析微** | `misconception-diagnostician` | 学习 · 临床诊错 | 剥离表面粗心与深层概念谬误（`flawed_rule` vs `invariant_rule`），**必须实测通过确定性变式题**方可闭环销账 |
-| **① 巡天** | `literature-scout` | 科研 · 选题与文献 | 7 源并发检索 + 双向引文滚雪球 + 人机协同 PRISMA 筛选台账写入，禁止直接修改研究宪章或手稿 |
-| **② 定盘** | `research-design-advisor` | 科研 · 定方向与宪章 | 苏格拉底式研究问题聚焦、可证伪假设树构建、研究宪章补丁提议（`propose_charter_patch`）与红队方法论挑刺 |
-| **③ 筑基** | `dataset-architect` | 科研 · 数据集构建 | 数据源溯源与许可核查、标注 Schema 与一致性指标、分层/时序划分与数据泄漏审查；受黑板 `frozen` 冻结锁硬约束 |
-| **④ 格物** | `experiment-analyst` | 科研 · 实验与实证 | 算力公平基线矩阵、组件消融与统计显著性规划；所有实证解读强制核验并绑定 `result_fact`（`{{fact:N###}}`） |
-| **⑤ 执笔** | `manuscript-drafter` | 科研 · 分节手稿 | 预灌注全阶段黑板产物起草章节，学术润色受确定性不变量守卫保护（严禁增删引文锚点、公式与已绑定实验数值） |
-| **⑤ 司宪** | `claim-citation-auditor` | 科研 · 独立声明审计 | 零 Token Rust Linter + 空白上下文 `Reasoner` 蕴含核查；**物理零正文写权限、零记忆写入权限** |
-
-</details>
-
-## 更多能力
-
-| | |
+| 优化层级 | 核心手段与实测结果 |
 |---|---|
-| **五阶段实证科研台** | 课题详情页聚焦「① 选题与文献 → ② 定方向（宪章）→ ③ 数据集构建 → ④ 实验与事实 → ⑤ 写作与审计」五步渐进导航，每阶段顶部内置 KPI 胶囊、认识论轨道切换与一键专职智能体唤醒 |
-| **7 源检索与 Zotero 互通** | 并发检索 arXiv、DBLP、OpenAlex、Semantic Scholar、Crossref、PubMed、bioRxiv/medRxiv；支持 DOI/arXiv 直达、`.bib`/`.ris`/Zotero 本地目录导入，以及 BibTeX、RIS、APA 7th、GB/T 7714-2015 引文导出 |
-| **50 篇综述与盲审模拟** | Map-Reduce 横向对比矩阵（`compare-matrix`，支持 CSV/MD/DOCX/PDF 导出）与双引用综述最高扩展至 50 篇论文；内置 3 审稿人并行 `peer-review` + Area Chair 元审稿、Rebuttal 模拟、复现性核查清单与本地 2-hop 引文图谱 |
-| **纯净学习计划首页与五阶学习** | 首页纯粹聚焦今日排程任务（Today's Tasks）与跨课程学习计划（Study Plans）；课程与单文件工作区完整覆盖预习、三档讲义学习、Rubric 主观题批改与申诉、拍照 OCR 错题集、FSRS 闪卡与 `transfer-challenge` 跨概念找茬 |
-| **上下文 AI 助教** | 基于 `bge-m3` + FTS5 混合 RAG 与掌握度防剧透感知的流式问答抽屉与独立游乐场，覆盖课程、学习计划、资料、知识点、错题、产物、论文与科研课题八大作用域，支持可点击页码引用跳转 |
-| **Skills 管理器** | 内置 13 个学习 Skills、8 个科研 Skills 与 12 个社区精选开源 Skills（共 33 项），支持启用/禁用切换、可视化与 YAML 双模自定义编辑器，以及标准 **`SKILL.md`** 与 `.ksskill` 包导入导出 |
-| **iOS 26 液态毛玻璃与动态壁纸** | 全站统一三层动态折射液态毛玻璃 Token、7 套主题预设与顶栏快捷外观浮窗（Quick Appearance HUD）；支持本地 `.mp4`/`.webm` 视频壁纸、Steam **Wallpaper Engine** 工坊目录扫描与窗口失焦智能省电暂停，零 Agent Token 开销 |
-| **三级跨会话记忆账本** | SQLite `agent_memories` 按 `global`、`course`、`research_project` 隔离存储假设、数据集规范、薄弱点与偏好，支持置顶、编辑、检索召回与一键清理未置顶项 |
-| **顶会 LaTeX 与多格式导出** | 支持导出 **CS 顶会（NeurIPS / ICLR / ACL / IEEE）LaTeX + BibTeX `.zip` 源码工程包**、Typst 参考文献排版 PDF、Pandoc DOCX、Markdown、Anki（`.apkg` / `.csv`）及思维导图（HTML / XMind / OPML） |
+| **前端按需路由分包** | 除首页外 **12/13 条路由全部按需懒加载**（含 `preloadRouteForPathname` 预热），剥离 `pdfjs-dist` / `mermaid` / `katex` 异步 Chunk，主入口 JS 由 `2,292.08 kB` 降至 **`461.29 kB`（Gzip `128.67 kB`，缩减 `79.9%`）** |
+| **Sidecar SHA-256 多级缓存** | 文档解析（自动核验关联幻灯片/图片产物落盘完整性）、视觉图像缩放与 `bge-m3` 向量化全链路引入线程安全 SHA-256 LRU 缓存与长度排序动态批处理，数字 PDF 重复解析由 `711.5 ms` 降至 **`0.25 ms`（`2,800.7×`）** |
+| **SQLite 与流式 IPC 调优** | SQLite 开启 `WAL + synchronous=NORMAL + temp_store=MEMORY + 256MB mmap` 与复合热点索引；LLM 流式响应采用 **首包 0ms 直通 + 后续 16ms（~60fps）帧合并**，兼顾极低首字延迟与丝滑渲染 |
+| **全栈自动化测试与契约审计** | 持续通过 **`477` 项 Rust 单元测试**（`cargo clippy --all-targets -- -D warnings` 零警告）、**`236` 项前端 Vitest 单测**、**`51` 项 Python Sidecar 测试**、**`38` 项跨栈三方契约审计**、**`168` 项前端离线 E2E 测试（8/8 套件全绿）** 与 **`597` 项里程碑 E2E 规范用例** |
 
-## 支持的模型
+## 多模型路由与安全边界
 
-默认开箱支持 **DeepSeek**，同时原生兼容 **Anthropic Claude**、**Google Gemini**、**OpenAI** 以及任意 **OpenAI 兼容端点**（Ollama、vLLM、LM Studio、OpenRouter、SiliconFlow 等本地或云端服务）。
+默认支持 **DeepSeek**，全面兼容 **Anthropic Claude**、**Google Gemini**、**OpenAI** 及任意 **OpenAI 兼容接口**（Ollama、vLLM、LM Studio、OpenRouter、SiliconFlow 等本地或云端服务），可为 **`Main`**（主力生成）、**`Reasoner`**（深度推理与独立引文审计）、**`Fast`**（轻量快速分类/摘要）与 **`Vision`**（图表与拍照错题识别）分别指定模型并实时估算费用。
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek-4D6BFE?style=flat-square" alt="DeepSeek">
@@ -251,40 +220,42 @@ pnpm build
   <img src="https://img.shields.io/badge/LM_Studio-10A37F?style=flat-square" alt="LM Studio">
 </p>
 
-系统支持按职责四路分流绑定模型：**`Main`**（主力生成与交互）、**`Reasoner`**（深度推理、实验归因与独立空白上下文引文蕴含核查）、**`Fast`**（高频轻量摘要与分类）与 **`Vision`**（课件图表与拍照错题理解），并在侧栏实时展示配额与多服务商费用估算。
+底层内置多重纵深安全防护：**系统钥匙串加密存储 API Key**、**智能体工具白名单 RBAC 硬鉴权**、**数据集 `frozen` 冻结写保护锁**、**`ks-sandbox://` 零 Tauri IPC 权限微组件隔离**、**`ks-media://` 二次 `canonicalize` 防目录穿越与可执行文件过滤**，以及 **OA PDF 下载逐跳 DNS 解析与私有网段 SSRF 拦截**。
 
-## 权限与安全
+## 仓库结构与参与开发
 
-智星在架构底层内置六道硬性安全边界，不因模型提示词被诱导而失效：
-
-| | |
-|---|---|
-| **智能体硬隔离 RBAC** | 工具调用在 `ToolRegistry` 层按智能体 `allowed_tools` 强制鉴权；`claim-citation-auditor` 物理无任何正文修改工具，`SaveAgentMemoryTool` 禁止跨作用域提权写入 |
-| **数据集 `frozen` 冻结锁** | 一旦数据集规格被标记为 `frozen`（已冻结基线），智能体工具 `upsert_dataset_spec` 将无条件拒绝覆写并返回非变异告警，仅允许人类研究者在界面显式解冻 |
-| **`ks-sandbox://` 零权限沙箱** | 知识点交互式 HTML 微组件运行于独立自定义协议源 `ks-sandbox://`，`capabilities/default.json` 严格赋予其零 Tauri IPC 通信权限与封闭 CSP |
-| **`ks-media://` 防路径穿越** | 本地视频与 Wallpaper Engine 工坊流媒体每次请求均执行 URL 解码校验、`Component::ParentDir` 拦截与二次 `canonicalize` 目录前缀包含核验（防 TOCTOU 符号链接逃逸），自动跳过可执行 `application` 壁纸 |
-| **SSRF 防护与逐跳 DNS 固定** | 开放获取（OA）学术 PDF 下载器对初始 URL 与每一次 HTTP 重定向执行主机解析校验，严禁访问环回、链路本地及私有网段 IP |
-| **系统钥匙串零明文落盘** | 所有服务商 API Key（含 Semantic Scholar 密钥）均存储于操作系统原生凭据保险库（Windows Credential Manager / macOS Keychain / Linux Secret Service），SQLite 仅保存非敏感元数据 |
-
-## 参与开发
+```text
+knowstar/
+├── agents/                      # 9 大专职智能体配置 (agent.yaml 状态机/RBAC + zh-CN/en-US 双语提示词)
+├── apps/desktop/
+│   ├── public/                  # 智星 KnowStar 矢量主图标 (logo.svg) 与静态资产
+│   ├── src/                     # React 19 + TypeScript 前端 (液态毛玻璃组件、学习计划首页、学习与科研工作台)
+│   └── src-tauri/               # Rust 核心引擎 (SQLite v12 迁移、agent_loop、epistemic 守卫、自定义协议与导出)
+├── docs/brand/assets/           # 品牌横幅与架构说明矢量图资产
+├── packages/interactive-templates/ # 知识点级交互式微组件沙箱模板
+├── scripts/                     # 导出二进制拉取与 4x 超采样 50 图标生成校验管线 (generate_icons.py)
+├── sidecar/                     # Python 3.12 JSON-RPC 算力进程 (解析、RapidOCR、bge-m3 ONNX 向量化、Anki)
+├── skills/                      # 33 个内置学习 (13) / 科研 (8) / 社区精选 (12) Skills
+└── tests/e2e/                   # 跨栈三方契约审计、8 套前端离线 E2E、Rust E2E 与 Sidecar E2E 测试套件
+```
 
 ```bash
-pnpm --dir apps/desktop lint && pnpm --dir apps/desktop typecheck
-pnpm --dir apps/desktop test                                                  # 前端 Vitest 单元测试
+# 运行全套静态检查、单元测试与跨栈契约校验
+pnpm --dir apps/desktop lint && pnpm --dir apps/desktop typecheck && pnpm --dir apps/desktop test
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml                  # Rust 核心引擎全量测试
-uv --directory sidecar run pytest -v                                          # Python Sidecar 解析与缓存测试
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+uv --directory sidecar run pytest -v
 uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
 ```
 
-| 想做什么 | 从哪里开始 |
+| 扩展方向 | 入口位置 |
 |---|---|
-| 新增或调整专职智能体 | 在 `agents/<id>/` 编写 `agent.yaml` 状态机与 `prompts/{zh-CN,en-US}.md.j2`，于 `apps/desktop/src-tauri/src/agents/registry.rs` 编译期挂载，并同步 `tests/e2e/contracts/test_contracts.py` |
-| 添加智能体工具或黑板表 | SQLite 迁移放 `apps/desktop/src-tauri/migrations/`，工具实现在 `src-tauri/src/tools/`，Tauri 命令需保持 Rust `#[tauri::command]`、`lib.rs` 与 `apps/desktop/src/lib/*.ts` 三方严格对齐 |
-| 扩展内置或自定义 Skill | 在 `skills/{builtin,research,community}/` 添加 `skill.yaml` 或标准 `SKILL.md`；用户端也可直接在应用内「Skills 管理器」可视化创建与导出 `.ksskill` |
-| 重生成全平台品牌图标 | 修改母版 `apps/desktop/public/logo.svg` 后运行 `uv --directory sidecar run python ../scripts/generate_icons.py --verify`（4× 超采样生成并校验全部 50 项桌面/移动图标） |
+| 新增或调整专职智能体 | 在 `agents/<id>/` 编写 `agent.yaml` 与双语提示词，挂载至 `apps/desktop/src-tauri/src/agents/registry.rs` 并同步 `tests/e2e/contracts/test_contracts.py` |
+| 新增黑板表或 Tauri IPC | SQLite 迁移位于 `apps/desktop/src-tauri/migrations/`；新增命令须保持 Rust `#[tauri::command]`、`lib.rs` 与 `apps/desktop/src/lib/*.ts` 三方一致 |
+| 编写或导入新 Skill | 在 `skills/{builtin,research,community}/` 添加 `skill.yaml` / `SKILL.md`，或直接在应用内「Skills 管理器」创建并导出 `.ksskill` |
+| 重生成多平台应用图标 | 编辑 `apps/desktop/public/logo.svg` 后执行 `uv --directory sidecar run python ../scripts/generate_icons.py --verify` |
 
-完整的仓库约定、双语 i18n 键值对齐规范（所有用户可见文案必须同步写入 `zh-CN.json` 与 `en-US.json`）及提交流程请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+开发规范与双语 i18n 键值对齐要求详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 <p align="center">
   <a href="https://star-history.com/#zhaoxc857/Knowstar&Date">
@@ -296,10 +267,10 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
   </a>
 </p>
 
-## 许可证
+## 开源许可
 
-本项目采用 [**AGPL-3.0**](LICENSE)（GNU Affero General Public License v3.0）开源。第三方开源依赖与内置社区精选 Skills 的原始署名及许可证声明详见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md)。
+本项目基于 [**AGPL-3.0**](LICENSE) 许可证开源；第三方开源软件与社区精选 Skills 的署名及授权信息见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md)。
 
 ### 致谢
 
-桌面端「iOS 26 液态毛玻璃、动态视频壁纸与本地 Wallpaper Engine 工坊扫描省电引擎」的外观交互设计参考了 [@elysia395](https://github.com/elysia395) 开源的 [dsh-wallpaper-engine](https://github.com/elysia395/dsh-wallpaper-engine)（MIT），相关 Rust `ks-media://` 流媒体协议、工坊目录解析器与 React 渲染层均为智星独立实现，未引入上游源码；双环认知运行时文档呈现致敬 [Tianshu-harness](https://github.com/Primordial-Order/Tianshu-harness)。
+桌面端自定义动态壁纸、Wallpaper Engine 本地工坊联动与失焦省电交互灵感参考了 [dsh-wallpaper-engine](https://github.com/elysia395/dsh-wallpaper-engine)（MIT），由智星基于 Tauri 2 `ks-media://` 协议与 React 独立实现。

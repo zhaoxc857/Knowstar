@@ -5,76 +5,74 @@
 <h1 align="center">KnowStar · 智星</h1>
 
 <p align="center">
-  <b>A Local-First Cognitive Runtime for Deep Learning &amp; Empirical Research</b><br>
-  <sub>Scaffolding without spoilers · Ideation with boundaries · Claims with provenance · Auditing with zero write rights</sub>
+  <b>Local-First AI Cognitive Learning &amp; Full-Lifecycle Empirical Research Desktop Studio</b><br>
+  <sub>5-Stage Mastery Learning · 5-Stage Blackboard Empirical Research · Dual-Track Anti-Hallucination · iOS 26 Liquid Glass</sub>
 </p>
 
 <p align="center">
-  <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Desktop-Tauri%202%20%C2%B7%20Rust-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
-  <a href="https://react.dev/"><img src="https://img.shields.io/badge/UI-React%2019%20%C2%B7%20Liquid%20Glass-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
-  <a href="#the-nine-star-constellation"><img src="https://img.shields.io/badge/Agents-9%20RBAC%20Specialists-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#how-the-dual-loop-runtime-works"><img src="https://img.shields.io/badge/Blackboard-SQLite%20WAL%20%C2%B7%20FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
-  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Sidecar-Python%203.12%20%C2%B7%20ONNX-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
+  <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
+  <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
+  <a href="#9-specialized-agents--dual-track-anti-hallucination"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
+  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_v12-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_RapidOCR-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
 
 <p align="center">
-  <a href="#install"><b>Install</b></a> ·
-  <a href="#how-the-dual-loop-runtime-works"><b>How it works</b></a> ·
-  <a href="#evidence"><b>Evidence</b></a> ·
-  <a href="#the-nine-star-constellation"><b>Nine-Star Agents</b></a> ·
-  <a href="#more-capabilities"><b>Capabilities</b></a> ·
+  <a href="#install--quick-start"><b>Install</b></a> ·
+  <a href="#system-architecture"><b>Architecture</b></a> ·
+  <a href="#9-specialized-agents--dual-track-anti-hallucination"><b>Agents</b></a> ·
+  <a href="#five-stage-empirical-research-workbench"><b>Research</b></a> ·
+  <a href="#cognitive-mastery--five-stage-learning-flow"><b>Learning</b></a> ·
+  <a href="#performance--engineering-verification"><b>Benchmarks</b></a> ·
   <a href="CONTRIBUTING.md"><b>Develop</b></a>
   &nbsp;&nbsp;|&nbsp;&nbsp;
   <b>English</b> · <a href="README.md">中文</a>
 </p>
 
 <p align="center">
-  <img src="docs/brand/assets/readme-compare.svg" alt="Closing comparison. Left: a generic chat-with-PDF tool freely hallucinates a fake DOI and an unbacked 94.8% metric, declaring the section ready for submission. Right: KnowStar's Grounded epistemic guard and zero-write-privilege auditor return RED to block ghost citations and unbound numbers, turning GREEN only after binding verified library chunks and SHA-256 empirical facts." width="100%">
+  <img src="docs/brand/assets/readme-overview.svg" alt="KnowStar Dual-Pillar Overview: Left — 5-Stage Cognitive Mastery Learning Studio (Preview, Study, Practice, Mistakes, FSRS Review, and 3 interactive learning agents); Right — 5-Stage Empirical Research Workbench (Topic & Literature, Charter, Dataset Curation, Experiments & SHA-256 Facts, Manuscript Drafting & Zero-Write-Privilege Claim Auditing, backed by 6 research agents and dual-track anti-hallucination)." width="100%">
 </p>
-<p align="center"><sub>The same research prompt, two endings. Fluent prose is not scientific evidence — the runtime asks for local provenance.</sub></p>
 
-A model's **linguistic fluency** is not its **epistemic reliability**. Drop raw LLM weights into an unguarded chat window and they hand out instant answers that short-circuit human memory consolidation, lose methodological constraints across multi-week research projects, and smoothly fabricate non-existent DOIs, page numbers, and $p$-values — ending with *"your section is ready for submission."*
+**KnowStar (智星)** brings lecture slides, textbooks, and academic papers into one local-first desktop studio built around two deeply engineered workflows rather than a generic "chat-with-PDF" prompt box:
 
-**KnowStar (智星)** is a local-first learning and empirical research desktop runtime built with **Rust (Tauri 2), React 19, and a Python ONNX Sidecar**. Between probabilistic models and your local knowledge corpus it places a **Dual-Loop Cognitive & Epistemic Runtime** that lifts hypotheses, literature evidence, frozen dataset schemas, empirical results, learner mastery, and tool permissions out of fragile chat transcripts and hands them to local SQLite ledgers and deterministic Rust guards:
-
-* **Externalized state ledgers** — Research projects run over an **8-table SQLite Research Blackboard** (Charter, PRISMA Screening, Evidence Matrix, Dataset Specs, SHA-256 `result_fact` Registry, Experiment Plans, Manuscript Sections, and Claim Audits). Learning workspaces run over an evidence-backed **Cognitive Mastery Engine** (`learning_evidence` + FSRS interleaved scheduling) rather than relying on the model to "remember."
-* **Dual-track epistemic contracts** — The runtime separates **`Exploration`** (creative ideation: encourages bold cross-disciplinary conjectures tagged `[Hypothesis]` while scrubbing fabricated DOIs) from **`Grounded`** (contracted reporting: requires every bibliographic citation to resolve in SQLite and every empirical metric to bind to an `observed` SHA-256 `result_fact`).
-* **Physically separated drafting, linting, and auditing** — `manuscript-drafter` authors sections from pre-hydrated blackboard state with invariant-guarded academic polish; zero-token Rust linters check citations and numeric drift; an isolated fresh-context `claim-citation-auditor` verifies textual entailment with **physically zero prose-write or memory-write permissions**.
+* **Cognitive Mastery-Driven Active Learning** — Parses multi-format course materials into hybrid `bge-m3` + FTS5 indices, tracks recency-, difficulty-, and prerequisite-gated mastery in `learning_evidence`, and guides learners across **Preview → Study → Practice → Mistakes → FSRS Review** with anti-spoiler Socratic scaffolding, Feynman teach-back defense, and clinical misconception repair.
+* **5-Stage Blackboard Empirical Research** — Connects **① Topic & 7-Source Literature Search → ② Direction & Research Charter → ③ Dataset Curation & Leakage Checks → ④ Experiments & SHA-256 Result Facts → ⑤ Sectioned Manuscript Drafting & Claim-Citation Auditing** over a persistent **8-table SQLite Research Blackboard**, exporting directly to CS top-venue LaTeX + BibTeX bundles.
+* **Dual-Track Anti-Hallucination Without Stifling Creativity** — Couples an **`Exploration`** track (encouraging bold ideation badged `[Hypothesis]` while scrubbing fabricated DOIs) with a **`Grounded`** track (requiring every citation to resolve in local SQLite and every empirical metric to bind to an `observed` SHA-256 `result_fact`), audited by an isolated fresh-context `claim-citation-auditor` holding **physically zero prose-write permissions**.
 
 <table>
   <tr>
-    <td align="center" width="25%"><b>−79.9%</b><br><sub>initial JS entry bundle<br>2,292 kB → 461 kB</sub></td>
-    <td align="center" width="25%"><b>2,800×</b><br><sub>SHA-256 content-hash cache<br>PDF parse hit speedup</sub></td>
-    <td align="center" width="25%"><b>9 + 33</b><br><sub>RBAC-isolated agents &amp;<br>composable local skills</sub></td>
-    <td align="center" width="25%"><b>1,399</b><br><sub>unit tests, 3-way contracts<br>&amp; E2E specification cases</sub></td>
+    <td align="center" width="25%"><b>9 Specialized Agents</b><br><sub>3 Learning + 6 Research<br>Hard RBAC Tool Allowlists</sub></td>
+    <td align="center" width="25%"><b>7 Sources · 50 Papers</b><br><sub>Federated Search, Zotero Sync<br>&amp; Map-Reduce Synthesis</sub></td>
+    <td align="center" width="25%"><b>−79.9% / 2,800×</b><br><sub>461 kB Initial Entry Bundle<br>&amp; SHA-256 Parse Cache Hit</sub></td>
+    <td align="center" width="25%"><b>iOS 26 Liquid Glass</b><br><sub>7 Theme Presets · Quick HUD<br>Video &amp; Wallpaper Engine</sub></td>
   </tr>
 </table>
 
 > [!NOTE]
-> KnowStar is **100% Local-First**: every slide deck, paper PDF, `bge-m3` embedding vector, research blackboard, and scoped agent memory lives in local SQLite (`WAL` mode). API keys reside exclusively in your native OS Keychain with zero plaintext secrets on disk and zero telemetry.
+> **100% Local-First**: All imported files, parsed chunks, `bge-m3` embeddings, mastery ledgers, research blackboards, and scoped agent memories reside in local SQLite (`WAL` mode). Provider API keys are encrypted exclusively in your native OS Keychain.
 
 ## Table of Contents
 
-- [Install](#install)
-- [Your First Session](#your-first-session)
-- [How the Dual-Loop Runtime Works](#how-the-dual-loop-runtime-works)
-- [Evidence](#evidence)
-- [The Nine-Star Constellation](#the-nine-star-constellation)
-- [More Capabilities](#more-capabilities)
-- [Supported Models](#supported-models)
-- [Permissions & Security](#permissions--security)
-- [For Developers](#for-developers)
+- [Install & Quick Start](#install--quick-start)
+- [System Architecture](#system-architecture)
+- [9 Specialized Agents & Dual-Track Anti-Hallucination](#9-specialized-agents--dual-track-anti-hallucination)
+- [Five-Stage Empirical Research Workbench](#five-stage-empirical-research-workbench)
+- [Cognitive Mastery & Five-Stage Learning Flow](#cognitive-mastery--five-stage-learning-flow)
+- [iOS 26 Liquid Glass UI & Dynamic Wallpaper Engine](#ios-26-liquid-glass-ui--dynamic-wallpaper-engine)
+- [Performance & Engineering Verification](#performance--engineering-verification)
+- [Multi-Model Routing & Security Boundaries](#multi-model-routing--security-boundaries)
+- [Repository Layout & Development](#repository-layout--development)
 - [License](#license)
 
-<a id="install"></a>
-## Install
+<a id="install--quick-start"></a>
+## Install &amp; Quick Start
 
 <table>
 <tr>
 <td width="50%" valign="top">
 
-**Run from source** (hot-reloading desktop studio)
+**Run from source in development**
 
 ```bash
 pnpm install
@@ -82,21 +80,21 @@ cd sidecar && uv sync && cd ..
 pnpm dev
 ```
 
-First launch opens a 3-step onboarding wizard to connect your preferred LLM provider (DeepSeek by default) and verify connectivity.
+Starts Vite HMR, the Tauri 2 Rust core, and the Python compute sidecar together. First launch opens a 3-step onboarding modal to configure your model API key.
 
 </td>
 <td width="50%" valign="top">
 
-**Build native desktop installer** (bundles Sidecar)
+**Build native desktop installer**
 
 ```bash
 pnpm build
 ```
 
-Installers are emitted under `apps/desktop/src-tauri/target/release/bundle/`:
+Bundles the standalone Python sidecar and compiles native installers under `apps/desktop/src-tauri/target/release/bundle/`:
 
-- Windows 10 / 11: NSIS `-setup.exe` / `.msi` (WebView2)
-- macOS 12+: `.dmg` / `.app` (Apple Silicon & Intel)
+- Windows 10 / 11: NSIS `-setup.exe` / `.msi`
+- macOS 12+: `.dmg` / `.app` (Apple Silicon &amp; Intel)
 - Linux x86_64: `.AppImage` / `.deb`
 
 </td>
@@ -104,141 +102,114 @@ Installers are emitted under `apps/desktop/src-tauri/target/release/bundle/`:
 </table>
 
 > [!WARNING]
-> **Toolchain prerequisites for building from source:** **Node.js ≥ 22**, **pnpm ≥ 10**, **Rust stable**, and **Python 3.12 + [uv](https://docs.astral.sh/uv/)**.
-> Running `uv sync` inside `sidecar/` installs `pymupdf`, `rapidocr`, and `onnxruntime`. Optional Pandoc / LibreOffice binaries on `PATH` enable rich DOCX export and legacy `.ppt`/`.doc` conversion.
+> **Prerequisites for source builds:** **Node.js ≥ 22**, **pnpm ≥ 10**, **Rust stable**, and **Python 3.12 + [uv](https://docs.astral.sh/uv/)**.
+> Optional Pandoc and LibreOffice binaries on `PATH` enable rich DOCX export and legacy `.ppt`/`.doc` conversion (`scripts/fetch-export-bins.py` is also available).
 
 <details>
-<summary><b>Platform notes &amp; Wallpaper Engine integration</b></summary>
+<summary><b>Platform &amp; Dynamic Wallpaper Notes</b></summary>
 
-- **Windows** — Uses WebView2 and streams local `.mp4`/`.webm` wallpapers over `http://ks-media.localhost` via HTTP `206 Partial Content` range slices. If Steam **Wallpaper Engine** is installed, open **Settings → Appearance** to auto-scan `workshop/content/431960` across all `libraryfolders.vdf` drives.
-- **macOS** — Self-built ad-hoc `.app` bundles can be cleared from Gatekeeper quarantine via `xattr -cr /Applications/KnowStar.app`; API secrets are stored in macOS Keychain.
-- **Linux** — Requires `libwebkit2gtk-4.1`, `libgtk-3`, and a Secret Service keyring daemon. Video wallpapers and CSS aurora animations automatically pause on window blur or minimization to conserve battery.
+- **Windows** — Renders on WebView2 and streams `.mp4`/`.webm` video wallpapers and Steam **Wallpaper Engine** assets via `http://ks-media.localhost` using HTTP `206 Partial Content` range slices without loading large video files into memory.
+- **macOS** — For unnotarized local `.app` builds, run `xattr -cr /Applications/KnowStar.app` once after moving to `Applications`; secrets use macOS Keychain.
+- **Linux** — Requires `libwebkit2gtk-4.1`, `libgtk-3`, and a Secret Service keyring daemon. Video wallpapers and CSS aurora animations automatically pause when the window blurs or minimizes.
 
 </details>
 
-<a id="your-first-session"></a>
-## Your First Session
-
-Try either closed loop to see how externalized state changes model behavior:
-
-```text
-〉 Learning loop: Create a Course → import a lecture PDF → run a Preview diagnostic → open socratic-coach for anti-spoiler guided problem solving
-〉 Research loop: Create a Research Project → ① scout & screen 5 papers → ② lock a Research Charter with research-design-advisor → ⑤ draft a section & run claim-citation-auditor
-```
-
-After running an agent, inspect three runtime surfaces:
-
-| Where to look | What it tells you |
-|---|---|
-| **Epistemic Track Pill** | Active `Exploration` vs. `Grounded` contract on the workbench header, plus the live `EpistemicValidationReport` violation/sanitization inspector |
-| **5-Stage Blackboard** | Stage KPIs and the 8 SQLite tables: PRISMA inclusion rationale, `frozen`-guarded dataset schemas, SHA-256 `result_fact` entries, and per-claim entailment verdicts |
-| **Memory & Task Drawers** | `AgentMemoryModal` (`global` / `course` / `research_project` pinned findings & learner weakness profiles) and `TaskDrawer` checkpointed step logs & token cost ledger |
-
-<a id="how-the-dual-loop-runtime-works"></a>
-## How the Dual-Loop Runtime Works
+<a id="system-architecture"></a>
+## System Architecture
 
 <p align="center">
-  <img src="docs/brand/assets/readme-pipeline.svg" alt="KnowStar Dual-Loop Pipeline: multi-format files and 7-source search populate the SQLite blackboard and mastery ledger, bind one of 9 RBAC agents and a frozen KV-cache prompt prefix, and enter AgentLoopRuntime across preHydrate, prefixFreeze, rbacToolExec, historyCompact, and epistemicGuard before passing the independent audit gate and distilling scoped memories." width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite v12 WAL database, Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
 </p>
 
-Instruction-tuned models exhibit two systematic runtime failures in academic work: **Epistemic Drift** — where tentative early-turn conjectures are re-ingested as hard facts in later turns, spawning plausible fake DOIs and unbacked metrics; and **Spoiler Collapse** — where helpfulness priors cause the model to dump complete solutions instead of guiding learner retrieval. Prompt engineering alone cannot fix either failure because prompts sit inside the same probabilistic attention window.
+KnowStar is structured as a three-layer local-first desktop system:
 
-KnowStar wraps probabilistic reasoning inside a **deterministic Rust outer loop**:
+1. **React 19 Presentation & Workspace Layer (`apps/desktop/src`)** — Delivers the 3-tier translucent Liquid Glass UI, distraction-free Study Plans Home, dual-pane PDF/slide reader with clickable page citations, 5-stage Course learning workspace, 5-stage Research Workbench, and zero-IPC `ks-sandbox://` interactive micro-widgets.
+2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite `v12` WAL transactions, checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
+3. **Python 3.12 Compute Sidecar (`sidecar/ks_sidecar`)** — Communicates over `stdio JSON-RPC` to handle multi-format document parsing (`PyMuPDF`, `python-pptx`, `python-docx`, `ebooklib`), scanned-page `RapidOCR`, length-sorted `bge-m3` INT8 ONNX embeddings, SHA-256 content-hash LRU caches, and `genanki` `.apkg` packaging.
 
-```text
-Inner Loop · Probabilistic Model  inquire → hypothesize → synthesize → draft → explain
-Outer Loop · Deterministic Rust   hydrate → freeze_prefix → rbac_gate → compact_pairs → epistemic_verify → commit / scrub / reject
-```
+<a id="9-specialized-agents--dual-track-anti-hallucination"></a>
+## 9 Specialized Agents &amp; Dual-Track Anti-Hallucination
 
-| Layer | Mechanism | Runtime Role |
+<p align="center">
+  <img src="docs/brand/assets/readme-agents-workflow.svg" alt="KnowStar 9 Specialized Agents Matrix: Top — 3 interactive learning agents (socratic-coach, feynman-examiner, misconception-diagnostician); Bottom — 6 full-lifecycle research agents across Stages 1-5 (literature-scout, research-design-advisor, dataset-architect, experiment-analyst, manuscript-drafter, claim-citation-auditor)." width="100%">
+</p>
+
+Each of KnowStar's **9 specialized agents** runs from an explicit `agent.yaml` state machine, bilingual (`en-US` / `zh-CN`) Jinja2 prompt templates, and a **hard Rust RBAC tool allowlist** (with native tool calling + cross-provider JSON-Action fallback):
+
+* **Learning Agents (3 Interactive Cognitive Sessions)**
+  * `socratic-coach` — 4-tier anti-spoiler scaffolding (clarify concept → isolate blocker → targeted hint → synthesis) calibrated to live KP mastery.
+  * `feynman-examiner` — Active teach-back defense probing unstated assumptions, boundary counterexamples, and cross-domain transfer before recording mastery evidence.
+  * `misconception-diagnostician` — Separates surface slips from conceptual bugs (`flawed_rule` vs. `invariant_rule`) and requires passing a **deterministic variant drill** to close the mistake loop.
+* **Research Agents (6 Full-Lifecycle Blackboard Workflows)**
+  * **① Topic & Literature** `literature-scout` — 7-provider federated search, bidirectional citation snowballing, and HITL PRISMA screening writes (`research_screening`).
+  * **② Direction & Charter** `research-design-advisor` — Socratic RQ narrowing, falsifiable hypothesis trees, charter patch proposals (`research_charter`), and red-team methodological critique.
+  * **③ Dataset Curation** `dataset-architect` — Source provenance & license checks, collection/cleaning/annotation JSON schemas, stratified/temporal splits, and train-test leakage audits (`research_dataset_spec`, protected by a **`frozen` write lock**).
+  * **④ Experiments & Facts** `experiment-analyst` — Compute-fair baseline & ablation matrices, statistical test protocols, and anomaly attribution **strictly bound to SHA-256 `result_fact` codes (`{{fact:N###}}`)**.
+  * **⑤ Manuscript Drafting** `manuscript-drafter` — Sectioned drafting pre-hydrated from full-stage blackboard state, plus deterministic invariant-guarded academic polish (preserving citations, math, and bound metrics).
+  * **⑤ Claim & Citation Audit** `claim-citation-auditor` — Zero-token Rust deterministic linters + isolated fresh-context `Reasoner` textual entailment verification, with **physically zero prose-write or memory-write permissions**.
+
+### Dual-Track Epistemic Contract (`Exploration` vs. `Grounded`)
+
+| Dimension | `Exploration` Track (Stages ①–③ Default) | `Grounded` Track (Stages ④–⑤ Default) |
 |---|---|---|
-| 1 · State Pre-Hydration (`preHydrate`) | Injects SQLite charter, evidence summaries, mastery & scoped memories | Externalizes long-horizon truth out of chat history so constraints never drift |
-| 2 · Prefix Freezing (`prefixFreeze`) | Locks static system prompt + ordered tool defs in `messages[0]`; dynamic context in `messages[1]` | Zero timestamp churn in the static prefix, maximizing server-side LLM KV-Cache hits |
-| 3 · Hard RBAC & State Locks | Per-agent `allowed_tools` + dataset `frozen` write lock + `boundFactCodes` verification | Physically blocks unauthorized mutations and prevents silent overwriting of frozen dataset baselines |
-| 4 · Epistemic Post-Guard (`epistemicGuard`) | `epistemic.rs` scans prose DOIs, `[[cite:...]]`, `\cite{}`, `{{fact:...}}`, and quantitative sentences | Scrubs fabricated identifiers in `Exploration` mode and enforces strict DB/fact resolution in `Grounded` mode |
+| **Purpose** | Encourages divergent brainstorming, cross-disciplinary analogies, and novel dataset/method ideation | Enforces zero unbacked claims across empirical analysis, literature synthesis, and manuscript prose |
+| **Hypothesis Handling** | Permits unverified conjectures and automatically checks/prepends **`[Hypothesis]`** / **`[待验证假设]`** badges | Unrun experiments must be written `[TBD]` or bound to `pending` fact codes — never guessed |
+| **Rust Deterministic Guard** | Scans DOIs, `[[cite:...]]`, `\cite{}`, and `{{fact:...}}` against SQLite + live tool outputs, **scrubbing fabricated identifiers** | Verifies every citation resolves in local SQLite, every `{{fact:N###}}` is `observed`, and flags unbound prose metrics |
 
-<details>
-<summary><b>Dual-Track Epistemic Protocol: Exploration vs. Grounded</b></summary>
+### Scoped Agent Memory &amp; KV-Cache Prefix Stabilization
 
-| Dimension | `Exploration` Track (Default for Stages ①–③) | `Grounded` Track (Default for Stages ④–⑤) |
-|---|---|---|
-| **Goal** | Unleashes cross-disciplinary analogies, novel hypotheses, and dataset schema ideation without premature censorship | Guarantees every bibliographic reference and empirical metric in analysis and manuscripts has verifiable local provenance |
-| **Hypothesis Policy** | Unverified conjectures are permitted and automatically checked/badged with `[Hypothesis]` / `[待验证假设]` | Unrun experiments must be marked `[TBD]` or bound to `pending` fact codes — never guessed |
-| **Rust Guard Action** | Cross-checks identifiers against SQLite + current-turn `tool_trace`, scrubbing fake DOIs/IDs into `[Blocked Unverified ID]` | Requires every citation to resolve in SQLite, every `{{fact:N###}}` to be `observed`, and flags unbound prose metrics |
+* **3-Scope Memory Ledger (`agent_memories`)** — Persists hypotheses, dataset schemas, learner weakness profiles, and preferences across `global`, `course`, and `research_project` scopes, editable via `AgentMemoryModal`.
+* **Static Prefix Stabilization & Safe History Compaction** — Locks static system prompts and ordered tool definitions in `messages[0]` for high server-side LLM KV-Cache hit rates, while compacting long tool trajectories (`> 14` messages / `> 48k` chars) without breaking `Assistant(tool_calls) ↔ Tool` message pairing.
 
-</details>
+<a id="five-stage-empirical-research-workbench"></a>
+## Five-Stage Empirical Research Workbench
 
-<a id="evidence"></a>
-## Evidence
+| Module | Capabilities |
+|---|---|
+| **7 Federated Providers &amp; Zotero Sync** | Concurrent deduplicated search across **arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, and bioRxiv/medRxiv** (with server-side year filters and single-flight request coalescing); SSRF-safe &amp; DNS-pinned OA PDF ingestion; DOI/arXiv lookup; `.bib` / `.ris` / **Zotero local directory** import; **BibTeX / RIS / APA 7th / GB/T 7714-2015** export |
+| **8-Table SQLite Research Blackboard** | Project-scoped persistent ledger: `research_charter`, `research_screening` (PRISMA), `paper_evidence`, `research_dataset_spec` (`frozen` guard), `result_fact` (CSV/JSON + SHA-256 provenance), `research_experiment_plan`, `manuscript_section`, and `claim_audit` |
+| **50-Paper Map-Reduce Synthesis &amp; Peer Review** | Map-Reduce `compare-matrix` (CSV / Markdown / DOCX / PDF export) and dual-attribution `literature-review` scaling up to **50 papers**; **3-persona parallel `peer-review` + Area Chair meta-review**, rebuttal simulation, persisted Reproducibility Checklist, and `idea-spark` |
+| **Deep Reading &amp; Citation Graph** | Paper Quick Card (TL;DR JSON), Keshav Three-Pass Deep Reading, and Bilingual Digest &amp; Equation Glossary; reader selection translation, equation breakdown &amp; page notes; locally cached 1-hop / 2-hop citation graph with year/citation/edge filters and 1-click OA PDF ingestion |
+| **Top-Venue LaTeX &amp; Academic Export** | Export complete **CS top-venue (NeurIPS / ICLR / ACL / IEEE) LaTeX + BibTeX `.zip` source bundles**, Typst bibliography PDFs, Pandoc DOCX, Markdown, and mind maps (HTML / XMind / OPML) |
 
-### Bundle Convergence & Multi-Tier Content-Hash Caching
+<a id="cognitive-mastery--five-stage-learning-flow"></a>
+## Cognitive Mastery &amp; Five-Stage Learning Flow
+
+* **Study-Plan-Focused Home & Flexible Workspaces** — A clean Home screen dedicated exclusively to **Today's Tasks** and **Study Plans**, paired with full **Courses** and **Standalone Single-File** workspaces supporting PDF, PPTX, DOCX, EPUB, Markdown, and TXT.
+* **Five-Stage Learning Loop**:
+  1. **Preview**: Course guides, prerequisite readiness checks, and diagnostic quizzes.
+  2. **Study**: Brief / Standard / Deep lecture notes (with KaTeX math, Mermaid diagrams, and clickable `[[cite:chunkId|p.N]]` citations), KP extraction, checkpointed generation, and sandboxed KP interactive micro-widgets.
+  3. **Practice**: Subject-weighted question generation, auto-grading, AI rubric subjective grading with appeals, past-exam import, and cross-concept `transfer-challenge` ("Spot the Flaw").
+  4. **Mistakes**: Photo/screenshot OCR capture, AI error classification, `misconception-diagnostician` clinical repair, and variant drills.
+  5. **Review**: FSRS spaced-repetition flashcards (exportable to **Anki `.apkg` / `.csv`**), mastery knowledge graphs, and cram sheets.
+* **Contextual AI Tutor** — Hybrid `bge-m3` + FTS5 RAG and anti-spoiler mastery-aware streaming tutor drawer and Playground with persisted sessions across Course, Plan, Material, Knowledge Point, Mistake, Artifact, Paper, and Research Project scopes plus clickable page citations.
+* **Skills Manager** — Includes **13 learning skills**, **8 research skills**, and **12 community open-source skills** (33 workflows total) with enable/disable toggles, visual &amp; YAML custom skill editors, and standard **`SKILL.md`** / `.ksskill` import &amp; export.
+
+<a id="ios-26-liquid-glass-ui--dynamic-wallpaper-engine"></a>
+## iOS 26 Liquid Glass UI &amp; Dynamic Wallpaper Engine
+
+* **Three-Tier Translucent Glass Design System** — Unified `--ks-glass-chrome-alpha`, `--ks-glass-surface-alpha`, and `--ks-glass-dense-alpha` surfaces with specular top-rim refraction, contrast scrims, and WCAG `reducedTransparency` opaque fallbacks.
+* **7 Theme Presets & Top-Bar Quick Appearance HUD** — Switch instantly among `iOS 26 Frost`, `Midnight Aurora`, `Warm Parchment`, `Ocean Glass`, `Nebula Amethyst`, `Pure Minimal`, and `Custom`, or adjust opacity (`0.35–0.96`), blur (`0–40px`), saturation, and dim scrim live from the top-bar popover on any route.
+* **Dynamic Video & Local Wallpaper Engine Integration** — Supports animated fluid aurora gradients, custom local images, up to `150 MiB` `.mp4`/`.webm` video wallpapers streamed via `ks-media://` HTTP `206` range chunks, and local Steam **Wallpaper Engine** (`workshop/content/431960` across `libraryfolders.vdf`) auto-discovery with automatic blur/visibility power-save pause and zero Agent token overhead.
+
+<a id="performance--engineering-verification"></a>
+## Performance &amp; Engineering Verification
 
 <p align="center">
   <img src="docs/brand/assets/readme-evidence-chart.svg" alt="Left: Vite 8 production main entry JS reduced from 2,292.1 kB to 461.3 kB (-79.9%) and gzip from 650.2 kB to 128.7 kB (-80.2%). Right: Python Sidecar SHA-256 content-hash cache hits accelerate digital PDF parsing by 2,800.7x, scanned PDF OCR by 1,753.9x, vision image prep by 363.8x, and bge-m3 ONNX embedding batches by 248.5x." width="100%">
 </p>
 
-Academic studios bundle heavy engines (`pdfjs-dist`, `katex`, `mermaid`, `elk`, `cytoscape`). KnowStar converts **12 of 13 routes into preloadable lazy chunks (`preloadRouteForPathname`)**, isolates `pdfjs-dist` into an on-demand vendor chunk, and pairs SQLite `WAL + 256MB mmap` with SHA-256 content-hash caches across the Rust core and Python Sidecar:
-
-| Measured Benchmark (Windows x64 · Vite 8.4 · Python 3.12 + ONNXRuntime) | Pre-Optimization | Verified Result | Delta |
-|---|---|---|---|
-| Main entry JS chunk (Raw / Gzip) | `2,292.08 kB` / `650.18 kB` | **`461.29 kB` / `128.67 kB`** | **−79.87% / −80.21%** |
-| Sidecar digital PDF `parse_document` (SHA-256 cache hit) | `711.51 ms` | **`0.254 ms`** | **2,800.7× faster** |
-| Sidecar scanned PDF + RapidOCR parse (SHA-256 cache hit) | `928.15 ms` | **`0.529 ms`** | **1,753.9× faster** |
-| Vision figure downscale &amp; encode (`2400×1600 → 1280px` hit) | `113.02 ms` | **`0.311 ms`** | **363.8× faster** |
-| `bge-m3` INT8 ONNX 16-chunk embedding (length-sorted + cache) | `1,492.96 ms` | **`6.009 ms`** | **248.5× faster** |
-
-### Storage, Concurrency & Engineering Verification
-
-* **Single-flight 7-provider academic search** — Concurrent identical searches across arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, and bioRxiv/medRxiv share one upstream flight via `INFLIGHT_SEARCHES` (`OnceCell` + RAII `Drop` cleanup guard), protecting upstream rate limits.
-* **Zero-TTFT-penalty 60fps stream batching** — `tutor/stream.rs` flushes the first non-empty token chunk immediately (`0ms` overhead) and coalesces rapid subsequent chunks into `16ms` frames.
-* **Tool-pair-safe history compaction** — Long agent trajectories (`> 14` messages or `> 48k` chars) deterministically compact middle tool turns while mathematically preserving `Assistant(tool_calls) ↔ Tool(tool_call_id)` adjacency across all message prefix shapes.
-* **Continuous verification matrix** — Backed by **`477` Rust unit tests** (`cargo clippy --all-targets -- -D warnings` zero warnings), **`236` Vitest unit tests**, **`51` Sidecar tests**, **`38` cross-stack 3-way parity contracts** (verifying 100% equality across Rust `#[tauri::command]`, `lib.rs`, TypeScript IPC wrappers, 9 agent manifests, and bilingual `zh-CN`/`en-US` locale keys), **`57` Sidecar JSON-RPC E2E tests**, **`168` offline frontend E2E tests (8/8 suites green)**, and **`597` milestone E2E specification cases**.
-
-<a id="the-nine-star-constellation"></a>
-## The Nine-Star Constellation
-
-<p align="center">
-  <img src="docs/brand/assets/readme-star-map.svg" alt="KnowStar Nine-Star Agent Constellation: anchored on the central SQLite Blackboard & Mastery Core, flanked on the left by the Learning Triad (socratic-coach, feynman-examiner, misconception-diagnostician) and on the right by the 6-agent Empirical Research Hexad (literature-scout, research-design-advisor, dataset-architect, experiment-analyst, manuscript-drafter, claim-citation-auditor)." width="100%">
-</p>
-
-KnowStar organizes specialized intelligence into **nine RBAC-isolated agents** orbiting the central SQLite ledger: three interactive learning specialists on the left wing and six full-lifecycle research specialists across Stages ①–⑤ on the right wing. Each agent owns a dedicated `agent.yaml` state machine, bilingual Jinja2 prompts, and a minimal tool allowlist.
-
-<details>
-<summary><b>Full 9-Agent RBAC &amp; Invariant Matrix</b></summary>
-
-| Star | Agent ID | Domain / Stage | Core Mechanism &amp; Hard RBAC Boundary |
-|---|---|---|---|
-| **Qiming** | `socratic-coach` | Learning · Guided Solving | 4-tier anti-spoiler scaffolding calibrated to live KP mastery |
-| **Wenjin** | `feynman-examiner` | Learning · Teach-Back | Probes plain-language explanations, boundary counterexamples, and transfer before logging mastery evidence |
-| **Xiwei** | `misconception-diagnostician` | Learning · Clinical Repair | Contrasts `flawed_rule` vs. `invariant_rule`; requires passing a **deterministic variant drill** to resolve |
-| **① Xuntian** | `literature-scout` | Research · Topic &amp; Search | 7-source federated search, citation snowballing, and HITL PRISMA screening ledger writes |
-| **② Dingpan** | `research-design-advisor` | Research · Charter Design | Socratic RQ scoping, falsifiable hypothesis trees, `propose_charter_patch`, and red-team critique |
-| **③ Zhuji** | `dataset-architect` | Research · Dataset Curation | Provenance/license checks, annotation JSON schemas, stratified/temporal splits, decontamination checks, and `frozen` lock enforcement |
-| **④ Gewu** | `experiment-analyst` | Research · Empirical Analysis | Fair baseline &amp; ablation matrices, statistical test protocols, and anomaly attribution **bound to SHA-256 `result_fact` codes** |
-| **⑤ Zhibi** | `manuscript-drafter` | Research · Section Drafting | Blackboard-prehydrated drafting plus invariant-guarded academic polish (preserving citations, equations &amp; bound metrics) |
-| **⑤ Sixian** | `claim-citation-auditor` | Research · Isolated Audit | Zero-token Rust linters + isolated `Reasoner` entailment checks; **physically zero prose-write or memory-write permissions** |
-
-</details>
-
-<a id="more-capabilities"></a>
-## More Capabilities
-
-| | |
+| Subsystem | Optimization &amp; Verified Benchmark |
 |---|---|
-| **5-Stage Research Workbench** | Progressive stepper (`① Topic & Literature → ② Direction & Charter → ③ Dataset Curation → ④ Experiments & Facts → ⑤ Manuscript & Audit`) with stage KPIs, live `EpistemicMode` switching, and 1-click specialist launch |
-| **7 Providers &amp; Zotero Sync** | Concurrent search across arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, and bioRxiv/medRxiv; DOI/arXiv lookup; `.bib`/`.ris`/Zotero local directory import; BibTeX, RIS, APA 7th, and GB/T 7714-2015 export |
-| **50-Paper Synthesis &amp; Peer Review** | Map-Reduce `compare-matrix` (CSV/MD/DOCX/PDF export) and dual-attribution `literature-review` up to 50 papers; 3-persona parallel `peer-review` + Area Chair meta-review, rebuttal simulation, Reproducibility Checklist, and 2-hop citation graph |
-| **Focused Study-Plan Home &amp; 5-Stage Learning** | Distraction-free Home focused solely on Today's Tasks and Study Plans; Course and Single-File studios span Preview, 3-tier Lecture Notes, AI Rubric Grading with appeals, Photo-OCR Mistakes, FSRS Flashcards, and `transfer-challenge` |
-| **Contextual AI Tutor** | Hybrid `bge-m3` + FTS5 RAG and mastery-aware anti-spoiler streaming tutor drawer and Playground with persisted sessions across Course, Plan, Material, Knowledge Point, Mistake, Artifact, Paper, and Research Project scopes |
-| **Skills Manager** | Ships 13 learning skills, 8 research skills, and 12 community open-source skills (33 total) with toggles, visual &amp; YAML custom skill editors, and **`SKILL.md`** / `.ksskill` package import &amp; export |
-| **iOS 26 Liquid Glass &amp; Wallpaper Engine** | Unified 3-tier translucent glass tokens, 7 theme presets, and a top-bar Quick Appearance Popover HUD; supports `.mp4`/`.webm` video wallpapers, local Steam **Wallpaper Engine** (`431960`) workshop scanning, and focus/visibility power-save auto-pause at zero Agent token cost |
-| **Scoped Agent Memory Ledger** | Persistent SQLite `agent_memories` across `global`, `course`, and `research_project` scopes with pin, edit, keyword recall, and unpinned pruning |
-| **Top-Venue LaTeX &amp; Anki Export** | Export **CS top-venue (NeurIPS / ICLR / ACL / IEEE) LaTeX + BibTeX `.zip` source bundles**, Typst bibliography PDFs, Pandoc DOCX, Markdown, Anki (`.apkg` / `.csv`), and mind maps (HTML / XMind / OPML) |
+| **Route &amp; Vendor Code-Splitting** | 12/13 routes lazy-loaded with `preloadRouteForPathname` + async `pdfjs-dist` / `mermaid` / `katex` chunks, shrinking main entry JS from `2,292.08 kB` to **`461.29 kB` (`128.67 kB` gzip, `−79.9%`)** |
+| **Sidecar SHA-256 Content-Hash Caches** | Thread-safe SHA-256 LRU caches across document parsing (with on-disk slide/image verification), vision scaling (`363.8×`), and length-sorted `bge-m3` ONNX batches (`248.5×`), cutting digital PDF cache hits from `711.5 ms` to **`0.25 ms` (`2,800.7×`)** |
+| **SQLite WAL &amp; 60fps Stream Batching** | SQLite tuned with `WAL + synchronous=NORMAL + temp_store=MEMORY + 256MB mmap` and hot composite indexes; LLM token streaming flushes the first chunk in `0ms` and batches subsequent tokens into `16ms` frames |
+| **Full-Stack Verification Matrix** | Verified across **`477` Rust unit tests** (`cargo clippy --all-targets -- -D warnings` zero warnings), **`236` Vitest unit tests**, **`51` Sidecar tests**, **`38` cross-stack 3-way contract tests**, **`168` offline frontend E2E tests (8/8 suites green)**, and **`597` milestone E2E cases** |
 
-<a id="supported-models"></a>
-## Supported Models
+<a id="multi-model-routing--security-boundaries"></a>
+## Multi-Model Routing &amp; Security Boundaries
 
-Ships with first-class **DeepSeek** defaults and native support for **Anthropic Claude**, **Google Gemini**, **OpenAI**, and any **OpenAI-compatible endpoint** (Ollama, vLLM, LM Studio, OpenRouter, SiliconFlow, etc.).
+Defaults to **DeepSeek** and supports **Anthropic Claude**, **Google Gemini**, **OpenAI**, and any **OpenAI-compatible endpoint** (Ollama, vLLM, LM Studio, OpenRouter, SiliconFlow), with independent role routing across **`Main`**, **`Reasoner`**, **`Fast`**, and **`Vision`**.
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek-4D6BFE?style=flat-square" alt="DeepSeek">
@@ -255,42 +226,43 @@ Ships with first-class **DeepSeek** defaults and native support for **Anthropic 
   <img src="https://img.shields.io/badge/LM_Studio-10A37F?style=flat-square" alt="LM Studio">
 </p>
 
-Route workloads independently across four model roles — **`Main`** (interactive &amp; drafting), **`Reasoner`** (deep reasoning &amp; isolated entailment auditing), **`Fast`** (lightweight summaries &amp; tagging), and **`Vision`** (diagram &amp; photo-mistake understanding) — with live local token &amp; cost tracking.
+Defense-in-depth boundaries include **OS Keychain API secret storage**, **hard RBAC per-agent tool allowlists**, **frozen dataset write locks**, **zero-IPC `ks-sandbox://` widget isolation**, **TOCTOU-safe `ks-media://` canonical path containment**, and **per-hop DNS-pinned SSRF protection** for OA PDF downloads.
 
-<a id="permissions--security"></a>
-## Permissions &amp; Security
+<a id="repository-layout--development"></a>
+## Repository Layout &amp; Development
 
-Six deterministic boundaries stay active regardless of prompt instructions:
-
-| | |
-|---|---|
-| **Hard RBAC Tool Allowlists** | `ToolRegistry` enforces per-agent `allowed_tools`; `claim-citation-auditor` holds zero prose-write tools, and `SaveAgentMemoryTool` blocks cross-scope privilege escalation |
-| **Frozen Dataset Write Lock** | Once a dataset spec reaches `frozen` status, the `upsert_dataset_spec` agent tool refuses mutation with a non-destructive advisory unless explicitly unfrozen by the user |
-| **`ks-sandbox://` Micro-Widget Isolation** | Interactive HTML widgets execute inside an isolated `ks-sandbox://` custom origin granted zero Tauri IPC permissions in `capabilities/default.json` |
-| **`ks-media://` Traversal Containment** | Video and Steam Workshop media requests enforce percent-decoded segment checks, `ParentDir` rejection, and per-request `canonicalize` prefix containment (TOCTOU-safe), skipping executable `application` items |
-| **SSRF &amp; Per-Hop DNS Pinning** | Open-Access PDF ingestion validates resolved IPs across every redirect hop, blocking loopback, link-local, and private network ranges |
-| **OS Keychain Secret Storage** | Provider API keys (including Semantic Scholar keys) are stored solely in Windows Credential Manager, macOS Keychain, or Linux Secret Service |
-
-<a id="for-developers"></a>
-## For Developers
+```text
+knowstar/
+├── agents/                      # 9 specialized agent manifests (agent.yaml + zh-CN/en-US Jinja2 prompts)
+├── apps/desktop/
+│   ├── public/                  # Master KnowStar vector emblem (logo.svg) & static assets
+│   ├── src/                     # React 19 + TypeScript UI (Liquid Glass, Study Plans Home, Learning & Research studios)
+│   └── src-tauri/               # Rust core (SQLite v12 migrations, agent_loop, epistemic guard, custom protocols)
+├── docs/brand/assets/           # Brand banner & system architecture vector diagrams
+├── packages/interactive-templates/ # Sandboxed KP-scoped interactive micro-widget templates
+├── scripts/                     # Export binary helpers & 4x-supersampled 50-icon generator (generate_icons.py)
+├── sidecar/                     # Python 3.12 JSON-RPC worker (parsing, RapidOCR, bge-m3 ONNX embeddings, Anki)
+├── skills/                      # 33 built-in learning (13), research (8), and community (12) skills
+└── tests/e2e/                   # Cross-stack 3-way contracts, 8 offline frontend E2E suites, Rust & Sidecar E2E
+```
 
 ```bash
-pnpm --dir apps/desktop lint && pnpm --dir apps/desktop typecheck
-pnpm --dir apps/desktop test                                                  # Vitest unit suite
+# Run full static checks, unit suites, and cross-stack contract verification
+pnpm --dir apps/desktop lint && pnpm --dir apps/desktop typecheck && pnpm --dir apps/desktop test
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml                  # Rust core test suite
-uv --directory sidecar run pytest -v                                          # Python Sidecar tests
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+uv --directory sidecar run pytest -v
 uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
 ```
 
-| What you want to do | Where to start |
+| Extension Goal | Entry Point |
 |---|---|
-| Add or refine a specialized agent | Author `agents/<id>/agent.yaml` + `prompts/{en-US,zh-CN}.md.j2`, mount in `apps/desktop/src-tauri/src/agents/registry.rs`, and update `EXPECTED_AGENT_IDS` in `tests/e2e/contracts/test_contracts.py` |
-| Add an agent tool or blackboard table | Add SQLite migration under `apps/desktop/src-tauri/migrations/`, implement tool in `src-tauri/src/tools/`, and keep 3-way parity across `#[tauri::command]`, `lib.rs`, and `apps/desktop/src/lib/*.ts` |
-| Add a built-in or custom skill | Place `skill.yaml` or `SKILL.md` under `skills/{builtin,research,community}/`, or author &amp; export `.ksskill` bundles visually inside the in-app Skills Manager |
-| Regenerate all 50 platform icons | Edit `apps/desktop/public/logo.svg` and run `uv --directory sidecar run python ../scripts/generate_icons.py --verify` (4× PyMuPDF supersampling + Pillow Lanczos) |
+| Add or modify a specialized agent | Author `agents/<id>/agent.yaml` + bilingual prompts, register in `apps/desktop/src-tauri/src/agents/registry.rs`, and sync `tests/e2e/contracts/test_contracts.py` |
+| Add a blackboard table or Tauri command | Add SQLite migration in `apps/desktop/src-tauri/migrations/` and maintain 3-way parity across `#[tauri::command]`, `lib.rs`, and `apps/desktop/src/lib/*.ts` |
+| Author or import a skill | Add `skill.yaml` / `SKILL.md` under `skills/{builtin,research,community}/`, or create &amp; export `.ksskill` bundles visually in the Skills Manager |
+| Regenerate all 50 platform icons | Update `apps/desktop/public/logo.svg` and run `uv --directory sidecar run python ../scripts/generate_icons.py --verify` |
 
-Every user-facing string must exist in **both** `zh-CN.json` and `en-US.json` with identical `{placeholder}` tokens (enforced by CI contract checks). See [CONTRIBUTING.md](CONTRIBUTING.md) for conventions.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for bilingual i18n parity rules and contribution conventions.
 
 <p align="center">
   <a href="https://star-history.com/#zhaoxc857/Knowstar&Date">
@@ -305,8 +277,8 @@ Every user-facing string must exist in **both** `zh-CN.json` and `en-US.json` wi
 <a id="license"></a>
 ## License
 
-Licensed under [**AGPL-3.0**](LICENSE) (GNU Affero General Public License v3.0). Third-party open-source notices and community skill attributions are documented in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md).
+Licensed under [**AGPL-3.0**](LICENSE). Third-party open-source notices and community skill attributions are documented in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md).
 
 ### Acknowledgements
 
-The desktop **iOS 26 Liquid Glass, dynamic video wallpaper, and local Steam Wallpaper Engine workshop power-saving** UX was inspired by [@elysia395](https://github.com/elysia395)'s [dsh-wallpaper-engine](https://github.com/elysia395/dsh-wallpaper-engine) (MIT) and implemented independently in KnowStar's Rust `ks-media://` protocol and React rendering layer without upstream source code. Documentation structure and dual-loop runtime exposition pay tribute to [Tianshu-harness](https://github.com/Primordial-Order/Tianshu-harness).
+The custom dynamic wallpaper, local Steam Wallpaper Engine workshop discovery, and power-saving UX drew inspiration from [dsh-wallpaper-engine](https://github.com/elysia395/dsh-wallpaper-engine) (MIT), implemented independently over KnowStar's Rust `ks-media://` protocol and React UI.

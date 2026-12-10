@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 610" width="1200" height="610" role="img" aria-labelledby="t d">
+  <title id="t">智星 KnowStar 三层本地优先系统架构图</title>
+  <desc id="d">展示智星桌面端从上至下的真实三层工程架构：React 19 + TypeScript 液态毛玻璃前端壳层、Tauri 2 Rust 核心业务与智能体引擎层、以及本地 SQLite v12 WAL 数据库与 Python 3.12 ONNX Sidecar 算力层。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#141a33"/>
+    </linearGradient>
+    <linearGradient id="tier2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4f46e5" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#0284c7" stop-opacity=".15"/>
+    </linearGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#7c88b8"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #e6e9f5; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .h { font-size: 16.5px; font-weight: 700; }
+      .s { font-size: 13px; fill: #a3abc7; }
+      .k { font-size: 12.5px; fill: #7dd3fc; letter-spacing: .08em; font-weight: 600; }
+      .box { fill: #182040; stroke: #2d386a; stroke-width: 1.5; }
+      .chip { fill: #1f2850; stroke: #3a4784; stroke-width: 1.2; }
+      .ln { stroke: #7c88b8; stroke-width: 1.6; fill: none; marker-end: url(#a); }
+    </style>
+  </defs>
+
+  <rect width="1200" height="610" rx="18" fill="url(#bg)"/>
+
+  <!-- Layer 1: React 19 Frontend -->
+  <text x="44" y="38" class="k">LAYER 1 · 前端表现与工作区层 (apps/desktop/src · React 19 + TypeScript + Tailwind CSS 4)</text>
+
+  <rect x="44" y="52" width="262" height="104" rx="12" class="box"/>
+  <text x="62" y="82" class="h">iOS 26 液态毛玻璃与壁纸</text>
+  <text x="62" y="106" class="s">三层动态透明度 · 7 套预设主题</text>
+  <text x="62" y="127" class="s">顶栏快捷 HUD · Wallpaper Engine</text>
+  <text x="62" y="146" class="s mono">12/13 路由懒加载 (主包 461 kB)</text>
+
+  <rect x="326" y="52" width="268" height="104" rx="12" class="box"/>
+  <text x="344" y="82" class="h">学习计划与五阶学习舱</text>
+  <text x="344" y="106" class="s">纯净今日排程首页 · 课程 / 单文件</text>
+  <text x="344" y="127" class="s">双栏 PDF/PPTX 阅读器 · KaTeX</text>
+  <text x="344" y="146" class="s">练习批改 · 错题诊断 · FSRS 闪卡</text>
+
+  <rect x="614" y="52" width="272" height="104" rx="12" class="box"/>
+  <text x="632" y="82" class="h">五阶段实证科研工作台</text>
+  <text x="632" y="106" class="s">① 文献 → ② 宪章 → ③ 数据集</text>
+  <text x="632" y="127" class="s">④ 实验事实 → ⑤ 手稿与引文审计</text>
+  <text x="632" y="146" class="s">50 篇对比矩阵 · 2-hop 引文图谱</text>
+
+  <rect x="906" y="52" width="250" height="104" rx="12" class="box"/>
+  <text x="924" y="82" class="h">上下文助教与沙箱微组件</text>
+  <text x="924" y="106" class="s">八大作用域 RAG 流式助教抽屉</text>
+  <text x="924" y="127" class="s">33 项 Skills 可视化 / YAML 管理</text>
+  <text x="924" y="146" class="s mono">ks-sandbox:// 零权限隔离帧</text>
+
+  <!-- IPC Connectors -->
+  <path d="M175 156V202" class="ln"/>
+  <path d="M460 156V202" class="ln"/>
+  <path d="M750 156V202" class="ln"/>
+  <path d="M1031 156V202" class="ln"/>
+  <text x="600" y="185" text-anchor="middle" class="s mono" style="font-size:12px;fill:#93c5fd">类型对齐 Tauri v2 Commands + 首包 0ms / 16ms (~60fps) 帧合并流式 Channel + ks-media:// HTTP 206 Range 流</text>
+
+  <!-- Layer 2: Tauri 2 Rust Core -->
+  <text x="44" y="222" class="k" style="fill:#c4b5fd">LAYER 2 · Rust 业务内核与智能体引擎 (apps/desktop/src-tauri · Tauri 2)</text>
+  <rect x="44" y="234" width="1112" height="184" rx="14" fill="url(#tier2)" stroke="#48559e" stroke-width="1.5"/>
+
+  <rect x="64" y="254" width="256" height="82" rx="10" class="chip"/>
+  <text x="80" y="280" class="h" style="font-size:15px">9 大专职智能体 &amp; Agent Loop</text>
+  <text x="80" y="302" class="s">RBAC 硬隔离工具白名单 · 状态机</text>
+  <text x="80" y="321" class="s">KV-Cache 前缀冻结 · 历史无损折叠</text>
+
+  <rect x="336" y="254" width="260" height="82" rx="10" class="chip"/>
+  <text x="352" y="280" class="h" style="font-size:15px">双轨认识论守卫 &amp; 确定性 Linter</text>
+  <text x="352" y="302" class="s">Exploration 假设挂牌与假 DOI 清洗</text>
+  <text x="352" y="321" class="s">Grounded 引文与 SHA-256 指标校验</text>
+
+  <rect x="612" y="254" width="258" height="82" rx="10" class="chip"/>
+  <text x="628" y="280" class="h" style="font-size:15px">TaskRunner &amp; 混合 RAG 引擎</text>
+  <text x="628" y="302" class="s">多步 Skill 断点续跑 · Map-Reduce</text>
+  <text x="628" y="321" class="s">FTS5 + Cosine · 指纹感知查询缓存</text>
+
+  <rect x="886" y="254" width="250" height="82" rx="10" class="chip"/>
+  <text x="902" y="280" class="h" style="font-size:15px">7 源学术网关 &amp; 出版级导出</text>
+  <text x="902" y="302" class="s">Single-Flight 请求合并 · SSRF 防护</text>
+  <text x="902" y="321" class="s">NeurIPS/ICLR/ACL/IEEE LaTeX · Typst</text>
+
+  <rect x="64" y="350" width="1072" height="52" rx="9" fill="#131a36" stroke="#2f3b70" stroke-width="1.1"/>
+  <text x="84" y="381" class="s">
+    <tspan fill="#fcd34d" font-weight="700">四角色多模型网关 (Main / Reasoner / Fast / Vision)：</tspan>原生适配 DeepSeek · OpenAI 兼容端点 (Ollama / vLLM) · Anthropic Claude · Google Gemini，支持原生 Tool Call 与 JSON-Action 自动回退
+  </text>
+
+  <!-- Storage & Sidecar Connectors -->
+  <path d="M260 418V458" class="ln"/>
+  <path d="M680 418V458" class="ln"/>
+  <path d="M1020 418V458" class="ln"/>
+
+  <!-- Layer 3: Local Persistence & Python Sidecar -->
+  <text x="44" y="450" class="k" style="fill:#6ee7b7">LAYER 3 · 本地存储、计算 Sidecar 与系统凭据层 (100% Local-First)</text>
+
+  <rect x="44" y="464" width="446" height="118" rx="12" class="box"/>
+  <text x="64" y="494" class="h">SQLite v12 本地数据库 (WAL + 256MB mmap)</text>
+  <text x="64" y="518" class="s">• 8 表科研黑板 (宪章 / 筛选 / 证据 / 数据集 / SHA-256 事实 / 实验 / 手稿 / 审计)</text>
+  <text x="64" y="539" class="s">• 学习资产账本 (资料分块 / 知识点图谱 / learning_evidence / 错题 / FSRS 卡片)</text>
+  <text x="64" y="560" class="s">• agent_memories 三级跨会话记忆 (global / course / research_project)</text>
+
+  <rect x="510" y="464" width="414" height="118" rx="12" class="box"/>
+  <text x="530" y="494" class="h">Python 3.12 算力 Sidecar (stdio JSON-RPC)</text>
+  <text x="530" y="518" class="s">• 多格式解析：PyMuPDF / python-pptx / docx / ebooklib / MD</text>
+  <text x="530" y="539" class="s">• 离线推理：RapidOCR 扫描识别 + bge-m3 INT8 ONNX 长度排序批处理</text>
+  <text x="530" y="560" class="s">• SHA-256 内容哈希解析/视觉/向量多级 LRU 缓存 + genanki .apkg 打包</text>
+
+  <rect x="944" y="464" width="212" height="118" rx="12" class="box"/>
+  <text x="964" y="494" class="h">操作系统原生钥匙串</text>
+  <text x="964" y="518" class="s">Windows 凭据管理器</text>
+  <text x="964" y="539" class="s">macOS Keychain</text>
+  <text x="964" y="560" class="s">Linux Secret Service</text>
+</svg>

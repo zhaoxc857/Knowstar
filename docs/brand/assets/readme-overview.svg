@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-labelledby="t d">
+  <title id="t">智星 KnowStar 双主线能力全景：认知掌握度学习工作台与五阶段实证科研工作台</title>
+  <desc id="d">左侧展示五阶段认知掌握度学习闭环（多格式课件导入、预习、正式学习、课后练习、错题集、FSRS 复习、掌握度引擎与 3 个学习智能体）。右侧展示五阶段实证科研闭环（7 源学术检索、选题与文献、研究宪章、数据集构建、实验与 SHA-256 事实、分节撰写与零写权限独立引文审计、顶会 LaTeX 导出）。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#131b36"/>
+    </linearGradient>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; fill: #e8ebf7; }
+      .m { font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", Menlo, Consolas, monospace; }
+      .sub { fill: #a3abc7; font-size: 13.5px; }
+      .dim { fill: #737ea8; font-size: 12.5px; }
+      .panel { fill: #161e3d; stroke: #2b3668; stroke-width: 1.5; }
+      .stepL { fill: #1c2852; stroke: #38bdf8; stroke-opacity: 0.45; stroke-width: 1.2; }
+      .stepR { fill: #23254a; stroke: #fbbf24; stroke-opacity: 0.45; stroke-width: 1.2; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="500" rx="18" fill="url(#bg)"/>
+
+  <!-- Left Wing: Cognitive Learning Studio -->
+  <rect x="34" y="30" width="550" height="386" rx="14" class="panel"/>
+  <rect x="34" y="30" width="550" height="44" rx="14" fill="#1d2854"/>
+  <circle cx="60" cy="52" r="5.5" fill="#38bdf8"/>
+  <text x="76" y="57" style="font-size:16px;font-weight:700;fill:#e0f2fe">主线一 · 五阶段认知掌握度学习工作台</text>
+  <text x="564" y="57" text-anchor="end" class="m" style="font-size:12px;fill:#7dd3fc">Courses · Single-File · Study Plans</text>
+
+  <text x="56" y="102" class="sub">导入 PDF / PPTX / DOCX / EPUB / MD / TXT，拒绝“直接喂答案”的被动问答：</text>
+
+  <!-- 5 Learning Stages -->
+  <rect x="56" y="120" width="506" height="40" rx="9" class="stepL"/>
+  <text x="72" y="145" style="font-size:14px;font-weight:600;fill:#bae6fd">01 预习 → 02 正式学习</text>
+  <text x="242" y="145" class="sub">导读 · 前置诊断 · 三档讲义 · 知识点抽取 · 交互微组件</text>
+
+  <rect x="56" y="170" width="506" height="40" rx="9" class="stepL"/>
+  <text x="72" y="195" style="font-size:14px;font-weight:600;fill:#bae6fd">03 课后练习 → 04 错题集</text>
+  <text x="252" y="195" class="sub">题型加权出题 · Rubric 批改与申诉 · 拍照 OCR · 变式题</text>
+
+  <rect x="56" y="220" width="506" height="40" rx="9" class="stepL"/>
+  <text x="72" y="245" style="font-size:14px;font-weight:600;fill:#bae6fd">05 间隔复习 &amp; 每日排程</text>
+  <text x="248" y="245" class="sub">FSRS 记忆闪卡 · 掌握度知识图谱 · 考前速记 · Anki 导出</text>
+
+  <!-- Learning Agents & Mastery Box -->
+  <rect x="56" y="276" width="506" height="118" rx="10" fill="#111833" stroke="#283566" stroke-width="1.2"/>
+  <text x="74" y="302" style="font-size:13.5px;font-weight:700;fill:#7dd3fc">认知掌握度引擎 (learning_evidence) + 3 大交互式学习智能体</text>
+  <text x="74" y="326" class="m" style="font-size:12.5px;fill:#cbd5e1">• socratic-coach             <tspan fill="#94a3b8">四阶防剧透脚手架引导，按掌握度控制提示深度</tspan></text>
+  <text x="74" y="349" class="m" style="font-size:12.5px;fill:#cbd5e1">• feynman-examiner           <tspan fill="#94a3b8">费曼反向教学答辩与跨场景迁移追问</tspan></text>
+  <text x="74" y="372" class="m" style="font-size:12.5px;fill:#cbd5e1">• misconception-diagnostician <tspan fill="#94a3b8">剥离错因谬误，实测通过变式题方可销账</tspan></text>
+
+  <!-- Right Wing: Empirical Research Workbench -->
+  <rect x="616" y="30" width="550" height="386" rx="14" class="panel"/>
+  <rect x="616" y="30" width="550" height="44" rx="14" fill="#26244f"/>
+  <circle cx="642" cy="52" r="5.5" fill="#fbbf24"/>
+  <text x="658" y="57" style="font-size:16px;font-weight:700;fill:#fef3c7">主线二 · 五阶段实证科研工作台</text>
+  <text x="1146" y="57" text-anchor="end" class="m" style="font-size:12px;fill:#fcd34d">7 Providers · 8-Table Blackboard</text>
+
+  <text x="638" y="102" class="sub">7 源并发检索 + Zotero 互通 + 50 篇综述盲审，打通全生命周期可溯源科研：</text>
+
+  <!-- 5 Research Stages -->
+  <rect x="638" y="120" width="506" height="40" rx="9" class="stepR"/>
+  <text x="654" y="145" style="font-size:14px;font-weight:600;fill:#fde68a">① 选题与文献 → ② 定方向</text>
+  <text x="840" y="145" class="sub">联邦检索 · 引文滚雪球 · PRISMA 筛选 · 研究宪章</text>
+
+  <rect x="638" y="170" width="506" height="40" rx="9" class="stepR"/>
+  <text x="654" y="195" style="font-size:14px;font-weight:600;fill:#fde68a">③ 数据集构建 → ④ 实验事实</text>
+  <text x="846" y="195" class="sub">Schema 与泄漏审查 (frozen 锁) · SHA-256 事实台账</text>
+
+  <rect x="638" y="220" width="506" height="40" rx="9" class="stepR"/>
+  <text x="654" y="245" style="font-size:14px;font-weight:600;fill:#fde68a">⑤ 分节手稿撰写 &amp; 引文审计</text>
+  <text x="846" y="245" class="sub">黑板预灌注起草 · 零写权蕴含核查 · 顶会 LaTeX 导出</text>
+
+  <!-- Research Agents & Dual-Track Anti-Hallucination Box -->
+  <rect x="638" y="276" width="506" height="118" rx="10" fill="#111833" stroke="#363266" stroke-width="1.2"/>
+  <text x="656" y="302" style="font-size:13.5px;font-weight:700;fill:#fcd34d">6 大科研黑板专职智能体 + 双轨认识论防幻觉 (epistemic.rs)</text>
+  <text x="656" y="326" class="m" style="font-size:12.5px;fill:#a7f3d0">• Exploration 发散探索轨 <tspan fill="#94a3b8">鼓励脑暴与跨界假设，自动挂牌 [待验证假设] 并清洗假 DOI</tspan></text>
+  <text x="656" y="349" class="m" style="font-size:12.5px;fill:#fca5a5">• Grounded 证据强约束轨  <tspan fill="#94a3b8">引文必在库、实验数必绑 result_fact，拦截无源实证断言</tspan></text>
+  <text x="656" y="372" class="m" style="font-size:12.5px;fill:#cbd5e1">• 物理读写隔离           <tspan fill="#94a3b8">claim-citation-auditor 独立上下文核查，零正文修改权限</tspan></text>
+
+  <!-- Shared Local-First Base Bar -->
+  <rect x="34" y="432" width="1132" height="44" rx="11" fill="#141d3b" stroke="#2c396e" stroke-width="1.3"/>
+  <text x="600" y="459" text-anchor="middle" style="font-size:13.5px;fill:#cbd5e1">
+    <tspan fill="#7dd3fc" font-weight="700">共享本地优先底座：</tspan>bge-m3 + FTS5 混合 RAG  ·  agent_memories 三级跨会话记忆  ·  33 项可编排 Skills (SKILL.md)  ·  系统钥匙串加密
+  </text>
+</svg>

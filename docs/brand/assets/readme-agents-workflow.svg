@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-labelledby="t d">
+  <title id="t">智星 9 大专职智能体与硬隔离 RBAC 协同矩阵</title>
+  <desc id="d">展示智星真实的 9 个内置专职智能体（socratic-coach、feynman-examiner、misconception-diagnostician 3 个交互式学习智能体，以及 literature-scout、research-design-advisor、dataset-architect、experiment-analyst、manuscript-drafter、claim-citation-auditor 6 个五阶段科研黑板智能体）及其 RBAC 读写边界与双轨防幻觉机制。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#141a33"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#fbbf24"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; fill: #e8ebf7; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .s { font-size: 12.5px; fill: #a3abc7; }
+      .tagL { fill: #0c2d48; stroke: #38bdf8; stroke-width: 1.2; }
+      .tagExp { fill: #0f2f2a; stroke: #34d399; stroke-width: 1.2; }
+      .tagGrd { fill: #2b1f3d; stroke: #c084fc; stroke-width: 1.2; }
+      .tagAud { fill: #361924; stroke: #f87171; stroke-width: 1.3; }
+      .card { fill: #171f3e; stroke: #2c376b; stroke-width: 1.4; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="560" rx="18" fill="url(#bg)"/>
+
+  <!-- Section A: 3 Learning Agents -->
+  <text x="44" y="40" style="font-size:13px;font-weight:700;letter-spacing:0.08em;fill:#7dd3fc">学习域 · 3 大交互式认知会话智能体（联动 learning_evidence 掌握度账本与变式题闭环）</text>
+
+  <rect x="44" y="56" width="352" height="122" rx="12" class="card"/>
+  <rect x="62" y="72" width="146" height="24" rx="6" class="tagL"/>
+  <text x="135" y="88" text-anchor="middle" class="m" style="font-size:12px;fill:#7dd3fc;font-weight:600">socratic-coach</text>
+  <text x="220" y="89" style="font-size:14.5px;font-weight:700">苏格拉底启发导师</text>
+  <text x="62" y="116" class="s">• 四阶防剧透脚手架：概念澄清 → 卡点定位 → 局部提示 → 复盘</text>
+  <text x="62" y="138" class="s">• 读取当前知识点掌握度，动态抑制直接给出最终答案</text>
+  <text x="62" y="160" class="s m" style="fill:#7c88b8">Tools: rag_search · kp_mastery · recall/save_memory</text>
+
+  <rect x="424" y="56" width="352" height="122" rx="12" class="card"/>
+  <rect x="442" y="72" width="158" height="24" rx="6" class="tagL"/>
+  <text x="521" y="88" text-anchor="middle" class="m" style="font-size:12px;fill:#7dd3fc;font-weight:600">feynman-examiner</text>
+  <text x="612" y="89" style="font-size:14.5px;font-weight:700">费曼反向答辩考官</text>
+  <text x="442" y="116" class="s">• 由学习者向 AI 讲授概念，考官针对边界反例与跨场景迁移发问</text>
+  <text x="442" y="138" class="s">• 识别“背诵术语但未理解机制”，通过后写入高权重掌握度证据</text>
+  <text x="442" y="160" class="s m" style="fill:#7c88b8">Tools: rag_search · record_feynman_evaluation · memory</text>
+
+  <rect x="804" y="56" width="352" height="122" rx="12" class="card"/>
+  <rect x="822" y="72" width="212" height="24" rx="6" class="tagL"/>
+  <text x="928" y="88" text-anchor="middle" class="m" style="font-size:11.5px;fill:#7dd3fc;font-weight:600">misconception-diagnostician</text>
+  <text x="1044" y="89" style="font-size:14.5px;font-weight:700">错因诊断师</text>
+  <text x="822" y="116" class="s">• 剥离粗心失误与深层概念谬误 (flawed_rule vs invariant_rule)</text>
+  <text x="822" y="138" class="s">• 硬性闭环门禁：必须实测答对确定性变式题，错题方可归档销账</text>
+  <text x="822" y="160" class="s m" style="fill:#7c88b8">Tools: diagnose_mistake · verify_variant_pass · memory</text>
+
+  <!-- Section B: 6 Research Agents across 5 Progressive Stages -->
+  <text x="44" y="216" style="font-size:13px;font-weight:700;letter-spacing:0.08em;fill:#fcd34d">科研域 · 6 大全生命周期科研智能体（围绕 8 表 SQLite 科研黑板按阶段接力，RBAC 读写硬隔离）</text>
+
+  <!-- Top Row of Research (Stages 1, 2, 3 - Default Exploration) -->
+  <rect x="44" y="232" width="352" height="128" rx="12" class="card"/>
+  <rect x="62" y="248" width="166" height="24" rx="6" class="tagExp"/>
+  <text x="145" y="264" text-anchor="middle" class="m" style="font-size:11.5px;fill:#6ee7b7;font-weight:600">① literature-scout</text>
+  <text x="238" y="265" style="font-size:14px;font-weight:700">选题与文献侦察</text>
+  <text x="62" y="291" class="s">• 7 源并发检索 + 双向引文滚雪球 + 去重聚合</text>
+  <text x="62" y="312" class="s">• 写入 PRISMA 候选筛选台账 (research_screening)</text>
+  <text x="62" y="336" class="s m" style="fill:#6ee7b7">默认轨道: Exploration (发散探索 + 假 DOI 清洗)</text>
+
+  <path d="M396 296H420" stroke="#fbbf24" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+
+  <rect x="424" y="232" width="352" height="128" rx="12" class="card"/>
+  <rect x="442" y="248" width="204" height="24" rx="6" class="tagExp"/>
+  <text x="544" y="264" text-anchor="middle" class="m" style="font-size:11.5px;fill:#6ee7b7;font-weight:600">② research-design-advisor</text>
+  <text x="656" y="265" style="font-size:14px;font-weight:700">定方向与宪章</text>
+  <text x="442" y="291" class="s">• 苏格拉底式收敛研究问题 (RQ) 与可证伪假设树</text>
+  <text x="442" y="312" class="s">• 红队方法论挑刺，提交宪章补丁 (research_charter)</text>
+  <text x="442" y="336" class="s m" style="fill:#6ee7b7">默认轨道: Exploration ([待验证假设] 显式挂牌)</text>
+
+  <path d="M776 296H800" stroke="#fbbf24" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+
+  <rect x="804" y="232" width="352" height="128" rx="12" class="card"/>
+  <rect x="822" y="248" width="170" height="24" rx="6" class="tagExp"/>
+  <text x="907" y="264" text-anchor="middle" class="m" style="font-size:11.5px;fill:#6ee7b7;font-weight:600">③ dataset-architect</text>
+  <text x="1002" y="265" style="font-size:14px;font-weight:700">数据集构建专家</text>
+  <text x="822" y="291" class="s">• 数据源许可核查、标注 JSON Schema 与一致性规范</text>
+  <text x="822" y="312" class="s">• 分层/时序划分与数据泄漏审查 (受 frozen 冻结锁保护)</text>
+  <text x="822" y="336" class="s m" style="fill:#6ee7b7">黑板表: research_dataset_spec (冻结后拒绝覆写)</text>
+
+  <!-- Connector Stage 3 -> Stage 4 -->
+  <path d="M980 360V376H220V390" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="5 4" fill="none" marker-end="url(#arr)"/>
+
+  <!-- Bottom Row of Research (Stages 4, 5a, 5b - Default Grounded) -->
+  <rect x="44" y="394" width="352" height="132" rx="12" class="card"/>
+  <rect x="62" y="410" width="178" height="24" rx="6" class="tagGrd"/>
+  <text x="151" y="426" text-anchor="middle" class="m" style="font-size:11.5px;fill:#e9d5ff;font-weight:600">④ experiment-analyst</text>
+  <text x="250" y="427" style="font-size:14px;font-weight:700">实验与实证分析</text>
+  <text x="62" y="453" class="s">• 算力公平基线矩阵、组件消融与统计显著性检验规划</text>
+  <text x="62" y="474" class="s">• 实证结论强制绑定 SHA-256 实验事实 ({{fact:N###}})</text>
+  <text x="62" y="498" class="s m" style="fill:#d8b4fe">默认轨道: Grounded (严禁编造未实测指标或 p 值)</text>
+
+  <path d="M396 460H420" stroke="#fbbf24" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+
+  <rect x="424" y="394" width="352" height="132" rx="12" class="card"/>
+  <rect x="442" y="410" width="178" height="24" rx="6" class="tagGrd"/>
+  <text x="531" y="426" text-anchor="middle" class="m" style="font-size:11.5px;fill:#e9d5ff;font-weight:600">⑤ manuscript-drafter</text>
+  <text x="630" y="427" style="font-size:14px;font-weight:700">分节手稿撰写</text>
+  <text x="442" y="453" class="s">• 预灌注宪章、数据集、实验事实与 RAG 证据起草章节</text>
+  <text x="442" y="474" class="s">• 确定性不变量守恒润色：禁止篡改引文锚点、公式与数值</text>
+  <text x="442" y="498" class="s m" style="fill:#d8b4fe">黑板表: manuscript_section (propose_section_draft)</text>
+
+  <path d="M776 460H800" stroke="#fbbf24" stroke-width="1.6" fill="none" marker-end="url(#arr)"/>
+
+  <rect x="804" y="394" width="352" height="132" rx="12" class="card"/>
+  <rect x="822" y="410" width="198" height="24" rx="6" class="tagAud"/>
+  <text x="921" y="426" text-anchor="middle" class="m" style="font-size:11.5px;fill:#fecaca;font-weight:600">⑤ claim-citation-auditor</text>
+  <text x="1030" y="427" style="font-size:14px;font-weight:700">声明引文审计</text>
+  <text x="822" y="453" class="s">• Rust 零 Token Linter + 独立空白上下文 Reasoner 蕴含核查</text>
+  <text x="822" y="474" class="s">• 核验 DOI 真实性、撤稿状态、原文支撑度与事实一致性</text>
+  <text x="822" y="498" class="s m" style="fill:#fca5a5">硬隔离不变量: 物理零正文写入权限 · 零记忆修改权限</text>
+</svg>
