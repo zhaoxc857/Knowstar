@@ -1,6 +1,6 @@
 [package]
 name = "knowstar"
-version = "0.1.0"
+version = "0.3.0"
 description = "KnowStar – AI-powered full-cycle learning desktop app"
 authors = ["KnowStar contributors"]
 license = "AGPL-3.0-only"

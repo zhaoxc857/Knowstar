@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/zhaoxc857/Knowstar/releases/latest"><img src="https://img.shields.io/github/v/release/zhaoxc857/Knowstar?color=6366F1&label=Release&logo=github" alt="Latest Release"></a>
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-specialized-agents--dual-track-anti-hallucination"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
@@ -85,17 +86,15 @@ Starts Vite HMR, the Tauri 2 Rust core, and the Python compute sidecar together.
 </td>
 <td width="50%" valign="top">
 
-**Build native desktop installer**
+**Download prebuilt desktop installers** (bundles Sidecar &amp; offline ONNX weights)
 
-```bash
-pnpm build
-```
+Download directly from [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest):
 
-Bundles the standalone Python sidecar and compiles native installers under `apps/desktop/src-tauri/target/release/bundle/`:
+- Windows 10 / 11: NSIS `KnowStar_x64-setup.exe`
+- macOS 12+: `.dmg` (Apple Silicon `aarch64` &amp; Intel `x64`)
+- Linux x86_64: `knowstar_amd64.deb`
 
-- Windows 10 / 11: NSIS `-setup.exe` / `.msi`
-- macOS 12+: `.dmg` / `.app` (Apple Silicon &amp; Intel)
-- Linux x86_64: `.AppImage` / `.deb`
+Every push to `main` (or `pnpm release`) automatically builds and publishes synchronized multi-platform installers.
 
 </td>
 </tr>

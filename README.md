@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/zhaoxc857/Knowstar/releases/latest"><img src="https://img.shields.io/github/v/release/zhaoxc857/Knowstar?color=6366F1&label=Release&logo=github" alt="Latest Release"></a>
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-大专职智能体与双轨防幻觉机制"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
@@ -84,17 +85,15 @@ pnpm dev
 </td>
 <td width="50%" valign="top">
 
-**打包原生桌面安装包**
+**下载预编译桌面安装包**（开箱即用，内置 Python Sidecar 与离线模型）
 
-```bash
-pnpm build
-```
+前往 [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest) 直接下载对应平台安装包：
 
-自动冻结打包 Python Sidecar 并编译桌面安装程序（输出于 `apps/desktop/src-tauri/target/release/bundle/`）：
+- Windows 10 / 11：NSIS `KnowStar_x64-setup.exe`（中英双语安装器）
+- macOS 12+：`.dmg`（Apple Silicon `aarch64` & Intel `x64`）
+- Linux x86_64：`knowstar_amd64.deb`
 
-- Windows 10 / 11：NSIS `-setup.exe` / `.msi`
-- macOS 12+：`.dmg` / `.app`（Apple Silicon & Intel）
-- Linux x86_64：`.AppImage` / `.deb`
+也可以在本地一键同步推送代码并触发多端自动发版：`pnpm release`。
 
 </td>
 </tr>

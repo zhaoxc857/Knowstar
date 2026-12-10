@@ -117,7 +117,10 @@ def download_rapidocr_models(rapidocr_dir: Path, force: bool = False) -> None:
                 continue
             print(f"[rapidocr] Checksum mismatch, re-downloading: {dest}")
 
-        candidates = [spec["urls"], spec["fallback_urls"], spec["mirror_urls"]]
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            candidates = [spec["fallback_urls"], spec["urls"], spec["mirror_urls"]]
+        else:
+            candidates = [spec["urls"], spec["fallback_urls"], spec["mirror_urls"]]
         last_err: Exception | None = None
         for url in candidates:
             try:

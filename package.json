@@ -8,6 +8,7 @@
     "build": "uv --directory sidecar run python build.py && pnpm --filter @knowstar/desktop tauri build",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r test"
+    "test": "pnpm -r test",
+    "release": "python scripts/release.py"
   }
 }
