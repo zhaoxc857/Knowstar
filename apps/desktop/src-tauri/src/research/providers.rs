@@ -3857,7 +3857,11 @@ mod tests {
             "5 simultaneous identical searches must share a single upstream HTTP request"
         );
         assert!(
-            inflight_searches().lock().unwrap().is_empty(),
+            !inflight_searches()
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|k| k.query.contains("coalesced single flight unique query")),
             "RAII guard must clean up INFLIGHT_SEARCHES map after completion"
         );
     }

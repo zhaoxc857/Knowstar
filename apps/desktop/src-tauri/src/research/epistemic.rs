@@ -476,13 +476,14 @@ pub fn extract_explicit_arxiv_ids(text: &str) -> Vec<(String, String)> {
                 "https://arxiv.org/pdf/",
                 "http://arxiv.org/pdf/",
             ] {
-                if i + prefix.len() < len && text[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+                if i + prefix.len() < len
+                    && bytes[i..i + prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
                 {
                     let id_start = i + prefix.len();
                     if let Some(body_len) = parse_arxiv_id_body(&text[id_start..]) {
                         let mut raw_end = id_start + body_len;
                         if raw_end + 4 <= len
-                            && text[raw_end..raw_end + 4].eq_ignore_ascii_case(".pdf")
+                            && bytes[raw_end..raw_end + 4].eq_ignore_ascii_case(b".pdf")
                             && (raw_end + 4 == len || !bytes[raw_end + 4].is_ascii_alphanumeric())
                         {
                             raw_end += 4;
@@ -503,7 +504,7 @@ pub fn extract_explicit_arxiv_ids(text: &str) -> Vec<(String, String)> {
             }
         }
 
-        if i + 6 < len && text[i..i + 6].eq_ignore_ascii_case("arxiv:") {
+        if i + 6 < len && bytes[i..i + 6].eq_ignore_ascii_case(b"arxiv:") {
             let left_ok = if i == 0 {
                 true
             } else {
@@ -985,7 +986,7 @@ fn collect_protected_spans(line: &str) -> Vec<(usize, usize)> {
     let mut i = 0usize;
     while i < len {
         if bytes[i] == b'\\' && i + 1 < len {
-            i += 2;
+            i += 1 + line[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         if bytes[i] == b'$' {
@@ -997,7 +998,7 @@ fn collect_protected_spans(line: &str) -> Vec<(usize, usize)> {
             let mut j = i + delim;
             while j < len {
                 if bytes[j] == b'\\' && j + 1 < len {
-                    j += 2;
+                    j += 1 + line[j + 1..].chars().next().map_or(0, char::len_utf8);
                     continue;
                 }
                 if delim == 2 && j + 1 < len && bytes[j] == b'$' && bytes[j + 1] == b'$' {
@@ -1016,19 +1017,23 @@ fn collect_protected_spans(line: &str) -> Vec<(usize, usize)> {
             }
             continue;
         }
-        if i + 1 < len && bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            if let Some(rel) = line[i + 2..].find("]]") {
-                spans.push((i, i + 2 + rel + 2));
-                i = i + 2 + rel + 2;
-                continue;
-            }
+        if i + 1 < len
+            && bytes[i] == b'['
+            && bytes[i + 1] == b'['
+            && let Some(rel) = line[i + 2..].find("]]")
+        {
+            spans.push((i, i + 2 + rel + 2));
+            i = i + 2 + rel + 2;
+            continue;
         }
-        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            if let Some(rel) = line[i + 2..].find("}}") {
-                spans.push((i, i + 2 + rel + 2));
-                i = i + 2 + rel + 2;
-                continue;
-            }
+        if i + 1 < len
+            && bytes[i] == b'{'
+            && bytes[i + 1] == b'{'
+            && let Some(rel) = line[i + 2..].find("}}")
+        {
+            spans.push((i, i + 2 + rel + 2));
+            i = i + 2 + rel + 2;
+            continue;
         }
         if bytes[i] == b'['
             && let Some(rel) = line[i + 1..].find(']')
