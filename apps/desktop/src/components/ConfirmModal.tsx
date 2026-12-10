@@ -49,7 +49,7 @@ export function ConfirmModal({
   return (
     <div
       data-testid="confirm-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isPending) {
           onCancel();
@@ -62,7 +62,7 @@ export function ConfirmModal({
         aria-labelledby={titleId}
         aria-describedby={descId}
         data-testid="confirm-modal"
-        className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-xl"
+        className="ks-glass-dense w-full max-w-md rounded-2xl border border-border p-5"
       >
         <h2 id={titleId} className="text-base font-semibold text-foreground">
           {title}

@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
-import { router } from "@/app/router";
+import { preloadRouteForPathname, router } from "@/app/router";
 import { initI18n } from "@/i18n";
 import {
   mockDialogOpen,
@@ -22,8 +22,10 @@ import {
 } from "./setup";
 
 async function renderApp(initialRoute = "/") {
+  cleanup();
   window.location.hash = `#${initialRoute}`;
   await act(async () => {
+    await preloadRouteForPathname(initialRoute);
     await router.navigate(initialRoute);
   });
   const qc = new QueryClient({

@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod appearance;
 pub mod commands;
 pub mod db;
 pub mod diagnostics;
@@ -113,10 +114,21 @@ pub fn run() {
             let state = ctx.app_handle().state::<Arc<AppState>>();
             interactive::handle_ks_sandbox_request(state.inner(), &req.uri().to_string())
         })
+        .register_uri_scheme_protocol("ks-media", |ctx, req| {
+            let state = ctx.app_handle().state::<Arc<AppState>>();
+            appearance::handle_ks_media_request(state.inner(), &req)
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
             commands::settings_set,
+            commands::appearance_get,
+            commands::appearance_set,
+            commands::wallpaper_list,
+            commands::wallpaper_import,
+            commands::wallpaper_delete,
+            commands::wallpaper_read_bytes,
+            commands::wallpaper_engine_scan,
             commands::providers_list,
             commands::provider_upsert,
             commands::provider_delete,
@@ -241,11 +253,15 @@ pub fn run() {
             commands::research_compare_matrix_export_csv,
             commands::research_s2_key_status,
             commands::research_s2_key_set,
-            // === P1 Learning Agents ===
+            // === P1 Learning Agents & Scoped Agent Memory ===
             tutor::agent_commands::agent_list_manifests,
             tutor::agent_commands::agent_session_start,
             tutor::agent_commands::agent_session_get,
             tutor::agent_commands::agent_session_send,
+            tutor::agent_commands::agent_memories_list,
+            tutor::agent_commands::agent_memory_upsert,
+            tutor::agent_commands::agent_memory_delete,
+            tutor::agent_commands::agent_memories_clear,
             // === P1 Research Workbench & Agents ===
             research::workbench_commands::research_charter_get,
             research::workbench_commands::research_charter_upsert,
@@ -270,6 +286,16 @@ pub fn run() {
             research::workbench_commands::research_run_manuscript_drafter,
             research::workbench_commands::research_polish_manuscript_section,
             research::workbench_commands::research_run_design_advisor,
+            // === Stage 3/4 Research Lifecycle & Dual-Track Epistemic Guard ===
+            research::workbench_commands::research_dataset_specs_list,
+            research::workbench_commands::research_dataset_spec_upsert,
+            research::workbench_commands::research_dataset_spec_delete,
+            research::workbench_commands::research_run_dataset_architect,
+            research::workbench_commands::research_experiment_plans_list,
+            research::workbench_commands::research_experiment_plan_upsert,
+            research::workbench_commands::research_experiment_plan_delete,
+            research::workbench_commands::research_run_experiment_analyst,
+            research::workbench_commands::research_validate_epistemic,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

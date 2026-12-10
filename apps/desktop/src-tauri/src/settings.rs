@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,29 @@ use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 
 const SETTINGS_KEY: &str = "settings";
+
+static SETTINGS_CACHE: OnceLock<Mutex<HashMap<String, AppSettings>>> = OnceLock::new();
+
+fn settings_cache() -> &'static Mutex<HashMap<String, AppSettings>> {
+    SETTINGS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn db_main_file_path(conn: &Connection) -> String {
+    let mut stmt = match conn.prepare("PRAGMA database_list") {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+    let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+        Ok(r) => r,
+        Err(_) => return String::new(),
+    };
+    for row in rows.flatten() {
+        if row.0 == "main" {
+            return row.1;
+        }
+    }
+    String::new()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,6 +115,14 @@ pub fn normalize_optional_path(raw: Option<&str>) -> Option<String> {
 }
 
 pub fn get_settings(conn: &Connection) -> AppResult<AppSettings> {
+    let db_path = db_main_file_path(conn);
+    if !db_path.is_empty()
+        && let Ok(cache) = settings_cache().lock()
+        && let Some(cached) = cache.get(&db_path)
+    {
+        return Ok(cached.clone());
+    }
+
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM kv WHERE key = ?1",
@@ -99,10 +131,18 @@ pub fn get_settings(conn: &Connection) -> AppResult<AppSettings> {
         )
         .optional()?;
 
-    match raw {
-        Some(json) => Ok(serde_json::from_str(&json)?),
-        None => Ok(AppSettings::default()),
+    let parsed = match raw {
+        Some(json) => serde_json::from_str(&json)?,
+        None => AppSettings::default(),
+    };
+
+    if !db_path.is_empty()
+        && let Ok(mut cache) = settings_cache().lock()
+    {
+        cache.insert(db_path, parsed.clone());
     }
+
+    Ok(parsed)
 }
 
 pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> {
@@ -137,6 +177,14 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         params![SETTINGS_KEY, json, now],
     )?;
+
+    let db_path = db_main_file_path(conn);
+    if !db_path.is_empty()
+        && let Ok(mut cache) = settings_cache().lock()
+    {
+        cache.insert(db_path, normalized);
+    }
+
     Ok(())
 }
 
@@ -154,8 +202,10 @@ pub fn clear_provider_roles(conn: &Connection, provider_id: &str) -> AppResult<(
 
 #[cfg(test)]
 mod tests {
+    use tempfile::tempdir;
+
     use super::*;
-    use crate::db::open_memory;
+    use crate::db::{open_db, open_memory};
 
     #[test]
     fn settings_defaults_and_roundtrip() {
@@ -248,5 +298,54 @@ mod tests {
             reloaded.roles.get(&ModelRole::Fast).map(|r| r.model.as_str()),
             Some("gpt-4o-mini")
         );
+    }
+
+    #[test]
+    fn settings_cache_hits_file_db_invalidates_on_write_and_skips_memory_db() {
+        // :memory: DBs must return empty path and bypass the global cache
+        let mem1 = open_memory().unwrap();
+        let mem2 = open_memory().unwrap();
+        assert_eq!(db_main_file_path(&mem1), "");
+        set_settings(
+            &mem1,
+            &AppSettings {
+                ui_lang: "en-US".to_string(),
+                theme: Theme::Dark,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(get_settings(&mem2).unwrap().theme, Theme::System);
+
+        // File-backed DB populates cache and updates atomically on set_settings
+        let dir = tempdir().unwrap();
+        let db_file = dir.path().join("settings-cache.db");
+        let conn = open_db(&db_file).unwrap();
+        assert!(!db_main_file_path(&conn).is_empty());
+
+        let initial = get_settings(&conn).unwrap();
+        assert_eq!(initial.theme, Theme::System);
+
+        // Mutate DB row directly behind the cache to verify cache hit serves cached value
+        conn.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, 1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![
+                SETTINGS_KEY,
+                r#"{"uiLang":"en-US","outputLang":null,"theme":"light","roles":{}}"#,
+            ],
+        )
+        .unwrap();
+        let still_cached = get_settings(&conn).unwrap();
+        assert_eq!(still_cached.theme, Theme::System);
+
+        // Writing via set_settings updates the cache immediately
+        let next = AppSettings {
+            ui_lang: "en-US".to_string(),
+            theme: Theme::Dark,
+            ..AppSettings::default()
+        };
+        set_settings(&conn, &next).unwrap();
+        assert_eq!(get_settings(&conn).unwrap().theme, Theme::Dark);
     }
 }

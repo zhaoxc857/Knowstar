@@ -18,6 +18,8 @@ allowed_tools:
   - search_academic_providers
   - read_paper_summary
   - propose_charter_patch
+  - recall_agent_memories
+  - save_agent_memory
 state_machine:
   - id: charter_diagnosis
     title:

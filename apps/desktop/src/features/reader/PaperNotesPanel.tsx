@@ -218,7 +218,7 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto pr-0.5" data-testid="paper-notes-panel">
       {/* TL;DR Quick Card Section */}
-      <div className="rounded-lg border border-border bg-background/70 p-2.5 text-xs">
+      <div className="ks-glass-surface rounded-xl border p-2.5 text-xs">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -368,7 +368,7 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
       {(creatingNote || editingNote) && (
         <div
           data-testid="paper-note-form"
-          className="space-y-2 rounded-lg border border-primary/40 bg-card p-2.5 text-xs"
+          className="ks-glass-surface space-y-2 rounded-xl border border-primary/40 p-2.5 text-xs"
         >
           <div className="grid grid-cols-2 gap-2">
             <div className="space-y-1">
@@ -465,7 +465,7 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
             <div
               key={note.id}
               data-testid={`paper-note-card-${note.id}`}
-              className="space-y-1.5 rounded-lg border border-border bg-card p-2.5 text-xs"
+              className="ks-glass-surface space-y-1.5 rounded-xl border p-2.5 text-xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">

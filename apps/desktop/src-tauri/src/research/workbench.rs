@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::research::epistemic::EpistemicMode;
 
 // ============================================================================
 // Enums
@@ -181,6 +182,8 @@ pub struct ResearchCharter {
     pub protocol: serde_json::Value,
     pub target_venue: String,
     pub status: CharterStatus,
+    #[serde(default)]
+    pub epistemic_mode: EpistemicMode,
     pub updated_at: i64,
 }
 
@@ -206,6 +209,8 @@ pub struct ResearchCharterUpsertInput {
     pub target_venue: Option<String>,
     #[serde(default)]
     pub status: Option<CharterStatus>,
+    #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -443,6 +448,225 @@ pub struct ClaimAuditUpsertInput {
 }
 
 // ============================================================================
+// Stage 3 & Stage 4 Blackboard Enums & Structs (Dataset Spec & Experiment Plan)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetRole {
+    #[default]
+    Primary,
+    Benchmark,
+    Synthetic,
+    Evaluation,
+}
+
+impl DatasetRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Benchmark => "benchmark",
+            Self::Synthetic => "synthetic",
+            Self::Evaluation => "evaluation",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> AppResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "primary" => Ok(Self::Primary),
+            "benchmark" => Ok(Self::Benchmark),
+            "synthetic" => Ok(Self::Synthetic),
+            "evaluation" => Ok(Self::Evaluation),
+            other => Err(AppError::invalid_input(format!(
+                "Invalid dataset role '{other}': expected primary, benchmark, synthetic, or evaluation"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetSpecStatus {
+    #[default]
+    Draft,
+    Validated,
+    Frozen,
+}
+
+impl DatasetSpecStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Validated => "validated",
+            Self::Frozen => "frozen",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> AppResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "draft" => Ok(Self::Draft),
+            "validated" => Ok(Self::Validated),
+            "frozen" => Ok(Self::Frozen),
+            other => Err(AppError::invalid_input(format!(
+                "Invalid dataset spec status '{other}': expected draft, validated, or frozen"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchDatasetSpec {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub role: DatasetRole,
+    pub source_provenance: Option<String>,
+    pub schema: serde_json::Value,
+    pub schema_json: String,
+    pub split_strategy: serde_json::Value,
+    pub split_strategy_json: String,
+    pub leakage_checks: serde_json::Value,
+    pub leakage_checks_json: String,
+    pub bias_notes: Option<String>,
+    pub quality_rubric: Option<String>,
+    pub sample_size_target: Option<String>,
+    pub license: Option<String>,
+    pub status: DatasetSpecStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchDatasetSpecUpsertInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub project_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<DatasetRole>,
+    #[serde(default)]
+    pub source_provenance: Option<String>,
+    #[serde(default)]
+    pub schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub schema_json: Option<String>,
+    #[serde(default)]
+    pub split_strategy: Option<serde_json::Value>,
+    #[serde(default)]
+    pub split_strategy_json: Option<String>,
+    #[serde(default)]
+    pub leakage_checks: Option<serde_json::Value>,
+    #[serde(default)]
+    pub leakage_checks_json: Option<String>,
+    #[serde(default)]
+    pub bias_notes: Option<String>,
+    #[serde(default)]
+    pub quality_rubric: Option<String>,
+    #[serde(default)]
+    pub sample_size_target: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub status: Option<DatasetSpecStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperimentPlanStatus {
+    #[default]
+    Planned,
+    Running,
+    Analyzed,
+    Verified,
+}
+
+impl ExperimentPlanStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Running => "running",
+            Self::Analyzed => "analyzed",
+            Self::Verified => "verified",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> AppResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "planned" => Ok(Self::Planned),
+            "running" => Ok(Self::Running),
+            "analyzed" => Ok(Self::Analyzed),
+            "verified" => Ok(Self::Verified),
+            other => Err(AppError::invalid_input(format!(
+                "Invalid experiment plan status '{other}': expected planned, running, analyzed, or verified"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchExperimentPlan {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub hypothesis_ref: Option<String>,
+    pub baselines: serde_json::Value,
+    pub baselines_json: String,
+    pub ablations: serde_json::Value,
+    pub ablations_json: String,
+    pub metrics: serde_json::Value,
+    pub metrics_json: String,
+    pub statistical_tests: serde_json::Value,
+    pub statistical_tests_json: String,
+    pub bound_fact_codes: Vec<String>,
+    pub bound_fact_codes_json: String,
+    pub interpretation_md: String,
+    pub anomaly_notes: Option<String>,
+    pub status: ExperimentPlanStatus,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchExperimentPlanUpsertInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub hypothesis_ref: Option<String>,
+    #[serde(default)]
+    pub baselines: Option<serde_json::Value>,
+    #[serde(default)]
+    pub baselines_json: Option<String>,
+    #[serde(default)]
+    pub ablations: Option<serde_json::Value>,
+    #[serde(default)]
+    pub ablations_json: Option<String>,
+    #[serde(default)]
+    pub metrics: Option<serde_json::Value>,
+    #[serde(default)]
+    pub metrics_json: Option<String>,
+    #[serde(default)]
+    pub statistical_tests: Option<serde_json::Value>,
+    #[serde(default)]
+    pub statistical_tests_json: Option<String>,
+    #[serde(default)]
+    pub bound_fact_codes: Option<Vec<String>>,
+    #[serde(default)]
+    pub bound_fact_codes_json: Option<String>,
+    #[serde(default)]
+    pub interpretation_md: Option<String>,
+    #[serde(default)]
+    pub anomaly_notes: Option<String>,
+    #[serde(default)]
+    pub status: Option<ExperimentPlanStatus>,
+}
+
+// ============================================================================
 // Internal Helpers
 // ============================================================================
 
@@ -520,7 +744,7 @@ pub fn get_charter(conn: &Connection, project_id: &str) -> AppResult<Option<Rese
         .query_row(
             "SELECT project_id, rq, sub_questions_json, scope_in, scope_out,
                     screening_criteria_json, hypotheses_json, protocol_json,
-                    target_venue, status, updated_at
+                    target_venue, status, epistemic_mode, updated_at
              FROM research_charter
              WHERE project_id = ?1",
             [trimmed],
@@ -530,6 +754,7 @@ pub fn get_charter(conn: &Connection, project_id: &str) -> AppResult<Option<Rese
                 let hyp_raw: String = r.get(6)?;
                 let proto_raw: String = r.get(7)?;
                 let status_raw: String = r.get(9)?;
+                let ep_raw: String = r.get(10)?;
                 let status = CharterStatus::from_db(&status_raw).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
                         9,
@@ -540,6 +765,8 @@ pub fn get_charter(conn: &Connection, project_id: &str) -> AppResult<Option<Rese
                         )),
                     )
                 })?;
+                let epistemic_mode =
+                    EpistemicMode::from_db(&ep_raw).unwrap_or(EpistemicMode::Exploration);
                 Ok(ResearchCharter {
                     project_id: r.get(0)?,
                     rq: r.get(1)?,
@@ -554,7 +781,8 @@ pub fn get_charter(conn: &Connection, project_id: &str) -> AppResult<Option<Rese
                         .unwrap_or_else(|_| serde_json::json!({})),
                     target_venue: r.get(8)?,
                     status,
-                    updated_at: r.get(10)?,
+                    epistemic_mode,
+                    updated_at: r.get(11)?,
                 })
             },
         )
@@ -603,6 +831,10 @@ pub fn upsert_charter(
         .status
         .or_else(|| existing.as_ref().map(|c| c.status))
         .unwrap_or(CharterStatus::Draft);
+    let epistemic_mode = input
+        .epistemic_mode
+        .or_else(|| existing.as_ref().map(|c| c.epistemic_mode))
+        .unwrap_or(EpistemicMode::Exploration);
 
     let sub_q_json = serde_json::to_string(&sub_questions)?;
     let criteria_json = serde_json::to_string(&screening_criteria)?;
@@ -613,8 +845,8 @@ pub fn upsert_charter(
         "INSERT INTO research_charter (
             project_id, rq, sub_questions_json, scope_in, scope_out,
             screening_criteria_json, hypotheses_json, protocol_json,
-            target_venue, status, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            target_venue, status, epistemic_mode, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(project_id) DO UPDATE SET
             rq = excluded.rq,
             sub_questions_json = excluded.sub_questions_json,
@@ -625,6 +857,7 @@ pub fn upsert_charter(
             protocol_json = excluded.protocol_json,
             target_venue = excluded.target_venue,
             status = excluded.status,
+            epistemic_mode = excluded.epistemic_mode,
             updated_at = excluded.updated_at",
         params![
             &project_id,
@@ -637,6 +870,7 @@ pub fn upsert_charter(
             &proto_json,
             &target_venue,
             status.as_str(),
+            epistemic_mode.as_str(),
             now
         ],
     )?;
@@ -652,6 +886,7 @@ pub fn upsert_charter(
         protocol,
         target_venue,
         status,
+        epistemic_mode,
         updated_at: now,
     })
 }
@@ -1389,6 +1624,602 @@ pub fn list_claim_audits(
         }
     }
     Ok(out)
+}
+
+// ============================================================================
+// 7. Dataset Specs Blackboard CRUD (`research_dataset_spec`)
+// ============================================================================
+
+fn resolve_json_input_field(
+    val_opt: Option<serde_json::Value>,
+    raw_json_opt: Option<String>,
+    existing_opt: Option<&serde_json::Value>,
+    default_val: serde_json::Value,
+) -> AppResult<(serde_json::Value, String)> {
+    let resolved = if let Some(v) = val_opt {
+        if let Some(s) = v.as_str() {
+            serde_json::from_str(s).unwrap_or(v)
+        } else {
+            v
+        }
+    } else if let Some(raw) = raw_json_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        serde_json::from_str(raw)
+            .map_err(|e| AppError::json_invalid(format!("Invalid JSON payload: {e}")))?
+    } else if let Some(ex) = existing_opt {
+        ex.clone()
+    } else {
+        default_val
+    };
+    let serialized = serde_json::to_string(&resolved)?;
+    Ok((resolved, serialized))
+}
+
+fn map_dataset_spec_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchDatasetSpec> {
+    let role_raw: String = r.get(3)?;
+    let schema_json: String = r.get(5)?;
+    let split_json: String = r.get(6)?;
+    let leakage_json: String = r.get(7)?;
+    let status_raw: String = r.get(12)?;
+
+    let role = DatasetRole::from_db(&role_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.message)),
+        )
+    })?;
+    let status = DatasetSpecStatus::from_db(&status_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            12,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.message)),
+        )
+    })?;
+
+    let schema = serde_json::from_str(&schema_json).unwrap_or_else(|_| serde_json::json!({}));
+    let split_strategy =
+        serde_json::from_str(&split_json).unwrap_or_else(|_| serde_json::json!({}));
+    let leakage_checks =
+        serde_json::from_str(&leakage_json).unwrap_or_else(|_| serde_json::json!([]));
+
+    Ok(ResearchDatasetSpec {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        name: r.get(2)?,
+        role,
+        source_provenance: r.get(4)?,
+        schema,
+        schema_json,
+        split_strategy,
+        split_strategy_json: split_json,
+        leakage_checks,
+        leakage_checks_json: leakage_json,
+        bias_notes: r.get(8)?,
+        quality_rubric: r.get(9)?,
+        sample_size_target: r.get(10)?,
+        license: r.get(11)?,
+        status,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+pub fn find_existing_dataset_spec(
+    conn: &Connection,
+    project_id: &str,
+    id_opt: Option<&str>,
+    name: &str,
+) -> AppResult<Option<ResearchDatasetSpec>> {
+    if let Some(id) = opt_trimmed(id_opt)
+        && let Some(found) = conn
+            .query_row(
+                "SELECT id, project_id, name, role, source_provenance, schema_json,
+                        split_strategy_json, leakage_checks_json, bias_notes, quality_rubric,
+                        sample_size_target, license, status, created_at, updated_at
+                 FROM research_dataset_spec
+                 WHERE id = ?1 AND project_id = ?2",
+                params![&id, project_id],
+                map_dataset_spec_row,
+            )
+            .optional()?
+    {
+        return Ok(Some(found));
+    }
+
+    conn.query_row(
+        "SELECT id, project_id, name, role, source_provenance, schema_json,
+                split_strategy_json, leakage_checks_json, bias_notes, quality_rubric,
+                sample_size_target, license, status, created_at, updated_at
+         FROM research_dataset_spec
+         WHERE project_id = ?1 AND name = ?2",
+        params![project_id, name],
+        map_dataset_spec_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn list_dataset_specs(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<Vec<ResearchDatasetSpec>> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Err(AppError::invalid_input("projectId cannot be empty"));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, name, role, source_provenance, schema_json,
+                split_strategy_json, leakage_checks_json, bias_notes, quality_rubric,
+                sample_size_target, license, status, created_at, updated_at
+         FROM research_dataset_spec
+         WHERE project_id = ?1
+         ORDER BY updated_at DESC, name ASC",
+    )?;
+    let rows = stmt.query_map([pid], map_dataset_spec_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_dataset_spec(
+    conn: &Connection,
+    input: ResearchDatasetSpecUpsertInput,
+) -> AppResult<ResearchDatasetSpec> {
+    let project_id = input.project_id.trim().to_string();
+    ensure_project_exists(conn, &project_id)?;
+
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::invalid_input(
+            "Dataset spec name cannot be empty",
+        ));
+    }
+
+    let existing = find_existing_dataset_spec(conn, &project_id, input.id.as_deref(), &name)?;
+
+    if let Some(ref ex) = existing
+        && ex.status == DatasetSpecStatus::Frozen
+    {
+        let explicitly_unfreezing = matches!(
+            input.status,
+            Some(DatasetSpecStatus::Draft | DatasetSpecStatus::Validated)
+        );
+        if !explicitly_unfreezing {
+            return Err(AppError::invalid_input(format!(
+                "dataset_spec_frozen: Dataset spec '{}' is frozen and cannot be overwritten until unfrozen",
+                ex.name
+            )));
+        }
+    }
+
+    let now = now_millis();
+    let role = input
+        .role
+        .or_else(|| existing.as_ref().map(|e| e.role))
+        .unwrap_or(DatasetRole::Primary);
+    let status = input
+        .status
+        .or_else(|| existing.as_ref().map(|e| e.status))
+        .unwrap_or(DatasetSpecStatus::Draft);
+
+    let source_provenance = opt_trimmed(input.source_provenance.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.source_provenance.clone()));
+    let bias_notes = opt_trimmed(input.bias_notes.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.bias_notes.clone()));
+    let quality_rubric = opt_trimmed(input.quality_rubric.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.quality_rubric.clone()));
+    let sample_size_target = opt_trimmed(input.sample_size_target.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.sample_size_target.clone()));
+    let license = opt_trimmed(input.license.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.license.clone()));
+
+    let (_, schema_json) = resolve_json_input_field(
+        input.schema,
+        input.schema_json,
+        existing.as_ref().map(|e| &e.schema),
+        serde_json::json!({}),
+    )?;
+    let (_, split_strategy_json) = resolve_json_input_field(
+        input.split_strategy,
+        input.split_strategy_json,
+        existing.as_ref().map(|e| &e.split_strategy),
+        serde_json::json!({}),
+    )?;
+    let (_, leakage_checks_json) = resolve_json_input_field(
+        input.leakage_checks,
+        input.leakage_checks_json,
+        existing.as_ref().map(|e| &e.leakage_checks),
+        serde_json::json!([]),
+    )?;
+
+    let target_id = existing
+        .as_ref()
+        .map(|e| e.id.clone())
+        .or_else(|| opt_trimmed(input.id.as_deref()))
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+
+    if existing.is_some() {
+        conn.execute(
+            "DELETE FROM research_dataset_spec WHERE project_id = ?1 AND name = ?2 AND id != ?3",
+            params![&project_id, &name, &target_id],
+        )?;
+        conn.execute(
+            "UPDATE research_dataset_spec
+             SET name = ?1,
+                 role = ?2,
+                 source_provenance = ?3,
+                 schema_json = ?4,
+                 split_strategy_json = ?5,
+                 leakage_checks_json = ?6,
+                 bias_notes = ?7,
+                 quality_rubric = ?8,
+                 sample_size_target = ?9,
+                 license = ?10,
+                 status = ?11,
+                 updated_at = ?12
+             WHERE id = ?13 AND project_id = ?14",
+            params![
+                &name,
+                role.as_str(),
+                &source_provenance,
+                &schema_json,
+                &split_strategy_json,
+                &leakage_checks_json,
+                &bias_notes,
+                &quality_rubric,
+                &sample_size_target,
+                &license,
+                status.as_str(),
+                now,
+                &target_id,
+                &project_id,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO research_dataset_spec (
+                id, project_id, name, role, source_provenance,
+                schema_json, split_strategy_json, leakage_checks_json,
+                bias_notes, quality_rubric, sample_size_target, license,
+                status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+            params![
+                &target_id,
+                &project_id,
+                &name,
+                role.as_str(),
+                &source_provenance,
+                &schema_json,
+                &split_strategy_json,
+                &leakage_checks_json,
+                &bias_notes,
+                &quality_rubric,
+                &sample_size_target,
+                &license,
+                status.as_str(),
+                now,
+            ],
+        )?;
+    }
+
+    conn.query_row(
+        "SELECT id, project_id, name, role, source_provenance, schema_json,
+                split_strategy_json, leakage_checks_json, bias_notes, quality_rubric,
+                sample_size_target, license, status, created_at, updated_at
+         FROM research_dataset_spec
+         WHERE id = ?1 AND project_id = ?2",
+        params![&target_id, &project_id],
+        map_dataset_spec_row,
+    )
+    .map_err(Into::into)
+}
+
+pub fn delete_dataset_spec(conn: &Connection, project_id: &str, id: &str) -> AppResult<bool> {
+    let pid = project_id.trim();
+    let sid = id.trim();
+    if pid.is_empty() || sid.is_empty() {
+        return Err(AppError::invalid_input(
+            "projectId and dataset spec id cannot be empty",
+        ));
+    }
+    let deleted = conn.execute(
+        "DELETE FROM research_dataset_spec WHERE id = ?1 AND project_id = ?2",
+        params![sid, pid],
+    )?;
+    Ok(deleted > 0)
+}
+
+// ============================================================================
+// 8. Experiment Plans Blackboard CRUD (`research_experiment_plan`)
+// ============================================================================
+
+fn map_experiment_plan_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchExperimentPlan> {
+    let baselines_json: String = r.get(4)?;
+    let ablations_json: String = r.get(5)?;
+    let metrics_json: String = r.get(6)?;
+    let stats_json: String = r.get(7)?;
+    let bound_codes_json: String = r.get(8)?;
+    let status_raw: String = r.get(11)?;
+
+    let status = ExperimentPlanStatus::from_db(&status_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            11,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.message)),
+        )
+    })?;
+
+    let baselines =
+        serde_json::from_str(&baselines_json).unwrap_or_else(|_| serde_json::json!([]));
+    let ablations =
+        serde_json::from_str(&ablations_json).unwrap_or_else(|_| serde_json::json!([]));
+    let metrics = serde_json::from_str(&metrics_json).unwrap_or_else(|_| serde_json::json!([]));
+    let statistical_tests =
+        serde_json::from_str(&stats_json).unwrap_or_else(|_| serde_json::json!({}));
+    let bound_fact_codes: Vec<String> =
+        serde_json::from_str(&bound_codes_json).unwrap_or_default();
+
+    Ok(ResearchExperimentPlan {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        title: r.get(2)?,
+        hypothesis_ref: r.get(3)?,
+        baselines,
+        baselines_json,
+        ablations,
+        ablations_json,
+        metrics,
+        metrics_json,
+        statistical_tests,
+        statistical_tests_json: stats_json,
+        bound_fact_codes,
+        bound_fact_codes_json: bound_codes_json,
+        interpretation_md: r.get(9)?,
+        anomaly_notes: r.get(10)?,
+        status,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
+pub fn list_experiment_plans(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<Vec<ResearchExperimentPlan>> {
+    let pid = project_id.trim();
+    if pid.is_empty() {
+        return Err(AppError::invalid_input("projectId cannot be empty"));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, title, hypothesis_ref, baselines_json, ablations_json,
+                metrics_json, statistical_tests_json, bound_fact_codes_json,
+                interpretation_md, anomaly_notes, status, created_at, updated_at
+         FROM research_experiment_plan
+         WHERE project_id = ?1
+         ORDER BY updated_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map([pid], map_experiment_plan_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_experiment_plan(
+    conn: &Connection,
+    input: ResearchExperimentPlanUpsertInput,
+) -> AppResult<ResearchExperimentPlan> {
+    let project_id = input.project_id.trim().to_string();
+    ensure_project_exists(conn, &project_id)?;
+
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err(AppError::invalid_input(
+            "Experiment plan title cannot be empty",
+        ));
+    }
+
+    let existing: Option<ResearchExperimentPlan> =
+        if let Some(id) = opt_trimmed(input.id.as_deref()) {
+            conn.query_row(
+                "SELECT id, project_id, title, hypothesis_ref, baselines_json, ablations_json,
+                        metrics_json, statistical_tests_json, bound_fact_codes_json,
+                        interpretation_md, anomaly_notes, status, created_at, updated_at
+                 FROM research_experiment_plan
+                 WHERE id = ?1 AND project_id = ?2",
+                params![&id, &project_id],
+                map_experiment_plan_row,
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT id, project_id, title, hypothesis_ref, baselines_json, ablations_json,
+                        metrics_json, statistical_tests_json, bound_fact_codes_json,
+                        interpretation_md, anomaly_notes, status, created_at, updated_at
+                 FROM research_experiment_plan
+                 WHERE project_id = ?1 AND title = ?2",
+                params![&project_id, &title],
+                map_experiment_plan_row,
+            )
+            .optional()?
+        };
+
+    let raw_bound_codes: Vec<String> = if let Some(codes) = input.bound_fact_codes {
+        codes
+    } else if let Some(raw_json) = input
+        .bound_fact_codes_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        serde_json::from_str(raw_json).map_err(|e| {
+            AppError::json_invalid(format!("Invalid boundFactCodesJson array: {e}"))
+        })?
+    } else if let Some(ref ex) = existing {
+        ex.bound_fact_codes.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut normalized_codes: Vec<String> = Vec::new();
+    for code in raw_bound_codes {
+        let clean = code
+            .trim()
+            .trim_start_matches("{{fact:")
+            .trim_end_matches("}}")
+            .trim()
+            .to_ascii_uppercase();
+        if !clean.is_empty() && !normalized_codes.contains(&clean) {
+            normalized_codes.push(clean);
+        }
+    }
+
+    if !normalized_codes.is_empty() {
+        let mut stmt =
+            conn.prepare("SELECT UPPER(fact_code) FROM result_fact WHERE project_id = ?1")?;
+        let valid_codes: std::collections::HashSet<String> = stmt
+            .query_map([&project_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        for code in &normalized_codes {
+            if !valid_codes.contains(code) {
+                return Err(AppError::invalid_input(format!(
+                    "Experiment plan references unknown result_fact code '{code}' in boundFactCodes"
+                )));
+            }
+        }
+    }
+
+    let (_, baselines_json) = resolve_json_input_field(
+        input.baselines,
+        input.baselines_json,
+        existing.as_ref().map(|e| &e.baselines),
+        serde_json::json!([]),
+    )?;
+    let (_, ablations_json) = resolve_json_input_field(
+        input.ablations,
+        input.ablations_json,
+        existing.as_ref().map(|e| &e.ablations),
+        serde_json::json!([]),
+    )?;
+    let (_, metrics_json) = resolve_json_input_field(
+        input.metrics,
+        input.metrics_json,
+        existing.as_ref().map(|e| &e.metrics),
+        serde_json::json!([]),
+    )?;
+    let (_, statistical_tests_json) = resolve_json_input_field(
+        input.statistical_tests,
+        input.statistical_tests_json,
+        existing.as_ref().map(|e| &e.statistical_tests),
+        serde_json::json!({}),
+    )?;
+    let bound_fact_codes_json = serde_json::to_string(&normalized_codes)?;
+
+    let hypothesis_ref = opt_trimmed(input.hypothesis_ref.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.hypothesis_ref.clone()));
+    let interpretation_md = input
+        .interpretation_md
+        .or_else(|| existing.as_ref().map(|e| e.interpretation_md.clone()))
+        .unwrap_or_default();
+    let anomaly_notes = opt_trimmed(input.anomaly_notes.as_deref())
+        .or_else(|| existing.as_ref().and_then(|e| e.anomaly_notes.clone()));
+    let status = input
+        .status
+        .or_else(|| existing.as_ref().map(|e| e.status))
+        .unwrap_or(ExperimentPlanStatus::Planned);
+
+    let now = now_millis();
+    let target_id = existing
+        .as_ref()
+        .map(|e| e.id.clone())
+        .or_else(|| opt_trimmed(input.id.as_deref()))
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+
+    if existing.is_some() {
+        conn.execute(
+            "UPDATE research_experiment_plan
+             SET title = ?1,
+                 hypothesis_ref = ?2,
+                 baselines_json = ?3,
+                 ablations_json = ?4,
+                 metrics_json = ?5,
+                 statistical_tests_json = ?6,
+                 bound_fact_codes_json = ?7,
+                 interpretation_md = ?8,
+                 anomaly_notes = ?9,
+                 status = ?10,
+                 updated_at = ?11
+             WHERE id = ?12 AND project_id = ?13",
+            params![
+                &title,
+                &hypothesis_ref,
+                &baselines_json,
+                &ablations_json,
+                &metrics_json,
+                &statistical_tests_json,
+                &bound_fact_codes_json,
+                &interpretation_md,
+                &anomaly_notes,
+                status.as_str(),
+                now,
+                &target_id,
+                &project_id,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO research_experiment_plan (
+                id, project_id, title, hypothesis_ref,
+                baselines_json, ablations_json, metrics_json, statistical_tests_json,
+                bound_fact_codes_json, interpretation_md, anomaly_notes,
+                status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+            params![
+                &target_id,
+                &project_id,
+                &title,
+                &hypothesis_ref,
+                &baselines_json,
+                &ablations_json,
+                &metrics_json,
+                &statistical_tests_json,
+                &bound_fact_codes_json,
+                &interpretation_md,
+                &anomaly_notes,
+                status.as_str(),
+                now,
+            ],
+        )?;
+    }
+
+    conn.query_row(
+        "SELECT id, project_id, title, hypothesis_ref, baselines_json, ablations_json,
+                metrics_json, statistical_tests_json, bound_fact_codes_json,
+                interpretation_md, anomaly_notes, status, created_at, updated_at
+         FROM research_experiment_plan
+         WHERE id = ?1 AND project_id = ?2",
+        params![&target_id, &project_id],
+        map_experiment_plan_row,
+    )
+    .map_err(Into::into)
+}
+
+pub fn delete_experiment_plan(conn: &Connection, project_id: &str, id: &str) -> AppResult<bool> {
+    let pid = project_id.trim();
+    let eid = id.trim();
+    if pid.is_empty() || eid.is_empty() {
+        return Err(AppError::invalid_input(
+            "projectId and experiment plan id cannot be empty",
+        ));
+    }
+    let deleted = conn.execute(
+        "DELETE FROM research_experiment_plan WHERE id = ?1 AND project_id = ?2",
+        params![eid, pid],
+    )?;
+    Ok(deleted > 0)
 }
 
 // ============================================================================
@@ -2528,5 +3359,108 @@ latency_ms,null,,,Baseline,\n";
             r3.facts[0].condition.as_deref(),
             Some("model=Ours; dataset=GSM8K")
         );
+    }
+
+    #[test]
+    fn dataset_spec_frozen_guard_and_experiment_plan_fact_code_validation() {
+        let conn = open_memory().unwrap();
+        let (project_id, _) = seed_project_and_paper(&conn);
+
+        // 1. Create draft dataset spec, promote to frozen, then verify overwrite is refused
+        let ds = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                project_id: project_id.clone(),
+                name: "LongBench-Clean-v1".to_string(),
+                role: Some(DatasetRole::Primary),
+                schema: Some(serde_json::json!({"id": "string", "prompt": "string"})),
+                split_strategy: Some(serde_json::json!({"train": 0.8, "val": 0.1, "test": 0.1})),
+                leakage_checks: Some(serde_json::json!(["13-gram decontamination"])),
+                status: Some(DatasetSpecStatus::Frozen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ds.status, DatasetSpecStatus::Frozen);
+
+        let frozen_err = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: Some(ds.id.clone()),
+                project_id: project_id.clone(),
+                name: "LongBench-Clean-v1".to_string(),
+                bias_notes: Some("Attempted silent mutation while frozen".to_string()),
+                status: Some(DatasetSpecStatus::Frozen),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(frozen_err.message.contains("dataset_spec_frozen"));
+
+        // Explicit human unfreeze to Validated succeeds cleanly
+        let unfrozen = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: Some(ds.id.clone()),
+                project_id: project_id.clone(),
+                name: "LongBench-Clean-v1".to_string(),
+                status: Some(DatasetSpecStatus::Validated),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unfrozen.status, DatasetSpecStatus::Validated);
+        assert_eq!(list_dataset_specs(&conn, &project_id).unwrap().len(), 1);
+
+        // 2. Experiment plan rejects nonexistent boundFactCodes and accepts real result_fact codes
+        let fact = upsert_result_fact(
+            &conn,
+            ResultFactUpsertInput {
+                project_id: project_id.clone(),
+                fact_code: Some("N001".to_string()),
+                metric: "ExactMatch".to_string(),
+                value: "87.5".to_string(),
+                status: Some(ResultFactStatus::Observed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fact.fact_code, "N001");
+
+        let bad_plan_err = upsert_experiment_plan(
+            &conn,
+            ResearchExperimentPlanUpsertInput {
+                project_id: project_id.clone(),
+                title: "Main Baseline Matrix".to_string(),
+                bound_fact_codes: Some(vec!["N001".to_string(), "N999_FAKE".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_plan_err.code, "invalid_input");
+        assert!(bad_plan_err.message.contains("N999_FAKE"));
+
+        let ok_plan = upsert_experiment_plan(
+            &conn,
+            ResearchExperimentPlanUpsertInput {
+                project_id: project_id.clone(),
+                title: "Main Baseline Matrix".to_string(),
+                hypothesis_ref: Some("H1".to_string()),
+                baselines: Some(serde_json::json!(["FlashAttention-2", "MInference"])),
+                ablations: Some(serde_json::json!(["w/o Dynamic Eviction"])),
+                metrics: Some(serde_json::json!(["ExactMatch", "Latency (ms)"])),
+                statistical_tests: Some(serde_json::json!({"seeds": 5, "test": "paired_bootstrap"})),
+                bound_fact_codes: Some(vec!["{{fact:n001}}".to_string()]),
+                interpretation_md: Some("Achieves {{fact:N001}} EM.".to_string()),
+                status: Some(ExperimentPlanStatus::Analyzed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_plan.bound_fact_codes, vec!["N001".to_string()]);
+        assert_eq!(list_experiment_plans(&conn, &project_id).unwrap().len(), 1);
+
+        assert!(delete_experiment_plan(&conn, &project_id, &ok_plan.id).unwrap());
+        assert!(delete_dataset_spec(&conn, &project_id, &ds.id).unwrap());
     }
 }

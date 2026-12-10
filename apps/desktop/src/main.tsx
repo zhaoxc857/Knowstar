@@ -8,7 +8,14 @@ import { detectLang, initI18n } from "@/i18n";
 import { router } from "@/app/router";
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  defaultOptions: {
+    queries: {
+      retry: false,
+      refetchOnWindowFocus: false,
+      staleTime: 15_000,
+      gcTime: 300_000,
+    },
+  },
 });
 
 initI18n(detectLang()).then(() => {

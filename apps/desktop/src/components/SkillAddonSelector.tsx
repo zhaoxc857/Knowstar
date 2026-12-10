@@ -205,9 +205,9 @@ export function SkillAddonSelector({
             className={cn(
               "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors",
               isSelected
-                ? "border-primary bg-primary/10 text-primary ring-1 ring-primary/30"
-                : "border-border bg-background text-foreground hover:border-primary/40 hover:bg-accent/50",
-              disabled && "cursor-not-allowed opacity-45 hover:border-border hover:bg-background",
+                ? "ks-glass-pill border-primary bg-primary/12 text-primary ring-1 ring-primary/30"
+                : "ks-glass-surface text-foreground hover:border-primary/40 hover:bg-accent/50",
+              disabled && "cursor-not-allowed opacity-45 hover:border-border hover:bg-transparent",
             )}
           >
             {isSelected && <Check className="size-3 shrink-0" />}
@@ -258,7 +258,7 @@ export function SkillAddonSelector({
               aria-label={t("skills.addons.popoverTitle")}
               data-testid="skill-addon-popover"
               className={cn(
-                "absolute left-0 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-card p-3 text-card-foreground shadow-lg",
+                "ks-glass-dense absolute left-0 z-50 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border p-3 text-card-foreground",
                 openUpward ? "bottom-full mb-1.5" : "top-full mt-1.5",
               )}
             >
@@ -409,7 +409,7 @@ export function SkillAddonSelector({
                             disabled={atMax || enablingId !== null}
                             data-testid={`skill-addon-enable-${skill.id}`}
                             onClick={() => void handleEnableAndSelect(skill)}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
+                            className="ks-glass-surface inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-primary/10 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45"
                           >
                             {isEnabling && <Loader2 className="size-3 animate-spin" />}
                             {isEnabling
@@ -495,7 +495,7 @@ export function SkillAddonSelector({
     <div
       data-testid="skill-addon-selector"
       data-stage={stage}
-      className={cn("space-y-2 rounded-lg border border-border bg-card/50 p-3", className)}
+      className={cn("ks-glass-surface space-y-2 rounded-xl border p-3", className)}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">

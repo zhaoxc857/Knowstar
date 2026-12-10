@@ -5,10 +5,9 @@
 :root {
   --background: oklch(0.99 0.003 270);
   --foreground: oklch(0.21 0.02 270);
-  --card: oklch(1 0 0);
   --card-foreground: var(--foreground);
   --muted: oklch(0.96 0.006 270);
-  --muted-foreground: oklch(0.52 0.02 270);
+  --muted-foreground: oklch(0.49 0.02 270);
   --accent: oklch(0.95 0.015 275);
   --accent-foreground: oklch(0.3 0.08 275);
   --primary: oklch(0.55 0.21 277);
@@ -20,23 +19,168 @@
   --input: oklch(0.89 0.01 270);
   --ring: oklch(0.65 0.17 277);
   --sidebar: oklch(0.975 0.006 270);
+
+  /* iOS 26 Three-Tier Liquid Glass Tokens */
+  --ks-glass-chrome-alpha: 0.72;
+  --ks-glass-surface-alpha: 0.80;
+  --ks-glass-dense-alpha: 0.86;
+  --ks-glass-blur: 20px;
+  --ks-glass-saturate: 160%;
+  --ks-wallpaper-dim: 0.22;
+  --ks-wallpaper-blur: 0px;
+
+  --ks-glass-bg: oklch(0.99 0.004 270 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.992 0.003 270 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.995 0.003 270 / var(--ks-glass-dense-alpha));
+  --ks-glass-field-bg: oklch(0.995 0.002 270 / clamp(0.55, calc(var(--ks-glass-surface-alpha) + 0.04), 0.96));
+  --ks-glass-sidebar-bg: oklch(0.975 0.006 270 / var(--ks-glass-chrome-alpha));
+  --ks-glass-border: oklch(1 0 0 / 0.56);
+  --ks-glass-specular-top: oklch(1 0 0 / 0.78);
+  --ks-glass-rim-inner: oklch(1 0 0 / 0.42);
+  --ks-glass-specular: var(--ks-glass-specular-top);
+  --ks-glass-shadow: 0 8px 30px oklch(0.25 0.03 270 / 0.07);
+  --ks-glass-dense-shadow: 0 18px 48px oklch(0.2 0.04 270 / 0.14);
+  --ks-wallpaper-scrim: oklch(0.99 0.005 270 / var(--ks-wallpaper-dim));
+
+  /* Semantic --card bound to translucent mid-tier glass */
+  --card: var(--ks-glass-surface-bg);
 }
 
 .dark {
   --background: oklch(0.17 0.015 270);
   --foreground: oklch(0.95 0.005 270);
-  --card: oklch(0.21 0.018 270);
   --muted: oklch(0.25 0.018 270);
-  --muted-foreground: oklch(0.7 0.02 270);
+  --muted-foreground: oklch(0.72 0.02 270);
   --accent: oklch(0.28 0.04 275);
   --accent-foreground: oklch(0.92 0.03 275);
   --primary: oklch(0.68 0.17 277);
   --primary-foreground: oklch(0.15 0.02 270);
   --secondary: oklch(0.26 0.02 270);
-  --border: oklch(0.3 0.02 270);
-  --input: oklch(0.33 0.02 270);
+  --border: oklch(0.32 0.02 270);
+  --input: oklch(0.35 0.02 270);
   --ring: oklch(0.6 0.15 277);
   --sidebar: oklch(0.19 0.016 270);
+
+  --ks-glass-bg: oklch(0.19 0.018 270 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.205 0.018 270 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.18 0.018 270 / var(--ks-glass-dense-alpha));
+  --ks-glass-field-bg: oklch(0.165 0.016 270 / clamp(0.55, calc(var(--ks-glass-surface-alpha) + 0.04), 0.96));
+  --ks-glass-sidebar-bg: oklch(0.16 0.016 270 / var(--ks-glass-chrome-alpha));
+  --ks-glass-border: oklch(1 0 0 / 0.14);
+  --ks-glass-specular-top: oklch(1 0 0 / 0.18);
+  --ks-glass-rim-inner: oklch(1 0 0 / 0.09);
+  --ks-glass-specular: var(--ks-glass-specular-top);
+  --ks-glass-shadow: 0 12px 36px oklch(0.05 0.02 270 / 0.36);
+  --ks-glass-dense-shadow: 0 22px 56px oklch(0.03 0.02 270 / 0.56);
+  --ks-wallpaper-scrim: oklch(0.11 0.015 270 / var(--ks-wallpaper-dim));
+
+  --card: var(--ks-glass-surface-bg);
+}
+
+:root[data-high-contrast="true"] {
+  --foreground: oklch(0.15 0.025 270);
+  --muted-foreground: oklch(0.38 0.025 270);
+  --border: oklch(0.84 0.012 270);
+}
+
+.dark[data-high-contrast="true"] {
+  --foreground: oklch(0.97 0.005 270);
+  --muted-foreground: oklch(0.8 0.02 270);
+  --border: oklch(0.38 0.022 270);
+}
+
+:root[data-reduced-transparency="true"] {
+  --ks-glass-chrome-alpha: 0.96;
+  --ks-glass-surface-alpha: 0.97;
+  --ks-glass-dense-alpha: 0.99;
+  --ks-glass-blur: 0px;
+  --ks-glass-saturate: 100%;
+  --card: oklch(1 0 0);
+}
+
+.dark[data-reduced-transparency="true"] {
+  --ks-glass-chrome-alpha: 0.96;
+  --ks-glass-surface-alpha: 0.97;
+  --ks-glass-dense-alpha: 0.99;
+  --ks-glass-blur: 0px;
+  --ks-glass-saturate: 100%;
+  --card: oklch(0.21 0.018 270);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --ks-glass-chrome-alpha: 0.96;
+    --ks-glass-surface-alpha: 0.97;
+    --ks-glass-dense-alpha: 0.99;
+    --ks-glass-blur: 0px;
+    --ks-glass-saturate: 100%;
+    --card: oklch(1 0 0);
+  }
+  .dark {
+    --card: oklch(0.21 0.018 270);
+  }
+}
+
+:root[data-theme-preset="warm-parchment"] {
+  --background: oklch(0.975 0.012 82);
+  --sidebar: oklch(0.96 0.014 82);
+  --primary: oklch(0.52 0.15 48);
+  --accent: oklch(0.93 0.025 80);
+  --ks-glass-bg: oklch(0.985 0.01 82 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.99 0.008 82 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.993 0.007 82 / var(--ks-glass-dense-alpha));
+  --ks-glass-sidebar-bg: oklch(0.965 0.014 82 / var(--ks-glass-chrome-alpha));
+  --card: var(--ks-glass-surface-bg);
+}
+
+:root[data-theme-preset="ocean-glass"] {
+  --primary: oklch(0.54 0.16 225);
+  --ring: oklch(0.62 0.15 225);
+}
+
+.dark[data-theme-preset="ocean-glass"] {
+  --primary: oklch(0.7 0.15 215);
+  --ring: oklch(0.64 0.14 215);
+}
+
+.dark[data-theme-preset="midnight-aurora"] {
+  --background: oklch(0.14 0.022 268);
+  --primary: oklch(0.72 0.17 265);
+  --ks-glass-bg: oklch(0.16 0.024 268 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.175 0.022 268 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.15 0.022 268 / var(--ks-glass-dense-alpha));
+  --ks-glass-sidebar-bg: oklch(0.13 0.022 268 / var(--ks-glass-chrome-alpha));
+}
+
+:root[data-theme-preset="nebula-amethyst"],
+.dark[data-theme-preset="nebula-amethyst"] {
+  --background: oklch(0.14 0.028 300);
+  --primary: oklch(0.72 0.19 302);
+  --ring: oklch(0.68 0.18 302);
+  --accent: oklch(0.27 0.055 302);
+  --accent-foreground: oklch(0.94 0.03 302);
+  --ks-glass-bg: oklch(0.165 0.03 300 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.185 0.028 300 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.155 0.028 300 / var(--ks-glass-dense-alpha));
+  --ks-glass-sidebar-bg: oklch(0.135 0.026 300 / var(--ks-glass-chrome-alpha));
+}
+
+:root[data-theme-preset="pure-minimal"] {
+  --background: oklch(0.985 0.002 255);
+  --primary: oklch(0.46 0.12 258);
+  --ring: oklch(0.55 0.12 258);
+  --ks-glass-bg: oklch(0.992 0.002 255 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.996 0.002 255 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.998 0.001 255 / var(--ks-glass-dense-alpha));
+}
+
+.dark[data-theme-preset="pure-minimal"] {
+  --background: oklch(0.16 0.008 255);
+  --primary: oklch(0.74 0.1 255);
+  --ring: oklch(0.66 0.1 255);
+  --ks-glass-bg: oklch(0.185 0.01 255 / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: oklch(0.205 0.01 255 / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: oklch(0.175 0.01 255 / var(--ks-glass-dense-alpha));
 }
 
 @theme inline {
@@ -71,6 +215,260 @@ body {
   font-family: var(--font-sans);
 }
 
+/* iOS 26 Three-Tier Liquid Glass Surface Utilities */
+.ks-glass-chrome {
+  background-color: var(--ks-glass-bg);
+  border-color: var(--ks-glass-border);
+  backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  -webkit-backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  box-shadow:
+    var(--ks-glass-shadow),
+    inset 0 1px 0 var(--ks-glass-specular-top),
+    inset 0 0 0 0.5px var(--ks-glass-rim-inner);
+}
+
+.ks-glass-surface {
+  background-color: var(--ks-glass-surface-bg);
+  border-color: var(--ks-glass-border);
+  backdrop-filter: blur(calc(var(--ks-glass-blur) * 0.7)) saturate(var(--ks-glass-saturate));
+  -webkit-backdrop-filter: blur(calc(var(--ks-glass-blur) * 0.7)) saturate(var(--ks-glass-saturate));
+  box-shadow:
+    inset 0 1px 0 var(--ks-glass-specular-top),
+    inset 0 0 0 0.5px var(--ks-glass-rim-inner);
+}
+
+.ks-glass-dense {
+  background-color: var(--ks-glass-dense-bg);
+  border-color: var(--ks-glass-border);
+  backdrop-filter: blur(calc(var(--ks-glass-blur) * 1.15)) saturate(var(--ks-glass-saturate));
+  -webkit-backdrop-filter: blur(calc(var(--ks-glass-blur) * 1.15)) saturate(var(--ks-glass-saturate));
+  box-shadow:
+    var(--ks-glass-dense-shadow),
+    inset 0 1px 0 var(--ks-glass-specular-top),
+    inset 0 0 0 0.5px var(--ks-glass-rim-inner);
+}
+
+.ks-glass-topbar {
+  background-color: var(--ks-glass-bg);
+  border-bottom: 1px solid var(--ks-glass-border);
+  backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  -webkit-backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  box-shadow: inset 0 -0.5px 0 var(--ks-glass-rim-inner);
+}
+
+.ks-glass-sidebar {
+  background-color: var(--ks-glass-sidebar-bg);
+  border-color: var(--ks-glass-border);
+  backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  -webkit-backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  box-shadow: inset -0.5px 0 0 var(--ks-glass-rim-inner);
+}
+
+.ks-glass-field {
+  background-color: var(--ks-glass-field-bg);
+  border-color: var(--ks-glass-border);
+  backdrop-filter: blur(calc(var(--ks-glass-blur) * 0.5));
+  -webkit-backdrop-filter: blur(calc(var(--ks-glass-blur) * 0.5));
+  box-shadow:
+    inset 0 1px 2px oklch(0.15 0.02 270 / 0.05),
+    inset 0 0 0 0.5px var(--ks-glass-rim-inner);
+}
+
+.ks-glass-pill {
+  background-color: var(--ks-glass-surface-bg);
+  border-color: var(--ks-glass-border);
+  box-shadow:
+    0 2px 8px oklch(0.15 0.03 270 / 0.08),
+    inset 0 1px 0 var(--ks-glass-specular-top),
+    inset 0 0 0 0.5px var(--ks-glass-rim-inner);
+}
+
+.ks-glass-backdrop {
+  background-color: rgb(8 12 24 / 0.42);
+  backdrop-filter: blur(10px) saturate(120%);
+  -webkit-backdrop-filter: blur(10px) saturate(120%);
+}
+
+html[data-reduced-transparency="true"] .ks-glass-backdrop {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .ks-glass-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* 6 Built-in Zero-Network Animated Fluid / Mesh Wallpapers */
+@keyframes ks-aurora-drift {
+  0% {
+    transform: translate3d(-2.5%, -1.8%, 0) scale(1.02) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(2.2%, 1.6%, 0) scale(1.07) rotate(1.2deg);
+  }
+  100% {
+    transform: translate3d(-1.2%, 2.4%, 0) scale(1.04) rotate(-1deg);
+  }
+}
+
+@keyframes ks-ambient-breathe {
+  0% {
+    transform: scale(1.08);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.15);
+    opacity: 0.9;
+  }
+}
+
+.ks-ambient-pulse {
+  will-change: transform, opacity;
+  animation: ks-ambient-breathe 14s ease-in-out infinite alternate;
+}
+
+.ks-wallpaper-aurora-indigo,
+.ks-wallpaper-midnight-cosmos,
+.ks-wallpaper-warm-sand,
+.ks-wallpaper-ocean-mist,
+.ks-wallpaper-nebula-violet {
+  position: relative;
+  overflow: hidden;
+}
+
+.ks-wallpaper-aurora-indigo::before,
+.ks-wallpaper-midnight-cosmos::before,
+.ks-wallpaper-warm-sand::before,
+.ks-wallpaper-ocean-mist::before,
+.ks-wallpaper-nebula-violet::before {
+  content: "";
+  position: absolute;
+  inset: -12%;
+  pointer-events: none;
+  will-change: transform;
+  animation: ks-aurora-drift 22s ease-in-out infinite alternate;
+}
+
+.ks-wallpaper-aurora-indigo {
+  background-color: #eef2ff;
+  background-image: linear-gradient(135deg, #f5f7ff 0%, #e0e7ff 50%, #e0f2fe 100%);
+}
+.ks-wallpaper-aurora-indigo::before {
+  background-image:
+    radial-gradient(at 18% 20%, rgba(99, 102, 241, 0.38) 0px, transparent 52%),
+    radial-gradient(at 82% 18%, rgba(14, 165, 233, 0.34) 0px, transparent 48%),
+    radial-gradient(at 76% 80%, rgba(168, 85, 247, 0.3) 0px, transparent 52%),
+    radial-gradient(at 22% 82%, rgba(56, 189, 248, 0.28) 0px, transparent 50%);
+}
+.dark .ks-wallpaper-aurora-indigo {
+  background-color: #0b1024;
+  background-image: linear-gradient(135deg, #090d1f 0%, #15193b 50%, #0b1930 100%);
+}
+.dark .ks-wallpaper-aurora-indigo::before {
+  background-image:
+    radial-gradient(at 18% 20%, rgba(79, 70, 229, 0.5) 0px, transparent 54%),
+    radial-gradient(at 82% 18%, rgba(14, 165, 233, 0.36) 0px, transparent 50%),
+    radial-gradient(at 76% 80%, rgba(139, 92, 246, 0.36) 0px, transparent 54%),
+    radial-gradient(at 22% 82%, rgba(30, 58, 138, 0.5) 0px, transparent 52%);
+}
+
+.ks-wallpaper-midnight-cosmos {
+  background-color: #070b18;
+  background-image: linear-gradient(145deg, #050814 0%, #0f172a 55%, #111827 100%);
+}
+.ks-wallpaper-midnight-cosmos::before {
+  background-image:
+    radial-gradient(at 22% 24%, rgba(67, 56, 202, 0.5) 0px, transparent 52%),
+    radial-gradient(at 82% 20%, rgba(14, 116, 144, 0.44) 0px, transparent 48%),
+    radial-gradient(at 68% 80%, rgba(126, 34, 206, 0.36) 0px, transparent 52%),
+    radial-gradient(at 15% 82%, rgba(245, 158, 11, 0.15) 0px, transparent 45%);
+}
+
+.ks-wallpaper-warm-sand {
+  background-color: #fbf7f0;
+  background-image: linear-gradient(135deg, #fefaf4 0%, #f8efe2 52%, #f4e8d8 100%);
+}
+.ks-wallpaper-warm-sand::before {
+  background-image:
+    radial-gradient(at 18% 20%, rgba(251, 191, 36, 0.28) 0px, transparent 52%),
+    radial-gradient(at 82% 18%, rgba(251, 146, 60, 0.24) 0px, transparent 48%),
+    radial-gradient(at 72% 84%, rgba(244, 114, 182, 0.14) 0px, transparent 50%);
+}
+.dark .ks-wallpaper-warm-sand {
+  background-color: #1c1612;
+  background-image: linear-gradient(135deg, #17120e 0%, #241b14 52%, #1d1612 100%);
+}
+.dark .ks-wallpaper-warm-sand::before {
+  background-image:
+    radial-gradient(at 18% 20%, rgba(217, 119, 6, 0.28) 0px, transparent 52%),
+    radial-gradient(at 82% 18%, rgba(194, 65, 12, 0.24) 0px, transparent 48%);
+}
+
+.ks-wallpaper-ocean-mist {
+  background-color: #ecfeff;
+  background-image: linear-gradient(135deg, #f0fdfa 0%, #e0f2fe 55%, #ecfeff 100%);
+}
+.ks-wallpaper-ocean-mist::before {
+  background-image:
+    radial-gradient(at 20% 22%, rgba(6, 182, 212, 0.34) 0px, transparent 52%),
+    radial-gradient(at 82% 24%, rgba(59, 130, 246, 0.3) 0px, transparent 50%),
+    radial-gradient(at 65% 84%, rgba(20, 184, 166, 0.26) 0px, transparent 52%);
+}
+.dark .ks-wallpaper-ocean-mist {
+  background-color: #061822;
+  background-image: linear-gradient(135deg, #04121b 0%, #0b2232 55%, #071926 100%);
+}
+.dark .ks-wallpaper-ocean-mist::before {
+  background-image:
+    radial-gradient(at 20% 22%, rgba(8, 145, 178, 0.44) 0px, transparent 52%),
+    radial-gradient(at 82% 24%, rgba(37, 99, 235, 0.36) 0px, transparent 50%),
+    radial-gradient(at 65% 84%, rgba(13, 148, 136, 0.32) 0px, transparent 52%);
+}
+
+.ks-wallpaper-nebula-violet {
+  background-color: #100720;
+  background-image: linear-gradient(140deg, #0c051a 0%, #1e0b36 52%, #130926 100%);
+}
+.ks-wallpaper-nebula-violet::before {
+  background-image:
+    radial-gradient(at 18% 22%, rgba(168, 85, 247, 0.52) 0px, transparent 52%),
+    radial-gradient(at 84% 20%, rgba(236, 72, 153, 0.4) 0px, transparent 48%),
+    radial-gradient(at 72% 82%, rgba(99, 102, 241, 0.42) 0px, transparent 54%),
+    radial-gradient(at 20% 80%, rgba(192, 132, 252, 0.28) 0px, transparent 48%);
+}
+
+.ks-wallpaper-minimal-slate {
+  background-color: #f4f6f9;
+  background-image:
+    radial-gradient(at 25% 15%, rgba(148, 163, 184, 0.22) 0px, transparent 55%),
+    radial-gradient(at 80% 85%, rgba(100, 116, 139, 0.16) 0px, transparent 55%),
+    linear-gradient(135deg, #f8fafc 0%, #eef2f6 55%, #e2e8f0 100%);
+}
+.dark .ks-wallpaper-minimal-slate {
+  background-color: #0f131a;
+  background-image:
+    radial-gradient(at 25% 15%, rgba(71, 85, 105, 0.3) 0px, transparent 55%),
+    radial-gradient(at 80% 85%, rgba(51, 65, 85, 0.26) 0px, transparent 55%),
+    linear-gradient(135deg, #0b0e14 0%, #141923 55%, #111620 100%);
+}
+
+html[data-wallpaper-paused="true"] [class*="ks-wallpaper-"]::before,
+html[data-reduced-transparency="true"] [class*="ks-wallpaper-"]::before,
+html[data-wallpaper-paused="true"] .ks-ambient-pulse,
+html[data-reduced-transparency="true"] .ks-ambient-pulse {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [class*="ks-wallpaper-"]::before,
+  .ks-ambient-pulse {
+    animation-play-state: paused !important;
+  }
+}
+
 /* Prose styles for generated Markdown and cards */
 .ks-prose {
   @apply text-sm break-words;
@@ -87,8 +485,8 @@ body {
 .ks-prose ol { @apply my-2.5 list-decimal space-y-1.5 pl-6; }
 .ks-prose li { @apply leading-relaxed; }
 .ks-prose li > p { @apply my-1; }
-.ks-prose code { @apply rounded bg-muted px-1.5 py-0.5 text-[0.85em] break-words; }
-.ks-prose pre { @apply my-3.5 overflow-x-auto rounded-lg bg-muted p-3.5 leading-relaxed; }
+.ks-prose code { @apply rounded bg-muted/65 px-1.5 py-0.5 text-[0.85em] break-words; }
+.ks-prose pre { @apply my-3.5 overflow-x-auto rounded-lg bg-muted/65 p-3.5 leading-relaxed; }
 .ks-prose pre code { @apply bg-transparent p-0 break-normal; }
 .ks-prose blockquote { @apply my-3 border-l-4 border-border pl-4 text-muted-foreground leading-relaxed; }
 .ks-prose table { @apply my-3.5 block max-w-full overflow-x-auto border-collapse text-left; }

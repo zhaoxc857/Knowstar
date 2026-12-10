@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -2075,20 +2075,26 @@ impl AgentTool for ResolveMistakeGuardedTool {
     }
 }
 
+static LEARNING_TOOLS_REGISTRY: OnceLock<ToolRegistry> = OnceLock::new();
+
 impl ToolRegistry {
     pub fn with_learning_tools() -> Self {
-        let mut reg = Self::with_core_tools();
-        reg.register(Arc::new(GetKpMasteryAndPrereqsTool));
-        reg.register(Arc::new(GetKpGroundTruthChunksTool));
-        reg.register(Arc::new(LogScaffoldingSessionTool));
-        reg.register(Arc::new(QueueVariantDrillTool));
-        reg.register(Arc::new(RecordTeachbackEvidenceTool));
-        reg.register(Arc::new(CreateGapFlashcardsTool));
-        reg.register(Arc::new(CreateMistakeRecordTool));
-        reg.register(Arc::new(ListPastMistakesForKpTool));
-        reg.register(Arc::new(UpdateMistakeRootCauseTool));
-        reg.register(Arc::new(ResolveMistakeGuardedTool));
-        reg
+        LEARNING_TOOLS_REGISTRY
+            .get_or_init(|| {
+                let mut reg = Self::with_core_tools();
+                reg.register(Arc::new(GetKpMasteryAndPrereqsTool));
+                reg.register(Arc::new(GetKpGroundTruthChunksTool));
+                reg.register(Arc::new(LogScaffoldingSessionTool));
+                reg.register(Arc::new(QueueVariantDrillTool));
+                reg.register(Arc::new(RecordTeachbackEvidenceTool));
+                reg.register(Arc::new(CreateGapFlashcardsTool));
+                reg.register(Arc::new(CreateMistakeRecordTool));
+                reg.register(Arc::new(ListPastMistakesForKpTool));
+                reg.register(Arc::new(UpdateMistakeRootCauseTool));
+                reg.register(Arc::new(ResolveMistakeGuardedTool));
+                reg
+            })
+            .clone()
     }
 }
 
@@ -2895,5 +2901,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(course_out.structured.unwrap()["logged"], true);
+    }
+
+    #[test]
+    fn with_learning_tools_cache_is_equivalent_and_clone_isolated() {
+        use crate::error::AppResult;
+        use crate::tools::registry::{AgentTool, ToolOutput};
+        use serde_json::Value;
+
+        let r1 = ToolRegistry::with_learning_tools();
+        let mut r2 = ToolRegistry::with_learning_tools();
+        assert_eq!(r1.len(), r2.len());
+        assert_eq!(r1.registered_names(), r2.registered_names());
+
+        // Clone-on-write mutation on r2 must not affect r1 or future with_learning_tools() calls
+        struct ExtraDummyTool;
+        #[async_trait::async_trait]
+        impl AgentTool for ExtraDummyTool {
+            fn name(&self) -> &'static str {
+                "extra_dummy_learning_tool"
+            }
+            fn description(&self) -> &'static str {
+                "dummy"
+            }
+            fn parameters_schema(&self) -> Value {
+                json!({"type": "object"})
+            }
+            fn access(&self) -> ToolAccess {
+                ToolAccess::ReadOnly
+            }
+            async fn execute(&self, _ctx: &ToolContext, _args: Value) -> AppResult<ToolOutput> {
+                Ok(ToolOutput::text("ok"))
+            }
+        }
+
+        r2.register(Arc::new(ExtraDummyTool));
+        assert_eq!(r2.len(), r1.len() + 1);
+        assert!(r2.get("extra_dummy_learning_tool").is_some());
+        assert!(r1.get("extra_dummy_learning_tool").is_none());
+        assert!(ToolRegistry::with_learning_tools().get("extra_dummy_learning_tool").is_none());
     }
 }

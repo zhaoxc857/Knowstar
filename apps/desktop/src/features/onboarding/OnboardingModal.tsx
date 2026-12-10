@@ -6,12 +6,12 @@ import {
   FileUp,
   Languages,
   Loader2,
-  Sparkles,
   Wand2,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { SETTINGS_KEY, useSettings } from "@/app/useSettings";
+import { BrandLogo } from "@/components/BrandLogo";
 import { Button } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/form";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
@@ -239,7 +239,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       data-testid="onboarding-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isBusy) {
@@ -252,12 +252,12 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         aria-modal="true"
         aria-labelledby="onboarding-modal-title"
         data-testid="onboarding-modal"
-        className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-border"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-6 py-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Sparkles className="size-4 text-primary" />
+              <BrandLogo size="sm" />
               <h2 id="onboarding-modal-title" className="text-base font-semibold text-foreground">
                 {t("onboarding.title")}
               </h2>
@@ -318,8 +318,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                         className={cn(
                           "rounded-lg border px-3 py-2.5 text-left text-sm font-medium transition-colors",
                           active
-                            ? "border-primary bg-primary/10 text-primary"
-                            : "border-border bg-background hover:bg-accent",
+                            ? "ks-glass-pill border-primary bg-primary/10 text-primary"
+                            : "ks-glass-surface hover:bg-accent/55",
                         )}
                       >
                         {LANG_LABELS[lang]}
@@ -343,8 +343,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                         className={cn(
                           "rounded-lg border px-3 py-2 text-center text-xs font-medium transition-colors",
                           active
-                            ? "border-primary bg-primary/10 text-primary"
-                            : "border-border bg-background hover:bg-accent",
+                            ? "ks-glass-pill border-primary bg-primary/10 text-primary"
+                            : "ks-glass-surface hover:bg-accent/55",
                         )}
                       >
                         {t(`settings.general.themes.${th}`)}

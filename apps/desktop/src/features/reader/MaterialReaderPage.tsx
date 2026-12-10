@@ -649,7 +649,7 @@ function ReaderBody({
 
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-4 py-2.5">
+      <header className="ks-glass-dense flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <Button
             type="button"
@@ -722,7 +722,7 @@ function ReaderBody({
         extraWarnings.length > 0 ||
         activeCitation ||
         showMissingCitationBanner) && (
-        <div className="space-y-2 border-b border-border bg-background px-4 py-2.5">
+        <div className="ks-glass-dense space-y-2 border-b border-border px-4 py-2.5">
           {hasVisionWarning && (
             <VisionSkippedBanner reason={visionBannerReason} />
           )}
@@ -951,7 +951,7 @@ function ReaderBody({
           {noteModalDraft && researchPaper && (
             <div
               data-testid="reader-research-note-modal-backdrop"
-              className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+              className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
               onClick={(e) => {
                 if (e.target === e.currentTarget && !saveQuickNoteMutation.isPending) {
                   setNoteModalDraft(null);
@@ -962,7 +962,7 @@ function ReaderBody({
                 role="dialog"
                 aria-modal="true"
                 data-testid="reader-research-note-modal"
-                className="w-full max-w-md space-y-3 rounded-xl border border-border bg-card p-5 shadow-xl"
+                className="ks-glass-dense w-full max-w-md space-y-3 rounded-2xl border p-5"
               >
                 <div className="flex items-center justify-between">
                   <h2 className="text-base font-semibold">
@@ -1087,7 +1087,7 @@ function ReaderBody({
         </div>
 
         {showSearch && (
-          <aside className="flex w-64 shrink-0 flex-col overflow-hidden border-l border-border bg-card/50 p-3 xl:w-80">
+          <aside className="ks-glass-surface flex w-64 shrink-0 flex-col overflow-hidden border-l p-3 xl:w-80">
             {researchPaper && (
               <div
                 role="tablist"
@@ -1103,7 +1103,7 @@ function ReaderBody({
                   className={cn(
                     "rounded-md px-2 py-1 font-medium transition-colors",
                     rightTab === "search"
-                      ? "bg-background text-foreground shadow-xs"
+                      ? "ks-glass-pill border text-foreground"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -1118,7 +1118,7 @@ function ReaderBody({
                   className={cn(
                     "rounded-md px-2 py-1 font-medium transition-colors",
                     rightTab === "notes"
-                      ? "bg-background text-foreground shadow-xs"
+                      ? "ks-glass-pill border text-foreground"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >

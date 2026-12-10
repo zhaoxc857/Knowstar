@@ -141,6 +141,8 @@ pub struct AgentSessionState {
     pub tool_events: Vec<AgentToolEvent>,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
 }
 
 /// Sanitized frontend-safe view of a specialized agent session.
@@ -173,6 +175,8 @@ pub struct AgentSessionSnapshot {
     pub mistake_resolved: bool,
     pub verified_by_attempt_id: Option<String>,
     pub defense_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -200,6 +204,8 @@ pub struct AgentSessionStartInput {
     #[serde(default)]
     pub transfer_context: Option<String>,
     #[serde(default)]
+    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
+    #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
     pub provider_id: Option<String>,
@@ -220,6 +226,8 @@ pub struct AgentSessionSendInput {
     pub request_reveal: Option<bool>,
     #[serde(default)]
     pub finish_audit: Option<bool>,
+    #[serde(default)]
+    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
     #[serde(default)]
     pub out_lang: Option<String>,
 }
@@ -350,6 +358,7 @@ fn build_snapshot(
         mistake_resolved,
         verified_by_attempt_id,
         defense_mode: state.defense_mode,
+        epistemic_mode: state.epistemic_mode,
     })
 }
 
@@ -1339,6 +1348,7 @@ fn pre_hydrate_session_init(
         tool_calls_used: 0,
         tool_events: Vec::new(),
         summary: None,
+        epistemic_mode: input.epistemic_mode,
     };
 
     let create_input = CreateTutorSessionInput {
@@ -1788,6 +1798,24 @@ fn summarize_tool_event(
                 "Variant pass verified: mistake resolved".to_string()
             }
         }
+        "recall_agent_memories" => {
+            let count = structured
+                .and_then(|v| v.get("count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if is_zh {
+                format!("已检索跨会话记忆（{count} 条）")
+            } else {
+                format!("Recalled {count} scoped agent memor(ies)")
+            }
+        }
+        "save_agent_memory" => {
+            if is_zh {
+                "已保存跨会话学习记忆".to_string()
+            } else {
+                "Saved cross-session agent memory".to_string()
+            }
+        }
         _ => {
             if is_zh {
                 format!("已调用工具 {tool_name}")
@@ -1872,7 +1900,7 @@ async fn execute_agent_llm_turn(
     let (provider_id, model, role, provider) =
         resolve_agent_provider(state, &row.session, manifest, session_state)?;
 
-    let (prior_visible, live_variant_status) = {
+    let (prior_visible, live_variant_status, scoped_memories_block) = {
         let conn = state
             .db
             .lock()
@@ -1887,15 +1915,29 @@ async fn execute_agent_llm_turn(
         } else {
             None
         };
-        (visible, variant_status)
+        let mem_block = crate::tutor::memory::format_memories_for_prompt(
+            &conn,
+            &row.session.scope_type,
+            row.session.scope_id.as_deref().unwrap_or(""),
+            2_400,
+        )
+        .unwrap_or_default();
+        (visible, variant_status, mem_block)
     };
 
-    let (system_prompt, rendered_user_section) = render_agent_prompts(
+    let (system_prompt, mut rendered_user_section) = render_agent_prompts(
         manifest,
         session_state,
         latest_learner_input,
         live_variant_status.as_deref(),
     )?;
+    if !scoped_memories_block.trim().is_empty() {
+        rendered_user_section = format!(
+            "<scoped_agent_memories>\n{}\n</scoped_agent_memories>\n\n{}",
+            scoped_memories_block.trim(),
+            rendered_user_section
+        );
+    }
 
     let mut messages: Vec<ToolChatMessage> = Vec::new();
     messages.push(ToolChatMessage::system(system_prompt));
@@ -2123,6 +2165,52 @@ async fn execute_agent_llm_turn(
                                         .filter(|s| !s.is_empty())
                                     {
                                         session_state.invariant_rule = Some(ir.to_string());
+                                    }
+                                    // Automatic cross-session memory distillation for misconception-diagnostician
+                                    if (session_state.flawed_rule.is_some()
+                                        || session_state.invariant_rule.is_some())
+                                        && let Ok(conn) = state.db.lock()
+                                    {
+                                        let (m_scope, m_scope_id) =
+                                            crate::tutor::memory::resolve_memory_scope_for_context(
+                                                &conn,
+                                                &row.session.scope_type,
+                                                row.session.scope_id.as_deref().unwrap_or(""),
+                                            );
+                                        let mid_key = session_state
+                                            .mistake_id
+                                            .as_deref()
+                                            .unwrap_or(&row.session.id);
+                                        let _ = crate::tutor::memory::upsert_agent_memory(
+                                            &conn,
+                                            crate::tutor::memory::AgentMemoryUpsertInput {
+                                                id: None,
+                                                scope_kind: m_scope.as_str().to_string(),
+                                                scope_id: if m_scope
+                                                    == crate::tutor::memory::AgentMemoryScope::Global
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(m_scope_id)
+                                                },
+                                                category: Some("weakness_profile".to_string()),
+                                                memory_key: Some(format!("mistake_rule_{mid_key}")),
+                                                content: format!(
+                                                    "Flawed rule: {} | Invariant rule: {}",
+                                                    session_state
+                                                        .flawed_rule
+                                                        .as_deref()
+                                                        .unwrap_or("-"),
+                                                    session_state
+                                                        .invariant_rule
+                                                        .as_deref()
+                                                        .unwrap_or("-")
+                                                ),
+                                                source_agent_id: Some(manifest.id.clone()),
+                                                confidence: Some(0.9),
+                                                pinned: None,
+                                            },
+                                        );
                                     }
                                 }
                                 debrief_highlights.push(summary.clone());
@@ -2402,6 +2490,10 @@ pub async fn agent_session_send_turn(
             } else {
                 "en-US".to_string()
             };
+        }
+
+        if let Some(ep_mode) = input.epistemic_mode {
+            session_state.epistemic_mode = Some(ep_mode);
         }
 
         if session_state.turn_count >= manifest.budgets.max_turns {
@@ -3749,6 +3841,7 @@ mod tests {
             tool_calls_used: 0,
             tool_events: Vec::new(),
             summary: None,
+            epistemic_mode: None,
         };
 
         assert_eq!(effective_role_for_turn(socratic, &st), ModelRole::Main);
@@ -4023,6 +4116,7 @@ mod tests {
             tool_calls_used: 1,
             tool_events: Vec::new(),
             summary: None,
+            epistemic_mode: None,
         };
 
         let (sys_audit, _) =

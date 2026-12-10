@@ -622,7 +622,7 @@ export function MistakesPanel({
                 </CardHeader>
 
                 <CardContent className="space-y-3">
-                  <div className="rounded-lg border border-border bg-background/60 p-3 text-sm">
+                  <div className="ks-glass-surface rounded-xl border p-3 text-sm">
                     <DocRenderer content={m.stem} autoResolveCitations={false} />
                   </div>
 

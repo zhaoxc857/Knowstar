@@ -90,7 +90,7 @@ export function SearchPanel({
             className={cn(
               "rounded px-2 py-0.5 transition-colors",
               sortBy === "page"
-                ? "bg-background font-medium text-foreground shadow-xs"
+                ? "ks-glass-pill border font-medium text-foreground"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -103,7 +103,7 @@ export function SearchPanel({
             className={cn(
               "rounded px-2 py-0.5 transition-colors",
               sortBy === "relevance"
-                ? "bg-background font-medium text-foreground shadow-xs"
+                ? "ks-glass-pill border font-medium text-foreground"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -160,7 +160,7 @@ export function SearchPanel({
               key={hit.chunkId}
               type="button"
               onClick={() => onSelectHit(hit)}
-              className="w-full rounded-lg border border-border bg-card p-3 text-left transition-colors hover:border-primary/50 hover:bg-accent/40"
+              className="ks-glass-surface w-full rounded-xl border p-3 text-left transition-all hover:border-primary/50 hover:bg-accent/45"
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">

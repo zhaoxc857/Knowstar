@@ -68,6 +68,11 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0011_research_workbench.sql"),
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 12,
+        sql: include_str!("../migrations/0012_agent_memory_and_research_lifecycle.sql"),
+        disable_foreign_keys: false,
+    },
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -112,6 +117,10 @@ pub fn open_memory() -> AppResult<Connection> {
 pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;
+         PRAGMA mmap_size = 268435456;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
@@ -173,7 +182,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -227,6 +236,9 @@ mod tests {
             "result_fact",
             "manuscript_section",
             "claim_audit",
+            "agent_memories",
+            "research_dataset_spec",
+            "research_experiment_plan",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -248,7 +260,36 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 11);
+        assert_eq!(version_after, 12);
+
+        // Verify research_charter.epistemic_mode and R4 hot composite indexes exist
+        let has_epistemic_col: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('research_charter') WHERE name = 'epistemic_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_epistemic_col, 1, "missing research_charter.epistemic_mode");
+
+        for idx_name in [
+            "idx_agent_memories_scope",
+            "idx_research_dataset_spec_project",
+            "idx_research_experiment_plan_project",
+            "idx_chunk_material_ord",
+            "idx_artifact_course_active_created",
+            "idx_artifact_material_active_created",
+            "idx_rpp_project_role",
+        ] {
+            let has_idx: i32 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [idx_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_idx, 1, "missing index {idx_name}");
+        }
 
         // Verify llm_usage M2 columns exist
         for col in ["task_id", "task_step_id"] {
@@ -419,11 +460,11 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("upgrading v5 -> v11 should succeed");
+        run_migrations(&mut conn).expect("upgrading v5 -> v12 should succeed");
         let ver_latest: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_latest, 11);
+        assert_eq!(ver_latest, 12);
 
         let (slug, pt_json, skill_md, attribution_json): (
             String,
@@ -464,11 +505,11 @@ mod tests {
             .unwrap();
         assert_eq!(ver_v8, 8);
 
-        run_migrations(&mut conn).expect("upgrading v8 -> v11 should succeed");
+        run_migrations(&mut conn).expect("upgrading v8 -> v12 should succeed");
         let ver_latest: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_latest, 11);
+        assert_eq!(ver_latest, 12);
 
         for table in [
             "research_project",
@@ -483,6 +524,9 @@ mod tests {
             "result_fact",
             "manuscript_section",
             "claim_audit",
+            "agent_memories",
+            "research_dataset_spec",
+            "research_experiment_plan",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -610,13 +654,13 @@ mod tests {
             .is_err()
         );
 
-        // Upgrade v9 -> v11
-        run_migrations(&mut conn).expect("upgrading populated v9 -> v11 should succeed");
+        // Upgrade v9 -> v12
+        run_migrations(&mut conn).expect("upgrading populated v9 -> v12 should succeed");
 
         let ver_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 11);
+        assert_eq!(ver_after, 12);
 
         let fk_on: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))

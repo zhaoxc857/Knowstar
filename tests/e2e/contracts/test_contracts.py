@@ -1041,6 +1041,8 @@ def test_all_tauri_commands_parity_across_rust_and_ts() -> None:
 
 EXPECTED_AGENT_IDS = {
     "claim-citation-auditor",
+    "dataset-architect",
+    "experiment-analyst",
     "feynman-examiner",
     "literature-scout",
     "manuscript-drafter",
@@ -1054,11 +1056,13 @@ EXPECTED_AGENT_IDS = {
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
-    """Verify Wave 1-3 migrations 0010/0011, 7 agent YAML manifests + registry, and v2 IPC modules."""
+    """Verify migrations 0010/0011/0012, 9 agent YAML manifests + registry, and v2 IPC modules."""
     mig_10 = SRC_TAURI / "migrations" / "0010_agent_runtime_and_mastery.sql"
     mig_11 = SRC_TAURI / "migrations" / "0011_research_workbench.sql"
+    mig_12 = SRC_TAURI / "migrations" / "0012_agent_memory_and_research_lifecycle.sql"
     assert mig_10.is_file(), f"Missing migration 0010: {mig_10}"
     assert mig_11.is_file(), f"Missing migration 0011: {mig_11}"
+    assert mig_12.is_file(), f"Missing migration 0012: {mig_12}"
 
     sql_10 = " ".join(mig_10.read_text(encoding="utf-8").lower().split())
     assert "awaiting_approval" in sql_10
@@ -1076,6 +1080,25 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
     ):
         assert f"create table if not exists {tbl}" in sql_11, f"0011 missing table {tbl}"
 
+    sql_12 = " ".join(mig_12.read_text(encoding="utf-8").lower().split())
+    for tbl in (
+        "agent_memories",
+        "research_dataset_spec",
+        "research_experiment_plan",
+    ):
+        assert f"create table if not exists {tbl}" in sql_12, f"0012 missing table {tbl}"
+    assert "epistemic_mode" in sql_12, "0012 missing research_charter.epistemic_mode column"
+    for idx_name in (
+        "idx_agent_memories_scope",
+        "idx_research_dataset_spec_project",
+        "idx_research_experiment_plan_project",
+        "idx_chunk_material_ord",
+        "idx_artifact_course_active_created",
+        "idx_artifact_material_active_created",
+        "idx_rpp_project_role",
+    ):
+        assert idx_name in sql_12, f"0012 missing index {idx_name}"
+
     db_rs = _strip_rust_comments((SRC_TAURI / "src" / "db.rs").read_text(encoding="utf-8"))
     assert "0010_agent_runtime_and_mastery.sql" in db_rs and (
         re.search(r"version:\s*10\b", db_rs) or "(10," in db_rs
@@ -1083,6 +1106,9 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
     assert "0011_research_workbench.sql" in db_rs and (
         re.search(r"version:\s*11\b", db_rs) or "(11," in db_rs
     ), "db.rs must register migration version 11 (0011_research_workbench.sql)"
+    assert "0012_agent_memory_and_research_lifecycle.sql" in db_rs and (
+        re.search(r"version:\s*12\b", db_rs) or "(12," in db_rs
+    ), "db.rs must register migration version 12 (0012_agent_memory_and_research_lifecycle.sql)"
 
     agents_dir = REPO_ROOT / "agents"
     assert agents_dir.is_dir(), f"Missing agents directory: {agents_dir}"
@@ -1115,7 +1141,14 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
     agent_ts = _strip_ts_comments((DESKTOP_DIR / "src" / "lib" / "agentIpc.ts").read_text(encoding="utf-8"))
     agent_ts_cmds = _extract_ts_invoked_commands(agent_ts)
     agent_rs_cmds = _extract_rust_tauri_commands(SRC_TAURI / "src" / "tutor" / "agent_commands.rs")
-    assert len(agent_rs_cmds) >= 4
+    assert len(agent_rs_cmds) >= 8
+    for expected_agent_cmd in (
+        "agent_memories_list",
+        "agent_memory_upsert",
+        "agent_memory_delete",
+        "agent_memories_clear",
+    ):
+        assert expected_agent_cmd in agent_ts_cmds, f"agentIpc.ts missing {expected_agent_cmd}"
     assert agent_ts_cmds == agent_rs_cmds
     assert agent_rs_cmds <= rust_registered
 
@@ -1124,6 +1157,18 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
     )
     wb_ts_cmds = _extract_ts_invoked_commands(wb_ts)
     wb_rs_cmds = _extract_rust_tauri_commands(SRC_TAURI / "src" / "research" / "workbench_commands.rs")
-    assert len(wb_rs_cmds) >= 22
+    assert len(wb_rs_cmds) >= 28
+    for expected_wb_cmd in (
+        "research_dataset_specs_list",
+        "research_dataset_spec_upsert",
+        "research_dataset_spec_delete",
+        "research_run_dataset_architect",
+        "research_experiment_plans_list",
+        "research_experiment_plan_upsert",
+        "research_experiment_plan_delete",
+        "research_run_experiment_analyst",
+        "research_validate_epistemic",
+    ):
+        assert expected_wb_cmd in wb_ts_cmds, f"researchWorkbenchIpc.ts missing {expected_wb_cmd}"
     assert wb_ts_cmds == wb_rs_cmds
     assert wb_rs_cmds <= rust_registered

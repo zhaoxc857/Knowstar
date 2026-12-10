@@ -210,7 +210,7 @@ export function PrereqReadinessCard({
                   <div
                     key={item.kpId}
                     data-testid={`prereq-item-${item.kpId}`}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card/60 p-3"
+                    className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3"
                   >
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">

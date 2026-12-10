@@ -146,7 +146,7 @@ function InteractiveStudioModalInner({
   return (
     <div
       data-testid="interactive-studio-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !createMutation.isPending) {
           onClose();
@@ -158,7 +158,7 @@ function InteractiveStudioModalInner({
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid="interactive-studio-modal"
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
@@ -195,7 +195,7 @@ function InteractiveStudioModalInner({
             className={cn(
               "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
               tab === "templates"
-                ? "bg-background text-foreground shadow-xs"
+                ? "ks-glass-pill border text-foreground"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -212,7 +212,7 @@ function InteractiveStudioModalInner({
             className={cn(
               "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
               tab === "freeHtml"
-                ? "bg-background text-foreground shadow-xs"
+                ? "ks-glass-pill border text-foreground"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -229,7 +229,7 @@ function InteractiveStudioModalInner({
             className={cn(
               "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
               tab === "manage"
-                ? "bg-background text-foreground shadow-xs"
+                ? "ks-glass-pill border text-foreground"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -293,8 +293,8 @@ function InteractiveStudioModalInner({
                         className={cn(
                           "flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors",
                           selected
-                            ? "border-primary bg-primary/10"
-                            : "border-border bg-background hover:bg-muted/50",
+                            ? "ks-glass-pill border-primary bg-primary/10"
+                            : "ks-glass-surface hover:bg-accent/45",
                         )}
                       >
                         <div className="flex w-full items-center justify-between gap-2">
@@ -398,7 +398,7 @@ function InteractiveStudioModalInner({
                         <div
                           key={tpl.id}
                           data-testid={`interactive-custom-template-${tpl.id}`}
-                          className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background px-3 py-2"
+                          className="ks-glass-surface flex items-center justify-between gap-3 rounded-xl border px-3 py-2"
                         >
                           <div className="min-w-0">
                             <div className="truncate text-sm font-medium">{name}</div>

@@ -14,6 +14,88 @@ function toBinaryUint8Array(raw: RawBinaryBytes): Uint8Array {
 import type { Lang } from "@/i18n";
 
 export type Theme = "light" | "dark" | "system";
+export type ThemePresetId =
+  | "ios26-frost"
+  | "midnight-aurora"
+  | "warm-parchment"
+  | "ocean-glass"
+  | "nebula-amethyst"
+  | "pure-minimal"
+  | "custom";
+export type WallpaperKind = "none" | "builtin" | "local" | "workshop";
+export type WallpaperFit = "cover" | "contain" | "fill";
+export type WallpaperMediaKind = "image" | "video";
+export type WorkshopItemType = "video" | "scene" | "web";
+export type WorkshopPlaybackMode = "native_video" | "preview_ambient_fallback";
+
+export interface AppearanceSettings {
+  themePreset: ThemePresetId;
+  wallpaperKind: WallpaperKind;
+  wallpaperId: string | null;
+  wallpaperFit: WallpaperFit;
+  glassOpacity: number;
+  glassBlurPx: number;
+  glassSaturatePct: number;
+  wallpaperDim: number;
+  wallpaperBlurPx: number;
+  accentColor: string | null;
+  highContrastText: boolean;
+  reducedTransparency: boolean;
+  workshopCustomDir?: string | null;
+  wallpaperVideoMuted?: boolean;
+  wallpaperPlaybackRate?: number;
+}
+
+export interface WallpaperRecord {
+  id: string;
+  name: string;
+  filePath: string;
+  mime: string;
+  mediaKind?: WallpaperMediaKind;
+  width: number | null;
+  height: number | null;
+  bytesSize: number;
+  createdAt: number;
+}
+
+export interface WorkshopWallpaperItem {
+  id: string;
+  title: string;
+  itemType?: WorkshopItemType | string;
+  workshopType?: WorkshopItemType | string;
+  type?: WorkshopItemType | string;
+  playbackMode: WorkshopPlaybackMode;
+  hasPreview?: boolean;
+  preview?: string | null;
+  previewPath?: string | null;
+  file?: string | null;
+  contentRating?: string;
+  tags?: string[];
+}
+
+export interface WallpaperEngineScanResult {
+  detectedDirs: string[];
+  items: WorkshopWallpaperItem[];
+}
+
+export function getKsMediaUrl(
+  source: "local" | "workshop",
+  id: string,
+  asset: "media" | "preview" = "media",
+): string {
+  const encodedId = encodeURIComponent(id);
+  const suffix = source === "workshop" ? `/${asset}` : "";
+  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const isHttpTauriLocalhost =
+    typeof window !== "undefined" &&
+    window.location?.protocol === "http:" &&
+    window.location?.hostname === "tauri.localhost";
+  if (isWindows || isHttpTauriLocalhost) {
+    return `http://ks-media.localhost/${source}/${encodedId}${suffix}`;
+  }
+  return `ks-media://localhost/${source}/${encodedId}${suffix}`;
+}
+
 export type ModelRole = "main" | "reasoner" | "vision" | "fast";
 export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini";
 
@@ -117,6 +199,18 @@ export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   settingsGet: () => invoke<AppSettings>("settings_get"),
   settingsSet: (settings: AppSettings) => invoke<void>("settings_set", { settings }),
+  appearanceGet: () => invoke<AppearanceSettings>("appearance_get"),
+  appearanceSet: (appearance: AppearanceSettings) =>
+    invoke<AppearanceSettings>("appearance_set", { appearance }),
+  wallpaperList: () => invoke<WallpaperRecord[]>("wallpaper_list"),
+  wallpaperImport: (path: string) => invoke<WallpaperRecord>("wallpaper_import", { path }),
+  wallpaperDelete: (id: string) => invoke<void>("wallpaper_delete", { id }),
+  wallpaperReadBytes: (id: string): Promise<Uint8Array> =>
+    invoke<RawBinaryBytes>("wallpaper_read_bytes", { id }).then(toBinaryUint8Array),
+  wallpaperEngineScan: (customDir?: string | null) =>
+    invoke<WallpaperEngineScanResult>("wallpaper_engine_scan", {
+      customDir: customDir ?? null,
+    }),
   providersList: () => invoke<ProviderView[]>("providers_list"),
   providerUpsert: (input: ProviderInput) => invoke<ProviderView>("provider_upsert", { input }),
   providerDelete: (id: string) => invoke<void>("provider_delete", { id }),
@@ -605,8 +699,9 @@ export const api = {
     invoke<S2ApiKeyStatus>("research_s2_key_set", { apiKey: apiKey ?? null }),
 };
 
-export function getSandboxArtifactUrl(artifactId: string): string {
+export function getSandboxArtifactUrl(artifactId: string, theme?: "light" | "dark"): string {
   const encodedId = encodeURIComponent(artifactId);
+  const query = theme ? `?theme=${encodeURIComponent(theme)}` : "";
   const isWindows =
     typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
   const isHttpTauriLocalhost =
@@ -614,9 +709,9 @@ export function getSandboxArtifactUrl(artifactId: string): string {
     window.location?.protocol === "http:" &&
     window.location?.hostname === "tauri.localhost";
   if (isWindows || isHttpTauriLocalhost) {
-    return `http://ks-sandbox.localhost/artifact/${encodedId}`;
+    return `http://ks-sandbox.localhost/artifact/${encodedId}${query}`;
   }
-  return `ks-sandbox://localhost/artifact/${encodedId}`;
+  return `ks-sandbox://localhost/artifact/${encodedId}${query}`;
 }
 
 export async function listenLlmEvents(handlers: {

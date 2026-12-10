@@ -422,7 +422,7 @@ export function SkillEditorModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       data-testid="skill-editor-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving) onClose();
@@ -432,7 +432,7 @@ export function SkillEditorModal({
         role="dialog"
         aria-modal="true"
         data-testid="skill-editor-modal"
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border"
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
           <h2 className="text-base font-semibold">{title}</h2>

@@ -2,6 +2,7 @@ pub mod agents_runner;
 pub mod bibtex;
 pub mod citations;
 pub mod download;
+pub mod epistemic;
 pub mod export;
 pub mod library;
 pub mod linter;
@@ -13,10 +14,12 @@ pub mod zotero;
 
 pub use agents_runner::{
     ApproveScoutCheckpointInput, ApproveScoutCheckpointResult, ClaimAuditorRunResult,
-    ExtractedManuscriptClaim, LiteratureScoutRunResult, RunClaimAuditorInput,
-    RunLiteratureScoutInput, approve_literature_scout_checkpoint, extract_manuscript_claims,
-    run_claim_citation_auditor, run_claim_citation_auditor_with_tools, run_literature_scout,
-    run_literature_scout_with_tools,
+    DatasetArchitectRunResult, ExperimentAnalystRunResult, ExtractedManuscriptClaim,
+    LiteratureScoutRunResult, RunClaimAuditorInput, RunDatasetArchitectInput,
+    RunExperimentAnalystInput, RunLiteratureScoutInput, approve_literature_scout_checkpoint,
+    extract_manuscript_claims, run_claim_citation_auditor, run_claim_citation_auditor_with_tools,
+    run_dataset_architect, run_dataset_architect_with_tools, run_experiment_analyst,
+    run_experiment_analyst_with_tools, run_literature_scout, run_literature_scout_with_tools,
 };
 
 pub use bibtex::{
@@ -30,6 +33,10 @@ pub use citations::{
 pub use download::{
     DownloadPolicy, download_pdf_with_policy, ingest_local_pdf_into_library,
     research_paper_import_local_pdf, research_paper_ingest_pdf, verify_pdf_magic_bytes,
+};
+pub use epistemic::{
+    EpistemicMode, EpistemicValidateInput, EpistemicValidationReport, EpistemicViolation,
+    build_epistemic_contract_block, extract_explicit_dois, validate_epistemic_output,
 };
 pub use export::research_compare_matrix_export_csv;
 pub use library::{
@@ -50,14 +57,18 @@ pub use providers::{
 };
 pub use types::*;
 pub use workbench::{
-    CharterStatus, ClaimAudit, ClaimAuditStatus, ClaimAuditUpsertInput, ManuscriptSection,
-    ManuscriptSectionStatus, ManuscriptSectionUpsertInput, PaperEvidence, PaperEvidenceUpsertInput,
-    ResearchCharter, ResearchCharterUpsertInput, ResearchScreening, ResearchScreeningUpsertInput,
-    ResultFact, ResultFactImportReport, ResultFactStatus, ResultFactUpsertInput,
-    ScreeningDecisionItem, ScreeningStage, batch_decide_screening, get_charter,
+    CharterStatus, ClaimAudit, ClaimAuditStatus, ClaimAuditUpsertInput, DatasetRole,
+    DatasetSpecStatus, ExperimentPlanStatus, ManuscriptSection, ManuscriptSectionStatus,
+    ManuscriptSectionUpsertInput, PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter,
+    ResearchCharterUpsertInput, ResearchDatasetSpec, ResearchDatasetSpecUpsertInput,
+    ResearchExperimentPlan, ResearchExperimentPlanUpsertInput, ResearchScreening,
+    ResearchScreeningUpsertInput, ResultFact, ResultFactImportReport, ResultFactStatus,
+    ResultFactUpsertInput, ScreeningDecisionItem, ScreeningStage, batch_decide_screening,
+    delete_dataset_spec, delete_experiment_plan, find_existing_dataset_spec, get_charter,
     import_result_facts_from_csv, import_result_facts_from_file, import_result_facts_from_json,
-    list_claim_audits, list_manuscript_sections, list_paper_evidence, list_result_facts,
-    list_screening, upsert_charter, upsert_claim_audit, upsert_manuscript_section,
+    list_claim_audits, list_dataset_specs, list_experiment_plans, list_manuscript_sections,
+    list_paper_evidence, list_result_facts, list_screening, upsert_charter, upsert_claim_audit,
+    upsert_dataset_spec, upsert_experiment_plan, upsert_manuscript_section,
     upsert_paper_evidence, upsert_result_fact, upsert_screening,
 };
 pub use workbench_commands::{

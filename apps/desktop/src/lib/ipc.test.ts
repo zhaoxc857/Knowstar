@@ -5,7 +5,14 @@ import { I18nextProvider } from "react-i18next";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { isLegacyFormatError, useErrorText } from "@/lib/errors";
-import { api, type Course, type ImportEvent, type Material, type StudyPlan } from "@/lib/ipc";
+import {
+  api,
+  getKsMediaUrl,
+  type Course,
+  type ImportEvent,
+  type Material,
+  type StudyPlan,
+} from "@/lib/ipc";
 import { loadPdfDocument, toUint8Array } from "@/lib/pdf";
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
@@ -152,10 +159,12 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     expect(Array.from(toUint8Array(ab))).toEqual([4, 5, 6]);
 
     const source = new Uint8Array([10, 20, 30]);
-    const task = loadPdfDocument(source) as unknown as { opts: { data: Uint8Array } };
+    const task = loadPdfDocument(source);
     expect(task.opts.data).toBeInstanceOf(Uint8Array);
     expect(task.opts.data).not.toBe(source);
     expect(Array.from(task.opts.data)).toEqual([10, 20, 30]);
+    const doc = await task.promise;
+    expect(doc.numPages).toBe(1);
 
     mockIPC((cmd) => {
       if (cmd === "material_read_bytes") {
@@ -263,5 +272,25 @@ describe("M1 IPC contract & PDF/error helpers", () => {
       args: { markdown: "---\nname: Demo\n---\nBody", filename: "demo.md" },
     });
     expect(calls[4]).toEqual({ cmd: "skill_delete_custom", args: { slug: "custom.demo" } });
+  });
+
+  it("builds ks-media streaming URLs and invokes wallpaper_engine_scan", async () => {
+    expect(getKsMediaUrl("local", "wp-123")).toMatch(/\/local\/wp-123$/);
+    expect(getKsMediaUrl("workshop", "998877", "preview")).toMatch(
+      /\/workshop\/998877\/preview$/,
+    );
+
+    let capturedArgs: unknown = null;
+    mockIPC((cmd, args) => {
+      if (cmd === "wallpaper_engine_scan") {
+        capturedArgs = args;
+        return { detectedDirs: ["C:\\Steam"], items: [] };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const res = await api.wallpaperEngineScan("D:\\Workshop\\431960");
+    expect(res.detectedDirs).toEqual(["C:\\Steam"]);
+    expect(capturedArgs).toEqual({ customDir: "D:\\Workshop\\431960" });
   });
 });

@@ -13,6 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::llm::{ChatMessage, TextCompletionRequest, Usage};
 use crate::providers;
 use crate::research::bibtex::build_academic_bibliography;
+use crate::research::epistemic::{EpistemicMode, EpistemicValidationReport};
 use crate::research::library::{
     create_or_dedup_paper, normalize_arxiv_id, normalize_doi, research_note_list,
     research_paper_list, research_project_add_paper, research_project_get,
@@ -23,10 +24,11 @@ use crate::research::types::{
 };
 use crate::research::workbench::{
     CharterStatus, ClaimAudit, ClaimAuditStatus, ManuscriptSection, ManuscriptSectionStatus,
-    PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter, ResearchScreening, ResultFact,
-    ScreeningDecisionItem, ScreeningStage, batch_decide_screening, get_charter, list_claim_audits,
-    list_manuscript_sections, list_paper_evidence, list_result_facts, list_screening, sha256_hex,
-    upsert_paper_evidence,
+    PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter, ResearchDatasetSpec,
+    ResearchExperimentPlan, ResearchScreening, ResultFact, ScreeningDecisionItem, ScreeningStage,
+    batch_decide_screening, get_charter, list_claim_audits, list_dataset_specs,
+    list_experiment_plans, list_manuscript_sections, list_paper_evidence, list_result_facts,
+    list_screening, sha256_hex, upsert_paper_evidence,
 };
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
@@ -60,6 +62,8 @@ pub struct RunLiteratureScoutInput {
     pub task_goal: Option<String>,
     #[serde(default)]
     pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
     #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
@@ -104,6 +108,8 @@ pub struct RunClaimAuditorInput {
     pub force_recheck: bool,
     #[serde(default)]
     pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
     #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
@@ -448,6 +454,7 @@ pub async fn run_literature_scout_with_tools(
             budgets_override,
             temperature: Some(0.2),
             max_tokens_per_turn: None,
+            epistemic_mode: req.epistemic_mode,
         },
         tool_registry,
         &cancel,
@@ -1103,6 +1110,7 @@ pub async fn run_claim_citation_auditor_with_tools(
             budgets_override,
             temperature: Some(0.0),
             max_tokens_per_turn: None,
+            epistemic_mode: req.epistemic_mode.or(Some(EpistemicMode::Grounded)),
         },
         tool_registry,
         &cancel,
@@ -1207,6 +1215,8 @@ pub struct RunManuscriptDrafterInput {
     #[serde(default)]
     pub custom_prompt: Option<String>,
     #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
+    #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
     pub max_turns: Option<u32>,
@@ -1310,6 +1320,8 @@ pub struct RunDesignAdvisorInput {
     pub question: Option<String>,
     #[serde(default)]
     pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
     #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
@@ -1881,6 +1893,7 @@ pub async fn run_manuscript_drafter_with_tools(
             budgets_override,
             temperature: Some(0.25),
             max_tokens_per_turn: None,
+            epistemic_mode: req.epistemic_mode.or(Some(EpistemicMode::Grounded)),
         },
         tool_registry,
         &cancel,
@@ -3126,6 +3139,7 @@ pub async fn run_design_advisor_with_tools(
             budgets_override,
             temperature,
             max_tokens_per_turn: None,
+            epistemic_mode: req.epistemic_mode,
         },
         tool_registry,
         &cancel,
@@ -3235,6 +3249,663 @@ pub async fn run_design_advisor_with_tools(
         charter_locked,
         patch_applied,
         proposed_patch,
+    })
+}
+
+// ============================================================================
+// 6. DatasetArchitectAgent & ExperimentAnalystAgent Orchestrators (R6)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunDatasetArchitectInput {
+    pub project_id: String,
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub task_goal: Option<String>,
+    #[serde(default)]
+    pub dataset_name: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
+    #[serde(default)]
+    pub out_lang: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatasetArchitectRunResult {
+    pub task: TaskView,
+    pub role_used: ModelRole,
+    pub outcome: AgentLoopOutcome,
+    pub specs: Vec<ResearchDatasetSpec>,
+    pub epistemic_report: Option<EpistemicValidationReport>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunExperimentAnalystInput {
+    pub project_id: String,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub focus: Option<String>,
+    #[serde(default)]
+    pub task_goal: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    #[serde(default)]
+    pub epistemic_mode: Option<EpistemicMode>,
+    #[serde(default)]
+    pub out_lang: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub max_tool_calls: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExperimentAnalystRunResult {
+    pub task: TaskView,
+    pub role_used: ModelRole,
+    pub outcome: AgentLoopOutcome,
+    pub plans: Vec<ResearchExperimentPlan>,
+    pub epistemic_report: Option<EpistemicValidationReport>,
+}
+
+fn format_dataset_specs_summary(specs: &[ResearchDatasetSpec]) -> String {
+    if specs.is_empty() {
+        return "No dataset specifications registered yet in research_dataset_spec.".to_string();
+    }
+    let mut lines = Vec::with_capacity(specs.len() + 1);
+    lines.push(format!("Registered dataset specs ({}):", specs.len()));
+    for s in specs.iter().take(40) {
+        lines.push(format!(
+            "- [id={} | role={} | status={}] {} | provenance={} | sampleTarget={} | license={}\n  schema={}\n  split={}\n  leakageChecks={}",
+            s.id,
+            s.role.as_str(),
+            s.status.as_str(),
+            s.name,
+            s.source_provenance.as_deref().unwrap_or("-"),
+            s.sample_size_target.as_deref().unwrap_or("-"),
+            s.license.as_deref().unwrap_or("-"),
+            truncate_text(&s.schema_json, 300),
+            truncate_text(&s.split_strategy_json, 300),
+            truncate_text(&s.leakage_checks_json, 300),
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_experiment_plans_summary(plans: &[ResearchExperimentPlan]) -> String {
+    if plans.is_empty() {
+        return "No experiment plans registered yet in research_experiment_plan.".to_string();
+    }
+    let mut lines = Vec::with_capacity(plans.len() + 1);
+    lines.push(format!("Registered experiment plans ({}):", plans.len()));
+    for p in plans.iter().take(30) {
+        lines.push(format!(
+            "- [id={} | status={}] {} | hypothesis={} | boundFactCodes=[{}]\n  baselines={}\n  ablations={}\n  metrics={}\n  stats={}",
+            p.id,
+            p.status.as_str(),
+            p.title,
+            p.hypothesis_ref.as_deref().unwrap_or("-"),
+            p.bound_fact_codes.join(", "),
+            truncate_text(&p.baselines_json, 240),
+            truncate_text(&p.ablations_json, 240),
+            truncate_text(&p.metrics_json, 240),
+            truncate_text(&p.statistical_tests_json, 240),
+        ));
+    }
+    lines.join("\n")
+}
+
+pub async fn run_dataset_architect(
+    state: &Arc<AppState>,
+    req: RunDatasetArchitectInput,
+    emit: TaskEmitter,
+) -> AppResult<DatasetArchitectRunResult> {
+    let tools = ToolRegistry::with_research_tools();
+    run_dataset_architect_with_tools(state, req, &tools, emit).await
+}
+
+pub async fn run_dataset_architect_with_tools(
+    state: &Arc<AppState>,
+    req: RunDatasetArchitectInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+) -> AppResult<DatasetArchitectRunResult> {
+    let project_id = req.project_id.trim().to_string();
+    if project_id.is_empty() {
+        return Err(AppError::invalid_input("projectId cannot be empty"));
+    }
+
+    let role_used = ModelRole::Main;
+
+    let (
+        out_lang,
+        effective_epistemic,
+        charter_ctx,
+        paper_evidence_ctx,
+        dataset_specs_ctx,
+        task_view,
+        step_id,
+    ) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let project = research_project_get(&conn, &project_id)?;
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
+        let charter = get_charter(&conn, &project_id)?;
+        let effective_epistemic = req
+            .epistemic_mode
+            .or_else(|| charter.as_ref().map(|c| c.epistemic_mode))
+            .unwrap_or(EpistemicMode::Exploration);
+
+        let project_papers = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                project_id: Some(project_id.clone()),
+                limit: Some(200),
+                ..Default::default()
+            }),
+        )?
+        .items;
+        let evidence = list_paper_evidence(&conn, &project_id)?;
+        let specs = list_dataset_specs(&conn, &project_id)?;
+
+        let charter_ctx = format_full_charter_context(&project.title, charter.as_ref());
+        let notes_empty: HashMap<String, Vec<PaperNoteView>> = HashMap::new();
+        let paper_evidence_ctx =
+            format_paper_evidence_context(&project_papers, &evidence, &notes_empty, false);
+        let dataset_specs_ctx = format_dataset_specs_summary(&specs);
+
+        let task_id = Uuid::now_v7().to_string();
+        let step_id = Uuid::now_v7().to_string();
+        let title = format!("Dataset Architect · {}", project.title);
+        let params_json = serde_json::to_string(&json!({
+            "agentId": "dataset-architect",
+            "projectId": &project_id,
+            "epistemicMode": effective_epistemic.as_str(),
+            "outLang": &out_lang,
+        }))?;
+        let steps = vec![NewTaskStep {
+            id: step_id.clone(),
+            step_key: "dataset_architect".to_string(),
+            ord: 0,
+            title: "Dataset Architect & Curation Specialist".to_string(),
+            step_kind: "agent_loop".to_string(),
+            input_json: json!({
+                "agentId": "dataset-architect",
+                "projectId": &project_id,
+            })
+            .to_string(),
+        }];
+
+        let task_view = create_task_with_steps(
+            &mut conn,
+            &task_id,
+            "agent",
+            Some("dataset-architect"),
+            "research_project",
+            &project_id,
+            &title,
+            &params_json,
+            3_500,
+            2_000,
+            0.0,
+            &steps,
+        )?;
+
+        (
+            out_lang,
+            effective_epistemic,
+            charter_ctx,
+            paper_evidence_ctx,
+            dataset_specs_ctx,
+            task_view,
+            step_id,
+        )
+    };
+
+    let task_id = task_view.id.clone();
+    let cancel = register_resume_token(state, &task_id)?;
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        checkpoint_step_running(&conn, &task_id, &step_id)?;
+    }
+    emit(TaskEvent::StepStarted {
+        task_id: task_id.clone(),
+        step_id: step_id.clone(),
+        step_key: "dataset_architect".to_string(),
+        title: "Dataset Architect".to_string(),
+        completed_steps: 0,
+        total_steps: 1,
+    });
+
+    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
+        Some(AgentBudgets {
+            max_turns: req.max_turns.unwrap_or(0),
+            max_tool_calls: req.max_tool_calls.unwrap_or(0),
+            max_total_tokens: 0,
+        })
+    } else {
+        None
+    };
+
+    let mut goal = req
+        .task_goal
+        .as_deref()
+        .or(req.focus.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            "Design, verify, and audit primary/benchmark dataset schemas, train-val-test splits, decontamination leakage checks, and bias notes for the research charter, then persist specs via upsert_dataset_spec."
+                .to_string()
+        });
+    if let Some(ds_name) = req
+        .dataset_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        goal = format!("Target Dataset: {ds_name}\n{goal}");
+    }
+
+    let loop_res = run_agent_loop(
+        state,
+        AgentLoopRequest {
+            agent_id: "dataset-architect".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: project_id.clone(),
+            task_id: Some(task_id.clone()),
+            step_id: Some(step_id.clone()),
+            session_id: None,
+            role_override: Some(role_used),
+            out_lang,
+            prompt_context: json!({
+                "charterContext": charter_ctx,
+                "paperEvidenceContext": paper_evidence_ctx,
+                "datasetSpecsContext": dataset_specs_ctx,
+                "taskGoal": goal,
+                "customPrompt": req.custom_prompt,
+            }),
+            budgets_override,
+            temperature: Some(0.25),
+            max_tokens_per_turn: None,
+            epistemic_mode: Some(effective_epistemic),
+        },
+        tool_registry,
+        &cancel,
+    )
+    .await;
+
+    let outcome = match loop_res {
+        Ok(o) => o,
+        Err(err) => {
+            unregister_task_token(state, &task_id);
+            if err.code == "cancelled" || cancel.is_cancelled() {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    mark_task_cancelled(&mut conn, &task_id)?
+                };
+                emit(TaskEvent::Cancelled { task: view });
+            } else {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let _ = checkpoint_step_failed(
+                        &mut conn,
+                        &task_id,
+                        &step_id,
+                        err.code,
+                        &err.message,
+                    );
+                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
+                };
+                emit(TaskEvent::Failed {
+                    task: view,
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    unregister_task_token(state, &task_id);
+
+    let outcome_json = serde_json::to_string(&outcome)?;
+    let (done_cnt, total_cnt, completed_view, specs_after) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (done_cnt, total_cnt) = checkpoint_step_completed(
+            &mut conn,
+            &task_id,
+            &step_id,
+            &outcome_json,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.cost_cny,
+        )?;
+        let completed_view = finalize_task_completed(&conn, &task_id, None)?;
+        let specs_after = list_dataset_specs(&conn, &project_id)?;
+        (done_cnt, total_cnt, completed_view, specs_after)
+    };
+
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.clone(),
+        step_id,
+        step_key: "dataset_architect".to_string(),
+        completed_steps: done_cnt,
+        total_steps: total_cnt,
+    });
+    emit(TaskEvent::Completed {
+        task: completed_view.clone(),
+        artifact_id: None,
+    });
+
+    let epistemic_report = outcome.epistemic_report.clone();
+    Ok(DatasetArchitectRunResult {
+        task: completed_view,
+        role_used,
+        outcome,
+        specs: specs_after,
+        epistemic_report,
+    })
+}
+
+pub async fn run_experiment_analyst(
+    state: &Arc<AppState>,
+    req: RunExperimentAnalystInput,
+    emit: TaskEmitter,
+) -> AppResult<ExperimentAnalystRunResult> {
+    let tools = ToolRegistry::with_research_tools();
+    run_experiment_analyst_with_tools(state, req, &tools, emit).await
+}
+
+pub async fn run_experiment_analyst_with_tools(
+    state: &Arc<AppState>,
+    req: RunExperimentAnalystInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+) -> AppResult<ExperimentAnalystRunResult> {
+    let project_id = req.project_id.trim().to_string();
+    if project_id.is_empty() {
+        return Err(AppError::invalid_input("projectId cannot be empty"));
+    }
+
+    let (
+        out_lang,
+        role_used,
+        effective_epistemic,
+        charter_ctx,
+        dataset_specs_ctx,
+        result_facts_summary,
+        experiment_plans_ctx,
+        task_view,
+        step_id,
+    ) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let project = research_project_get(&conn, &project_id)?;
+        let app_settings = settings::get_settings(&conn)?;
+        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
+        let role_used = if resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Reasoner).is_ok() {
+            ModelRole::Reasoner
+        } else {
+            ModelRole::Main
+        };
+        let effective_epistemic = req.epistemic_mode.unwrap_or(EpistemicMode::Grounded);
+
+        let charter = get_charter(&conn, &project_id)?;
+        let specs = list_dataset_specs(&conn, &project_id)?;
+        let facts = list_result_facts(&conn, &project_id)?;
+        let plans = list_experiment_plans(&conn, &project_id)?;
+
+        let charter_ctx = format_full_charter_context(&project.title, charter.as_ref());
+        let dataset_specs_ctx = format_dataset_specs_summary(&specs);
+        let result_facts_summary = format_result_facts_summary(&facts);
+        let experiment_plans_ctx = format_experiment_plans_summary(&plans);
+
+        let task_id = Uuid::now_v7().to_string();
+        let step_id = Uuid::now_v7().to_string();
+        let title = format!("Experiment Analyst · {}", project.title);
+        let params_json = serde_json::to_string(&json!({
+            "agentId": "experiment-analyst",
+            "projectId": &project_id,
+            "planId": &req.plan_id,
+            "roleUsed": role_used,
+            "epistemicMode": effective_epistemic.as_str(),
+            "outLang": &out_lang,
+        }))?;
+        let steps = vec![NewTaskStep {
+            id: step_id.clone(),
+            step_key: "experiment_analyst".to_string(),
+            ord: 0,
+            title: "Experiment Matrix & Empirical Analyst".to_string(),
+            step_kind: "agent_loop".to_string(),
+            input_json: json!({
+                "agentId": "experiment-analyst",
+                "projectId": &project_id,
+            })
+            .to_string(),
+        }];
+
+        let task_view = create_task_with_steps(
+            &mut conn,
+            &task_id,
+            "agent",
+            Some("experiment-analyst"),
+            "research_project",
+            &project_id,
+            &title,
+            &params_json,
+            3_500,
+            2_000,
+            0.0,
+            &steps,
+        )?;
+
+        (
+            out_lang,
+            role_used,
+            effective_epistemic,
+            charter_ctx,
+            dataset_specs_ctx,
+            result_facts_summary,
+            experiment_plans_ctx,
+            task_view,
+            step_id,
+        )
+    };
+
+    let task_id = task_view.id.clone();
+    let cancel = register_resume_token(state, &task_id)?;
+    emit(TaskEvent::Started {
+        task: task_view.clone(),
+    });
+
+    {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        checkpoint_step_running(&conn, &task_id, &step_id)?;
+    }
+    emit(TaskEvent::StepStarted {
+        task_id: task_id.clone(),
+        step_id: step_id.clone(),
+        step_key: "experiment_analyst".to_string(),
+        title: "Experiment Analyst".to_string(),
+        completed_steps: 0,
+        total_steps: 1,
+    });
+
+    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
+        Some(AgentBudgets {
+            max_turns: req.max_turns.unwrap_or(0),
+            max_tool_calls: req.max_tool_calls.unwrap_or(0),
+            max_total_tokens: 0,
+        })
+    } else {
+        None
+    };
+
+    let mut goal = req
+        .task_goal
+        .as_deref()
+        .or(req.focus.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            "Design compute-fair baseline and ablation matrices tied to charter hypotheses, verify SHA-256 result_fact metrics, specify statistical tests, attribute anomalies, and persist via upsert_experiment_plan."
+                .to_string()
+        });
+    if let Some(pid) = req
+        .plan_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        goal = format!("Target Experiment Plan ID: {pid}\n{goal}");
+    }
+
+    let loop_res = run_agent_loop(
+        state,
+        AgentLoopRequest {
+            agent_id: "experiment-analyst".to_string(),
+            scope_kind: "research_project".to_string(),
+            scope_id: project_id.clone(),
+            task_id: Some(task_id.clone()),
+            step_id: Some(step_id.clone()),
+            session_id: None,
+            role_override: Some(role_used),
+            out_lang,
+            prompt_context: json!({
+                "charterContext": charter_ctx,
+                "datasetSpecsContext": dataset_specs_ctx,
+                "resultFactsSummary": result_facts_summary,
+                "experimentPlansContext": experiment_plans_ctx,
+                "taskGoal": goal,
+                "customPrompt": req.custom_prompt,
+            }),
+            budgets_override,
+            temperature: Some(0.15),
+            max_tokens_per_turn: None,
+            epistemic_mode: Some(effective_epistemic),
+        },
+        tool_registry,
+        &cancel,
+    )
+    .await;
+
+    let outcome = match loop_res {
+        Ok(o) => o,
+        Err(err) => {
+            unregister_task_token(state, &task_id);
+            if err.code == "cancelled" || cancel.is_cancelled() {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    mark_task_cancelled(&mut conn, &task_id)?
+                };
+                emit(TaskEvent::Cancelled { task: view });
+            } else {
+                let view = {
+                    let mut conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let _ = checkpoint_step_failed(
+                        &mut conn,
+                        &task_id,
+                        &step_id,
+                        err.code,
+                        &err.message,
+                    );
+                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
+                };
+                emit(TaskEvent::Failed {
+                    task: view,
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+            }
+            return Err(err);
+        }
+    };
+
+    unregister_task_token(state, &task_id);
+
+    let outcome_json = serde_json::to_string(&outcome)?;
+    let (done_cnt, total_cnt, completed_view, plans_after) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (done_cnt, total_cnt) = checkpoint_step_completed(
+            &mut conn,
+            &task_id,
+            &step_id,
+            &outcome_json,
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.cost_cny,
+        )?;
+        let completed_view = finalize_task_completed(&conn, &task_id, None)?;
+        let plans_after = list_experiment_plans(&conn, &project_id)?;
+        (done_cnt, total_cnt, completed_view, plans_after)
+    };
+
+    emit(TaskEvent::StepCompleted {
+        task_id: task_id.clone(),
+        step_id,
+        step_key: "experiment_analyst".to_string(),
+        completed_steps: done_cnt,
+        total_steps: total_cnt,
+    });
+    emit(TaskEvent::Completed {
+        task: completed_view.clone(),
+        artifact_id: None,
+    });
+
+    let epistemic_report = outcome.epistemic_report.clone();
+    Ok(ExperimentAnalystRunResult {
+        task: completed_view,
+        role_used,
+        outcome,
+        plans: plans_after,
+        epistemic_report,
     })
 }
 

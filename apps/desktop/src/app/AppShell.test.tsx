@@ -1,7 +1,14 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import type { TaskView } from "@/lib/ipc";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_APPEARANCE } from "@/app/useAppearance";
+import type {
+  AppearanceSettings,
+  AppSettings,
+  TaskView,
+  WallpaperEngineScanResult,
+  WallpaperRecord,
+} from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
 import { AppShell } from "./AppShell";
@@ -29,13 +36,20 @@ function makeTask(id: string, status: TaskView["status"]): TaskView {
   };
 }
 
-describe("AppShell sidebar tasks trigger & badge", () => {
+describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
   afterEach(() => {
     clearMocks();
+    vi.restoreAllMocks();
+    window.localStorage?.removeItem("knowstar.sidebarCollapsed");
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+    delete document.documentElement.dataset.wallpaperPaused;
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: false,
+    });
   });
 
-  it("displays active task count on sidebar-tasks-badge and opens TaskDrawer on click", async () => {
+  it("displays active task count on sidebar-tasks-badge, renders topbar quick HUD, and opens TaskDrawer", async () => {
     const tasks: TaskView[] = [
       makeTask("t_run", "running"),
       makeTask("t_pause", "paused"),
@@ -67,6 +81,13 @@ describe("AppShell sidebar tasks trigger & badge", () => {
 
     renderWithProviders(<AppShell />, { route: "/", path: "/" });
 
+    expect(screen.getByTestId("app-topbar")).toBeInTheDocument();
+    expect(screen.getByTestId("quick-appearance-trigger")).toBeInTheDocument();
+
+    // Ensure singleton title attributes for E2E T1-M0-03 compatibility
+    expect(screen.getByTitle("切换语言")).toBeInTheDocument();
+    expect(screen.getByTitle("切换主题")).toBeInTheDocument();
+
     const badge = await screen.findByTestId("sidebar-tasks-badge");
     expect(badge).toHaveTextContent("3");
 
@@ -76,5 +97,213 @@ describe("AppShell sidebar tasks trigger & badge", () => {
     expect(await screen.findByTestId("task-drawer")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Task t_run" })).toBeInTheDocument();
     expect(useTaskDrawerStore.getState().isOpen).toBe(true);
+  });
+
+  it("toggles sidebar collapse (w-56 <-> w-16), stacks footer vertically, syncs preset polarity, and revokes wallpaper blob URLs", async () => {
+    let settings: AppSettings = {
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "dark",
+      roles: {},
+      onboardingCompleted: true,
+    };
+    let appearance: AppearanceSettings = {
+      ...DEFAULT_APPEARANCE,
+      themePreset: "midnight-aurora",
+      wallpaperKind: "local",
+      wallpaperId: "wp-1",
+    };
+    const wallpapers: WallpaperRecord[] = [
+      {
+        id: "wp-1",
+        name: "nebula",
+        filePath: "C:\\data\\wallpapers\\wp-1.png",
+        mime: "image/png",
+        width: 1920,
+        height: 1080,
+        bytesSize: 16,
+        createdAt: 1000,
+      },
+    ];
+
+    const createSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockImplementation(() => "blob:knowstar/wp-1");
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "settings_set") {
+        settings = (args as { settings: AppSettings }).settings;
+        return undefined;
+      }
+      if (cmd === "appearance_get") return appearance;
+      if (cmd === "appearance_set") {
+        appearance = (args as { appearance: AppearanceSettings }).appearance;
+        return appearance;
+      }
+      if (cmd === "wallpaper_list") return wallpapers;
+      if (cmd === "wallpaper_read_bytes") return new Uint8Array([137, 80, 78, 71]);
+      if (cmd === "task_list") return [];
+      if (cmd === "providers_list") return [];
+      if (cmd === "usage_summary") {
+        return {
+          todayPromptTokens: 0,
+          todayCompletionTokens: 0,
+          todayCostCny: 0.12,
+          totalPromptTokens: 0,
+          totalCompletionTokens: 0,
+          totalCostCny: 0.12,
+          totalRequests: 1,
+        };
+      }
+      return undefined;
+    });
+
+    const { unmount } = renderWithProviders(<AppShell />, { route: "/", path: "/" });
+
+    // Local wallpaper blob URL created
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId("wallpaper-local-image")).toHaveAttribute(
+      "src",
+      "blob:knowstar/wp-1",
+    );
+
+    const sidebar = screen.getByTestId("app-sidebar");
+    expect(sidebar.className).toContain("w-56");
+
+    // Collapse sidebar -> w-16 + vertical footer + compact ModelQuotaCard
+    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
+    expect(sidebar.className).toContain("w-16");
+    expect(screen.getByTestId("sidebar-footer").className).toContain("flex-col");
+    expect(screen.getByTestId("model-quota-card")).toBeInTheDocument();
+    expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("¥0.12");
+
+    // Toggling dark -> light while on fixed-dark midnight-aurora switches preset to ios26-frost
+    fireEvent.click(screen.getByTitle("切换主题"));
+    await waitFor(() => expect(settings.theme).toBe("light"));
+    await waitFor(() => expect(appearance.themePreset).toBe("ios26-frost"));
+
+    // Unmount revokes the blob URL
+    unmount();
+    expect(revokeSpy).toHaveBeenCalledWith("blob:knowstar/wp-1");
+  });
+
+  it("streams video wallpapers via ks-media, auto-pauses on visibilitychange/window blur, and renders workshop ambient fallback", async () => {
+    let appearance: AppearanceSettings = {
+      ...DEFAULT_APPEARANCE,
+      themePreset: "custom",
+      wallpaperKind: "local",
+      wallpaperId: "wp-vid-1",
+    };
+    const wallpapers: WallpaperRecord[] = [
+      {
+        id: "wp-vid-1",
+        name: "starlight-loop.mp4",
+        filePath: "C:\\data\\wallpapers\\wp-vid-1.mp4",
+        mime: "video/mp4",
+        mediaKind: "video",
+        width: 1920,
+        height: 1080,
+        bytesSize: 24_000_000,
+        createdAt: 2000,
+      },
+    ];
+    const scanResult: WallpaperEngineScanResult = {
+      detectedDirs: ["C:\\Steam\\steamapps\\workshop\\content\\431960"],
+      items: [
+        {
+          id: "we-scene-99",
+          title: "Cyberpunk Rain Scene",
+          itemType: "scene",
+          playbackMode: "preview_ambient_fallback",
+          hasPreview: true,
+        },
+      ],
+    };
+
+    const pauseSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "pause")
+      .mockImplementation(() => {});
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockImplementation(() => Promise.resolve());
+    let readBytesCalled = false;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") {
+        return { uiLang: "zh-CN", outputLang: null, theme: "dark", roles: {}, onboardingCompleted: true };
+      }
+      if (cmd === "appearance_get") return appearance;
+      if (cmd === "appearance_set") {
+        appearance = (args as { appearance: AppearanceSettings }).appearance;
+        return appearance;
+      }
+      if (cmd === "wallpaper_list") return wallpapers;
+      if (cmd === "wallpaper_read_bytes") {
+        readBytesCalled = true;
+        return new Uint8Array([]);
+      }
+      if (cmd === "wallpaper_engine_scan") return scanResult;
+      if (cmd === "task_list") return [];
+      if (cmd === "providers_list") return [];
+      return undefined;
+    });
+
+    const { unmount } = renderWithProviders(<AppShell />, { route: "/", path: "/" });
+
+    const video = await screen.findByTestId("wallpaper-video-player");
+    expect(video.getAttribute("src")).toContain("ks-media");
+    expect(video.getAttribute("src")).toContain("/local/wp-vid-1");
+    expect(readBytesCalled).toBe(false);
+    expect(document.documentElement.dataset.wallpaperPaused).toBe("false");
+
+    // Window blur triggers power-save auto-pause
+    pauseSpy.mockClear();
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    await waitFor(() => expect(document.documentElement.dataset.wallpaperPaused).toBe("true"));
+    expect(pauseSpy).toHaveBeenCalled();
+
+    // Window focus resumes playback
+    playSpy.mockClear();
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(document.documentElement.dataset.wallpaperPaused).toBe("false"));
+    expect(playSpy).toHaveBeenCalled();
+
+    // Document visibility hidden triggers power-save auto-pause
+    pauseSpy.mockClear();
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: true,
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(document.documentElement.dataset.wallpaperPaused).toBe("true"));
+    expect(pauseSpy).toHaveBeenCalled();
+
+    unmount();
+
+    // Workshop scene item renders ambient fallback container
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: false,
+    });
+    appearance = {
+      ...DEFAULT_APPEARANCE,
+      themePreset: "custom",
+      wallpaperKind: "workshop",
+      wallpaperId: "we-scene-99",
+    };
+
+    renderWithProviders(<AppShell />, { route: "/", path: "/" });
+    expect(await screen.findByTestId("wallpaper-workshop-ambient")).toBeInTheDocument();
+    expect(screen.getByTestId("wallpaper-workshop-preview").getAttribute("src")).toContain(
+      "/workshop/we-scene-99/preview",
+    );
   });
 });

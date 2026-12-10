@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { router } from "@/app/router";
+import { preloadRouteForPathname, router } from "@/app/router";
 import { CompareMatrixView } from "@/features/research/CompareMatrixView";
 import { initI18n } from "@/i18n";
 import type {
@@ -637,8 +637,10 @@ function seedReaderPaperMaterial() {
 }
 
 async function renderApp(initialRoute = "/") {
+  cleanup();
   window.location.hash = `#${initialRoute}`;
   await act(async () => {
+    await preloadRouteForPathname(initialRoute);
     await router.navigate(initialRoute);
   });
   const qc = new QueryClient({

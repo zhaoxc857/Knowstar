@@ -33,6 +33,18 @@ export function SandboxFrame({
   const isDark = useDocumentDark(theme);
   const effectiveTheme: "light" | "dark" = isDark ? "dark" : "light";
 
+  const initialThemeRef = useRef<{ artifactId: string; param: "light" | "dark" | undefined }>({
+    artifactId,
+    param: theme ?? (isDark ? "dark" : undefined),
+  });
+  if (initialThemeRef.current.artifactId !== artifactId) {
+    initialThemeRef.current = {
+      artifactId,
+      param: theme ?? (isDark ? "dark" : undefined),
+    };
+  }
+  const initialSrc = getSandboxArtifactUrl(artifactId, initialThemeRef.current.param);
+
   const postThemeMessage = useCallback(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
@@ -102,10 +114,10 @@ export function SandboxFrame({
       data-testid="sandbox-frame"
       title={title}
       sandbox="allow-scripts"
-      src={getSandboxArtifactUrl(artifactId)}
+      src={initialSrc}
       onLoad={postThemeMessage}
       className={cn(
-        "h-full w-full rounded-lg border border-border bg-background",
+        "ks-glass-surface h-full w-full rounded-xl border",
         className,
       )}
     />

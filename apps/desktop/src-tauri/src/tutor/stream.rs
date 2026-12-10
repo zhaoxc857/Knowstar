@@ -365,36 +365,160 @@ pub async fn tutor_send_with_emitter(
         let mid_fwd = assistant_msg_id.clone();
 
         let forward_handle = tokio::spawn(async move {
+            const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+            const FLUSH_BYTES_THRESHOLD: usize = 256;
+
             let mut acc_content = String::new();
             let mut done_usage: Option<Usage> = None;
             let mut stream_err: Option<(String, String)> = None;
+            let mut emitted_first = false;
+            let mut pending_delta = String::new();
+            let mut pending_reasoning = String::new();
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
 
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    ChatEvent::Delta { content } => {
-                        acc_content.push_str(&content);
-                        emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
-                            stream_id: sid_fwd.clone(),
-                            session_id: sess_fwd.clone(),
-                            message_id: mid_fwd.clone(),
-                            delta: content,
-                            reasoning_delta: None,
-                        }));
+            let flush_pending = |emit: &TutorEmitter,
+                                 sid: &str,
+                                 sess: &str,
+                                 mid: &str,
+                                 p_delta: &mut String,
+                                 p_reasoning: &mut String,
+                                 deadline: &mut Option<tokio::time::Instant>| {
+                if !p_delta.is_empty() || !p_reasoning.is_empty() {
+                    let delta = std::mem::take(p_delta);
+                    let reasoning_delta = if p_reasoning.is_empty() {
+                        None
+                    } else {
+                        Some(std::mem::take(p_reasoning))
+                    };
+                    emit(TutorStreamEvent::Delta(LlmDeltaPayload {
+                        stream_id: sid.to_string(),
+                        session_id: sess.to_string(),
+                        message_id: mid.to_string(),
+                        delta,
+                        reasoning_delta,
+                    }));
+                }
+                *deadline = None;
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(dl) = flush_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        }
+                    }, if flush_deadline.is_some() => {
+                        flush_pending(
+                            &emitter_fwd,
+                            &sid_fwd,
+                            &sess_fwd,
+                            &mid_fwd,
+                            &mut pending_delta,
+                            &mut pending_reasoning,
+                            &mut flush_deadline,
+                        );
                     }
-                    ChatEvent::Reasoning { content } => {
-                        emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
-                            stream_id: sid_fwd.clone(),
-                            session_id: sess_fwd.clone(),
-                            message_id: mid_fwd.clone(),
-                            delta: String::new(),
-                            reasoning_delta: Some(content),
-                        }));
-                    }
-                    ChatEvent::Done { usage } => {
-                        done_usage = usage;
-                    }
-                    ChatEvent::Error { code, message } => {
-                        stream_err = Some((code, message));
+                    maybe_ev = rx.recv() => {
+                        match maybe_ev {
+                            Some(ChatEvent::Delta { content }) => {
+                                if content.is_empty() {
+                                    continue;
+                                }
+                                acc_content.push_str(&content);
+                                if !emitted_first {
+                                    emitted_first = true;
+                                    emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
+                                        stream_id: sid_fwd.clone(),
+                                        session_id: sess_fwd.clone(),
+                                        message_id: mid_fwd.clone(),
+                                        delta: content,
+                                        reasoning_delta: None,
+                                    }));
+                                } else {
+                                    pending_delta.push_str(&content);
+                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                        flush_pending(
+                                            &emitter_fwd,
+                                            &sid_fwd,
+                                            &sess_fwd,
+                                            &mid_fwd,
+                                            &mut pending_delta,
+                                            &mut pending_reasoning,
+                                            &mut flush_deadline,
+                                        );
+                                    } else if flush_deadline.is_none() {
+                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                    }
+                                }
+                            }
+                            Some(ChatEvent::Reasoning { content }) => {
+                                if content.is_empty() {
+                                    continue;
+                                }
+                                if !emitted_first {
+                                    emitted_first = true;
+                                    emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
+                                        stream_id: sid_fwd.clone(),
+                                        session_id: sess_fwd.clone(),
+                                        message_id: mid_fwd.clone(),
+                                        delta: String::new(),
+                                        reasoning_delta: Some(content),
+                                    }));
+                                } else {
+                                    pending_reasoning.push_str(&content);
+                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                        flush_pending(
+                                            &emitter_fwd,
+                                            &sid_fwd,
+                                            &sess_fwd,
+                                            &mid_fwd,
+                                            &mut pending_delta,
+                                            &mut pending_reasoning,
+                                            &mut flush_deadline,
+                                        );
+                                    } else if flush_deadline.is_none() {
+                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                    }
+                                }
+                            }
+                            Some(ChatEvent::Done { usage }) => {
+                                flush_pending(
+                                    &emitter_fwd,
+                                    &sid_fwd,
+                                    &sess_fwd,
+                                    &mid_fwd,
+                                    &mut pending_delta,
+                                    &mut pending_reasoning,
+                                    &mut flush_deadline,
+                                );
+                                done_usage = usage;
+                            }
+                            Some(ChatEvent::Error { code, message }) => {
+                                flush_pending(
+                                    &emitter_fwd,
+                                    &sid_fwd,
+                                    &sess_fwd,
+                                    &mid_fwd,
+                                    &mut pending_delta,
+                                    &mut pending_reasoning,
+                                    &mut flush_deadline,
+                                );
+                                stream_err = Some((code, message));
+                            }
+                            None => {
+                                flush_pending(
+                                    &emitter_fwd,
+                                    &sid_fwd,
+                                    &sess_fwd,
+                                    &mid_fwd,
+                                    &mut pending_delta,
+                                    &mut pending_reasoning,
+                                    &mut flush_deadline,
+                                );
+                                break;
+                            }
+                        }
                     }
                 }
             }

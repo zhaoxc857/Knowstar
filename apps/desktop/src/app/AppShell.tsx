@@ -8,16 +8,23 @@ import {
   Home,
   Languages,
   ListChecks,
+  Loader2,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Puzzle,
   Settings,
   Sun,
 } from "lucide-react";
-import { NavLink, Outlet, useMatch } from "react-router";
+import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
+import { AppearanceProvider } from "@/app/AppearanceProvider";
+import { isPresetIncompatibleWithTheme, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
+import { BrandLogo } from "@/components/BrandLogo";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
+import { QuickAppearancePopover } from "@/components/QuickAppearancePopover";
 import { TaskDrawer } from "@/components/TaskDrawer";
 import { OnboardingModal, OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { TutorDrawer } from "@/features/tutor/TutorDrawer";
@@ -25,6 +32,19 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+
+const SIDEBAR_COLLAPSED_KEY = "knowstar.sidebarCollapsed";
+
+function loadSidebarCollapsed(): boolean {
+  try {
+    return (
+      typeof window !== "undefined" &&
+      window.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) === "true"
+    );
+  } catch {
+    return false;
+  }
+}
 
 const NAV = [
   { to: "/", key: "home", icon: Home, end: true },
@@ -38,9 +58,12 @@ const NAV = [
 
 export function AppShell() {
   const { t } = useTranslation();
+  const location = useLocation();
   const { settings, update, resolvedTheme } = useSettings();
+  const { appearance, updateAppearance } = useAppearance();
   const isReader = Boolean(useMatch("/reader/*"));
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
+  const [collapsed, setCollapsed] = useState<boolean>(loadSidebarCollapsed);
   const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
   const [autoOnboardingActive, setAutoOnboardingActive] = useState(false);
   const [dismissedAutoOnboarding, setDismissedAutoOnboarding] = useState(false);
@@ -81,56 +104,148 @@ export function AppShell() {
       task.status === "awaiting_approval",
   ).length;
 
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage?.setItem(SIDEBAR_COLLAPSED_KEY, next ? "true" : "false");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleToggleTheme = () => {
+    const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
+    update({ theme: nextTheme });
+    if (isPresetIncompatibleWithTheme(appearance.themePreset, nextTheme)) {
+      updateAppearance({ themePreset: "ios26-frost" });
+    }
+  };
+
+  const activeNav = (() => {
+    const p = location.pathname;
+    if (p === "/") return { key: "home" as const, icon: Home };
+    if (p.startsWith("/courses")) return { key: "courses" as const, icon: BookOpen };
+    if (p.startsWith("/files") || p.startsWith("/reader") || p.startsWith("/artifacts")) {
+      return { key: "files" as const, icon: FileText };
+    }
+    if (p.startsWith("/plans")) return { key: "plans" as const, icon: CalendarCheck };
+    if (p.startsWith("/research")) return { key: "research" as const, icon: GraduationCap };
+    if (p.startsWith("/skills")) return { key: "skills" as const, icon: Puzzle };
+    if (p.startsWith("/playground")) return { key: "playground" as const, icon: FlaskConical };
+    if (p.startsWith("/settings")) return { key: "settings" as const, icon: Settings };
+    return { key: "home" as const, icon: Home };
+  })();
+  const ActiveSectionIcon = activeNav.icon;
+
   const navItem = ({ isActive }: { isActive: boolean }) =>
     cn(
-      "flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors",
-      isActive ? "bg-accent font-medium text-accent-foreground" : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+      "flex items-center rounded-xl text-sm transition-all",
+      collapsed ? "justify-center px-2 py-2" : "gap-3 px-3 py-2",
+      isActive
+        ? "ks-glass-pill border font-medium text-foreground"
+        : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
     );
 
   return (
-    <div className="flex h-full">
-      <aside className="flex w-56 shrink-0 flex-col border-r border-border bg-sidebar p-3">
-        <div className="mb-6 flex items-center gap-2 px-2 pt-2">
-          <img src="/logo.svg" alt="" className="size-8" />
-          <div>
-            <div className="font-semibold">{t("app.name")}</div>
-            <div className="text-xs text-muted-foreground">{t("app.tagline")}</div>
-          </div>
+    <div className="relative flex h-full overflow-hidden">
+      <AppearanceProvider />
+      <aside
+        data-testid="app-sidebar"
+        data-collapsed={collapsed ? "true" : "false"}
+        className={cn(
+          "ks-glass-sidebar relative z-20 flex shrink-0 flex-col border-r transition-[width] duration-200",
+          collapsed ? "w-16 p-2" : "w-56 p-3",
+        )}
+      >
+        <div
+          className={cn(
+            "mb-4 flex items-center pt-1",
+            collapsed ? "flex-col gap-2" : "justify-between gap-2 px-1",
+          )}
+        >
+          <BrandLogo
+            size="sm"
+            showWordmark={!collapsed}
+            subtitle={collapsed ? undefined : t("app.tagline")}
+            className={collapsed ? "" : "min-w-0 flex-1"}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-testid="sidebar-collapse-toggle"
+            aria-label={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            onClick={toggleCollapsed}
+            className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+          >
+            {collapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
+          </Button>
         </div>
-        <nav className="flex flex-1 flex-col gap-1">
+
+        <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5">
           {NAV.map(({ to, key, icon: Icon, ...rest }) => (
-            <NavLink key={key} to={to} end={"end" in rest} className={navItem}>
-              <Icon className="size-4" />
-              {t(`nav.${key}`)}
+            <NavLink
+              key={key}
+              to={to}
+              end={"end" in rest}
+              title={collapsed ? t(`nav.${key}`) : undefined}
+              className={navItem}
+            >
+              <Icon className="size-4 shrink-0" />
+              <span className={collapsed ? "sr-only" : "truncate"}>{t(`nav.${key}`)}</span>
             </NavLink>
           ))}
         </nav>
-        <div className="mb-2">
+
+        <div className="mt-2 mb-2 shrink-0">
           <button
             type="button"
             data-testid="sidebar-tasks-trigger"
+            title={collapsed ? t("tasks.sidebarButton") : undefined}
             onClick={() => openDrawer()}
-            className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm text-foreground transition-colors hover:bg-accent"
+            className={cn(
+              "ks-glass-surface relative flex w-full items-center rounded-xl border text-sm text-foreground transition-colors hover:bg-accent/65",
+              collapsed ? "justify-center px-2 py-2" : "justify-between gap-2 px-3 py-2",
+            )}
           >
-            <span className="flex items-center gap-2.5">
-              <ListChecks className="size-4 text-primary" />
-              <span>{t("tasks.sidebarButton")}</span>
+            <span className={cn("flex items-center", collapsed ? "justify-center" : "gap-2.5")}>
+              <ListChecks className="size-4 shrink-0 text-primary" />
+              <span className={collapsed ? "sr-only" : undefined}>{t("tasks.sidebarButton")}</span>
             </span>
             {activeTaskCount > 0 && (
               <span
                 data-testid="sidebar-tasks-badge"
-                className="inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground"
+                className={cn(
+                  "inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground",
+                  collapsed && "absolute -top-1 -right-1 min-w-4 px-1 py-0 text-[10px]",
+                )}
               >
                 {activeTaskCount}
               </span>
             )}
           </button>
         </div>
-        <ModelQuotaCard />
-        <div className="flex items-center gap-1 border-t border-border pt-3">
-          <NavLink to="/settings" className={(s) => cn(navItem(s), "flex-1")}>
-            <Settings className="size-4" />
-            {t("nav.settings")}
+
+        <ModelQuotaCard compact={collapsed} />
+
+        <div
+          data-testid="sidebar-footer"
+          className={cn(
+            "flex shrink-0 border-t border-border/70 pt-2.5",
+            collapsed ? "flex-col items-center gap-1.5" : "items-center gap-1",
+          )}
+        >
+          <NavLink
+            to="/settings"
+            title={collapsed ? t("nav.settings") : undefined}
+            className={(s) => cn(navItem(s), collapsed ? "w-9" : "flex-1")}
+          >
+            <Settings className="size-4 shrink-0" />
+            <span className={collapsed ? "sr-only" : "truncate"}>{t("nav.settings")}</span>
           </NavLink>
           <Button
             variant="ghost"
@@ -146,23 +261,60 @@ export function AppShell() {
             size="icon"
             title={t("common.toggleTheme")}
             disabled={!settings}
-            onClick={() => update({ theme: resolvedTheme === "dark" ? "light" : "dark" })}
+            onClick={handleToggleTheme}
           >
             {resolvedTheme === "dark" ? <Sun /> : <Moon />}
           </Button>
         </div>
       </aside>
-      <main className={cn("flex-1", isReader ? "overflow-hidden" : "overflow-y-auto")}>
-        {isReader ? (
-          <div className="h-full overflow-hidden">
-            <Outlet />
+
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header
+          data-testid="app-topbar"
+          className={cn(
+            "ks-glass-topbar relative z-30 flex shrink-0 items-center justify-between gap-3",
+            isReader ? "h-10 px-4" : "h-12 px-6",
+          )}
+        >
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <span className="ks-glass-surface inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium text-foreground">
+              <ActiveSectionIcon className="size-3.5 text-primary" />
+              <span className="truncate">{t(`nav.${activeNav.key}`)}</span>
+            </span>
           </div>
-        ) : (
-          <div className="mx-auto max-w-5xl p-8">
-            <Outlet />
+
+          <div className="flex shrink-0 items-center gap-2">
+            {activeTaskCount > 0 && (
+              <button
+                type="button"
+                data-testid="topbar-tasks-trigger"
+                onClick={() => openDrawer()}
+                className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-accent/65"
+              >
+                <Loader2 className="size-3.5 animate-spin" />
+                <span>{t("tasks.sidebarButton")}</span>
+                <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-primary px-1.5 py-0.2 text-[10px] font-semibold text-primary-foreground">
+                  {activeTaskCount}
+                </span>
+              </button>
+            )}
+            <QuickAppearancePopover />
           </div>
-        )}
-      </main>
+        </header>
+
+        <main className={cn("relative flex-1", isReader ? "overflow-hidden" : "overflow-y-auto")}>
+          {isReader ? (
+            <div className="h-full overflow-hidden">
+              <Outlet />
+            </div>
+          ) : (
+            <div className="mx-auto max-w-6xl px-6 py-6">
+              <Outlet />
+            </div>
+          )}
+        </main>
+      </div>
+
       <TaskDrawer />
       <TutorDrawer />
       <OnboardingModal

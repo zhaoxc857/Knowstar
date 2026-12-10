@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Brain,
   CheckCircle2,
+  Compass,
   GraduationCap,
   Loader2,
   Lock,
@@ -27,12 +28,15 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/form";
 import {
   agentApi,
+  type AgentMemoryScope,
   type AgentSessionSnapshot,
+  type EpistemicMode,
   type LearningAgentId,
 } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import type { ResolvedChunk, TutorMessage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { AgentMemoryModal } from "./AgentMemoryModal";
 import { CitationList } from "./CitationList";
 import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
 
@@ -50,6 +54,7 @@ export interface SpecializedAgentModalProps {
   learnerDraft?: string | null;
   defenseMode?: boolean;
   transferContext?: string | null;
+  defaultEpistemicMode?: EpistemicMode;
   onSnapshotUpdate?: (snapshot: AgentSessionSnapshot) => void;
   onStartVariantPractice?: () => void;
   onCompleted?: (snapshot: AgentSessionSnapshot) => void;
@@ -119,8 +124,8 @@ function AgentMessageBubble({
         className={cn(
           "min-w-0 max-w-[85%] rounded-xl border px-3.5 py-2.5 text-sm leading-relaxed",
           isUser
-            ? "border-primary/25 bg-primary/5 text-foreground"
-            : "border-border bg-card text-foreground",
+            ? "border-primary/25 bg-primary/8 text-foreground"
+            : "ks-glass-surface border-[var(--ks-glass-border)] text-foreground",
         )}
       >
         <div className="mb-1 text-[11px] font-medium text-muted-foreground">
@@ -163,6 +168,7 @@ export function SpecializedAgentModal({
   learnerDraft,
   defenseMode,
   transferContext,
+  defaultEpistemicMode,
   onSnapshotUpdate,
   onStartVariantPractice,
   onCompleted,
@@ -176,6 +182,18 @@ export function SpecializedAgentModal({
   const [isStarting, setIsStarting] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [epistemicMode, setEpistemicMode] = useState<EpistemicMode>(
+    defaultEpistemicMode ?? (agentId === "socratic-coach" ? "exploration" : "grounded"),
+  );
+  const [epistemicExplicit, setEpistemicExplicit] = useState<boolean>(
+    Boolean(defaultEpistemicMode),
+  );
+  const epistemicRef = useRef<{ mode: EpistemicMode; explicit: boolean }>({
+    mode: defaultEpistemicMode ?? (agentId === "socratic-coach" ? "exploration" : "grounded"),
+    explicit: Boolean(defaultEpistemicMode),
+  });
+  epistemicRef.current = { mode: epistemicMode, explicit: epistemicExplicit };
 
   const reqSeqRef = useRef(0);
   const notifiedCompletedSessionRef = useRef<string | null>(null);
@@ -246,6 +264,7 @@ export function SpecializedAgentModal({
         learnerDraft: learnerDraftRef.current ?? null,
         defenseMode: defenseMode || undefined,
         transferContext: transferContextRef.current ?? null,
+        ...(epistemicRef.current.explicit ? { epistemicMode: epistemicRef.current.mode } : {}),
         outLang: langRef.current,
         generateOpening: true,
       });
@@ -286,13 +305,13 @@ export function SpecializedAgentModal({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !isSending) {
+      if (e.key === "Escape" && !isSending && !memoryModalOpen) {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, isSending, onClose]);
+  }, [isOpen, isSending, memoryModalOpen, onClose]);
 
   useEffect(() => {
     if (snapshot?.messages.length && typeof messagesEndRef.current?.scrollIntoView === "function") {
@@ -318,6 +337,7 @@ export function SpecializedAgentModal({
           content: trimmed,
           requestReveal: opts?.requestReveal,
           finishAudit: opts?.finishAudit,
+          ...(epistemicRef.current.explicit ? { epistemicMode: epistemicRef.current.mode } : {}),
           outLang: langRef.current,
         });
         if (reqSeqRef.current !== seq) return;
@@ -369,7 +389,7 @@ export function SpecializedAgentModal({
   return (
     <div
       data-testid="specialized-agent-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 backdrop-blur-xs sm:p-6"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isSending) {
           onClose();
@@ -381,10 +401,10 @@ export function SpecializedAgentModal({
         aria-modal="true"
         aria-label={displayTitle}
         data-testid="specialized-agent-modal"
-        className="flex h-[min(86vh,760px)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
+        className="ks-glass-dense flex h-[min(86vh,760px)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--ks-glass-border)]"
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-border bg-card/80 px-5 py-4">
+        <div className="flex items-start justify-between gap-3 border-b border-border/60 px-5 py-4">
           <div className="min-w-0 flex-1 space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <Badge
@@ -457,17 +477,77 @@ export function SpecializedAgentModal({
             <h2 className="truncate text-base font-semibold text-foreground">{displayTitle}</h2>
           </div>
 
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={t("agentsLearning.close")}
-            data-testid="agent-modal-close"
-            disabled={isSending}
-            onClick={onClose}
-          >
-            <X className="size-4" />
-          </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            <div
+              data-testid="epistemic-mode-switcher"
+              title={
+                epistemicMode === "exploration"
+                  ? t("epistemic.explorationDesc")
+                  : t("epistemic.groundedDesc")
+              }
+              className="ks-glass-surface inline-flex items-center rounded-xl border border-[var(--ks-glass-border)] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                data-testid="epistemic-mode-exploration"
+                aria-pressed={epistemicMode === "exploration"}
+                onClick={() => {
+                  setEpistemicMode("exploration");
+                  setEpistemicExplicit(true);
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors",
+                  epistemicMode === "exploration"
+                    ? "ks-glass-pill bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Compass className="size-3" />
+                <span>{t("epistemic.explorationShort")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="epistemic-mode-grounded"
+                aria-pressed={epistemicMode === "grounded"}
+                onClick={() => {
+                  setEpistemicMode("grounded");
+                  setEpistemicExplicit(true);
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors",
+                  epistemicMode === "grounded"
+                    ? "ks-glass-pill bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <ShieldCheck className="size-3" />
+                <span>{t("epistemic.groundedShort")}</span>
+              </button>
+            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="agent-memory-trigger-btn"
+              onClick={() => setMemoryModalOpen(true)}
+            >
+              <Brain className="size-3.5 text-primary" />
+              <span className="hidden sm:inline">{t("agentMemory.triggerBtn")}</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t("agentsLearning.close")}
+              data-testid="agent-modal-close"
+              disabled={isSending}
+              onClick={onClose}
+            >
+              <X className="size-4" />
+            </Button>
+          </div>
         </div>
 
         {/* Socratic 4-Tier Hint Ladder Bar */}
@@ -492,7 +572,7 @@ export function SpecializedAgentModal({
                         "flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
                         active
                           ? "border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200"
-                          : "border-border bg-background text-muted-foreground",
+                          : "ks-glass-surface border-[var(--ks-glass-border)] text-muted-foreground",
                       )}
                     >
                       <span>L{tier}</span>
@@ -594,7 +674,7 @@ export function SpecializedAgentModal({
                           ? "border-rose-500/50 bg-rose-500/15 text-rose-800 dark:text-rose-200"
                           : isDone
                             ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                            : "border-border bg-background text-muted-foreground",
+                            : "ks-glass-surface border-[var(--ks-glass-border)] text-muted-foreground",
                       )}
                     >
                       <span>{idx + 1}.</span>
@@ -627,7 +707,7 @@ export function SpecializedAgentModal({
             {(snapshot.flawedRule?.trim() || snapshot.invariantRule?.trim()) && (
               <div
                 data-testid="diagnostician-rule-repair-card"
-                className="grid gap-2 rounded-lg border border-border bg-card/80 p-2.5 sm:grid-cols-[1fr_auto_1fr] sm:items-center"
+                className="ks-glass-surface grid gap-2 rounded-xl border border-[var(--ks-glass-border)] p-2.5 sm:grid-cols-[1fr_auto_1fr] sm:items-center"
               >
                 <div className="space-y-0.5 rounded-md border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5">
                   <div className="text-[10px] font-semibold uppercase tracking-wide text-rose-700 dark:text-rose-300">
@@ -854,7 +934,7 @@ export function SpecializedAgentModal({
         </div>
 
         {/* Composer */}
-        <div className="border-t border-border bg-card/80 px-5 py-3">
+        <div className="ks-glass-surface border-t border-border/60 px-5 py-3">
           <div className="flex items-end gap-2">
             <Textarea
               rows={2}
@@ -889,6 +969,18 @@ export function SpecializedAgentModal({
             </Button>
           </div>
         </div>
+
+        <AgentMemoryModal
+          isOpen={memoryModalOpen}
+          onClose={() => setMemoryModalOpen(false)}
+          defaultScopeKind={
+            (scopeKind === "course" || scopeKind === "research_project"
+              ? scopeKind
+              : "global") as AgentMemoryScope
+          }
+          defaultScopeId={scopeId ?? null}
+          scopeTitle={displayTitle}
+        />
       </div>
     </div>
   );

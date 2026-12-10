@@ -1,8 +1,9 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { CheckCircle2, Cpu, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { BrandLogo } from "@/components/BrandLogo";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
 import { api } from "@/lib/ipc";
 
@@ -14,6 +15,9 @@ export function AboutSettings() {
 
   return (
     <Card>
+      <CardHeader className="border-b border-border pb-4">
+        <BrandLogo size="lg" showWordmark subtitle={t("app.tagline")} />
+      </CardHeader>
       <CardContent className="grid gap-4 pt-5 text-sm sm:grid-cols-[200px_1fr] sm:items-center">
         <span className="text-muted-foreground">{t("settings.about.version")}</span>
         <span>{info.data?.version ?? "—"}</span>

@@ -2,18 +2,29 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import type { AcademicVenue, ArtifactSummary, PaperView } from "@/lib/ipc";
+import type {
+  AcademicVenue,
+  ArtifactSummary,
+  PaperView,
+  ResearchProjectView,
+} from "@/lib/ipc";
 import type {
   ClaimAudit,
+  EpistemicValidationReport,
   ManuscriptLintReport,
   ManuscriptSection,
   PaperEvidence,
   ResearchCharter,
+  ResearchDatasetSpec,
+  ResearchExperimentPlan,
   ResearchScreening,
   ResultFact,
   WorkbenchTaskView,
 } from "@/lib/researchWorkbenchIpc";
 import { renderWithProviders } from "@/test/testUtils";
+import { ResearchProjectPage } from "./ResearchProjectPage";
+import { WorkbenchDatasetPanel } from "./WorkbenchDatasetPanel";
+import { WorkbenchExperimentPanel } from "./WorkbenchExperimentPanel";
 import { WorkbenchManuscriptPanel } from "./WorkbenchManuscriptPanel";
 import { WorkbenchResultsPanel } from "./WorkbenchResultsPanel";
 import { WorkbenchScoutPanel } from "./WorkbenchScoutPanel";
@@ -1397,5 +1408,411 @@ describe("Research Workbench Panels", () => {
     expect(await screen.findByTestId("section-locked-banner")).toBeInTheDocument();
     expect(screen.getByTestId("run-manuscript-drafter-btn")).toBeDisabled();
     expect(screen.getByTestId("run-guarded-polish-btn")).toBeDisabled();
+  });
+
+  it("WorkbenchDatasetPanel manages dataset specs, enforces frozen write-lock guard, and runs Dataset Architect", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let specs: ResearchDatasetSpec[] = [
+      {
+        id: "ds_frozen_1",
+        projectId: PROJECT_ID,
+        name: "SWE-bench-Verified",
+        role: "benchmark",
+        sourceProvenance: "Official benchmark split",
+        schema: { instance_id: "string", patch: "diff" },
+        splitStrategy: { test: 500 },
+        leakageChecks: ["SHA-256 commit cutoff"],
+        biasNotes: "Python only",
+        qualityRubric: "Unit test execution verified",
+        sampleSizeTarget: "500",
+        license: "MIT",
+        status: "frozen",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+    ];
+    const architectInputs: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_dataset_specs_list") return specs;
+      if (cmd === "research_dataset_spec_upsert") {
+        const { input } = args as { input: Record<string, unknown> };
+        const existingIdx = specs.findIndex((s) => s.id === input.id);
+        const record: ResearchDatasetSpec = {
+          id: typeof input.id === "string" ? input.id : `ds_${specs.length + 1}`,
+          projectId: PROJECT_ID,
+          name: String(input.name ?? ""),
+          role: (input.role as ResearchDatasetSpec["role"]) ?? "primary",
+          sourceProvenance: (input.sourceProvenance as string | null) ?? null,
+          schema: input.schema ?? {},
+          splitStrategy: input.splitStrategy ?? {},
+          leakageChecks: (input.leakageChecks as string[]) ?? [],
+          biasNotes: (input.biasNotes as string | null) ?? null,
+          qualityRubric: (input.qualityRubric as string | null) ?? null,
+          sampleSizeTarget: (input.sampleSizeTarget as string | null) ?? null,
+          license: (input.license as string | null) ?? null,
+          status: (input.status as ResearchDatasetSpec["status"]) ?? "draft",
+          createdAt: 1700000000000,
+          updatedAt: 1700000001000,
+        };
+        if (existingIdx >= 0) {
+          specs = specs.map((s, idx) => (idx === existingIdx ? record : s));
+        } else {
+          specs = [record, ...specs];
+        }
+        return record;
+      }
+      if (cmd === "research_run_dataset_architect") {
+        const { input } = args as { input: Record<string, unknown> };
+        architectInputs.push(input);
+        const generated: ResearchDatasetSpec = {
+          id: "ds_arch_1",
+          projectId: PROJECT_ID,
+          name: "LongCodeBench-128K",
+          role: "primary",
+          sourceProvenance: "2025-Q4 Apache-2.0 repos",
+          schema: { context: "string", patch: "diff" },
+          splitStrategy: { train: 0.8, val: 0.1, test: 0.1, groupBy: "repo_owner" },
+          leakageChecks: ["13-gram decontamination"],
+          biasNotes: "Rust & Python focus",
+          qualityRubric: "Executable test suite pass",
+          sampleSizeTarget: "10,000",
+          license: "Apache-2.0",
+          status: "validated",
+          createdAt: 1700000002000,
+          updatedAt: 1700000002000,
+        };
+        specs = [generated, ...specs];
+        return {
+          task: {
+            ...AWAITING_SCOUT_TASK,
+            id: "task_ds_1",
+            skillId: "dataset-architect",
+            status: "completed",
+            progressPct: 100,
+          },
+          outcome: {
+            agentId: "dataset-architect",
+            text: "[Hypothesis] Temporal split prevents pretraining leakage.",
+            finalText: "[Hypothesis] Temporal split prevents pretraining leakage.",
+            stopReason: "completed",
+            turnsUsed: 4,
+            toolCallsUsed: 3,
+            deniedToolCalls: 0,
+            promptTokens: 500,
+            completionTokens: 220,
+            totalTokens: 720,
+            costCny: 0.01,
+            toolTrace: [],
+            epistemicReport: {
+              mode: "exploration",
+              passed: true,
+              errorCount: 0,
+              warningCount: 0,
+              violations: [],
+              sanitizedText: "[Hypothesis] Temporal split prevents pretraining leakage.",
+            },
+          },
+          specs,
+        };
+      }
+      if (cmd === "agent_memories_list") return [];
+      return undefined;
+    });
+
+    const onEpistemicReport = vi.fn();
+    renderWithProviders(
+      <WorkbenchDatasetPanel
+        projectId={PROJECT_ID}
+        epistemicMode="exploration"
+        onEpistemicReport={onEpistemicReport}
+      />,
+    );
+
+    // Frozen spec displays guard banner and hides edit/delete buttons until unfrozen
+    expect(await screen.findByTestId("dataset-frozen-guard-ds_frozen_1")).toBeInTheDocument();
+    expect(screen.queryByTestId("dataset-edit-btn-ds_frozen_1")).not.toBeInTheDocument();
+
+    // Unfreeze to Validated -> edit button becomes available
+    fireEvent.click(screen.getByTestId("dataset-unfreeze-btn-ds_frozen_1"));
+    expect(await screen.findByTestId("dataset-edit-btn-ds_frozen_1")).toBeInTheDocument();
+
+    // Run Dataset Architect specialized agent
+    fireEvent.change(screen.getByTestId("dataset-architect-focus-input"), {
+      target: { value: "Design 128K code benchmark with temporal decontamination" },
+    });
+    fireEvent.click(screen.getByTestId("run-dataset-architect-btn"));
+
+    expect(await screen.findByTestId("dataset-architect-report")).toHaveTextContent(
+      "Temporal split prevents pretraining leakage",
+    );
+    expect(screen.getByTestId("dataset-epistemic-badge")).toHaveTextContent(
+      "Epistemic Check Passed",
+    );
+    expect(architectInputs[0]?.epistemicMode).toBe("exploration");
+    expect(onEpistemicReport).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("dataset-spec-card-ds_arch_1")).toHaveTextContent(
+      "LongCodeBench-128K",
+    );
+
+    // Manual dataset spec creation with JSON schema & split strategy
+    fireEvent.click(screen.getByTestId("dataset-new-spec-btn"));
+    fireEvent.change(screen.getByTestId("dataset-name-input"), {
+      target: { value: "SyntheticAblationSet" },
+    });
+    fireEvent.change(screen.getByTestId("dataset-role-select"), {
+      target: { value: "synthetic" },
+    });
+    fireEvent.change(screen.getByTestId("dataset-schema-input"), {
+      target: { value: '{"prompt": "string", "target": "string"}' },
+    });
+    fireEvent.change(screen.getByTestId("dataset-split-input"), {
+      target: { value: '{"eval": 1.0}' },
+    });
+    fireEvent.click(screen.getByTestId("dataset-save-btn"));
+
+    await screen.findByText(/Dataset spec "SyntheticAblationSet" saved/i);
+  });
+
+  it("WorkbenchExperimentPanel binds SHA-256 result_fact chips and runs grounded Experiment Analyst", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const facts: ResultFact[] = [
+      {
+        id: "f_n001",
+        projectId: PROJECT_ID,
+        factCode: "N001",
+        metric: "Prefill Speedup",
+        value: "2.41",
+        uncertainty: "±0.05",
+        unit: "x",
+        condition: "128K Hopper",
+        sourceFile: "bench.csv",
+        locator: "row:1",
+        sha256: "deadbeef12345678",
+        status: "observed",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+    ];
+    let plans: ResearchExperimentPlan[] = [];
+    const analystInputs: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_result_facts_list") return facts;
+      if (cmd === "research_experiment_plans_list") return plans;
+      if (cmd === "research_experiment_plan_upsert") {
+        const { input } = args as { input: Record<string, unknown> };
+        const created: ResearchExperimentPlan = {
+          id: "exp_1",
+          projectId: PROJECT_ID,
+          title: String(input.title ?? ""),
+          hypothesisRef: (input.hypothesisRef as string | null) ?? null,
+          baselines: (input.baselines as string[]) ?? [],
+          ablations: (input.ablations as string[]) ?? [],
+          metrics: (input.metrics as string[]) ?? [],
+          statisticalTests: input.statisticalTests ?? {},
+          boundFactCodes: (input.boundFactCodes as string[]) ?? [],
+          interpretationMd: String(input.interpretationMd ?? ""),
+          anomalyNotes: (input.anomalyNotes as string | null) ?? null,
+          status: (input.status as ResearchExperimentPlan["status"]) ?? "planned",
+          createdAt: 1700000000000,
+          updatedAt: 1700000001000,
+        };
+        plans = [created, ...plans];
+        return created;
+      }
+      if (cmd === "research_run_experiment_analyst") {
+        const { input } = args as { input: Record<string, unknown> };
+        analystInputs.push(input);
+        return {
+          task: {
+            ...AWAITING_SCOUT_TASK,
+            id: "task_exp_1",
+            skillId: "experiment-analyst",
+            status: "completed",
+            progressPct: 100,
+          },
+          outcome: {
+            agentId: "experiment-analyst",
+            text: "Observed speedup {{fact:N001}} holds across 3 seeds.",
+            finalText: "Observed speedup {{fact:N001}} holds across 3 seeds.",
+            stopReason: "completed",
+            turnsUsed: 4,
+            toolCallsUsed: 4,
+            deniedToolCalls: 0,
+            promptTokens: 610,
+            completionTokens: 190,
+            totalTokens: 800,
+            costCny: 0.02,
+            toolTrace: [],
+            epistemicReport: {
+              mode: "grounded",
+              passed: true,
+              errorCount: 0,
+              warningCount: 0,
+              violations: [],
+              sanitizedText: "Observed speedup {{fact:N001}} holds across 3 seeds.",
+            },
+          },
+          plans,
+        };
+      }
+      if (cmd === "agent_memories_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<WorkbenchExperimentPanel projectId={PROJECT_ID} />);
+
+    // Create plan and bind SHA-256 fact chip N001 -> auto-inserts {{fact:N001}}
+    fireEvent.click(await screen.findByTestId("experiment-new-plan-btn"));
+    fireEvent.change(screen.getByTestId("experiment-title-input"), {
+      target: { value: "Main Hopper Scaling & Block-Size Ablation" },
+    });
+    fireEvent.change(screen.getByTestId("experiment-hypothesis-input"), {
+      target: { value: "H1" },
+    });
+    fireEvent.change(screen.getByTestId("experiment-baselines-input"), {
+      target: { value: "FlashAttention-3\nRingAttention" },
+    });
+    fireEvent.change(screen.getByTestId("experiment-ablations-input"), {
+      target: { value: "w/o dynamic routing gate" },
+    });
+    fireEvent.click(screen.getByTestId("experiment-fact-chip-N001"));
+    expect(screen.getByTestId("experiment-interpretation-input")).toHaveValue("{{fact:N001}}");
+
+    fireEvent.click(screen.getByTestId("experiment-save-btn"));
+    expect(await screen.findByTestId("experiment-plan-card-exp_1")).toHaveTextContent(
+      "Main Hopper Scaling & Block-Size Ablation",
+    );
+    expect(screen.getByTestId("experiment-bound-badge-exp_1-N001")).toHaveTextContent("2.41 x");
+
+    // Run Experiment Analyst in grounded mode
+    fireEvent.click(screen.getByTestId("run-experiment-analyst-btn"));
+    expect(await screen.findByTestId("experiment-analyst-report")).toHaveTextContent(
+      "holds across 3 seeds",
+    );
+    expect(analystInputs[0]?.epistemicMode).toBe("grounded");
+  });
+
+  it("ResearchProjectPage orchestrates 5-Stage Progressive Stepper, project-tab-* sync, EpistemicMode inspector, and AgentMemoryModal trigger", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const project: ResearchProjectView = {
+      id: PROJECT_ID,
+      title: "Sparse Attention Lifecycle",
+      description: "Full 5-stage scientific workflow",
+      field: "Systems & ML",
+      tags: ["attention"],
+      status: "active",
+      paperCount: 1,
+      finishedCount: 1,
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+
+    let charter: ResearchCharter = {
+      projectId: PROJECT_ID,
+      rq: "Can block-sparse kernels halve TTFT?",
+      subQuestions: [],
+      scopeIn: null,
+      scopeOut: null,
+      screeningCriteria: {},
+      hypotheses: [],
+      protocol: {},
+      targetVenue: "neurips",
+      status: "draft",
+      updatedAt: 1700000000000,
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_project_list") return [project];
+      if (cmd === "research_paper_list") return { items: [SAMPLE_PAPER], total: 1 };
+      if (cmd === "research_artifacts_list") return [];
+      if (cmd === "skill_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "research_charter_get") return charter;
+      if (cmd === "research_charter_upsert") {
+        const { input } = args as { input: Partial<ResearchCharter> };
+        charter = { ...charter, ...input };
+        return charter;
+      }
+      if (cmd === "research_screening_list") return [];
+      if (cmd === "research_evidence_list") return [];
+      if (cmd === "research_dataset_specs_list") return [];
+      if (cmd === "research_result_facts_list") return [];
+      if (cmd === "research_experiment_plans_list") return [];
+      if (cmd === "research_manuscript_list") return [];
+      if (cmd === "research_claim_audits_list") return [];
+      if (cmd === "agent_memories_list") return [];
+      if (cmd === "research_validate_epistemic") {
+        const { input } = args as { input: { mode: "exploration" | "grounded"; text: string } };
+        return {
+          mode: input.mode,
+          passed: false,
+          errorCount: 1,
+          warningCount: 0,
+          violations: [
+            {
+              code: "fabricated_identifier_in_exploration",
+              severity: "error",
+              message: "DOI 10.9999/fake.2026 was not found in project records",
+            },
+          ],
+          sanitizedText: "[Blocked Unverified ID: 10.9999/fake.2026]",
+        } satisfies EpistemicValidationReport;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<ResearchProjectPage />, {
+      route: `/research/${PROJECT_ID}`,
+      path: "/research/:projectId",
+    });
+
+    expect(await screen.findByTestId("research-stage-nav")).toBeInTheDocument();
+    // Stage 1 defaults to exploration mode
+    expect(screen.getByTestId("research-stage-1")).toHaveAttribute("data-active", "true");
+    expect(screen.getByTestId("epistemic-mode-switcher")).toHaveAttribute(
+      "data-mode",
+      "exploration",
+    );
+
+    // Stage 3 -> Dataset Curation (WorkbenchDatasetPanel)
+    fireEvent.click(screen.getByTestId("research-stage-3"));
+    expect(await screen.findByTestId("workbench-dataset-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("research-stage-3")).toHaveAttribute("data-active", "true");
+
+    // Stage 4 -> Experiments & Facts defaults to Grounded mode
+    fireEvent.click(screen.getByTestId("research-stage-4"));
+    expect(await screen.findByTestId("workbench-experiment-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("epistemic-mode-switcher")).toHaveAttribute("data-mode", "grounded");
+
+    // Clicking legacy project-tab-review auto-syncs parent Stage 2!
+    fireEvent.click(screen.getByTestId("project-tab-review"));
+    expect(await screen.findByTestId("project-review-tab")).toBeInTheDocument();
+    expect(screen.getByTestId("research-stage-2")).toHaveAttribute("data-active", "true");
+
+    // Epistemic Dual-Track manual switch persists to charter & Inspector validates prose
+    fireEvent.click(screen.getByTestId("epistemic-mode-grounded"));
+    await waitFor(() => expect(charter.epistemicMode).toBe("grounded"));
+
+    fireEvent.click(screen.getByTestId("epistemic-inspector-trigger"));
+    expect(await screen.findByTestId("epistemic-inspector-popover")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("epistemic-validate-input"), {
+      target: { value: "See 10.9999/fake.2026 for proof." },
+    });
+    fireEvent.click(screen.getByTestId("epistemic-validate-btn"));
+    expect(
+      await screen.findByTestId("epistemic-violation-fabricated_identifier_in_exploration"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("epistemic-validation-report")).toHaveTextContent(
+      "[Blocked Unverified ID: 10.9999/fake.2026]",
+    );
+
+    // Scoped Project Memories button opens AgentMemoryModal scoped to research_project
+    fireEvent.click(screen.getByTestId("project-memories-trigger"));
+    expect(await screen.findByTestId("agent-memory-modal")).toBeInTheDocument();
   });
 });

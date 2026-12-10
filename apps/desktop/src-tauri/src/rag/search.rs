@@ -1,9 +1,12 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 use crate::materials::import::{EMBEDDING_DIM, f32_slice_to_le_bytes};
@@ -15,44 +18,151 @@ const MATERIAL_BATCH_SIZE: usize = 200;
 const MAX_LEXICAL_TERMS: usize = 40;
 const MAX_EXACT_PHRASE_LIKE_BYTES: usize = 1024;
 const MAX_SANITIZED_QUERY_BYTES: usize = 16 * 1024;
-const QUERY_EMBED_CACHE_CAP: usize = 128;
+const QUERY_EMBED_CACHE_CAP: usize = 512;
+const QUERY_EMBED_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const HYBRID_SEARCH_CACHE_CAP: usize = 256;
+const HYBRID_SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_CACHED_QUERY_BYTES: usize = 1024;
 const LEXICAL_INDEX_CACHE_CAP: usize = 64;
 
 type QueryCacheKey = (PathBuf, usize, u64, usize, String);
+type HybridSearchCacheKey = (String, usize, u64, [u8; 32], String, usize);
 
-#[derive(Default)]
+struct LruSlot<K, V> {
+    key: K,
+    val: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct O1LruCache<K, V> {
+    cap: usize,
+    map: HashMap<K, usize>,
+    slots: Vec<LruSlot<K, V>>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> O1LruCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::with_capacity(cap.min(64)),
+            slots: Vec::with_capacity(cap.min(64)),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        if let Some(p) = prev {
+            self.slots[p].next = next;
+        }
+        if let Some(n) = next {
+            self.slots[n].prev = prev;
+        }
+        if self.tail == Some(idx) {
+            self.tail = prev;
+        }
+        self.slots[idx].prev = None;
+        self.slots[idx].next = self.head;
+        if let Some(h) = self.head {
+            self.slots[h].prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn get_ref(&mut self, key: &K) -> Option<&V> {
+        let idx = *self.map.get(key)?;
+        self.move_to_front(idx);
+        Some(&self.slots[idx].val)
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, key: &K) -> Option<V> {
+        self.get_ref(key).cloned()
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        if let Some(&idx) = self.map.get(&key) {
+            self.slots[idx].val = val;
+            self.move_to_front(idx);
+            return;
+        }
+        if self.slots.len() < self.cap {
+            let idx = self.slots.len();
+            self.slots.push(LruSlot {
+                key: key.clone(),
+                val,
+                prev: None,
+                next: self.head,
+            });
+            if let Some(h) = self.head {
+                self.slots[h].prev = Some(idx);
+            }
+            self.head = Some(idx);
+            if self.tail.is_none() {
+                self.tail = Some(idx);
+            }
+            self.map.insert(key, idx);
+            return;
+        }
+        let evict_idx = self.tail.expect("non-empty LRU has tail");
+        self.map.remove(&self.slots[evict_idx].key);
+        self.slots[evict_idx].key = key.clone();
+        self.slots[evict_idx].val = val;
+        self.map.insert(key, evict_idx);
+        self.move_to_front(evict_idx);
+    }
+}
+
+#[derive(Clone)]
+struct TimedEmbedEntry {
+    vec: Vec<f32>,
+    inserted_at: Instant,
+}
+
 struct QueryEmbedCache {
-    map: HashMap<QueryCacheKey, Vec<f32>>,
-    order: VecDeque<QueryCacheKey>,
+    lru: O1LruCache<QueryCacheKey, TimedEmbedEntry>,
+}
+
+impl Default for QueryEmbedCache {
+    fn default() -> Self {
+        Self {
+            lru: O1LruCache::new(QUERY_EMBED_CACHE_CAP),
+        }
+    }
 }
 
 impl QueryEmbedCache {
     fn get(&mut self, key: &QueryCacheKey) -> Option<Vec<f32>> {
-        let vec = self.map.get(key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        self.get_with_ttl(key, QUERY_EMBED_CACHE_TTL)
+    }
+
+    fn get_with_ttl(&mut self, key: &QueryCacheKey, ttl: Duration) -> Option<Vec<f32>> {
+        let entry = self.lru.get_ref(key)?;
+        if entry.inserted_at.elapsed() > ttl {
+            return None;
         }
-        self.order.push_back(key.clone());
-        Some(vec)
+        Some(entry.vec.clone())
     }
 
     fn insert(&mut self, key: QueryCacheKey, vec: Vec<f32>) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key.clone());
-            self.map.insert(key, vec);
-            return;
-        }
-        while self.order.len() >= QUERY_EMBED_CACHE_CAP {
-            if let Some(evicted) = self.order.pop_front() {
-                self.map.remove(&evicted);
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, vec);
+        self.lru.insert(
+            key,
+            TimedEmbedEntry {
+                vec,
+                inserted_at: Instant::now(),
+            },
+        );
     }
 }
 
@@ -60,6 +170,101 @@ static QUERY_EMBED_CACHE: OnceLock<Mutex<QueryEmbedCache>> = OnceLock::new();
 
 fn query_embed_cache() -> &'static Mutex<QueryEmbedCache> {
     QUERY_EMBED_CACHE.get_or_init(|| Mutex::new(QueryEmbedCache::default()))
+}
+
+#[derive(Clone)]
+struct TimedHybridHits {
+    hits: Vec<SearchHit>,
+    inserted_at: Instant,
+}
+
+struct HybridSearchCache {
+    lru: O1LruCache<HybridSearchCacheKey, TimedHybridHits>,
+}
+
+impl Default for HybridSearchCache {
+    fn default() -> Self {
+        Self {
+            lru: O1LruCache::new(HYBRID_SEARCH_CACHE_CAP),
+        }
+    }
+}
+
+impl HybridSearchCache {
+    fn get(&mut self, key: &HybridSearchCacheKey) -> Option<Vec<SearchHit>> {
+        self.get_with_ttl(key, HYBRID_SEARCH_CACHE_TTL)
+    }
+
+    fn get_with_ttl(&mut self, key: &HybridSearchCacheKey, ttl: Duration) -> Option<Vec<SearchHit>> {
+        let entry = self.lru.get_ref(key)?;
+        if entry.inserted_at.elapsed() > ttl {
+            return None;
+        }
+        Some(entry.hits.clone())
+    }
+
+    fn insert(&mut self, key: HybridSearchCacheKey, hits: Vec<SearchHit>) {
+        self.lru.insert(
+            key,
+            TimedHybridHits {
+                hits,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+}
+
+static HYBRID_SEARCH_CACHE: OnceLock<Mutex<HybridSearchCache>> = OnceLock::new();
+
+fn hybrid_search_cache() -> &'static Mutex<HybridSearchCache> {
+    HYBRID_SEARCH_CACHE.get_or_init(|| Mutex::new(HybridSearchCache::default()))
+}
+
+fn compute_scope_fingerprints_hash(
+    conn: &Connection,
+    eligible_ids: &[String],
+    has_vecs: bool,
+) -> AppResult<[u8; 32]> {
+    let mut rows_acc: Vec<(String, String, i64, i64, i64)> =
+        Vec::with_capacity(eligible_ids.len());
+    for batch in eligible_ids.chunks(MATERIAL_BATCH_SIZE) {
+        let placeholders = build_placeholders(batch.len());
+        let sql = format!(
+            "SELECT m.id, m.title, m.updated_at, COUNT(c.id), COALESCE(SUM(LENGTH(c.text)), 0)
+             FROM material m
+             LEFT JOIN chunk c ON c.material_id = m.id
+             WHERE m.id IN ({placeholders})
+             GROUP BY m.id"
+        );
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for r in rows {
+            rows_acc.push(r?);
+        }
+    }
+    rows_acc.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(has_vecs)]);
+    for (mid, title, updated_at, chunk_count, total_text_len) in rows_acc {
+        hasher.update(mid.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(title.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(updated_at.to_le_bytes());
+        hasher.update(chunk_count.to_le_bytes());
+        hasher.update(total_text_len.to_le_bytes());
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,10 +292,16 @@ struct MaterialLexicalIndex {
     ascii_words: HashMap<String, Vec<usize>>,
 }
 
-#[derive(Default)]
 struct LexicalIndexCache {
-    map: HashMap<(String, String), Arc<MaterialLexicalIndex>>,
-    order: VecDeque<(String, String)>,
+    lru: O1LruCache<(String, String), Arc<MaterialLexicalIndex>>,
+}
+
+impl Default for LexicalIndexCache {
+    fn default() -> Self {
+        Self {
+            lru: O1LruCache::new(LEXICAL_INDEX_CACHE_CAP),
+        }
+    }
 }
 
 impl LexicalIndexCache {
@@ -99,34 +310,15 @@ impl LexicalIndexCache {
         key: &(String, String),
         fp: MaterialFingerprint,
     ) -> Option<Arc<MaterialLexicalIndex>> {
-        let entry = self.map.get(key)?;
+        let entry = self.lru.get_ref(key)?;
         if entry.fingerprint != fp {
             return None;
         }
-        let cloned = Arc::clone(entry);
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.clone());
-        Some(cloned)
+        Some(Arc::clone(entry))
     }
 
     fn insert(&mut self, key: (String, String), idx: Arc<MaterialLexicalIndex>) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key.clone());
-            self.map.insert(key, idx);
-            return;
-        }
-        while self.order.len() >= LEXICAL_INDEX_CACHE_CAP {
-            if let Some(evicted) = self.order.pop_front() {
-                self.map.remove(&evicted);
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, idx);
+        self.lru.insert(key, idx);
     }
 }
 
@@ -1249,8 +1441,10 @@ pub async fn rag_search_materials(
 
     let limit = limit.unwrap_or(10).clamp(1, 100) as usize;
     let candidate_k = (limit * 4).max(40);
+    let sidecar_ptr = Arc::as_ptr(&state.sidecar) as *const () as usize;
+    let embed_epoch = state.sidecar.embed_cache_epoch();
 
-    let (eligible_ids, fts_ranked, has_vecs) = {
+    let (eligible_ids, fts_ranked, has_vecs, hybrid_cache_key) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let eligible_ids = resolve_eligible_material_ids(
             &conn,
@@ -1262,9 +1456,34 @@ pub async fn rag_search_materials(
         if eligible_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let fts_ranked = lexical_search_scored(&conn, &trimmed, &eligible_ids, candidate_k)?;
         let has_vecs = has_any_chunk_vectors(&conn, &eligible_ids)?;
-        (eligible_ids, fts_ranked, has_vecs)
+        let hybrid_key = if trimmed.len() <= MAX_CACHED_QUERY_BYTES {
+            let db_path = db_main_file_path(&conn);
+            let scope_db_id = if !db_path.is_empty() {
+                db_path
+            } else {
+                format!("mem:{:p}", Arc::as_ptr(state))
+            };
+            let fp_hash = compute_scope_fingerprints_hash(&conn, &eligible_ids, has_vecs)?;
+            let key = (
+                scope_db_id,
+                sidecar_ptr,
+                embed_epoch,
+                fp_hash,
+                trimmed.clone(),
+                limit,
+            );
+            if let Ok(mut hcache) = hybrid_search_cache().lock()
+                && let Some(cached_hits) = hcache.get(&key)
+            {
+                return Ok(cached_hits);
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let fts_ranked = lexical_search_scored(&conn, &trimmed, &eligible_ids, candidate_k)?;
+        (eligible_ids, fts_ranked, has_vecs, hybrid_key)
     };
 
     let vec_ranked = if has_vecs {
@@ -1375,6 +1594,11 @@ pub async fn rag_search_materials(
     }
 
     if rrf_scores.is_empty() {
+        if let Some(key) = hybrid_cache_key
+            && let Ok(mut hcache) = hybrid_search_cache().lock()
+        {
+            hcache.insert(key, Vec::new());
+        }
         return Ok(Vec::new());
     }
 
@@ -1422,6 +1646,12 @@ pub async fn rag_search_materials(
         }) {
             hits.push(hit);
         }
+    }
+
+    if let Some(key) = hybrid_cache_key
+        && let Ok(mut hcache) = hybrid_search_cache().lock()
+    {
+        hcache.insert(key, hits.clone());
     }
 
     Ok(hits)
@@ -2261,5 +2491,136 @@ mod tests {
             "Expected rank-6 semantic hit to survive multi-word tail cap; got {:?}",
             h_multi.iter().map(|h| &h.chunk_id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn o1_lru_cache_evicts_least_recently_used_and_respects_512_cap() {
+        assert_eq!(QUERY_EMBED_CACHE_CAP, 512);
+        let mut lru: O1LruCache<usize, usize> = O1LruCache::new(3);
+        lru.insert(1, 10);
+        lru.insert(2, 20);
+        lru.insert(3, 30);
+        // Touch 1 so 2 becomes least recently used
+        assert_eq!(lru.get(&1), Some(10));
+        lru.insert(4, 40);
+        assert_eq!(lru.get(&2), None);
+        assert_eq!(lru.get(&1), Some(10));
+        assert_eq!(lru.get(&3), Some(30));
+        assert_eq!(lru.get(&4), Some(40));
+
+        // Stress cap=512
+        let mut big: O1LruCache<usize, usize> = O1LruCache::new(QUERY_EMBED_CACHE_CAP);
+        for i in 0..600 {
+            big.insert(i, i * 2);
+        }
+        assert!(big.get(&0).is_none());
+        assert!(big.get(&87).is_none());
+        assert_eq!(big.get(&88), Some(176));
+        assert_eq!(big.get(&599), Some(1198));
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_cache_hits_and_invalidates_on_material_fingerprint_change() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("hybrid_cache.db");
+        let conn = crate::db::open_db(&db_path).unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Hybrid Cache Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_hc', ?1, 'pdf', 'Lecture 1', '/tmp/hc.pdf', 'sha-hc', 3, 'ready', ?2, ?2)",
+            rusqlite::params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s_hc', 'm_hc', NULL, 0, 1, 'Transformers', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('c_hc_1', 's_hc', 'm_hc', 0, 'Rotary position embedding improves long context extrapolation', 1, 1, NULL, 10)",
+            [],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(crate::secrets::MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(crate::llm::gateway::LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SearchTestSidecar),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        let hits1 = rag_search(
+            &state,
+            "rotary position embedding".to_string(),
+            Some(course.id.clone()),
+            None,
+            None,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits1.len(), 1);
+        assert_eq!(hits1[0].chunk_id, "c_hc_1");
+
+        // Repeat identical query -> served from HybridSearchCache cleanly
+        let hits_cached = rag_search(
+            &state,
+            "rotary position embedding".to_string(),
+            Some(course.id.clone()),
+            None,
+            None,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits_cached, hits1);
+
+        // Mutate material chunks -> scope fingerprint hash changes automatically -> zero stale hits!
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES ('c_hc_2', 's_hc', 'm_hc', 1, 'Rotary position embedding scaling laws and YaRN interpolation', 2, 2, NULL, 10)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE material SET updated_at = updated_at + 1 WHERE id = 'm_hc'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let hits_after = rag_search(
+            &state,
+            "rotary position embedding".to_string(),
+            Some(course.id),
+            None,
+            None,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits_after.len(), 2);
+
+        // Verify QueryEmbedCache TTL expiration helper
+        let mut qcache = QueryEmbedCache::default();
+        let qkey = (PathBuf::from("db"), 1usize, 0u64, EMBEDDING_DIM, "q".to_string());
+        qcache.insert(qkey.clone(), vec![0.5; EMBEDDING_DIM]);
+        assert!(qcache.get_with_ttl(&qkey, Duration::from_secs(60)).is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(qcache.get_with_ttl(&qkey, Duration::ZERO).is_none());
     }
 }

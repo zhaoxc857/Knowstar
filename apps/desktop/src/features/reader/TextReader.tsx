@@ -191,7 +191,7 @@ export function TextReader({
         )}
 
         {sections.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 rounded-lg border border-border bg-card/70 p-3">
+          <div className="ks-glass-dense flex flex-wrap gap-1.5 rounded-lg border border-border p-3">
             {sections.map((sec) => {
               const isSelected = activeSection?.id === sec.id;
               return (
@@ -205,8 +205,8 @@ export function TextReader({
                   className={cn(
                     "rounded-md border px-2.5 py-1 text-xs transition-colors",
                     isSelected
-                      ? "border-primary bg-primary/15 font-medium text-primary"
-                      : "border-border bg-background text-muted-foreground hover:text-foreground",
+                      ? "ks-glass-pill border-primary bg-primary/15 font-medium text-primary"
+                      : "ks-glass-surface text-muted-foreground hover:text-foreground",
                   )}
                 >
                   {sec.title} · {t("doc.citation.page", { page: sec.pageStart })}
@@ -218,11 +218,11 @@ export function TextReader({
 
         {textContent?.trim() ? (
           kind === "txt" ? (
-            <pre className="select-text whitespace-pre-wrap rounded-xl border border-border bg-card p-6 font-mono text-sm leading-7">
+            <pre className="ks-glass-dense select-text whitespace-pre-wrap rounded-xl border border-border p-6 font-mono text-sm leading-7">
               {renderHighlightedPre(textContent, activeCitation?.snippet)}
             </pre>
           ) : (
-            <div className="ks-prose select-text rounded-xl border border-border bg-card p-6">
+            <div className="ks-prose ks-glass-dense select-text rounded-xl border border-border p-6">
               <ReactMarkdown
                 remarkPlugins={TEXT_READER_REMARK_PLUGINS}
                 rehypePlugins={TEXT_READER_REHYPE_PLUGINS}
@@ -240,7 +240,7 @@ export function TextReader({
         ) : (
           <div
             data-testid="text-empty"
-            className="rounded-xl border border-border bg-card p-6 text-center text-sm text-muted-foreground"
+            className="ks-glass-surface rounded-2xl border p-6 text-center text-sm text-muted-foreground"
           >
             {t("reader.textEmpty")}
           </div>

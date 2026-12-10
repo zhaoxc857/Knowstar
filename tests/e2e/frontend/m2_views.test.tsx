@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, RouterProvider, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { router } from "@/app/router";
+import { preloadRouteForPathname, router } from "@/app/router";
 import { initI18n } from "@/i18n";
 import { useErrorText } from "@/lib/errors";
 import {
@@ -385,8 +385,10 @@ afterEach(() => {
 });
 
 async function renderApp(initialRoute = "/") {
+  cleanup();
   window.location.hash = `#${initialRoute}`;
   await act(async () => {
+    await preloadRouteForPathname(initialRoute);
     await router.navigate(initialRoute);
   });
   const qc = new QueryClient({

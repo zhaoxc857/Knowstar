@@ -163,7 +163,7 @@ export function SingleFilePage() {
       <PageHeader title={t("files.title")} description={t("files.desc")} />
 
       <div
-        className="flex gap-1 overflow-x-auto border-b border-border"
+        className="ks-glass-surface flex gap-1 overflow-x-auto rounded-2xl border p-1"
         data-testid="single-file-tabs"
       >
         {SINGLE_FILE_TABS.map((key) => (
@@ -180,10 +180,10 @@ export function SingleFilePage() {
               })
             }
             className={cn(
-              "-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm transition-colors",
+              "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
               activeTab === key
-                ? "border-primary font-medium text-foreground"
-                : "border-transparent text-muted-foreground hover:text-foreground",
+                ? "ks-glass-pill border font-medium text-foreground"
+                : "border border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
             {key === "files" ? t("workspace.tabs.files") : t(`workspace.tabs.${key}`)}
@@ -375,7 +375,7 @@ export function SingleFilePage() {
             />
           ) : (
             <>
-              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card p-3">
+              <div className="ks-glass-chrome flex flex-wrap items-center gap-3 rounded-2xl border p-3">
                 <Label htmlFor="standalone-material-select" className="shrink-0 text-xs">
                   {t("files.selectMaterialForWorkspace")}
                 </Label>

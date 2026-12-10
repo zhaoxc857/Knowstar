@@ -9,6 +9,10 @@ use crate::error::{AppError, AppResult};
 use crate::rag::search::{rag_search, rag_search_materials};
 use crate::tasks::repo::artifact_get;
 use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput};
+use crate::tutor::memory::{
+    AgentMemoryListFilter, AgentMemoryScope, AgentMemoryUpsertInput, list_agent_memories,
+    resolve_memory_scope_for_context, touch_memory_access_counts, upsert_agent_memory,
+};
 
 fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     let mut chars = text.chars();
@@ -498,6 +502,297 @@ impl AgentTool for ReadArtifactTool {
                 "truncated": truncated,
                 "citationCount": detail.citations.len(),
             })),
+        ))
+    }
+}
+
+pub struct RecallAgentMemoriesTool;
+
+#[async_trait]
+impl AgentTool for RecallAgentMemoriesTool {
+    fn name(&self) -> &'static str {
+        "recall_agent_memories"
+    }
+
+    fn description(&self) -> &'static str {
+        "Recall persisted cross-session agent memories for the active course, research project, and global scope, optionally filtered by keyword query or category."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Optional keyword query matching memory key or content."
+                },
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "hypothesis",
+                        "dataset_spec",
+                        "weakness_profile",
+                        "finding",
+                        "preference",
+                        "constraint"
+                    ],
+                    "description": "Optional memory category filter."
+                },
+                "includeGlobal": {
+                    "type": "boolean",
+                    "description": "Whether to also include global memories alongside the active scope (default true)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "description": "Maximum memories to return (1-30, default 12)."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let include_global = args
+            .get("includeGlobal")
+            .or_else(|| args.get("include_global"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 30) as u32)
+            .unwrap_or(12);
+
+        let records = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let (resolved_scope, resolved_id) =
+                resolve_memory_scope_for_context(&conn, &ctx.scope_kind, &ctx.scope_id);
+            let items = list_agent_memories(
+                &conn,
+                Some(AgentMemoryListFilter {
+                    scope_kind: Some(resolved_scope.as_str().to_string()),
+                    scope_id: if resolved_scope == AgentMemoryScope::Global {
+                        None
+                    } else {
+                        Some(resolved_id)
+                    },
+                    category,
+                    query,
+                    include_global: Some(include_global),
+                    pinned_only: None,
+                    limit: Some(limit),
+                }),
+            )?;
+            let ids: Vec<String> = items.iter().map(|m| m.id.clone()).collect();
+            let _ = touch_memory_access_counts(&conn, &ids);
+            items
+        };
+
+        if records.is_empty() {
+            return Ok(ToolOutput::ok(
+                "No matching scoped or global agent memories found.",
+                Some(json!({ "count": 0, "memories": [] })),
+            ));
+        }
+
+        let lines: Vec<String> = records
+            .iter()
+            .map(|m| {
+                let pin = if m.pinned { " [PINNED]" } else { "" };
+                format!(
+                    "- [{}:{}{}] ({}) {}",
+                    m.scope_kind.as_str(),
+                    m.category.as_str(),
+                    pin,
+                    m.memory_key,
+                    m.content
+                )
+            })
+            .collect();
+
+        Ok(ToolOutput::ok(
+            lines.join("\n"),
+            Some(json!({
+                "count": records.len(),
+                "memories": records,
+            })),
+        ))
+    }
+}
+
+pub struct SaveAgentMemoryTool;
+
+#[async_trait]
+impl AgentTool for SaveAgentMemoryTool {
+    fn name(&self) -> &'static str {
+        "save_agent_memory"
+    }
+
+    fn description(&self) -> &'static str {
+        "Persist a concise cross-session memory (research hypothesis, validated dataset spec, learner weakness rule, key finding, preference, or constraint) into the active course, research project, or global scope."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "memoryKey": {
+                    "type": "string",
+                    "description": "Stable snake_case identifier for deduplication/updates within the scope (e.g. 'h1_sparse_routing' or 'chain_rule_inner_deriv')."
+                },
+                "category": {
+                    "type": "string",
+                    "enum": [
+                        "hypothesis",
+                        "dataset_spec",
+                        "weakness_profile",
+                        "finding",
+                        "preference",
+                        "constraint"
+                    ],
+                    "description": "Semantic category of the memory entry."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Concise, factual memory statement (<= 2000 characters)."
+                },
+                "scopeKind": {
+                    "type": "string",
+                    "enum": ["global", "course", "research_project"],
+                    "description": "Optional target scope override; defaults to the active course or research_project scope."
+                },
+                "confidence": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 1.0,
+                    "description": "Optional confidence score in [0.0, 1.0] (default 0.85)."
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": "Optional pin flag so high-priority invariants are always injected first."
+                }
+            },
+            "required": ["category", "content"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let content = args
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::invalid_input("save_agent_memory requires non-empty 'content'")
+            })?
+            .to_string();
+
+        let category = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("finding")
+            .to_string();
+
+        let memory_key = args
+            .get("memoryKey")
+            .or_else(|| args.get("memory_key"))
+            .or_else(|| args.get("key"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let requested_scope = args
+            .get("scopeKind")
+            .or_else(|| args.get("scope_kind"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let confidence = args.get("confidence").and_then(|v| v.as_f64());
+        let pinned = args.get("pinned").and_then(|v| v.as_bool());
+
+        let saved = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let (default_scope, default_scope_id) =
+                resolve_memory_scope_for_context(&conn, &ctx.scope_kind, &ctx.scope_id);
+
+            let (eff_scope_kind, eff_scope_id) = match requested_scope {
+                Some(raw) => {
+                    let parsed = AgentMemoryScope::from_raw(raw)?;
+                    match parsed {
+                        AgentMemoryScope::Global => ("global".to_string(), None),
+                        sc if sc == default_scope && !default_scope_id.is_empty() => {
+                            (sc.as_str().to_string(), Some(default_scope_id))
+                        }
+                        _ => ("global".to_string(), None),
+                    }
+                }
+                None => (
+                    default_scope.as_str().to_string(),
+                    if default_scope == AgentMemoryScope::Global {
+                        None
+                    } else {
+                        Some(default_scope_id)
+                    },
+                ),
+            };
+
+            upsert_agent_memory(
+                &conn,
+                AgentMemoryUpsertInput {
+                    id: None,
+                    scope_kind: eff_scope_kind,
+                    scope_id: eff_scope_id,
+                    category: Some(category),
+                    memory_key,
+                    content,
+                    source_agent_id: Some(ctx.agent_id.clone()),
+                    confidence,
+                    pinned,
+                },
+            )?
+        };
+
+        Ok(ToolOutput::ok(
+            format!(
+                "Saved agent memory '{}' ({}:{})",
+                saved.memory_key,
+                saved.scope_kind.as_str(),
+                saved.category.as_str()
+            ),
+            Some(json!({ "memory": saved })),
         ))
     }
 }

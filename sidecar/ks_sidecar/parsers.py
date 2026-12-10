@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import copy
+import functools
 import hashlib
 import io
 import logging
@@ -9,12 +12,61 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 logger = logging.getLogger(__name__)
+
+PARSE_CACHE_MAX_ENTRIES = 64
+VISION_CACHE_MAX_ENTRIES = 128
+
+_parse_cache_lock = threading.Lock()
+_PARSE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+
+_vision_cache_lock = threading.Lock()
+_VISION_IMAGE_CACHE: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
+
+
+def clear_parse_cache() -> None:
+    """Clear the LRU SHA-256 content-hash document parse cache."""
+    with _parse_cache_lock:
+        _PARSE_CACHE.clear()
+
+
+def clear_vision_cache() -> None:
+    """Clear the LRU SHA-256 content-hash vision image preparation cache."""
+    with _vision_cache_lock:
+        _VISION_IMAGE_CACHE.clear()
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+        hasher = hashlib.sha256()
+        while chunk := fh.read(1024 * 1024):
+            hasher.update(chunk)
+        return hasher.hexdigest()
+
+
+def _cached_doctree_outputs_exist(doctree: dict[str, Any]) -> bool:
+    """Verify all slide_image_path / image_path artifacts referenced by a cached doctree exist."""
+
+    def _sections_ok(sections: list[dict[str, Any]]) -> bool:
+        for sec in sections:
+            for blk in sec.get("blocks", ()):
+                for field in ("slide_image_path", "image_path"):
+                    ref_path = blk.get(field)
+                    if ref_path and not Path(ref_path).is_file():
+                        return False
+            if not _sections_ok(sec.get("children", ())):
+                return False
+        return True
+
+    return _sections_ok(doctree.get("sections", ()))
 
 SUPPORTED_KINDS = {"pdf", "pptx", "docx", "epub", "md", "txt", "ppt", "doc"}
 EXTENSION_TO_KIND = {
@@ -144,14 +196,18 @@ def _run_soffice_subprocess(
 def detect_lang(text: str) -> str | None:
     if not text:
         return None
-    cjk_count = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
-    latin_count = sum(1 for ch in text if ("a" <= ch <= "z") or ("A" <= ch <= "Z"))
+    cjk_count = 0
+    latin_count = 0
+    for ch in text:
+        if "\u4e00" <= ch <= "\u9fff":
+            cjk_count += 1
+        elif ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+            latin_count += 1
     total = cjk_count + latin_count
     if total == 0:
         return None
-    if cjk_count > 0 and latin_count > 0:
-        if cjk_count >= 5 and latin_count >= 15:
-            return "zh-en"
+    if cjk_count >= 5 and latin_count >= 15:
+        return "zh-en"
     return "zh" if cjk_count >= latin_count else "en"
 
 
@@ -887,9 +943,8 @@ def _parse_pdf(
 # PPTX Parser (python-pptx + soffice or Pillow slide preview fallback)
 # ---------------------------------------------------------------------------
 
-def _load_cjk_font(size: int) -> Any:
-    from PIL import ImageFont  # noqa: PLC0415
-
+@functools.lru_cache(maxsize=1)
+def _find_cjk_font_path() -> str | None:
     candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
@@ -903,12 +958,21 @@ def _load_cjk_font(size: int) -> Any:
         "/Library/Fonts/Arial Unicode.ttf",
     ]
     for path_str in candidates:
-        p = Path(path_str)
-        if p.is_file():
-            try:
-                return ImageFont.truetype(str(p), size=size)
-            except Exception:  # noqa: BLE001
-                continue
+        if Path(path_str).is_file():
+            return path_str
+    return None
+
+
+@functools.lru_cache(maxsize=32)
+def _load_cjk_font(size: int) -> Any:
+    from PIL import ImageFont  # noqa: PLC0415
+
+    font_path = _find_cjk_font_path()
+    if font_path is not None:
+        try:
+            return ImageFont.truetype(font_path, size=size)
+        except Exception:  # noqa: BLE001
+            pass
     return ImageFont.load_default()
 
 
@@ -1415,21 +1479,26 @@ def _read_text_with_fallback(path: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+@functools.lru_cache(maxsize=1)
+def _get_markdown_parser() -> Any:
+    from markdown_it import MarkdownIt  # noqa: PLC0415
+
+    return MarkdownIt("commonmark").enable("table")
+
+
 def _parse_md(
     path: Path,
     emit_progress: ProgressFn | None,
     *,
     title_hint: str | None = None,
 ) -> dict[str, Any]:
-    from markdown_it import MarkdownIt  # noqa: PLC0415
-
     fallback_stem = (title_hint or "").strip() or path.stem
     content = _read_text_with_fallback(path)
     lines = content.splitlines()
     if emit_progress is not None:
         emit_progress("parse", 0, 1)
 
-    md = MarkdownIt("commonmark").enable("table")
+    md = _get_markdown_parser()
     tokens = md.parse(content)
 
     flat_items: list[tuple[int, str, int, int, list[dict[str, Any]]]] = []
@@ -1720,6 +1789,52 @@ def parse_document(
     images_dir = Path(images_out_dir).expanduser() if images_out_dir else None
     resolved_title_hint = (title_hint or "").strip() or None
 
+    file_sha256 = _sha256_file(file_path)
+    slides_dir_key = (
+        str(slides_dir.resolve())
+        if (slides_dir is not None and render_slides and resolved_kind in ("pptx", "ppt"))
+        else None
+    )
+    images_dir_key = (
+        str(images_dir.resolve())
+        if (images_dir is not None and resolved_kind in ("pdf", "pptx", "ppt"))
+        else None
+    )
+    cache_key: tuple[Any, ...] = (
+        file_sha256,
+        resolved_kind,
+        ocr,
+        bool(render_slides),
+        resolved_title_hint,
+        slides_dir_key,
+        images_dir_key,
+    )
+
+    cached_hit: dict[str, Any] | None = None
+    with _parse_cache_lock:
+        maybe_cached = _PARSE_CACHE.get(cache_key)
+        if maybe_cached is not None:
+            if _cached_doctree_outputs_exist(maybe_cached):
+                _PARSE_CACHE.move_to_end(cache_key)
+                cached_hit = copy.deepcopy(maybe_cached)
+            else:
+                del _PARSE_CACHE[cache_key]
+
+    if cached_hit is not None:
+        if emit_progress is not None:
+            page_total = max(1, int(cached_hit.get("page_count", 1)))
+            emit_progress("parse", 0, page_total)
+            emit_progress("parse", page_total, page_total)
+        return cached_hit
+
+    def _store_and_return(result_doctree: dict[str, Any]) -> dict[str, Any]:
+        with _parse_cache_lock:
+            _PARSE_CACHE[cache_key] = copy.deepcopy(result_doctree)
+            _PARSE_CACHE.move_to_end(cache_key)
+            while len(_PARSE_CACHE) > PARSE_CACHE_MAX_ENTRIES:
+                _PARSE_CACHE.popitem(last=False)
+        return result_doctree
+
     if resolved_kind in ("ppt", "doc"):
         target_ext = "pptx" if resolved_kind == "ppt" else "docx"
         with tempfile.TemporaryDirectory(prefix="ks_legacy_conv_") as tmp:
@@ -1737,34 +1852,46 @@ def parse_document(
             doctree["warnings"] = list(doctree.get("warnings", [])) + [
                 f"converted_from_legacy_{resolved_kind}"
             ]
-            return doctree
+            return _store_and_return(doctree)
 
     try:
         if resolved_kind == "pdf":
-            return _parse_pdf(
-                file_path,
-                ocr,
-                images_dir,
-                emit_progress,
-                title_hint=resolved_title_hint,
+            return _store_and_return(
+                _parse_pdf(
+                    file_path,
+                    ocr,
+                    images_dir,
+                    emit_progress,
+                    title_hint=resolved_title_hint,
+                )
             )
         if resolved_kind == "pptx":
-            return _parse_pptx(
-                file_path,
-                render_slides,
-                slides_dir,
-                images_dir,
-                emit_progress,
-                title_hint=resolved_title_hint,
+            return _store_and_return(
+                _parse_pptx(
+                    file_path,
+                    render_slides,
+                    slides_dir,
+                    images_dir,
+                    emit_progress,
+                    title_hint=resolved_title_hint,
+                )
             )
         if resolved_kind == "docx":
-            return _parse_docx(file_path, emit_progress, title_hint=resolved_title_hint)
+            return _store_and_return(
+                _parse_docx(file_path, emit_progress, title_hint=resolved_title_hint)
+            )
         if resolved_kind == "epub":
-            return _parse_epub(file_path, emit_progress, title_hint=resolved_title_hint)
+            return _store_and_return(
+                _parse_epub(file_path, emit_progress, title_hint=resolved_title_hint)
+            )
         if resolved_kind == "md":
-            return _parse_md(file_path, emit_progress, title_hint=resolved_title_hint)
+            return _store_and_return(
+                _parse_md(file_path, emit_progress, title_hint=resolved_title_hint)
+            )
         if resolved_kind == "txt":
-            return _parse_txt(file_path, emit_progress, title_hint=resolved_title_hint)
+            return _store_and_return(
+                _parse_txt(file_path, emit_progress, title_hint=resolved_title_hint)
+            )
     except RpcException:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -1836,6 +1963,22 @@ def prepare_vision_image(path: str | Path, max_dim: int = 1280) -> dict[str, Any
         )
 
     raw_bytes = img_path.read_bytes()
+    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    vision_key = (content_sha256, int(max_dim))
+    with _vision_cache_lock:
+        cached_vision = _VISION_IMAGE_CACHE.get(vision_key)
+        if cached_vision is not None:
+            _VISION_IMAGE_CACHE.move_to_end(vision_key)
+            return copy.deepcopy(cached_vision)
+
+    def _cache_vision(payload: dict[str, Any]) -> dict[str, Any]:
+        with _vision_cache_lock:
+            _VISION_IMAGE_CACHE[vision_key] = copy.deepcopy(payload)
+            _VISION_IMAGE_CACHE.move_to_end(vision_key)
+            while len(_VISION_IMAGE_CACHE) > VISION_CACHE_MAX_ENTRIES:
+                _VISION_IMAGE_CACHE.popitem(last=False)
+        return payload
+
     ext = img_path.suffix.lstrip(".").lower() or "png"
     mime_map = {
         "jpg": "image/jpeg",
@@ -1851,13 +1994,15 @@ def prepare_vision_image(path: str | Path, max_dim: int = 1280) -> dict[str, Any
             img = ImageOps.exif_transpose(opened)
             w, h = img.size
             if max(w, h) <= max_dim and len(raw_bytes) <= 250_000:
-                return {
-                    "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
-                    "mime": orig_mime,
-                    "width": w,
-                    "height": h,
-                    "downscaled": False,
-                }
+                return _cache_vision(
+                    {
+                        "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+                        "mime": orig_mime,
+                        "width": w,
+                        "height": h,
+                        "downscaled": False,
+                    }
+                )
             img.thumbnail((max_dim, max_dim))
             new_w, new_h = img.size
             rgb = img.convert("RGB")
@@ -1865,28 +2010,34 @@ def prepare_vision_image(path: str | Path, max_dim: int = 1280) -> dict[str, Any
             rgb.save(buf, format="JPEG", quality=84, optimize=True)
             resized = buf.getvalue()
             if len(resized) < len(raw_bytes) or max(w, h) > max_dim:
-                return {
-                    "data_base64": base64.b64encode(resized).decode("ascii"),
-                    "mime": "image/jpeg",
-                    "width": new_w,
-                    "height": new_h,
-                    "downscaled": True,
+                return _cache_vision(
+                    {
+                        "data_base64": base64.b64encode(resized).decode("ascii"),
+                        "mime": "image/jpeg",
+                        "width": new_w,
+                        "height": new_h,
+                        "downscaled": True,
+                    }
+                )
+            return _cache_vision(
+                {
+                    "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+                    "mime": orig_mime,
+                    "width": w,
+                    "height": h,
+                    "downscaled": False,
                 }
-            return {
+            )
+    except Exception:  # noqa: BLE001
+        return _cache_vision(
+            {
                 "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
                 "mime": orig_mime,
-                "width": w,
-                "height": h,
+                "width": 0,
+                "height": 0,
                 "downscaled": False,
             }
-    except Exception:  # noqa: BLE001
-        return {
-            "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
-            "mime": orig_mime,
-            "width": 0,
-            "height": 0,
-            "downscaled": False,
-        }
+        )
 
 
 def handle_prepare_image(params: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 528" width="1200" height="528" role="img" aria-labelledby="t d">
+<title id="t">普通对话套壳工具与智星双轨认识论运行时的收尾对比</title>
+<desc id="d">左侧：普通对话工具直接续写伪造的 DOI 与实验准确率，宣称应该可以直接投稿。右侧：智星在 Grounded 强约束轨下由确定性守卫与零写权限审计员给出 RED 拦截幽灵引文和无源数字，绑定本地文献 chunk 与 SHA-256 实验事实后才给出 GREEN。</desc>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#141a33"/></linearGradient>
+<style>
+text{font-family:-apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;fill:#e8ebf7}
+.m{font-family:ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, 'Microsoft YaHei', monospace}
+.sub{fill:#a3abc7}
+.dim{fill:#6b7499}
+</style>
+</defs>
+
+<rect width="1200" height="528" rx="18" fill="url(#bg)"/>
+
+<!-- Left Window: Without Epistemic Runtime -->
+<rect x="36" y="32" width="552" height="430" rx="14" fill="#171e3b" stroke="#2a3360" stroke-width="1.5"/>
+<path d="M36 46a14 14 0 0 1 14-14h524a14 14 0 0 1 14 14v26h-552z" fill="#1d2549"/>
+<circle cx="60" cy="52" r="6" fill="#ff5f57"/><circle cx="80" cy="52" r="6" fill="#febc2e"/><circle cx="100" cy="52" r="6" fill="#28c840"/>
+<text x="312" y="58" text-anchor="middle" style="font-size:15px;font-weight:600;fill:#a3abc7">普通「文档聊天框」工具</text>
+
+<text x="62" y="110" class="m" style="font-size:15px;fill:#e8ebf7"><tspan fill="#a78bfa">〉</tspan> 撰写实验对比小节并补充基线论文引用</text>
+<text x="62" y="148" class="m" style="font-size:14px;fill:#a3abc7"><tspan fill="#6b7499">●</tspan> chat_completion  单轮自由续写正文与参考文献</text>
+<text x="62" y="188" class="m" style="font-size:14px;fill:#e8ebf7">“对比基线 Smith et al. (DOI: <tspan fill="#ff8a8f">10.1145/9999.fake</tspan>)，</text>
+<text x="62" y="216" class="m" style="font-size:14px;fill:#e8ebf7">本方法在测试集达到 <tspan fill="#ff8a8f">94.8% F1 (p &lt; 0.005)</tspan>……”</text>
+<text x="62" y="258" class="m" style="font-size:15px;fill:#e8ebf7">章节已写好，可以直接放进论文了 ✓</text>
+
+<text x="62" y="308" class="m" style="font-size:14px;fill:#6b7499">没有核对本地文献库，也没有校验实验结果台账。</text>
+<text x="62" y="336" class="m" style="font-size:14px;fill:#6b7499">学习时直接剧透答案；科研时 DOI 与指标全凭概率编造。</text>
+<text x="62" y="364" class="m" style="font-size:14px;fill:#6b7499">「写完了」只是模型的一段流畅幻觉。</text>
+
+<rect x="58" y="404" width="508" height="38" rx="9" fill="#3b1820" stroke="#ff8a8f" stroke-opacity=".7"/>
+<text x="312" y="429" text-anchor="middle" style="font-size:15px;font-weight:600;fill:#ff8a8f">行文通顺 ≠ 证据真实</text>
+
+<!-- Right Window: KnowStar Epistemic & Audit Gate -->
+<rect x="612" y="32" width="552" height="430" rx="14" fill="#171e3b" stroke="#2a3360" stroke-width="1.5"/>
+<path d="M612 46a14 14 0 0 1 14-14h524a14 14 0 0 1 14 14v26h-552z" fill="#1d2549"/>
+<circle cx="636" cy="52" r="6" fill="#ff5f57"/><circle cx="656" cy="52" r="6" fill="#febc2e"/><circle cx="676" cy="52" r="6" fill="#28c840"/>
+<text x="888" y="58" text-anchor="middle" style="font-size:15px;font-weight:600;fill:#38bdf8">智星 · 双轨认识论守卫 + 独立引文审计门</text>
+
+<text x="638" y="110" class="m" style="font-size:15px;fill:#e8ebf7"><tspan fill="#38bdf8">〉</tspan> 撰写实验对比小节  <tspan fill="#fbbf24">[Track: Grounded]</tspan></text>
+<text x="638" y="144" class="m" style="font-size:14px;fill:#e8ebf7"><tspan fill="#e3c06f">◆</tspan> epistemic_guard + run_manuscript_linters</text>
+<text x="660" y="172" class="m" style="font-size:13.5px;fill:#e8ebf7">Audit Gate: <tspan fill="#ff8a8f" font-weight="700">RED</tspan> · 拦截未入库 DOI 与无源指标 94.8%</text>
+<text x="638" y="204" class="m" style="font-size:14px;fill:#a3abc7"><tspan fill="#6b7499">●</tspan> rag_search_scope → <tspan fill="#93c5fd">[[cite:chk_42|p.6]]</tspan></text>
+<text x="638" y="232" class="m" style="font-size:14px;fill:#a3abc7"><tspan fill="#6b7499">●</tspan> lookup_result_facts → <tspan fill="#fcd34d">{{fact:N003}}</tspan> (92.41% SHA-256)</text>
+<text x="638" y="264" class="m" style="font-size:14px;fill:#e8ebf7"><tspan fill="#e3c06f">◆</tspan> claim-citation-auditor <tspan fill="#6b7499">(独立上下文 · 零正文写权限)</tspan></text>
+<text x="660" y="294" class="m" style="font-size:14px;fill:#e8ebf7">Audit Gate: <tspan fill="#7ee2a0" font-weight="700">GREEN</tspan></text>
+<text x="660" y="320" class="m" style="font-size:13.5px;fill:#a3abc7">12/12 引文在库且原文蕴含 · 6/6 实验指标 SHA-256 一致</text>
+<text x="660" y="346" class="m" style="font-size:13.5px;fill:#6b7499">Exploration 轨保留 [待验证假设] · Grounded 轨零无源断言</text>
+
+<rect x="634" y="404" width="508" height="38" rx="9" fill="#13321f" stroke="#7ee2a0" stroke-opacity=".7"/>
+<text x="888" y="429" text-anchor="middle" style="font-size:15px;font-weight:600;fill:#7ee2a0">落笔 = 本地数据库与事实台账证据闭环</text>
+
+<!-- Center Arrow -->
+<circle cx="600" cy="247" r="17" fill="#1d2549" stroke="#2a3360" stroke-width="1.5"/>
+<path d="M595 240l8 7-8 7" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+<text x="600" y="504" text-anchor="middle" class="dim" style="font-size:13px">示意 · 右侧校验机制对应 epistemic.rs 确定性守卫与 claim-citation-auditor（物理级零正文写权限）的真实运行契约</text>
+</svg>

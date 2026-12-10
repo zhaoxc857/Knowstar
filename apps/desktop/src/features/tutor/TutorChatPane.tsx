@@ -392,7 +392,7 @@ export function TutorChatPane({
                       key={qp.label}
                       type="button"
                       onClick={() => void submitText(qp.prompt)}
-                      className="rounded-full border border-border bg-card px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent"
+                      className="ks-glass-surface rounded-full border border-[var(--ks-glass-border)] px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent/70"
                     >
                       {qp.label}
                     </button>
@@ -424,7 +424,7 @@ export function TutorChatPane({
         )}
       </div>
 
-      <div className="border-t border-border bg-card/60 p-3">
+      <div className="ks-glass-surface border-t border-border/60 p-3">
         {!hasModel && turns.length > 0 && (
           <div
             data-testid="tutor-no-model-banner"
@@ -479,7 +479,7 @@ export function TutorChatPane({
               {onSmartSkillModeChange && (
                 <label
                   title={t("tutor.smartSkillHint")}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent"
+                  className="ks-glass-surface inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--ks-glass-border)] px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent/70"
                 >
                   <input
                     type="checkbox"

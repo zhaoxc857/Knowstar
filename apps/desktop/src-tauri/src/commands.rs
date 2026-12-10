@@ -7,6 +7,9 @@ use tauri::{Emitter, State};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::appearance::{
+    self, AppearanceSettings, WallpaperEngineScanResult, WallpaperRecord,
+};
 use crate::diagnostics::{self, DiagnosticsExportResult};
 use crate::error::{AppError, AppResult};
 use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
@@ -81,6 +84,63 @@ pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
 pub fn settings_set(state: State<'_, Arc<AppState>>, settings: AppSettings) -> AppResult<()> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     settings::set_settings(&conn, &settings)
+}
+
+#[tauri::command]
+pub fn appearance_get(state: State<'_, Arc<AppState>>) -> AppResult<AppearanceSettings> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    appearance::get_appearance(&conn)
+}
+
+#[tauri::command]
+pub fn appearance_set(
+    state: State<'_, Arc<AppState>>,
+    appearance: AppearanceSettings,
+) -> AppResult<AppearanceSettings> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    appearance::set_appearance(&conn, &appearance)
+}
+
+#[tauri::command]
+pub fn wallpaper_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<WallpaperRecord>> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    appearance::wallpaper_list(&conn)
+}
+
+#[tauri::command]
+pub fn wallpaper_import(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> AppResult<WallpaperRecord> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    appearance::wallpaper_import(&conn, &state.data_dir, &path)
+}
+
+#[tauri::command]
+pub fn wallpaper_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    appearance::wallpaper_delete(&conn, &state.data_dir, &id)
+}
+
+#[tauri::command]
+pub fn wallpaper_read_bytes(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> AppResult<tauri::ipc::Response> {
+    let bytes = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        appearance::wallpaper_read_bytes(&conn, &state.data_dir, &id)?
+    };
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn wallpaper_engine_scan(
+    state: State<'_, Arc<AppState>>,
+    custom_dir: Option<String>,
+) -> AppResult<WallpaperEngineScanResult> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    appearance::wallpaper_engine_scan(&conn, custom_dir.as_deref())
 }
 
 #[tauri::command]
@@ -195,8 +255,111 @@ pub async fn chat_start(
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let on_event_forward = on_event.clone();
         let forward_task = tokio::spawn(async move {
-            while let Some(ev) = rx.recv().await {
-                let _ = on_event_forward.send(ev);
+            const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+            const FLUSH_BYTES_THRESHOLD: usize = 256;
+
+            let mut emitted_first = false;
+            let mut pending_delta = String::new();
+            let mut pending_reasoning = String::new();
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+            let flush_pending = |on_ev: &Channel<ChatEvent>,
+                                 p_reasoning: &mut String,
+                                 p_delta: &mut String,
+                                 deadline: &mut Option<tokio::time::Instant>| {
+                if !p_reasoning.is_empty() {
+                    let _ = on_ev.send(ChatEvent::Reasoning {
+                        content: std::mem::take(p_reasoning),
+                    });
+                }
+                if !p_delta.is_empty() {
+                    let _ = on_ev.send(ChatEvent::Delta {
+                        content: std::mem::take(p_delta),
+                    });
+                }
+                *deadline = None;
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        if let Some(dl) = flush_deadline {
+                            tokio::time::sleep_until(dl).await;
+                        }
+                    }, if flush_deadline.is_some() => {
+                        flush_pending(
+                            &on_event_forward,
+                            &mut pending_reasoning,
+                            &mut pending_delta,
+                            &mut flush_deadline,
+                        );
+                    }
+                    maybe_ev = rx.recv() => {
+                        match maybe_ev {
+                            Some(ChatEvent::Delta { content }) => {
+                                if content.is_empty() {
+                                    continue;
+                                }
+                                if !emitted_first {
+                                    emitted_first = true;
+                                    let _ = on_event_forward.send(ChatEvent::Delta { content });
+                                } else {
+                                    pending_delta.push_str(&content);
+                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                        flush_pending(
+                                            &on_event_forward,
+                                            &mut pending_reasoning,
+                                            &mut pending_delta,
+                                            &mut flush_deadline,
+                                        );
+                                    } else if flush_deadline.is_none() {
+                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                    }
+                                }
+                            }
+                            Some(ChatEvent::Reasoning { content }) => {
+                                if content.is_empty() {
+                                    continue;
+                                }
+                                if !emitted_first {
+                                    emitted_first = true;
+                                    let _ = on_event_forward.send(ChatEvent::Reasoning { content });
+                                } else {
+                                    pending_reasoning.push_str(&content);
+                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                        flush_pending(
+                                            &on_event_forward,
+                                            &mut pending_reasoning,
+                                            &mut pending_delta,
+                                            &mut flush_deadline,
+                                        );
+                                    } else if flush_deadline.is_none() {
+                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                    }
+                                }
+                            }
+                            Some(terminal @ (ChatEvent::Done { .. } | ChatEvent::Error { .. })) => {
+                                flush_pending(
+                                    &on_event_forward,
+                                    &mut pending_reasoning,
+                                    &mut pending_delta,
+                                    &mut flush_deadline,
+                                );
+                                let _ = on_event_forward.send(terminal);
+                            }
+                            None => {
+                                flush_pending(
+                                    &on_event_forward,
+                                    &mut pending_reasoning,
+                                    &mut pending_delta,
+                                    &mut flush_deadline,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         });
 

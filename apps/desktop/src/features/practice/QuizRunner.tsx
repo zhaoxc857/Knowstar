@@ -262,7 +262,7 @@ export function QuizRunner({
 
   return (
     <div className="space-y-4" data-testid="practice-quiz-runner">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3">
+      <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3">
         <Button type="button" variant="ghost" size="sm" onClick={onBackToBank}>
           <ArrowLeft className="size-4" />
           {t("practice.runner.backToBank")}

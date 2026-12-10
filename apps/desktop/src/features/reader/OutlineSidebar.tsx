@@ -55,7 +55,7 @@ export function OutlineSidebar({
   return (
     <aside
       data-testid="outline-sidebar"
-      className="flex h-full flex-col overflow-hidden border-r border-border bg-card/50"
+      className="ks-glass-surface flex h-full flex-col overflow-hidden border-r"
     >
       <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
         <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -68,7 +68,7 @@ export function OutlineSidebar({
             disabled={generatingOutline}
             onClick={onGenerateOutline}
             title={t("reader.aiOutlineTitle")}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent disabled:opacity-50"
+            className="ks-glass-surface inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent/60 disabled:opacity-50"
           >
             <Sparkles className={cn("size-3 text-primary", generatingOutline && "animate-pulse")} />
             <span>{generatingOutline ? t("reader.aiOutlineGenerating") : t("reader.aiOutline")}</span>

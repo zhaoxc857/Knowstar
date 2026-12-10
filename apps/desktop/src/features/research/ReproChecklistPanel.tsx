@@ -161,7 +161,7 @@ export function ReproChecklistPanel({
                     <label
                       key={item.id}
                       data-testid={`repro-item-${item.id}`}
-                      className="flex cursor-pointer items-start justify-between gap-2 rounded-lg border border-border bg-background/60 p-2.5 hover:bg-accent/40"
+                      className="ks-glass-surface flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-[var(--ks-glass-border)] p-2.5 hover:bg-accent/40"
                     >
                       <span className="flex min-w-0 items-start gap-2">
                         <input

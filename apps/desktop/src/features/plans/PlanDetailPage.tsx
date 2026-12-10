@@ -140,7 +140,7 @@ export function PlanDetailPage() {
       </div>
 
       <div
-        className="flex gap-1 overflow-x-auto border-b border-border"
+        className="ks-glass-surface flex gap-1 overflow-x-auto rounded-2xl border p-1"
         data-testid="plan-detail-tabs"
       >
         {PLAN_TABS.map((key) => (
@@ -150,10 +150,10 @@ export function PlanDetailPage() {
             data-testid={`plan-tab-${key}`}
             onClick={() => setSearchParams({ tab: key }, { replace: true })}
             className={cn(
-              "-mb-px shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm transition-colors",
+              "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
               activeTab === key
-                ? "border-primary font-medium text-foreground"
-                : "border-transparent text-muted-foreground hover:text-foreground",
+                ? "ks-glass-pill border font-medium text-foreground"
+                : "border border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
             {t(`workspace.tabs.${key}`)}
@@ -197,7 +197,7 @@ export function PlanDetailPage() {
             )}
           </section>
 
-          <aside className="rounded-xl border border-border bg-card p-4">
+          <aside className="ks-glass-chrome rounded-2xl border p-4">
             <SearchPanel
               planId={plan.id}
               onSelectHit={(hit) =>

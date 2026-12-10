@@ -23,6 +23,8 @@ allowed_tools:
   - queue_variant_drill
   - create_gap_flashcards
   - resolve_mistake_guarded
+  - recall_agent_memories
+  - save_agent_memory
 state_machine:
   - id: elicit_reasoning
     title:

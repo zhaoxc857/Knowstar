@@ -3,17 +3,25 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   BookOpen,
+  Brain,
+  CheckCircle2,
+  ChevronDown,
+  Compass,
+  Database,
   Download,
   ExternalLink,
   FileUp,
+  FlaskConical,
   GitCompare,
   Lightbulb,
   Loader2,
   MessageSquare,
   Plus,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams, useSearchParams } from "react-router";
@@ -30,9 +38,12 @@ import { CitationGraphView } from "@/features/research/CitationGraphView";
 import { CompareMatrixView } from "@/features/research/CompareMatrixView";
 import { PaperImportModal } from "@/features/research/PaperImportModal";
 import { ReproChecklistPanel } from "@/features/research/ReproChecklistPanel";
+import { WorkbenchDatasetPanel } from "@/features/research/WorkbenchDatasetPanel";
+import { WorkbenchExperimentPanel } from "@/features/research/WorkbenchExperimentPanel";
 import { WorkbenchManuscriptPanel } from "@/features/research/WorkbenchManuscriptPanel";
 import { WorkbenchResultsPanel } from "@/features/research/WorkbenchResultsPanel";
 import { WorkbenchScoutPanel } from "@/features/research/WorkbenchScoutPanel";
+import { AgentMemoryModal } from "@/features/tutor/AgentMemoryModal";
 import { useErrorText } from "@/lib/errors";
 import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
 import {
@@ -43,6 +54,11 @@ import {
   type ProjectPaperRole,
   type RunSkillCommandArgs,
 } from "@/lib/ipc";
+import {
+  researchWorkbenchApi,
+  type EpistemicMode,
+  type EpistemicValidationReport,
+} from "@/lib/researchWorkbenchIpc";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
@@ -54,8 +70,65 @@ type ProjectTab =
   | "review"
   | "graph"
   | "scout"
+  | "datasets"
   | "results"
+  | "experiments"
   | "manuscript";
+
+type ResearchStageId = 1 | 2 | 3 | 4 | 5;
+
+const STAGE_PRIMARY_TAB: Record<ResearchStageId, ProjectTab> = {
+  1: "papers",
+  2: "scout",
+  3: "datasets",
+  4: "experiments",
+  5: "manuscript",
+};
+
+const STAGE_TABS: Record<ResearchStageId, readonly ProjectTab[]> = {
+  1: ["papers", "reading", "synthesis", "graph"],
+  2: ["scout", "review"],
+  3: ["datasets"],
+  4: ["results", "experiments"],
+  5: ["manuscript"],
+};
+
+const ALL_PROJECT_TABS: readonly ProjectTab[] = [
+  "papers",
+  "reading",
+  "synthesis",
+  "graph",
+  "scout",
+  "review",
+  "datasets",
+  "results",
+  "experiments",
+  "manuscript",
+] as const;
+
+function getStageForTab(tab: ProjectTab): ResearchStageId {
+  switch (tab) {
+    case "papers":
+    case "reading":
+    case "synthesis":
+    case "graph":
+      return 1;
+    case "scout":
+    case "review":
+      return 2;
+    case "datasets":
+      return 3;
+    case "results":
+    case "experiments":
+      return 4;
+    case "manuscript":
+      return 5;
+  }
+}
+
+function getDefaultEpistemicModeForStage(stage: ResearchStageId): EpistemicMode {
+  return stage <= 3 ? "exploration" : "grounded";
+}
 
 const ROLES: readonly ProjectPaperRole[] = ["core", "baseline", "survey", "related"] as const;
 const MAX_COMPARE_MATRIX_PAPERS = 50;
@@ -72,7 +145,9 @@ function parseProjectTab(raw: string | null): ProjectTab {
     raw === "review" ||
     raw === "graph" ||
     raw === "scout" ||
+    raw === "datasets" ||
     raw === "results" ||
+    raw === "experiments" ||
     raw === "manuscript"
   ) {
     return raw;
@@ -106,6 +181,22 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
 
   const activeTab = parseProjectTab(searchParams.get("tab"));
+  const activeStage = getStageForTab(activeTab);
+
+  // 5-Stage Epistemic Track, Memory Modal & 1-Click Agent Launchers
+  const [epistemicOverride, setEpistemicOverride] = useState<EpistemicMode | null>(null);
+  const [epistemicInspectorOpen, setEpistemicInspectorOpen] = useState(false);
+  const [epistemicQuickText, setEpistemicQuickText] = useState("");
+  const [lastEpistemicReport, setLastEpistemicReport] =
+    useState<EpistemicValidationReport | null>(null);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+
+  const [autoRunScoutToken, setAutoRunScoutToken] = useState(0);
+  const [autoRunAdvisorToken, setAutoRunAdvisorToken] = useState(0);
+  const [autoRunDatasetToken, setAutoRunDatasetToken] = useState(0);
+  const [autoRunExperimentToken, setAutoRunExperimentToken] = useState(0);
+  const [autoRunAuditorToken, setAutoRunAuditorToken] = useState(0);
+
   const setActiveTab = (tab: ProjectTab) => {
     setSearchParams(
       (prev) => {
@@ -115,6 +206,13 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
       },
       { replace: true },
     );
+  };
+
+  const handleSelectStage = (stage: ResearchStageId) => {
+    if (STAGE_TABS[stage].includes(activeTab)) {
+      return;
+    }
+    setActiveTab(STAGE_PRIMARY_TAB[stage]);
   };
 
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -180,6 +278,105 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
   const skillsQuery = useQuery({
     queryKey: ["skills"],
     queryFn: async () => (await api.skillList()) ?? [],
+  });
+
+  // Lightweight KPI & Charter Epistemic Mode summary queries (retry: false for resilient isolated tests)
+  const charterSummaryQuery = useQuery({
+    queryKey: ["researchCharter", projectId],
+    queryFn: async () => {
+      try {
+        return await researchWorkbenchApi.charterGet(projectId!);
+      } catch {
+        return null;
+      }
+    },
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+
+  const datasetSpecsSummaryQuery = useQuery({
+    queryKey: ["researchDatasetSpecs", projectId],
+    queryFn: async () => {
+      try {
+        return (await researchWorkbenchApi.datasetSpecsList(projectId!)) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+
+  const resultFactsSummaryQuery = useQuery({
+    queryKey: ["researchResultFacts", projectId],
+    queryFn: async () => {
+      try {
+        return (await researchWorkbenchApi.resultFactsList(projectId!)) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+
+  const experimentPlansSummaryQuery = useQuery({
+    queryKey: ["researchExperimentPlans", projectId],
+    queryFn: async () => {
+      try {
+        return (await researchWorkbenchApi.experimentPlansList(projectId!)) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+
+  const claimAuditsSummaryQuery = useQuery({
+    queryKey: ["researchClaimAudits", projectId],
+    queryFn: async () => {
+      try {
+        return (await researchWorkbenchApi.claimAuditsList(projectId!)) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+
+  const epistemicMode: EpistemicMode =
+    epistemicOverride ??
+    charterSummaryQuery.data?.epistemicMode ??
+    getDefaultEpistemicModeForStage(activeStage);
+
+  const handleSwitchEpistemicMode = async (nextMode: EpistemicMode) => {
+    setEpistemicOverride(nextMode);
+    if (!projectId) return;
+    try {
+      await researchWorkbenchApi.charterUpsert({
+        projectId,
+        epistemicMode: nextMode,
+      });
+      await qc.invalidateQueries({ queryKey: ["researchCharter", projectId] });
+    } catch {
+      // Local state already reflects override even when charter row is not initialized yet
+    }
+  };
+
+  const validateEpistemicMutation = useMutation({
+    mutationFn: (text: string) =>
+      researchWorkbenchApi.validateEpistemic({
+        projectId: projectId ?? null,
+        mode: epistemicMode,
+        text,
+        outLang: i18n.language,
+      }),
+    onSuccess: (report) => {
+      setLastEpistemicReport(report);
+    },
+    onError: (err) => setActionError(errorText(err)),
   });
 
   const project = useMemo(
@@ -455,8 +652,114 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
   const pdfReadyCount = projectPapers.filter((p) => Boolean(p.materialId)).length;
   const activeArtifactDetail = artifactDetailQuery.data;
 
+  const charterStatus = charterSummaryQuery.data?.status ?? "draft";
+  const datasetSpecsSummary = datasetSpecsSummaryQuery.data ?? [];
+  const validatedDatasetsCount = datasetSpecsSummary.filter(
+    (d) => d.status === "validated" || d.status === "frozen",
+  ).length;
+  const observedFactsCount = (resultFactsSummaryQuery.data ?? []).filter(
+    (f) => f.status === "observed",
+  ).length;
+  const experimentPlansCount = (experimentPlansSummaryQuery.data ?? []).length;
+  const claimAuditsSummary = claimAuditsSummaryQuery.data ?? [];
+  const supportedClaimsCount = claimAuditsSummary.filter(
+    (c) => c.auditStatus === "supported",
+  ).length;
+
+  const renderStageMeta = (stage: ResearchStageId) => {
+    switch (stage) {
+      case 1:
+        return {
+          num: t("researchStages.stage1.num"),
+          title: t("researchStages.stage1.title"),
+          short: t("researchStages.stage1.short"),
+          desc: t("researchStages.stage1.desc"),
+          kpi: t("researchStages.kpiPapers", {
+            total: projectPapers.length,
+            pdfs: pdfReadyCount,
+          }),
+          ctaLabel: t("researchStages.launchScoutCta"),
+        };
+      case 2:
+        return {
+          num: t("researchStages.stage2.num"),
+          title: t("researchStages.stage2.title"),
+          short: t("researchStages.stage2.short"),
+          desc: t("researchStages.stage2.desc"),
+          kpi:
+            charterStatus === "locked"
+              ? t("researchStages.kpiCharterLocked")
+              : t("researchStages.kpiCharterDraft"),
+          ctaLabel: t("researchStages.launchAdvisorCta"),
+        };
+      case 3:
+        return {
+          num: t("researchStages.stage3.num"),
+          title: t("researchStages.stage3.title"),
+          short: t("researchStages.stage3.short"),
+          desc: t("researchStages.stage3.desc"),
+          kpi: t("researchStages.kpiDatasets", {
+            validated: validatedDatasetsCount,
+            total: datasetSpecsSummary.length,
+          }),
+          ctaLabel: t("researchStages.launchDatasetCta"),
+        };
+      case 4:
+        return {
+          num: t("researchStages.stage4.num"),
+          title: t("researchStages.stage4.title"),
+          short: t("researchStages.stage4.short"),
+          desc: t("researchStages.stage4.desc"),
+          kpi: t("researchStages.kpiFacts", {
+            observed: observedFactsCount,
+            plans: experimentPlansCount,
+          }),
+          ctaLabel: t("researchStages.launchExperimentCta"),
+        };
+      case 5:
+        return {
+          num: t("researchStages.stage5.num"),
+          title: t("researchStages.stage5.title"),
+          short: t("researchStages.stage5.short"),
+          desc: t("researchStages.stage5.desc"),
+          kpi: t("researchStages.kpiClaims", {
+            supported: supportedClaimsCount,
+            total: claimAuditsSummary.length,
+          }),
+          ctaLabel: t("researchStages.launchAuditorCta"),
+        };
+    }
+  };
+
+  const handleStageQuickAgentLaunch = (stage: ResearchStageId) => {
+    switch (stage) {
+      case 1:
+        setActiveTab("scout");
+        setAutoRunScoutToken((n) => n + 1);
+        break;
+      case 2:
+        setActiveTab("scout");
+        setAutoRunAdvisorToken((n) => n + 1);
+        break;
+      case 3:
+        setActiveTab("datasets");
+        setAutoRunDatasetToken((n) => n + 1);
+        break;
+      case 4:
+        setActiveTab("experiments");
+        setAutoRunExperimentToken((n) => n + 1);
+        break;
+      case 5:
+        setActiveTab("manuscript");
+        setAutoRunAuditorToken((n) => n + 1);
+        break;
+    }
+  };
+
+  const currentStageMeta = renderStageMeta(activeStage);
+
   return (
-    <div className="space-y-6" data-testid="research-project-page">
+    <div className="space-y-5" data-testid="research-project-page">
       {/* Header */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -467,16 +770,28 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             <ArrowLeft className="size-4" />
             {t("research.projects.backToHub")}
           </Link>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="project-import-papers-btn"
-            onClick={() => setImportModalOpen(true)}
-          >
-            <FileUp className="size-4" />
-            {t("research.library.importBtn")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="project-memories-trigger"
+              onClick={() => setMemoryModalOpen(true)}
+            >
+              <Brain className="size-4 text-primary" />
+              {t("agentMemory.triggerBtn")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="project-import-papers-btn"
+              onClick={() => setImportModalOpen(true)}
+            >
+              <FileUp className="size-4" />
+              {t("research.library.importBtn")}
+            </Button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -490,7 +805,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge className="bg-muted">
+            <Badge className="ks-glass-surface">
               {t("research.projects.statsPapers", { count: projectPapers.length })}
             </Badge>
             <Badge className="border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
@@ -503,37 +818,295 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         </div>
       </div>
 
-      {/* Workspace + P1 Workbench Tabs */}
-      <div
-        role="tablist"
-        className="inline-flex flex-wrap rounded-lg border border-border bg-muted/40 p-1 text-xs"
-      >
-        {(
-          ["papers", "reading", "synthesis", "review", "graph", "scout", "results", "manuscript"] as const
-        ).map((tabKey) => {
-          const isWorkbenchTab =
-            tabKey === "scout" || tabKey === "results" || tabKey === "manuscript";
-          return (
-            <button
-              key={tabKey}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tabKey}
-              data-testid={`project-tab-${tabKey}`}
-              onClick={() => setActiveTab(tabKey)}
-              className={cn(
-                "rounded-md px-3 py-1.5 font-medium transition-colors",
-                activeTab === tabKey
-                  ? "bg-background text-foreground shadow-xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
+      {/* 5-Stage Progressive Research Lifecycle Stepper */}
+      <div className="ks-glass-chrome space-y-3 rounded-2xl border border-[var(--ks-glass-border)] p-3.5">
+        <nav
+          aria-label={t("researchStages.navAriaLabel")}
+          data-testid="research-stage-nav"
+          className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5"
+        >
+          {([1, 2, 3, 4, 5] as const).map((stageId) => {
+            const meta = renderStageMeta(stageId);
+            const isActiveStage = activeStage === stageId;
+            return (
+              <button
+                key={stageId}
+                type="button"
+                data-testid={`research-stage-${stageId}`}
+                data-active={isActiveStage ? "true" : "false"}
+                aria-current={isActiveStage ? "step" : undefined}
+                onClick={() => handleSelectStage(stageId)}
+                className={cn(
+                  "flex flex-col items-start gap-1 rounded-xl border px-3 py-2.5 text-left transition-all",
+                  isActiveStage
+                    ? "ks-glass-pill border-primary/45 bg-primary/12 text-foreground shadow-xs"
+                    : "ks-glass-surface border-[var(--ks-glass-border)] text-muted-foreground hover:border-primary/30 hover:text-foreground",
+                )}
+              >
+                <div className="flex w-full items-center justify-between gap-1.5">
+                  <span className="text-xs font-semibold text-foreground">{meta.short}</span>
+                </div>
+                <span className="text-[11px] opacity-85">{meta.kpi}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Active Stage Action Bar + Dual-Track EpistemicMode Switcher & Inspector */}
+        <div className="ks-glass-surface flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--ks-glass-border)] px-3.5 py-2.5 text-xs">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-foreground">{currentStageMeta.short}</span>
+              <Badge className="border-primary/30 bg-primary/10 text-[10px] text-primary">
+                {currentStageMeta.kpi}
+              </Badge>
+            </div>
+            <p className="text-[11px] text-muted-foreground">{currentStageMeta.desc}</p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Dual-Track EpistemicMode Pill Switcher */}
+            <div
+              data-testid="epistemic-mode-switcher"
+              data-mode={epistemicMode}
+              title={
+                epistemicMode === "exploration"
+                  ? t("epistemic.explorationDesc")
+                  : t("epistemic.groundedDesc")
+              }
+              className="ks-glass-surface inline-flex items-center rounded-xl border border-[var(--ks-glass-border)] p-0.5"
             >
-              {isWorkbenchTab
-                ? t(`researchWorkbench.tabs.${tabKey}`)
-                : t(`research.workspace.tabs.${tabKey}`)}
-            </button>
-          );
-        })}
+              <button
+                type="button"
+                data-testid="epistemic-mode-exploration"
+                aria-pressed={epistemicMode === "exploration"}
+                onClick={() => void handleSwitchEpistemicMode("exploration")}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  epistemicMode === "exploration"
+                    ? "ks-glass-pill bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Compass className="size-3" />
+                <span>{t("epistemic.explorationShort")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="epistemic-mode-grounded"
+                aria-pressed={epistemicMode === "grounded"}
+                onClick={() => void handleSwitchEpistemicMode("grounded")}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors",
+                  epistemicMode === "grounded"
+                    ? "ks-glass-pill bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <ShieldCheck className="size-3" />
+                <span>{t("epistemic.groundedShort")}</span>
+              </button>
+            </div>
+
+            {/* Epistemic Guard Inspector Trigger + Popover */}
+            <div className="relative">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="epistemic-inspector-trigger"
+                onClick={() => setEpistemicInspectorOpen((v) => !v)}
+              >
+                {lastEpistemicReport ? (
+                  lastEpistemicReport.passed ? (
+                    <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <ShieldAlert className="size-3.5 text-rose-600 dark:text-rose-400" />
+                  )
+                ) : (
+                  <ShieldCheck className="size-3.5 text-primary" />
+                )}
+                <span>
+                  {lastEpistemicReport
+                    ? lastEpistemicReport.passed
+                      ? t("epistemic.passedBadge")
+                      : t("epistemic.blockedBadge", { errors: lastEpistemicReport.errorCount })
+                    : t("epistemic.inspectorBtn")}
+                </span>
+              </Button>
+
+              {epistemicInspectorOpen && (
+                <div
+                  role="dialog"
+                  aria-label={t("epistemic.inspectorTitle")}
+                  data-testid="epistemic-inspector-popover"
+                  className="ks-glass-dense absolute right-0 top-full z-40 mt-2 w-96 max-w-[90vw] space-y-3 rounded-2xl border border-[var(--ks-glass-border)] p-4 text-xs shadow-xl"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-foreground">
+                      {t("epistemic.inspectorTitle")}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={t("common.close")}
+                      onClick={() => setEpistemicInspectorOpen(false)}
+                      className="rounded p-0.5 text-muted-foreground hover:bg-accent/60"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    {epistemicMode === "exploration"
+                      ? t("epistemic.explorationDesc")
+                      : t("epistemic.groundedDesc")}
+                  </p>
+
+                  <div className="space-y-2">
+                    <Textarea
+                      rows={3}
+                      data-testid="epistemic-validate-input"
+                      value={epistemicQuickText}
+                      onChange={(e) => setEpistemicQuickText(e.target.value)}
+                      placeholder={t("epistemic.quickCheckPlaceholder")}
+                      className="text-xs"
+                    />
+                    <div className="flex justify-end">
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="epistemic-validate-btn"
+                        disabled={
+                          !epistemicQuickText.trim() || validateEpistemicMutation.isPending
+                        }
+                        onClick={() => validateEpistemicMutation.mutate(epistemicQuickText)}
+                      >
+                        {validateEpistemicMutation.isPending && (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        )}
+                        {validateEpistemicMutation.isPending
+                          ? t("epistemic.validating")
+                          : t("epistemic.validateBtn")}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {lastEpistemicReport && (
+                    <div
+                      data-testid="epistemic-validation-report"
+                      className="ks-glass-surface space-y-2 rounded-xl border border-[var(--ks-glass-border)] p-3"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge
+                          className={
+                            lastEpistemicReport.passed
+                              ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                              : "border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                          }
+                        >
+                          {lastEpistemicReport.passed
+                            ? t("epistemic.passedBadge")
+                            : t("epistemic.blockedBadge", {
+                                errors: lastEpistemicReport.errorCount,
+                              })}
+                        </Badge>
+                        {lastEpistemicReport.warningCount > 0 && (
+                          <Badge className="border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300">
+                            {t("epistemic.warningsBadge", {
+                              warnings: lastEpistemicReport.warningCount,
+                            })}
+                          </Badge>
+                        )}
+                      </div>
+
+                      {lastEpistemicReport.violations.length === 0 ? (
+                        <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                          {t("epistemic.noViolations")}
+                        </p>
+                      ) : (
+                        <ul className="max-h-32 list-disc space-y-1 overflow-y-auto pl-4 text-[11px]">
+                          {lastEpistemicReport.violations.map((v, idx) => (
+                            <li key={`${v.code}-${idx}`} data-testid={`epistemic-violation-${v.code}`}>
+                              <span className="mr-1 font-mono font-semibold">[{v.code}]</span>
+                              <span>{v.message}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                      {lastEpistemicReport.sanitizedText && (
+                        <div className="space-y-1">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                            {t("epistemic.sanitizedPreviewLabel")}
+                          </div>
+                          <pre className="ks-glass-field max-h-28 overflow-auto whitespace-pre-wrap rounded-lg p-2 font-mono text-[11px]">
+                            {lastEpistemicReport.sanitizedText}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 1-Click Specialized Agent CTA */}
+            <Button
+              type="button"
+              size="sm"
+              data-testid="stage-launch-agent-btn"
+              onClick={() => handleStageQuickAgentLaunch(activeStage)}
+            >
+              {activeStage === 3 ? (
+                <Database className="size-3.5" />
+              ) : activeStage === 4 ? (
+                <FlaskConical className="size-3.5" />
+              ) : (
+                <Sparkles className="size-3.5" />
+              )}
+              {currentStageMeta.ctaLabel}
+            </Button>
+          </div>
+        </div>
+
+        {/* Contextual Sub-View Pill Strip (Preserves ALL project-tab-* test IDs!) */}
+        <div
+          role="tablist"
+          aria-label={t("researchStages.subViewsLabel")}
+          className="ks-glass-surface flex flex-wrap items-center gap-1 rounded-xl border border-[var(--ks-glass-border)] p-1 text-xs"
+        >
+          {ALL_PROJECT_TABS.map((tabKey) => {
+            const isWorkbenchTab =
+              tabKey === "scout" ||
+              tabKey === "datasets" ||
+              tabKey === "results" ||
+              tabKey === "experiments" ||
+              tabKey === "manuscript";
+            const belongsToActiveStage = STAGE_TABS[activeStage].includes(tabKey);
+            return (
+              <button
+                key={tabKey}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tabKey}
+                data-testid={`project-tab-${tabKey}`}
+                onClick={() => setActiveTab(tabKey)}
+                className={cn(
+                  "rounded-lg px-2.5 py-1.5 font-medium transition-colors",
+                  activeTab === tabKey
+                    ? "ks-glass-pill bg-primary/15 text-primary shadow-xs"
+                    : belongsToActiveStage
+                      ? "text-foreground/90 hover:bg-accent/50 hover:text-foreground"
+                      : "text-muted-foreground/75 hover:bg-accent/35 hover:text-foreground",
+                )}
+              >
+                {isWorkbenchTab
+                  ? t(`researchWorkbench.tabs.${tabKey}`)
+                  : t(`research.workspace.tabs.${tabKey}`)}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {actionError && (
@@ -1106,22 +1679,26 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             </CardContent>
           </Card>
 
-          {/* Dynamic Bibliography Preview */}
+          {/* Dynamic Bibliography Preview (Progressive Disclosure) */}
           {bibPreviewQuery.data?.content && (
             <Card>
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm">
-                  {t("research.workspace.synthesis.switchBibPreview")}
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Textarea
-                  readOnly
-                  rows={5}
-                  data-testid="synthesis-bib-preview"
-                  value={bibPreviewQuery.data.content}
-                  className="font-mono text-xs"
-                />
+              <CardContent className="pt-4">
+                <details className="text-xs">
+                  <summary
+                    data-testid="synthesis-bib-advanced-toggle"
+                    className="flex cursor-pointer list-none items-center justify-between font-semibold text-foreground"
+                  >
+                    <span>{t("research.workspace.synthesis.switchBibPreview")}</span>
+                    <ChevronDown className="size-4 text-muted-foreground" />
+                  </summary>
+                  <Textarea
+                    readOnly
+                    rows={5}
+                    data-testid="synthesis-bib-preview"
+                    value={bibPreviewQuery.data.content}
+                    className="mt-2.5 font-mono text-xs"
+                  />
+                </details>
               </CardContent>
             </Card>
           )}
@@ -1427,7 +2004,26 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
       {/* TAB 6: LITERATURE SCOUT, PRISMA & EVIDENCE MATRIX */}
       {activeTab === "scout" && (
         <div data-testid="project-scout-tab">
-          <WorkbenchScoutPanel projectId={project.id} projectPapers={projectPapers} />
+          <WorkbenchScoutPanel
+            projectId={project.id}
+            projectPapers={projectPapers}
+            epistemicMode={epistemicMode}
+            onEpistemicReport={setLastEpistemicReport}
+            autoRunScoutToken={autoRunScoutToken}
+            autoRunAdvisorToken={autoRunAdvisorToken}
+          />
+        </div>
+      )}
+
+      {/* STAGE 3 TAB: DATASET ARCHITECTURE & CURATION */}
+      {activeTab === "datasets" && (
+        <div data-testid="project-datasets-tab">
+          <WorkbenchDatasetPanel
+            projectId={project.id}
+            epistemicMode={epistemicMode}
+            onEpistemicReport={setLastEpistemicReport}
+            autoRunToken={autoRunDatasetToken}
+          />
         </div>
       )}
 
@@ -1438,11 +2034,26 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         </div>
       )}
 
+      {/* STAGE 4 TAB: EXPERIMENT MATRIX & EMPIRICAL ATTRIBUTION */}
+      {activeTab === "experiments" && (
+        <div data-testid="project-experiments-tab">
+          <WorkbenchExperimentPanel
+            projectId={project.id}
+            epistemicMode={epistemicMode}
+            onEpistemicReport={setLastEpistemicReport}
+            autoRunToken={autoRunExperimentToken}
+          />
+        </div>
+      )}
+
       {/* TAB 8: SECTIONED MANUSCRIPT & CLAIM AUDITOR */}
       {activeTab === "manuscript" && (
         <div data-testid="project-manuscript-tab">
           <WorkbenchManuscriptPanel
             projectId={project.id}
+            epistemicMode={epistemicMode}
+            onEpistemicReport={setLastEpistemicReport}
+            autoRunAuditorToken={autoRunAuditorToken}
             onExportCompiledArtifact={(artifact, venue) => {
               setExportModalVenue(venue);
               setExportModalArtifact(artifact);
@@ -1450,6 +2061,14 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
           />
         </div>
       )}
+
+      <AgentMemoryModal
+        isOpen={memoryModalOpen}
+        onClose={() => setMemoryModalOpen(false)}
+        defaultScopeKind="research_project"
+        defaultScopeId={project.id}
+        scopeTitle={project.title}
+      />
 
       <PaperImportModal
         isOpen={importModalOpen}

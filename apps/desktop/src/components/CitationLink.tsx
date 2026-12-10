@@ -110,7 +110,7 @@ export function CitationLink({
             id={tooltipId}
             role="tooltip"
             data-testid="citation-link-tooltip"
-            className="absolute bottom-full left-0 z-50 mb-1.5 block w-72 rounded-lg border border-border bg-card p-3 text-left text-xs text-card-foreground shadow-lg"
+            className="ks-glass-dense absolute bottom-full left-0 z-50 mb-1.5 block w-72 rounded-xl border p-3 text-left text-xs text-card-foreground"
           >
             {isLoading && !resolved ? (
               <span className="block text-muted-foreground">

@@ -166,8 +166,8 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
     <div
       data-testid="material-import-panel"
       className={cn(
-        "rounded-xl border border-dashed transition-colors",
-        dragging ? "border-primary bg-primary/5" : "border-border bg-card",
+        "rounded-2xl border border-dashed transition-all",
+        dragging ? "border-primary bg-primary/8" : "ks-glass-surface",
         compact ? "p-3" : "p-4",
       )}
     >

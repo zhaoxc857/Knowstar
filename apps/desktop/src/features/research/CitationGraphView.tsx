@@ -390,7 +390,7 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
       </div>
 
       {/* Filters & Legend */}
-      <div className="flex flex-wrap items-end justify-between gap-3 rounded-xl border border-border bg-card/50 p-3 text-xs">
+      <div className="ks-glass-surface flex flex-wrap items-end justify-between gap-3 rounded-2xl border border-[var(--ks-glass-border)] p-3 text-xs">
         <div className="flex flex-wrap items-end gap-2.5">
           <div className="space-y-1">
             <Label className="text-[11px]">{t("research.graph.yearMin")}</Label>
@@ -523,7 +523,7 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
         />
       ) : (
         <div className="grid gap-4 lg:grid-cols-3">
-          <div className="overflow-auto rounded-xl border border-border bg-card p-3 lg:col-span-2">
+          <div className="ks-glass-chrome overflow-auto rounded-2xl border border-[var(--ks-glass-border)] p-3 lg:col-span-2">
             <svg
               width={Math.round(layout.width * zoom)}
               height={Math.round(layout.height * zoom)}

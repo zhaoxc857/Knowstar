@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import logging
 import os
 import sys
@@ -12,10 +14,34 @@ import numpy as np
 from ks_sidecar.paths import find_rapidocr_files, format_searched_paths, get_rapidocr_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
+OCR_CACHE_MAX_ENTRIES = 256
+
 _engine_lock = threading.Lock()
 _ocr_infer_lock = threading.Lock()
 _engine: Any = None
 _engine_key: tuple[str, ...] | None = None
+
+_ocr_cache_lock = threading.Lock()
+_ocr_cache: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
+
+
+def clear_ocr_cache() -> None:
+    with _ocr_cache_lock:
+        _ocr_cache.clear()
+
+
+def _copy_ocr_result(res: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "text": res["text"],
+        "blocks": [
+            {
+                "text": blk["text"],
+                "bbox": list(blk["bbox"]),
+                "confidence": blk["confidence"],
+            }
+            for blk in res["blocks"]
+        ],
+    }
 
 
 def _ensure_rapidocr_stderr_logging() -> None:
@@ -95,8 +121,21 @@ def ocr_image(
     color_format: str = "rgb",
 ) -> dict[str, Any]:
     engine = _get_engine()
-    if isinstance(image_input, Path):
-        arg: Any = str(image_input)
+    engine_key = id(engine)
+    cache_digest: str | None = None
+
+    if isinstance(image_input, (str, Path)):
+        img_path = Path(image_input)
+        try:
+            raw_bytes = img_path.read_bytes()
+            cache_digest = hashlib.sha256(raw_bytes).hexdigest()
+            arg: Any = raw_bytes
+        except OSError:
+            arg = str(image_input)
+    elif isinstance(image_input, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(image_input)
+        cache_digest = hashlib.sha256(raw_bytes).hexdigest()
+        arg = raw_bytes
     elif isinstance(image_input, np.ndarray):
         if image_input.ndim == 3 and image_input.shape[2] == 3 and color_format == "rgb":
             arg = np.ascontiguousarray(image_input[:, :, ::-1])
@@ -107,8 +146,20 @@ def ocr_image(
                 arg = np.ascontiguousarray(image_input[:, :, :3])
         else:
             arg = np.ascontiguousarray(image_input)
+        hasher = hashlib.sha256()
+        hasher.update(f"{arg.shape}:{arg.dtype.str}:".encode("ascii"))
+        hasher.update(memoryview(arg))
+        cache_digest = hasher.hexdigest()
     else:
         arg = image_input
+
+    if cache_digest is not None:
+        cache_key = (engine_key, cache_digest)
+        with _ocr_cache_lock:
+            cached = _ocr_cache.get(cache_key)
+            if cached is not None:
+                _ocr_cache.move_to_end(cache_key)
+                return _copy_ocr_result(cached)
 
     try:
         with _ocr_infer_lock:
@@ -124,7 +175,15 @@ def ocr_image(
     texts: list[str] = []
 
     if output is None:
-        return {"text": "", "blocks": []}
+        result: dict[str, Any] = {"text": "", "blocks": []}
+        if cache_digest is not None:
+            cache_key = (engine_key, cache_digest)
+            with _ocr_cache_lock:
+                _ocr_cache[cache_key] = _copy_ocr_result(result)
+                _ocr_cache.move_to_end(cache_key)
+                while len(_ocr_cache) > OCR_CACHE_MAX_ENTRIES:
+                    _ocr_cache.popitem(last=False)
+        return result
 
     # RapidOCR v3 returns RapidOCROutput(boxes=..., txts=..., scores=...)
     if hasattr(output, "txts") and hasattr(output, "boxes"):
@@ -165,10 +224,18 @@ def ocr_image(
             )
             texts.append(text_str)
 
-    return {
+    result = {
         "text": "\n".join(texts),
         "blocks": blocks,
     }
+    if cache_digest is not None:
+        cache_key = (engine_key, cache_digest)
+        with _ocr_cache_lock:
+            _ocr_cache[cache_key] = _copy_ocr_result(result)
+            _ocr_cache.move_to_end(cache_key)
+            while len(_ocr_cache) > OCR_CACHE_MAX_ENTRIES:
+                _ocr_cache.popitem(last=False)
+    return result
 
 
 def handle_ocr(

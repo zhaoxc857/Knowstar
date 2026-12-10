@@ -39,24 +39,124 @@ function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskVie
   return copy;
 }
 
-function invalidateOutputsForTask(qc: QueryClient) {
-  void qc.invalidateQueries({ queryKey: ["knowledgePoints"] });
-  void qc.invalidateQueries({ queryKey: ["artifacts"] });
-  void qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
-  void qc.invalidateQueries({ queryKey: ["researchPapers"] });
-  void qc.invalidateQueries({ queryKey: ["researchPaper"] });
-  void qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] });
-  void qc.invalidateQueries({ queryKey: ["questions"] });
-  void qc.invalidateQueries({ queryKey: ["prereqCheck"] });
-  void qc.invalidateQueries({ queryKey: ["attempts"] });
-  void qc.invalidateQueries({ queryKey: ["mistakes"] });
-  void qc.invalidateQueries({ queryKey: ["reviewDueCards"] });
-  void qc.invalidateQueries({ queryKey: ["flashcards"] });
-  void qc.invalidateQueries({ queryKey: ["knowledgeGraph"] });
-  void qc.invalidateQueries({ queryKey: ["planSchedule"] });
-  void qc.invalidateQueries({ queryKey: ["todayTasks"] });
-  void qc.invalidateQueries({ queryKey: ["usageSummary"] });
-  void qc.invalidateQueries({ queryKey: ["providerBalance"] });
+function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
+  const invalidate = (key: string) => {
+    void qc.invalidateQueries({ queryKey: [key] });
+  };
+
+  // Always refresh usage and balance meters on any completed task
+  invalidate("usageSummary");
+  invalidate("providerBalance");
+
+  const skillId = task.skillId?.trim() ?? "";
+  const scopeKind = task.scopeKind.trim();
+
+  if (task.kind === "agent") {
+    invalidate("agentMemories");
+  }
+
+  if (task.kind === "agent" && scopeKind === "research_project") {
+    invalidate("researchArtifacts");
+    invalidate("researchCharter");
+    if (skillId === "literature-scout") {
+      invalidate("researchScreening");
+    } else if (skillId === "dataset-architect") {
+      invalidate("researchDatasetSpecs");
+    } else if (skillId === "experiment-analyst") {
+      invalidate("researchExperimentPlans");
+    } else if (skillId === "claim-citation-auditor") {
+      invalidate("researchClaimAudits");
+    } else if (skillId === "manuscript-drafter") {
+      invalidate("researchManuscript");
+      invalidate("researchClaimAudits");
+    }
+    return;
+  }
+
+  switch (skillId) {
+    case "ks.learn.extract-kp":
+      invalidate("knowledgePoints");
+      invalidate("knowledgeGraph");
+      invalidate("artifacts");
+      return;
+    case "ks.learn.lecture-notes":
+    case "ks.preview.guide":
+    case "ks.review.cram-sheet":
+      invalidate("artifacts");
+      return;
+    case "ks.preview.prereq-check":
+      invalidate("prereqCheck");
+      invalidate("artifacts");
+      return;
+    case "ks.preview.diagnostic-quiz":
+    case "ks.practice.generate":
+    case "ks.practice.parse-exam":
+      invalidate("questions");
+      invalidate("artifacts");
+      return;
+    case "ks.practice.grade-subjective":
+      invalidate("attempts");
+      invalidate("mistakes");
+      invalidate("knowledgeGraph");
+      invalidate("todayTasks");
+      invalidate("artifacts");
+      return;
+    case "ks.practice.transfer-challenge":
+      invalidate("questions");
+      invalidate("attempts");
+      invalidate("artifacts");
+      return;
+    case "ks.mistakes.classify":
+      invalidate("mistakes");
+      invalidate("knowledgeGraph");
+      invalidate("artifacts");
+      return;
+    case "ks.mistakes.variant":
+      invalidate("questions");
+      invalidate("mistakes");
+      invalidate("artifacts");
+      return;
+    case "ks.review.flashcards":
+      invalidate("flashcards");
+      invalidate("reviewDueCards");
+      invalidate("artifacts");
+      return;
+    default:
+      break;
+  }
+
+  if (skillId.startsWith("ks.research.") || scopeKind === "paper" || scopeKind === "research_project") {
+    invalidate("researchArtifacts");
+    if (
+      scopeKind === "paper" ||
+      skillId === "ks.research.quick-card" ||
+      skillId === "ks.research.three-pass" ||
+      skillId === "ks.research.peer-review" ||
+      skillId === "ks.research.bilingual-digest" ||
+      skillId === "ks.research.repro-checklist"
+    ) {
+      invalidate("researchPapers");
+      invalidate("researchPaper");
+      invalidate("researchPaperByMaterial");
+    }
+    if (scopeKind === "research_project") {
+      invalidate("researchCharter");
+    }
+    return;
+  }
+
+  // Fallback for unknown or custom learning skills
+  invalidate("knowledgePoints");
+  invalidate("artifacts");
+  invalidate("questions");
+  invalidate("prereqCheck");
+  invalidate("attempts");
+  invalidate("mistakes");
+  invalidate("reviewDueCards");
+  invalidate("flashcards");
+  invalidate("knowledgeGraph");
+  invalidate("planSchedule");
+  invalidate("todayTasks");
 }
 
 /**
@@ -78,7 +178,7 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
     );
     void qc.invalidateQueries({ queryKey: ["task", ev.task.id] });
     if (ev.type === "completed") {
-      invalidateOutputsForTask(qc);
+      invalidateOutputsForTask(qc, ev.task);
     }
     return;
   }
@@ -173,7 +273,7 @@ export function useTaskEventsListener(): void {
       );
       void qc.invalidateQueries({ queryKey: ["task", task.id] });
       if (task.status === "completed") {
-        invalidateOutputsForTask(qc);
+        invalidateOutputsForTask(qc, task);
       }
     })
       .then((fn) => {
@@ -353,7 +453,7 @@ export function TaskDrawer() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/40"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end"
       data-testid="task-drawer-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) closeDrawer();
@@ -363,9 +463,9 @@ export function TaskDrawer() {
         role="dialog"
         aria-label={t("tasks.drawerTitle")}
         data-testid="task-drawer"
-        className="flex h-full w-full max-w-2xl flex-col border-l border-border bg-background shadow-2xl"
+        className="ks-glass-dense flex h-full w-full max-w-2xl flex-col border-l"
       >
-        <header className="flex items-center justify-between border-b border-border bg-card px-5 py-3.5">
+        <header className="flex items-center justify-between border-b border-border/60 bg-transparent px-5 py-3.5">
           <div className="flex items-center gap-2">
             <ListChecks className="size-5 text-primary" />
             <h2 className="text-base font-semibold">{t("tasks.drawerTitle")}</h2>
@@ -417,8 +517,8 @@ export function TaskDrawer() {
                       className={cn(
                         "w-full rounded-lg border p-2.5 text-left transition-colors",
                         isSelected
-                          ? "border-primary bg-primary/10"
-                          : "border-border bg-card hover:bg-accent/50",
+                          ? "ks-glass-pill border-primary bg-primary/10"
+                          : "ks-glass-surface hover:bg-accent/50",
                       )}
                     >
                       <div className="flex items-start justify-between gap-1.5">
@@ -593,7 +693,7 @@ export function TaskDrawer() {
                           <div
                             key={step.id}
                             data-testid={`task-step-${step.id}`}
-                            className="rounded-lg border border-border bg-card p-2.5 text-xs"
+                            className="ks-glass-surface rounded-xl border p-2.5 text-xs"
                           >
                             <div className="flex items-start justify-between gap-2">
                               <div className="flex min-w-0 items-start gap-2">

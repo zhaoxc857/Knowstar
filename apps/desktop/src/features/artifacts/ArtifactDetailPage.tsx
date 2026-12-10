@@ -332,7 +332,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             <div className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
               <AlertTriangle className="size-4 shrink-0" />
               <span>{t("interactive.repairBanner")}</span>
-              <Badge className="bg-background/70 text-[11px]">
+              <Badge className="ks-glass-surface text-[11px]">
                 {t("interactive.repairRounds", {
                   round: repairRound,
                   max: MAX_REPAIR_ROUNDS,
@@ -460,7 +460,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
       {saveTemplateOpen && (
         <div
           data-testid="save-template-modal-backdrop"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget && !saveTemplateMutation.isPending) {
               setSaveTemplateOpen(false);
@@ -471,7 +471,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             role="dialog"
             aria-modal="true"
             data-testid="save-template-modal"
-            className="w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-xl"
+            className="ks-glass-dense w-full max-w-md rounded-2xl border p-5"
           >
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-base font-semibold">{t("interactive.saveTemplateTitle")}</h2>

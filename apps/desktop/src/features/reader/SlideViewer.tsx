@@ -59,7 +59,7 @@ function SlideThumbnail({
           ? "border-primary bg-primary/10"
           : cited
             ? "border-amber-500/70 bg-amber-500/10"
-            : "border-border bg-card hover:border-primary/50",
+            : "ks-glass-surface hover:border-primary/50",
       )}
     >
       <div className="flex aspect-video w-full items-center justify-center overflow-hidden rounded bg-muted">
@@ -175,7 +175,7 @@ export function SlideViewer({
 
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="slide-viewer">
-      <div className="flex items-center justify-between border-b border-border bg-card/60 px-4 py-2">
+      <div className="ks-glass-dense flex items-center justify-between border-b px-4 py-2">
         <div className="flex items-center gap-2">
           <Button
             type="button"
@@ -207,8 +207,8 @@ export function SlideViewer({
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
           <div
             className={cn(
-              "flex min-h-64 items-center justify-center overflow-hidden rounded-xl border bg-card p-3 shadow-sm transition-shadow",
-              isCitedSlide ? "border-amber-500 ring-2 ring-amber-500/70" : "border-border",
+              "ks-glass-chrome flex min-h-64 items-center justify-center overflow-hidden rounded-2xl border p-3 transition-shadow",
+              isCitedSlide ? "border-amber-500 ring-2 ring-amber-500/70" : "",
             )}
           >
             {mainImageQuery.isLoading && (
@@ -266,7 +266,7 @@ export function SlideViewer({
 
           <div
             data-testid="slide-speaker-notes"
-            className="rounded-xl border border-border bg-card p-4"
+            className="ks-glass-surface rounded-2xl border p-4"
           >
             <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               <StickyNote className="size-3.5" />
@@ -279,7 +279,7 @@ export function SlideViewer({
         </div>
       </div>
 
-      <div className="flex gap-2 overflow-x-auto border-t border-border bg-card/70 p-3">
+      <div className="ks-glass-dense flex gap-2 overflow-x-auto border-t p-3">
         {sortedSlides.map((slide) => (
           <SlideThumbnail
             key={slide.page}

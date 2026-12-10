@@ -244,7 +244,7 @@ export function PdfViewer({
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="pdf-viewer">
       <style>{PDF_TEXT_LAYER_CSS}</style>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-4 py-2">
+      <div className="ks-glass-dense flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2">
         <div className="flex items-center gap-1.5">
           <Button
             type="button"

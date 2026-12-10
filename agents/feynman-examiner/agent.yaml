@@ -20,6 +20,8 @@ allowed_tools:
   - record_teachback_evidence
   - create_gap_flashcards
   - create_mistake_record
+  - recall_agent_memories
+  - save_agent_memory
 state_machine:
   - id: elicit_explanation
     title:

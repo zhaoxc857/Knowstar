@@ -674,7 +674,7 @@ export function ResearchPage() {
       {/* Top Tabs */}
       <div
         role="tablist"
-        className="inline-flex rounded-lg border border-border bg-muted/40 p-1 text-sm"
+        className="ks-glass-surface inline-flex rounded-xl border border-[var(--ks-glass-border)] p-1 text-sm"
       >
         {(["search", "library", "projects"] as const).map((tabKey) => (
           <button
@@ -685,9 +685,9 @@ export function ResearchPage() {
             data-testid={`research-tab-${tabKey}`}
             onClick={() => setActiveTab(tabKey)}
             className={cn(
-              "rounded-md px-3.5 py-1.5 font-medium transition-colors",
+              "rounded-lg px-3.5 py-1.5 font-medium transition-colors",
               activeTab === tabKey
-                ? "bg-background text-foreground shadow-xs"
+                ? "ks-glass-pill text-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -757,7 +757,7 @@ export function ResearchPage() {
                     <div
                       role="dialog"
                       data-testid="research-s2-key-popover"
-                      className="absolute right-0 top-full z-40 mt-2 w-80 space-y-2.5 rounded-xl border border-border bg-card p-3.5 text-xs shadow-lg"
+                      className="ks-glass-dense absolute right-0 top-full z-40 mt-2 w-80 space-y-2.5 rounded-2xl border border-[var(--ks-glass-border)] p-3.5 text-xs shadow-lg"
                     >
                       <div className="flex items-center justify-between">
                         <span className="font-semibold">{t("research.search.s2KeyTitle")}</span>
@@ -825,7 +825,7 @@ export function ResearchPage() {
                           "inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors",
                           checked
                             ? "border-primary/50 bg-primary/10 font-medium text-primary"
-                            : "border-border bg-background text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+                            : "ks-glass-surface border-[var(--ks-glass-border)] text-muted-foreground hover:bg-accent/40 hover:text-foreground",
                         )}
                       >
                         <input
@@ -1340,7 +1340,7 @@ export function ResearchPage() {
                           {t("research.library.notesCount", { count: paper.noteCount })}
                         </Badge>
                         {paper.tags.map((tag) => (
-                          <Badge key={tag} className="bg-background text-[10px]">
+                          <Badge key={tag} className="ks-glass-surface text-[10px]">
                             #{tag}
                           </Badge>
                         ))}
@@ -1442,7 +1442,7 @@ export function ResearchPage() {
               {libraryTotalPages > 1 && (
                 <div
                   data-testid="library-pagination"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs"
+                  className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--ks-glass-border)] px-4 py-2.5 text-xs"
                 >
                   <span className="text-muted-foreground" data-testid="library-pagination-range">
                     {t("research.library.showingRange", {
@@ -1615,7 +1615,7 @@ export function ResearchPage() {
       {citationModalOpen && (
         <div
           data-testid="citation-export-modal-backdrop"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget && !savingCitations) {
               setCitationModalOpen(false);
@@ -1628,7 +1628,7 @@ export function ResearchPage() {
             role="dialog"
             aria-modal="true"
             data-testid="citation-export-modal"
-            className="w-full max-w-xl space-y-4 rounded-xl border border-border bg-card p-5 shadow-xl"
+            className="ks-glass-dense w-full max-w-xl space-y-4 rounded-2xl border border-[var(--ks-glass-border)] p-5 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <div>
@@ -1741,7 +1741,7 @@ export function ResearchPage() {
       {projectModal && (
         <div
           data-testid="research-project-modal-backdrop"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+          className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget && !upsertProjectMutation.isPending) {
               setProjectModal(null);
@@ -1752,7 +1752,7 @@ export function ResearchPage() {
             role="dialog"
             aria-modal="true"
             data-testid="research-project-modal"
-            className="w-full max-w-md space-y-3 rounded-xl border border-border bg-card p-5 shadow-xl"
+            className="ks-glass-dense w-full max-w-md space-y-3 rounded-2xl border border-[var(--ks-glass-border)] p-5 shadow-xl"
           >
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold">

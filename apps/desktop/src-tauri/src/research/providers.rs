@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
 use crate::error::{AppError, AppResult};
@@ -115,6 +117,229 @@ impl From<&ProviderEndpoints> for ExtendedProviderEndpoints {
     }
 }
 
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const SEARCH_CACHE_CAP: usize = 256;
+const LOOKUP_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const LOOKUP_CACHE_CAP: usize = 512;
+
+struct TtlLruNode<K, V> {
+    key: K,
+    val: V,
+    inserted_at: Instant,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+pub(crate) struct TtlLruCache<K, V> {
+    cap: usize,
+    ttl: Duration,
+    map: HashMap<K, usize>,
+    nodes: Vec<Option<TtlLruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> TtlLruCache<K, V> {
+    pub(crate) fn new(cap: usize, ttl: Duration) -> Self {
+        Self {
+            cap: cap.max(1),
+            ttl,
+            map: HashMap::with_capacity(cap.min(64)),
+            nodes: Vec::with_capacity(cap.min(64)),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("valid LRU node");
+            (node.prev, node.next)
+        };
+        if let Some(p) = prev {
+            if let Some(pn) = self.nodes[p].as_mut() {
+                pn.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(nn) = self.nodes[n].as_mut() {
+                nn.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head
+            && let Some(hn) = self.nodes[h].as_mut()
+        {
+            hn.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
+        let idx = *self.map.get(key)?;
+        let expired = {
+            let node = self.nodes[idx].as_ref()?;
+            node.inserted_at.elapsed() >= self.ttl
+        };
+        if expired {
+            self.map.remove(key);
+            self.unlink(idx);
+            self.nodes[idx] = None;
+            self.free.push(idx);
+            return None;
+        }
+        self.move_to_front(idx);
+        self.nodes[idx].as_ref().map(|n| n.val.clone())
+    }
+
+    pub(crate) fn insert(&mut self, key: K, val: V) {
+        let now = Instant::now();
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(node) = self.nodes[idx].as_mut() {
+                node.val = val;
+                node.inserted_at = now;
+            }
+            self.move_to_front(idx);
+            return;
+        }
+
+        let idx = if let Some(free_idx) = self.free.pop() {
+            free_idx
+        } else if self.map.len() < self.cap {
+            let new_idx = self.nodes.len();
+            self.nodes.push(None);
+            new_idx
+        } else {
+            let evict_idx = self.tail.expect("non-empty LRU must have tail");
+            self.unlink(evict_idx);
+            if let Some(old) = self.nodes[evict_idx].take() {
+                self.map.remove(&old.key);
+            }
+            evict_idx
+        };
+
+        self.nodes[idx] = Some(TtlLruNode {
+            key: key.clone(),
+            val,
+            inserted_at: now,
+            prev: None,
+            next: None,
+        });
+        self.map.insert(key, idx);
+        self.push_front(idx);
+    }
+}
+
+pub(crate) fn hash_optional_secret(secret: Option<&str>) -> Option<[u8; 32]> {
+    let trimmed = secret.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut hasher = Sha256::new();
+    hasher.update(trimmed.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SearchCacheKey {
+    arxiv_base_url: String,
+    dblp_base_url: String,
+    openalex_base_url: String,
+    s2_base_url: String,
+    crossref_base_url: String,
+    pubmed_base_url: String,
+    europepmc_base_url: String,
+    query: String,
+    providers: Vec<String>,
+    year_from: Option<i32>,
+    year_to: Option<i32>,
+    open_access_only: Option<bool>,
+    sort_by: Option<String>,
+    limit: u32,
+    s2_api_key_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LookupCacheKey {
+    arxiv_base_url: String,
+    openalex_base_url: String,
+    s2_base_url: String,
+    crossref_base_url: String,
+    canonical_kind: &'static str,
+    canonical_id: String,
+    s2_api_key_hash: Option<[u8; 32]>,
+}
+
+type InflightSearchResult = Result<PaperSearchResponse, (&'static str, String)>;
+type InflightSearchCell = Arc<tokio::sync::OnceCell<InflightSearchResult>>;
+
+static SHARED_PROVIDER_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+static SEARCH_PAPERS_CACHE: OnceLock<Mutex<TtlLruCache<SearchCacheKey, PaperSearchResponse>>> =
+    OnceLock::new();
+static INFLIGHT_SEARCHES: OnceLock<Mutex<HashMap<SearchCacheKey, InflightSearchCell>>> =
+    OnceLock::new();
+static LOOKUP_IDENTIFIER_CACHE: OnceLock<Mutex<TtlLruCache<LookupCacheKey, PaperSearchResult>>> =
+    OnceLock::new();
+
+fn search_papers_cache() -> &'static Mutex<TtlLruCache<SearchCacheKey, PaperSearchResponse>> {
+    SEARCH_PAPERS_CACHE
+        .get_or_init(|| Mutex::new(TtlLruCache::new(SEARCH_CACHE_CAP, SEARCH_CACHE_TTL)))
+}
+
+fn inflight_searches() -> &'static Mutex<HashMap<SearchCacheKey, InflightSearchCell>> {
+    INFLIGHT_SEARCHES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InflightSearchCleanupGuard {
+    key: SearchCacheKey,
+    cell: InflightSearchCell,
+}
+
+impl Drop for InflightSearchCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = inflight_searches().lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cell))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn lookup_identifier_cache() -> &'static Mutex<TtlLruCache<LookupCacheKey, PaperSearchResult>> {
+    LOOKUP_IDENTIFIER_CACHE
+        .get_or_init(|| Mutex::new(TtlLruCache::new(LOOKUP_CACHE_CAP, LOOKUP_CACHE_TTL)))
+}
+
 fn build_provider_http() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -122,6 +347,21 @@ fn build_provider_http() -> AppResult<reqwest::Client> {
         .user_agent("KnowStar/1.0 (mailto:support@knowstar.dev)")
         .build()
         .map_err(|e| AppError::network(format!("Failed to create HTTP client: {e}")))
+}
+
+fn shared_provider_http() -> AppResult<&'static reqwest::Client> {
+    if let Some(client) = SHARED_PROVIDER_HTTP.get() {
+        return Ok(client);
+    }
+    let built = build_provider_http()?;
+    Ok(SHARED_PROVIDER_HTTP.get_or_init(|| built))
+}
+
+fn is_transient_provider_error(err: &AppError) -> bool {
+    err.code == "rate_limited"
+        || err.code == "network"
+        || (err.code == "http"
+            && (err.message.contains("HTTP 5") || err.message.contains("HTTP 429")))
 }
 
 async fn get_with_retry(
@@ -1826,143 +2066,275 @@ pub async fn search_papers_with_extended_endpoints(
         .get(S2_API_KEY_SECRET_NAME)
         .ok()
         .flatten();
-    let http = build_provider_http()?;
-
-    let want_arxiv = selected.contains(&AcademicProviderId::Arxiv);
-    let want_dblp = selected.contains(&AcademicProviderId::Dblp);
-    let want_oa = selected.contains(&AcademicProviderId::Openalex);
     let want_s2 = selected.contains(&AcademicProviderId::SemanticScholar);
-    let want_cr = selected.contains(&AcademicProviderId::Crossref);
-    let want_pubmed = selected.contains(&AcademicProviderId::Pubmed);
-    let want_biorxiv = selected.contains(&AcademicProviderId::Biorxiv);
+    let s2_key_hash = if want_s2 {
+        hash_optional_secret(s2_api_key.as_deref())
+    } else {
+        None
+    };
 
+    let mut canonical_providers: Vec<String> = selected
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    canonical_providers.sort();
+
+    let cache_key = SearchCacheKey {
+        arxiv_base_url: endpoints.arxiv_base_url.trim_end_matches('/').to_string(),
+        dblp_base_url: endpoints.dblp_base_url.trim_end_matches('/').to_string(),
+        openalex_base_url: endpoints.openalex_base_url.trim_end_matches('/').to_string(),
+        s2_base_url: endpoints.s2_base_url.trim_end_matches('/').to_string(),
+        crossref_base_url: endpoints.crossref_base_url.trim_end_matches('/').to_string(),
+        pubmed_base_url: endpoints.pubmed_base_url.trim_end_matches('/').to_string(),
+        europepmc_base_url: endpoints.europepmc_base_url.trim_end_matches('/').to_string(),
+        query: query.to_string(),
+        providers: canonical_providers,
+        year_from: input.year_from,
+        year_to: input.year_to,
+        open_access_only: input.open_access_only,
+        sort_by: input
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        limit,
+        s2_api_key_hash: s2_key_hash,
+    };
+
+    if let Ok(mut cache) = search_papers_cache().lock()
+        && let Some(mut cached) = cache.get(&cache_key)
+    {
+        drop(cache);
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        for r in &mut cached.results {
+            r.in_library_paper_id = find_existing_paper_id(
+                &conn,
+                r.doi.as_deref(),
+                r.arxiv_id.as_deref(),
+                Some(&r.title),
+                r.year,
+            )?;
+        }
+        return Ok(cached);
+    }
+
+    let inflight_cell = {
+        let mut map = inflight_searches()
+            .lock()
+            .map_err(|_| AppError::unknown("In-flight search coalescer lock poisoned"))?;
+        Arc::clone(
+            map.entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
+        )
+    };
+
+    let cell_for_guard = Arc::clone(&inflight_cell);
+    let cache_key_for_flight = cache_key.clone();
+    let endpoints_cloned = endpoints.clone();
+    let query_owned = query.to_string();
+    let sort_by_owned = input.sort_by.clone();
+    let open_access_only = input.open_access_only;
     let year_from = input.year_from;
     let year_to = input.year_to;
 
-    let (arxiv_res, dblp_res, oa_res, s2_res, cr_res, pubmed_res, biorxiv_res) = tokio::join!(
-        async {
-            if want_arxiv {
-                Some(search_arxiv(&http, endpoints, query, limit).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_dblp {
-                Some(search_dblp(&http, endpoints, query, limit).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_oa {
-                Some(search_openalex(&http, endpoints, query, limit, year_from, year_to).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_s2 {
-                Some(
-                    search_s2(
-                        &http,
-                        endpoints,
-                        s2_api_key.as_deref(),
-                        query,
-                        limit,
-                        year_from,
-                        year_to,
-                    )
-                    .await,
-                )
-            } else {
-                None
-            }
-        },
-        async {
-            if want_cr {
-                Some(search_crossref(&http, endpoints, query, limit).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_pubmed {
-                Some(search_pubmed(&http, endpoints, query, limit, year_from, year_to).await)
-            } else {
-                None
-            }
-        },
-        async {
-            if want_biorxiv {
-                Some(search_biorxiv(&http, endpoints, query, limit, year_from, year_to).await)
-            } else {
-                None
-            }
-        }
-    );
+    let shared_res = inflight_cell
+        .get_or_init(|| async move {
+            let _cleanup = InflightSearchCleanupGuard {
+                key: cache_key_for_flight.clone(),
+                cell: cell_for_guard,
+            };
 
-    let mut statuses = Vec::new();
-    let mut raw_results = Vec::new();
+            let http = shared_provider_http().map_err(|e| (e.code, e.message))?;
 
-    for (prov, res_opt) in [
-        (AcademicProviderId::Arxiv, arxiv_res),
-        (AcademicProviderId::Dblp, dblp_res),
-        (AcademicProviderId::Openalex, oa_res),
-        (AcademicProviderId::SemanticScholar, s2_res),
-        (AcademicProviderId::Crossref, cr_res),
-        (AcademicProviderId::Pubmed, pubmed_res),
-        (AcademicProviderId::Biorxiv, biorxiv_res),
-    ] {
-        if let Some(res) = res_opt {
-            match res {
-                Ok(items) => {
-                    statuses.push(ProviderSearchStatus {
-                        provider: prov,
-                        ok: true,
-                        result_count: items.len(),
-                        error_code: None,
-                        message: None,
-                    });
-                    raw_results.extend(items);
+            let want_arxiv = selected.contains(&AcademicProviderId::Arxiv);
+            let want_dblp = selected.contains(&AcademicProviderId::Dblp);
+            let want_oa = selected.contains(&AcademicProviderId::Openalex);
+            let want_cr = selected.contains(&AcademicProviderId::Crossref);
+            let want_pubmed = selected.contains(&AcademicProviderId::Pubmed);
+            let want_biorxiv = selected.contains(&AcademicProviderId::Biorxiv);
+
+            let (arxiv_res, dblp_res, oa_res, s2_res, cr_res, pubmed_res, biorxiv_res) = tokio::join!(
+                async {
+                    if want_arxiv {
+                        Some(
+                            search_arxiv(http, &endpoints_cloned, &query_owned, limit).await,
+                        )
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_dblp {
+                        Some(search_dblp(http, &endpoints_cloned, &query_owned, limit).await)
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_oa {
+                        Some(
+                            search_openalex(
+                                http,
+                                &endpoints_cloned,
+                                &query_owned,
+                                limit,
+                                year_from,
+                                year_to,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_s2 {
+                        Some(
+                            search_s2(
+                                http,
+                                &endpoints_cloned,
+                                s2_api_key.as_deref(),
+                                &query_owned,
+                                limit,
+                                year_from,
+                                year_to,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_cr {
+                        Some(
+                            search_crossref(http, &endpoints_cloned, &query_owned, limit)
+                                .await,
+                        )
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_pubmed {
+                        Some(
+                            search_pubmed(
+                                http,
+                                &endpoints_cloned,
+                                &query_owned,
+                                limit,
+                                year_from,
+                                year_to,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
+                },
+                async {
+                    if want_biorxiv {
+                        Some(
+                            search_biorxiv(
+                                http,
+                                &endpoints_cloned,
+                                &query_owned,
+                                limit,
+                                year_from,
+                                year_to,
+                            )
+                            .await,
+                        )
+                    } else {
+                        None
+                    }
                 }
-                Err(err) => {
-                    statuses.push(ProviderSearchStatus {
-                        provider: prov,
-                        ok: false,
-                        result_count: 0,
-                        error_code: Some(err.code.to_string()),
-                        message: Some(err.message),
-                    });
+            );
+
+            let mut statuses = Vec::new();
+            let mut raw_results = Vec::new();
+
+            for (prov, res_opt) in [
+                (AcademicProviderId::Arxiv, arxiv_res),
+                (AcademicProviderId::Dblp, dblp_res),
+                (AcademicProviderId::Openalex, oa_res),
+                (AcademicProviderId::SemanticScholar, s2_res),
+                (AcademicProviderId::Crossref, cr_res),
+                (AcademicProviderId::Pubmed, pubmed_res),
+                (AcademicProviderId::Biorxiv, biorxiv_res),
+            ] {
+                if let Some(res) = res_opt {
+                    match res {
+                        Ok(items) => {
+                            statuses.push(ProviderSearchStatus {
+                                provider: prov,
+                                ok: true,
+                                result_count: items.len(),
+                                error_code: None,
+                                message: None,
+                            });
+                            raw_results.extend(items);
+                        }
+                        Err(err) => {
+                            statuses.push(ProviderSearchStatus {
+                                provider: prov,
+                                ok: false,
+                                result_count: 0,
+                                error_code: Some(err.code.to_string()),
+                                message: Some(err.message),
+                            });
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    let mut merged = merge_and_deduplicate_results(raw_results);
+            let mut merged = merge_and_deduplicate_results(raw_results);
 
-    // Post-hoc client filter (handles providers without native range params: arXiv/DBLP/Crossref)
-    if let Some(yf) = input.year_from {
-        merged.retain(|r| r.year.is_some_and(|y| y >= yf));
-    }
-    if let Some(yt) = input.year_to {
-        merged.retain(|r| r.year.is_some_and(|y| y <= yt));
-    }
-    if input.open_access_only == Some(true) {
-        merged.retain(|r| r.is_open_access || r.pdf_url.is_some());
-    }
+            // Post-hoc client filter (handles providers without native range params: arXiv/DBLP/Crossref)
+            if let Some(yf) = year_from {
+                merged.retain(|r| r.year.is_some_and(|y| y >= yf));
+            }
+            if let Some(yt) = year_to {
+                merged.retain(|r| r.year.is_some_and(|y| y <= yt));
+            }
+            if open_access_only == Some(true) {
+                merged.retain(|r| r.is_open_access || r.pdf_url.is_some());
+            }
 
-    // Sort
-    match input.sort_by.as_deref() {
-        Some("citations") => merged.sort_by_key(|b| std::cmp::Reverse(b.citation_count)),
-        Some("year") => merged.sort_by_key(|b| std::cmp::Reverse(b.year.unwrap_or(0))),
-        _ => {}
-    }
+            match sort_by_owned.as_deref() {
+                Some("citations") => merged.sort_by_key(|b| std::cmp::Reverse(b.citation_count)),
+                Some("year") => merged.sort_by_key(|b| std::cmp::Reverse(b.year.unwrap_or(0))),
+                _ => {}
+            }
 
-    // Populate inLibraryPaperId
+            let has_errors = statuses.iter().any(|s| !s.ok);
+            for r in &mut merged {
+                r.in_library_paper_id = None;
+            }
+
+            let unhydrated = PaperSearchResponse {
+                results: merged,
+                provider_statuses: statuses,
+            };
+
+            if !has_errors && let Ok(mut cache) = search_papers_cache().lock() {
+                cache.insert(cache_key_for_flight, unhydrated.clone());
+            }
+
+            Ok(unhydrated)
+        })
+        .await;
+
+    let mut response = match shared_res {
+        Ok(resp) => resp.clone(),
+        Err((code, msg)) => return Err(AppError::new(code, msg.clone())),
+    };
+
+    // Rehydrate inLibraryPaperId against caller's SQLite DB
     {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        for r in &mut merged {
+        for r in &mut response.results {
             r.in_library_paper_id = find_existing_paper_id(
                 &conn,
                 r.doi.as_deref(),
@@ -1973,10 +2345,7 @@ pub async fn search_papers_with_extended_endpoints(
         }
     }
 
-    Ok(PaperSearchResponse {
-        results: merged,
-        provider_statuses: statuses,
-    })
+    Ok(response)
 }
 
 pub async fn search_papers_with_endpoints(
@@ -2056,18 +2425,41 @@ pub async fn lookup_by_identifier_with_endpoints(
     endpoints: &ProviderEndpoints,
 ) -> AppResult<PaperSearchResult> {
     let parsed = parse_paper_identifier(identifier)?;
-    let http = build_provider_http()?;
     let s2_api_key = state
         .secrets
         .get(S2_API_KEY_SECRET_NAME)
         .ok()
         .flatten();
+    let s2_key_hash = hash_optional_secret(s2_api_key.as_deref());
+
+    let (canonical_kind, canonical_id) = match &parsed {
+        ParsedIdentifier::Doi(doi) => ("doi", doi.clone()),
+        ParsedIdentifier::Arxiv(aid) => ("arxiv", aid.clone()),
+    };
+
+    let cache_key = LookupCacheKey {
+        arxiv_base_url: endpoints.arxiv_base_url.trim_end_matches('/').to_string(),
+        openalex_base_url: endpoints.openalex_base_url.trim_end_matches('/').to_string(),
+        s2_base_url: endpoints.s2_base_url.trim_end_matches('/').to_string(),
+        crossref_base_url: endpoints.crossref_base_url.trim_end_matches('/').to_string(),
+        canonical_kind,
+        canonical_id,
+        s2_api_key_hash: s2_key_hash,
+    };
+
+    if let Ok(mut cache) = lookup_identifier_cache().lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return Ok(hit);
+    }
+
+    let http = shared_provider_http()?;
     let mut s2_headers = Vec::new();
     if let Some(key) = s2_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         s2_headers.push(("x-api-key", key.to_string()));
     }
 
-    let candidates: Vec<PaperSearchResult> = match parsed {
+    let (candidates, had_transient_error): (Vec<PaperSearchResult>, bool) = match parsed {
         ParsedIdentifier::Doi(doi) => {
             let cr_url = format!(
                 "{}/{}",
@@ -2087,25 +2479,38 @@ pub async fn lookup_by_identifier_with_endpoints(
 
             let (cr_r, oa_r, s2_r) = tokio::join!(
                 async {
-                    let resp =
-                        get_with_retry(&http, &cr_url, &[], endpoints.max_retry_wait_ms).await.ok()?;
-                    let j: serde_json::Value = resp.json().await.ok()?;
-                    j.get("message").and_then(parse_crossref_item)
+                    match get_with_retry(http, &cr_url, &[], endpoints.max_retry_wait_ms).await {
+                        Ok(resp) => match resp.json::<serde_json::Value>().await {
+                            Ok(j) => (j.get("message").and_then(parse_crossref_item), false),
+                            Err(_) => (None, false),
+                        },
+                        Err(e) => (None, is_transient_provider_error(&e)),
+                    }
                 },
                 async {
-                    let resp =
-                        get_with_retry(&http, &oa_url, &[], endpoints.max_retry_wait_ms).await.ok()?;
-                    let j: serde_json::Value = resp.json().await.ok()?;
-                    parse_openalex_work(&j)
+                    match get_with_retry(http, &oa_url, &[], endpoints.max_retry_wait_ms).await {
+                        Ok(resp) => match resp.json::<serde_json::Value>().await {
+                            Ok(j) => (parse_openalex_work(&j), false),
+                            Err(_) => (None, false),
+                        },
+                        Err(e) => (None, is_transient_provider_error(&e)),
+                    }
                 },
                 async {
-                    let resp =
-                        get_with_retry(&http, &s2_url, &s2_headers, endpoints.max_retry_wait_ms).await.ok()?;
-                    let j: serde_json::Value = resp.json().await.ok()?;
-                    parse_s2_paper(&j)
+                    match get_with_retry(http, &s2_url, &s2_headers, endpoints.max_retry_wait_ms)
+                        .await
+                    {
+                        Ok(resp) => match resp.json::<serde_json::Value>().await {
+                            Ok(j) => (parse_s2_paper(&j), false),
+                            Err(_) => (None, false),
+                        },
+                        Err(e) => (None, is_transient_provider_error(&e)),
+                    }
                 }
             );
-            [cr_r, oa_r, s2_r].into_iter().flatten().collect()
+            let transient = cr_r.1 || oa_r.1 || s2_r.1;
+            let list = [cr_r.0, oa_r.0, s2_r.0].into_iter().flatten().collect();
+            (list, transient)
         }
         ParsedIdentifier::Arxiv(aid) => {
             let mut ax_url = reqwest::Url::parse(&endpoints.arxiv_base_url)
@@ -2120,34 +2525,51 @@ pub async fn lookup_by_identifier_with_endpoints(
 
             let (ax_r, s2_r) = tokio::join!(
                 async {
-                    let resp =
-                        get_with_retry(&http, ax_url.as_str(), &[], endpoints.max_retry_wait_ms)
-                            .await
-                            .ok()?;
-                    let body = resp.text().await.ok()?;
-                    parse_arxiv_atom(&body).ok()?.into_iter().next()
+                    match get_with_retry(http, ax_url.as_str(), &[], endpoints.max_retry_wait_ms)
+                        .await
+                    {
+                        Ok(resp) => match resp.text().await {
+                            Ok(body) => (
+                                parse_arxiv_atom(&body).ok().and_then(|v| v.into_iter().next()),
+                                false,
+                            ),
+                            Err(_) => (None, false),
+                        },
+                        Err(e) => (None, is_transient_provider_error(&e)),
+                    }
                 },
                 async {
-                    let resp =
-                        get_with_retry(&http, &s2_url, &s2_headers, endpoints.max_retry_wait_ms)
-                            .await
-                            .ok()?;
-                    let j: serde_json::Value = resp.json().await.ok()?;
-                    parse_s2_paper(&j)
+                    match get_with_retry(http, &s2_url, &s2_headers, endpoints.max_retry_wait_ms)
+                        .await
+                    {
+                        Ok(resp) => match resp.json::<serde_json::Value>().await {
+                            Ok(j) => (parse_s2_paper(&j), false),
+                            Err(_) => (None, false),
+                        },
+                        Err(e) => (None, is_transient_provider_error(&e)),
+                    }
                 }
             );
-            [ax_r, s2_r].into_iter().flatten().collect()
+            let transient = ax_r.1 || s2_r.1;
+            let list = [ax_r.0, s2_r.0].into_iter().flatten().collect();
+            (list, transient)
         }
     };
 
-    merge_and_deduplicate_results(candidates)
+    let result = merge_and_deduplicate_results(candidates)
         .into_iter()
         .next()
         .ok_or_else(|| {
             AppError::http(format!(
                 "No paper metadata found for identifier: {identifier}"
             ))
-        })
+        })?;
+
+    if !had_transient_error && let Ok(mut cache) = lookup_identifier_cache().lock() {
+        cache.insert(cache_key, result.clone());
+    }
+
+    Ok(result)
 }
 
 pub async fn import_by_identifier_with_endpoints<F>(
@@ -3187,5 +3609,256 @@ mod tests {
             ParsedIdentifier::Arxiv(id) => assert_eq!(id, "hep-th/9901001"),
             ParsedIdentifier::Doi(_) => panic!("expected arxiv"),
         }
+    }
+
+    #[tokio::test]
+    async fn search_cache_rehydrates_live_in_library_id_and_bypasses_has_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+        use wiremock::Respond;
+
+        let server = MockServer::start().await;
+
+        let oa_hits = Arc::new(AtomicUsize::new(0));
+        let s2_hits = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("GET"))
+            .and(path("/openalex"))
+            .respond_with({
+                let oa_hits = Arc::clone(&oa_hits);
+                move |_req: &wiremock::Request| {
+                    oa_hits.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "results": [{
+                            "id": "https://openalex.org/W991234",
+                            "title": "Cached Paper Hydration Test",
+                            "doi": "https://doi.org/10.1000/r2.search.hydrate",
+                            "publication_year": 2025,
+                            "cited_by_count": 77
+                        }]
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+
+        struct S2Seq(Arc<AtomicUsize>);
+        impl Respond for S2Seq {
+            fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First call fails with 500 -> has_errors == true -> MUST NOT cache
+                    ResponseTemplate::new(500)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "data": [{
+                            "paperId": "s2_hyd_1",
+                            "title": "Cached Paper Hydration Test",
+                            "year": 2025,
+                            "externalIds": { "DOI": "10.1000/r2.search.hydrate" }
+                        }]
+                    }))
+                }
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/s2/paper/search"))
+            .respond_with(S2Seq(Arc::clone(&s2_hits)))
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let endpoints = mock_extended_endpoints(&server);
+        let input = PaperSearchInput {
+            query: "Cached Paper Hydration Test".to_string(),
+            providers: Some(vec![
+                AcademicProviderId::Openalex,
+                AcademicProviderId::SemanticScholar,
+            ]),
+            ..Default::default()
+        };
+
+        // 1. S2 returns 500 -> partial error (has_errors == true) -> NOT cached
+        let r1 = search_papers_with_extended_endpoints(&state, input.clone(), &endpoints)
+            .await
+            .unwrap();
+        assert!(r1.provider_statuses.iter().any(|s| !s.ok));
+        assert_eq!(oa_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.results[0].in_library_paper_id, None);
+
+        // 2. Retry succeeds cleanly -> caches response!
+        let t_uncached = Instant::now();
+        let r2 = search_papers_with_extended_endpoints(&state, input.clone(), &endpoints)
+            .await
+            .unwrap();
+        let uncached_us = t_uncached.elapsed().as_micros();
+        assert!(r2.provider_statuses.iter().all(|s| s.ok));
+        assert_eq!(oa_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(r2.results[0].in_library_paper_id, None);
+
+        // Now import the paper locally in SQLite!
+        let imported_id = {
+            let conn = state.db.lock().unwrap();
+            let (paper, _) = create_or_dedup_paper(
+                &conn,
+                PaperCreateInput {
+                    title: "Cached Paper Hydration Test".to_string(),
+                    doi: Some("10.1000/r2.search.hydrate".to_string()),
+                    year: Some(2025),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            paper.id
+        };
+
+        // 3. Third search hits cache (0 HTTP calls!) AND returns fresh inLibraryPaperId from SQLite!
+        let t_cached = Instant::now();
+        let r3 = search_papers_with_extended_endpoints(&state, input, &endpoints)
+            .await
+            .unwrap();
+        let cached_us = t_cached.elapsed().as_micros();
+        assert_eq!(oa_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            r3.results[0].in_library_paper_id.as_deref(),
+            Some(imported_id.as_str())
+        );
+
+        // Also verify lookup_by_identifier_with_endpoints 24h cache + transient error bypass
+        let lookup_hits = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path("/crossref/10.1000/r2.lookup.test"))
+            .respond_with({
+                let lookup_hits = Arc::clone(&lookup_hits);
+                move |_req: &wiremock::Request| {
+                    let n = lookup_hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        ResponseTemplate::new(500)
+                    } else {
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "message": {
+                                "DOI": "10.1000/r2.lookup.test",
+                                "title": ["Lookup Cache Paper"],
+                                "issued": { "date-parts": [[2025]] }
+                            }
+                        }))
+                    }
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let core_ep = ProviderEndpoints {
+            arxiv_base_url: format!("{}/arxiv", server.uri()),
+            openalex_base_url: format!("{}/openalex", server.uri()),
+            s2_base_url: format!("{}/s2", server.uri()),
+            crossref_base_url: format!("{}/crossref", server.uri()),
+            max_retry_wait_ms: 1,
+        };
+        // 1st lookup fails (500 from crossref, 404 from oa/s2) -> NOT cached
+        assert!(
+            lookup_by_identifier_with_endpoints(&state, "10.1000/r2.lookup.test", &core_ep)
+                .await
+                .is_err()
+        );
+        assert_eq!(lookup_hits.load(Ordering::SeqCst), 1);
+
+        // 2nd lookup succeeds and caches
+        let lu_ok = lookup_by_identifier_with_endpoints(&state, "10.1000/r2.lookup.test", &core_ep)
+            .await
+            .unwrap();
+        assert_eq!(lu_ok.title, "Lookup Cache Paper");
+        assert_eq!(lookup_hits.load(Ordering::SeqCst), 2);
+
+        // 3rd lookup with URL form hits normalized cache (still 2 HTTP calls)
+        let lu_cached = lookup_by_identifier_with_endpoints(
+            &state,
+            "https://doi.org/10.1000/R2.LOOKUP.TEST",
+            &core_ep,
+        )
+        .await
+        .unwrap();
+        assert_eq!(lu_cached.title, "Lookup Cache Paper");
+        assert_eq!(lookup_hits.load(Ordering::SeqCst), 2);
+
+        eprintln!(
+            "[R2 Providers Bench] search uncached={}us cached={}us",
+            uncached_us, cached_us
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_searches_coalesce_to_single_upstream_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MockServer::start().await;
+        let oa_calls = Arc::new(AtomicUsize::new(0));
+        let oa_counter = Arc::clone(&oa_calls);
+
+        Mock::given(method("GET"))
+            .and(path("/openalex"))
+            .respond_with(move |_req: &wiremock::Request| {
+                oa_counter.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(60))
+                    .set_body_json(serde_json::json!({
+                        "results": [{
+                            "id": "https://openalex.org/W999888777",
+                            "display_name": "Coalesced Single-Flight Attention",
+                            "publication_year": 2026,
+                            "doi": "https://doi.org/10.1000/coalesce.2026",
+                            "cited_by_count": 42,
+                            "authorships": [{ "author": { "display_name": "Ada Lovelace" } }],
+                            "open_access": { "is_oa": true, "oa_url": "https://example.org/p.pdf" }
+                        }]
+                    }))
+            })
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = build_test_state();
+        let ep = mock_extended_endpoints(&server);
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let st = Arc::clone(&state);
+            let ep_clone = ep.clone();
+            handles.push(tokio::spawn(async move {
+                search_papers_with_extended_endpoints(
+                    &st,
+                    PaperSearchInput {
+                        query: "coalesced single flight unique query".to_string(),
+                        providers: Some(vec![AcademicProviderId::Openalex]),
+                        limit: Some(10),
+                        year_from: None,
+                        year_to: None,
+                        open_access_only: None,
+                        sort_by: None,
+                    },
+                    &ep_clone,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+
+        for h in handles {
+            let res = h.await.unwrap();
+            assert_eq!(res.results.len(), 1);
+            assert_eq!(res.results[0].title, "Coalesced Single-Flight Attention");
+        }
+
+        assert_eq!(
+            oa_calls.load(Ordering::SeqCst),
+            1,
+            "5 simultaneous identical searches must share a single upstream HTTP request"
+        );
+        assert!(
+            inflight_searches().lock().unwrap().is_empty(),
+            "RAII guard must clean up INFLIGHT_SEARCHES map after completion"
+        );
     }
 }

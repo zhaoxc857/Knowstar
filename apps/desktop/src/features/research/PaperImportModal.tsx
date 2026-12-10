@@ -375,7 +375,7 @@ function PaperImportModalBody({
   return (
     <div
       data-testid="paper-import-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !busy) {
           onClose();
@@ -386,7 +386,7 @@ function PaperImportModalBody({
         role="dialog"
         aria-modal="true"
         data-testid="paper-import-modal"
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--ks-glass-border)] shadow-xl"
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
           <h2 className="text-base font-semibold">{t("research.importModal.title")}</h2>
@@ -439,9 +439,9 @@ function PaperImportModalBody({
                   setSinglePaperResult(null);
                 }}
                 className={cn(
-                  "rounded-md px-2 py-1.5 font-medium transition-colors",
+                  "rounded-lg px-2 py-1.5 font-medium transition-colors",
                   tab === key
-                    ? "bg-background text-foreground shadow-xs"
+                    ? "ks-glass-pill text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -513,7 +513,7 @@ function PaperImportModalBody({
                         "inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 transition-colors",
                         checked
                           ? "border-primary/50 bg-primary/10 font-medium text-primary"
-                          : "border-border bg-background text-muted-foreground hover:bg-accent/40 hover:text-foreground",
+                          : "ks-glass-surface border-[var(--ks-glass-border)] text-muted-foreground hover:bg-accent/40 hover:text-foreground",
                       )}
                     >
                       <input
@@ -587,7 +587,7 @@ function PaperImportModalBody({
                       <div
                         key={`${item.sourceProvider}:${item.externalId}`}
                         data-testid={`paper-import-hit-${item.externalId}`}
-                        className="flex items-start justify-between gap-2 rounded-lg border border-border bg-background/70 p-2.5 text-xs"
+                        className="ks-glass-surface flex items-start justify-between gap-2 rounded-xl border border-[var(--ks-glass-border)] p-2.5 text-xs"
                       >
                         <div className="min-w-0 space-y-1">
                           <div className="font-medium leading-snug text-foreground">
@@ -933,7 +933,7 @@ function PaperImportModalBody({
                 })}
               </div>
               {batchResult.warnings.length > 0 && (
-                <div className="space-y-1 rounded bg-background/60 p-2 text-[11px] text-amber-800 dark:text-amber-300">
+                <div className="ks-glass-surface space-y-1 rounded-lg p-2 text-[11px] text-amber-800 dark:text-amber-300">
                   <div className="font-medium">
                     {t("research.importModal.warningsTitle", {
                       count: batchResult.warnings.length,

@@ -19,6 +19,8 @@ allowed_tools:
   - fetch_citation_neighbors
   - read_paper_summary
   - record_screening_candidate
+  - recall_agent_memories
+  - save_agent_memory
 state_machine:
   - id: query_formulation
     title:

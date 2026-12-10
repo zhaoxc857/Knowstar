@@ -3,7 +3,10 @@
  * Matches `src-tauri/src/research/workbench_commands.rs`.
  */
 import { Channel, invoke } from "@tauri-apps/api/core";
+import type { EpistemicMode } from "@/lib/agentIpc";
 import type { AcademicVenue, ArtifactDetail, TaskEvent, TaskView } from "@/lib/ipc";
+
+export type { EpistemicMode };
 
 // ============================================================================
 // Enums & Domain Types
@@ -20,6 +23,38 @@ export type ClaimAuditStatus =
   | "unsupported"
   | "contradicted";
 export type LintSeverity = "error" | "warning" | "info";
+export type DatasetRole = "primary" | "benchmark" | "synthetic" | "evaluation";
+export type DatasetSpecStatus = "draft" | "validated" | "frozen";
+export type ExperimentPlanStatus = "planned" | "running" | "analyzed" | "verified";
+
+export interface EpistemicViolation {
+  code: string;
+  severity: LintSeverity;
+  token?: string | null;
+  raw?: string | null;
+  line?: number | null;
+  message: string;
+  snippet?: string | null;
+}
+
+export interface EpistemicValidationReport {
+  mode: EpistemicMode;
+  passed: boolean;
+  errorCount: number;
+  warningCount: number;
+  infoCount?: number;
+  violations: EpistemicViolation[];
+  sanitizedText: string;
+}
+
+export interface EpistemicValidateInput {
+  projectId?: string | null;
+  courseId?: string | null;
+  mode: EpistemicMode;
+  text: string;
+  outLang?: string | null;
+  observedIdentifiers?: string[];
+}
 
 export interface ResearchCharter {
   projectId: string;
@@ -32,6 +67,7 @@ export interface ResearchCharter {
   protocol: Record<string, unknown>;
   targetVenue: string;
   status: CharterStatus;
+  epistemicMode?: EpistemicMode;
   updatedAt: number;
 }
 
@@ -46,6 +82,7 @@ export interface ResearchCharterUpsertInput {
   protocol?: Record<string, unknown>;
   targetVenue?: string;
   status?: CharterStatus;
+  epistemicMode?: EpistemicMode;
 }
 
 export interface ResearchScreening {
@@ -228,12 +265,14 @@ export interface AgentLoopOutcome {
   totalTokens: number;
   costCny: number;
   toolTrace: AgentToolTraceEntry[];
+  epistemicReport?: EpistemicValidationReport | null;
 }
 
 export interface RunLiteratureScoutInput {
   projectId: string;
   taskGoal?: string | null;
   customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
   outLang?: string | null;
   maxTurns?: number | null;
   maxToolCalls?: number | null;
@@ -268,6 +307,7 @@ export interface RunClaimAuditorInput {
   sectionIds?: string[] | null;
   forceRecheck?: boolean;
   customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
   outLang?: string | null;
   maxTurns?: number | null;
   maxToolCalls?: number | null;
@@ -300,6 +340,7 @@ export interface RunManuscriptDrafterInput {
   sectionId: string;
   userFocus?: string | null;
   customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
   outLang?: string | null;
   maxTurns?: number | null;
   maxToolCalls?: number | null;
@@ -366,9 +407,132 @@ export interface RunDesignAdvisorInput {
   mode: DesignAdvisorMode;
   question?: string | null;
   customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
   outLang?: string | null;
   maxTurns?: number | null;
   maxToolCalls?: number | null;
+}
+
+export interface ResearchDatasetSpec {
+  id: string;
+  projectId: string;
+  name: string;
+  role: DatasetRole;
+  sourceProvenance: string | null;
+  schema?: Record<string, unknown> | unknown;
+  schemaJson?: string | Record<string, unknown>;
+  splitStrategy?: Record<string, unknown> | unknown;
+  splitStrategyJson?: string | Record<string, unknown>;
+  leakageChecks?: unknown[] | unknown;
+  leakageChecksJson?: string | unknown[];
+  biasNotes: string | null;
+  qualityRubric: string | null;
+  sampleSizeTarget: string | null;
+  license: string | null;
+  status: DatasetSpecStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResearchDatasetSpecUpsertInput {
+  id?: string | null;
+  projectId: string;
+  name: string;
+  role?: DatasetRole;
+  sourceProvenance?: string | null;
+  schema?: Record<string, unknown> | unknown;
+  schemaJson?: string;
+  splitStrategy?: Record<string, unknown> | unknown;
+  splitStrategyJson?: string;
+  leakageChecks?: unknown[] | unknown;
+  leakageChecksJson?: string;
+  biasNotes?: string | null;
+  qualityRubric?: string | null;
+  sampleSizeTarget?: string | null;
+  license?: string | null;
+  status?: DatasetSpecStatus;
+}
+
+export interface RunDatasetArchitectInput {
+  projectId: string;
+  focus?: string | null;
+  taskGoal?: string | null;
+  datasetName?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+}
+
+export interface DatasetArchitectRunResult {
+  task: WorkbenchTaskView;
+  roleUsed?: string;
+  outcome: AgentLoopOutcome;
+  specs: ResearchDatasetSpec[];
+  epistemicReport?: EpistemicValidationReport | null;
+}
+
+export interface ResearchExperimentPlan {
+  id: string;
+  projectId: string;
+  title: string;
+  hypothesisRef: string | null;
+  baselines?: unknown[] | unknown;
+  baselinesJson?: string | unknown[];
+  ablations?: unknown[] | unknown;
+  ablationsJson?: string | unknown[];
+  metrics?: unknown[] | unknown;
+  metricsJson?: string | unknown[];
+  statisticalTests?: Record<string, unknown> | unknown;
+  statisticalTestsJson?: string | Record<string, unknown>;
+  boundFactCodes?: string[];
+  boundFactCodesJson?: string | string[];
+  interpretationMd: string;
+  anomalyNotes: string | null;
+  status: ExperimentPlanStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ResearchExperimentPlanUpsertInput {
+  id?: string | null;
+  projectId: string;
+  title: string;
+  hypothesisRef?: string | null;
+  baselines?: unknown[] | unknown;
+  baselinesJson?: string;
+  ablations?: unknown[] | unknown;
+  ablationsJson?: string;
+  metrics?: unknown[] | unknown;
+  metricsJson?: string;
+  statisticalTests?: Record<string, unknown> | unknown;
+  statisticalTestsJson?: string;
+  boundFactCodes?: string[];
+  boundFactCodesJson?: string;
+  interpretationMd?: string;
+  anomalyNotes?: string | null;
+  status?: ExperimentPlanStatus;
+}
+
+export interface RunExperimentAnalystInput {
+  projectId: string;
+  planId?: string | null;
+  focus?: string | null;
+  taskGoal?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+}
+
+export interface ExperimentAnalystRunResult {
+  task: WorkbenchTaskView;
+  roleUsed?: string;
+  outcome: AgentLoopOutcome;
+  plans: ResearchExperimentPlan[];
+  epistemicReport?: EpistemicValidationReport | null;
 }
 
 export interface DesignAdvisorRunResult {
@@ -510,4 +674,52 @@ export const researchWorkbenchApi = {
       onEvent: channel,
     });
   },
+
+  // Stage 3: Dataset Curation Blackboard & Dataset Architect
+  datasetSpecsList: (projectId: string) =>
+    invoke<ResearchDatasetSpec[]>("research_dataset_specs_list", { projectId }),
+  datasetSpecUpsert: (input: ResearchDatasetSpecUpsertInput) =>
+    invoke<ResearchDatasetSpec>("research_dataset_spec_upsert", { input }),
+  datasetSpecDelete: (projectId: string, id: string) =>
+    invoke<boolean | { deleted: boolean }>("research_dataset_spec_delete", {
+      projectId,
+      id,
+    }),
+  runDatasetArchitect: (
+    input: RunDatasetArchitectInput,
+    onEvent?: (ev: TaskEvent) => void,
+  ) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent ?? (() => {});
+    return invoke<DatasetArchitectRunResult>("research_run_dataset_architect", {
+      input,
+      onEvent: channel,
+    });
+  },
+
+  // Stage 4: Experiment Matrix Blackboard & Experiment Analyst
+  experimentPlansList: (projectId: string) =>
+    invoke<ResearchExperimentPlan[]>("research_experiment_plans_list", { projectId }),
+  experimentPlanUpsert: (input: ResearchExperimentPlanUpsertInput) =>
+    invoke<ResearchExperimentPlan>("research_experiment_plan_upsert", { input }),
+  experimentPlanDelete: (projectId: string, id: string) =>
+    invoke<boolean | { deleted: boolean }>("research_experiment_plan_delete", {
+      projectId,
+      id,
+    }),
+  runExperimentAnalyst: (
+    input: RunExperimentAnalystInput,
+    onEvent?: (ev: TaskEvent) => void,
+  ) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent ?? (() => {});
+    return invoke<ExperimentAnalystRunResult>("research_run_experiment_analyst", {
+      input,
+      onEvent: channel,
+    });
+  },
+
+  // Dual-Track Epistemic Guard Validator
+  validateEpistemic: (input: EpistemicValidateInput) =>
+    invoke<EpistemicValidationReport>("research_validate_epistemic", { input }),
 };

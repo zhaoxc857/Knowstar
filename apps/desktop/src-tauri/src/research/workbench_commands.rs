@@ -13,24 +13,31 @@ use crate::error::{AppError, AppResult};
 use crate::export::preprocess::normalize_knowstar_markdown;
 use crate::research::agents_runner::{
     ApproveScoutCheckpointInput, ApproveScoutCheckpointResult, ClaimAuditorRunResult,
-    DesignAdvisorRunResult, LiteratureScoutRunResult, ManuscriptDrafterRunResult,
-    PolishManuscriptSectionInput, PolishManuscriptSectionResult, RunClaimAuditorInput,
-    RunDesignAdvisorInput, RunLiteratureScoutInput, RunManuscriptDrafterInput,
-    approve_literature_scout_checkpoint, polish_manuscript_section_guarded,
-    run_claim_citation_auditor, run_design_advisor, run_literature_scout, run_manuscript_drafter,
+    DatasetArchitectRunResult, DesignAdvisorRunResult, ExperimentAnalystRunResult,
+    LiteratureScoutRunResult, ManuscriptDrafterRunResult, PolishManuscriptSectionInput,
+    PolishManuscriptSectionResult, RunClaimAuditorInput, RunDatasetArchitectInput,
+    RunDesignAdvisorInput, RunExperimentAnalystInput, RunLiteratureScoutInput,
+    RunManuscriptDrafterInput, approve_literature_scout_checkpoint,
+    polish_manuscript_section_guarded, run_claim_citation_auditor, run_dataset_architect,
+    run_design_advisor, run_experiment_analyst, run_literature_scout, run_manuscript_drafter,
+};
+use crate::research::epistemic::{
+    EpistemicValidateInput, EpistemicValidationReport, validate_epistemic_output,
 };
 use crate::research::library::{research_paper_list, research_project_get};
 use crate::research::linter::{ManuscriptLintReport, run_manuscript_linters};
 use crate::research::types::PaperListFilter;
 use crate::research::workbench::{
-    ClaimAudit, ManuscriptSection, PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter,
-    ResearchCharterUpsertInput, ResearchScreening, ResultFact, ResultFactImportReport,
-    ResultFactStatus, ResultFactUpsertInput, ScreeningDecisionItem, ScreeningStage,
-    batch_decide_screening, get_charter, import_result_facts_from_csv,
+    ClaimAudit, ManuscriptSection, ManuscriptSectionUpsertInput, PaperEvidence,
+    PaperEvidenceUpsertInput, ResearchCharter, ResearchCharterUpsertInput, ResearchDatasetSpec,
+    ResearchDatasetSpecUpsertInput, ResearchExperimentPlan, ResearchExperimentPlanUpsertInput,
+    ResearchScreening, ResultFact, ResultFactImportReport, ResultFactStatus,
+    ResultFactUpsertInput, ScreeningDecisionItem, ScreeningStage, batch_decide_screening,
+    delete_dataset_spec, delete_experiment_plan, get_charter, import_result_facts_from_csv,
     import_result_facts_from_file, import_result_facts_from_json, list_claim_audits,
-    list_manuscript_sections, list_paper_evidence, list_result_facts, list_screening,
-    upsert_charter, upsert_manuscript_section, upsert_paper_evidence, upsert_result_fact,
-    ManuscriptSectionUpsertInput,
+    list_dataset_specs, list_experiment_plans, list_manuscript_sections, list_paper_evidence,
+    list_result_facts, list_screening, upsert_charter, upsert_dataset_spec,
+    upsert_experiment_plan, upsert_manuscript_section, upsert_paper_evidence, upsert_result_fact,
 };
 use crate::settings;
 use crate::skills::template::resolve_out_lang;
@@ -737,6 +744,136 @@ pub async fn research_run_design_advisor(
     let state_arc = Arc::clone(state.inner());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_design_advisor(&state_arc, input, emit).await
+}
+
+// --- Stage 3: Dataset Curation Blackboard & Dataset Architect ---
+
+#[tauri::command]
+pub fn research_dataset_specs_list(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+) -> AppResult<Vec<ResearchDatasetSpec>> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    list_dataset_specs(&conn, &project_id)
+}
+
+#[tauri::command]
+pub fn research_dataset_spec_upsert(
+    state: State<'_, Arc<AppState>>,
+    input: ResearchDatasetSpecUpsertInput,
+) -> AppResult<ResearchDatasetSpec> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    upsert_dataset_spec(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_dataset_spec_delete(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+    id: String,
+) -> AppResult<bool> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    delete_dataset_spec(&conn, &project_id, &id)
+}
+
+#[tauri::command]
+pub async fn research_run_dataset_architect(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: RunDatasetArchitectInput,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<DatasetArchitectRunResult> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    run_dataset_architect(&state_arc, input, emit).await
+}
+
+// --- Stage 4: Experiment Matrix Blackboard & Experiment Analyst ---
+
+#[tauri::command]
+pub fn research_experiment_plans_list(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+) -> AppResult<Vec<ResearchExperimentPlan>> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    list_experiment_plans(&conn, &project_id)
+}
+
+#[tauri::command]
+pub fn research_experiment_plan_upsert(
+    state: State<'_, Arc<AppState>>,
+    input: ResearchExperimentPlanUpsertInput,
+) -> AppResult<ResearchExperimentPlan> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    upsert_experiment_plan(&conn, input)
+}
+
+#[tauri::command]
+pub fn research_experiment_plan_delete(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+    id: String,
+) -> AppResult<bool> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    delete_experiment_plan(&conn, &project_id, &id)
+}
+
+#[tauri::command]
+pub async fn research_run_experiment_analyst(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: RunExperimentAnalystInput,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<ExperimentAnalystRunResult> {
+    let state_arc = Arc::clone(state.inner());
+    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    run_experiment_analyst(&state_arc, input, emit).await
+}
+
+// --- Dual-Track Epistemic Guard Validator ---
+
+#[tauri::command]
+pub fn research_validate_epistemic(
+    state: State<'_, Arc<AppState>>,
+    input: EpistemicValidateInput,
+) -> AppResult<EpistemicValidationReport> {
+    let conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let app_settings = settings::get_settings(&conn)?;
+    let out_lang = resolve_out_lang(input.out_lang.as_deref(), &app_settings)?;
+    let obs_refs: Vec<&str> = input
+        .observed_identifiers
+        .iter()
+        .map(String::as_str)
+        .collect();
+    validate_epistemic_output(
+        &conn,
+        input.project_id.as_deref(),
+        input.mode,
+        &input.text,
+        &obs_refs,
+        &out_lang,
+    )
 }
 
 #[cfg(test)]

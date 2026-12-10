@@ -358,8 +358,8 @@ export function GenerationPanel({
                       className={cn(
                         "rounded-lg border p-3 text-left transition-colors",
                         active
-                          ? "border-primary bg-primary/10"
-                          : "border-border bg-card hover:bg-accent/50",
+                          ? "ks-glass-pill border-primary bg-primary/10"
+                          : "ks-glass-surface hover:bg-accent/50",
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -427,7 +427,7 @@ export function GenerationPanel({
                       className={cn(
                         "flex-1 rounded px-2.5 py-1.5 text-xs font-medium transition-colors",
                         detailTier === tier
-                          ? "bg-background text-foreground shadow-xs"
+                          ? "ks-glass-pill border text-foreground"
                           : "text-muted-foreground hover:text-foreground",
                       )}
                     >
@@ -452,7 +452,7 @@ export function GenerationPanel({
             </div>
           </div>
 
-          <div className="space-y-2 rounded-lg border border-border bg-card/50 p-3.5">
+          <div className="ks-glass-surface space-y-2 rounded-xl border p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label>{t("generate.chaptersLabel")}</Label>
               <div className="flex items-center gap-2">
@@ -505,7 +505,7 @@ export function GenerationPanel({
                     return (
                       <div
                         key={material.id}
-                        className="rounded-md border border-border bg-background p-2"
+                        className="ks-glass-surface rounded-lg border p-2"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <button
@@ -648,16 +648,16 @@ export function GenerationPanel({
               </div>
             ) : costQuery.data ? (
               <div className="mt-1.5 flex flex-wrap items-center gap-2 text-muted-foreground">
-                <Badge className="bg-background">
+                <Badge className="ks-glass-surface">
                   {t("generate.estimateTokens", {
                     prompt: costQuery.data.promptTokens,
                     completion: costQuery.data.completionTokens,
                   })}
                 </Badge>
-                <Badge className="bg-background">
+                <Badge className="ks-glass-surface">
                   {t("generate.estimateSteps", { count: costQuery.data.stepCount })}
                 </Badge>
-                <Badge className="bg-background">{costQuery.data.modelUsed}</Badge>
+                <Badge className="ks-glass-surface">{costQuery.data.modelUsed}</Badge>
                 {costQuery.data.isDeepseekPricing ? (
                   <Badge className="border-primary/40 bg-primary/10 text-primary">
                     {t("generate.estimateCostCny", {

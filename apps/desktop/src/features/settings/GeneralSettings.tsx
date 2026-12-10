@@ -22,6 +22,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
+import { isPresetIncompatibleWithTheme, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
 import { dispatchOpenOnboarding } from "@/features/onboarding/OnboardingModal";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
@@ -34,6 +35,7 @@ export function GeneralSettings() {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const { settings, error, update } = useSettings();
+  const { appearance, updateAppearance } = useAppearance();
   const [pandocDraft, setPandocDraft] = useState<string | null>(null);
   const [typstDraft, setTypstDraft] = useState<string | null>(null);
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
@@ -168,7 +170,16 @@ export function GeneralSettings() {
           <Select
             id="theme"
             value={settings.theme}
-            onChange={(e) => update({ theme: e.target.value as Theme })}
+            onChange={(e) => {
+              const nextTheme = e.target.value as Theme;
+              update({ theme: nextTheme });
+              if (
+                (nextTheme === "light" || nextTheme === "dark") &&
+                isPresetIncompatibleWithTheme(appearance.themePreset, nextTheme)
+              ) {
+                updateAppearance({ themePreset: "ios26-frost" });
+              }
+            }}
           >
             {THEMES.map((th) => (
               <option key={th} value={th}>

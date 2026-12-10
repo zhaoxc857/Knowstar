@@ -3,7 +3,10 @@ pub mod learning_tools;
 pub mod registry;
 pub mod research_tools;
 
-pub use core::{FetchChunksByIdTool, RagSearchScopeTool, ReadArtifactTool};
+pub use core::{
+    FetchChunksByIdTool, RagSearchScopeTool, ReadArtifactTool, RecallAgentMemoriesTool,
+    SaveAgentMemoryTool,
+};
 pub use learning_tools::{
     CreateGapFlashcardsTool, CreateMistakeRecordTool, GetKpGroundTruthChunksTool,
     GetKpMasteryAndPrereqsTool, LogScaffoldingSessionTool, QueueVariantDrillTool,

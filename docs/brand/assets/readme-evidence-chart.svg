@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 416" width="1200" height="416" role="img" aria-labelledby="t d">
+  <title id="t">智星工程实证：首屏分包收敛与多级内容哈希缓存加速</title>
+  <desc id="d">左侧对比改造前后 Vite 生产构建主入口 JS 体积：从 2292.08 kB 降至 461.29 kB（缩减 79.9%），Gzip 从 650.18 kB 降至 128.67 kB（缩减 80.2%）。右侧展示 Python Sidecar SHA-256 内容哈希缓存命中前后实测延迟：数字 PDF 解析提速 2800.7 倍，扫描件 OCR 解析提速 1753.9 倍，视觉图像预处理提速 363.8 倍，bge-m3 向量嵌入提速 248.5 倍。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="1" stop-color="#141a33"/>
+    </linearGradient>
+    <linearGradient id="barNew" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="barHit" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <style>
+      text { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; fill: #e8ebf7; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .sub { fill: #a3abc7; font-size: 13.5px; }
+      .dim { fill: #6b7499; font-size: 12.5px; }
+      .card { fill: #171e3b; stroke: #2a3360; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="416" rx="18" fill="url(#bg)"/>
+
+  <!-- Left Panel: Bundle Size Reduction -->
+  <rect x="36" y="30" width="548" height="334" rx="14" class="card"/>
+  <text x="62" y="68" style="font-size:17px;font-weight:700">首屏入口体积收敛（Vite 8 生产构建实测）</text>
+  <text x="62" y="92" class="sub">12/13 路由按需懒加载 + pdfjs / mermaid / katex 异步供应商拆包</text>
+
+  <!-- Raw JS -->
+  <text x="62" y="136" style="font-size:13.5px;font-weight:600;fill:#cbd5e1">Main JS (Raw)</text>
+  <rect x="62" y="148" width="430" height="22" rx="6" fill="#283159"/>
+  <text x="502" y="164" class="m dim">2,292.1 kB</text>
+  <rect x="62" y="176" width="87" height="22" rx="6" fill="url(#barNew)"/>
+  <text x="159" y="192" class="m" style="font-size:13.5px;font-weight:700;fill:#7dd3fc">461.3 kB  (−79.9%)</text>
+
+  <!-- Gzip JS -->
+  <text x="62" y="232" style="font-size:13.5px;font-weight:600;fill:#cbd5e1">Main JS (Gzip)</text>
+  <rect x="62" y="244" width="360" height="22" rx="6" fill="#283159"/>
+  <text x="432" y="260" class="m dim">650.2 kB</text>
+  <rect x="62" y="272" width="71" height="22" rx="6" fill="url(#barNew)"/>
+  <text x="143" y="288" class="m" style="font-size:13.5px;font-weight:700;fill:#7dd3fc">128.7 kB  (−80.2%)</text>
+
+  <rect x="62" y="314" width="496" height="32" rx="8" fill="#121833" stroke="#28325e"/>
+  <text x="310" y="335" text-anchor="middle" class="m sub" style="font-size:12.5px">动态导入失效告警: 1 → 0  ·  按需独立路由 Chunk: 0 → 12</text>
+
+  <!-- Right Panel: Sidecar SHA-256 Cache Speedup -->
+  <rect x="616" y="30" width="548" height="334" rx="14" class="card"/>
+  <text x="642" y="68" style="font-size:17px;font-weight:700">Sidecar SHA-256 内容哈希缓存（冷启动 vs 命中位数）</text>
+  <text x="642" y="92" class="sub">自动校验磁盘关联图片产物完整性 + deepcopy 零状态污染</text>
+
+  <!-- Row 1 -->
+  <text x="642" y="136" style="font-size:13.5px;font-weight:600">数字 PDF 文档解析</text>
+  <text x="1138" y="136" text-anchor="end" class="m" style="font-size:13.5px;fill:#6ee7b7;font-weight:700">711.5 ms → 0.25 ms  (2,800.7×)</text>
+  <rect x="642" y="146" width="496" height="10" rx="5" fill="#232c52"/>
+  <rect x="642" y="146" width="484" height="10" rx="5" fill="url(#barHit)"/>
+
+  <!-- Row 2 -->
+  <text x="642" y="186" style="font-size:13.5px;font-weight:600">扫描件 PDF + RapidOCR</text>
+  <text x="1138" y="186" text-anchor="end" class="m" style="font-size:13.5px;fill:#6ee7b7;font-weight:700">928.2 ms → 0.53 ms  (1,753.9×)</text>
+  <rect x="642" y="196" width="496" height="10" rx="5" fill="#232c52"/>
+  <rect x="642" y="196" width="452" height="10" rx="5" fill="url(#barHit)"/>
+
+  <!-- Row 3 -->
+  <text x="642" y="236" style="font-size:13.5px;font-weight:600">高清图表视觉预处理 (2400×1600)</text>
+  <text x="1138" y="236" text-anchor="end" class="m" style="font-size:13.5px;fill:#6ee7b7;font-weight:700">113.0 ms → 0.31 ms  (363.8×)</text>
+  <rect x="642" y="246" width="496" height="10" rx="5" fill="#232c52"/>
+  <rect x="642" y="246" width="368" height="10" rx="5" fill="url(#barHit)"/>
+
+  <!-- Row 4 -->
+  <text x="642" y="286" style="font-size:13.5px;font-weight:600">bge-m3 INT8 ONNX 批量向量化 (16 段)</text>
+  <text x="1138" y="286" text-anchor="end" class="m" style="font-size:13.5px;fill:#6ee7b7;font-weight:700">1,493.0 ms → 6.01 ms  (248.5×)</text>
+  <rect x="642" y="296" width="496" height="10" rx="5" fill="#232c52"/>
+  <rect x="642" y="296" width="336" height="10" rx="5" fill="url(#barHit)"/>
+
+  <rect x="642" y="318" width="496" height="30" rx="8" fill="#121833" stroke="#28325e"/>
+  <text x="890" y="338" text-anchor="middle" class="m sub" style="font-size:12.5px">SQLite WAL + 256MB mmap · 7 源检索 Single-Flight 合并 · 16ms 流式帧批处理</text>
+
+  <text x="600" y="394" text-anchor="middle" class="dim">实测环境：Windows x64 · Python 3.12.14 + ONNXRuntime 1.32 · Vite 8.4.0 · 缓存命中数据取 10 次连续独立路径读取中位数</text>
+</svg>

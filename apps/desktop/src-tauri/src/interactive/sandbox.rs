@@ -1768,6 +1768,35 @@ fn build_sandbox_response(status: u16, body: Vec<u8>) -> tauri::http::Response<V
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+fn detect_system_dark_fallback() -> bool {
+    if let Ok(val) = std::env::var("KNOWSTAR_SYSTEM_THEME") {
+        let lower = val.trim().to_ascii_lowercase();
+        if lower == "dark" {
+            return true;
+        }
+        if lower == "light" {
+            return false;
+        }
+    }
+    if let Ok(gtk) = std::env::var("GTK_THEME")
+        && gtk.to_ascii_lowercase().contains("dark")
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_sandbox_is_dark(theme_override: Option<bool>, setting_theme: Theme) -> bool {
+    match theme_override {
+        Some(dark) => dark,
+        None => match setting_theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::System => detect_system_dark_fallback(),
+        },
+    }
+}
+
 pub fn handle_ks_sandbox_request(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
     let Some((artifact_id, theme_override)) = parse_sandbox_artifact_uri(uri) else {
         return build_sandbox_response(
@@ -1783,13 +1812,8 @@ pub fn handle_ks_sandbox_request(state: &AppState, uri: &str) -> tauri::http::Re
                 b"<!doctype html><html><body>Database unavailable</body></html>".to_vec(),
             );
         };
-        let is_dark = match theme_override {
-            Some(dark) => dark,
-            None => matches!(
-                get_settings(&conn).map(|s| s.theme).unwrap_or(Theme::Light),
-                Theme::Dark
-            ),
-        };
+        let setting_theme = get_settings(&conn).map(|s| s.theme).unwrap_or(Theme::System);
+        let is_dark = resolve_sandbox_is_dark(theme_override, setting_theme);
         let html_opt: Option<String> = conn
             .query_row(
                 "SELECT a.content_md
@@ -2109,5 +2133,15 @@ mod tests {
 
         let plain_text_mention = r#"<!doctype html><html><head></head><body><p>Docs: ks-lib://katex/extra.js</p><script id="ks-data" type="application/json">{"ref":"ks-lib://custom/foo"}</script></body></html>"#;
         assert!(validate_and_sanitize_html(plain_text_mention).is_ok());
+    }
+
+    #[test]
+    fn resolve_sandbox_theme_respects_query_override_and_system_fallback() {
+        assert!(resolve_sandbox_is_dark(Some(true), Theme::Light));
+        assert!(!resolve_sandbox_is_dark(Some(false), Theme::Dark));
+        assert!(resolve_sandbox_is_dark(None, Theme::Dark));
+        assert!(!resolve_sandbox_is_dark(None, Theme::Light));
+        // Theme::System returns fallback bool cleanly without panicking
+        let _ = resolve_sandbox_is_dark(None, Theme::System);
     }
 }

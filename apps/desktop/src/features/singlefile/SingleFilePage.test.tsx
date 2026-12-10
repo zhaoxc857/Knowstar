@@ -14,7 +14,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders active Quick Import on HomePage without comingSoon stub", async () => {
+  it("renders active Material Import on SingleFilePage and keeps HomePage focused on Study Plans", async () => {
     const standalone: Material = {
       id: "m_s1",
       courseId: "c_implicit",
@@ -37,12 +37,18 @@ describe("SingleFilePage & HomePage Quick Import", () => {
         return { uiLang: "zh-CN", outputLang: null, theme: "system", roles: {} };
       }
       if (cmd === "material_list") return [standalone];
+      if (cmd === "course_list") return [];
+      if (cmd === "plan_list") return [];
+      if (cmd === "home_today_tasks") return [];
       return undefined;
     });
 
-    renderWithProviders(<HomePage />, { route: "/", path: "/" });
+    const homeView = renderWithProviders(<HomePage />, { route: "/", path: "/" });
+    await screen.findByTestId("home-study-plans-card");
+    expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();
+    homeView.unmount();
 
-    await screen.findByTestId("home-quick-import-card");
+    renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
     expect(screen.queryByText("即将推出")).not.toBeInTheDocument();
     await screen.findByText("QuickNotes.pdf");
   });

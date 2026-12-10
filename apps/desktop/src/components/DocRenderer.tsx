@@ -197,7 +197,7 @@ function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
           <button
             type="button"
             onClick={() => setShowSource((v) => !v)}
-            className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+            className="ks-glass-surface inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] text-foreground hover:bg-accent/65"
           >
             {showSource ? t("doc.mermaid.hideSource") : t("doc.mermaid.showSource")}
           </button>
@@ -230,7 +230,7 @@ function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
   return (
     <div
       data-testid="mermaid-diagram"
-      className="my-3 overflow-x-auto rounded-lg border border-border bg-card p-3"
+      className="ks-glass-surface my-3 overflow-x-auto rounded-xl border p-3"
       dangerouslySetInnerHTML={{ __html: svg }}
     />
   );
@@ -590,7 +590,7 @@ function QuestionPreviewCard({ raw }: { raw: string }) {
   return (
     <div
       data-testid="question-preview-card"
-      className="my-3 rounded-lg border border-border bg-card p-4 shadow-xs"
+      className="ks-glass-surface my-3 rounded-xl border p-4"
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -614,7 +614,7 @@ function QuestionPreviewCard({ raw }: { raw: string }) {
           <button
             type="button"
             onClick={() => setShowAnswer((v) => !v)}
-            className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-1 text-xs font-medium hover:bg-accent"
+            className="ks-glass-surface inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium hover:bg-accent/65"
           >
             {showAnswer ? t("doc.question.hideAnswer") : t("doc.question.showAnswer")}
             {showAnswer ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}

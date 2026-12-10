@@ -295,7 +295,7 @@ export function ReviewPanel({
       {/* Sub-tab 1: FSRS Flashcard Reviewer & Anki Export */}
       {subTab === "flashcards" && (
         <div className="space-y-4" data-testid="review-flashcards-section">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
+          <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4">
             <div className="space-y-0.5">
               <div className="flex items-center gap-2">
                 <span className="text-sm font-semibold">{t("review.flashcards.title")}</span>
@@ -364,7 +364,7 @@ export function ReviewPanel({
                 <CheckCircle2 className="size-4 shrink-0" />
                 <span>{t("review.anki.success", { count: ankiResult.cardCount })}</span>
               </div>
-              <code className="block break-all rounded bg-background/70 px-2 py-1 text-[11px] text-foreground">
+              <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
                 {ankiResult.outputPath}
               </code>
             </div>
@@ -413,7 +413,7 @@ export function ReviewPanel({
               </CardHeader>
 
               <CardContent className="space-y-4">
-                <div className="rounded-xl border border-border bg-background/70 p-4">
+                <div className="ks-glass-surface rounded-2xl border p-4">
                   <DocRenderer content={activeCard.front} />
                 </div>
 
@@ -485,7 +485,7 @@ export function ReviewPanel({
       {/* Sub-tab 3: Exam Cram Sheet */}
       {subTab === "cram" && (
         <div className="space-y-4" data-testid="review-cram-section">
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
+          <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4">
             <div className="space-y-0.5">
               <div className="text-sm font-semibold">{t("review.cram.title")}</div>
               <p className="text-xs text-muted-foreground">{t("review.cram.desc")}</p>

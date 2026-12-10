@@ -19,7 +19,10 @@ allowed_tools:
   - rag_search_scope
   - fetch_chunks_by_id
   - lookup_result_facts
+  - list_dataset_specs
+  - list_experiment_plans
   - propose_section_draft
+  - recall_agent_memories
 state_machine:
   - id: context_grounding
     title:

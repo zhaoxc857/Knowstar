@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -54,6 +54,8 @@ fn short_openalex_id(raw: &str) -> String {
         .to_string()
 }
 
+static SHARED_CITATION_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
 fn build_citation_http() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -61,6 +63,14 @@ fn build_citation_http() -> AppResult<reqwest::Client> {
         .user_agent("KnowStar/1.0 (mailto:support@knowstar.dev)")
         .build()
         .map_err(|e| AppError::network(format!("Failed building citation HTTP client: {e}")))
+}
+
+fn shared_citation_http() -> AppResult<&'static reqwest::Client> {
+    if let Some(client) = SHARED_CITATION_HTTP.get() {
+        return Ok(client);
+    }
+    let built = build_citation_http()?;
+    Ok(SHARED_CITATION_HTTP.get_or_init(|| built))
 }
 
 async fn citation_get_json(
@@ -759,7 +769,7 @@ pub async fn fetch_citation_graph_with_endpoints(
         .get(S2_API_KEY_SECRET_NAME)
         .ok()
         .flatten();
-    let http = build_citation_http()?;
+    let http = shared_citation_http()?;
 
     for mut seed in seeds {
         let latest_fetch: Option<i64> = {
@@ -781,7 +791,7 @@ pub async fn fetch_citation_graph_with_endpoints(
         }
 
         let (resolved_oa, resolved_s2) =
-            resolve_external_ids_for_paper(&http, &seed, endpoints, s2_api_key.as_deref()).await;
+            resolve_external_ids_for_paper(http, &seed, endpoints, s2_api_key.as_deref()).await;
 
         if (resolved_oa.is_some() && seed.openalex_id.is_none())
             || (resolved_s2.is_some() && seed.s2_id.is_none())
@@ -798,7 +808,7 @@ pub async fn fetch_citation_graph_with_endpoints(
         }
 
         let fetched =
-            fetch_edges_for_paper(&http, &seed, endpoints, s2_api_key.as_deref()).await;
+            fetch_edges_for_paper(http, &seed, endpoints, s2_api_key.as_deref()).await;
         if fetched.is_empty() {
             continue;
         }

@@ -17,6 +17,7 @@ allowed_tools:
   - run_manuscript_linters
   - fetch_chunks_by_id
   - lookup_result_facts
+  - list_dataset_specs
   - verify_doi_metadata
   - record_claim_audit
 state_machine:

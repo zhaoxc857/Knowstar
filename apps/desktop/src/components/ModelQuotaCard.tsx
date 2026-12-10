@@ -32,7 +32,7 @@ function pickPrimaryBalance(infos: DeepSeekBalanceInfo[]): DeepSeekBalanceInfo |
   return infos.find((b) => b.currency === "CNY") ?? infos[0];
 }
 
-export function ModelQuotaCard() {
+export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
   const { t } = useTranslation();
 
   const providersQuery = useQuery({
@@ -78,10 +78,33 @@ export function ModelQuotaCard() {
     }
   };
 
+  const formattedTodayCost =
+    nonDeepseekOnly && todayCostCny === 0 && totalCostCny === 0
+      ? "—"
+      : formatEstimatedCny(todayCostCny);
+
+  if (compact) {
+    return (
+      <div
+        data-testid="model-quota-card"
+        title={`${t("quota.title")} · ${t("quota.todayCost")}: ${formattedTodayCost}`}
+        className="ks-glass-chrome mb-2 flex shrink-0 flex-col items-center gap-0.5 rounded-lg border border-border px-1.5 py-2 text-center"
+      >
+        <Wallet className="size-3.5 text-primary" />
+        <span
+          data-testid="quota-today-cost"
+          className="max-w-full truncate text-[10px] font-semibold tabular-nums text-foreground"
+        >
+          {formattedTodayCost}
+        </span>
+      </div>
+    );
+  }
+
   return (
     <div
       data-testid="model-quota-card"
-      className="mb-3 rounded-lg border border-border bg-card/80 p-2.5 text-xs"
+      className="ks-glass-chrome mb-3 shrink-0 rounded-xl border border-border p-2.5 text-xs"
     >
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-1.5 font-medium text-foreground">

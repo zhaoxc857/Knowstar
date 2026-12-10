@@ -215,7 +215,7 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
             <Badge
               data-testid="import-report-sha256"
               title={lastImportReport.sha256}
-              className="border-emerald-500/40 bg-background font-mono text-[10px]"
+              className="ks-glass-surface border-emerald-500/40 font-mono text-[10px]"
             >
               <Hash className="mr-0.5 size-3" />
               SHA-256: {lastImportReport.sha256.slice(0, 12)}
@@ -287,7 +287,7 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
           {pasteModalOpen && (
             <div
               data-testid="import-text-modal"
-              className="space-y-3 rounded-lg border border-border bg-muted/20 p-3.5 text-xs"
+              className="ks-glass-surface space-y-3 rounded-xl border border-[var(--ks-glass-border)] p-3.5 text-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold">

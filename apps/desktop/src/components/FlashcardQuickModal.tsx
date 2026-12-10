@@ -137,7 +137,7 @@ function FlashcardQuickModalInner({
   return (
     <div
       data-testid="flashcard-quick-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !createMutation.isPending) {
           onClose();
@@ -149,7 +149,7 @@ function FlashcardQuickModalInner({
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid="flashcard-quick-modal"
-        className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border"
       >
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
           <div className="flex items-center gap-2">

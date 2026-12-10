@@ -59,13 +59,13 @@ function StepNodeList({ steps, depth = 0 }: { steps: SkillStepDef[]; depth?: num
         >
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono font-semibold text-foreground">{step.id}</span>
-            <Badge className="bg-background font-mono text-[10px]">{step.use}</Badge>
+            <Badge className="ks-glass-surface font-mono text-[10px]">{step.use}</Badge>
             {step.role && (
               <span className="text-muted-foreground">
                 {t("skills.inspector.stepRole", { role: step.role })}
               </span>
             )}
-            {step.over && <Badge className="bg-background text-[10px]">over: {step.over}</Badge>}
+            {step.over && <Badge className="ks-glass-surface text-[10px]">over: {step.over}</Badge>}
           </div>
           {step.prompt && (
             <div className="mt-1 font-mono text-[11px] text-muted-foreground">
@@ -381,7 +381,7 @@ export function SkillsPage() {
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors",
                     active
-                      ? "bg-background text-foreground shadow-xs"
+                      ? "ks-glass-pill border text-foreground"
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
@@ -549,8 +549,8 @@ export function SkillsPage() {
                   className={cn(
                     "cursor-pointer rounded-xl border p-3.5 transition-colors",
                     selected
-                      ? "border-primary bg-primary/5 shadow-xs"
-                      : "border-border bg-card hover:bg-accent/40",
+                      ? "ks-glass-pill border-primary bg-primary/8"
+                      : "ks-glass-surface hover:bg-accent/40",
                     !skill.enabled && "opacity-75",
                   )}
                 >
@@ -624,12 +624,12 @@ export function SkillsPage() {
                         </Badge>
                         <Badge
                           data-testid={`skill-license-${skill.id}`}
-                          className="bg-background font-mono text-[10px] text-muted-foreground"
+                          className="ks-glass-surface font-mono text-[10px] text-muted-foreground"
                         >
                           {attr.license}
                         </Badge>
                         {attr.category && (
-                          <Badge className="bg-background text-[10px] text-muted-foreground">
+                          <Badge className="ks-glass-surface text-[10px] text-muted-foreground">
                             {t(`skills.categories.${attr.category}`, {
                               defaultValue: attr.category,
                             })}
@@ -637,10 +637,10 @@ export function SkillsPage() {
                         )}
                       </>
                     )}
-                    <Badge className="bg-background text-[10px]">
+                    <Badge className="ks-glass-surface text-[10px]">
                       {t(`skills.stages.${skill.stage}`, { defaultValue: skill.stage })}
                     </Badge>
-                    <Badge className="bg-background font-mono text-[10px]">{skill.outputType}</Badge>
+                    <Badge className="ks-glass-surface font-mono text-[10px]">{skill.outputType}</Badge>
                   </div>
                 </div>
               );
@@ -837,7 +837,7 @@ export function SkillsPage() {
                           </div>
 
                           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                            <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                            <div className="ks-glass-surface flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5">
                               <Star className="size-3.5 shrink-0 fill-amber-500 text-amber-500" />
                               <span className="font-medium tabular-nums">
                                 {detail.attribution.stars.toLocaleString()}
@@ -849,7 +849,7 @@ export function SkillsPage() {
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                            <div className="ks-glass-surface flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5">
                               <Scale className="size-3.5 shrink-0 text-muted-foreground" />
                               <span className="text-muted-foreground">
                                 {t("skills.attribution.license")}:
@@ -859,7 +859,7 @@ export function SkillsPage() {
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                            <div className="ks-glass-surface flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5">
                               <GitCommitHorizontal className="size-3.5 shrink-0 text-muted-foreground" />
                               <span className="text-muted-foreground">
                                 {t("skills.attribution.commit")}:
@@ -872,14 +872,14 @@ export function SkillsPage() {
                               </span>
                             </div>
 
-                            <div className="truncate rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                            <div className="ks-glass-surface truncate rounded-lg border px-2.5 py-1.5">
                               <span className="text-muted-foreground">
                                 {t("skills.attribution.author")}:{" "}
                               </span>
                               <span className="font-medium">{detail.attribution.author}</span>
                             </div>
 
-                            <div className="truncate rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5">
+                            <div className="ks-glass-surface truncate rounded-lg border px-2.5 py-1.5">
                               <span className="text-muted-foreground">
                                 {t("skills.attribution.category")}:{" "}
                               </span>
@@ -954,7 +954,7 @@ export function SkillsPage() {
                           className={cn(
                             "rounded-md px-3 py-1 font-medium transition-colors",
                             inspectorTab === tab
-                              ? "bg-background text-foreground shadow-xs"
+                              ? "ks-glass-pill border text-foreground"
                               : "text-muted-foreground hover:text-foreground",
                           )}
                         >

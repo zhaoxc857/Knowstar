@@ -2,10 +2,10 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HomePage } from "@/features/home/HomePage";
-import type { PlanDailyTaskView } from "@/lib/ipc";
+import type { PlanDailyTaskView, StudyPlan } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 
-describe("HomePage Today's Tasks widget", () => {
+describe("HomePage Study Plans & Today's Tasks view", () => {
   afterEach(() => {
     clearMocks();
     vi.restoreAllMocks();
@@ -82,5 +82,36 @@ describe("HomePage Today's Tasks widget", () => {
     const row = await screen.findByTestId("today-task-dt_err");
     fireEvent.click(row.querySelector('input[type="checkbox"]')!);
     expect(await screen.findByRole("alert")).toHaveTextContent("task update failed");
+  });
+
+  it("renders only Study Plans and Today's Tasks without extra clutter cards", async () => {
+    const plan: StudyPlan = {
+      id: "plan-finals",
+      title: "Calculus & Linear Algebra Finals",
+      goal: "Master eigenvalues and series convergence",
+      deadline: Date.parse("2026-12-25T00:00:00Z"),
+      courseId: null,
+      materialIds: ["m1", "m2"],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "plan_list") return [plan];
+      if (cmd === "course_list") return [];
+      if (cmd === "home_today_tasks") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<HomePage />);
+    expect(await screen.findByTestId("home-today-tasks-card")).toBeInTheDocument();
+    expect(await screen.findByTestId("home-study-plans-card")).toBeInTheDocument();
+    expect(await screen.findByTestId("home-plan-card-plan-finals")).toHaveTextContent(
+      "Calculus & Linear Algebra Finals",
+    );
+
+    expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-research-hub-card")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-stage-launcher-preview")).not.toBeInTheDocument();
   });
 });

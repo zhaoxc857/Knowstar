@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rusqlite::{OptionalExtension, params};
@@ -15,18 +16,20 @@ use crate::research::library::{
 };
 use crate::research::linter::run_manuscript_linters;
 use crate::research::providers::{
-    ParsedIdentifier, ProviderEndpoints, lookup_by_identifier_with_endpoints,
-    parse_paper_identifier, search_papers_with_endpoints,
+    ParsedIdentifier, ProviderEndpoints, TtlLruCache, hash_optional_secret,
+    lookup_by_identifier_with_endpoints, parse_paper_identifier, search_papers_with_endpoints,
 };
 use crate::research::types::{
     AcademicProviderId, CitationEdgeKind, CitationGraphFetchInput, PaperSearchInput,
 };
 use crate::research::workbench::{
-    CharterStatus, ClaimAuditStatus, ClaimAuditUpsertInput, ManuscriptSection,
-    ManuscriptSectionStatus, ResearchCharterUpsertInput, ResearchScreeningUpsertInput,
-    ResultFactStatus, ScreeningStage, get_charter, list_claim_audits, list_manuscript_sections,
-    list_result_facts, list_screening, sha256_hex, upsert_charter, upsert_claim_audit,
-    upsert_screening,
+    CharterStatus, ClaimAuditStatus, ClaimAuditUpsertInput, DatasetRole, DatasetSpecStatus,
+    ExperimentPlanStatus, ManuscriptSection, ManuscriptSectionStatus, ResearchCharterUpsertInput,
+    ResearchDatasetSpecUpsertInput, ResearchExperimentPlanUpsertInput,
+    ResearchScreeningUpsertInput, ResultFactStatus, ScreeningStage, find_existing_dataset_spec,
+    get_charter, list_claim_audits, list_dataset_specs, list_experiment_plans,
+    list_manuscript_sections, list_result_facts, list_screening, sha256_hex, upsert_charter,
+    upsert_claim_audit, upsert_dataset_spec, upsert_experiment_plan, upsert_screening,
 };
 use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput, ToolRegistry};
 
@@ -339,6 +342,41 @@ impl FetchCitationNeighborsTool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct S2NeighborsCacheKey {
+    s2_base_url: String,
+    s2_lookup_id: String,
+    want_refs: bool,
+    want_cites: bool,
+    limit: usize,
+    s2_api_key_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CrossrefRetractionCacheKey {
+    crossref_base_url: String,
+    doi: String,
+}
+
+type S2NeighborsCacheValue = (Vec<serde_json::Value>, Vec<serde_json::Value>);
+type S2NeighborsCache = Mutex<TtlLruCache<S2NeighborsCacheKey, S2NeighborsCacheValue>>;
+type CrossrefRetractionCacheValue = (bool, Option<String>);
+type CrossrefRetractionCache =
+    Mutex<TtlLruCache<CrossrefRetractionCacheKey, CrossrefRetractionCacheValue>>;
+
+static S2_NEIGHBORS_CACHE: OnceLock<S2NeighborsCache> = OnceLock::new();
+static CROSSREF_RETRACTION_CACHE: OnceLock<CrossrefRetractionCache> = OnceLock::new();
+
+fn s2_neighbors_cache() -> &'static S2NeighborsCache {
+    S2_NEIGHBORS_CACHE
+        .get_or_init(|| Mutex::new(TtlLruCache::new(256, Duration::from_secs(60 * 60))))
+}
+
+fn crossref_retraction_cache() -> &'static CrossrefRetractionCache {
+    CROSSREF_RETRACTION_CACHE
+        .get_or_init(|| Mutex::new(TtlLruCache::new(512, Duration::from_secs(24 * 60 * 60))))
+}
+
 async fn fetch_external_s2_neighbors(
     http: &reqwest::Client,
     endpoints: &ProviderEndpoints,
@@ -365,6 +403,20 @@ async fn fetch_external_s2_neighbors(
     };
 
     let base = endpoints.s2_base_url.trim_end_matches('/');
+    let cache_key = S2NeighborsCacheKey {
+        s2_base_url: base.to_string(),
+        s2_lookup_id: s2_lookup_id.clone(),
+        want_refs,
+        want_cites,
+        limit,
+        s2_api_key_hash: hash_optional_secret(s2_api_key),
+    };
+    if let Ok(mut cache) = s2_neighbors_cache().lock()
+        && let Some((refs, cites)) = cache.get(&cache_key)
+    {
+        return (refs, cites, None);
+    }
+
     let mut references = Vec::new();
     let mut citations = Vec::new();
     let mut error_note = None;
@@ -453,6 +505,12 @@ async fn fetch_external_s2_neighbors(
                 error_note = Some(format!("S2 {path_seg} request failed: {e}"));
             }
         }
+    }
+
+    if error_note.is_none()
+        && let Ok(mut cache) = s2_neighbors_cache().lock()
+    {
+        cache.insert(cache_key, (references.clone(), citations.clone()));
     }
 
     (references, citations, error_note)
@@ -1235,7 +1293,18 @@ async fn check_crossref_retraction_hint(
     endpoints: &ProviderEndpoints,
     doi: &str,
 ) -> (bool, Option<String>) {
-    let url = format!("{}/{}", endpoints.crossref_base_url.trim_end_matches('/'), doi);
+    let base = endpoints.crossref_base_url.trim_end_matches('/');
+    let cache_key = CrossrefRetractionCacheKey {
+        crossref_base_url: base.to_string(),
+        doi: doi.to_ascii_lowercase(),
+    };
+    if let Ok(mut cache) = crossref_retraction_cache().lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return hit;
+    }
+
+    let url = format!("{base}/{doi}");
     let Ok(resp) = http.get(&url).send().await else {
         return (false, None);
     };
@@ -1248,6 +1317,7 @@ async fn check_crossref_retraction_hint(
     let Some(msg) = body.get("message") else {
         return (false, None);
     };
+    let mut result = (false, None);
     if let Some(updates) = msg.get("update-to").and_then(|v| v.as_array()) {
         for item in updates {
             let kind = item
@@ -1261,22 +1331,27 @@ async fn check_crossref_retraction_hint(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if kind.contains("retract") || label.contains("retract") {
-                return (
+                result = (
                     true,
                     Some("Crossref metadata contains a retraction update-to notice".to_string()),
                 );
+                break;
             }
         }
     }
-    if let Some(relations) = msg.get("relation").and_then(|v| v.as_object())
+    if !result.0
+        && let Some(relations) = msg.get("relation").and_then(|v| v.as_object())
         && (relations.contains_key("is-retracted-by") || relations.contains_key("is-retraction-of"))
     {
-        return (
+        result = (
             true,
             Some("Crossref relation metadata indicates retraction".to_string()),
         );
     }
-    (false, None)
+    if let Ok(mut cache) = crossref_retraction_cache().lock() {
+        cache.insert(cache_key, result.clone());
+    }
+    result
 }
 
 #[async_trait]
@@ -2324,6 +2399,7 @@ impl AgentTool for ProposeCharterPatchTool {
                     protocol: merged_protocol,
                     target_venue,
                     status: Some(CharterStatus::Draft),
+                    epistemic_mode: None,
                 },
             )?
         };
@@ -2358,6 +2434,536 @@ impl AgentTool for ProposeCharterPatchTool {
 }
 
 // ============================================================================
+// 11. Stage 3 & Stage 4 Dataset / Experiment Blackboard Tools
+// ============================================================================
+
+pub struct ListDatasetSpecsTool;
+
+#[async_trait]
+impl AgentTool for ListDatasetSpecsTool {
+    fn name(&self) -> &'static str {
+        "list_dataset_specs"
+    }
+
+    fn description(&self) -> &'static str {
+        "List all dataset specifications registered on the active research project blackboard (roles, schemas, split strategies, leakage checks, licenses, and draft/validated/frozen status)."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Optional research project ID (defaults to active research_project scope)."
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["primary", "benchmark", "synthetic", "evaluation"],
+                    "description": "Optional dataset role filter."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["draft", "validated", "frozen"],
+                    "description": "Optional status filter."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let role_filter = opt_str(&args, &["role"]).map(str::to_ascii_lowercase);
+        let status_filter = opt_str(&args, &["status"]).map(str::to_ascii_lowercase);
+
+        let mut specs = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            list_dataset_specs(&conn, &project_id)?
+        };
+
+        if let Some(ref rf) = role_filter {
+            specs.retain(|s| s.role.as_str() == rf);
+        }
+        if let Some(ref sf) = status_filter {
+            specs.retain(|s| s.status.as_str() == sf);
+        }
+
+        if specs.is_empty() {
+            return Ok(ToolOutput::ok(
+                format!("No dataset specs registered yet for project '{project_id}'."),
+                Some(json!({ "count": 0, "specs": [] })),
+            ));
+        }
+
+        let lines: Vec<String> = specs
+            .iter()
+            .map(|s| {
+                format!(
+                    "- [{} | role={} | status={}] {} (provenance: {}, sampleTarget: {}, license: {})\n  schema={}\n  split={}\n  leakageChecks={}",
+                    s.id,
+                    s.role.as_str(),
+                    s.status.as_str(),
+                    s.name,
+                    s.source_provenance.as_deref().unwrap_or("-"),
+                    s.sample_size_target.as_deref().unwrap_or("-"),
+                    s.license.as_deref().unwrap_or("-"),
+                    s.schema_json,
+                    s.split_strategy_json,
+                    s.leakage_checks_json,
+                )
+            })
+            .collect();
+
+        Ok(ToolOutput::ok(
+            lines.join("\n"),
+            Some(json!({
+                "count": specs.len(),
+                "specs": specs,
+            })),
+        ))
+    }
+}
+
+pub struct UpsertDatasetSpecTool;
+
+#[async_trait]
+impl AgentTool for UpsertDatasetSpecTool {
+    fn name(&self) -> &'static str {
+        "upsert_dataset_spec"
+    }
+
+    fn description(&self) -> &'static str {
+        "Create or update a structured dataset specification in research_dataset_spec. Honors the hard frozen lock guard: if an existing dataset spec has status='frozen', refuses mutation and returns a non-mutating dataset_spec_frozen advisory."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Optional research project ID (defaults to active scope)."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Optional existing dataset spec ID."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Unique dataset or benchmark name within the project."
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["primary", "benchmark", "synthetic", "evaluation"],
+                    "description": "Dataset role in the research protocol."
+                },
+                "sourceProvenance": {
+                    "type": "string",
+                    "description": "Real benchmark citation/repository provenance or collection methodology."
+                },
+                "schema": {
+                    "type": "object",
+                    "description": "Structured JSON object describing fields, types, and label invariants."
+                },
+                "splitStrategy": {
+                    "type": "object",
+                    "description": "Structured JSON object specifying train/val/test ratios, dedup keys, and entity/temporal grouping."
+                },
+                "leakageChecks": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Checklist of concrete train-test decontamination and label-leakage guards."
+                },
+                "biasNotes": {
+                    "type": "string",
+                    "description": "Selection bias, domain skew, and OOD limitations."
+                },
+                "qualityRubric": {
+                    "type": "string",
+                    "description": "Filtering rules and inter-annotator agreement rubric."
+                },
+                "sampleSizeTarget": {
+                    "type": "string",
+                    "description": "Verified benchmark size or proposed target sample count."
+                },
+                "license": {
+                    "type": "string",
+                    "description": "Dataset license or usage terms."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["draft", "validated", "frozen"],
+                    "description": "Validation lifecycle state (default 'validated' once schema and leakage checks are complete)."
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let name = opt_str(&args, &["name"])
+            .ok_or_else(|| AppError::invalid_input("upsert_dataset_spec requires non-empty 'name'"))?
+            .to_string();
+        let id_opt = opt_str(&args, &["id"]).map(ToOwned::to_owned);
+        let role = match opt_str(&args, &["role"]) {
+            Some(r) => Some(DatasetRole::from_db(r)?),
+            None => None,
+        };
+        let status = match opt_str(&args, &["status"]) {
+            Some(s) => Some(DatasetSpecStatus::from_db(s)?),
+            None => None,
+        };
+
+        let schema = parse_optional_json_value(&args, &["schema", "schemaJson", "schema_json"])?;
+        let split_strategy = parse_optional_json_value(
+            &args,
+            &["splitStrategy", "split_strategy", "splitStrategyJson", "split_strategy_json"],
+        )?;
+        let leakage_checks = parse_optional_json_or_string_list(
+            &args,
+            &["leakageChecks", "leakage_checks", "leakageChecksJson", "leakage_checks_json"],
+        )?;
+
+        let source_provenance = opt_str(&args, &["sourceProvenance", "source_provenance"]).map(ToOwned::to_owned);
+        let bias_notes = opt_str(&args, &["biasNotes", "bias_notes"]).map(ToOwned::to_owned);
+        let quality_rubric = opt_str(&args, &["qualityRubric", "quality_rubric"]).map(ToOwned::to_owned);
+        let sample_size_target = opt_str(&args, &["sampleSizeTarget", "sample_size_target"]).map(ToOwned::to_owned);
+        let license = opt_str(&args, &["license"]).map(ToOwned::to_owned);
+
+        let conn = ctx
+            .state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
+
+        // HARD FROZEN LOCK GUARD: agents may NEVER mutate or unfreeze a frozen dataset spec!
+        if let Some(existing) =
+            find_existing_dataset_spec(&conn, &project_id, id_opt.as_deref(), &name)?
+            && existing.status == DatasetSpecStatus::Frozen
+        {
+            let msg = format!(
+                "dataset_spec_frozen: Dataset spec '{}' (id={}) has status='frozen'; mutation physically refused. Present any proposed revisions as a non-mutating recommendation for human unfreeze.",
+                existing.name, existing.id
+            );
+            return Ok(ToolOutput::ok(
+                msg,
+                Some(json!({
+                    "applied": false,
+                    "frozen": true,
+                    "code": "dataset_spec_frozen",
+                    "recommendationOnly": true,
+                    "spec": existing,
+                })),
+            ));
+        }
+
+        let saved = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: id_opt,
+                project_id,
+                name,
+                role,
+                source_provenance,
+                schema,
+                schema_json: None,
+                split_strategy,
+                split_strategy_json: None,
+                leakage_checks,
+                leakage_checks_json: None,
+                bias_notes,
+                quality_rubric,
+                sample_size_target,
+                license,
+                status,
+            },
+        )?;
+
+        Ok(ToolOutput::ok(
+            format!(
+                "Saved dataset spec '{}' (id={}, role={}, status={}).",
+                saved.name,
+                saved.id,
+                saved.role.as_str(),
+                saved.status.as_str()
+            ),
+            Some(json!({
+                "applied": true,
+                "frozen": false,
+                "spec": saved,
+            })),
+        ))
+    }
+}
+
+pub struct ListExperimentPlansTool;
+
+#[async_trait]
+impl AgentTool for ListExperimentPlansTool {
+    fn name(&self) -> &'static str {
+        "list_experiment_plans"
+    }
+
+    fn description(&self) -> &'static str {
+        "List all experiment plans and empirical analyses registered in research_experiment_plan for the active research project."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Optional research project ID (defaults to active scope)."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["planned", "running", "analyzed", "verified"],
+                    "description": "Optional experiment plan status filter."
+                }
+            }
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::ReadOnly
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let status_filter = opt_str(&args, &["status"]).map(str::to_ascii_lowercase);
+
+        let mut plans = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            list_experiment_plans(&conn, &project_id)?
+        };
+
+        if let Some(ref sf) = status_filter {
+            plans.retain(|p| p.status.as_str() == sf);
+        }
+
+        if plans.is_empty() {
+            return Ok(ToolOutput::ok(
+                format!("No experiment plans registered yet for project '{project_id}'."),
+                Some(json!({ "count": 0, "plans": [] })),
+            ));
+        }
+
+        let lines: Vec<String> = plans
+            .iter()
+            .map(|p| {
+                format!(
+                    "- [{} | status={}] {} (hypothesis: {}, boundFacts: [{}])\n  baselines={}\n  ablations={}\n  metrics={}\n  stats={}",
+                    p.id,
+                    p.status.as_str(),
+                    p.title,
+                    p.hypothesis_ref.as_deref().unwrap_or("-"),
+                    p.bound_fact_codes.join(", "),
+                    p.baselines_json,
+                    p.ablations_json,
+                    p.metrics_json,
+                    p.statistical_tests_json,
+                )
+            })
+            .collect();
+
+        Ok(ToolOutput::ok(
+            lines.join("\n"),
+            Some(json!({
+                "count": plans.len(),
+                "plans": plans,
+            })),
+        ))
+    }
+}
+
+pub struct UpsertExperimentPlanTool;
+
+#[async_trait]
+impl AgentTool for UpsertExperimentPlanTool {
+    fn name(&self) -> &'static str {
+        "upsert_experiment_plan"
+    }
+
+    fn description(&self) -> &'static str {
+        "Create or update an experiment matrix & empirical analysis record in research_experiment_plan. Every factCode in boundFactCodes is deterministically verified against the project's result_fact ledger."
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "projectId": {
+                    "type": "string",
+                    "description": "Optional research project ID (defaults to active scope)."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Optional existing experiment plan ID."
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Experiment plan or matrix title."
+                },
+                "hypothesisRef": {
+                    "type": "string",
+                    "description": "Target charter hypothesis identifier or statement."
+                },
+                "baselines": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Compute-fair baseline systems compared."
+                },
+                "ablations": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Component-isolation ablation variants."
+                },
+                "metrics": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Primary and secondary evaluation metrics."
+                },
+                "statisticalTests": {
+                    "type": "object",
+                    "description": "Multi-seed count, confidence interval, and significance test specification."
+                },
+                "boundFactCodes": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Verified result_fact codes (e.g. ['N001', 'N002']) bound to this analysis. Must exist in result_fact."
+                },
+                "interpretationMd": {
+                    "type": "string",
+                    "description": "Grounded markdown interpretation referencing {{fact:N###}} or [Pending Run]."
+                },
+                "anomalyNotes": {
+                    "type": "string",
+                    "description": "Failure-mode, negative-result, or outlier attribution."
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["planned", "running", "analyzed", "verified"],
+                    "description": "Experiment lifecycle status."
+                }
+            },
+            "required": ["title"]
+        })
+    }
+
+    fn access(&self) -> ToolAccess {
+        ToolAccess::MutateState
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
+        let project_id = resolve_project_id(ctx, &args)?;
+        let title = opt_str(&args, &["title"])
+            .ok_or_else(|| {
+                AppError::invalid_input("upsert_experiment_plan requires non-empty 'title'")
+            })?
+            .to_string();
+        let id_opt = opt_str(&args, &["id"]).map(ToOwned::to_owned);
+        let hypothesis_ref =
+            opt_str(&args, &["hypothesisRef", "hypothesis_ref"]).map(ToOwned::to_owned);
+        let interpretation_md =
+            opt_str(&args, &["interpretationMd", "interpretation_md"]).map(ToOwned::to_owned);
+        let anomaly_notes =
+            opt_str(&args, &["anomalyNotes", "anomaly_notes"]).map(ToOwned::to_owned);
+        let status = match opt_str(&args, &["status"]) {
+            Some(s) => Some(ExperimentPlanStatus::from_db(s)?),
+            None => None,
+        };
+
+        let baselines =
+            parse_optional_json_or_string_list(&args, &["baselines", "baselinesJson", "baselines_json"])?;
+        let ablations =
+            parse_optional_json_or_string_list(&args, &["ablations", "ablationsJson", "ablations_json"])?;
+        let metrics =
+            parse_optional_json_or_string_list(&args, &["metrics", "metricsJson", "metrics_json"])?;
+        let statistical_tests = parse_optional_json_value(
+            &args,
+            &[
+                "statisticalTests",
+                "statistical_tests",
+                "statisticalTestsJson",
+                "statistical_tests_json",
+            ],
+        )?;
+
+        let bound_fact_codes: Option<Vec<String>> = args
+            .get("boundFactCodes")
+            .or_else(|| args.get("bound_fact_codes"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
+
+        let saved = {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            upsert_experiment_plan(
+                &conn,
+                ResearchExperimentPlanUpsertInput {
+                    id: id_opt,
+                    project_id,
+                    title,
+                    hypothesis_ref,
+                    baselines,
+                    baselines_json: None,
+                    ablations,
+                    ablations_json: None,
+                    metrics,
+                    metrics_json: None,
+                    statistical_tests,
+                    statistical_tests_json: None,
+                    bound_fact_codes,
+                    bound_fact_codes_json: None,
+                    interpretation_md,
+                    anomaly_notes,
+                    status,
+                },
+            )?
+        };
+
+        Ok(ToolOutput::ok(
+            format!(
+                "Saved experiment plan '{}' (id={}, status={}, boundFacts={}).",
+                saved.title,
+                saved.id,
+                saved.status.as_str(),
+                saved.bound_fact_codes.len()
+            ),
+            Some(json!({ "plan": saved })),
+        ))
+    }
+}
+
+// ============================================================================
 // Registry Builder Extension (Core + Research Tools; ZERO prose-write tools)
 // ============================================================================
 
@@ -2376,10 +2982,18 @@ pub fn register_research_tools(reg: &mut ToolRegistry, endpoints: ProviderEndpoi
     reg.register(Arc::new(RecordClaimAuditTool));
     reg.register(Arc::new(ProposeSectionDraftTool));
     reg.register(Arc::new(ProposeCharterPatchTool));
+    reg.register(Arc::new(ListDatasetSpecsTool));
+    reg.register(Arc::new(UpsertDatasetSpecTool));
+    reg.register(Arc::new(ListExperimentPlansTool));
+    reg.register(Arc::new(UpsertExperimentPlanTool));
 }
 
+static DEFAULT_RESEARCH_TOOLS_REGISTRY: OnceLock<ToolRegistry> = OnceLock::new();
+
 pub fn with_research_tools() -> ToolRegistry {
-    with_research_tools_and_endpoints(ProviderEndpoints::default())
+    DEFAULT_RESEARCH_TOOLS_REGISTRY
+        .get_or_init(|| with_research_tools_and_endpoints(ProviderEndpoints::default()))
+        .clone()
 }
 
 pub fn with_research_tools_and_endpoints(endpoints: ProviderEndpoints) -> ToolRegistry {
@@ -3541,5 +4155,250 @@ mod tests {
         let unscoped = all_audits.iter().find(|a| a.section_id.is_none()).unwrap();
         assert_eq!(unscoped.claim_text, "Unscoped global claim text.");
         assert_eq!(unscoped.audit_status, ClaimAuditStatus::Overclaimed);
+    }
+
+    #[tokio::test]
+    async fn verify_doi_and_s2_neighbors_caches_hit_bypass_errors_and_respect_s2_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::Respond;
+
+        let server = MockServer::start().await;
+        let doi = "10.1000/r2.cache.verify";
+
+        // Crossref returns 500 on 1st retraction check (or 2nd request), then 200.
+        // Note: lookup_by_identifier_with_endpoints calls GET /crossref/{doi} (1st) and
+        // check_crossref_retraction_hint calls GET /crossref/{doi} (2nd).
+        struct CrossrefSeq {
+            hits: AtomicUsize,
+        }
+        impl Respond for CrossrefSeq {
+            fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    // Fail the 1st check_crossref_retraction_hint call so it must NOT be cached
+                    ResponseTemplate::new(500)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "message": {
+                            "DOI": "10.1000/r2.cache.verify",
+                            "title": ["Cached Verification Study"],
+                            "issued": { "date-parts": [[2025]] },
+                            "container-title": ["ICLR"],
+                            "relation": { "is-retracted-by": [{ "id": "10.1000/retract" }] }
+                        }
+                    }))
+                }
+            }
+        }
+
+        let cr_hits = Arc::new(AtomicUsize::new(0));
+        struct CountingCrossref(Arc<AtomicUsize>);
+        impl Respond for CountingCrossref {
+            fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+                CrossrefSeq {
+                    hits: AtomicUsize::new(self.0.fetch_add(1, Ordering::SeqCst)),
+                }
+                .respond(req)
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path(format!("/crossref/{doi}")))
+            .respond_with(CountingCrossref(Arc::clone(&cr_hits)))
+            .mount(&server)
+            .await;
+
+        let s2_neighbors_hits = Arc::new(AtomicUsize::new(0));
+        struct S2NeighborsResponder(Arc<AtomicUsize>);
+        impl Respond for S2NeighborsResponder {
+            fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First attempt fails -> must NOT be cached
+                    ResponseTemplate::new(429)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "data": [{
+                            "citedPaper": {
+                                "paperId": "s2_ref_1",
+                                "title": "Foundational Prior Work",
+                                "year": 2022,
+                                "citationCount": 120
+                            }
+                        }]
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("GET"))
+            .and(path("/s2/paper/DOI:10.1000/r2.cache.neighbors/references"))
+            .respond_with(S2NeighborsResponder(Arc::clone(&s2_neighbors_hits)))
+            .mount(&server)
+            .await;
+
+        let (state, _dir) = test_state();
+        let endpoints = ProviderEndpoints {
+            arxiv_base_url: format!("{}/arxiv", server.uri()),
+            openalex_base_url: format!("{}/openalex", server.uri()),
+            s2_base_url: format!("{}/s2", server.uri()),
+            crossref_base_url: format!("{}/crossref", server.uri()),
+            max_retry_wait_ms: 1,
+        };
+        let reg = ToolRegistry::with_research_tools_and_endpoints(endpoints);
+        let ctx = project_ctx(&state, "proj-cache", "claim-citation-auditor");
+
+        // 1st verify_doi_metadata: lookup succeeds (hit 0), retraction check returns 500 (hit 1, NOT cached)
+        let v1 = reg
+            .dispatch_allowed(
+                &["verify_doi_metadata".to_string()],
+                &ToolCall {
+                    id: "vd1".to_string(),
+                    name: "verify_doi_metadata".to_string(),
+                    arguments_json: json!({ "identifier": doi }).to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let s1 = v1.structured.unwrap();
+        assert_eq!(s1["verified"], true);
+        assert_eq!(s1["retractionHint"], false);
+        assert_eq!(cr_hits.load(Ordering::SeqCst), 2);
+
+        // 2nd verify_doi_metadata: lookup hits 24h cache (0 HTTP), retraction check retries (hit 2 -> 200 retracted!) and caches
+        let v2 = reg
+            .dispatch_allowed(
+                &["verify_doi_metadata".to_string()],
+                &ToolCall {
+                    id: "vd2".to_string(),
+                    name: "verify_doi_metadata".to_string(),
+                    arguments_json: json!({ "identifier": format!("https://doi.org/{doi}") }).to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let s2 = v2.structured.unwrap();
+        assert_eq!(s2["verified"], true);
+        assert_eq!(s2["retractionHint"], true);
+        assert_eq!(cr_hits.load(Ordering::SeqCst), 3);
+
+        // 3rd verify_doi_metadata with different expectedTitle: BOTH lookup AND retraction hit cache (0 HTTP calls!), mismatch still evaluated live!
+        let v3 = reg
+            .dispatch_allowed(
+                &["verify_doi_metadata".to_string()],
+                &ToolCall {
+                    id: "vd3".to_string(),
+                    name: "verify_doi_metadata".to_string(),
+                    arguments_json: json!({
+                        "identifier": doi,
+                        "expectedTitle": "Completely Different Title"
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let s3 = v3.structured.unwrap();
+        assert_eq!(s3["retractionHint"], true);
+        assert!(!s3["mismatches"].as_array().unwrap().is_empty());
+        assert_eq!(cr_hits.load(Ordering::SeqCst), 3);
+
+        // External S2 neighbors: 1st call returns 429 (error_note set, NOT cached)
+        let n1 = reg
+            .dispatch_allowed(
+                &["fetch_citation_neighbors".to_string()],
+                &ToolCall {
+                    id: "fn1".to_string(),
+                    name: "fetch_citation_neighbors".to_string(),
+                    arguments_json: json!({
+                        "externalId": "10.1000/r2.cache.neighbors",
+                        "direction": "references",
+                        "limit": 5
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(n1.structured.unwrap()["note"].as_str().is_some());
+        assert_eq!(s2_neighbors_hits.load(Ordering::SeqCst), 1);
+
+        // 2nd call succeeds and caches
+        let n2 = reg
+            .dispatch_allowed(
+                &["fetch_citation_neighbors".to_string()],
+                &ToolCall {
+                    id: "fn2".to_string(),
+                    name: "fetch_citation_neighbors".to_string(),
+                    arguments_json: json!({
+                        "externalId": "10.1000/r2.cache.neighbors",
+                        "direction": "references",
+                        "limit": 5
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let ns2 = n2.structured.unwrap();
+        assert!(ns2["note"].is_null());
+        assert_eq!(ns2["references"].as_array().unwrap().len(), 1);
+        assert_eq!(s2_neighbors_hits.load(Ordering::SeqCst), 2);
+
+        // 3rd call hits cache (still 2 HTTP calls)
+        let n3 = reg
+            .dispatch_allowed(
+                &["fetch_citation_neighbors".to_string()],
+                &ToolCall {
+                    id: "fn3".to_string(),
+                    name: "fetch_citation_neighbors".to_string(),
+                    arguments_json: json!({
+                        "externalId": "doi:10.1000/r2.cache.neighbors",
+                        "direction": "references",
+                        "limit": 5
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n3.structured.unwrap()["references"].as_array().unwrap().len(), 1);
+        assert_eq!(s2_neighbors_hits.load(Ordering::SeqCst), 2);
+
+        // Setting an S2 API key changes the cache key -> triggers a fresh fetch
+        state
+            .secrets
+            .set(S2_API_KEY_SECRET_NAME, "s2-secret-key-1")
+            .unwrap();
+        let _ = reg
+            .dispatch_allowed(
+                &["fetch_citation_neighbors".to_string()],
+                &ToolCall {
+                    id: "fn4".to_string(),
+                    name: "fetch_citation_neighbors".to_string(),
+                    arguments_json: json!({
+                        "externalId": "10.1000/r2.cache.neighbors",
+                        "direction": "references",
+                        "limit": 5
+                    })
+                    .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2_neighbors_hits.load(Ordering::SeqCst), 3);
+
+        // ToolRegistry::with_research_tools() caching parity
+        let rt1 = ToolRegistry::with_research_tools();
+        let rt2 = ToolRegistry::with_research_tools();
+        assert_eq!(rt1.len(), rt2.len());
+        assert_eq!(rt1.registered_names(), rt2.registered_names());
     }
 }

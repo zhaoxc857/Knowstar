@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, MessageSquarePlus, Quote, Sparkles, Trash2, X } from "lucide-react";
+import { Brain, ExternalLink, MessageSquarePlus, Quote, Sparkles, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
@@ -9,9 +9,11 @@ import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
+import type { AgentMemoryScope } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import { api, type ResolvedChunk, type TutorSession } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { AgentMemoryModal } from "./AgentMemoryModal";
 import { TutorChatPane, type QuickPromptItem } from "./TutorChatPane";
 import { useTutorStream } from "./useTutorStream";
 
@@ -57,6 +59,7 @@ export function TutorDrawer() {
 
   const [isNewDraft, setIsNewDraft] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
+  const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [smartSkillMode, setSmartSkillMode] = useState<boolean>(loadSmartSkillMode);
@@ -159,13 +162,13 @@ export function TutorDrawer() {
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !confirmDeleteSession) {
+      if (e.key === "Escape" && !confirmDeleteSession && !memoryModalOpen) {
         closeTutor();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeTutor, confirmDeleteSession, isOpen]);
+  }, [closeTutor, confirmDeleteSession, isOpen, memoryModalOpen]);
 
   const quickPrompts = useMemo<QuickPromptItem[]>(() => {
     const items: QuickPromptItem[] = [];
@@ -299,7 +302,7 @@ export function TutorDrawer() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[1px]"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end"
       data-testid="tutor-drawer-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !confirmDeleteSession) {
@@ -312,9 +315,9 @@ export function TutorDrawer() {
         aria-modal="true"
         aria-label={t("tutor.drawerTitle")}
         data-testid="tutor-drawer"
-        className="flex h-full w-full max-w-2xl flex-col border-l border-border bg-background shadow-2xl"
+        className="ks-glass-dense flex h-full w-full max-w-2xl flex-col border-l border-border"
       >
-        <div className="flex items-start justify-between gap-3 border-b border-border bg-card px-5 py-3.5">
+        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-3.5">
           <div className="min-w-0 space-y-1.5">
             <div className="flex items-center gap-2">
               <Sparkles className="size-4 text-primary" />
@@ -333,6 +336,16 @@ export function TutorDrawer() {
             )}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="tutor-memory-trigger-btn"
+              onClick={() => setMemoryModalOpen(true)}
+            >
+              <Brain className="size-3.5 text-primary" />
+              {t("agentMemory.triggerBtn")}
+            </Button>
             <Button
               type="button"
               variant="outline"
@@ -479,6 +492,18 @@ export function TutorDrawer() {
               deleteMutation.mutate(confirmDeleteSession.id);
             }
           }}
+        />
+
+        <AgentMemoryModal
+          isOpen={memoryModalOpen}
+          onClose={() => setMemoryModalOpen(false)}
+          defaultScopeKind={
+            (context.scopeType === "course" || context.scopeType === "research_project"
+              ? context.scopeType
+              : "global") as AgentMemoryScope
+          }
+          defaultScopeId={context.scopeId ?? null}
+          scopeTitle={context.label ?? null}
         />
       </aside>
     </div>

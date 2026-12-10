@@ -363,7 +363,7 @@ function ExportDialogInner({
   return (
     <div
       data-testid={ids.backdrop}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !exportMutation.isPending) {
           onClose();
@@ -375,7 +375,7 @@ function ExportDialogInner({
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid={ids.modal}
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
           <div className="min-w-0">
@@ -416,8 +416,8 @@ function ExportDialogInner({
                     className={cn(
                       "flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors",
                       selected
-                        ? "border-primary bg-primary/10"
-                        : "border-border bg-background hover:bg-muted/50",
+                        ? "ks-glass-pill border-primary bg-primary/10"
+                        : "ks-glass-surface hover:bg-accent/45",
                     )}
                   >
                     <div className="flex w-full items-center justify-between gap-2">
@@ -465,7 +465,7 @@ function ExportDialogInner({
                         "rounded-md border px-3 py-1.5 text-xs font-medium transition-colors",
                         active
                           ? "border-primary bg-primary text-primary-foreground"
-                          : "border-border bg-background text-foreground hover:bg-muted/60",
+                          : "ks-glass-surface text-foreground hover:bg-accent/55",
                       )}
                     >
                       {t(`export.venues.${v}`)}
@@ -664,7 +664,7 @@ function ExportDialogInner({
                   ({formatBytes(exportResult.bytesWritten)})
                 </span>
               </div>
-              <code className="block break-all rounded bg-background/70 px-2 py-1 text-[11px] text-foreground">
+              <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
                 {exportResult.outputPath}
               </code>
             </div>

@@ -31,6 +31,8 @@ import {
   type ClaimAudit,
   type ClaimAuditStatus,
   type ClaimAuditorRunResult,
+  type EpistemicMode,
+  type EpistemicValidationReport,
   type LintSeverity,
   type ManuscriptDrafterRunResult,
   type ManuscriptLintReport,
@@ -142,11 +144,17 @@ function buildOrderedSectionTree(sections: ManuscriptSection[]): OrderedSectionI
 export interface WorkbenchManuscriptPanelProps {
   projectId: string;
   onExportCompiledArtifact: (artifact: ArtifactSummary, venue: AcademicVenue) => void;
+  epistemicMode?: EpistemicMode;
+  onEpistemicReport?: (report: EpistemicValidationReport) => void;
+  autoRunAuditorToken?: number;
 }
 
 export function WorkbenchManuscriptPanel({
   projectId,
   onExportCompiledArtifact,
+  epistemicMode,
+  onEpistemicReport,
+  autoRunAuditorToken = 0,
 }: WorkbenchManuscriptPanelProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
@@ -330,6 +338,7 @@ export function WorkbenchManuscriptPanel({
         {
           projectId,
           forceRecheck,
+          ...(epistemicMode ? { epistemicMode } : {}),
           outLang: i18n.language,
         },
         (ev) => applyTaskEventToCache(qc, ev),
@@ -341,6 +350,9 @@ export function WorkbenchManuscriptPanel({
     onSuccess: async (res) => {
       setLastAuditRun(res);
       setLintReport(res.lintReport);
+      if (res.outcome?.epistemicReport) {
+        onEpistemicReport?.(res.outcome.epistemicReport);
+      }
       setNotice(
         res.llmCalled
           ? t("researchWorkbench.manuscript.auditorCompleteNotice", {
@@ -355,6 +367,18 @@ export function WorkbenchManuscriptPanel({
     },
     onError: (err) => setActionError(errorText(err)),
   });
+
+  const lastAuditorTokenRef = useRef(0);
+  useEffect(() => {
+    if (
+      autoRunAuditorToken > 0 &&
+      autoRunAuditorToken !== lastAuditorTokenRef.current &&
+      !runAuditorMutation.isPending
+    ) {
+      lastAuditorTokenRef.current = autoRunAuditorToken;
+      runAuditorMutation.mutate();
+    }
+  }, [autoRunAuditorToken, runAuditorMutation]);
 
   const compileExportMutation = useMutation({
     mutationFn: () =>
@@ -412,6 +436,7 @@ export function WorkbenchManuscriptPanel({
           projectId,
           sectionId: current.id,
           userFocus: drafterFocus.trim() || null,
+          ...(epistemicMode ? { epistemicMode } : {}),
           outLang: i18n.language,
         },
         (ev) => applyTaskEventToCache(qc, ev),
@@ -424,6 +449,9 @@ export function WorkbenchManuscriptPanel({
     },
     onSuccess: async (res) => {
       setLastDrafterRun(res);
+      if (res.outcome?.epistemicReport) {
+        onEpistemicReport?.(res.outcome.epistemicReport);
+      }
       if (selectedSectionIdRef.current === res.section.id) {
         setDraftMd(res.section.draftMd);
         setStatus(res.section.status);
@@ -848,7 +876,7 @@ export function WorkbenchManuscriptPanel({
                         value={drafterFocus}
                         onChange={(e) => setDrafterFocus(e.target.value)}
                         placeholder={t("p2Research.drafter.focusPlaceholder")}
-                        className="h-8 min-w-[220px] flex-1 bg-background text-xs"
+                        className="ks-glass-field h-8 min-w-[220px] flex-1 text-xs"
                       />
                       <Button
                         type="button"
@@ -912,7 +940,7 @@ export function WorkbenchManuscriptPanel({
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2 font-medium">
                           <span>{t("p2Research.drafter.summaryTitle")}</span>
-                          <Badge className="bg-background/80 text-[10px]">
+                          <Badge className="ks-glass-surface text-[10px]">
                             v{lastDrafterRun.section.version} · {lastDrafterRun.section.status}
                           </Badge>
                         </div>
@@ -949,7 +977,7 @@ export function WorkbenchManuscriptPanel({
                           </span>
                         </div>
                         {lastPolishResult.retriesUsed > 0 && (
-                          <Badge className="bg-background/80 text-[10px]">
+                          <Badge className="ks-glass-surface text-[10px]">
                             {t("p2Research.polish.retriesLabel", {
                               count: lastPolishResult.retriesUsed,
                             })}
@@ -1006,7 +1034,7 @@ export function WorkbenchManuscriptPanel({
                             {showRejectedCandidate && (
                               <pre
                                 data-testid="polish-rejected-candidate"
-                                className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded border border-rose-500/30 bg-background/80 p-2 font-mono text-[10px] text-foreground"
+                                className="ks-glass-field mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-rose-500/30 p-2 font-mono text-[10px] text-foreground"
                               >
                                 {lastPolishResult.candidateText}
                               </pre>
@@ -1104,7 +1132,7 @@ export function WorkbenchManuscriptPanel({
                     </div>
                     <p className="mt-1 text-xs">{issue.message}</p>
                     {issue.snippet && (
-                      <pre className="mt-1 overflow-x-auto rounded bg-background/70 px-2 py-1 font-mono text-[11px] text-foreground">
+                      <pre className="ks-glass-field mt-1 overflow-x-auto rounded-lg px-2 py-1 font-mono text-[11px] text-foreground">
                         {issue.snippet}
                       </pre>
                     )}

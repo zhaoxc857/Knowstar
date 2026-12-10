@@ -1,14 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
-import { router } from "@/app/router";
+import { preloadRouteForPathname, router } from "@/app/router";
 import { useErrorText } from "@/lib/errors";
 import { initI18n } from "@/i18n";
 import { mockDialogOpen, mockDialogSave, mockInvoke, mockState, resetMockState } from "./setup";
 
 function renderApp(initialRoute = "/") {
+  cleanup();
   window.location.hash = `#${initialRoute}`;
+  void preloadRouteForPathname(initialRoute);
   void router.navigate(initialRoute);
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -25,7 +27,7 @@ describe("M0 Baseline Frontend E2E", () => {
     resetMockState();
     renderApp("/");
 
-    expect(await screen.findByText("欢迎使用 KnowStar")).toBeInTheDocument();
+    expect(await screen.findByText("今日任务")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
@@ -44,13 +46,13 @@ describe("M0 Baseline Frontend E2E", () => {
     await initI18n("zh-CN");
     renderApp("/");
 
-    expect(await screen.findByText("欢迎使用 KnowStar")).toBeInTheDocument();
+    expect(await screen.findByText("今日任务")).toBeInTheDocument();
 
     const langBtn = screen.getByTitle("切换语言");
     await waitFor(() => expect(langBtn).not.toBeDisabled());
     fireEvent.click(langBtn);
 
-    expect(await screen.findByText("Welcome to KnowStar")).toBeInTheDocument();
+    expect(await screen.findByText("Today's Tasks")).toBeInTheDocument();
     expect(document.documentElement.lang).toBe("en-US");
     expect(mockState.settings.uiLang).toBe("en-US");
 

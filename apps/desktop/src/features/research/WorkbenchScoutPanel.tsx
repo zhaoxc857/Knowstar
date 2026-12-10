@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -26,6 +26,8 @@ import {
   type CharterStatus,
   type DesignAdvisorMode,
   type DesignAdvisorRunResult,
+  type EpistemicMode,
+  type EpistemicValidationReport,
   type PaperEvidence,
   type ResearchScreening,
   type ScreeningDecisionItem,
@@ -144,9 +146,20 @@ function parseProtocolFromInput(
 export interface WorkbenchScoutPanelProps {
   projectId: string;
   projectPapers: PaperView[];
+  epistemicMode?: EpistemicMode;
+  onEpistemicReport?: (report: EpistemicValidationReport) => void;
+  autoRunScoutToken?: number;
+  autoRunAdvisorToken?: number;
 }
 
-export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScoutPanelProps) {
+export function WorkbenchScoutPanel({
+  projectId,
+  projectPapers,
+  epistemicMode,
+  onEpistemicReport,
+  autoRunScoutToken = 0,
+  autoRunAdvisorToken = 0,
+}: WorkbenchScoutPanelProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
@@ -308,6 +321,7 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
         protocol,
         targetVenue,
         status: charterStatus,
+        ...(epistemicMode ? { epistemicMode } : {}),
       });
     },
     onMutate: () => {
@@ -327,6 +341,7 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
         {
           projectId,
           customPrompt: scoutPrompt.trim() || null,
+          ...(epistemicMode ? { epistemicMode } : {}),
           outLang: i18n.language,
         },
         (ev) => applyTaskEventToCache(qc, ev),
@@ -338,6 +353,9 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
     onSuccess: async (res) => {
       setActiveScoutTask(res.task);
       setScoutSummary(res.outcome.finalText || null);
+      if (res.outcome.epistemicReport) {
+        onEpistemicReport?.(res.outcome.epistemicReport);
+      }
       setPendingDecisions({});
       setNotice(
         t("researchWorkbench.scout.scoutPausedNotice", { count: res.candidates.length }),
@@ -357,6 +375,7 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
           projectId,
           mode: advisorMode,
           question: advisorQuestion.trim() || null,
+          ...(epistemicMode ? { epistemicMode } : {}),
           outLang: i18n.language,
         },
         (ev) => applyTaskEventToCache(qc, ev),
@@ -367,6 +386,9 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
     },
     onSuccess: async (res) => {
       setLastAdvisorRun(res);
+      if (res.outcome.epistemicReport) {
+        onEpistemicReport?.(res.outcome.epistemicReport);
+      }
       if (res.patchApplied && res.charter) {
         const c = res.charter;
         setRq(c.rq ?? "");
@@ -390,6 +412,30 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
     },
     onError: (err) => setActionError(errorText(err)),
   });
+
+  const lastScoutTokenRef = useRef(0);
+  useEffect(() => {
+    if (
+      autoRunScoutToken > 0 &&
+      autoRunScoutToken !== lastScoutTokenRef.current &&
+      !runScoutMutation.isPending
+    ) {
+      lastScoutTokenRef.current = autoRunScoutToken;
+      runScoutMutation.mutate();
+    }
+  }, [autoRunScoutToken, runScoutMutation]);
+
+  const lastAdvisorTokenRef = useRef(0);
+  useEffect(() => {
+    if (
+      autoRunAdvisorToken > 0 &&
+      autoRunAdvisorToken !== lastAdvisorTokenRef.current &&
+      !runDesignAdvisorMutation.isPending
+    ) {
+      lastAdvisorTokenRef.current = autoRunAdvisorToken;
+      runDesignAdvisorMutation.mutate();
+    }
+  }, [autoRunAdvisorToken, runDesignAdvisorMutation]);
 
   const decideSingleMutation = useMutation({
     mutationFn: (decisions: ScreeningDecisionItem[]) =>
@@ -830,7 +876,7 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
                   </div>
                   <pre
                     data-testid="advisor-proposed-patch"
-                    className="max-h-48 overflow-auto rounded border border-border bg-background/80 p-2 font-mono text-[11px] text-foreground"
+                    className="ks-glass-field max-h-48 overflow-auto rounded-lg border border-border/60 p-2 font-mono text-[11px] text-foreground"
                   >
                     {JSON.stringify(lastAdvisorRun.proposedPatch, null, 2)}
                   </pre>
@@ -899,7 +945,7 @@ export function WorkbenchScoutPanel({ projectId, projectPapers }: WorkbenchScout
                     value={approvalNote}
                     onChange={(e) => setApprovalNote(e.target.value)}
                     placeholder={t("researchWorkbench.scout.approvalNotePlaceholder")}
-                    className="h-8 w-52 bg-background text-xs"
+                    className="ks-glass-field h-8 w-52 text-xs"
                   />
                   <Button
                     type="button"

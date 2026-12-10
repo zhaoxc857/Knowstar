@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { router } from "@/app/router";
+import { preloadRouteForPathname, router } from "@/app/router";
 import { initI18n } from "@/i18n";
 import {
   mockCreateObjectURL,
@@ -18,8 +18,10 @@ import {
 } from "./setup";
 
 async function renderApp(initialRoute = "/") {
+  cleanup();
   window.location.hash = `#${initialRoute}`;
   await act(async () => {
+    await preloadRouteForPathname(initialRoute);
     await router.navigate(initialRoute);
   });
   const qc = new QueryClient({
@@ -733,7 +735,7 @@ describe("M5 Skills Manager & SKILL.md Frontend E2E (M5-01, M5-02, M5-03)", () =
     await renderApp("/");
 
     expect(
-      await screen.findByText("三档详细度讲义、知识点提取与上下文 AI 助教"),
+      await screen.findByText("今日任务"),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "Skills" }));
@@ -766,10 +768,10 @@ describe("M5 Skills Manager & SKILL.md Frontend E2E (M5-01, M5-02, M5-03)", () =
     expect(await screen.findByText("Import Skill")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // Verify HomePage reflects updated en-US home.stages.learn.desc and dark theme persists
+    // Verify HomePage reflects updated en-US Today's Tasks and dark theme persists
     fireEvent.click(screen.getByRole("link", { name: "Home" }));
     expect(
-      await screen.findByText("Three-level lecture notes, knowledge points, and a contextual AI tutor"),
+      await screen.findByText("Today's Tasks"),
     ).toBeInTheDocument();
     expect(document.documentElement.classList.contains("dark")).toBe(true);
   });

@@ -357,7 +357,7 @@ export function QuestionGeneratorCard({
                     "rounded-md border px-3 py-1.5 text-xs font-medium transition-colors",
                     difficulty === tier
                       ? "border-primary bg-primary text-primary-foreground"
-                      : "border-border bg-background hover:bg-muted",
+                      : "ks-glass-surface hover:bg-accent/55",
                   )}
                 >
                   {t(`practice.generate.difficulties.${tier}`)}

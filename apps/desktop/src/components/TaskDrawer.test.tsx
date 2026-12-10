@@ -244,6 +244,64 @@ describe("TaskDrawer", () => {
     expect(invalidatedKeys).toContainEqual(["researchPapers"]);
     expect(invalidatedKeys).toContainEqual(["researchPaper"]);
     expect(invalidatedKeys).toContainEqual(["researchPaperByMaterial"]);
+    expect(invalidatedKeys).toContainEqual(["usageSummary"]);
+    expect(invalidatedKeys).toContainEqual(["providerBalance"]);
+    expect(invalidatedKeys).not.toContainEqual(["knowledgePoints"]);
+    expect(invalidatedKeys).not.toContainEqual(["flashcards"]);
+  });
+
+  it("scopes invalidation by skillId, kind, and scopeKind while preserving usage/balance and agent charter", () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
+
+    // 1. Learning lecture-notes skill should NOT invalidate research or practice/flashcards
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[3],
+        id: "t_notes",
+        kind: "skill",
+        skillId: "ks.learn.lecture-notes",
+        scopeKind: "material",
+        scopeId: "mat_1",
+        status: "completed",
+      },
+      artifactId: "art_99",
+    });
+
+    const notesKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(notesKeys).toContainEqual(["artifacts"]);
+    expect(notesKeys).toContainEqual(["usageSummary"]);
+    expect(notesKeys).toContainEqual(["providerBalance"]);
+    expect(notesKeys).not.toContainEqual(["researchPapers"]);
+    expect(notesKeys).not.toContainEqual(["questions"]);
+    expect(notesKeys).not.toContainEqual(["flashcards"]);
+    expect(notesKeys).not.toContainEqual(["knowledgePoints"]);
+
+    spy.mockClear();
+
+    // 2. Research-project agent task maps to researchArtifacts + researchCharter + usageSummary + providerBalance
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[3],
+        id: "t_agent_proj",
+        kind: "agent",
+        skillId: "topic-explorer",
+        scopeKind: "research_project",
+        scopeId: "proj_1",
+        status: "completed",
+      },
+      artifactId: "art_topic",
+    });
+
+    const agentKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(agentKeys).toContainEqual(["researchArtifacts"]);
+    expect(agentKeys).toContainEqual(["researchCharter"]);
+    expect(agentKeys).toContainEqual(["usageSummary"]);
+    expect(agentKeys).toContainEqual(["providerBalance"]);
+    expect(agentKeys).not.toContainEqual(["knowledgePoints"]);
+    expect(agentKeys).not.toContainEqual(["flashcards"]);
   });
 
   it("renders awaiting_approval badge cleanly and enables Cancel without interrupted notice or Resume", async () => {

@@ -85,7 +85,7 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
 
   return (
     <div className="space-y-4" data-testid="plan-schedule-panel">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4">
+      <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4">
         <div className="space-y-1">
           <h2 className="text-base font-semibold">{t("plans.schedule.title")}</h2>
           <p className="text-xs text-muted-foreground">{t("plans.schedule.desc")}</p>

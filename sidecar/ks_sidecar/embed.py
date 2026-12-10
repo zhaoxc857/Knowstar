@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import os
 import threading
 from pathlib import Path
@@ -12,6 +14,7 @@ from ks_sidecar.rpc import ProgressFn, RpcException
 
 EMBEDDING_DIM = 1024
 MAX_TOKEN_LENGTH = 1024
+EMBED_CACHE_MAX_ENTRIES = 2048
 
 _model_lock = threading.Lock()
 _cached_session: Any = None
@@ -19,6 +22,14 @@ _cached_tokenizer: Any = None
 _cached_input_names: list[str] = []
 _cached_output_names: list[str] = []
 _cached_key: tuple[Path, Path] | None = None
+
+_embed_cache_lock = threading.Lock()
+_embed_cache: OrderedDict[tuple[int, str], list[float]] = OrderedDict()
+
+
+def clear_embed_cache() -> None:
+    with _embed_cache_lock:
+        _embed_cache.clear()
 
 
 def _get_model() -> tuple[Any, Any, list[str], list[str]]:
@@ -49,6 +60,7 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
             tokenizer.enable_padding(
                 pad_id=1 if pad_id is None else int(pad_id),
                 pad_token="<pad>",
+                length=None,
             )
 
             sess_opts = ort.SessionOptions()
@@ -96,15 +108,54 @@ def embed_texts(
         emit_progress("embed", 0, total)
 
     session, tokenizer, input_names, output_names = _get_model()
+    session_key = id(session)
 
-    # Sort by text length to minimize transformer padding waste, then restore original order.
-    order = sorted(range(total), key=lambda idx: len(texts[idx]))
+    text_hashes = [
+        hashlib.sha256(t.encode("utf-8", errors="surrogatepass")).hexdigest()
+        for t in texts
+    ]
     ordered_results: list[list[float] | None] = [None] * total
-    bs = max(1, batch_size)
+    missing_by_hash: dict[str, tuple[str, list[int]]] = {}
+    cache_hits = 0
 
-    for start in range(0, total, bs):
-        batch_indices = order[start : start + bs]
-        batch = [texts[idx] for idx in batch_indices]
+    with _embed_cache_lock:
+        for idx, (text, text_hash) in enumerate(zip(texts, text_hashes, strict=True)):
+            cache_key = (session_key, text_hash)
+            cached = _embed_cache.get(cache_key)
+            if cached is not None:
+                _embed_cache.move_to_end(cache_key)
+                ordered_results[idx] = list(cached)
+                cache_hits += 1
+            else:
+                entry = missing_by_hash.get(text_hash)
+                if entry is None:
+                    missing_by_hash[text_hash] = (text, [idx])
+                else:
+                    entry[1].append(idx)
+
+    if not missing_by_hash:
+        if emit_progress is not None:
+            emit_progress("embed", total, total)
+        all_embeddings = [vec for vec in ordered_results if vec is not None]
+        return {
+            "embeddings": all_embeddings,
+            "dim": EMBEDDING_DIM,
+        }
+
+    # Sort unique cache-missed texts by character length (with first-seen index tie-breaker)
+    # before slicing ONNX mini-batches to minimize transformer padding waste, then restore
+    # original text indices deterministically.
+    missing_items = sorted(
+        missing_by_hash.items(),
+        key=lambda kv: (len(kv[1][0]), kv[1][1][0]),
+    )
+    unique_total = len(missing_items)
+    bs = max(1, batch_size)
+    completed_count = cache_hits
+
+    for start in range(0, unique_total, bs):
+        chunk = missing_items[start : start + bs]
+        batch = [item[1][0] for item in chunk]
         encodings = tokenizer.encode_batch(batch)
         input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
         attention_mask = np.asarray([enc.attention_mask for enc in encodings], dtype=np.int64)
@@ -154,16 +205,31 @@ def embed_texts(
             )
 
         norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
-        norms = np.maximum(norms, 1e-12)
+        norms = np.maximum(norms, np.float32(1e-12))
         normalized = vecs / norms
-        batch_vecs = normalized.astype(float).tolist()
-        for orig_idx, vec in zip(batch_indices, batch_vecs):
-            ordered_results[orig_idx] = vec
+        batch_vecs = normalized.tolist()
+
+        with _embed_cache_lock:
+            for (text_hash, (_text, orig_indices)), vec in zip(chunk, batch_vecs, strict=True):
+                cache_key = (session_key, text_hash)
+                _embed_cache[cache_key] = list(vec)
+                _embed_cache.move_to_end(cache_key)
+                while len(_embed_cache) > EMBED_CACHE_MAX_ENTRIES:
+                    _embed_cache.popitem(last=False)
+                for orig_idx in orig_indices:
+                    ordered_results[orig_idx] = list(vec)
+                    completed_count += 1
 
         if emit_progress is not None:
-            emit_progress("embed", min(start + len(batch), total), total)
+            emit_progress("embed", min(completed_count, total), total)
 
     all_embeddings = [vec for vec in ordered_results if vec is not None]
+    if len(all_embeddings) != total:
+        raise RpcException(
+            -32013,
+            f"Internal embedding index restoration mismatch: expected {total}, got {len(all_embeddings)}",
+            {"error_code": "embed_failed"},
+        )
 
     return {
         "embeddings": all_embeddings,

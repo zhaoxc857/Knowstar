@@ -1,51 +1,32 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  BookOpenCheck,
-  Brain,
-  CalendarCheck,
-  CheckCircle2,
-  ClipboardList,
-  ExternalLink,
-  FileUp,
-  GraduationCap,
-  Repeat,
-  Sparkles,
-  XCircle,
-} from "lucide-react";
+import { CalendarCheck, CalendarClock, ExternalLink, ListTodo, Plus } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { useSettings } from "@/app/useSettings";
-import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
 import { api, type LearningStage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
-const STAGES = [
-  { key: "preview", icon: BookOpenCheck, color: "text-sky-500" },
-  { key: "learn", icon: GraduationCap, color: "text-indigo-500" },
-  { key: "practice", icon: ClipboardList, color: "text-emerald-500" },
-  { key: "mistakes", icon: XCircle, color: "text-rose-500" },
-  { key: "review", icon: Repeat, color: "text-amber-500" },
-] as const;
-
 function stageToTab(stage: LearningStage): string {
   return stage === "learn" ? "generate" : stage;
 }
 
 export function HomePage() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
-  const { settings } = useSettings();
-  const main = settings?.roles.main;
   const [taskError, setTaskError] = useState<string | null>(null);
 
-  const standaloneQuery = useQuery({
-    queryKey: ["materials", { onlyImplicit: true }],
-    queryFn: () => api.materialList({ onlyImplicit: true }),
+  const plansQuery = useQuery({
+    queryKey: ["plans"],
+    queryFn: async () => (await api.planList()) ?? [],
+  });
+
+  const coursesQuery = useQuery({
+    queryKey: ["courses", { includeImplicit: false }],
+    queryFn: async () => (await api.courseList(false)) ?? [],
   });
 
   const todayTasksQuery = useQuery({
@@ -67,117 +48,21 @@ export function HomePage() {
     onError: (err) => setTaskError(errorText(err)),
   });
 
-  const recentFiles = (standaloneQuery.data ?? []).slice(0, 4);
+  const plans = plansQuery.data ?? [];
+  const courses = useMemo(() => coursesQuery.data ?? [], [coursesQuery.data]);
+  const courseMap = useMemo(() => new Map(courses.map((c) => [c.id, c])), [courses]);
   const todayTasks = todayTasksQuery.data ?? [];
   const completedCount = todayTasks.filter((item) => item.completed).length;
+  const progressPct =
+    todayTasks.length > 0 ? Math.round((completedCount / todayTasks.length) * 100) : 0;
+  const dateFmt = useMemo(
+    () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeZone: "UTC" }),
+    [i18n.language],
+  );
 
   return (
-    <div className="flex flex-col gap-8">
-      <section className="rounded-2xl bg-gradient-to-br from-indigo-500 to-violet-500 p-6 text-white sm:p-8">
-        <div className="flex items-center gap-2 text-sm opacity-90">
-          <Sparkles className="size-4" /> KnowStar
-        </div>
-        <h1 className="mt-2 text-2xl font-semibold sm:text-3xl">{t("home.welcome")}</h1>
-        <p className="mt-2 max-w-2xl opacity-90">{t("home.subtitle")}</p>
-      </section>
-
-      <div className="grid gap-4 md:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Brain className="size-5 text-primary" /> {t("home.setupTitle")}
-            </CardTitle>
-            <CardDescription>{t("home.setupDesc")}</CardDescription>
-          </CardHeader>
-          <CardContent className="flex flex-wrap items-center justify-between gap-3">
-            {main ? (
-              <>
-                <span className="flex min-w-0 items-center gap-2 text-sm text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="size-4 shrink-0" />
-                  <span className="truncate">{t("home.setupDone", { model: main.model })}</span>
-                </span>
-                <Link to="/playground" className={buttonVariants({ variant: "outline", size: "sm" })}>
-                  {t("home.tryPlayground")}
-                </Link>
-              </>
-            ) : (
-              <Link to="/settings?tab=models" className={buttonVariants({ size: "sm" })}>
-                {t("home.setupAction")}
-              </Link>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card data-testid="home-quick-import-card">
-          <CardHeader>
-            <div className="flex items-center justify-between gap-2">
-              <CardTitle className="flex items-center gap-2">
-                <FileUp className="size-5 text-primary" /> {t("home.importTitle")}
-              </CardTitle>
-              <Link to="/files" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-                {t("home.viewAllFiles")}
-              </Link>
-            </div>
-            <CardDescription>{t("home.importDesc")}</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <MaterialImportPanel courseId={null} compact />
-
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium text-muted-foreground">{t("home.recentFiles")}</div>
-              {standaloneQuery.error ? (
-                <div
-                  role="alert"
-                  className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
-                >
-                  {errorText(standaloneQuery.error)}
-                </div>
-              ) : recentFiles.length === 0 ? (
-                <p className="text-xs text-muted-foreground">{t("home.noRecentFiles")}</p>
-              ) : (
-                <div className="space-y-1">
-                  {recentFiles.map((file) => (
-                    <Link
-                      key={file.id}
-                      to={`/reader/${file.id}`}
-                      className="flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-xs transition-colors hover:bg-accent/50"
-                    >
-                      <span className="truncate font-medium">{file.title}</span>
-                      <span className="flex shrink-0 items-center gap-1.5">
-                        <Badge className="uppercase text-[10px]">{file.kind}</Badge>
-                        <ExternalLink className="size-3 text-muted-foreground" />
-                      </span>
-                    </Link>
-                  ))}
-                </div>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Research Hub Quick Entry */}
-      <Card data-testid="home-research-hub-card">
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 py-4">
-          <div className="min-w-0 space-y-1">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <GraduationCap className="size-5 text-primary" />
-              {t("home.research.title")}
-            </CardTitle>
-            <CardDescription>{t("home.research.desc")}</CardDescription>
-          </div>
-          <Link
-            to="/research"
-            data-testid="home-research-hub-link"
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            <ExternalLink className="size-3.5" />
-            {t("home.research.action")}
-          </Link>
-        </CardHeader>
-      </Card>
-
-      {/* Today's Tasks Checklist Widget */}
+    <div className="flex flex-col gap-5">
+      {/* Today's Study Plan Schedule Checklist */}
       <Card data-testid="home-today-tasks-card">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -185,7 +70,7 @@ export function HomePage() {
               <CalendarCheck className="size-5 text-primary" />
               <CardTitle>{t("home.todayTasks.title")}</CardTitle>
               {todayTasks.length > 0 && (
-                <Badge className="bg-primary/10 text-primary">
+                <Badge className="bg-primary/15 text-primary">
                   {t("home.todayTasks.progress", {
                     done: completedCount,
                     total: todayTasks.length,
@@ -198,6 +83,16 @@ export function HomePage() {
             </Link>
           </div>
           <CardDescription>{t("home.todayTasks.desc")}</CardDescription>
+          {todayTasks.length > 0 && (
+            <div className="pt-1">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted/60">
+                <div
+                  className="h-full rounded-full bg-primary transition-all duration-300"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+          )}
         </CardHeader>
         <CardContent className="space-y-3">
           {taskError && (
@@ -219,7 +114,7 @@ export function HomePage() {
               {errorText(todayTasksQuery.error)}
             </div>
           ) : todayTasks.length === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground">
+            <div className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border p-4 text-xs text-muted-foreground">
               <span>{t("home.todayTasks.empty")}</span>
               <Link to="/plans" className={buttonVariants({ variant: "outline", size: "sm" })}>
                 {t("home.todayTasks.emptyAction")}
@@ -231,7 +126,7 @@ export function HomePage() {
                 <div
                   key={task.id}
                   data-testid={`today-task-${task.id}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs"
+                  className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
                 >
                   <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
                     <input
@@ -278,21 +173,107 @@ export function HomePage() {
         </CardContent>
       </Card>
 
-      <section>
-        <h2 className="mb-3 text-lg font-semibold">{t("home.flowTitle")}</h2>
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          {STAGES.map(({ key, icon: Icon, color }, i) => (
-            <Card key={key} className="p-4">
-              <div className="flex items-center justify-between">
-                <Icon className={`size-5 ${color}`} />
-                <span className="text-xs text-muted-foreground">0{i + 1}</span>
-              </div>
-              <div className="mt-3 font-medium">{t(`home.stages.${key}.title`)}</div>
-              <p className="mt-1 text-xs leading-5 text-muted-foreground">{t(`home.stages.${key}.desc`)}</p>
-            </Card>
-          ))}
-        </div>
-      </section>
+      {/* Study Plans List */}
+      <Card data-testid="home-study-plans-card">
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ListTodo className="size-5 text-primary" />
+              <CardTitle>{t("plans.title")}</CardTitle>
+              {plans.length > 0 && (
+                <Badge className="bg-muted">{plans.length}</Badge>
+              )}
+            </div>
+            <Link to="/plans" className={buttonVariants({ size: "sm" })}>
+              <Plus className="size-4" />
+              {t("plans.createTitle")}
+            </Link>
+          </div>
+          <CardDescription>{t("plans.emptyDesc")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {plansQuery.isLoading ? (
+            <div className="py-4 text-xs text-muted-foreground">{t("common.loading")}</div>
+          ) : plansQuery.error ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {errorText(plansQuery.error)}
+            </div>
+          ) : plans.length === 0 ? (
+            <div className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border p-4 text-xs text-muted-foreground">
+              <span>{t("plans.empty")}</span>
+              <Link to="/plans" className={buttonVariants({ variant: "outline", size: "sm" })}>
+                {t("plans.createTitle")}
+              </Link>
+            </div>
+          ) : (
+            <div className="grid gap-3 md:grid-cols-2">
+              {plans.map((plan) => {
+                const linkedCourse = plan.courseId ? courseMap.get(plan.courseId) : undefined;
+                return (
+                  <div
+                    key={plan.id}
+                    data-testid={`home-plan-card-${plan.id}`}
+                    className="ks-glass-surface flex flex-col justify-between gap-3 rounded-xl border p-4 transition-colors hover:border-primary/40"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <Link
+                          to={`/plans/${plan.id}`}
+                          className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground hover:text-primary"
+                        >
+                          {plan.title}
+                        </Link>
+                        <Badge className="shrink-0 bg-muted text-[11px]">
+                          {t("plans.materialCount", { count: plan.materialIds.length })}
+                        </Badge>
+                      </div>
+                      {plan.goal && (
+                        <p className="line-clamp-2 text-xs text-muted-foreground">{plan.goal}</p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs text-muted-foreground">
+                        {plan.deadline ? (
+                          <Badge className="gap-1">
+                            <CalendarClock className="size-3" />
+                            {t("plans.deadlineLabel", {
+                              date: dateFmt.format(new Date(plan.deadline)),
+                            })}
+                          </Badge>
+                        ) : (
+                          <Badge className="bg-muted/70 text-muted-foreground">
+                            {t("plans.noDeadline")}
+                          </Badge>
+                        )}
+                        {linkedCourse && (
+                          <Badge>{t("plans.courseLabel", { title: linkedCourse.title })}</Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <Link
+                        to={`/plans/${plan.id}`}
+                        className={buttonVariants({ variant: "outline", size: "sm" })}
+                      >
+                        {t("common.open")}
+                      </Link>
+                      <Link
+                        to={`/plans/${plan.id}?tab=schedule`}
+                        className={buttonVariants({ variant: "ghost", size: "sm" })}
+                      >
+                        <CalendarClock className="size-3.5" />
+                        {t("plans.schedule.title")}
+                      </Link>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

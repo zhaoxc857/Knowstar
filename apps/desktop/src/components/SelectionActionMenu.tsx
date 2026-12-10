@@ -185,7 +185,7 @@ export function SelectionActionMenu({
             transform: "translateX(-50%)",
           }}
           className={cn(
-            "fixed z-50 flex flex-wrap items-center gap-1 rounded-lg border border-border bg-card/95 p-1 shadow-lg backdrop-blur-sm",
+            "ks-glass-dense fixed z-50 flex flex-wrap items-center gap-1 rounded-xl border p-1",
             className,
           )}
           onMouseDown={(e) => e.preventDefault()}

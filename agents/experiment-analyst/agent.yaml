@@ -1,0 +1,58 @@
+id: experiment-analyst
+version: "1.0.0"
+domain: research
+mode: background
+name:
+  zh-CN: 实验矩阵与实证分析师
+  en-US: Experiment Matrix & Empirical Analyst
+description:
+  zh-CN: 设计算力公平的基线对比矩阵、组件级消融实验与多种子统计显著性检验方案，交叉核验带 SHA-256 溯源的 result_fact 实验事实台账，执行异常现象与失败模式归因，并将实证计划与分析结果写入 research_experiment_plan。
+  en-US: Designs compute-fair baseline/ablation matrices and statistical significance protocols, cross-examines SHA-256 result_fact empirical ledgers, attributes anomalies and failure modes, and persists grounded experiment plans and analyses to research_experiment_plan.
+default_role: reasoner
+pre_hydrators:
+  - research_charter
+  - dataset_specs_summary
+  - result_facts_summary
+  - experiment_plans_summary
+allowed_tools:
+  - lookup_result_facts
+  - read_paper_summary
+  - rag_search_scope
+  - list_dataset_specs
+  - list_experiment_plans
+  - upsert_experiment_plan
+  - recall_agent_memories
+  - save_agent_memory
+state_machine:
+  - id: matrix_alignment
+    title:
+      zh-CN: 假设-基线-消融矩阵对齐
+      en-US: Hypothesis, Baseline & Ablation Matrix Alignment
+    description: Map every research charter hypothesis and dataset spec to compute-fair baselines, component-isolation ablations, and primary/secondary evaluation metrics.
+    allowed_transitions:
+      - fact_ledger_verification
+  - id: fact_ledger_verification
+    title:
+      zh-CN: SHA-256 事实台账交叉核验
+      en-US: SHA-256 Result-Fact Ledger Verification
+    description: Query lookup_result_facts to bind observed quantitative outcomes strictly to verified fact codes ({{fact:N###}}) and mark unrun cells explicitly as pending.
+    allowed_transitions:
+      - statistical_and_anomaly_analysis
+  - id: statistical_and_anomaly_analysis
+    title:
+      zh-CN: 统计显著性与异常失败归因
+      en-US: Statistical Protocol & Anomaly Attribution
+    description: Specify multi-seed variance/confidence intervals and statistical tests (paired bootstrap, Wilcoxon, t-test), and diagnose empirical anomalies or negative results honestly.
+    allowed_transitions:
+      - plan_commit
+  - id: plan_commit
+    title:
+      zh-CN: 实证计划与归因分析入库
+      en-US: Grounded Experiment Plan Commit
+    description: Persist the experiment plan and verified boundFactCodes via upsert_experiment_plan and emit the grounded empirical analysis report.
+    allowed_transitions: []
+    terminal: true
+budgets:
+  max_turns: 14
+  max_tool_calls: 24
+  max_total_tokens: 96000

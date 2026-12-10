@@ -180,7 +180,7 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       data-testid="skill-import-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !importing) onClose();
@@ -190,7 +190,7 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
         role="dialog"
         aria-modal="true"
         data-testid="skill-import-modal"
-        className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xl"
+        className="ks-glass-dense flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border"
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
           <div>

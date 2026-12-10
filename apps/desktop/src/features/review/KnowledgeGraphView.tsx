@@ -300,7 +300,7 @@ export function KnowledgeGraphView({
             <CheckCircle2 className="size-4 shrink-0" />
             <span>{t("review.graph.mindmapSuccess", { count: exportResult.nodeCount })}</span>
           </div>
-          <code className="block break-all rounded bg-background/70 px-2 py-1 text-[11px] text-foreground">
+          <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
             {exportResult.outputPath}
           </code>
         </div>
@@ -369,7 +369,7 @@ export function KnowledgeGraphView({
         />
       ) : (
         <div className="grid gap-4 lg:grid-cols-3">
-          <div className="overflow-auto rounded-xl border border-border bg-card p-3 lg:col-span-2">
+          <div className="ks-glass-chrome overflow-auto rounded-2xl border p-3 lg:col-span-2">
             <svg
               width={Math.round(layout.width * zoom)}
               height={Math.round(layout.height * zoom)}

@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::llm::{ToolCall, ToolDef, ToolResult};
 use crate::state::AppState;
-use crate::tools::core::{FetchChunksByIdTool, RagSearchScopeTool, ReadArtifactTool};
+use crate::tools::core::{
+    FetchChunksByIdTool, RagSearchScopeTool, ReadArtifactTool, RecallAgentMemoriesTool,
+    SaveAgentMemoryTool,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,10 +93,15 @@ pub trait AgentTool: Send + Sync {
     async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput>;
 }
 
-#[derive(Default)]
-pub struct ToolRegistry {
+#[derive(Default, Clone)]
+struct ToolRegistryInner {
     order: Vec<String>,
     tools: HashMap<String, Arc<dyn AgentTool>>,
+}
+
+#[derive(Default, Clone)]
+pub struct ToolRegistry {
+    inner: Arc<ToolRegistryInner>,
 }
 
 impl ToolRegistry {
@@ -106,32 +114,35 @@ impl ToolRegistry {
         reg.register(Arc::new(RagSearchScopeTool));
         reg.register(Arc::new(FetchChunksByIdTool));
         reg.register(Arc::new(ReadArtifactTool));
+        reg.register(Arc::new(RecallAgentMemoriesTool));
+        reg.register(Arc::new(SaveAgentMemoryTool));
         reg
     }
 
     pub fn register(&mut self, tool: Arc<dyn AgentTool>) -> &mut Self {
+        let inner = Arc::make_mut(&mut self.inner);
         let name = tool.name().to_string();
-        if !self.tools.contains_key(&name) {
-            self.order.push(name.clone());
+        if !inner.tools.contains_key(&name) {
+            inner.order.push(name.clone());
         }
-        self.tools.insert(name, tool);
+        inner.tools.insert(name, tool);
         self
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn AgentTool>> {
-        self.tools.get(name).cloned()
+        self.inner.tools.get(name).cloned()
     }
 
     pub fn registered_names(&self) -> Vec<String> {
-        self.order.clone()
+        self.inner.order.clone()
     }
 
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.inner.tools.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.inner.tools.is_empty()
     }
 
     /// Returns LLM-facing `ToolDef` declarations strictly filtered to registered tools in `allowed`.
@@ -143,7 +154,7 @@ impl ToolRegistry {
             if name.is_empty() || !seen.insert(name.to_string()) {
                 continue;
             }
-            if let Some(tool) = self.tools.get(name) {
+            if let Some(tool) = self.inner.tools.get(name) {
                 defs.push(ToolDef {
                     name: tool.name().to_string(),
                     description: tool.description().to_string(),
@@ -176,7 +187,7 @@ impl ToolRegistry {
             ));
         }
 
-        let tool = self.tools.get(requested_name).ok_or_else(|| {
+        let tool = self.inner.tools.get(requested_name).ok_or_else(|| {
             AppError::new(
                 "tool_not_found",
                 format!("Allowed tool '{}' is not registered in ToolRegistry", requested_name),

@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" width="1200" height="600" role="img" aria-labelledby="t d">
+<title id="t">智星九曜专职智能体星图</title>
+<desc id="d">以中央北极智星（本地 SQLite 8 表科研黑板与认知掌握度引擎）为轴心，左翼排布三垣求知星（启明 socratic-coach、问津 feynman-examiner、析微 misconception-diagnostician），右翼排布六曜实证科研星（巡天 literature-scout、定盘 research-design-advisor、筑基 dataset-architect、格物 experiment-analyst、执笔 manuscript-drafter、司宪 claim-citation-auditor）。</desc>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#0b1020"/>
+    <stop offset="1" stop-color="#141a33"/>
+  </linearGradient>
+  <linearGradient id="hz" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#312e81" stop-opacity="0"/>
+    <stop offset="1" stop-color="#312e81" stop-opacity=".52"/>
+  </linearGradient>
+  <radialGradient id="glowCore">
+    <stop offset="0" stop-color="#ffffff" stop-opacity=".85"/>
+    <stop offset="0.35" stop-color="#38bdf8" stop-opacity=".35"/>
+    <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="glowGold">
+    <stop offset="0" stop-color="#f59e0b" stop-opacity=".55"/>
+    <stop offset="1" stop-color="#f59e0b" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="glowCyan">
+    <stop offset="0" stop-color="#38bdf8" stop-opacity=".52"/>
+    <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+  </radialGradient>
+  <style>
+    text { font-family: -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif; fill: #e8ebf7; }
+    .m { font-family: ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, monospace; }
+    .sub { fill: #a3abc7; font-size: 13px; }
+    .id { fill: #7c88b8; font-size: 12px; }
+    .dim { fill: #6b7499; }
+  </style>
+</defs>
+
+<rect width="1200" height="600" rx="18" fill="url(#bg)"/>
+<rect y="440" width="1200" height="160" rx="18" fill="url(#hz)"/>
+
+<!-- Background Star Dust -->
+<g fill="#ffffff">
+  <circle cx="72" cy="64" r="1.1" fill-opacity="0.32"/><circle cx="148" cy="112" r="0.8" fill-opacity="0.24"/>
+  <circle cx="236" cy="52" r="1.4" fill-opacity="0.38"/><circle cx="384" cy="78" r="0.9" fill-opacity="0.28"/>
+  <circle cx="492" cy="46" r="1.2" fill-opacity="0.35"/><circle cx="628" cy="66" r="0.8" fill-opacity="0.22"/>
+  <circle cx="764" cy="44" r="1.5" fill-opacity="0.36"/><circle cx="912" cy="68" r="1.0" fill-opacity="0.30"/>
+  <circle cx="1064" cy="56" r="1.3" fill-opacity="0.34"/><circle cx="1138" cy="128" r="0.9" fill-opacity="0.25"/>
+  <circle cx="1122" cy="284" r="1.2" fill-opacity="0.29"/><circle cx="1146" cy="422" r="1.4" fill-opacity="0.33"/>
+  <circle cx="1018" cy="512" r="0.9" fill-opacity="0.26"/><circle cx="826" cy="524" r="1.1" fill-opacity="0.28"/>
+  <circle cx="612" cy="496" r="1.3" fill-opacity="0.24"/><circle cx="416" cy="518" r="0.8" fill-opacity="0.27"/>
+  <circle cx="218" cy="506" r="1.2" fill-opacity="0.31"/><circle cx="84" cy="428" r="1.0" fill-opacity="0.25"/>
+  <circle cx="64" cy="248" r="1.3" fill-opacity="0.29"/><circle cx="446" cy="212" r="0.9" fill-opacity="0.22"/>
+  <circle cx="536" cy="392" r="1.1" fill-opacity="0.24"/><circle cx="696" cy="196" r="0.8" fill-opacity="0.22"/>
+</g>
+
+<!-- subtle orbital rings around Polaris Core (cx=465, cy=300) -->
+<circle cx="465" cy="300" r="158" fill="none" stroke="#38bdf8" stroke-opacity="0.12" stroke-width="1.2" stroke-dasharray="4 8"/>
+<circle cx="465" cy="300" r="245" fill="none" stroke="#e3c06f" stroke-opacity="0.11" stroke-width="1.2"/>
+
+<!-- Domain Headers -->
+<text x="64" y="48" style="font-size:13px;letter-spacing:0.12em;fill:#7dd3fc;font-weight:600">左翼 · 三垣求知星 (LEARNING TRIAD)</text>
+<text x="1136" y="48" text-anchor="end" style="font-size:13px;letter-spacing:0.12em;fill:#fcd34d;font-weight:600">右翼 · 六曜实证科研星 (RESEARCH HEXAD · STAGES ①–⑤)</text>
+
+<!-- Constellation Lines: Learning Triad (Cyan) -->
+<line x1="215" y1="148" x2="170" y2="300" stroke="#38bdf8" stroke-opacity=".46" stroke-width="1.7"/>
+<line x1="170" y1="300" x2="225" y2="452" stroke="#38bdf8" stroke-opacity=".46" stroke-width="1.7"/>
+<line x1="215" y1="148" x2="465" y2="300" stroke="#38bdf8" stroke-opacity=".28" stroke-width="1.4" stroke-dasharray="4 6"/>
+<line x1="170" y1="300" x2="465" y2="300" stroke="#38bdf8" stroke-opacity=".28" stroke-width="1.4" stroke-dasharray="4 6"/>
+<line x1="225" y1="452" x2="465" y2="300" stroke="#38bdf8" stroke-opacity=".28" stroke-width="1.4" stroke-dasharray="4 6"/>
+
+<!-- Constellation Lines: Research Hexad (Gold) -->
+<line x1="650" y1="108" x2="860" y2="128" stroke="#e3c06f" stroke-opacity=".50" stroke-width="1.8"/>
+<line x1="860" y1="128" x2="985" y2="236" stroke="#e3c06f" stroke-opacity=".50" stroke-width="1.8"/>
+<line x1="985" y1="236" x2="975" y2="368" stroke="#e3c06f" stroke-opacity=".50" stroke-width="1.8"/>
+<line x1="975" y1="368" x2="845" y2="472" stroke="#e3c06f" stroke-opacity=".50" stroke-width="1.8"/>
+<line x1="845" y1="472" x2="645" y2="488" stroke="#e3c06f" stroke-opacity=".50" stroke-width="1.8"/>
+<!-- Spokes to Blackboard Core -->
+<line x1="650" y1="108" x2="465" y2="300" stroke="#e3c06f" stroke-opacity=".24" stroke-width="1.3" stroke-dasharray="4 6"/>
+<line x1="860" y1="128" x2="465" y2="300" stroke="#e3c06f" stroke-opacity=".20" stroke-width="1.3" stroke-dasharray="4 6"/>
+<line x1="985" y1="236" x2="465" y2="300" stroke="#e3c06f" stroke-opacity=".20" stroke-width="1.3" stroke-dasharray="4 6"/>
+<line x1="975" y1="368" x2="465" y2="300" stroke="#e3c06f" stroke-opacity=".20" stroke-width="1.3" stroke-dasharray="4 6"/>
+<line x1="845" y1="472" x2="465" y2="300" stroke="#e3c06f" stroke-opacity=".20" stroke-width="1.3" stroke-dasharray="4 6"/>
+<line x1="645" y1="488" x2="465" y2="300" stroke="#e3c06f" stroke-opacity=".28" stroke-width="1.3" stroke-dasharray="4 6"/>
+
+<!-- Central Core: 北极智星 (SQLite Blackboard & Mastery Core) -->
+<g transform="translate(465, 300)">
+  <circle r="48" fill="url(#glowCore)"/>
+  <circle r="22" fill="#172042" stroke="#7dd3fc" stroke-opacity="0.65" stroke-width="1.6"/>
+  <path d="M0,-32 C3,-10 10,-3 32,0 C10,3 3,10 0,32 C-3,10 -10,3 -32,0 C-10,-3 -3,-10 0,-32 Z" fill="#ffffff"/>
+  <circle r="6" fill="#fbbf24"/>
+  <text x="0" y="54" text-anchor="middle" style="font-size:18px;font-weight:700;fill:#ffffff">太一星核 · 智星账本</text>
+  <text x="0" y="74" text-anchor="middle" class="sub">8 表科研黑板 · 掌握度证据 · 三级记忆</text>
+</g>
+
+<!-- Star 1: socratic-coach -->
+<circle cx="215" cy="148" r="21" fill="url(#glowCyan)"/><circle cx="215" cy="148" r="6.5" fill="#7dd3fc"/>
+<text x="193" y="140" text-anchor="end" style="font-size:18px;font-weight:700;fill:#e0f2fe">启明</text>
+<text x="193" y="160" text-anchor="end" class="sub">先照路，不替人走（四阶防剧透）</text>
+<text x="193" y="178" text-anchor="end" class="m id">socratic-coach</text>
+
+<!-- Star 2: feynman-examiner -->
+<circle cx="170" cy="300" r="21" fill="url(#glowCyan)"/><circle cx="170" cy="300" r="6.5" fill="#7dd3fc"/>
+<text x="148" y="292" text-anchor="end" style="font-size:18px;font-weight:700;fill:#e0f2fe">问津</text>
+<text x="148" y="312" text-anchor="end" class="sub">讲得透，才算真懂（反向迁移质询）</text>
+<text x="148" y="330" text-anchor="end" class="m id">feynman-examiner</text>
+
+<!-- Star 3: misconception-diagnostician -->
+<circle cx="225" cy="452" r="21" fill="url(#glowCyan)"/><circle cx="225" cy="452" r="6.5" fill="#7dd3fc"/>
+<text x="203" y="446" text-anchor="end" style="font-size:18px;font-weight:700;fill:#e0f2fe">析微</text>
+<text x="203" y="466" text-anchor="end" class="sub">拔除病根，变式实测通过才销账</text>
+<text x="203" y="484" text-anchor="end" class="m id">misconception-diagnostician</text>
+
+<!-- Star 4: literature-scout -->
+<circle cx="650" cy="108" r="21" fill="url(#glowGold)"/><circle cx="650" cy="108" r="6.5" fill="#fbbf24"/>
+<text x="650" y="70" text-anchor="middle"><tspan style="font-size:18px;font-weight:700;fill:#fef3c7">① 巡天</tspan><tspan dx="8" class="m id">literature-scout</tspan></text>
+<text x="650" y="88" text-anchor="middle" class="sub">穷尽七源与引文滚雪球，PRISMA 严筛</text>
+
+<!-- Star 5: research-design-advisor -->
+<circle cx="860" cy="128" r="21" fill="url(#glowGold)"/><circle cx="860" cy="128" r="6.5" fill="#fbbf24"/>
+<text x="882" y="120" text-anchor="start"><tspan style="font-size:18px;font-weight:700;fill:#fef3c7">② 定盘</tspan><tspan dx="8" class="m id">research-design-advisor</tspan></text>
+<text x="882" y="140" text-anchor="start" class="sub">收敛研究宪章，先受红队一击</text>
+
+<!-- Star 6: dataset-architect -->
+<circle cx="985" cy="236" r="21" fill="url(#glowGold)"/><circle cx="985" cy="236" r="6.5" fill="#fbbf24"/>
+<text x="1007" y="228" text-anchor="start"><tspan style="font-size:18px;font-weight:700;fill:#fef3c7">③ 筑基</tspan><tspan dx="8" class="m id">dataset-architect</tspan></text>
+<text x="1007" y="248" text-anchor="start" class="sub">源清界明审泄漏，frozen 锁死基线</text>
+
+<!-- Star 7: experiment-analyst -->
+<circle cx="975" cy="368" r="21" fill="url(#glowGold)"/><circle cx="975" cy="368" r="6.5" fill="#fbbf24"/>
+<text x="997" y="360" text-anchor="start"><tspan style="font-size:18px;font-weight:700;fill:#fef3c7">④ 格物</tspan><tspan dx="8" class="m id">experiment-analyst</tspan></text>
+<text x="997" y="380" text-anchor="start" class="sub">先问真实的数（绑定 SHA-256 事实库）</text>
+
+<!-- Star 8: manuscript-drafter -->
+<circle cx="845" cy="472" r="21" fill="url(#glowGold)"/><circle cx="845" cy="472" r="6.5" fill="#fbbf24"/>
+<text x="867" y="468" text-anchor="start"><tspan style="font-size:18px;font-weight:700;fill:#fef3c7">⑤ 执笔</tspan><tspan dx="8" class="m id">manuscript-drafter</tspan></text>
+<text x="867" y="488" text-anchor="start" class="sub">黑板预灌注起草，不变量守恒润色</text>
+
+<!-- Star 9: claim-citation-auditor -->
+<circle cx="645" cy="488" r="21" fill="url(#glowGold)"/><circle cx="645" cy="488" r="6.5" fill="#fbbf24"/>
+<circle cx="645" cy="488" r="13" fill="none" stroke="#f87171" stroke-width="1.4"/>
+<text x="645" y="524" text-anchor="middle"><tspan style="font-size:18px;font-weight:700;fill:#fef3c7">⑤ 司宪</tspan><tspan dx="8" class="m id">claim-citation-auditor</tspan></text>
+<text x="645" y="544" text-anchor="middle" class="sub">只核查，绝不动笔（独立上下文 · 物理零写权限）</text>
+
+<text x="600" y="582" text-anchor="middle" class="dim" style="font-size:13px">九曜皆受硬隔离 RBAC 工具白名单约束：每一颗星只能读写属于其职责的黑板台账，任何智能体都无法越权包办</text>
+</svg>

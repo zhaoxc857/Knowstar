@@ -19,6 +19,8 @@ allowed_tools:
   - get_kp_mastery_and_prereqs
   - log_scaffolding_session
   - queue_variant_drill
+  - recall_agent_memories
+  - save_agent_memory
 state_machine:
   - id: diagnose
     title:
