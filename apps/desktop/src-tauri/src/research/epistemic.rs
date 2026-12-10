@@ -4,10 +4,11 @@ use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::research::bibtex::build_academic_bibliography;
-use crate::research::library::{normalize_doi, research_paper_list};
+use crate::research::bibtex::{build_academic_bibliography, extract_raw_bibtex_citekey};
+use crate::research::library::{
+    extract_arxiv_id_from_url, list_papers_unbounded, normalize_arxiv_id, normalize_doi,
+};
 use crate::research::linter::LintSeverity;
-use crate::research::types::PaperListFilter;
 use crate::research::workbench::{ResultFact, ResultFactStatus, list_result_facts, list_screening};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -181,6 +182,54 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
+fn replace_outside_inline_code(line: &str, target: &str, replacement: &str) -> String {
+    if target.is_empty() || !line.contains(target) {
+        return line.to_string();
+    }
+    if !line.contains('`') {
+        return line.replace(target, replacement);
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + replacement.len());
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let mut j = i + ticks;
+            let mut found_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let mut end_ticks = 0usize;
+                    while j + end_ticks < bytes.len() && bytes[j + end_ticks] == b'`' {
+                        end_ticks += 1;
+                    }
+                    if end_ticks == ticks {
+                        found_end = Some(j + end_ticks);
+                        break;
+                    }
+                    j += end_ticks;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(code_end) = found_end {
+                out.push_str(&line[seg_start..i].replace(target, replacement));
+                out.push_str(&line[i..code_end]);
+                seg_start = code_end;
+                i = code_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&line[seg_start..].replace(target, replacement));
+    out
+}
+
 fn truncate_snippet(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     let mut chars = trimmed.chars();
@@ -284,7 +333,21 @@ fn extract_latex_cite_tokens(line: &str) -> Vec<(String, Vec<String>)> {
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             let rest = &line[i + 1..];
-            for cmd in ["citep*", "citet*", "citep", "citet", "citeauthor", "cite"] {
+            for cmd in [
+                "citep*",
+                "citet*",
+                "citealt*",
+                "citealp*",
+                "citep",
+                "citet",
+                "citealt",
+                "citealp",
+                "citeauthor",
+                "citeyear",
+                "autocite",
+                "textcite",
+                "cite",
+            ] {
                 if let Some(after_cmd) = rest.strip_prefix(cmd) {
                     let mut trim_opt = after_cmd;
                     // Optional `[p. 4]` pre/post notes
@@ -323,6 +386,340 @@ fn extract_latex_cite_tokens(line: &str) -> Vec<(String, Vec<String>)> {
         i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
     out
+}
+
+fn parse_arxiv_id_body(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    // 1. New-style: YYMM.NNNN[N[N]][vD+]
+    if bytes.len() >= 9
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'.'
+    {
+        let mut j = 5usize;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        let num_digits = j - 5;
+        if (4..=6).contains(&num_digits) {
+            let mut end = j;
+            if end < bytes.len() && (bytes[end] == b'v' || bytes[end] == b'V') {
+                let mut v_end = end + 1;
+                while v_end < bytes.len() && bytes[v_end].is_ascii_digit() {
+                    v_end += 1;
+                }
+                let v_digits = v_end - (end + 1);
+                if (1..=3).contains(&v_digits) {
+                    end = v_end;
+                }
+            }
+            if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                return Some(end);
+            }
+        }
+    }
+
+    // 2. Old-style: <archive>[.<subject>]/YYMMNNN[vD+]
+    let mut arch_end = 0usize;
+    while arch_end < bytes.len()
+        && (bytes[arch_end].is_ascii_alphabetic() || bytes[arch_end] == b'-')
+    {
+        arch_end += 1;
+    }
+    if (2..=16).contains(&arch_end) {
+        let mut slash_pos = arch_end;
+        if slash_pos + 3 < bytes.len()
+            && bytes[slash_pos] == b'.'
+            && bytes[slash_pos + 1].is_ascii_alphabetic()
+            && bytes[slash_pos + 2].is_ascii_alphabetic()
+        {
+            slash_pos += 3;
+        }
+        if slash_pos + 8 <= bytes.len()
+            && bytes[slash_pos] == b'/'
+            && bytes[slash_pos + 1..slash_pos + 8]
+                .iter()
+                .all(u8::is_ascii_digit)
+        {
+            let mut end = slash_pos + 8;
+            if end < bytes.len() && (bytes[end] == b'v' || bytes[end] == b'V') {
+                let mut v_end = end + 1;
+                while v_end < bytes.len() && bytes[v_end].is_ascii_digit() {
+                    v_end += 1;
+                }
+                let v_digits = v_end - (end + 1);
+                if (1..=3).contains(&v_digits) {
+                    end = v_end;
+                }
+            }
+            if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts explicit `arXiv:...` tokens and `https?://arxiv.org/(abs|pdf)/...` URLs,
+/// returning `(raw_matched_token, normalized_arxiv_id)`.
+pub fn extract_explicit_arxiv_ids(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let left_url_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if left_url_ok {
+            let mut matched_url = None;
+            for prefix in [
+                "https://arxiv.org/abs/",
+                "http://arxiv.org/abs/",
+                "https://arxiv.org/pdf/",
+                "http://arxiv.org/pdf/",
+            ] {
+                if i + prefix.len() < len && text[i..i + prefix.len()].eq_ignore_ascii_case(prefix)
+                {
+                    let id_start = i + prefix.len();
+                    if let Some(body_len) = parse_arxiv_id_body(&text[id_start..]) {
+                        let mut raw_end = id_start + body_len;
+                        if raw_end + 4 <= len
+                            && text[raw_end..raw_end + 4].eq_ignore_ascii_case(".pdf")
+                            && (raw_end + 4 == len || !bytes[raw_end + 4].is_ascii_alphanumeric())
+                        {
+                            raw_end += 4;
+                        }
+                        if let Some(norm) =
+                            normalize_arxiv_id(Some(&text[id_start..id_start + body_len]))
+                        {
+                            matched_url = Some((text[i..raw_end].to_string(), norm, raw_end));
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some((raw, norm, next_i)) = matched_url {
+                out.push((raw, norm));
+                i = next_i;
+                continue;
+            }
+        }
+
+        if i + 6 < len && text[i..i + 6].eq_ignore_ascii_case("arxiv:") {
+            let left_ok = if i == 0 {
+                true
+            } else {
+                let prev = bytes[i - 1];
+                !prev.is_ascii_alphanumeric() && !matches!(prev, b'\\' | b'/')
+            };
+            if left_ok {
+                let mut id_start = i + 6;
+                if id_start < len && bytes[id_start] == b' ' {
+                    id_start += 1;
+                }
+                if id_start < len
+                    && let Some(body_len) = parse_arxiv_id_body(&text[id_start..])
+                    && let Some(norm) =
+                        normalize_arxiv_id(Some(&text[id_start..id_start + body_len]))
+                {
+                    let raw_end = id_start + body_len;
+                    out.push((text[i..raw_end].to_string(), norm));
+                    i = raw_end;
+                    continue;
+                }
+            }
+        }
+
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn scan_citekey_ident(rest: &str) -> Option<&str> {
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (idx, ch) in chars {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.') {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let token = rest[..end].trim_end_matches(['.', ':', '-']);
+    if token.len() < 2 { None } else { Some(token) }
+}
+
+fn is_pandoc_crossref_key(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    lower.starts_with("fig:")
+        || lower.starts_with("tbl:")
+        || lower.starts_with("sec:")
+        || lower.starts_with("eq:")
+        || lower.starts_with("lst:")
+        || lower.starts_with("alg:")
+        || lower.starts_with("thm:")
+        || lower.starts_with("app:")
+}
+
+fn looks_like_domain_handle(token: &str) -> bool {
+    if let Some((_, ext)) = token.rsplit_once('.') {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "com" | "org" | "edu" | "net" | "gov" | "io" | "ai" | "cn" | "uk" | "de" | "fr"
+                | "jp" | "ac"
+        )
+    } else {
+        false
+    }
+}
+
+fn looks_like_academic_citekey(token: &str) -> bool {
+    if is_pandoc_crossref_key(token) || looks_like_domain_handle(token) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "override"
+            | "param"
+            | "return"
+            | "returns"
+            | "author"
+            | "todo"
+            | "deprecated"
+            | "dataclass"
+            | "property"
+            | "staticmethod"
+            | "classmethod"
+            | "abstractmethod"
+            | "all"
+            | "here"
+            | "channel"
+            | "media"
+            | "import"
+            | "keyframes"
+    ) {
+        return false;
+    }
+    let bytes = token.as_bytes();
+    for w in bytes.windows(4) {
+        if w.iter().all(u8::is_ascii_digit)
+            && ((w[0] == b'1' && w[1] == b'9') || (w[0] == b'2' && w[1] == b'0'))
+        {
+            return true;
+        }
+    }
+    let has_alpha = token.chars().any(|c| c.is_ascii_alphabetic());
+    let digit_count = token.chars().filter(|c| c.is_ascii_digit()).count();
+    has_alpha && digit_count >= 2 && !token.contains('.')
+}
+
+fn mask_math_and_latex_cites(line: &str) -> String {
+    let mut buf = line.as_bytes().to_vec();
+    let len = buf.len();
+    let mut i = 0usize;
+    while i < len {
+        if buf[i] == b'\\' && i + 1 < len && buf[i + 1] == b'$' {
+            i += 2;
+            continue;
+        }
+        if buf[i] == b'$' {
+            let delim = if i + 1 < len && buf[i + 1] == b'$' {
+                2
+            } else {
+                1
+            };
+            let mut j = i + delim;
+            let mut closed = None;
+            while j < len {
+                if buf[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if delim == 2 && j + 1 < len && buf[j] == b'$' && buf[j + 1] == b'$' {
+                    closed = Some(j + 2);
+                    break;
+                } else if delim == 1 && buf[j] == b'$' {
+                    closed = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_pos) = closed {
+                buf[i..end_pos].fill(b' ');
+                i = end_pos;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut masked = String::from_utf8(buf).unwrap_or_else(|_| line.to_string());
+    for (full, _) in extract_latex_cite_tokens(line) {
+        let blank = " ".repeat(full.len());
+        masked = masked.replace(&full, &blank);
+    }
+    masked
+}
+
+fn extract_at_cite_tokens(line: &str) -> Vec<(String, String)> {
+    // Returns (`@citekey`, `citekey`) while skipping emails, code, math, and LaTeX commands
+    let masked = mask_math_and_latex_cites(line);
+    let mut out = Vec::new();
+    let bytes = masked.as_bytes();
+    let mut bracket_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'@' => {
+                let prev_char = if i > 0 {
+                    masked[..i].chars().next_back()
+                } else {
+                    None
+                };
+                let boundary_ok = match prev_char {
+                    None => true,
+                    Some(c) => {
+                        !c.is_ascii_alphanumeric()
+                            && !matches!(c, '.' | '_' | '%' | '+' | '-' | '\\' | '/' | ':')
+                    }
+                };
+                if boundary_ok && let Some(ident) = scan_citekey_ident(&masked[i + 1..]) {
+                    let after_ident = &masked[i + 1 + ident.len()..];
+                    let in_pandoc_bracket = bracket_depth > 0
+                        && matches!(prev_char, Some('[' | ';' | ' ' | '\t' | ','));
+                    let is_valid = !after_ident.starts_with('@')
+                        && !is_pandoc_crossref_key(ident)
+                        && !looks_like_domain_handle(ident)
+                        && (in_pandoc_bracket || looks_like_academic_citekey(ident));
+                    if is_valid {
+                        out.push((format!("@{ident}"), ident.to_string()));
+                        i += 1 + ident.len();
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += masked[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+fn extract_bibtex_entry_keys_from_text(text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('@')
+            && let Some(k) = extract_raw_bibtex_citekey(trimmed)
+        {
+            keys.push(k);
+        }
+    }
+    keys
 }
 
 fn extract_fact_tokens(line: &str) -> Vec<(String, String)> {
@@ -410,7 +807,7 @@ fn line_has_empirical_result_cue(line: &str) -> bool {
 }
 
 fn extract_empirical_numbers_from_prose(line: &str) -> Vec<(String, f64)> {
-    // Mask out `{{fact:...}}`, `[[cite:...]]`, `\cite{...}`, and `$...$` first
+    // Mask out `{{fact:...}}`, `[[cite:...]]`, `\cite{...}`, `@citekey`, `arXiv:...`, DOIs, and `$...$` first
     let mut masked = line.to_string();
     for (full, _) in extract_fact_tokens(line) {
         masked = masked.replace(&full, " ");
@@ -420,6 +817,15 @@ fn extract_empirical_numbers_from_prose(line: &str) -> Vec<(String, f64)> {
     }
     for (full, _) in extract_latex_cite_tokens(line) {
         masked = masked.replace(&full, " ");
+    }
+    for (full, _) in extract_at_cite_tokens(line) {
+        masked = masked.replace(&full, " ");
+    }
+    for (full, _) in extract_explicit_arxiv_ids(line) {
+        masked = masked.replace(&full, " ");
+    }
+    for doi in extract_explicit_dois(line) {
+        masked = masked.replace(&doi, " ");
     }
 
     let mut out = Vec::new();
@@ -570,6 +976,197 @@ fn line_has_hypothesis_badge(line: &str) -> bool {
         || lower.contains("[unverified hypothesis]")
 }
 
+fn collect_protected_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+
+    // Protect `$...$` / `$$...$$`, `[[...]]`, `{{...}}`, and `[...]`
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            let delim = if i + 1 < len && bytes[i + 1] == b'$' {
+                2
+            } else {
+                1
+            };
+            let mut j = i + delim;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
+                    continue;
+                }
+                if delim == 2 && j + 1 < len && bytes[j] == b'$' && bytes[j + 1] == b'$' {
+                    spans.push((i, j + 2));
+                    i = j + 2;
+                    break;
+                } else if delim == 1 && bytes[j] == b'$' {
+                    spans.push((i, j + 1));
+                    i = j + 1;
+                    break;
+                }
+                j += 1;
+            }
+            if i <= j && j >= len {
+                break;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            if let Some(rel) = line[i + 2..].find("]]") {
+                spans.push((i, i + 2 + rel + 2));
+                i = i + 2 + rel + 2;
+                continue;
+            }
+        }
+        if i + 1 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            if let Some(rel) = line[i + 2..].find("}}") {
+                spans.push((i, i + 2 + rel + 2));
+                i = i + 2 + rel + 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'['
+            && let Some(rel) = line[i + 1..].find(']')
+        {
+            spans.push((i, i + 1 + rel + 1));
+            i = i + 1 + rel + 1;
+            continue;
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    // Protect explicit DOIs, arXiv IDs, LaTeX cite macros, and `@citekey` tokens
+    let mut protect_substr = |tok: &str| {
+        if tok.is_empty() {
+            return;
+        }
+        let mut off = 0usize;
+        while let Some(pos) = line[off..].find(tok) {
+            let s = off + pos;
+            let e = s + tok.len();
+            spans.push((s, e));
+            off = e;
+        }
+    };
+    for doi in extract_explicit_dois(line) {
+        protect_substr(&doi);
+    }
+    for (raw_ax, _) in extract_explicit_arxiv_ids(line) {
+        protect_substr(&raw_ax);
+    }
+    for (macro_tok, _) in extract_latex_cite_tokens(line) {
+        protect_substr(&macro_tok);
+    }
+    for (at_tok, _) in extract_at_cite_tokens(line) {
+        protect_substr(&at_tok);
+    }
+
+    spans
+}
+
+fn ends_with_non_terminal_abbrev(prefix: &str) -> bool {
+    let last_word = prefix
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';' | ':' | '"'))
+        .rfind(|s| !s.is_empty())
+        .unwrap_or("");
+    let lower = last_word.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "al" | "e.g"
+            | "eg"
+            | "i.e"
+            | "ie"
+            | "cf"
+            | "vs"
+            | "fig"
+            | "figs"
+            | "tab"
+            | "tabs"
+            | "sec"
+            | "secs"
+            | "eq"
+            | "eqs"
+            | "no"
+            | "vol"
+            | "pp"
+            | "ch"
+            | "dr"
+            | "prof"
+            | "inc"
+            | "ltd"
+            | "approx"
+            | "ca"
+            | "resp"
+            | "wrt"
+            | "w.r.t"
+            | "st"
+    )
+}
+
+fn split_prose_into_clauses(line: &str) -> Vec<&str> {
+    let spans = collect_protected_spans(line);
+    let is_protected = |idx: usize| spans.iter().any(|&(s, e)| s <= idx && idx < e);
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut clauses = Vec::new();
+    let mut start = 0usize;
+
+    for (idx, ch) in line.char_indices() {
+        if is_protected(idx) {
+            continue;
+        }
+        let split_here = match ch {
+            '。' | '！' | '？' | '!' | '?' | ';' | '；' => true,
+            '.' => {
+                let prev_b = if idx > 0 { Some(bytes[idx - 1]) } else { None };
+                let next_b = if idx + 1 < len {
+                    Some(bytes[idx + 1])
+                } else {
+                    None
+                };
+                let is_ellipsis = prev_b == Some(b'.') || next_b == Some(b'.');
+                let is_decimal = prev_b.is_some_and(|b| b.is_ascii_digit())
+                    && next_b.is_some_and(|b| b.is_ascii_digit());
+                let is_inline_ident = prev_b.is_some_and(|b| b.is_ascii_lowercase())
+                    && next_b.is_some_and(|b| b.is_ascii_lowercase());
+                let is_page_abbrev = (prev_b == Some(b'p') || prev_b == Some(b'P'))
+                    && (idx == 1 || !bytes[idx - 2].is_ascii_alphabetic())
+                    && line[idx + 1..]
+                        .trim_start()
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_digit());
+                !is_ellipsis
+                    && !is_decimal
+                    && !is_inline_ident
+                    && !is_page_abbrev
+                    && !ends_with_non_terminal_abbrev(&line[start..idx])
+            }
+            _ => false,
+        };
+        if split_here {
+            let next_start = idx + ch.len_utf8();
+            let seg = &line[start..next_start];
+            if !seg.trim().is_empty() {
+                clauses.push(seg);
+            }
+            start = next_start;
+        }
+    }
+    if start < len && !line[start..].trim().is_empty() {
+        clauses.push(&line[start..]);
+    }
+    if clauses.is_empty() {
+        clauses.push(line);
+    }
+    clauses
+}
+
 pub fn validate_epistemic_output(
     conn: &Connection,
     project_id: Option<&str>,
@@ -581,18 +1178,46 @@ pub fn validate_epistemic_output(
     let is_zh = out_lang.to_ascii_lowercase().starts_with("zh");
     let pid_opt = project_id.map(str::trim).filter(|s| !s.is_empty());
 
-    // 1. Collect verified DB DOIs, bibliography keys, and result_facts
+    // 1. Collect verified DB DOIs, arXiv IDs, bibliography keys, and result_facts
     let mut db_dois: HashSet<String> = HashSet::new();
+    let mut db_arxiv_ids: HashSet<String> = HashSet::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT doi FROM paper WHERE deleted_at IS NULL AND doi IS NOT NULL")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT doi, arxiv_id, url, pdf_url FROM paper WHERE deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
         for r in rows {
-            let raw = r?;
-            if let Some(norm) = normalize_doi(Some(&raw)) {
-                db_dois.insert(norm);
+            let (doi_opt, arxiv_opt, url_opt, pdf_url_opt) = r?;
+            if let Some(raw_doi) = doi_opt {
+                if let Some(norm) = normalize_doi(Some(&raw_doi)) {
+                    if let Some(ax_tail) = norm.strip_prefix("10.48550/arxiv.")
+                        && let Some(norm_ax) = normalize_arxiv_id(Some(ax_tail))
+                    {
+                        db_arxiv_ids.insert(norm_ax);
+                    }
+                    db_dois.insert(norm);
+                }
+                db_dois.insert(raw_doi.trim().to_ascii_lowercase());
             }
-            db_dois.insert(raw.trim().to_ascii_lowercase());
+            if let Some(raw_ax) = arxiv_opt
+                && let Some(norm_ax) = normalize_arxiv_id(Some(&raw_ax))
+            {
+                db_dois.insert(format!("10.48550/arxiv.{norm_ax}"));
+                db_arxiv_ids.insert(norm_ax);
+            }
+            for u in [url_opt.as_deref(), pdf_url_opt.as_deref()] {
+                if let Some(norm_ax) = extract_arxiv_id_from_url(u) {
+                    db_dois.insert(format!("10.48550/arxiv.{norm_ax}"));
+                    db_arxiv_ids.insert(norm_ax);
+                }
+            }
         }
     }
 
@@ -602,33 +1227,33 @@ pub fn validate_epistemic_output(
                 if let Some(ext) = sc.external_id {
                     for doi in extract_explicit_dois(&ext) {
                         if let Some(norm) = normalize_doi(Some(&doi)) {
+                            if let Some(ax_tail) = norm.strip_prefix("10.48550/arxiv.")
+                                && let Some(norm_ax) = normalize_arxiv_id(Some(ax_tail))
+                            {
+                                db_arxiv_ids.insert(norm_ax);
+                            }
                             db_dois.insert(norm);
                         }
                         db_dois.insert(doi.to_ascii_lowercase());
                     }
+                    for (_, norm_ax) in extract_explicit_arxiv_ids(&ext) {
+                        db_dois.insert(format!("10.48550/arxiv.{norm_ax}"));
+                        db_arxiv_ids.insert(norm_ax);
+                    }
+                    let trimmed_ext = ext.trim();
+                    if let Some(body_len) = parse_arxiv_id_body(trimmed_ext)
+                        && body_len == trimmed_ext.len()
+                        && let Some(norm_ax) = normalize_arxiv_id(Some(trimmed_ext))
+                    {
+                        db_dois.insert(format!("10.48550/arxiv.{norm_ax}"));
+                        db_arxiv_ids.insert(norm_ax);
+                    }
                 }
             }
         }
-        research_paper_list(
-            conn,
-            Some(PaperListFilter {
-                project_id: Some(pid.to_string()),
-                limit: Some(1_000),
-                ..Default::default()
-            }),
-        )
-        .map(|r| r.items)
-        .unwrap_or_default()
+        list_papers_unbounded(conn, Some(pid)).unwrap_or_default()
     } else {
-        research_paper_list(
-            conn,
-            Some(PaperListFilter {
-                limit: Some(1_000),
-                ..Default::default()
-            }),
-        )
-        .map(|r| r.items)
-        .unwrap_or_default()
+        list_papers_unbounded(conn, None).unwrap_or_default()
     };
     let bib = build_academic_bibliography(&papers);
 
@@ -654,14 +1279,39 @@ pub fn validate_epistemic_output(
 
     // 2. Collect identifiers observed in tool outputs during the current agent loop run
     let mut tool_dois: HashSet<String> = HashSet::new();
+    let mut tool_arxiv_ids: HashSet<String> = HashSet::new();
+    let mut tool_citekeys: HashSet<String> = HashSet::new();
     let mut tool_fact_codes: HashSet<String> = HashSet::new();
     let mut tool_chunk_ids: HashSet<String> = HashSet::new();
     for &tool_txt in observed_tool_texts {
         for doi in extract_explicit_dois(tool_txt) {
             if let Some(norm) = normalize_doi(Some(&doi)) {
+                if let Some(ax_tail) = norm.strip_prefix("10.48550/arxiv.")
+                    && let Some(norm_ax) = normalize_arxiv_id(Some(ax_tail))
+                {
+                    tool_arxiv_ids.insert(norm_ax);
+                }
                 tool_dois.insert(norm);
             }
             tool_dois.insert(doi.to_ascii_lowercase());
+        }
+        for (_, norm_ax) in extract_explicit_arxiv_ids(tool_txt) {
+            tool_dois.insert(format!("10.48550/arxiv.{norm_ax}"));
+            tool_arxiv_ids.insert(norm_ax);
+        }
+        for (_, keys) in extract_latex_cite_tokens(tool_txt) {
+            for k in keys {
+                tool_citekeys.insert(k.to_ascii_lowercase());
+                tool_citekeys.insert(k);
+            }
+        }
+        for (_, key) in extract_at_cite_tokens(tool_txt) {
+            tool_citekeys.insert(key.to_ascii_lowercase());
+            tool_citekeys.insert(key);
+        }
+        for key in extract_bibtex_entry_keys_from_text(tool_txt) {
+            tool_citekeys.insert(key.to_ascii_lowercase());
+            tool_citekeys.insert(key);
         }
         for (_, code) in extract_fact_tokens(tool_txt) {
             tool_fact_codes.insert(code);
@@ -704,13 +1354,37 @@ pub fn validate_epistemic_output(
     if !referenced_chunk_ids.is_empty() {
         let unique: Vec<String> = referenced_chunk_ids.into_iter().collect();
         let placeholders = vec!["?"; unique.len()].join(", ");
-        let binds: Vec<SqlValue> = unique.into_iter().map(SqlValue::Text).collect();
-        let sql = format!(
-            "SELECT ch.id
-             FROM chunk ch
-             JOIN material m ON m.id = ch.material_id
-             WHERE ch.id IN ({placeholders}) AND m.deleted_at IS NULL"
-        );
+        let mut binds: Vec<SqlValue> = unique.into_iter().map(SqlValue::Text).collect();
+        let sql = if let Some(pid) = pid_opt {
+            binds.push(SqlValue::Text(pid.to_string()));
+            format!(
+                "SELECT ch.id
+                 FROM chunk ch
+                 JOIN material m ON m.id = ch.material_id
+                 WHERE ch.id IN ({placeholders})
+                   AND m.deleted_at IS NULL
+                   AND EXISTS (
+                       SELECT 1
+                       FROM paper p
+                       JOIN research_project_paper rpp ON rpp.paper_id = p.id
+                       JOIN research_project rp ON rp.id = rpp.project_id
+                       WHERE p.material_id = m.id
+                         AND p.deleted_at IS NULL
+                         AND rpp.project_id = ?
+                         AND rp.deleted_at IS NULL
+                   )"
+            )
+        } else {
+            format!(
+                "SELECT ch.id
+                 FROM chunk ch
+                 JOIN material m ON m.id = ch.material_id
+                 LEFT JOIN course c ON c.id = m.course_id
+                 WHERE ch.id IN ({placeholders})
+                   AND m.deleted_at IS NULL
+                   AND (c.id IS NULL OR c.deleted_at IS NULL)"
+            )
+        };
         let mut stmt = conn.prepare(&sql)?;
         db_valid_chunks = stmt
             .query_map(params_from_iter(binds), |r| r.get::<_, String>(0))?
@@ -777,7 +1451,34 @@ pub fn validate_epistemic_output(
                         } else {
                             format!("[Blocked Unverified ID: {doi}]")
                         };
-                        updated_line = updated_line.replace(&doi, &replacement);
+                        updated_line =
+                            replace_outside_inline_code(&updated_line, &doi, &replacement);
+                    }
+                }
+
+                // (a2) Fake arXiv identifier firewall
+                for (raw_arxiv, norm_arxiv) in extract_explicit_arxiv_ids(&clean) {
+                    let is_known = db_arxiv_ids.contains(&norm_arxiv)
+                        || tool_arxiv_ids.contains(&norm_arxiv);
+                    if !is_known {
+                        violations.push(EpistemicViolation {
+                            code: "fabricated_identifier_in_exploration".to_string(),
+                            severity: LintSeverity::Error,
+                            token: Some(raw_arxiv.clone()),
+                            raw: Some(raw_arxiv.clone()),
+                            line: Some(line_no),
+                            message: format!(
+                                "Unverified arXiv identifier '{raw_arxiv}' was not observed in project records or tool outputs"
+                            ),
+                            snippet: Some(truncate_snippet(raw_line, 120)),
+                        });
+                        let replacement = if is_zh {
+                            format!("[拦截未核实标识: {raw_arxiv}]")
+                        } else {
+                            format!("[Blocked Unverified ID: {raw_arxiv}]")
+                        };
+                        updated_line =
+                            replace_outside_inline_code(&updated_line, &raw_arxiv, &replacement);
                     }
                 }
 
@@ -800,7 +1501,8 @@ pub fn validate_epistemic_output(
                         } else {
                             format!("[Blocked Unverified ID: {cid}]")
                         };
-                        updated_line = updated_line.replace(&full_tok, &replacement);
+                        updated_line =
+                            replace_outside_inline_code(&updated_line, &full_tok, &replacement);
                     }
                 }
 
@@ -808,7 +1510,11 @@ pub fn validate_epistemic_output(
                 for (full_macro, keys) in extract_latex_cite_tokens(&clean) {
                     let bad_keys: Vec<String> = keys
                         .into_iter()
-                        .filter(|k| bib.resolve_key(k).is_none())
+                        .filter(|k| {
+                            bib.resolve_key(k).is_none()
+                                && !tool_citekeys.contains(k)
+                                && !tool_citekeys.contains(&k.to_ascii_lowercase())
+                        })
                         .collect();
                     if !bad_keys.is_empty() {
                         let joined = bad_keys.join(", ");
@@ -828,7 +1534,36 @@ pub fn validate_epistemic_output(
                         } else {
                             format!("[Blocked Unverified ID: {joined}]")
                         };
-                        updated_line = updated_line.replace(&full_macro, &replacement);
+                        updated_line =
+                            replace_outside_inline_code(&updated_line, &full_macro, &replacement);
+                    }
+                }
+
+                // (c2) Fake @citekey firewall
+                for (full_at, key) in extract_at_cite_tokens(&clean) {
+                    let key_lower = key.to_ascii_lowercase();
+                    let is_known = bib.resolve_key(&key).is_some()
+                        || tool_citekeys.contains(&key)
+                        || tool_citekeys.contains(&key_lower);
+                    if !is_known {
+                        violations.push(EpistemicViolation {
+                            code: "fabricated_identifier_in_exploration".to_string(),
+                            severity: LintSeverity::Error,
+                            token: Some(full_at.clone()),
+                            raw: Some(full_at.clone()),
+                            line: Some(line_no),
+                            message: format!(
+                                "Academic citation '{full_at}' references unknown key '{key}' not observed in project records or tool outputs"
+                            ),
+                            snippet: Some(truncate_snippet(raw_line, 120)),
+                        });
+                        let replacement = if is_zh {
+                            format!("[拦截未核实标识: {full_at}]")
+                        } else {
+                            format!("[Blocked Unverified ID: {full_at}]")
+                        };
+                        updated_line =
+                            replace_outside_inline_code(&updated_line, &full_at, &replacement);
                     }
                 }
 
@@ -854,11 +1589,12 @@ pub fn validate_epistemic_output(
                         } else {
                             format!("[Blocked Unverified ID: fact:{code}]")
                         };
-                        updated_line = updated_line.replace(&full_fact, &replacement);
+                        updated_line =
+                            replace_outside_inline_code(&updated_line, &full_fact, &replacement);
                     }
                 }
 
-                // (e) Auto-badge speculative conjecture lines without blocking output
+                // (e) Auto-badge speculative conjecture lines without rolling back sanitized tokens
                 let is_heading = trimmed.starts_with('#');
                 let is_table = trimmed.starts_with('|');
                 if !is_heading
@@ -881,27 +1617,27 @@ pub fn validate_epistemic_output(
                     } else {
                         "[Hypothesis] "
                     };
-                    if let Some(bullet_rest) = trimmed.strip_prefix("- ") {
-                        let indent_len = raw_line.len() - trimmed.len();
-                        updated_line =
-                            format!("{}- {}{}", &raw_line[..indent_len], badge, bullet_rest);
+                    let updated_trimmed = updated_line.trim_start();
+                    let indent_len = updated_line.len() - updated_trimmed.len();
+                    let indent = &updated_line[..indent_len];
+                    if let Some(bullet_rest) = updated_trimmed.strip_prefix("- ") {
+                        updated_line = format!("{indent}- {badge}{bullet_rest}");
+                    } else if let Some(bullet_rest) = updated_trimmed.strip_prefix("* ") {
+                        updated_line = format!("{indent}* {badge}{bullet_rest}");
+                    } else if let Some(bullet_rest) = updated_trimmed.strip_prefix("+ ") {
+                        updated_line = format!("{indent}+ {badge}{bullet_rest}");
                     } else {
                         updated_line = format!("{badge}{updated_line}");
                     }
                 }
             }
             EpistemicMode::Grounded => {
-                let mut line_has_valid_lit_citation = false;
-                let mut line_has_valid_observed_fact_marker = false;
-
                 // (a) Strict DB resolution on DOIs
                 for doi in extract_explicit_dois(&clean) {
                     let norm =
                         normalize_doi(Some(&doi)).unwrap_or_else(|| doi.to_ascii_lowercase());
                     let lower = doi.to_ascii_lowercase();
-                    if db_dois.contains(&norm) || db_dois.contains(&lower) {
-                        line_has_valid_lit_citation = true;
-                    } else {
+                    if !db_dois.contains(&norm) && !db_dois.contains(&lower) {
                         violations.push(EpistemicViolation {
                             code: "unresolved_grounded_citation".to_string(),
                             severity: LintSeverity::Error,
@@ -916,11 +1652,26 @@ pub fn validate_epistemic_output(
                     }
                 }
 
+                // (a2) Strict DB resolution on arXiv identifiers
+                for (raw_arxiv, norm_arxiv) in extract_explicit_arxiv_ids(&clean) {
+                    if !db_arxiv_ids.contains(&norm_arxiv) {
+                        violations.push(EpistemicViolation {
+                            code: "unresolved_grounded_citation".to_string(),
+                            severity: LintSeverity::Error,
+                            token: Some(raw_arxiv.clone()),
+                            raw: Some(raw_arxiv.clone()),
+                            line: Some(line_no),
+                            message: format!(
+                                "Grounded mode requires arXiv identifier '{raw_arxiv}' to exist in active database records"
+                            ),
+                            snippet: Some(truncate_snippet(raw_line, 120)),
+                        });
+                    }
+                }
+
                 // (b) Strict DB resolution on [[cite:chunkId]]
                 for (full_tok, cid) in extract_chunk_cite_tokens(&clean) {
-                    if db_valid_chunks.contains(&cid) {
-                        line_has_valid_lit_citation = true;
-                    } else {
+                    if !db_valid_chunks.contains(&cid) {
                         violations.push(EpistemicViolation {
                             code: "unresolved_grounded_citation".to_string(),
                             severity: LintSeverity::Error,
@@ -928,7 +1679,7 @@ pub fn validate_epistemic_output(
                             raw: Some(full_tok.clone()),
                             line: Some(line_no),
                             message: format!(
-                                "Grounded chunk citation '{full_tok}' does not resolve to an active chunk"
+                                "Grounded chunk citation '{full_tok}' does not resolve to an active project chunk"
                             ),
                             snippet: Some(truncate_snippet(raw_line, 120)),
                         });
@@ -937,10 +1688,8 @@ pub fn validate_epistemic_output(
 
                 // (c) Strict DB resolution on \cite{key}
                 for (full_macro, keys) in extract_latex_cite_tokens(&clean) {
-                    let mut all_ok = true;
                     for k in keys {
                         if bib.resolve_key(&k).is_none() {
-                            all_ok = false;
                             violations.push(EpistemicViolation {
                                 code: "unresolved_grounded_citation".to_string(),
                                 severity: LintSeverity::Error,
@@ -954,20 +1703,29 @@ pub fn validate_epistemic_output(
                             });
                         }
                     }
-                    if all_ok {
-                        line_has_valid_lit_citation = true;
+                }
+
+                // (c2) Strict DB resolution on @citekey
+                for (full_at, key) in extract_at_cite_tokens(&clean) {
+                    if bib.resolve_key(&key).is_none() {
+                        violations.push(EpistemicViolation {
+                            code: "unresolved_grounded_citation".to_string(),
+                            severity: LintSeverity::Error,
+                            token: Some(full_at.clone()),
+                            raw: Some(full_at.clone()),
+                            line: Some(line_no),
+                            message: format!(
+                                "Grounded citation '{full_at}' is not linked to project papers"
+                            ),
+                            snippet: Some(truncate_snippet(raw_line, 120)),
+                        });
                     }
                 }
 
-                // (d) Strict `{{fact:N###}}` verification
+                // (d) Strict `{{fact:N###}}` verification (`{{fact:PENDING...}}` is never silently passed as observed)
                 for (full_fact, code) in extract_fact_tokens(&clean) {
-                    if code.starts_with("PENDING") {
-                        continue;
-                    }
                     match facts_by_code.get(&code) {
-                        Some(fact) if fact.status == ResultFactStatus::Observed => {
-                            line_has_valid_observed_fact_marker = true;
-                        }
+                        Some(fact) if fact.status == ResultFactStatus::Observed => {}
                         Some(fact) if fact.status == ResultFactStatus::Pending => {
                             violations.push(EpistemicViolation {
                                 code: "unresolved_or_pending_fact".to_string(),
@@ -977,6 +1735,19 @@ pub fn validate_epistemic_output(
                                 line: Some(line_no),
                                 message: format!(
                                     "Fact '{code}' has status='pending'; mark metric as [TBD] until observed"
+                                ),
+                                snippet: Some(truncate_snippet(raw_line, 120)),
+                            });
+                        }
+                        _ if code.starts_with("PENDING") => {
+                            violations.push(EpistemicViolation {
+                                code: "unresolved_or_pending_fact".to_string(),
+                                severity: LintSeverity::Warning,
+                                token: Some(full_fact.clone()),
+                                raw: Some(full_fact),
+                                line: Some(line_no),
+                                message: format!(
+                                    "Placeholder '{{{{fact:{code}}}}}' is still pending observation and is not an observed result_fact"
                                 ),
                                 snippet: Some(truncate_snippet(raw_line, 120)),
                             });
@@ -997,31 +1768,56 @@ pub fn validate_epistemic_output(
                     }
                 }
 
-                // (e) Unbound empirical metric check on quantitative result lines
+                // (e) Clause/sentence-granularity unbound empirical metric check
                 let is_heading = trimmed.starts_with('#');
-                let has_pending_marker = clean.contains("[TBD]")
-                    || clean.contains("[待实测]")
-                    || clean.contains("[Pending Run]")
-                    || clean.contains("{{fact:PENDING");
-                if !is_heading
-                    && !line_has_valid_lit_citation
-                    && !line_has_valid_observed_fact_marker
-                    && !has_pending_marker
-                    && line_has_empirical_result_cue(&clean)
-                {
-                    for (raw_num, val) in extract_empirical_numbers_from_prose(&clean) {
-                        if !number_matches_observed_facts(val, &observed_fact_numbers) {
-                            violations.push(EpistemicViolation {
-                                code: "unbound_empirical_metric".to_string(),
-                                severity: LintSeverity::Error,
-                                token: Some(raw_num.clone()),
-                                raw: Some(raw_num.clone()),
-                                line: Some(line_no),
-                                message: format!(
-                                    "Empirical metric '{raw_num}' is not bound to any observed result_fact or verified literature citation"
-                                ),
-                                snippet: Some(truncate_snippet(raw_line, 120)),
+                if !is_heading && line_has_empirical_result_cue(&clean) {
+                    for clause in split_prose_into_clauses(&clean) {
+                        let clause_has_valid_lit_citation = extract_explicit_dois(clause)
+                            .iter()
+                            .any(|doi| {
+                                let norm = normalize_doi(Some(doi))
+                                    .unwrap_or_else(|| doi.to_ascii_lowercase());
+                                db_dois.contains(&norm)
+                                    || db_dois.contains(&doi.to_ascii_lowercase())
+                            })
+                            || extract_explicit_arxiv_ids(clause)
+                                .iter()
+                                .any(|(_, norm_ax)| db_arxiv_ids.contains(norm_ax))
+                            || extract_chunk_cite_tokens(clause)
+                                .iter()
+                                .any(|(_, cid)| db_valid_chunks.contains(cid))
+                            || extract_latex_cite_tokens(clause).iter().any(|(_, keys)| {
+                                !keys.is_empty()
+                                    && keys.iter().all(|k| bib.resolve_key(k).is_some())
+                            })
+                            || extract_at_cite_tokens(clause)
+                                .iter()
+                                .any(|(_, key)| bib.resolve_key(key).is_some());
+
+                        let clause_has_valid_observed_fact =
+                            extract_fact_tokens(clause).iter().any(|(_, code)| {
+                                !code.starts_with("PENDING")
+                                    && facts_by_code
+                                        .get(code)
+                                        .is_some_and(|f| f.status == ResultFactStatus::Observed)
                             });
+
+                        if !clause_has_valid_lit_citation && !clause_has_valid_observed_fact {
+                            for (raw_num, val) in extract_empirical_numbers_from_prose(clause) {
+                                if !number_matches_observed_facts(val, &observed_fact_numbers) {
+                                    violations.push(EpistemicViolation {
+                                        code: "unbound_empirical_metric".to_string(),
+                                        severity: LintSeverity::Error,
+                                        token: Some(raw_num.clone()),
+                                        raw: Some(raw_num.clone()),
+                                        line: Some(line_no),
+                                        message: format!(
+                                            "Empirical metric '{raw_num}' is not bound to any observed result_fact or verified literature citation"
+                                        ),
+                                        snippet: Some(truncate_snippet(raw_line, 120)),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1175,5 +1971,182 @@ mod tests {
         )
         .unwrap();
         assert!(good_rep.passed, "violations={:?}", good_rep.violations);
+    }
+
+    #[test]
+    fn exploration_bullet_hypothesis_badge_preserves_prior_sanitization_and_blocks_arxiv_at_cite() {
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO research_project (id, title, status, created_at, updated_at)
+             VALUES ('rp_bul', 'Bullet Sanitization Test', 'active', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let text = "  - We hypothesize that 10.9999/fake-bullet, arXiv:2599.12345, [[cite:fake_chunk]], @hallucinated2026key, and {{fact:N404}} hold (`foo@bar.com` and alice@stanford.edu stay untouched).";
+        let report = validate_epistemic_output(
+            &conn,
+            Some("rp_bul"),
+            EpistemicMode::Exploration,
+            text,
+            &[],
+            "en-US",
+        )
+        .unwrap();
+
+        assert!(!report.passed);
+        assert_eq!(report.error_count, 5);
+        assert!(
+            report
+                .sanitized_text
+                .starts_with("  - [Hypothesis] We hypothesize that ")
+        );
+        assert!(!report.sanitized_text.contains("10.9999/fake-bullet] ") && !report.sanitized_text.contains("that 10.9999/fake-bullet"));
+        assert!(
+            report
+                .sanitized_text
+                .contains("[Blocked Unverified ID: 10.9999/fake-bullet]")
+        );
+        assert!(
+            report
+                .sanitized_text
+                .contains("[Blocked Unverified ID: arXiv:2599.12345]")
+        );
+        assert!(
+            report
+                .sanitized_text
+                .contains("[Blocked Unverified ID: fake_chunk]")
+        );
+        assert!(
+            report
+                .sanitized_text
+                .contains("[Blocked Unverified ID: @hallucinated2026key]")
+        );
+        assert!(
+            report
+                .sanitized_text
+                .contains("[Blocked Unverified ID: fact:N404]")
+        );
+        assert!(report.sanitized_text.contains("`foo@bar.com`"));
+        assert!(report.sanitized_text.contains("alice@stanford.edu"));
+    }
+
+    #[test]
+    fn grounded_mode_enforces_project_chunk_isolation_pending_facts_and_clause_granularity() {
+        use crate::research::library::{
+            RESEARCH_LIBRARY_COURSE_ID, ensure_research_library_course, research_paper_create,
+            research_paper_link_material,
+        };
+        use crate::research::types::{PaperCreateInput, ProjectPaperRole};
+
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        ensure_research_library_course(&conn).unwrap();
+        for (pid, deleted) in [("rp_a", None), ("rp_b", None), ("rp_del", Some(now))] {
+            conn.execute(
+                "INSERT INTO research_project (id, title, status, created_at, updated_at, deleted_at)
+                 VALUES (?1, ?1, 'active', ?2, ?2, ?3)",
+                rusqlite::params![pid, now, deleted],
+            )
+            .unwrap();
+        }
+
+        // Seed material + chunk linked ONLY to rp_a (and rp_del), NOT rp_b
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('mat_a', ?1, 'pdf', 'Paper A', '/tmp/a.pdf', 'sha_a', 1, 'ready', ?2, ?2)",
+            rusqlite::params![RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_a', 'mat_a', NULL, 0, 1, 'Intro', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+             VALUES ('chk_a', 'sec_a', 'mat_a', 0, 'Baseline accuracy is 80.0%', 1, 1, 10)",
+            [],
+        )
+        .unwrap();
+
+        let paper_a = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                project_id: Some("rp_a".to_string()),
+                role: Some(ProjectPaperRole::Core),
+                title: "Attention Is All You Need".to_string(),
+                authors: Some(vec!["Ashish Vaswani".to_string()]),
+                year: Some(2017),
+                arxiv_id: Some("1706.03762".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        research_paper_link_material(&conn, &paper_a.id, "mat_a").unwrap();
+        conn.execute(
+            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+             VALUES ('rp_del', ?1, 'core', ?2)",
+            rusqlite::params![paper_a.id, now],
+        )
+        .unwrap();
+
+        // 1. Cross-project chunk citation in rp_b & soft-deleted rp_del must fail
+        let cross_rep = validate_epistemic_output(
+            &conn,
+            Some("rp_b"),
+            EpistemicMode::Grounded,
+            "Prior study [[cite:chk_a|p.1]] and @vaswani2017attention and arXiv:2599.00001.",
+            &[],
+            "en-US",
+        )
+        .unwrap();
+        assert!(!cross_rep.passed);
+        assert_eq!(cross_rep.error_count, 3);
+
+        let del_rep = validate_epistemic_output(
+            &conn,
+            Some("rp_del"),
+            EpistemicMode::Grounded,
+            "Soft-deleted project chunk [[cite:chk_a|p.1]] must not resolve.",
+            &[],
+            "en-US",
+        )
+        .unwrap();
+        assert!(!del_rep.passed);
+
+        // 2. Same-project valid chunk in clause 1 MUST NOT exempt fabricated metric in clause 2;
+        //    and {{fact:PENDING_X}} must emit unresolved_or_pending_fact warning and not mask numbers.
+        let mixed_clauses = "Baseline [[cite:chk_a|p.1]] (@vaswani2017attention, arXiv:1706.03762) reaches 80.0% accuracy; however, our model achieves 99.3% accuracy {{fact:PENDING_ACC}}.";
+        let clause_rep = validate_epistemic_output(
+            &conn,
+            Some("rp_a"),
+            EpistemicMode::Grounded,
+            mixed_clauses,
+            &[],
+            "en-US",
+        )
+        .unwrap();
+        assert!(!clause_rep.passed);
+        assert!(
+            clause_rep
+                .violations
+                .iter()
+                .any(|v| v.code == "unbound_empirical_metric"
+                    && v.token.as_deref() == Some("99.3%")),
+            "expected 99.3% unbound error, got: {:?}",
+            clause_rep.violations
+        );
+        assert!(
+            clause_rep
+                .violations
+                .iter()
+                .any(|v| v.code == "unresolved_or_pending_fact"
+                    && v.token.as_deref() == Some("{{fact:PENDING_ACC}}")),
+            "expected PENDING fact violation, got: {:?}",
+            clause_rep.violations
+        );
     }
 }

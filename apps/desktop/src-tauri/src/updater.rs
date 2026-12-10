@@ -133,9 +133,14 @@ mod tests {
             .expect("tauri.conf.json should parse as tauri::Config");
         assert!(!has_updater_config(&conf));
 
-        let res = UpdateCheckResult::unconfigured(conf.version.as_deref().unwrap_or("0.1.0"));
+        let expected_version = env!("CARGO_PKG_VERSION");
+        assert_eq!(conf.version.as_deref(), Some(expected_version));
+
+        let res = UpdateCheckResult::unconfigured(
+            conf.version.as_deref().unwrap_or(expected_version),
+        );
         assert_eq!(res.status, "unconfigured");
-        assert_eq!(res.current_version, "0.1.0");
+        assert_eq!(res.current_version, expected_version);
         assert_eq!(res.latest_version, None);
         assert_eq!(res.notes, None);
         assert!(res.message.as_deref().is_some_and(|m| !m.is_empty()));

@@ -357,7 +357,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, release]
-    if: always() && needs.prepare.outputs.should_release == 'true'
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -395,7 +395,7 @@ jobs:
           - **Windows 10 / 11 (x64)**：下载 \`KnowStar_*_x64-setup.exe\` 双击安装（内置中英双语向导）
           - **macOS Apple Silicon (M1–M4)**：下载 \`KnowStar_*_aarch64.dmg\` 拖入 Applications（首次打开若提示未公证，终端执行一次 \`xattr -cr /Applications/KnowStar.app\`）
           - **macOS Intel (x64)**：下载 \`KnowStar_*_x64.dmg\`
-          - **Linux (Ubuntu 22.04+ / Debian 12+, x64)**：下载 \`knowstar_*_amd64.deb\`（\`sudo apt install ./knowstar_*_amd64.deb\`）
+          - **Linux (Ubuntu 22.04+ / Debian 12+, x64)**：下载 \`KnowStar_*_amd64.deb\`（\`sudo apt install ./KnowStar_*_amd64.deb\`）
 
           ### ✨ 本次更新记录 / Changelog
           ${CHANGELOG}

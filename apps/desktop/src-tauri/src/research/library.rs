@@ -574,6 +574,43 @@ pub fn research_paper_list(
     Ok(PaperListResponse { items, total })
 }
 
+pub(crate) fn list_papers_unbounded(
+    conn: &Connection,
+    project_id: Option<&str>,
+) -> AppResult<Vec<PaperView>> {
+    let mut where_clauses = vec!["p.deleted_at IS NULL".to_string()];
+    let mut bind: Vec<SqlValue> = Vec::new();
+
+    if let Some(pid) = normalize_opt_str(project_id) {
+        where_clauses.push(
+            "EXISTS (
+                SELECT 1 FROM research_project_paper rpp
+                JOIN research_project rp ON rp.id = rpp.project_id
+                WHERE rpp.paper_id = p.id AND rpp.project_id = ? AND rp.deleted_at IS NULL
+            )"
+            .to_string(),
+        );
+        bind.push(SqlValue::Text(pid));
+    }
+
+    let where_sql = where_clauses.join(" AND ");
+    let list_sql = format!(
+        "SELECT {PAPER_SELECT_COLS}
+         FROM paper p
+         LEFT JOIN material m ON m.id = p.material_id AND m.deleted_at IS NULL
+         WHERE {where_sql}
+         ORDER BY p.created_at DESC, p.id DESC"
+    );
+    let mut stmt = conn.prepare(&list_sql)?;
+    let rows = stmt.query_map(params_from_iter(bind), map_paper_row)?;
+    let mut items = Vec::new();
+    for r in rows {
+        items.push(r?);
+    }
+    hydrate_paper_projects(conn, &mut items)?;
+    Ok(items)
+}
+
 pub fn find_existing_paper_id(
     conn: &Connection,
     doi: Option<&str>,
