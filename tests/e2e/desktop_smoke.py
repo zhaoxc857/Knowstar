@@ -349,16 +349,11 @@ _CORE_RUNTIME_NAMES = frozenset(
     }
 )
 
-_IGNORED_HOST_DAEMON_NAMES = frozenset(
-    {
-        "chatterflycloud.exe",
-        "fytool.exe",
-    }
-)
+_IGNORED_HOST_DAEMON_NAMES: frozenset[str] = frozenset()
 
 
 def _is_ignored_host_daemon(proc: Dict[str, Any]) -> bool:
-    """Return True for third-party host IME/TSF helper daemons spawned inside WebView2."""
+    """Return True for opt-in ignored third-party host helper daemons (via KS_SMOKE_IGNORED_DAEMONS)."""
     if _is_knowstar_related(proc):
         return False
     name = str(proc.get("Name", "")).lower()
@@ -366,8 +361,11 @@ def _is_ignored_host_daemon(proc: Dict[str, Any]) -> bool:
         return False
     if name in _IGNORED_HOST_DAEMON_NAMES:
         return True
-    cmdline = str(proc.get("CommandLine") or "").lower()
-    return "\\chatterfly\\" in cmdline
+    extra_raw = os.environ.get("KS_SMOKE_IGNORED_DAEMONS", "").strip()
+    if not extra_raw:
+        return False
+    configured = {item.strip().lower() for item in extra_raw.split(",") if item.strip()}
+    return name in configured
 
 
 def list_knowstar_related_processes() -> List[Dict[str, Any]]:

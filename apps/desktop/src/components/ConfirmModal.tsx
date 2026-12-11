@@ -1,4 +1,5 @@
 import { useEffect, useId } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 
@@ -46,10 +47,10 @@ export function ConfirmModal({
     confirmLabel ?? (variant === "destructive" ? t("common.delete") : t("common.confirm"));
   const resolvedCancelLabel = cancelLabel ?? t("common.cancel");
 
-  return (
+  const modal = (
     <div
       data-testid="confirm-modal-backdrop"
-      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="ks-glass-backdrop fixed inset-0 z-[60] flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isPending) {
           onCancel();
@@ -95,4 +96,9 @@ export function ConfirmModal({
       </div>
     </div>
   );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(modal, document.body);
+  }
+  return modal;
 }

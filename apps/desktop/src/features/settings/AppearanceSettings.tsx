@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -22,6 +22,8 @@ import { useTranslation } from "react-i18next";
 import { useWallpaperPowerSave } from "@/app/AppearanceProvider";
 import { useSettings } from "@/app/useSettings";
 import {
+  APPEARANCE_KEY,
+  applyAppearanceToDocument,
   BUILTIN_WALLPAPERS,
   isVideoWallpaperRecord,
   resolveWorkshopItemType,
@@ -29,6 +31,7 @@ import {
   useAppearance,
   WORKSHOP_SCAN_KEY,
 } from "@/app/useAppearance";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
 import {
   Badge,
@@ -43,9 +46,10 @@ import { useErrorText } from "@/lib/errors";
 import {
   api,
   getKsMediaUrl,
+  type AppearanceSettings as AppearanceSettingsModel,
   type ThemePresetId,
-  type WallpaperEngineScanResult,
   type WallpaperFit,
+  type WallpaperRecord,
   type WorkshopWallpaperItem,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -60,6 +64,7 @@ const ACCENT_SWATCHES = [
 ] as const;
 
 const WALLPAPER_FITS: readonly WallpaperFit[] = ["cover", "contain", "fill"] as const;
+const APPEARANCE_DEBOUNCE_MS = 200;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -75,9 +80,9 @@ export function AppearanceSettings() {
   const {
     appearance,
     wallpapers,
+    isLoading: isAppearanceLoading,
     isImportingWallpaper,
     isDeletingWallpaper,
-    updateAppearance,
     applyThemePreset,
     resetAppearance,
     importWallpaper,
@@ -87,16 +92,107 @@ export function AppearanceSettings() {
   const isWallpaperPaused = useWallpaperPowerSave(Boolean(appearance.reducedTransparency));
   const [wallpaperError, setWallpaperError] = useState<string | null>(null);
   const [workshopError, setWorkshopError] = useState<string | null>(null);
+  const [confirmDeleteWallpaper, setConfirmDeleteWallpaper] = useState<WallpaperRecord | null>(
+    null,
+  );
   const [hasRequestedScan, setHasRequestedScan] = useState<boolean>(
     () => appearance.wallpaperKind === "workshop" || Boolean(appearance.workshopCustomDir),
   );
   const [showAdvancedGlass, setShowAdvancedGlass] = useState(false);
+
+  const debounceTimerRef = useRef<number | null>(null);
+  const saveSeqRef = useRef(0);
+  const latestDraftRef = useRef<AppearanceSettingsModel | null>(null);
+
+  const cancelPendingDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    latestDraftRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+        const pending = latestDraftRef.current;
+        latestDraftRef.current = null;
+        if (pending) {
+          void api.appearanceSet(pending).catch(() => {});
+        }
+      }
+    };
+  }, []);
+
+  const persistAppearanceGuarded = useCallback(
+    async (next: AppearanceSettingsModel, seq: number) => {
+      try {
+        const saved = (await api.appearanceSet(next)) ?? next;
+        if (seq !== saveSeqRef.current) return;
+        latestDraftRef.current = null;
+        qc.setQueryData(APPEARANCE_KEY, saved);
+        applyAppearanceToDocument(saved);
+      } catch {
+        // Ignore transient save errors while preserving current preview or allowing next retry
+      }
+    },
+    [qc],
+  );
+
+  const commitAppearanceImmediate = useCallback(
+    (patch: Partial<AppearanceSettingsModel>) => {
+      cancelPendingDebounce();
+      const seq = ++saveSeqRef.current;
+      const base =
+        qc.getQueryData<AppearanceSettingsModel>(APPEARANCE_KEY) ?? appearance;
+      const next: AppearanceSettingsModel = { ...base, ...patch };
+      void qc.cancelQueries({ queryKey: APPEARANCE_KEY });
+      qc.setQueryData(APPEARANCE_KEY, next);
+      applyAppearanceToDocument(next);
+      void persistAppearanceGuarded(next, seq);
+      return next;
+    },
+    [appearance, cancelPendingDebounce, persistAppearanceGuarded, qc],
+  );
+
+  const previewAndDebounceAppearance = useCallback(
+    (patch: Partial<AppearanceSettingsModel>) => {
+      const base =
+        latestDraftRef.current ??
+        qc.getQueryData<AppearanceSettingsModel>(APPEARANCE_KEY) ??
+        appearance;
+      const next: AppearanceSettingsModel = { ...base, ...patch };
+      latestDraftRef.current = next;
+      const seq = ++saveSeqRef.current;
+      void qc.cancelQueries({ queryKey: APPEARANCE_KEY });
+      qc.setQueryData(APPEARANCE_KEY, next);
+      applyAppearanceToDocument(next);
+
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        void persistAppearanceGuarded(next, seq);
+      }, APPEARANCE_DEBOUNCE_MS);
+      return next;
+    },
+    [appearance, persistAppearanceGuarded, qc],
+  );
 
   const fitId = useId();
   const highContrastId = useId();
   const reducedTransId = useId();
 
   const customWorkshopDir = appearance.workshopCustomDir ?? null;
+  const isWorkshopScanEnabled =
+    !isAppearanceLoading &&
+    (hasRequestedScan ||
+      appearance.wallpaperKind === "workshop" ||
+      Boolean(appearance.workshopCustomDir));
+
   const workshopQuery = useQuery({
     queryKey: [...WORKSHOP_SCAN_KEY, customWorkshopDir],
     queryFn: async () =>
@@ -104,13 +200,22 @@ export function AppearanceSettings() {
         detectedDirs: [],
         items: [],
       },
-    enabled: hasRequestedScan || appearance.wallpaperKind === "workshop",
+    enabled: isWorkshopScanEnabled,
+    staleTime: 60_000,
   });
 
   const handleSelectPreset = (presetId: ThemePresetId) => {
+    cancelPendingDebounce();
+    saveSeqRef.current += 1;
     applyThemePreset(presetId, (polarity) => {
       updateSettings({ theme: polarity });
     });
+  };
+
+  const handleResetDefaults = () => {
+    cancelPendingDebounce();
+    saveSeqRef.current += 1;
+    resetAppearance();
   };
 
   const handleImportWallpaper = async () => {
@@ -132,7 +237,7 @@ export function AppearanceSettings() {
 
       const record = await importWallpaper(filePath.trim());
       if (record) {
-        updateAppearance({
+        commitAppearanceImmediate({
           themePreset: "custom",
           wallpaperKind: "local",
           wallpaperId: record.id,
@@ -149,20 +254,19 @@ export function AppearanceSettings() {
       await deleteWallpaper(id);
     } catch (err) {
       setWallpaperError(errorText(err));
+    } finally {
+      setConfirmDeleteWallpaper(null);
     }
   };
 
-  const handleScanWorkshop = async (overrideDir?: string | null) => {
+  const handleScanWorkshop = async () => {
     setWorkshopError(null);
-    setHasRequestedScan(true);
-    const dir = overrideDir !== undefined ? overrideDir : customWorkshopDir;
+    if (!isWorkshopScanEnabled) {
+      setHasRequestedScan(true);
+      return;
+    }
     try {
-      const res = await api.wallpaperEngineScan(dir);
-      const normalized: WallpaperEngineScanResult = res ?? {
-        detectedDirs: [],
-        items: [],
-      };
-      qc.setQueryData([...WORKSHOP_SCAN_KEY, dir], normalized);
+      await workshopQuery.refetch();
     } catch (err) {
       setWorkshopError(errorText(err));
     }
@@ -178,15 +282,20 @@ export function AppearanceSettings() {
       const dirPath = Array.isArray(picked) ? picked[0] : picked;
       if (typeof dirPath !== "string" || !dirPath.trim()) return;
       const trimmed = dirPath.trim();
-      updateAppearance({ workshopCustomDir: trimmed });
-      await handleScanWorkshop(trimmed);
+      const prevDir = customWorkshopDir;
+      commitAppearanceImmediate({ workshopCustomDir: trimmed });
+      if (!hasRequestedScan) {
+        setHasRequestedScan(true);
+      } else if (prevDir === trimmed) {
+        await workshopQuery.refetch();
+      }
     } catch (err) {
       setWorkshopError(errorText(err));
     }
   };
 
   const handleApplyWorkshopItem = (item: WorkshopWallpaperItem) => {
-    updateAppearance({
+    commitAppearanceImmediate({
       themePreset: "custom",
       wallpaperKind: "workshop",
       wallpaperId: item.id,
@@ -195,6 +304,14 @@ export function AppearanceSettings() {
 
   const workshopItems = workshopQuery.data?.items ?? [];
   const detectedDirs = workshopQuery.data?.detectedDirs ?? [];
+  const isWorkshopScanning =
+    workshopQuery.isFetching ||
+    (isAppearanceLoading &&
+      (hasRequestedScan ||
+        appearance.wallpaperKind === "workshop" ||
+        Boolean(appearance.workshopCustomDir)));
+  const displayWorkshopError =
+    workshopError ?? (workshopQuery.error ? errorText(workshopQuery.error) : null);
 
   return (
     <div className="space-y-4" data-testid="appearance-settings">
@@ -228,7 +345,7 @@ export function AppearanceSettings() {
               variant="outline"
               size="sm"
               data-testid="appearance-reset-btn"
-              onClick={() => resetAppearance()}
+              onClick={handleResetDefaults}
             >
               <RotateCcw className="size-3.5" />
               {t("settings.appearance.resetDefaults")}
@@ -295,7 +412,7 @@ export function AppearanceSettings() {
               variant={appearance.wallpaperKind === "none" ? "secondary" : "outline"}
               data-testid="appearance-wallpaper-none"
               onClick={() =>
-                updateAppearance({
+                commitAppearanceImmediate({
                   themePreset: "custom",
                   wallpaperKind: "none",
                   wallpaperId: null,
@@ -349,7 +466,7 @@ export function AppearanceSettings() {
                     data-testid={`appearance-builtin-wp-${wp.id}`}
                     aria-pressed={selected}
                     onClick={() =>
-                      updateAppearance({
+                      commitAppearanceImmediate({
                         themePreset: "custom",
                         wallpaperKind: "builtin",
                         wallpaperId: wp.id,
@@ -396,7 +513,7 @@ export function AppearanceSettings() {
                     className="h-7 w-28 text-xs"
                     value={appearance.wallpaperFit}
                     onChange={(e) =>
-                      updateAppearance({
+                      commitAppearanceImmediate({
                         wallpaperFit: e.target.value as WallpaperFit,
                       })
                     }
@@ -437,7 +554,7 @@ export function AppearanceSettings() {
                         type="button"
                         className="min-w-0 flex-1 text-left"
                         onClick={() =>
-                          updateAppearance({
+                          commitAppearanceImmediate({
                             themePreset: "custom",
                             wallpaperKind: "local",
                             wallpaperId: wp.id,
@@ -477,7 +594,7 @@ export function AppearanceSettings() {
                         data-testid={`appearance-delete-wp-${wp.id}`}
                         aria-label={t("common.delete")}
                         disabled={isDeletingWallpaper}
-                        onClick={() => void handleDeleteWallpaper(wp.id)}
+                        onClick={() => setConfirmDeleteWallpaper(wp)}
                       >
                         <Trash2 className="size-3.5 text-destructive" />
                       </Button>
@@ -515,15 +632,15 @@ export function AppearanceSettings() {
               type="button"
               size="sm"
               data-testid="appearance-workshop-scan-btn"
-              disabled={workshopQuery.isFetching}
+              disabled={isWorkshopScanning}
               onClick={() => void handleScanWorkshop()}
             >
-              {workshopQuery.isFetching ? (
+              {isWorkshopScanning ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <RefreshCw className="size-3.5" />
               )}
-              {workshopQuery.isFetching
+              {isWorkshopScanning
                 ? t("settings.appearance.workshop.scanning")
                 : t("settings.appearance.workshop.scanBtn")}
             </Button>
@@ -531,13 +648,13 @@ export function AppearanceSettings() {
         </CardHeader>
 
         <CardContent className="space-y-3">
-          {workshopError && (
+          {displayWorkshopError && (
             <div
               role="alert"
               data-testid="appearance-workshop-error"
               className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
-              {workshopError}
+              {displayWorkshopError}
             </div>
           )}
 
@@ -560,14 +677,21 @@ export function AppearanceSettings() {
             </div>
           )}
 
-          {workshopItems.length === 0 ? (
+          {isWorkshopScanning && workshopItems.length === 0 ? (
+            <div
+              role="status"
+              data-testid="appearance-workshop-loading"
+              className="ks-glass-surface flex items-center justify-center gap-2 rounded-xl border border-dashed p-4 text-xs text-muted-foreground"
+            >
+              <Loader2 className="size-3.5 animate-spin text-primary" />
+              <span>{t("settings.appearance.workshop.scanning")}</span>
+            </div>
+          ) : workshopItems.length === 0 ? (
             <p
               data-testid="appearance-workshop-empty"
               className="ks-glass-surface rounded-xl border border-dashed p-4 text-center text-xs text-muted-foreground"
             >
-              {workshopQuery.isFetching
-                ? t("settings.appearance.workshop.scanning")
-                : t("settings.appearance.workshop.empty")}
+              {t("settings.appearance.workshop.empty")}
             </p>
           ) : (
             <div
@@ -678,7 +802,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-glass-opacity"
                 value={appearance.glassOpacity}
                 onChange={(e) =>
-                  updateAppearance({
+                  previewAndDebounceAppearance({
                     themePreset: "custom",
                     glassOpacity: Number(e.target.value),
                   })
@@ -704,7 +828,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-glass-blur"
                 value={appearance.glassBlurPx}
                 onChange={(e) =>
-                  updateAppearance({
+                  previewAndDebounceAppearance({
                     themePreset: "custom",
                     glassBlurPx: Number(e.target.value),
                   })
@@ -730,7 +854,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-wallpaper-dim"
                 value={appearance.wallpaperDim}
                 onChange={(e) =>
-                  updateAppearance({
+                  previewAndDebounceAppearance({
                     themePreset: "custom",
                     wallpaperDim: Number(e.target.value),
                   })
@@ -762,7 +886,7 @@ export function AppearanceSettings() {
                   data-testid="appearance-glass-saturate"
                   value={appearance.glassSaturatePct}
                   onChange={(e) =>
-                    updateAppearance({
+                    previewAndDebounceAppearance({
                       themePreset: "custom",
                       glassSaturatePct: Number(e.target.value),
                     })
@@ -788,7 +912,7 @@ export function AppearanceSettings() {
                   data-testid="appearance-wallpaper-blur"
                   value={appearance.wallpaperBlurPx}
                   onChange={(e) =>
-                    updateAppearance({
+                    previewAndDebounceAppearance({
                       themePreset: "custom",
                       wallpaperBlurPx: Number(e.target.value),
                     })
@@ -807,7 +931,7 @@ export function AppearanceSettings() {
                     <button
                       type="button"
                       data-testid="appearance-accent-clear"
-                      onClick={() => updateAppearance({ accentColor: null })}
+                      onClick={() => commitAppearanceImmediate({ accentColor: null })}
                       className="text-[11px] text-primary hover:underline"
                     >
                       {t("settings.general.clearBinary")}
@@ -823,7 +947,7 @@ export function AppearanceSettings() {
                         type="button"
                         aria-label={hex}
                         onClick={() =>
-                          updateAppearance({ themePreset: "custom", accentColor: hex })
+                          commitAppearanceImmediate({ themePreset: "custom", accentColor: hex })
                         }
                         className={cn(
                           "size-6 rounded-full border-2 transition-transform hover:scale-110",
@@ -839,7 +963,7 @@ export function AppearanceSettings() {
                     data-testid="appearance-accent-picker"
                     value={appearance.accentColor ?? "#4f46e5"}
                     onChange={(e) =>
-                      updateAppearance({
+                      previewAndDebounceAppearance({
                         themePreset: "custom",
                         accentColor: e.target.value,
                       })
@@ -862,7 +986,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-high-contrast"
                 checked={appearance.highContrastText}
                 onChange={(e) =>
-                  updateAppearance({ highContrastText: e.target.checked })
+                  commitAppearanceImmediate({ highContrastText: e.target.checked })
                 }
                 className="mt-0.5 size-4 accent-primary"
               />
@@ -887,7 +1011,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-reduced-transparency"
                 checked={appearance.reducedTransparency}
                 onChange={(e) =>
-                  updateAppearance({ reducedTransparency: e.target.checked })
+                  commitAppearanceImmediate({ reducedTransparency: e.target.checked })
                 }
                 className="mt-0.5 size-4 accent-primary"
               />
@@ -903,6 +1027,23 @@ export function AppearanceSettings() {
           </div>
         </CardContent>
       </Card>
+
+      <ConfirmModal
+        isOpen={Boolean(confirmDeleteWallpaper)}
+        title={t("common.delete")}
+        description={
+          confirmDeleteWallpaper
+            ? `${t("common.delete")} · ${confirmDeleteWallpaper.name}`
+            : ""
+        }
+        isPending={isDeletingWallpaper}
+        onCancel={() => setConfirmDeleteWallpaper(null)}
+        onConfirm={() => {
+          if (confirmDeleteWallpaper) {
+            void handleDeleteWallpaper(confirmDeleteWallpaper.id);
+          }
+        }}
+      />
     </div>
   );
 }

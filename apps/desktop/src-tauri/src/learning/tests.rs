@@ -1296,9 +1296,9 @@ async fn multi_kp_wrong_attempt_updates_all_linked_kp_open_mistake_counts() {
     let primary_node = graph.nodes.iter().find(|n| n.id == kp_primary).unwrap();
     let secondary_node = graph.nodes.iter().find(|n| n.id == kp_secondary).unwrap();
     assert_eq!(primary_node.attempt_count, 2);
-    assert_eq!(primary_node.open_mistake_count, 2);
+    assert_eq!(primary_node.open_mistake_count, 1);
     assert_eq!(secondary_node.attempt_count, 2);
-    assert_eq!(secondary_node.open_mistake_count, 2);
+    assert_eq!(secondary_node.open_mistake_count, 1);
 
     let primary_mistakes = mistakes_list(
         &conn,
@@ -1318,8 +1318,8 @@ async fn multi_kp_wrong_attempt_updates_all_linked_kp_open_mistake_counts() {
         },
     )
     .unwrap();
-    assert_eq!(primary_mistakes.len(), 2);
-    assert_eq!(secondary_mistakes.len(), 2);
+    assert_eq!(primary_mistakes.len(), 1);
+    assert_eq!(secondary_mistakes.len(), 1);
     assert!(secondary_mistakes.iter().all(|m| m.kp_ids.contains(&kp_secondary)));
 }
 

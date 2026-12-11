@@ -122,17 +122,27 @@ def _try_render_pillow_png(lines: List[str], width: int = 900, height: int = 260
     except ImportError:
         return None
 
-    img = Image.new("RGB", (width, height), (255, 255, 255))
-    draw = ImageDraw.Draw(img)
-    font = None
-    font_candidates = [
+    needs_cjk = any("\u4e00" <= ch <= "\u9fff" for line in lines for ch in line)
+    cjk_font_candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
-        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
         "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
     ]
+    latin_font_candidates = [
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    font_candidates = cjk_font_candidates if needs_cjk else (cjk_font_candidates + latin_font_candidates)
+
+    font = None
     for path in font_candidates:
         if os.path.isfile(path):
             try:
@@ -141,7 +151,12 @@ def _try_render_pillow_png(lines: List[str], width: int = 900, height: int = 260
             except OSError:
                 continue
     if font is None:
+        if needs_cjk:
+            return None
         font = ImageFont.load_default()
+
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
 
     y = 30
     for line in lines:

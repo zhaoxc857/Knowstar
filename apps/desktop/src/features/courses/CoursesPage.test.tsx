@@ -297,8 +297,19 @@ describe("CoursesPage & CourseDetailPage", () => {
     );
   });
 
-  it("invalidates ['plans'] query when deleting a course or a material", async () => {
+  it("invalidates ['plans'] and all dependent learning caches when deleting a course or a material", async () => {
     const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    const requiredKeys = [
+      "materials",
+      "knowledgePoints",
+      "flashcards",
+      "reviewDueCards",
+      "mistakes",
+      "artifacts",
+      "homeTodayTasks",
+      "todayTasks",
+      "plans",
+    ];
 
     mockIPC((cmd) => {
       if (cmd === "course_list") {
@@ -343,11 +354,14 @@ describe("CoursesPage & CourseDetailPage", () => {
       path: "/courses",
     });
     await screen.findByText("Physics");
+    invalidateSpy.mockClear();
     fireEvent.click(screen.getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
-    await waitFor(() =>
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
-    );
+    await waitFor(() => {
+      for (const key of requiredKeys) {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [key] });
+      }
+    });
     unmount();
 
     invalidateSpy.mockClear();
@@ -356,11 +370,14 @@ describe("CoursesPage & CourseDetailPage", () => {
       path: "/courses/:courseId",
     });
     await screen.findByText("Mechanics.pdf");
+    invalidateSpy.mockClear();
     fireEvent.click(screen.getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
-    await waitFor(() =>
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
-    );
+    await waitFor(() => {
+      for (const key of requiredKeys) {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [key] });
+      }
+    });
   });
 
   it("invalidates all dependent learning caches when moving a material between courses", async () => {

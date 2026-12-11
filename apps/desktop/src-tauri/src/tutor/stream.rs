@@ -14,13 +14,13 @@ use crate::state::AppState;
 use crate::tutor::citations::{normalize_tutor_citations, resolve_and_serialize_citations};
 use crate::tutor::context::{BuildTutorContextParams, build_tutor_context_with_addons};
 use crate::tutor::repo::{
-    InsertTutorMessageParams, delete_message, get_session, insert_message,
+    InsertTutorMessageParams, agent_session_get_row, delete_message, insert_message,
     maybe_auto_title_session, normalize_opt, now_iso, touch_session_updated,
     update_assistant_message, validate_focus_overrides,
 };
 use crate::tutor::smart_skill::{
     SmartSkillSelectRequest, persist_auto_selected_skills, resolve_merged_addon_guidance,
-    select_smart_skills,
+    resolve_smart_skill_router_target, select_smart_skills,
 };
 use crate::tutor::types::{
     LlmDeltaPayload, LlmDonePayload, LlmErrorPayload, TutorEmitter, TutorSendAck, TutorSendInput,
@@ -89,16 +89,26 @@ pub async fn tutor_send_with_emitter(
         session,
         provider_id,
         model,
+        actual_role,
         provider,
         router_provider_id,
         router_model,
+        router_role,
         router_provider,
         out_lang,
         context_window,
         manual_addon_guidance,
     ) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        let session = get_session(&conn, &input.session_id)?;
+        let row = agent_session_get_row(&conn, &input.session_id)?;
+        if row.agent_id.trim() != "general_tutor" {
+            return Err(AppError::invalid_input(format!(
+                "Session '{}' belongs to specialized agent '{}' and cannot be used with general tutor",
+                input.session_id.trim(),
+                row.agent_id
+            )));
+        }
+        let session = row.session;
         validate_focus_overrides(
             &conn,
             focus_material_id.as_deref(),
@@ -122,24 +132,25 @@ pub async fn tutor_send_with_emitter(
             normalize_opt(input.provider_id.as_deref()).or_else(|| session.provider_id.clone());
         let explicit_model =
             normalize_opt(input.model_id.as_deref()).or_else(|| session.model_id.clone());
-        let has_explicit_target = explicit_provider.is_some() && explicit_model.is_some();
 
-        let (provider_id, model, cfg, caps) = match (explicit_provider, explicit_model) {
-            (Some(pid), Some(mid)) => {
-                let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &pid)?;
-                let caps = providers::load_model_caps_map(&conn, &pid)?;
-                (pid, mid, cfg, caps)
-            }
-            _ => {
-                let target = resolve_role_target(&conn, state.secrets.as_ref(), role)?;
-                (
-                    target.config.id.clone(),
-                    target.model,
-                    target.config,
-                    target.model_caps,
-                )
-            }
-        };
+        let (provider_id, model, actual_role, cfg, caps) =
+            match (explicit_provider, explicit_model) {
+                (Some(pid), Some(mid)) => {
+                    let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &pid)?;
+                    let caps = providers::load_model_caps_map(&conn, &pid)?;
+                    (pid, mid, role, cfg, caps)
+                }
+                _ => {
+                    let target = resolve_role_target(&conn, state.secrets.as_ref(), role)?;
+                    (
+                        target.config.id.clone(),
+                        target.model,
+                        target.role,
+                        target.config,
+                        target.model_caps,
+                    )
+                }
+            };
 
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = normalize_opt(input.out_lang.as_deref())
@@ -148,20 +159,25 @@ pub async fn tutor_send_with_emitter(
             .unwrap_or(app_settings.ui_lang);
 
         let provider = state.llm.provider_for(&cfg, caps);
-        let context_window = provider.capabilities(&model).context_window;
+        let model_caps = provider.capabilities(&model);
+        let context_window = Some(providers::effective_context_window(&model_caps, &model));
 
-        let (router_provider_id, router_model, router_provider) =
-            if !smart_skill_enabled || (!has_explicit_target && role == ModelRole::Main) {
-                (provider_id.clone(), model.clone(), Arc::clone(&provider))
-            } else if let Ok(main_target) =
-                resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Main)
+        let (router_provider_id, router_model, router_role, router_provider) =
+            if smart_skill_enabled
+                && let Some(rt) = resolve_smart_skill_router_target(
+                    &conn,
+                    state.secrets.as_ref(),
+                    &state.llm,
+                )
             {
-                let rp = state
-                    .llm
-                    .provider_for(&main_target.config, main_target.model_caps);
-                (main_target.config.id, main_target.model, rp)
+                rt
             } else {
-                (provider_id.clone(), model.clone(), Arc::clone(&provider))
+                (
+                    provider_id.clone(),
+                    model.clone(),
+                    actual_role,
+                    Arc::clone(&provider),
+                )
             };
 
         let now_user = now_iso();
@@ -196,9 +212,11 @@ pub async fn tutor_send_with_emitter(
             session,
             provider_id,
             model,
+            actual_role,
             provider,
             router_provider_id,
             router_model,
+            router_role,
             router_provider,
             out_lang,
             context_window,
@@ -260,6 +278,7 @@ pub async fn tutor_send_with_emitter(
                     provider_id: &router_provider_id,
                     provider: Arc::clone(&router_provider),
                     model: &router_model,
+                    role: router_role,
                     cancel: cancel.clone(),
                 }) => res,
             };
@@ -346,6 +365,7 @@ pub async fn tutor_send_with_emitter(
             Err(err) => {
                 if let Ok(conn) = state.db.lock() {
                     let _ = delete_message(&conn, &assistant_msg_id);
+                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
                 }
                 emitter(TutorStreamEvent::Error(LlmErrorPayload {
                     stream_id: stream_id.clone(),
@@ -576,7 +596,7 @@ pub async fn tutor_send_with_emitter(
                     );
                 }
                 if let Some(ref u) = usage {
-                    let _ = providers::record_usage(&conn, &provider_id, &model, role, u);
+                    let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, u);
                 }
                 let _ = touch_session_updated(&conn, &session.id, &now_iso());
             }
@@ -597,6 +617,9 @@ pub async fn tutor_send_with_emitter(
         match stream_res {
             Ok(ret_usage) => {
                 if let Some((code, msg)) = forward_err {
+                    let usage = ret_usage.or(forward_usage);
+                    let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+                    let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
                     if let Ok(conn) = state.db.lock() {
                         if acc_content.trim().is_empty() {
                             let _ = delete_message(&conn, &assistant_msg_id);
@@ -609,8 +632,8 @@ pub async fn tutor_send_with_emitter(
                                 &assistant_msg_id,
                                 &normalized,
                                 Some(&cjson),
-                                0,
-                                0,
+                                token_in,
+                                token_out,
                             );
                             let _ = persist_auto_selected_skills(
                                 &conn,
@@ -618,6 +641,18 @@ pub async fn tutor_send_with_emitter(
                                 &auto_selected_skill_ids,
                             );
                         }
+                        if let Some(ref u) = usage
+                            && (u.prompt_tokens > 0 || u.completion_tokens > 0)
+                        {
+                            let _ = providers::record_usage(
+                                &conn,
+                                &provider_id,
+                                &model,
+                                actual_role,
+                                u,
+                            );
+                        }
+                        let _ = touch_session_updated(&conn, &session.id, &now_iso());
                     }
                     emitter(TutorStreamEvent::Error(LlmErrorPayload {
                         stream_id,
@@ -652,7 +687,7 @@ pub async fn tutor_send_with_emitter(
                     );
                     if let Some(ref u) = usage
                         && let Err(err) =
-                            providers::record_usage(&conn, &provider_id, &model, role, u)
+                            providers::record_usage(&conn, &provider_id, &model, actual_role, u)
                     {
                         log::warn!("Failed to record tutor LLM usage: {err}");
                     }
@@ -674,6 +709,9 @@ pub async fn tutor_send_with_emitter(
                 }));
             }
             Err(err) => {
+                let usage = forward_usage;
+                let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+                let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
                 if let Ok(conn) = state.db.lock() {
                     if acc_content.trim().is_empty() {
                         let _ = delete_message(&conn, &assistant_msg_id);
@@ -686,8 +724,8 @@ pub async fn tutor_send_with_emitter(
                             &assistant_msg_id,
                             &normalized,
                             Some(&cjson),
-                            0,
-                            0,
+                            token_in,
+                            token_out,
                         );
                         let _ = persist_auto_selected_skills(
                             &conn,
@@ -695,6 +733,13 @@ pub async fn tutor_send_with_emitter(
                             &auto_selected_skill_ids,
                         );
                     }
+                    if let Some(ref u) = usage
+                        && (u.prompt_tokens > 0 || u.completion_tokens > 0)
+                    {
+                        let _ =
+                            providers::record_usage(&conn, &provider_id, &model, actual_role, u);
+                    }
+                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
                 }
                 emitter(TutorStreamEvent::Error(LlmErrorPayload {
                     stream_id,

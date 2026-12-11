@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Download, KeyRound, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -68,11 +68,23 @@ function formatContextWindow(tokens?: number | null): string | null {
 
 export function ModelSettings() {
   const { t } = useTranslation();
+  const errorText = useErrorText();
+  const { error: settingsError } = useSettings();
   const providers = useQuery({ queryKey: PROVIDERS_KEY, queryFn: api.providersList });
   const [editing, setEditing] = useState<ProviderView | "new" | null>(null);
+  const queryError = providers.error ?? settingsError;
 
   return (
     <div className="flex flex-col gap-6">
+      {queryError && (
+        <div
+          role="alert"
+          data-testid="model-settings-error"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+        >
+          {errorText(queryError)}
+        </div>
+      )}
       <section>
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-lg font-semibold">{t("settings.models.providers")}</h2>
@@ -205,6 +217,8 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
   const qc = useQueryClient();
   const errorText = useErrorText();
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const pendingCapsCountRef = useRef(0);
+  const latestCapsRef = useRef<Record<string, ModelCaps>>({});
   const refresh = () => qc.invalidateQueries({ queryKey: PROVIDERS_KEY });
 
   const test = useMutation({ mutationFn: () => api.providerTest(provider.id) });
@@ -219,9 +233,49 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
     },
   });
   const setCaps = useMutation({
-    mutationFn: ({ model, caps }: { model: string; caps: ModelCaps }) => api.providerSetModelCaps(provider.id, model, caps),
-    onSuccess: refresh,
+    mutationFn: ({ model, caps }: { model: string; caps: ModelCaps }) =>
+      api.providerSetModelCaps(provider.id, model, caps),
+    onMutate: () => {
+      pendingCapsCountRef.current += 1;
+    },
+    onSettled: () => {
+      pendingCapsCountRef.current = Math.max(0, pendingCapsCountRef.current - 1);
+      if (pendingCapsCountRef.current === 0) {
+        latestCapsRef.current = {};
+        void refresh();
+      }
+    },
   });
+
+  const handleToggleModelCap = (
+    modelId: string,
+    fallbackCaps: ModelCaps,
+    key: (typeof CAP_KEYS)[number],
+    checked: boolean,
+  ) => {
+    const cachedCaps = qc
+      .getQueryData<ProviderView[]>(PROVIDERS_KEY)
+      ?.find((p) => p.id === provider.id)
+      ?.models.find((mod) => mod.id === modelId)?.caps;
+    const baseCaps = latestCapsRef.current[modelId] ?? cachedCaps ?? fallbackCaps;
+    const nextCaps: ModelCaps = { ...baseCaps, [key]: checked };
+    latestCapsRef.current[modelId] = nextCaps;
+    qc.setQueryData<ProviderView[]>(PROVIDERS_KEY, (prev) =>
+      prev
+        ? prev.map((p) =>
+            p.id === provider.id
+              ? {
+                  ...p,
+                  models: p.models.map((mod) =>
+                    mod.id === modelId ? { ...mod, caps: nextCaps } : mod,
+                  ),
+                }
+              : p,
+          )
+        : prev,
+    );
+    setCaps.mutate({ model: modelId, caps: nextCaps });
+  };
 
   const error = test.error ?? fetchModels.error ?? remove.error ?? setCaps.error;
 
@@ -304,7 +358,9 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
                               aria-label={`${m.id} ${k}`}
                               className="accent-primary"
                               checked={m.caps[k]}
-                              onChange={(e) => setCaps.mutate({ model: m.id, caps: { ...m.caps, [k]: e.target.checked } })}
+                              onChange={(e) =>
+                                handleToggleModelCap(m.id, m.caps, k, e.target.checked)
+                              }
                             />
                           </td>
                         ))}
@@ -349,8 +405,11 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
           {ROLES.map((role) => {
             const current = settings.roles[role];
             const value = current ? encode(current.providerId, current.model) : "";
+            const boundProvider = current
+              ? providers.find((p) => p.id === current.providerId)
+              : undefined;
             const caps = current
-              ? providers.find((p) => p.id === current.providerId)?.models.find((m) => m.id === current.model)?.caps
+              ? boundProvider?.models.find((m) => m.id === current.model)?.caps
               : undefined;
             return (
               <div key={role} className="contents">
@@ -376,15 +435,29 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
                     }}
                   >
                     <option value="">{t("common.none")}</option>
-                    {providers.map((p) => (
-                      <optgroup key={p.id} label={p.name}>
-                        {p.models.map((m) => (
-                          <option key={m.id} value={encode(p.id, m.id)}>
-                            {m.id}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
+                    {current && !boundProvider && (
+                      <option value={value}>{current.model}</option>
+                    )}
+                    {providers.map((p) => {
+                      const missingBoundInProvider =
+                        current &&
+                        current.providerId === p.id &&
+                        !p.models.some((m) => m.id === current.model);
+                      return (
+                        <optgroup key={p.id} label={p.name}>
+                          {missingBoundInProvider && (
+                            <option key={current.model} value={encode(p.id, current.model)}>
+                              {current.model}
+                            </option>
+                          )}
+                          {p.models.map((m) => (
+                            <option key={m.id} value={encode(p.id, m.id)}>
+                              {m.id}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
                   </Select>
                   <div className="flex shrink-0 gap-1">
                     {caps &&

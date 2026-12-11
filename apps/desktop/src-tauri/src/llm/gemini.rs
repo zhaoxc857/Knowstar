@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::llm::gateway::{
-    RetryConfig, acquire_permit, map_http_status_error, send_stream_with_retry, send_with_retry,
+    RetryConfig, map_http_status_error, send_stream_with_retry_limited, send_with_retry_limited,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
@@ -36,6 +36,46 @@ fn gemini_headers(api_key: &str) -> Vec<(String, String)> {
     vec![("x-goog-api-key".to_string(), api_key.to_string())]
 }
 
+const MAX_GEMINI_MODEL_PAGES: usize = 20;
+const MAX_CACHED_THOUGHT_SIGNATURES: usize = 2048;
+
+type ThoughtSignatureCache = (VecDeque<String>, HashMap<String, String>);
+
+static GEMINI_THOUGHT_SIGNATURES: LazyLock<Mutex<ThoughtSignatureCache>> =
+    LazyLock::new(|| Mutex::new((VecDeque::new(), HashMap::new())));
+
+pub(crate) fn record_gemini_thought_signature(call_id: &str, signature: &str) {
+    let cid = call_id.trim();
+    let sig = signature.trim();
+    if cid.is_empty() || sig.is_empty() {
+        return;
+    }
+    let mut guard = GEMINI_THOUGHT_SIGNATURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (order, map) = &mut *guard;
+    if !map.contains_key(cid) {
+        if order.len() >= MAX_CACHED_THOUGHT_SIGNATURES
+            && let Some(evicted) = order.pop_front()
+        {
+            map.remove(&evicted);
+        }
+        order.push_back(cid.to_string());
+    }
+    map.insert(cid.to_string(), sig.to_string());
+}
+
+pub(crate) fn lookup_gemini_thought_signature(call_id: &str) -> Option<String> {
+    let cid = call_id.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    let guard = GEMINI_THOUGHT_SIGNATURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.1.get(cid).cloned()
+}
+
 fn build_text_payload(
     messages: &[ChatMessage],
     json_mode: bool,
@@ -53,16 +93,18 @@ fn build_text_payload(
                 }
             }
             ChatRole::User | ChatRole::Tool => {
-                contents.push(json!({
-                    "role": "user",
-                    "parts": [{ "text": msg.content }]
-                }));
+                push_or_merge_gemini_parts(
+                    &mut contents,
+                    "user",
+                    vec![json!({ "text": msg.content })],
+                );
             }
             ChatRole::Assistant => {
-                contents.push(json!({
-                    "role": "model",
-                    "parts": [{ "text": msg.content }]
-                }));
+                push_or_merge_gemini_parts(
+                    &mut contents,
+                    "model",
+                    vec![json!({ "text": msg.content })],
+                );
             }
         }
     }
@@ -159,10 +201,7 @@ fn build_multimodal_payload(
                         out
                     }
                 };
-                contents.push(json!({
-                    "role": role,
-                    "parts": parts
-                }));
+                push_or_merge_gemini_parts(&mut contents, role, parts);
             }
         }
     }
@@ -266,12 +305,19 @@ fn build_tool_payload(req: &ToolCompletionRequest) -> AppResult<serde_json::Valu
                 if let Some(calls) = msg.tool_calls.as_ref() {
                     for tc in calls {
                         call_id_to_name.insert(tc.id.clone(), tc.name.clone());
-                        parts.push(json!({
-                            "functionCall": {
-                                "name": tc.name,
-                                "args": parse_gemini_args_object(&tc.arguments_json),
-                            }
-                        }));
+                        let mut fc_obj = serde_json::Map::new();
+                        if !tc.id.trim().is_empty() {
+                            fc_obj.insert("id".to_string(), json!(tc.id));
+                        }
+                        fc_obj.insert("name".to_string(), json!(tc.name));
+                        fc_obj.insert("args".to_string(), parse_gemini_args_object(&tc.arguments_json));
+
+                        let mut part_obj = serde_json::Map::new();
+                        part_obj.insert("functionCall".to_string(), serde_json::Value::Object(fc_obj));
+                        if let Some(sig) = lookup_gemini_thought_signature(&tc.id) {
+                            part_obj.insert("thoughtSignature".to_string(), json!(sig));
+                        }
+                        parts.push(serde_json::Value::Object(part_obj));
                     }
                 }
                 if parts.is_empty() {
@@ -298,14 +344,22 @@ fn build_tool_payload(req: &ToolCompletionRequest) -> AppResult<serde_json::Valu
                         _ => json!({ "result": msg.content }),
                     }
                 };
+                let mut fr_obj = serde_json::Map::new();
+                if let Some(cid) = msg
+                    .tool_call_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    fr_obj.insert("id".to_string(), json!(cid));
+                }
+                fr_obj.insert("name".to_string(), json!(fn_name));
+                fr_obj.insert("response".to_string(), response_obj);
                 push_or_merge_gemini_parts(
                     &mut contents,
                     "user",
                     vec![json!({
-                        "functionResponse": {
-                            "name": fn_name,
-                            "response": response_obj,
-                        }
+                        "functionResponse": serde_json::Value::Object(fr_obj)
                     })],
                 );
             }
@@ -376,6 +430,7 @@ fn build_tool_payload(req: &ToolCompletionRequest) -> AppResult<serde_json::Valu
 struct GeminiModelsResponse {
     #[serde(default)]
     models: Vec<GeminiModelEntry>,
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -442,6 +497,8 @@ struct GeminiFunctionCall {
 struct GeminiPart {
     text: Option<String>,
     thought: Option<bool>,
+    #[serde(alias = "thought_signature")]
+    thought_signature: Option<String>,
     function_call: Option<GeminiFunctionCall>,
 }
 
@@ -585,6 +642,8 @@ impl GeminiProvider {
         let mut text_parts = Vec::new();
         let mut reasoning_parts = Vec::new();
         let mut tool_calls = Vec::new();
+        let turn_uid = uuid::Uuid::now_v7().simple().to_string();
+        let mut pending_thought_sig: Option<String> = None;
 
         if let Some(content) = first.and_then(|c| c.content) {
             for (idx, part) in content.parts.into_iter().enumerate() {
@@ -601,7 +660,14 @@ impl GeminiProvider {
                     let id = fc
                         .id
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("gemini_call_{idx}"));
+                        .unwrap_or_else(|| format!("gemini_call_{turn_uid}_{idx}"));
+                    if let Some(sig) = part
+                        .thought_signature
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| pending_thought_sig.take())
+                    {
+                        record_gemini_thought_signature(&id, &sig);
+                    }
                     let args_val = fc.args.unwrap_or_else(|| json!({}));
                     let arguments_json =
                         serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
@@ -610,6 +676,8 @@ impl GeminiProvider {
                         name: fc.name,
                         arguments_json,
                     });
+                } else if let Some(sig) = part.thought_signature.filter(|s| !s.trim().is_empty()) {
+                    pending_thought_sig = Some(sig);
                 }
             }
         }
@@ -654,45 +722,72 @@ impl ChatProvider for GeminiProvider {
 
     async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
         let cancel = CancellationToken::new();
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-
-        let url = format!("{}/models", gemini_base_url(&self.base_url));
-        let resp = send_with_retry(
-            self.transport.as_ref(),
-            TransportRequest {
-                method: TransportMethod::Get,
-                url,
-                headers: gemini_headers(&self.api_key),
-                body: None,
-                timeout: Some(Duration::from_secs(20)),
-            },
-            &self.retry,
-            &cancel,
-        )
-        .await?;
-
-        let parsed: GeminiModelsResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| AppError::http(format!("Invalid Gemini models payload: {e}")))?;
-
+        let base_models_url = format!("{}/models", gemini_base_url(&self.base_url));
         let mut seen = HashSet::new();
+        let mut seen_tokens = HashSet::new();
         let mut models = Vec::new();
-        for entry in parsed.models {
-            if !entry.supported_generation_methods.is_empty()
-                && !entry
-                    .supported_generation_methods
-                    .iter()
-                    .any(|m| m == "generateContent")
-            {
-                continue;
+        let mut page_token: Option<String> = None;
+
+        for _ in 0..MAX_GEMINI_MODEL_PAGES {
+            let url = match page_token.as_deref() {
+                None => base_models_url.clone(),
+                Some(tok) => {
+                    if let Ok(mut parsed_url) = reqwest::Url::parse(&base_models_url) {
+                        parsed_url.query_pairs_mut().append_pair("pageToken", tok);
+                        parsed_url.into()
+                    } else {
+                        format!("{base_models_url}?pageToken={tok}")
+                    }
+                }
+            };
+
+            let resp = send_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                TransportRequest {
+                    method: TransportMethod::Get,
+                    url,
+                    headers: gemini_headers(&self.api_key),
+                    body: None,
+                    timeout: Some(Duration::from_secs(20)),
+                },
+                &self.retry,
+                &cancel,
+            )
+            .await?;
+
+            let parsed: GeminiModelsResponse = serde_json::from_slice(&resp.body)
+                .map_err(|e| AppError::http(format!("Invalid Gemini models payload: {e}")))?;
+
+            for entry in parsed.models {
+                if !entry.supported_generation_methods.is_empty()
+                    && !entry
+                        .supported_generation_methods
+                        .iter()
+                        .any(|m| m == "generateContent")
+                {
+                    continue;
+                }
+                let id = entry
+                    .name
+                    .strip_prefix("models/")
+                    .unwrap_or(&entry.name)
+                    .to_string();
+                if !id.is_empty() && seen.insert(id.clone()) {
+                    let caps = self.capabilities(&id);
+                    models.push(ModelInfo { id, caps });
+                }
             }
-            let id = entry
-                .name
-                .strip_prefix("models/")
-                .unwrap_or(&entry.name)
-                .to_string();
-            if !id.is_empty() && seen.insert(id.clone()) {
-                let caps = self.capabilities(&id);
-                models.push(ModelInfo { id, caps });
+
+            match parsed
+                .next_page_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+            {
+                Some(tok) if seen_tokens.insert(tok.clone()) => {
+                    page_token = Some(tok);
+                }
+                _ => break,
             }
         }
         Ok(models)
@@ -718,7 +813,6 @@ impl ChatProvider for GeminiProvider {
         req: TextCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
         let url = format!(
             "{}/models/{model_id}:generateContent",
@@ -741,8 +835,9 @@ impl ChatProvider for GeminiProvider {
             })
         };
 
-        let resp = match send_with_retry(
+        let resp = match send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             build_req(req.json_mode)?,
             &self.retry,
             &cancel,
@@ -756,8 +851,9 @@ impl ChatProvider for GeminiProvider {
                     && (err.message.starts_with("HTTP 400")
                         || err.message.starts_with("HTTP 422")) =>
             {
-                send_with_retry(
+                send_with_retry_limited(
                     self.transport.as_ref(),
+                    &self.limiter,
                     build_req(false)?,
                     &self.retry,
                     &cancel,
@@ -775,7 +871,6 @@ impl ChatProvider for GeminiProvider {
         req: MultimodalCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
         let url = format!(
             "{}/models/{model_id}:generateContent",
@@ -783,8 +878,9 @@ impl ChatProvider for GeminiProvider {
         );
         let body = build_multimodal_payload(&req.messages, req.temperature, req.max_tokens)?;
 
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -805,7 +901,6 @@ impl ChatProvider for GeminiProvider {
         req: ToolCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<ToolCompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
         let url = format!(
             "{}/models/{model_id}:generateContent",
@@ -813,8 +908,9 @@ impl ChatProvider for GeminiProvider {
         );
         let body = build_tool_payload(&req)?;
 
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -839,7 +935,6 @@ impl GeminiProvider {
         tx: mpsc::UnboundedSender<ChatEvent>,
         idle_timeout: Duration,
     ) -> AppResult<Option<Usage>> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let body = build_text_payload(&req.messages, false, req.temperature, req.max_tokens)?;
         let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
         let url = format!(
@@ -847,8 +942,9 @@ impl GeminiProvider {
             gemini_base_url(&self.base_url)
         );
 
-        let mut stream = send_stream_with_retry(
+        let (mut stream, _stream_permit) = send_stream_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -876,7 +972,7 @@ impl GeminiProvider {
                 next = tokio::time::timeout(idle_timeout, stream.next()) => {
                     match next {
                         Ok(Some(Ok(bytes))) => {
-                            for payload in parser.push(&bytes) {
+                            for payload in parser.try_push(&bytes)? {
                                 Self::handle_sse_payload(&payload, &mut last_usage, &mut emit)?;
                             }
                         }
@@ -1368,5 +1464,184 @@ mod tests {
             body["contents"][2]["parts"][0]["functionResponse"]["response"]["hits"][0]["paperId"],
             "paper-42"
         );
+        assert_eq!(body["contents"][1]["parts"][0]["functionCall"]["id"], "g1");
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["id"],
+            "g1"
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_thought_signature_merges_consecutive_roles_and_paginates_models() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{Request, Respond};
+
+        // 1. Consecutive same-role messages merge in both text and multimodal payloads
+        let text_body = build_text_payload(
+            &[
+                ChatMessage::user("Part A"),
+                ChatMessage::user("Part B"),
+                ChatMessage::assistant("Reply 1"),
+                ChatMessage::assistant("Reply 2"),
+            ],
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let text_contents = text_body["contents"].as_array().unwrap();
+        assert_eq!(text_contents.len(), 2);
+        assert_eq!(text_contents[0]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(text_contents[1]["parts"].as_array().unwrap().len(), 2);
+
+        let mm_body = build_multimodal_payload(
+            &[
+                MultimodalMessage {
+                    role: ChatRole::User,
+                    content: MultimodalContent::Text("Prompt".to_string()),
+                },
+                MultimodalMessage {
+                    role: ChatRole::User,
+                    content: MultimodalContent::Parts(vec![VisionContentPart::ImageUrl {
+                        image_url: ImageUrlDetail {
+                            url: "data:image/png;base64,QUJD".to_string(),
+                        },
+                    }]),
+                },
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        let mm_contents = mm_body["contents"].as_array().unwrap();
+        assert_eq!(mm_contents.len(), 1);
+        assert_eq!(mm_contents[0]["parts"].as_array().unwrap().len(), 2);
+
+        // 2. Round-trip thoughtSignature + call id across 2 tool rounds
+        let server = MockServer::start().await;
+        let round_calls = Arc::new(AtomicUsize::new(0));
+        struct TwoRoundGemini(Arc<AtomicUsize>);
+        impl Respond for TwoRoundGemini {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "candidates": [{
+                            "finishReason": "STOP",
+                            "content": {
+                                "role": "model",
+                                "parts": [{
+                                    "functionCall": {
+                                        "id": "fc_sig_1",
+                                        "name": "rag_search_scope",
+                                        "args": { "query": "fft" }
+                                    },
+                                    "thoughtSignature": "OPAQUE_SIG_XYZ_99"
+                                }]
+                            }
+                        }]
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "candidates": [{
+                            "finishReason": "STOP",
+                            "content": {
+                                "role": "model",
+                                "parts": [{ "text": "Done with signature." }]
+                            }
+                        }]
+                    }))
+                }
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-pro:generateContent"))
+            .respond_with(TwoRoundGemini(Arc::clone(&round_calls)))
+            .mount(&server)
+            .await;
+
+        let provider = make_gemini(&server.uri());
+        let r1 = provider
+            .complete_with_tools(
+                ToolCompletionRequest {
+                    model: "gemini-2.5-pro".to_string(),
+                    messages: vec![ToolChatMessage::user("Explain FFT")],
+                    tools: vec![],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.tool_calls[0].id, "fc_sig_1");
+
+        let _r2 = provider
+            .complete_with_tools(
+                ToolCompletionRequest {
+                    model: "gemini-2.5-pro".to_string(),
+                    messages: vec![
+                        ToolChatMessage::user("Explain FFT"),
+                        ToolChatMessage::assistant_tool_calls("", r1.tool_calls.clone()),
+                        ToolChatMessage::tool_result("fc_sig_1", "rag_search_scope", "chunk", false),
+                    ],
+                    tools: vec![],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let recorded = server.received_requests().await.unwrap();
+        let req2_body: serde_json::Value = serde_json::from_slice(&recorded[1].body).unwrap();
+        assert_eq!(
+            req2_body["contents"][1]["parts"][0]["thoughtSignature"],
+            "OPAQUE_SIG_XYZ_99"
+        );
+        assert_eq!(
+            req2_body["contents"][1]["parts"][0]["functionCall"]["id"],
+            "fc_sig_1"
+        );
+        assert_eq!(
+            req2_body["contents"][2]["parts"][0]["functionResponse"]["id"],
+            "fc_sig_1"
+        );
+
+        // 3. list_models consumes nextPageToken across pages
+        server.reset().await;
+        struct PagedGeminiModels;
+        impl Respond for PagedGeminiModels {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                if req.url.query() == Some("pageToken=tok2") {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "models": [{
+                            "name": "models/gemini-2.5-pro",
+                            "supportedGenerationMethods": ["generateContent"]
+                        }]
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "models": [{
+                            "name": "models/gemini-2.5-flash",
+                            "supportedGenerationMethods": ["generateContent"]
+                        }],
+                        "nextPageToken": "tok2"
+                    }))
+                }
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/v1beta/models"))
+            .respond_with(PagedGeminiModels)
+            .mount(&server)
+            .await;
+
+        let all_models = provider.list_models().await.unwrap();
+        let ids: Vec<&str> = all_models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
     }
 }

@@ -1,7 +1,16 @@
-import { Fragment, useEffect, useMemo, useRef, type ComponentProps } from "react";
+import {
+  createContext,
+  Fragment,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { BookmarkCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -46,6 +55,45 @@ interface TextReaderProps {
 
 function normalizeHeading(text: string): string {
   return text.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function escapeCssAttr(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+interface HeadingContextValue {
+  sectionByTitle: Map<string, SectionNode>;
+  activeSectionId: string | null;
+}
+
+const HeadingContext = createContext<HeadingContextValue>({
+  sectionByTitle: new Map(),
+  activeSectionId: null,
+});
+
+function createHeadingRenderer(Tag: "h1" | "h2" | "h3" | "h4") {
+  return function TextReaderHeading({ children }: { children?: ReactNode }) {
+    const { sectionByTitle, activeSectionId } = useContext(HeadingContext);
+    const raw = normalizeHeading(extractNodeText(children));
+    const matched = sectionByTitle.get(raw);
+    const isHighlighted = Boolean(matched && activeSectionId === matched.id);
+
+    return (
+      <Tag
+        data-section-id={matched?.id}
+        data-page-start={matched?.pageStart}
+        className={cn(
+          "scroll-mt-4 transition-colors",
+          isHighlighted && "rounded-md bg-primary/15 px-2 py-0.5 ring-1 ring-primary/40",
+        )}
+      >
+        {children}
+      </Tag>
+    );
+  };
 }
 
 function extractNodeText(children: unknown): string {
@@ -111,10 +159,12 @@ export function TextReader({
 
     let target: Element | null = null;
     if (activeSection) {
-      target = root.querySelector(`[data-section-id="${activeSection.id}"]`);
+      target = root.querySelector(`[data-section-id="${escapeCssAttr(activeSection.id)}"]`);
     }
     if (!target) {
-      target = root.querySelector(`[data-page-start="${currentPage}"]`);
+      target = root.querySelector(
+        `[data-page-start="${escapeCssAttr(String(currentPage))}"]`,
+      );
     }
     if (!target && activeCitation) {
       target = citationHighlightRef.current;
@@ -133,6 +183,24 @@ export function TextReader({
     return map;
   }, [sections]);
 
+  const markdownComponents = useMemo<Components>(
+    () => ({
+      h1: createHeadingRenderer("h1"),
+      h2: createHeadingRenderer("h2"),
+      h3: createHeadingRenderer("h3"),
+      h4: createHeadingRenderer("h4"),
+    }),
+    [],
+  );
+
+  const headingContextValue = useMemo<HeadingContextValue>(
+    () => ({
+      sectionByTitle,
+      activeSectionId: activeSection?.id ?? null,
+    }),
+    [activeSection?.id, sectionByTitle],
+  );
+
   const normalizedText = useMemo(
     () => (kind !== "txt" && textContent ? normalizeKnowStarMarkdown(textContent) : ""),
     [kind, textContent],
@@ -148,26 +216,6 @@ export function TextReader({
       </div>
     );
   }
-
-  const makeHeading = (Tag: "h1" | "h2" | "h3" | "h4") =>
-    function Heading({ children }: { children?: React.ReactNode }) {
-      const raw = normalizeHeading(extractNodeText(children));
-      const matched = sectionByTitle.get(raw);
-      const isHighlighted = matched && activeSection?.id === matched.id;
-
-      return (
-        <Tag
-          data-section-id={matched?.id}
-          data-page-start={matched?.pageStart}
-          className={cn(
-            "scroll-mt-4 transition-colors",
-            isHighlighted && "rounded-md bg-primary/15 px-2 py-0.5 ring-1 ring-primary/40",
-          )}
-        >
-          {children}
-        </Tag>
-      );
-    };
 
   return (
     <div ref={containerRef} className="h-full overflow-y-auto p-6" data-testid="text-reader">
@@ -223,18 +271,15 @@ export function TextReader({
             </pre>
           ) : (
             <div className="ks-prose ks-glass-dense select-text rounded-xl border border-border p-6">
-              <ReactMarkdown
-                remarkPlugins={TEXT_READER_REMARK_PLUGINS}
-                rehypePlugins={TEXT_READER_REHYPE_PLUGINS}
-                components={{
-                  h1: makeHeading("h1"),
-                  h2: makeHeading("h2"),
-                  h3: makeHeading("h3"),
-                  h4: makeHeading("h4"),
-                }}
-              >
-                {normalizedText}
-              </ReactMarkdown>
+              <HeadingContext.Provider value={headingContextValue}>
+                <ReactMarkdown
+                  remarkPlugins={TEXT_READER_REMARK_PLUGINS}
+                  rehypePlugins={TEXT_READER_REHYPE_PLUGINS}
+                  components={markdownComponents}
+                >
+                  {normalizedText}
+                </ReactMarkdown>
+              </HeadingContext.Provider>
             </div>
           )
         ) : (
@@ -243,14 +288,6 @@ export function TextReader({
             className="ks-glass-surface rounded-2xl border p-6 text-center text-sm text-muted-foreground"
           >
             {t("reader.textEmpty")}
-          </div>
-        )}
-
-        {sections.length > 0 && (
-          <div className="sr-only" aria-hidden="true">
-            {sections.map((sec) => (
-              <span key={sec.id} data-section-id={sec.id} data-page-start={sec.pageStart} />
-            ))}
           </div>
         )}
       </div>

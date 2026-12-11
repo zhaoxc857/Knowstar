@@ -171,11 +171,117 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
     expect(screen.getByTestId("memory-row-mem_1")).toBeInTheDocument();
     expect(screen.getByTestId("memory-row-mem_2")).toBeInTheDocument();
 
-    // Delete mem_2 explicitly
+    // Delete mem_2 explicitly via ConfirmModal confirmation
     fireEvent.click(screen.getByTestId("memory-delete-btn-mem_2"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByTestId("memory-row-mem_2")).not.toBeInTheDocument(),
     );
+  });
+
+  it("blocks unpinned clear when scoped ID is empty or only global unpinned memories exist, renders course/project selectors, and surfaces query errors", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const globalUnpinned: AgentMemoryRecord = {
+      id: "mem_global_1",
+      scopeKind: "global",
+      scopeId: "",
+      category: "preference",
+      memoryKey: "pref_concise",
+      content: "Keep derivations concise.",
+      sourceAgentId: null,
+      confidence: 0.9,
+      pinned: false,
+      accessCount: 1,
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+    const coursePinned: AgentMemoryRecord = {
+      id: "mem_course_pinned",
+      scopeKind: "course",
+      scopeId: "c_alg",
+      category: "weakness_profile",
+      memoryKey: "wp_dp",
+      content: "Struggles with DP state transitions.",
+      sourceAgentId: null,
+      confidence: 0.88,
+      pinned: true,
+      accessCount: 2,
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+    let shouldFailList = false;
+
+    mockIPC((cmd) => {
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c_alg",
+            title: "Algorithms 101",
+            description: null,
+            isImplicit: false,
+            materialCount: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "research_project_list") {
+        return [
+          {
+            id: "rp_sparse",
+            title: "Sparse Routing Study",
+            description: null,
+            paperCount: 3,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "agent_memories_list") {
+        if (shouldFailList) {
+          throw { code: "db", message: "ledger offline" };
+        }
+        return [coursePinned, globalUnpinned];
+      }
+      return undefined;
+    });
+
+    const { unmount } = renderWithProviders(<AgentMemoryModal isOpen onClose={vi.fn()} />);
+    expect(await screen.findByTestId("agent-memory-modal")).toBeInTheDocument();
+
+    // Switch to Course scope with empty scopeId -> Clear Unpinned MUST be disabled to prevent scopeId=null wipe
+    fireEvent.click(screen.getByTestId("memory-scope-tab-course"));
+    await waitFor(() =>
+      expect(screen.getByTestId("memory-scope-id-filter").tagName).toBe("SELECT"),
+    );
+    const scopeSelect = screen.getByTestId("memory-scope-id-filter") as HTMLSelectElement;
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "Algorithms 101" })).toBeInTheDocument(),
+    );
+    expect(scopeSelect.value).toBe("");
+    expect(screen.getByTestId("memory-clear-unpinned-btn")).toBeDisabled();
+
+    // Select c_alg -> only coursePinned belongs to c_alg (globalUnpinned is mixed in via includeGlobal), so Clear Unpinned stays disabled!
+    fireEvent.change(scopeSelect, { target: { value: "c_alg" } });
+    await screen.findByTestId("memory-row-mem_course_pinned");
+    expect(screen.getByTestId("memory-row-mem_global_1")).toBeInTheDocument();
+    expect(screen.getByTestId("memory-clear-unpinned-btn")).toBeDisabled();
+
+    // Switch to Research Project scope -> dropdown populates from research_project_list & clears previous course ID
+    fireEvent.click(screen.getByTestId("memory-scope-tab-research_project"));
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "Sparse Routing Study" })).toBeInTheDocument(),
+    );
+    const projSelect = screen.getByTestId("memory-scope-id-filter") as HTMLSelectElement;
+    expect(projSelect.value).toBe("");
+    expect(screen.getByTestId("memory-clear-unpinned-btn")).toBeDisabled();
+    unmount();
+
+    // Verify query error banner renders cleanly
+    shouldFailList = true;
+    renderWithProviders(<AgentMemoryModal isOpen onClose={vi.fn()} />);
+    expect(await screen.findByTestId("memory-query-error")).toHaveTextContent("ledger offline");
   });
 
   it("SpecializedAgentModal exposes EpistemicMode switcher & scoped AgentMemoryModal without resetting active session", async () => {

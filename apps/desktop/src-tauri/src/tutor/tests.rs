@@ -1006,3 +1006,153 @@ async fn kp_context_excludes_soft_deleted_material_prereqs_and_keeps_active_or_u
         "soft-deleted material prereq must not leak into tutor prompt: {user_msg}"
     );
 }
+
+#[tokio::test]
+async fn general_tutor_rejects_specialized_agent_session_and_preserves_mid_stream_error_usage() {
+    let tmp = tempdir().unwrap();
+    let mut conn = open_db(&tmp.path().join("stream_guard_usage.db")).unwrap();
+    let _fx = seed_fixtures(&mut conn);
+    let state = build_state(conn, tmp.path(), false);
+
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+
+    // 1. Specialized agent session (`socratic-coach`) MUST be rejected by `tutor_send_with_emitter`
+    let specialized_sid = {
+        let conn = state.db.lock().unwrap();
+        let row = crate::tutor::repo::agent_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("global".to_string()),
+                ..Default::default()
+            },
+            "socratic-coach",
+            "{}",
+        )
+        .unwrap();
+        row.session.id
+    };
+
+    let cross_talk_err = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: specialized_sid.clone(),
+            content: "Try hijacking specialized agent session".to_string(),
+            ..Default::default()
+        },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_talk_err.code, "invalid_input");
+    assert!(cross_talk_err.message.contains("socratic-coach"));
+    {
+        let conn = state.db.lock().unwrap();
+        assert!(
+            tutor_session_get(&conn, &specialized_sid)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+    }
+
+    // 2. Mid-stream error after partial delta + usage preserves tokens, records actual fallback role (`Reasoner` -> `Main`), and updates `updated_at`
+    let general_sess = {
+        let conn = state.db.lock().unwrap();
+        let created = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("global".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE tutor_session SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+            [&created.id],
+        )
+        .unwrap();
+        created
+    };
+
+    let mid_err_sse = concat!(
+        "data: {\"id\":\"e1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial derivation before upstream cut\"}}],\"usage\":{\"prompt_tokens\":88,\"completion_tokens\":19,\"total_tokens\":107}}\n\n",
+        "data: {\"error\":{\"message\":\"context quota exceeded mid-stream\",\"type\":\"server_error\"}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(mid_err_sse),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let done_notify = Arc::new(Notify::new());
+    let dn_clone = Arc::clone(&done_notify);
+    let events: Arc<Mutex<Vec<TutorStreamEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_clone = Arc::clone(&events);
+    let emitter: TutorEmitter = Arc::new(move |ev| {
+        let is_terminal = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
+        ev_clone.lock().unwrap().push(ev);
+        if is_terminal {
+            dn_clone.notify_one();
+        }
+    });
+
+    let _ack = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: general_sess.id.clone(),
+            content: "Derive SVD step by step".to_string(),
+            // Request unconfigured Reasoner -> falls back to Main and must record usage under "main"!
+            role: Some(ModelRole::Reasoner),
+            ..Default::default()
+        },
+        emitter,
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
+        .await
+        .expect("mid-stream error should emit terminal Error event");
+
+    let recorded = events.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|e| matches!(e, TutorStreamEvent::Error(_))),
+        "expected Error stream event, got {recorded:?}"
+    );
+
+    {
+        let conn = state.db.lock().unwrap();
+        let detail = tutor_session_get(&conn, &general_sess.id).unwrap();
+        assert_ne!(
+            detail.session.updated_at, "2020-01-01T00:00:00.000Z",
+            "mid-stream error must still update session.updated_at"
+        );
+        assert_eq!(detail.messages.len(), 2);
+        assert!(
+            detail.messages[1]
+                .content
+                .contains("Partial derivation before upstream cut")
+        );
+        assert_eq!(detail.messages[1].token_in, 88);
+        assert_eq!(detail.messages[1].token_out, 19);
+
+        let (recorded_role, p_tok, c_tok): (String, i64, i64) = conn
+            .query_row(
+                "SELECT role, prompt_tokens, completion_tokens FROM llm_usage ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(recorded_role, "main");
+        assert_eq!(p_tok, 88);
+        assert_eq!(c_tok, 19);
+    }
+}

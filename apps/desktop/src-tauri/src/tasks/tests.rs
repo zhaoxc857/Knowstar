@@ -1176,8 +1176,10 @@ async fn cost_estimator_task_cancel_and_step_kinds_validate_render_vision() {
     let rendered = execute_render_step(&render_step, &env, &ctx).unwrap();
     assert_eq!(rendered["text"], "# Rendered Limits");
 
-    let img_path = dir.path().join("sample.png");
-    std::fs::write(&img_path, b"PNG_BYTES").unwrap();
+    let materials_dir = dir.path().join("materials");
+    std::fs::create_dir_all(&materials_dir).unwrap();
+    let img_path = materials_dir.join("sample.png");
+    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nPNG_BYTES").unwrap();
     let vis_step = SkillStepDef {
         id: "vis".to_string(),
         step_use: StepKind::Vision,

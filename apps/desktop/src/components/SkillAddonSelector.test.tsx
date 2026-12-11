@@ -368,4 +368,41 @@ describe("SkillAddonSelector", () => {
     expect(alert).toHaveAttribute("role", "alert");
     expect(alert.textContent).toContain("toggle blocked");
   });
+
+  it("preserves concurrent chip changes made while skill_toggle is awaiting IPC", async () => {
+    let resolveToggle!: (s: SkillView) => void;
+    const enabledChip = makeSkill({ id: "community.fast-chip", enabled: true });
+    const disabledSkill = makeSkill({ id: "community.slow-enable", enabled: false });
+
+    mockIPC((cmd) => {
+      if (cmd === "skill_list") {
+        return [enabledChip, disabledSkill];
+      }
+      if (cmd === "skill_toggle") {
+        return new Promise<SkillView>((resolve) => {
+          resolveToggle = resolve;
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SelectorHarness />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    fireEvent.click(await screen.findByTestId("skill-addon-popover-trigger"));
+    fireEvent.click(await screen.findByTestId("skill-addon-enable-community.slow-enable"));
+
+    // While skill_toggle is still in flight, user selects community.fast-chip
+    fireEvent.click(screen.getByTestId("skill-addon-chip-community.fast-chip"));
+    expect(screen.getByTestId("selected-ids-readout").textContent).toBe("community.fast-chip");
+
+    resolveToggle({ ...disabledSkill, enabled: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("selected-ids-readout").textContent).toBe(
+        "community.fast-chip,community.slow-enable",
+      ),
+    );
+  });
 });

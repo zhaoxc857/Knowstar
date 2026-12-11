@@ -7,10 +7,12 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::error::{AppError, AppResult};
+use crate::research::bibtex::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
-use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc};
-use super::{ExportFormat, ExportResult};
+use super::image_util::read_bounded_local_image;
+use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc_with_bib};
+use super::{ExportFormat, ExportResult, atomic_write_bytes, atomic_write_file};
 
 pub fn export_markdown(
     content_md: &str,
@@ -21,21 +23,40 @@ pub fn export_markdown(
     artifact_count: usize,
     allowed_asset_root: Option<&Path>,
 ) -> AppResult<ExportResult> {
-    let preprocessed = preprocess_knowstar_doc(
+    export_markdown_with_bibliography(
         content_md,
         citations,
+        None,
+        include_citations,
+        out_lang,
+        output_path,
+        artifact_count,
+        allowed_asset_root,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_markdown_with_bibliography(
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    bibliography: Option<&AcademicBibliography>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    allowed_asset_root: Option<&Path>,
+) -> AppResult<ExportResult> {
+    let preprocessed = preprocess_knowstar_doc_with_bib(
+        content_md,
+        citations,
+        bibliography,
         include_citations,
         out_lang,
         PreprocessTarget::Markdown,
         allowed_asset_root,
     );
 
-    std::fs::write(output_path, preprocessed.markdown.as_bytes())
-        .map_err(|e| AppError::export_failed(format!("Failed to write Markdown export: {e}")))?;
-
-    let bytes_written = std::fs::metadata(output_path)
-        .map(|m| m.len())
-        .unwrap_or(preprocessed.markdown.len() as u64);
+    let bytes_written = atomic_write_bytes(output_path, preprocessed.markdown.as_bytes())?;
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().into_owned(),
@@ -58,19 +79,40 @@ pub fn export_markdown_zip(
     artifact_count: usize,
     allowed_asset_root: Option<&Path>,
 ) -> AppResult<ExportResult> {
-    let preprocessed = preprocess_knowstar_doc(
+    export_markdown_zip_with_bibliography(
+        doc_stem,
         content_md,
         citations,
+        None,
+        include_citations,
+        out_lang,
+        output_path,
+        artifact_count,
+        allowed_asset_root,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_markdown_zip_with_bibliography(
+    doc_stem: &str,
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    bibliography: Option<&AcademicBibliography>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    allowed_asset_root: Option<&Path>,
+) -> AppResult<ExportResult> {
+    let preprocessed = preprocess_knowstar_doc_with_bib(
+        content_md,
+        citations,
+        bibliography,
         include_citations,
         out_lang,
         PreprocessTarget::MarkdownZip,
         allowed_asset_root,
     );
-
-    let file = std::fs::File::create(output_path)
-        .map_err(|e| AppError::export_failed(format!("Failed to create ZIP archive: {e}")))?;
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     let safe_stem: String = doc_stem
         .chars()
@@ -90,32 +132,42 @@ pub fn export_markdown_zip(
         format!("{safe_stem}.md")
     };
 
-    zip.start_file(&md_entry, options)
-        .map_err(|e| AppError::export_failed(format!("ZIP start_file failed: {e}")))?;
-    zip.write_all(preprocessed.markdown.as_bytes())
-        .map_err(|e| AppError::export_failed(format!("ZIP write failed: {e}")))?;
-
+    let mut prepared_assets: Vec<(&str, Vec<u8>)> = Vec::with_capacity(preprocessed.assets.len());
     for asset in &preprocessed.assets {
         let bytes = if let Some(ref transcoded) = asset.transcoded_bytes {
             transcoded.clone()
         } else {
-            std::fs::read(&asset.source_path).map_err(|e| {
+            read_bounded_local_image(&asset.source_path).map_err(|e| {
                 AppError::export_failed(format!(
                     "Failed to read asset {}: {e}",
                     asset.source_path.display()
                 ))
             })?
         };
-        zip.start_file(&asset.archive_rel_path, options)
-            .map_err(|e| AppError::export_failed(format!("ZIP asset start_file failed: {e}")))?;
-        zip.write_all(&bytes)
-            .map_err(|e| AppError::export_failed(format!("ZIP asset write failed: {e}")))?;
+        prepared_assets.push((&asset.archive_rel_path, bytes));
     }
 
-    zip.finish()
-        .map_err(|e| AppError::export_failed(format!("Failed to finalize ZIP archive: {e}")))?;
+    let bytes_written = atomic_write_file(output_path, |file| {
+        let mut zip = ZipWriter::new(&mut *file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+        zip.start_file(&md_entry, options)
+            .map_err(|e| AppError::export_failed(format!("ZIP start_file failed: {e}")))?;
+        zip.write_all(preprocessed.markdown.as_bytes())
+            .map_err(|e| AppError::export_failed(format!("ZIP write failed: {e}")))?;
+
+        for (rel_path, bytes) in &prepared_assets {
+            zip.start_file(*rel_path, options).map_err(|e| {
+                AppError::export_failed(format!("ZIP asset start_file failed: {e}"))
+            })?;
+            zip.write_all(bytes)
+                .map_err(|e| AppError::export_failed(format!("ZIP asset write failed: {e}")))?;
+        }
+
+        zip.finish()
+            .map_err(|e| AppError::export_failed(format!("Failed to finalize ZIP archive: {e}")))?;
+        Ok(())
+    })?;
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().into_owned(),

@@ -13,6 +13,13 @@ function stageToTab(stage: LearningStage): string {
   return stage === "learn" ? "generate" : stage;
 }
 
+export function formatLocalDateYmd(d = new Date()): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 export function HomePage() {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
@@ -29,9 +36,10 @@ export function HomePage() {
     queryFn: async () => (await api.courseList(false)) ?? [],
   });
 
+  const todayStr = formatLocalDateYmd();
   const todayTasksQuery = useQuery({
-    queryKey: ["todayTasks"],
-    queryFn: async () => (await api.homeTodayTasks()) ?? [],
+    queryKey: ["todayTasks", todayStr],
+    queryFn: async () => (await api.homeTodayTasks(todayStr)) ?? [],
   });
 
   const toggleTaskMutation = useMutation({

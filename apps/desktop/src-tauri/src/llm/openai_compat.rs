@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::llm::gateway::{
-    RetryConfig, acquire_permit, map_http_status_error, send_stream_with_retry, send_with_retry,
+    RetryConfig, map_http_status_error, send_stream_with_retry_limited, send_with_retry,
+    send_with_retry_limited,
 };
 use crate::llm::sse::SseParser;
 use crate::llm::transport::{DirectHttpTransport, Transport, TransportMethod, TransportRequest};
@@ -34,7 +35,7 @@ struct ModelEntry {
     id: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 struct StreamOptions {
     include_usage: bool,
 }
@@ -44,11 +45,104 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
     stream: bool,
-    stream_options: StreamOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireErrorDetail {
+    message: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    code: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum WireStreamError {
+    Detail(WireErrorDetail),
+    Message(String),
+}
+
+fn map_wire_stream_error(err: WireStreamError) -> AppError {
+    match err {
+        WireStreamError::Message(msg) => {
+            let clean = msg.trim();
+            AppError::http(if clean.is_empty() {
+                "Upstream stream error".to_string()
+            } else {
+                clean.to_string()
+            })
+        }
+        WireStreamError::Detail(detail) => {
+            let msg = detail
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Upstream stream error")
+                .to_string();
+            let numeric_code = detail.code.as_ref().and_then(|v| {
+                v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+            });
+            if let Some(status) = numeric_code.filter(|c| (400..=599).contains(c)) {
+                return map_http_status_error(status, &msg, None);
+            }
+            let code_hint = detail
+                .code
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let kind_hint = detail.kind.unwrap_or_default().to_ascii_lowercase();
+            let combined = format!("{kind_hint} {code_hint}");
+            if combined.contains("auth")
+                || combined.contains("invalid_api_key")
+                || combined.contains("permission")
+                || combined.contains("unauthorized")
+            {
+                AppError::auth(msg)
+            } else if combined.contains("rate_limit")
+                || combined.contains("insufficient_quota")
+                || combined.contains("too_many_requests")
+            {
+                AppError::rate_limited(msg)
+            } else {
+                AppError::http(msg)
+            }
+        }
+    }
+}
+
+pub(crate) fn is_openai_native_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("deepseek") {
+        return false;
+    }
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    for prefix in ["o1", "o3", "o4", "gpt-5"] {
+        if leaf == prefix
+            || leaf
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(['-', '_', '.', ':']))
+        {
+            return true;
+        }
+    }
+    for seg in ["gpt-5-", "gpt-5_", "gpt-5."] {
+        if lower.contains(&format!("-{seg}")) || lower.contains(&format!("_{seg}")) {
+            return true;
+        }
+    }
+    lower.ends_with("-gpt-5") || lower.ends_with("_gpt-5")
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +150,7 @@ struct ChatChunk {
     #[serde(default)]
     choices: Vec<ChunkChoice>,
     usage: Option<ChunkUsage>,
+    error: Option<WireStreamError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +162,7 @@ struct ChunkChoice {
 struct ChunkDelta {
     content: Option<String>,
     reasoning_content: Option<String>,
+    reasoning: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +180,8 @@ struct MultimodalBody<'a> {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +206,7 @@ struct WireToolCall {
 struct NonStreamMessage {
     content: Option<String>,
     reasoning_content: Option<String>,
+    reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<WireToolCall>>,
 }
@@ -117,6 +216,7 @@ struct NonStreamResponse {
     #[serde(default)]
     choices: Vec<NonStreamChoice>,
     usage: Option<ChunkUsage>,
+    error: Option<WireStreamError>,
 }
 
 fn build_openai_tool_messages(messages: &[ToolChatMessage]) -> Vec<serde_json::Value> {
@@ -226,6 +326,8 @@ struct TextBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
 }
 
@@ -234,25 +336,38 @@ fn normalize_base_url(base_url: &str) -> &str {
 }
 
 fn auth_headers(api_key: &str) -> Vec<(String, String)> {
-    vec![("authorization".to_string(), format!("Bearer {api_key}"))]
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![("authorization".to_string(), format!("Bearer {trimmed}"))]
+    }
 }
 
-fn handle_sse_payload<F>(payload: &str, last_usage: &mut Option<Usage>, emit: &mut F) -> bool
+fn handle_sse_payload<F>(
+    payload: &str,
+    last_usage: &mut Option<Usage>,
+    emit: &mut F,
+) -> AppResult<bool>
 where
     F: FnMut(ChatEvent),
 {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
-        return false;
+        return Ok(false);
     }
     if trimmed == "[DONE]" {
-        return true;
+        return Ok(true);
     }
 
     let Ok(chunk) = serde_json::from_str::<ChatChunk>(trimmed) else {
         log::debug!("Ignoring non-JSON SSE chunk: {trimmed}");
-        return false;
+        return Ok(false);
     };
+
+    if let Some(err) = chunk.error {
+        return Err(map_wire_stream_error(err));
+    }
 
     if let Some(usage) = chunk.usage {
         *last_usage = Some(Usage {
@@ -262,9 +377,11 @@ where
     }
 
     if let Some(delta) = chunk.choices.into_iter().next().and_then(|c| c.delta) {
-        if let Some(reasoning) = delta.reasoning_content
-            && !reasoning.is_empty()
-        {
+        let reasoning_opt = delta
+            .reasoning_content
+            .filter(|s| !s.is_empty())
+            .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+        if let Some(reasoning) = reasoning_opt {
             emit(ChatEvent::Reasoning { content: reasoning });
         }
         if let Some(content) = delta.content
@@ -274,7 +391,7 @@ where
         }
     }
 
-    false
+    Ok(false)
 }
 
 pub struct OpenAICompatibleProvider {
@@ -332,6 +449,9 @@ impl OpenAICompatibleProvider {
     ) -> AppResult<CompletionResponse> {
         let parsed: NonStreamResponse = serde_json::from_slice(body)
             .map_err(|e| AppError::http(format!("Invalid {label} completion response: {e}")))?;
+        if let Some(err) = parsed.error {
+            return Err(map_wire_stream_error(err));
+        }
         let content = parsed
             .choices
             .into_iter()
@@ -349,6 +469,9 @@ impl OpenAICompatibleProvider {
     fn parse_tool_response(&self, body: &[u8]) -> AppResult<ToolCompletionResponse> {
         let parsed: NonStreamResponse = serde_json::from_slice(body)
             .map_err(|e| AppError::http(format!("Invalid tool completion response: {e}")))?;
+        if let Some(err) = parsed.error {
+            return Err(map_wire_stream_error(err));
+        }
         let usage = parsed
             .usage
             .map(|u| Usage {
@@ -366,11 +489,13 @@ impl OpenAICompatibleProvider {
             .and_then(|m| m.content.as_ref())
             .filter(|s| !s.is_empty())
             .cloned();
-        let reasoning = msg
-            .as_ref()
-            .and_then(|m| m.reasoning_content.as_ref())
-            .filter(|s| !s.is_empty())
-            .cloned();
+        let reasoning = msg.as_ref().and_then(|m| {
+            m.reasoning_content
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .or_else(|| m.reasoning.as_ref().filter(|s| !s.is_empty()).cloned())
+        });
 
         let mut tool_calls = Vec::new();
         if let Some(raw_calls) = msg.and_then(|m| m.tool_calls) {
@@ -429,11 +554,11 @@ impl ChatProvider for OpenAICompatibleProvider {
 
     async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
         let cancel = CancellationToken::new();
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
 
         let url = format!("{}/models", normalize_base_url(&self.base_url));
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Get,
                 url,
@@ -480,16 +605,21 @@ impl ChatProvider for OpenAICompatibleProvider {
         req: TextCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let is_reasoning = is_openai_native_reasoning_model(&req.model);
 
         let build_req = |use_json_format: bool| -> AppResult<TransportRequest> {
             let body = serde_json::to_value(TextBody {
                 model: &req.model,
                 messages: &req.messages,
                 stream: false,
-                temperature: req.temperature.or(Some(0.2)),
-                max_tokens: req.max_tokens,
+                temperature: if is_reasoning {
+                    None
+                } else {
+                    req.temperature.or(Some(0.2))
+                },
+                max_tokens: if is_reasoning { None } else { req.max_tokens },
+                max_completion_tokens: if is_reasoning { req.max_tokens } else { None },
                 response_format: if use_json_format {
                     Some(ResponseFormat {
                         kind: "json_object",
@@ -507,8 +637,9 @@ impl ChatProvider for OpenAICompatibleProvider {
             })
         };
 
-        let resp = match send_with_retry(
+        let resp = match send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             build_req(req.json_mode)?,
             &self.retry,
             &cancel,
@@ -522,8 +653,9 @@ impl ChatProvider for OpenAICompatibleProvider {
                     && (err.message.starts_with("HTTP 400")
                         || err.message.starts_with("HTTP 422")) =>
             {
-                send_with_retry(
+                send_with_retry_limited(
                     self.transport.as_ref(),
+                    &self.limiter,
                     build_req(false)?,
                     &self.retry,
                     &cancel,
@@ -541,18 +673,20 @@ impl ChatProvider for OpenAICompatibleProvider {
         req: MultimodalCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let is_reasoning = is_openai_native_reasoning_model(&req.model);
         let body = serde_json::to_value(MultimodalBody {
             model: &req.model,
             messages: &req.messages,
             stream: false,
-            temperature: req.temperature,
-            max_tokens: req.max_tokens,
+            temperature: if is_reasoning { None } else { req.temperature },
+            max_tokens: if is_reasoning { None } else { req.max_tokens },
+            max_completion_tokens: if is_reasoning { req.max_tokens } else { None },
         })?;
 
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -573,27 +707,34 @@ impl ChatProvider for OpenAICompatibleProvider {
         req: ToolCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<ToolCompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let is_reasoning = is_openai_native_reasoning_model(&req.model);
 
         let mut body = serde_json::json!({
             "model": req.model,
             "messages": build_openai_tool_messages(&req.messages),
             "stream": false,
         });
-        if let Some(temp) = req.temperature {
+        if !is_reasoning
+            && let Some(temp) = req.temperature
+        {
             body["temperature"] = serde_json::json!(temp);
         }
         if let Some(max_tokens) = req.max_tokens {
-            body["max_tokens"] = serde_json::json!(max_tokens);
+            if is_reasoning {
+                body["max_completion_tokens"] = serde_json::json!(max_tokens);
+            } else {
+                body["max_tokens"] = serde_json::json!(max_tokens);
+            }
         }
         if !req.tools.is_empty() {
             body["tools"] = serde_json::Value::Array(build_openai_tools_payload(&req.tools));
             body["tool_choice"] = build_openai_tool_choice(&req.tool_choice);
         }
 
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -819,63 +960,142 @@ impl OpenAICompatibleProvider {
         tx: mpsc::UnboundedSender<ChatEvent>,
         idle_timeout: Duration,
     ) -> AppResult<Option<Usage>> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-
         let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
-        let body = serde_json::to_value(ChatCompletionRequest {
-            model: &req.model,
-            messages: &req.messages,
-            stream: true,
-            stream_options: StreamOptions {
-                include_usage: true,
-            },
-            temperature: req.temperature,
-            max_tokens: req.max_tokens,
-        })?;
+        let is_reasoning = is_openai_native_reasoning_model(&req.model);
 
-        let mut stream = send_stream_with_retry(
-            self.transport.as_ref(),
-            TransportRequest {
+        let build_stream_req = |include_stream_opts: bool| -> AppResult<TransportRequest> {
+            let body = serde_json::to_value(ChatCompletionRequest {
+                model: &req.model,
+                messages: &req.messages,
+                stream: true,
+                stream_options: include_stream_opts.then_some(StreamOptions {
+                    include_usage: true,
+                }),
+                temperature: if is_reasoning { None } else { req.temperature },
+                max_tokens: if is_reasoning { None } else { req.max_tokens },
+                max_completion_tokens: if is_reasoning { req.max_tokens } else { None },
+            })?;
+            Ok(TransportRequest {
                 method: TransportMethod::Post,
-                url,
+                url: url.clone(),
                 headers: auth_headers(&self.api_key),
                 body: Some(body),
                 timeout: None,
-            },
-            &self.retry,
-            &cancel,
-        )
-        .await?;
+            })
+        };
+
+        let (mut stream, mut _stream_permit, mut used_stream_opts) =
+            match send_stream_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                build_stream_req(true)?,
+                &self.retry,
+                &cancel,
+            )
+            .await
+            {
+                Ok((s, p)) => (s, p, true),
+                Err(err)
+                    if err.code == "http"
+                        && (err.message.starts_with("HTTP 400")
+                            || err.message.starts_with("HTTP 422")) =>
+                {
+                    let (s, p) = send_stream_with_retry_limited(
+                        self.transport.as_ref(),
+                        &self.limiter,
+                        build_stream_req(false)?,
+                        &self.retry,
+                        &cancel,
+                    )
+                    .await?;
+                    (s, p, false)
+                }
+                Err(err) => return Err(err),
+            };
 
         let mut parser = SseParser::new();
         let mut last_usage: Option<Usage> = None;
         let mut done_seen = false;
-        let mut emit = |ev: ChatEvent| {
-            let _ = tx.send(ev);
-        };
+        let mut emitted_content = false;
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    emit(ChatEvent::Done { usage: last_usage.clone() });
+                    let _ = tx.send(ChatEvent::Done { usage: last_usage.clone() });
                     return Ok(last_usage);
                 }
                 next = tokio::time::timeout(idle_timeout, stream.next()) => {
                     match next {
                         Ok(Some(Ok(bytes))) => {
-                            for payload in parser.push(&bytes) {
-                                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
-                                    done_seen = true;
-                                    break;
+                            let mut retry_without_opts = false;
+                            for payload in parser.try_push(&bytes)? {
+                                let mut emit = |ev: ChatEvent| {
+                                    if matches!(ev, ChatEvent::Delta { .. } | ChatEvent::Reasoning { .. }) {
+                                        emitted_content = true;
+                                    }
+                                    let _ = tx.send(ev);
+                                };
+                                match handle_sse_payload(&payload, &mut last_usage, &mut emit) {
+                                    Ok(true) => {
+                                        done_seen = true;
+                                        break;
+                                    }
+                                    Ok(false) => {}
+                                    Err(err)
+                                        if !emitted_content
+                                            && used_stream_opts
+                                            && err.message.to_ascii_lowercase().contains("stream_options") =>
+                                    {
+                                        retry_without_opts = true;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        if last_usage.is_some() {
+                                            let _ = tx.send(ChatEvent::Done {
+                                                usage: last_usage.clone(),
+                                            });
+                                        }
+                                        return Err(err);
+                                    }
                                 }
+                            }
+                            if retry_without_opts {
+                                drop(stream);
+                                drop(_stream_permit);
+                                parser = SseParser::new();
+                                last_usage = None;
+                                used_stream_opts = false;
+                                let (s, p) = send_stream_with_retry_limited(
+                                    self.transport.as_ref(),
+                                    &self.limiter,
+                                    build_stream_req(false)?,
+                                    &self.retry,
+                                    &cancel,
+                                )
+                                .await?;
+                                stream = s;
+                                _stream_permit = p;
+                                continue;
                             }
                             if done_seen {
                                 break;
                             }
                         }
-                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(Some(Err(err))) => {
+                            if last_usage.is_some() {
+                                let _ = tx.send(ChatEvent::Done {
+                                    usage: last_usage.clone(),
+                                });
+                            }
+                            return Err(err);
+                        }
                         Ok(None) => break,
                         Err(_) => {
+                            if last_usage.is_some() {
+                                let _ = tx.send(ChatEvent::Done {
+                                    usage: last_usage.clone(),
+                                });
+                            }
                             return Err(AppError::network(format!(
                                 "SSE stream stalled without chunks for {}s",
                                 idle_timeout.as_secs()
@@ -888,13 +1108,16 @@ impl OpenAICompatibleProvider {
 
         if !done_seen {
             for payload in parser.finish() {
-                if handle_sse_payload(&payload, &mut last_usage, &mut emit) {
+                let mut emit = |ev: ChatEvent| {
+                    let _ = tx.send(ev);
+                };
+                if handle_sse_payload(&payload, &mut last_usage, &mut emit)? {
                     break;
                 }
             }
         }
 
-        emit(ChatEvent::Done {
+        let _ = tx.send(ChatEvent::Done {
             usage: last_usage.clone(),
         });
         Ok(last_usage)
@@ -1346,5 +1569,177 @@ mod tests {
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["messages"][3]["tool_call_id"], "call_prev");
         assert_eq!(body["messages"][3]["name"], "rag_search_scope");
+    }
+
+    #[tokio::test]
+    async fn reasoning_models_use_max_completion_tokens_omit_temp_and_keyless_omits_auth() {
+        assert!(is_openai_native_reasoning_model("o1"));
+        assert!(is_openai_native_reasoning_model("o3-mini"));
+        assert!(is_openai_native_reasoning_model("openai/o4-mini"));
+        assert!(is_openai_native_reasoning_model("gpt-5-mini"));
+        assert!(!is_openai_native_reasoning_model("deepseek-reasoner"));
+        assert!(!is_openai_native_reasoning_model("gpt-4o"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "{\"ok\":true}"}}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 4}
+            })))
+            .mount(&server)
+            .await;
+
+        let keyless_provider = OpenAICompatibleProvider::new(
+            "local-ollama".to_string(),
+            ProviderKind::OpenaiCompatible,
+            server.uri(),
+            String::new(),
+            HashMap::new(),
+            Arc::new(DirectHttpTransport::new(Client::new())),
+            Arc::new(Semaphore::new(2)),
+            RetryConfig::no_retry(),
+        );
+        let out = keyless_provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: "o3-mini".to_string(),
+                    messages: vec![ChatMessage::user("hi")],
+                    json_mode: false,
+                    temperature: Some(0.3),
+                    max_tokens: Some(1024),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "{\"ok\":true}");
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].headers.get("authorization").is_none());
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_tokens").is_none());
+        assert_eq!(body["max_completion_tokens"], 1024);
+
+        // DeepSeek reasoner still uses max_tokens
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "ok"}}]
+            })))
+            .mount(&server)
+            .await;
+        keyless_provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: "deepseek-reasoner".to_string(),
+                    messages: vec![ChatMessage::user("hi")],
+                    json_mode: false,
+                    temperature: Some(0.3),
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let ds_reqs = server.received_requests().await.unwrap();
+        let ds_body: serde_json::Value = serde_json::from_slice(&ds_reqs[0].body).unwrap();
+        assert_eq!(ds_body["max_tokens"], 512);
+        assert!(ds_body.get("max_completion_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_stream_retries_without_stream_options_on_400_and_surfaces_sse_error_and_reasoning_alias() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{Request, Respond};
+
+        struct StreamOptsStrictResponder(Arc<AtomicUsize>);
+        impl Respond for StreamOptsStrictResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if n == 0 && body.get("stream_options").is_some() {
+                    return ResponseTemplate::new(400)
+                        .set_body_string(r#"{"error":{"message":"Unrecognized request argument: stream_options"}}"#);
+                }
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Alias thought\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse)
+            }
+        }
+
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(StreamOptsStrictResponder(Arc::clone(&calls)))
+            .mount(&server)
+            .await;
+
+        let http = Client::new();
+        let mut events = Vec::new();
+        chat_stream(
+            &http,
+            &server.uri(),
+            "",
+            "local-vllm",
+            &[ChatMessage::user("hi")],
+            CancellationToken::new(),
+            |ev| events.push(ev),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            events,
+            vec![
+                ChatEvent::Reasoning {
+                    content: "Alias thought".to_string()
+                },
+                ChatEvent::Delta {
+                    content: "Answer".to_string()
+                },
+                ChatEvent::Done { usage: None },
+            ]
+        );
+
+        // Embedded SSE error chunk maps to AppError instead of silent completion
+        server.reset().await;
+        let err_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"Upstream overloaded\",\"type\":\"rate_limit_error\",\"code\":429}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(err_sse),
+            )
+            .mount(&server)
+            .await;
+
+        let mut err_events = Vec::new();
+        let err = chat_stream(
+            &http,
+            &server.uri(),
+            "",
+            "local-vllm",
+            &[ChatMessage::user("hi")],
+            CancellationToken::new(),
+            |ev| err_events.push(ev),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "rate_limited");
+        assert!(err.message.contains("Upstream overloaded"));
     }
 }

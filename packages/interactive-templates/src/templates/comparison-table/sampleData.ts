@@ -16,6 +16,7 @@ export interface ComparisonDimension {
 export interface ComparisonTableData {
   title: string;
   subtitle?: string;
+  lang?: string;
   items: ComparisonItem[];
   dimensions: ComparisonDimension[];
 }

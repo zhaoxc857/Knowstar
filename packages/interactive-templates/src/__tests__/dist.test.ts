@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { inlineKatexFontsCss } from "../../vite.config";
 import { TEMPLATE_SLUGS } from "../index";
 
 const ALLOWED_XML_NAMESPACES = new Set([
@@ -36,5 +38,20 @@ describe("Staged single-file HTML templates", () => {
     if (existsSync(distPath)) {
       expect(readFileSync(distPath, "utf8")).toBe(html);
     }
+  });
+
+  it("inlineKatexFontsCss embeds woff2 data URIs and asserts non-zero replacements when @font-face woff2 exists", () => {
+    const req = createRequire(import.meta.url);
+    const katexCssPath = req.resolve("katex/dist/katex.min.css");
+    const fontsDir = resolve(dirname(katexCssPath), "fonts");
+    const rawCss = readFileSync(katexCssPath, "utf8");
+
+    const inlined = inlineKatexFontsCss(rawCss, fontsDir);
+    expect(inlined).toContain("data:font/woff2;base64,");
+    expect(inlined).not.toMatch(/url\(\s*["']?fonts\//i);
+
+    expect(() =>
+      inlineKatexFontsCss("@font-face{font-family:X;src:local('KaTeX_Main.woff2')}", fontsDir),
+    ).toThrow(/replaced 0 rules/);
   });
 });

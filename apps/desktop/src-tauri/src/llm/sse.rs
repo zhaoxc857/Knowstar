@@ -1,14 +1,34 @@
+use crate::error::{AppError, AppResult};
+
+pub const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
     pub event: Option<String>,
     pub data: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseParser {
     buf: Vec<u8>,
+    cursor: usize,
+    max_buffer_bytes: usize,
     current_event: Option<String>,
     data_lines: Vec<String>,
+    data_bytes: usize,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            cursor: 0,
+            max_buffer_bytes: MAX_SSE_BUFFER_BYTES,
+            current_event: None,
+            data_lines: Vec::new(),
+            data_bytes: 0,
+        }
+    }
 }
 
 impl SseParser {
@@ -16,11 +36,26 @@ impl SseParser {
         Self::default()
     }
 
+    pub fn with_max_buffer_bytes(max_buffer_bytes: usize) -> Self {
+        Self {
+            max_buffer_bytes: max_buffer_bytes.max(1),
+            ..Self::default()
+        }
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
         self.push_events(chunk)
             .into_iter()
             .map(|e| e.data)
             .collect()
+    }
+
+    pub fn try_push(&mut self, chunk: &[u8]) -> AppResult<Vec<String>> {
+        Ok(self
+            .try_push_events(chunk)?
+            .into_iter()
+            .map(|e| e.data)
+            .collect())
     }
 
     pub fn finish(&mut self) -> Vec<String> {
@@ -31,76 +66,152 @@ impl SseParser {
     }
 
     pub fn push_events(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
+        self.try_push_events(chunk).unwrap_or_default()
+    }
+
+    pub fn try_push_events(&mut self, chunk: &[u8]) -> AppResult<Vec<SseEvent>> {
+        let unread = self.buf.len().saturating_sub(self.cursor);
+        if unread.saturating_add(chunk.len()) > self.max_buffer_bytes {
+            self.reset_state();
+            return Err(AppError::http(format!(
+                "SSE stream buffer exceeded {} byte limit",
+                self.max_buffer_bytes
+            )));
+        }
+
         self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-            // Pop trailing '\n'
-            line_bytes.pop();
-            // Strip optional '\r'
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(ev) = self.process_line(&line) {
-                events.push(ev);
+        while let Some(rel_pos) = self.buf[self.cursor..].iter().position(|&b| b == b'\n') {
+            let line_start = self.cursor;
+            let line_end = line_start + rel_pos;
+            let slice_end = if line_end > line_start && self.buf[line_end - 1] == b'\r' {
+                line_end - 1
+            } else {
+                line_end
+            };
+            self.cursor = line_end + 1;
+
+            let line_res = Self::process_line_bytes(
+                &mut self.current_event,
+                &mut self.data_lines,
+                &mut self.data_bytes,
+                self.max_buffer_bytes,
+                &self.buf[line_start..slice_end],
+            );
+            match line_res {
+                Ok(Some(ev)) => events.push(ev),
+                Ok(None) => {}
+                Err(err) => {
+                    self.reset_state();
+                    return Err(err);
+                }
             }
         }
 
-        events
+        if self.cursor >= self.buf.len() {
+            self.buf.clear();
+            self.cursor = 0;
+        } else if self.cursor >= 4096 && self.cursor * 2 >= self.buf.len() {
+            let rem = self.buf.len() - self.cursor;
+            self.buf.copy_within(self.cursor.., 0);
+            self.buf.truncate(rem);
+            self.cursor = 0;
+        }
+
+        Ok(events)
     }
 
     pub fn finish_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        if !self.buf.is_empty() {
-            let mut line_bytes = std::mem::take(&mut self.buf);
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
+        if self.cursor < self.buf.len() {
+            let mut slice_end = self.buf.len();
+            if slice_end > self.cursor && self.buf[slice_end - 1] == b'\r' {
+                slice_end -= 1;
             }
-            let line = String::from_utf8_lossy(&line_bytes);
-            if let Some(ev) = self.process_line(&line) {
+            if let Ok(Some(ev)) = Self::process_line_bytes(
+                &mut self.current_event,
+                &mut self.data_lines,
+                &mut self.data_bytes,
+                self.max_buffer_bytes,
+                &self.buf[self.cursor..slice_end],
+            ) {
                 events.push(ev);
             }
         }
+        self.buf.clear();
+        self.cursor = 0;
+
         if !self.data_lines.is_empty() {
+            self.data_bytes = 0;
             events.push(SseEvent {
                 event: self.current_event.take(),
                 data: std::mem::take(&mut self.data_lines).join("\n"),
             });
         } else {
             self.current_event = None;
+            self.data_bytes = 0;
         }
         events
     }
 
-    fn process_line(&mut self, line: &str) -> Option<SseEvent> {
+    fn reset_state(&mut self) {
+        self.buf.clear();
+        self.cursor = 0;
+        self.current_event = None;
+        self.data_lines.clear();
+        self.data_bytes = 0;
+    }
+
+    fn process_line_bytes(
+        current_event: &mut Option<String>,
+        data_lines: &mut Vec<String>,
+        data_bytes: &mut usize,
+        max_buffer_bytes: usize,
+        line_bytes: &[u8],
+    ) -> AppResult<Option<SseEvent>> {
+        let line = String::from_utf8_lossy(line_bytes);
         if line.is_empty() {
-            if self.data_lines.is_empty() {
-                self.current_event = None;
-                return None;
+            if data_lines.is_empty() {
+                *current_event = None;
+                *data_bytes = 0;
+                return Ok(None);
             }
-            let payload = std::mem::take(&mut self.data_lines).join("\n");
-            let event = self.current_event.take();
-            return Some(SseEvent {
+            let payload = std::mem::take(data_lines).join("\n");
+            let event = current_event.take();
+            *data_bytes = 0;
+            return Ok(Some(SseEvent {
                 event,
                 data: payload,
-            });
+            }));
         }
 
         if line.starts_with(':') {
-            return None;
+            return Ok(None);
         }
 
         if let Some(rest) = line.strip_prefix("event:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
-            self.current_event = Some(value.to_string());
+            if value.len() > max_buffer_bytes {
+                return Err(AppError::http(format!(
+                    "SSE event name exceeded {max_buffer_bytes} byte limit"
+                )));
+            }
+            *current_event = Some(value.to_string());
         } else if let Some(rest) = line.strip_prefix("data:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
-            self.data_lines.push(value.to_string());
+            let sep = usize::from(!data_lines.is_empty());
+            let next_bytes = data_bytes.saturating_add(value.len()).saturating_add(sep);
+            if next_bytes > max_buffer_bytes {
+                return Err(AppError::http(format!(
+                    "SSE event payload exceeded {max_buffer_bytes} byte limit"
+                )));
+            }
+            *data_bytes = next_bytes;
+            data_lines.push(value.to_string());
         }
 
-        None
+        Ok(None)
     }
 }
 
@@ -176,5 +287,35 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn enforces_max_buffer_cap_and_compacts_cursor_cleanly() {
+        let mut capped = SseParser::with_max_buffer_bytes(64);
+        let err = capped
+            .try_push(b"data: 0123456789012345678901234567890123456789012345678901234567890123456789")
+            .unwrap_err();
+        assert_eq!(err.code, "http");
+
+        // Multi-line data flood without blank line dispatch also trips cap
+        let mut multiline_capped = SseParser::with_max_buffer_bytes(32);
+        assert!(multiline_capped.try_push(b"data: 1234567890123456\n").unwrap().is_empty());
+        let err2 = multiline_capped
+            .try_push(b"data: 12345678901234567890\n")
+            .unwrap_err();
+        assert_eq!(err2.code, "http");
+
+        // Compaction across >4 KiB buffer preserves trailing partial line
+        let mut parser = SseParser::new();
+        let mut big = Vec::new();
+        for i in 0..200 {
+            big.extend_from_slice(format!("data: item-{i}-padding- text\n\n").as_bytes());
+        }
+        big.extend_from_slice(b"data: trailing-part");
+        let mut items = parser.try_push(&big).unwrap();
+        assert_eq!(items.len(), 200);
+        items.extend(parser.try_push(b"-complete\n\n").unwrap());
+        assert_eq!(items.len(), 201);
+        assert_eq!(items.last().unwrap(), "trailing-part-complete");
     }
 }

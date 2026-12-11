@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::llm::gateway::{
-    RetryConfig, acquire_permit, send_stream_with_retry, send_with_retry,
+    RetryConfig, send_stream_with_retry_limited, send_with_retry_limited,
 };
 use crate::llm::sse::{SseEvent, SseParser};
 use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
@@ -25,6 +25,7 @@ use crate::providers::{ProviderKind, guess_model_caps};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
+const MAX_ANTHROPIC_MODEL_PAGES: usize = 20;
 
 const CURATED_CLAUDE_MODELS: &[&str] = &[
     "claude-sonnet-4-20250514",
@@ -57,6 +58,24 @@ fn anthropic_headers(api_key: &str) -> Vec<(String, String)> {
 struct AnthropicWireMessage {
     role: &'static str,
     content: serde_json::Value,
+}
+
+fn ensure_leading_user_message(out: &mut Vec<AnthropicWireMessage>, block_array: bool) {
+    if out.is_empty() {
+        return;
+    }
+    if let Some(first_user_idx) = out.iter().position(|m| m.role == "user") {
+        if first_user_idx > 0 {
+            out.drain(..first_user_idx);
+        }
+    } else {
+        let content = if block_array {
+            json!([{ "type": "text", "text": "[Conversation context]" }])
+        } else {
+            json!("[Conversation context]")
+        };
+        out.insert(0, AnthropicWireMessage { role: "user", content });
+    }
 }
 
 fn split_text_messages(
@@ -100,6 +119,7 @@ fn split_text_messages(
             "Anthropic requests require at least one non-system message",
         ));
     }
+    ensure_leading_user_message(&mut out, false);
 
     let system = if system_parts.is_empty() {
         None
@@ -203,6 +223,7 @@ fn split_multimodal_messages(
             "Anthropic requests require at least one non-system message",
         ));
     }
+    ensure_leading_user_message(&mut out, true);
 
     let system = if system_parts.is_empty() {
         None
@@ -326,6 +347,51 @@ fn split_tool_messages(
             "Anthropic requests require at least one non-system message",
         ));
     }
+    ensure_leading_user_message(&mut out, true);
+
+    // Guard against orphaned `tool_result` blocks whose preceding `tool_use` was truncated away.
+    let mut seen_tool_use_ids = HashSet::new();
+    for wire_msg in &mut out {
+        if wire_msg.role == "assistant" {
+            if let Some(blocks) = wire_msg.content.as_array() {
+                for b in blocks {
+                    if b.get("type").and_then(|v| v.as_str()) == Some("tool_use")
+                        && let Some(id) = b.get("id").and_then(|v| v.as_str())
+                    {
+                        seen_tool_use_ids.insert(id.to_string());
+                    }
+                }
+            }
+        } else if let Some(blocks) = wire_msg.content.as_array_mut() {
+            for b in blocks {
+                let orphan_content = if b.get("type").and_then(|v| v.as_str()) == Some("tool_result")
+                {
+                    let tuid = b
+                        .get("tool_use_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    if !seen_tool_use_ids.contains(tuid) {
+                        Some(
+                            b.get("content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(txt) = orphan_content {
+                    *b = json!({
+                        "type": "text",
+                        "text": format!("[Tool Result]\n{txt}"),
+                    });
+                }
+            }
+        }
+    }
 
     let system = if system_parts.is_empty() {
         None
@@ -361,6 +427,10 @@ fn build_anthropic_tool_choice(choice: &ToolChoice) -> serde_json::Value {
 struct AnthropicModelsResponse {
     #[serde(default)]
     data: Vec<AnthropicModelEntry>,
+    #[serde(default)]
+    has_more: bool,
+    last_id: Option<String>,
+    after_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -575,47 +645,83 @@ impl ChatProvider for AnthropicProvider {
 
     async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
         let cancel = CancellationToken::new();
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-
-        let url = anthropic_endpoint(&self.base_url, "models");
-        let resp = match send_with_retry(
-            self.transport.as_ref(),
-            TransportRequest {
-                method: TransportMethod::Get,
-                url,
-                headers: anthropic_headers(&self.api_key),
-                body: None,
-                timeout: Some(Duration::from_secs(20)),
-            },
-            &self.retry,
-            &cancel,
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(err) if err.code == "auth" => return Err(err),
-            Err(err)
-                if err.code == "http"
-                    && (err.message.starts_with("HTTP 404")
-                        || err.message.starts_with("HTTP 405")
-                        || err.message.starts_with("HTTP 501")) =>
-            {
-                return Ok(self.fallback_models());
-            }
-            Err(err) => return Err(err),
-        };
-
-        let parsed: AnthropicModelsResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| AppError::http(format!("Invalid Anthropic models payload: {e}")))?;
-
+        let base_url = anthropic_endpoint(&self.base_url, "models");
         let mut seen = HashSet::new();
-        let mut models = Vec::with_capacity(parsed.data.len());
-        for entry in parsed.data {
-            if seen.insert(entry.id.clone()) {
-                let caps = self.capabilities(&entry.id);
-                models.push(ModelInfo { id: entry.id, caps });
+        let mut seen_cursors = HashSet::new();
+        let mut models = Vec::new();
+        let mut after_cursor: Option<String> = None;
+
+        for page_idx in 0..MAX_ANTHROPIC_MODEL_PAGES {
+            let url = match after_cursor.as_deref() {
+                None => base_url.clone(),
+                Some(cursor) => {
+                    if let Ok(mut parsed_url) = reqwest::Url::parse(&base_url) {
+                        parsed_url.query_pairs_mut().append_pair("after_id", cursor);
+                        parsed_url.into()
+                    } else {
+                        format!("{base_url}?after_id={cursor}")
+                    }
+                }
+            };
+
+            let resp = match send_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                TransportRequest {
+                    method: TransportMethod::Get,
+                    url,
+                    headers: anthropic_headers(&self.api_key),
+                    body: None,
+                    timeout: Some(Duration::from_secs(20)),
+                },
+                &self.retry,
+                &cancel,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) if err.code == "auth" => return Err(err),
+                Err(err)
+                    if page_idx == 0
+                        && err.code == "http"
+                        && (err.message.starts_with("HTTP 404")
+                            || err.message.starts_with("HTTP 405")
+                            || err.message.starts_with("HTTP 501")) =>
+                {
+                    return Ok(self.fallback_models());
+                }
+                Err(_) if page_idx > 0 && !models.is_empty() => break,
+                Err(err) => return Err(err),
+            };
+
+            let parsed: AnthropicModelsResponse = serde_json::from_slice(&resp.body)
+                .map_err(|e| AppError::http(format!("Invalid Anthropic models payload: {e}")))?;
+
+            let last_entry_id = parsed.data.last().map(|e| e.id.clone());
+            for entry in parsed.data {
+                if seen.insert(entry.id.clone()) {
+                    let caps = self.capabilities(&entry.id);
+                    models.push(ModelInfo { id: entry.id, caps });
+                }
+            }
+
+            if !parsed.has_more {
+                break;
+            }
+            let next_cursor = parsed
+                .after_id
+                .or(parsed.last_id)
+                .or(last_entry_id)
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty());
+            match next_cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => {
+                    after_cursor = Some(c);
+                }
+                _ => break,
             }
         }
+
         if models.is_empty() {
             return Ok(self.fallback_models());
         }
@@ -642,25 +748,16 @@ impl ChatProvider for AnthropicProvider {
         req: TextCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
-        let (mut system, mut messages) = split_text_messages(&req.messages)?;
+        let (mut system, messages) = split_text_messages(&req.messages)?;
 
-        let mut prefilled_brace = false;
         if req.json_mode {
-            const JSON_MODE_DIRECTIVE: &str = "Respond ONLY with valid raw JSON matching the requested schema. Do not wrap the response in markdown code fences or include any prose before or after the JSON.";
+            const JSON_MODE_DIRECTIVE: &str = "Respond ONLY with valid raw JSON matching the requested schema (object or array). Do not wrap the response in markdown code fences or include any prose before or after the JSON.";
             system = Some(match system {
                 Some(existing) if !existing.trim().is_empty() => {
                     format!("{existing}\n\n{JSON_MODE_DIRECTIVE}")
                 }
                 _ => JSON_MODE_DIRECTIVE.to_string(),
             });
-            if messages.last().is_some_and(|m| m.role == "user") {
-                messages.push(AnthropicWireMessage {
-                    role: "assistant",
-                    content: serde_json::Value::String("{".to_string()),
-                });
-                prefilled_brace = true;
-            }
         }
 
         let mut payload = json!({
@@ -677,8 +774,9 @@ impl ChatProvider for AnthropicProvider {
         }
 
         let url = anthropic_endpoint(&self.base_url, "messages");
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -700,14 +798,15 @@ impl ChatProvider for AnthropicProvider {
             .filter_map(|b| b.text)
             .collect::<Vec<_>>()
             .join("");
-        if prefilled_brace {
-            let trimmed = content.trim_start();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with('{')
-                && !trimmed.starts_with('[')
-                && !trimmed.starts_with("```")
-            {
-                content = format!("{{{content}");
+        if req.json_mode && !content.trim().is_empty() {
+            let extracted = crate::llm::repair::extract_json_str(&content);
+            if serde_json::from_str::<serde_json::Value>(extracted).is_ok() {
+                content = extracted.to_string();
+            } else {
+                let repaired = crate::llm::repair::repair_unescaped_latex_in_json(extracted);
+                if serde_json::from_str::<serde_json::Value>(&repaired).is_ok() {
+                    content = repaired;
+                }
             }
         }
         let usage = parsed.usage.map(|u| Usage {
@@ -722,7 +821,6 @@ impl ChatProvider for AnthropicProvider {
         req: MultimodalCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let (system, messages) = split_multimodal_messages(&req.messages)?;
 
         let mut payload = json!({
@@ -739,8 +837,9 @@ impl ChatProvider for AnthropicProvider {
         }
 
         let url = anthropic_endpoint(&self.base_url, "messages");
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -775,7 +874,6 @@ impl ChatProvider for AnthropicProvider {
         req: ToolCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<ToolCompletionResponse> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let (system, messages) = split_tool_messages(&req.messages)?;
 
         let mut payload = json!({
@@ -796,8 +894,9 @@ impl ChatProvider for AnthropicProvider {
         }
 
         let url = anthropic_endpoint(&self.base_url, "messages");
-        let resp = send_with_retry(
+        let resp = send_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -889,7 +988,6 @@ impl AnthropicProvider {
         tx: mpsc::UnboundedSender<ChatEvent>,
         idle_timeout: Duration,
     ) -> AppResult<Option<Usage>> {
-        let _permit = acquire_permit(&self.limiter, &cancel).await?;
         let (system, messages) = split_text_messages(&req.messages)?;
 
         let mut payload = json!({
@@ -906,8 +1004,9 @@ impl AnthropicProvider {
         }
 
         let url = anthropic_endpoint(&self.base_url, "messages");
-        let mut stream = send_stream_with_retry(
+        let (mut stream, _stream_permit) = send_stream_with_retry_limited(
             self.transport.as_ref(),
+            &self.limiter,
             TransportRequest {
                 method: TransportMethod::Post,
                 url,
@@ -936,7 +1035,7 @@ impl AnthropicProvider {
                 next = tokio::time::timeout(idle_timeout, stream.next()) => {
                     match next {
                         Ok(Some(Ok(bytes))) => {
-                            for ev in parser.push_events(&bytes) {
+                            for ev in parser.try_push_events(&bytes)? {
                                 if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
                                     done_seen = true;
                                     break;
@@ -1236,7 +1335,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_text_json_mode_enforces_directive_prefill_and_reassembles_json() {
+    async fn complete_text_json_mode_avoids_assistant_prefill_and_extracts_object_or_array() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/messages"))
@@ -1244,13 +1343,12 @@ mod tests {
             .and(body_partial_json(serde_json::json!({
                 "model": "claude-sonnet-4-20250514",
                 "messages": [
-                    {"role": "user", "content": "Return key/value JSON."},
-                    {"role": "assistant", "content": "{"}
+                    {"role": "user", "content": "Return key/value JSON."}
                 ]
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "content": [
-                    {"type": "text", "text": "\"status\": \"ok\", \"count\": 3}"}
+                    {"type": "text", "text": "```json\n{\"status\": \"ok\", \"count\": 3}\n```"}
                 ],
                 "usage": {"input_tokens": 42, "output_tokens": 11}
             })))
@@ -1295,17 +1393,19 @@ mod tests {
         let recorded = server.received_requests().await.unwrap();
         assert_eq!(recorded.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["role"], "user");
         let sys = body["system"].as_str().unwrap_or("");
         assert!(sys.contains("Extract metadata."));
         assert!(sys.contains("Respond ONLY with valid raw JSON"));
 
-        // If an upstream proxy ignores prefill and returns a full JSON object, do not double-prepend '{'.
+        // JSON array response is preserved intact without corrupting with '{' prefill!
         server.reset().await;
         Mock::given(method("POST"))
             .and(path("/v1/messages"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "content": [
-                    {"type": "text", "text": "{\"already\": \"wrapped\"}"}
+                    {"type": "text", "text": "[\"alpha\", \"beta\"]"}
                 ]
             })))
             .mount(&server)
@@ -1317,7 +1417,7 @@ mod tests {
                     model: "claude-sonnet-4-20250514".to_string(),
                     messages: vec![ChatMessage {
                         role: ChatRole::User,
-                        content: "Return JSON".to_string(),
+                        content: "Return JSON array".to_string(),
                     }],
                     json_mode: true,
                     temperature: None,
@@ -1327,8 +1427,67 @@ mod tests {
             )
             .await
             .unwrap();
-        let parsed2: serde_json::Value = serde_json::from_str(&resp2.content).unwrap();
-        assert_eq!(parsed2["already"], "wrapped");
+        let parsed2: Vec<String> = serde_json::from_str(&resp2.content).unwrap();
+        assert_eq!(parsed2, vec!["alpha", "beta"]);
+    }
+
+    #[tokio::test]
+    async fn strips_leading_assistant_on_truncated_history_and_paginates_list_models() {
+        use wiremock::{Request, Respond};
+
+        // 1. Leading assistant message after sliding-window truncation is stripped
+        let (_, text_msgs) = split_text_messages(&[
+            ChatMessage::assistant("Orphaned opening"),
+            ChatMessage::user("Follow-up question"),
+        ])
+        .unwrap();
+        assert_eq!(text_msgs.len(), 1);
+        assert_eq!(text_msgs[0].role, "user");
+
+        // Orphaned tool_result without preceding tool_use degrades safely to text block
+        let (_, tool_msgs) = split_tool_messages(&[
+            ToolChatMessage::assistant("Orphaned"),
+            ToolChatMessage::tool_result("missing_call", "rag_search", "chunk text", false),
+            ToolChatMessage::user("Next question"),
+        ])
+        .unwrap();
+        assert_eq!(tool_msgs[0].role, "user");
+        assert_eq!(tool_msgs[0].content[0]["type"], "text");
+
+        // 2. list_models consumes has_more + last_id/after_id pagination
+        struct PagedAnthropicModels;
+        impl Respond for PagedAnthropicModels {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                if req.url.query() == Some("after_id=claude-sonnet-4-20250514") {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "data": [{"id": "claude-opus-4-20250514"}],
+                        "has_more": false,
+                        "last_id": "claude-opus-4-20250514"
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "data": [{"id": "claude-sonnet-4-20250514"}],
+                        "has_more": true,
+                        "last_id": "claude-sonnet-4-20250514"
+                    }))
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(PagedAnthropicModels)
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let models = provider.list_models().await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["claude-sonnet-4-20250514", "claude-opus-4-20250514"]
+        );
     }
 
     #[tokio::test]

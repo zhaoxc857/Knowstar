@@ -1,7 +1,8 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HomePage } from "@/features/home/HomePage";
+import { HomePage, formatLocalDateYmd } from "@/features/home/HomePage";
+import { formatLocalDateYmd as formatPlanLocalDateYmd } from "@/features/plans/PlanSchedulePanel";
 import type { PlanDailyTaskView, StudyPlan } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 
@@ -113,5 +114,26 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();
     expect(screen.queryByTestId("home-research-hub-card")).not.toBeInTheDocument();
     expect(screen.queryByTestId("home-stage-launcher-preview")).not.toBeInTheDocument();
+  });
+
+  it("formats local YYYY-MM-DD (avoiding UTC midnight shift) and passes local date to home_today_tasks", async () => {
+    const localMidnightPlus30m = new Date(2026, 11, 10, 0, 30, 0);
+    expect(formatLocalDateYmd(localMidnightPlus30m)).toBe("2026-12-10");
+    expect(formatPlanLocalDateYmd(localMidnightPlus30m)).toBe("2026-12-10");
+
+    let requestedDate: string | null | undefined;
+    mockIPC((cmd, args) => {
+      if (cmd === "plan_list") return [];
+      if (cmd === "course_list") return [];
+      if (cmd === "home_today_tasks") {
+        requestedDate = (args as { date?: string | null })?.date;
+        return [];
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<HomePage />);
+    await screen.findByTestId("home-today-tasks-card");
+    await waitFor(() => expect(requestedDate).toBe(formatLocalDateYmd()));
   });
 });

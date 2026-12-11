@@ -26,9 +26,9 @@ use crate::research::workbench::{
     CharterStatus, ClaimAudit, ClaimAuditStatus, ManuscriptSection, ManuscriptSectionStatus,
     PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter, ResearchDatasetSpec,
     ResearchExperimentPlan, ResearchScreening, ResultFact, ScreeningDecisionItem, ScreeningStage,
-    batch_decide_screening, get_charter, list_claim_audits, list_dataset_specs,
-    list_experiment_plans, list_manuscript_sections, list_paper_evidence, list_result_facts,
-    list_screening, sha256_hex, upsert_paper_evidence,
+    batch_decide_screening, ensure_project_exists, get_charter, list_claim_audits,
+    list_dataset_specs, list_experiment_plans, list_manuscript_sections, list_paper_evidence,
+    list_result_facts, list_screening, sha256_hex, upsert_paper_evidence,
 };
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
@@ -566,6 +566,165 @@ pub async fn run_literature_scout_with_tools(
 /// Applies human PRISMA screening decisions (`decided_by = "human"`), seeds library papers &
 /// `paper_evidence` matrix rows for approved entries (`ta_in` / `ft_in`), and approves the
 /// paused HITL checkpoint via `task_approve_checkpoint`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ClassifiedExternalId {
+    doi: Option<String>,
+    arxiv_id: Option<String>,
+    openalex_id: Option<String>,
+    s2_id: Option<String>,
+}
+
+fn is_strict_doi_core(s: &str) -> bool {
+    let Some(after_10) = s.strip_prefix("10.") else {
+        return false;
+    };
+    let Some((registrant, suffix)) = after_10.split_once('/') else {
+        return false;
+    };
+    (4..=9).contains(&registrant.len())
+        && registrant.chars().all(|c| c.is_ascii_digit())
+        && !suffix.trim().is_empty()
+        && !suffix.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn is_strict_arxiv_core(s: &str) -> bool {
+    if let Some((left, right)) = s.split_once('.') {
+        return left.len() == 4
+            && left.chars().all(|c| c.is_ascii_digit())
+            && (4..=5).contains(&right.len())
+            && right.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some((arch, num)) = s.split_once('/') {
+        let valid_arch = if let Some((cat, subj)) = arch.split_once('.') {
+            (2..=16).contains(&cat.len())
+                && cat.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                && subj.len() == 2
+                && subj.chars().all(|c| c.is_ascii_lowercase())
+        } else {
+            (2..=16).contains(&arch.len())
+                && arch.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+        };
+        return valid_arch && num.len() == 7 && num.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn classify_screening_external_id(raw: Option<&str>) -> ClassifiedExternalId {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ClassifiedExternalId::default();
+    };
+    let lower = trimmed.to_ascii_lowercase();
+
+    // 1. Explicit DOI URL / `doi:` prefix / bare `10.<4-9 digits>/...`
+    if lower.starts_with("https://doi.org/")
+        || lower.starts_with("http://doi.org/")
+        || lower.starts_with("https://dx.doi.org/")
+        || lower.starts_with("http://dx.doi.org/")
+        || lower.starts_with("doi:")
+        || lower.starts_with("10.")
+    {
+        if let Some(norm_doi) = normalize_doi(Some(trimmed))
+            && is_strict_doi_core(&norm_doi)
+        {
+            return ClassifiedExternalId {
+                doi: Some(norm_doi),
+                ..Default::default()
+            };
+        }
+        return ClassifiedExternalId::default();
+    }
+
+    // 2. Explicit arXiv URL / `arxiv:` prefix
+    if lower.starts_with("https://arxiv.org/abs/")
+        || lower.starts_with("http://arxiv.org/abs/")
+        || lower.starts_with("https://arxiv.org/pdf/")
+        || lower.starts_with("http://arxiv.org/pdf/")
+        || lower.starts_with("arxiv:")
+    {
+        if let Some(norm_ax) = normalize_arxiv_id(Some(trimmed))
+            && is_strict_arxiv_core(&norm_ax)
+        {
+            return ClassifiedExternalId {
+                arxiv_id: Some(norm_ax),
+                ..Default::default()
+            };
+        }
+        return ClassifiedExternalId::default();
+    }
+
+    // 3. OpenAlex Work ID (`https://openalex.org/W...`, `openalex:W...`, or bare `W<digits>`)
+    if lower.starts_with("https://openalex.org/w") || lower.starts_with("http://openalex.org/w") {
+        let tail = trimmed.rsplit('/').next().unwrap_or("");
+        if tail.len() >= 2
+            && (tail.starts_with('W') || tail.starts_with('w'))
+            && tail[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return ClassifiedExternalId {
+                openalex_id: Some(format!("https://openalex.org/W{}", &tail[1..])),
+                ..Default::default()
+            };
+        }
+        return ClassifiedExternalId::default();
+    }
+    if let Some(after_oa) = lower.strip_prefix("openalex:") {
+        let rest = after_oa.trim();
+        if let Some(digits) = rest.strip_prefix('w')
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return ClassifiedExternalId {
+                openalex_id: Some(format!("W{digits}")),
+                ..Default::default()
+            };
+        }
+        return ClassifiedExternalId::default();
+    }
+    if (trimmed.starts_with('W') || trimmed.starts_with('w'))
+        && trimmed.len() >= 2
+        && trimmed[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return ClassifiedExternalId {
+            openalex_id: Some(format!("W{}", &trimmed[1..])),
+            ..Default::default()
+        };
+    }
+
+    // 4. Bare arXiv ID (`YYMM.NNNN(N)(vD)?` or `<archive>/YYMMNNN(vD)?`)
+    if let Some(norm_ax) = normalize_arxiv_id(Some(trimmed))
+        && is_strict_arxiv_core(&norm_ax)
+    {
+        return ClassifiedExternalId {
+            arxiv_id: Some(norm_ax),
+            ..Default::default()
+        };
+    }
+
+    // 5. Semantic Scholar 40-hex SHA-1 / `s2:...` / `CorpusId:...`
+    if trimmed.len() == 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return ClassifiedExternalId {
+            s2_id: Some(trimmed.to_ascii_lowercase()),
+            ..Default::default()
+        };
+    }
+    if let Some(s2_rest) = lower.strip_prefix("s2:") {
+        let s2_clean = s2_rest.trim();
+        if !s2_clean.is_empty() {
+            return ClassifiedExternalId {
+                s2_id: Some(s2_clean.to_string()),
+                ..Default::default()
+            };
+        }
+    }
+    if lower.starts_with("corpusid:") {
+        return ClassifiedExternalId {
+            s2_id: Some(trimmed.to_string()),
+            ..Default::default()
+        };
+    }
+
+    ClassifiedExternalId::default()
+}
+
 pub async fn approve_literature_scout_checkpoint(
     state: &Arc<AppState>,
     req: ApproveScoutCheckpointInput,
@@ -633,14 +792,7 @@ pub async fn approve_literature_scout_checkpoint(
                 );
                 existing_pid.clone()
             } else {
-                let doi = rec
-                    .external_id
-                    .as_deref()
-                    .and_then(|e| normalize_doi(Some(e)));
-                let arxiv_id = rec
-                    .external_id
-                    .as_deref()
-                    .and_then(|e| normalize_arxiv_id(Some(e)));
+                let classified = classify_screening_external_id(rec.external_id.as_deref());
                 let (paper, _) = create_or_dedup_paper(
                     &conn,
                     PaperCreateInput {
@@ -654,8 +806,10 @@ pub async fn approve_literature_scout_checkpoint(
                         },
                         year: rec.year,
                         venue: rec.venue.clone(),
-                        doi,
-                        arxiv_id,
+                        doi: classified.doi,
+                        arxiv_id: classified.arxiv_id,
+                        openalex_id: classified.openalex_id,
+                        s2_id: classified.s2_id,
                         source_provider: Some("literature_scout".to_string()),
                         ..Default::default()
                     },
@@ -2872,33 +3026,81 @@ pub async fn polish_manuscript_section_guarded(
         report = check_polish_invariants(&original_text, &candidate_text);
     }
 
-    // Final hard gate: NEVER overwrite manuscript_section.draft_md if invariants fail!
+    // Final hard gate: NEVER overwrite manuscript_section.draft_md if invariants fail,
+    // and guard writeback against TOCTOU version/lock changes while invalidating stale audits!
     if report.passed && !candidate_text.trim().is_empty() {
         let updated_section = {
-            let conn = state
+            let mut conn = state
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let new_version = section.version + 1;
-            let new_status = if section.status == ManuscriptSectionStatus::Outline {
-                ManuscriptSectionStatus::Draft
-            } else {
-                section.status
+            ensure_project_exists(&conn, &project_id)?;
+            let expected_version = section.version;
+            let new_version = expected_version + 1;
+            let was_audited = section.status == ManuscriptSectionStatus::Audited;
+            let new_status = match section.status {
+                ManuscriptSectionStatus::Outline | ManuscriptSectionStatus::Audited => {
+                    ManuscriptSectionStatus::Draft
+                }
+                other => other,
             };
             let now = now_millis();
-            conn.execute(
+            let tx = conn.transaction()?;
+            let changed = tx.execute(
                 "UPDATE manuscript_section
                  SET draft_md = ?1, version = ?2, status = ?3, updated_at = ?4
-                 WHERE id = ?5 AND project_id = ?6",
+                 WHERE id = ?5 AND project_id = ?6 AND version = ?7 AND status != 'locked'",
                 params![
                     &candidate_text,
                     new_version,
                     new_status.as_str(),
                     now,
                     &section.id,
-                    &project_id
+                    &project_id,
+                    expected_version,
                 ],
             )?;
+            if changed == 0 {
+                use rusqlite::OptionalExtension;
+                let current_state: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT version, status FROM manuscript_section WHERE id = ?1 AND project_id = ?2",
+                        params![&section.id, &project_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                return Err(match current_state {
+                    Some((_, st)) if st.eq_ignore_ascii_case("locked") => {
+                        AppError::invalid_input(format!(
+                            "manuscript_section_locked: Manuscript section '{}' ({}) was locked during polishing",
+                            section.title, section.id
+                        ))
+                    }
+                    Some((cur_ver, _)) => AppError::invalid_input(format!(
+                        "manuscript_section_version_conflict: Manuscript section '{}' ({}) changed concurrently (expected version {}, found {})",
+                        section.title, section.id, expected_version, cur_ver
+                    )),
+                    None => AppError::invalid_input(format!(
+                        "Manuscript section '{}' not found in project '{}'",
+                        section.id, project_id
+                    )),
+                });
+            }
+            if was_audited
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM claim_audit WHERE project_id = ?1 AND section_id = ?2 AND audit_status != 'unverified')",
+                    params![&project_id, &section.id],
+                    |r| r.get::<_, i64>(0),
+                )? != 0
+            {
+                tx.execute(
+                    "UPDATE claim_audit
+                     SET audit_status = 'unverified', updated_at = ?1
+                     WHERE project_id = ?2 AND section_id = ?3",
+                    params![now, &project_id, &section.id],
+                )?;
+            }
+            tx.commit()?;
             ManuscriptSection {
                 draft_md: candidate_text.clone(),
                 version: new_version,
@@ -5518,5 +5720,208 @@ mod tests {
 
         // Neither call reached the LLM
         assert_eq!(call_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prisma_external_id_classifier_strictly_separates_doi_arxiv_openalex_s2_and_pubmed() {
+        assert_eq!(
+            classify_screening_external_id(Some("https://doi.org/10.1145/3442188.3445922")),
+            ClassifiedExternalId {
+                doi: Some("10.1145/3442188.3445922".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("10.48550/arXiv.2305.10601")),
+            ClassifiedExternalId {
+                doi: Some("10.48550/arxiv.2305.10601".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("arXiv:2305.10601v2")),
+            ClassifiedExternalId {
+                arxiv_id: Some("2305.10601".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("hep-th/9901001v1")),
+            ClassifiedExternalId {
+                arxiv_id: Some("hep-th/9901001".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("W2626778328")),
+            ClassifiedExternalId {
+                openalex_id: Some("W2626778328".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("https://openalex.org/W2626778328")),
+            ClassifiedExternalId {
+                openalex_id: Some("https://openalex.org/W2626778328".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("204e3073870fae3d05bcbc2f6a8e263d9b72e776")),
+            ClassifiedExternalId {
+                s2_id: Some("204e3073870fae3d05bcbc2f6a8e263d9b72e776".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            classify_screening_external_id(Some("PMID:38123456")),
+            ClassifiedExternalId::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn polish_writeback_downgrades_audited_section_invalidates_claims_and_detects_toctou() {
+        let llm_server = MockServer::start().await;
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+        let draft = "[claim:C1] It is worth noting our kernel reaches {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.2]].";
+        let polished = "[claim:C1] Our kernel reaches {{fact:N001}} (94.2%) accuracy [[cite:ck_1|p.2]].";
+
+        let (project_id, audited_sec_id, race_sec_id) = {
+            let conn = state.db.lock().unwrap();
+            let p = research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Polish TOCTOU & Audit Reset".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let s_aud = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(0),
+                    slug: "results".to_string(),
+                    title: "Results".to_string(),
+                    draft_md: Some(draft.to_string()),
+                    status: Some(ManuscriptSectionStatus::Audited),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    project_id: p.id.clone(),
+                    section_id: Some(s_aud.id.clone()),
+                    claim_code: "C1".to_string(),
+                    claim_text: "It is worth noting our kernel reaches 94.2% accuracy.".to_string(),
+                    audit_status: Some(ClaimAuditStatus::Supported),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let s_race = upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    project_id: p.id.clone(),
+                    ord: Some(1),
+                    slug: "method".to_string(),
+                    title: "Method".to_string(),
+                    draft_md: Some(draft.to_string()),
+                    status: Some(ManuscriptSectionStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            (p.id, s_aud.id, s_race.id)
+        };
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": polished },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 80, "completion_tokens": 30 }
+            })))
+            .mount(&llm_server)
+            .await;
+
+        // 1. Audited section downgrades to Draft and resets section claim_audit to Unverified
+        let res = polish_manuscript_section_guarded(
+            &state,
+            PolishManuscriptSectionInput {
+                project_id: project_id.clone(),
+                section_id: audited_sec_id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(res.applied);
+        assert_eq!(res.section.status, ManuscriptSectionStatus::Draft);
+        {
+            let conn = state.db.lock().unwrap();
+            let audits = list_claim_audits(&conn, &project_id, Some(&audited_sec_id)).unwrap();
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0].audit_status, ClaimAuditStatus::Unverified);
+        }
+
+        // 2. Simulate concurrent version bump during LLM call via custom responder
+        llm_server.reset().await;
+        struct ConcurrentBumpResponder {
+            state: Arc<AppState>,
+            sec_id: String,
+            body: serde_json::Value,
+        }
+        impl wiremock::Respond for ConcurrentBumpResponder {
+            fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+                let conn = self.state.db.lock().unwrap();
+                conn.execute(
+                    "UPDATE manuscript_section SET draft_md = 'Concurrent human edit', version = version + 1 WHERE id = ?1",
+                    [&self.sec_id],
+                )
+                .unwrap();
+                ResponseTemplate::new(200).set_body_json(self.body.clone())
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ConcurrentBumpResponder {
+                state: Arc::clone(&state),
+                sec_id: race_sec_id.clone(),
+                body: json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": polished },
+                        "finish_reason": "stop"
+                    }]
+                }),
+            })
+            .mount(&llm_server)
+            .await;
+
+        let conflict_err = polish_manuscript_section_guarded(
+            &state,
+            PolishManuscriptSectionInput {
+                project_id: project_id.clone(),
+                section_id: race_sec_id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            conflict_err
+                .message
+                .contains("manuscript_section_version_conflict")
+        );
+        {
+            let conn = state.db.lock().unwrap();
+            let sections = list_manuscript_sections(&conn, &project_id).unwrap();
+            let raced = sections.iter().find(|s| s.id == race_sec_id).unwrap();
+            assert_eq!(raced.draft_md, "Concurrent human edit");
+        }
     }
 }

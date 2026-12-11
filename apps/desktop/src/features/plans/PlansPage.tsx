@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarCheck, Pencil, Plus, Trash2 } from "lucide-react";
 import { Link } from "react-router";
@@ -117,6 +117,11 @@ export function PlansPage() {
     return groups;
   }, [courseMap, courses, materials, t]);
 
+  useEffect(() => {
+    if (!coursesQuery.data || !editing || editing === "new") return;
+    setCourseId((prev) => (prev && !courseMap.has(prev) ? "" : prev));
+  }, [courseMap, coursesQuery.data, editing]);
+
   const startNew = () => {
     setEditing("new");
     setTitle("");
@@ -132,7 +137,13 @@ export function PlansPage() {
     setTitle(plan.title);
     setGoal(plan.goal ?? "");
     setDeadline(msToDateInput(plan.deadline));
-    setCourseId(plan.courseId && courseMap.has(plan.courseId) ? plan.courseId : "");
+    setCourseId(
+      !plan.courseId
+        ? ""
+        : coursesQuery.data === undefined || courseMap.has(plan.courseId)
+          ? plan.courseId
+          : "",
+    );
     setSelectedIds(plan.materialIds);
     setFormError(null);
   };
@@ -224,6 +235,9 @@ export function PlansPage() {
                   onChange={(e) => setCourseId(e.target.value)}
                 >
                   <option value="">{t("plans.noLinkedCourse")}</option>
+                  {courseId && coursesQuery.data === undefined && (
+                    <option value={courseId}>{courseId}</option>
+                  )}
                   {courses.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.title}

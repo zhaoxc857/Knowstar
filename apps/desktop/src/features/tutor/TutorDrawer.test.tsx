@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { listen } from "@tauri-apps/api/event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -455,7 +456,9 @@ describe("TutorDrawer", () => {
         reasoningDelta: null,
       });
     });
-    await waitFor(() => expect(screen.getByText(/Partial/)).toBeInTheDocument());
+    await waitFor(() =>
+      expect(screen.getAllByText(/Partial/).length).toBeGreaterThanOrEqual(2),
+    );
 
     fireEvent.click(screen.getByTestId("tutor-stop-btn"));
     await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument());
@@ -935,5 +938,176 @@ describe("TutorDrawer", () => {
         }),
       ),
     );
+  });
+
+  it("registers listenLlmEvents once without rebinding across async listen delay, flushes first delta at 0ms, and batches subsequent deltas at ~16ms", async () => {
+    vi.mocked(listen).mockImplementation(
+      (async (name: string, cb: (event: { payload: unknown }) => void) => {
+        await new Promise((r) => setTimeout(r, 12));
+        let set = eventHandlers.get(name);
+        if (!set) {
+          set = new Set();
+          eventHandlers.set(name, set);
+        }
+        set.add(cb);
+        return () => {
+          set?.delete(cb);
+        };
+      }) as unknown as typeof listen,
+    );
+
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_norebind",
+      title: "No Rebind Stream",
+      scopeType: "global",
+      scopeId: null,
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_norebind",
+      userMessageId: "u_nr",
+      assistantMessageId: "a_nr",
+    });
+
+    useTutorDrawerStore
+      .getState()
+      .openTutor({ scopeType: "global" }, { sessionId: session.id });
+    renderWithProviders(<TutorDrawer />);
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    await waitFor(() => expect(eventHandlers.get("llm:delta")?.size).toBe(1));
+    const initialListenCallCount = vi.mocked(listen).mock.calls.length;
+    expect(initialListenCallCount).toBe(3);
+
+    fireEvent.change(input, { target: { value: "Check stream listener stability" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await screen.findByTestId("tutor-stop-btn");
+
+    // 1st delta must flush synchronously at 0ms inside act
+    act(() => {
+      emitTauriEvent("llm:delta", {
+        streamId: "st_norebind",
+        sessionId: "sess_norebind",
+        messageId: "a_nr",
+        delta: "FirstToken ",
+        reasoningDelta: null,
+      });
+    });
+    expect(screen.getByText("FirstToken")).toBeInTheDocument();
+
+    // Subsequent high-frequency deltas batch at ~16ms without dropping any packet or rebinding listeners
+    act(() => {
+      emitTauriEvent("llm:delta", {
+        streamId: "st_norebind",
+        sessionId: "sess_norebind",
+        messageId: "a_nr",
+        delta: "Second ",
+        reasoningDelta: null,
+      });
+      emitTauriEvent("llm:delta", {
+        streamId: "st_norebind",
+        sessionId: "sess_norebind",
+        messageId: "a_nr",
+        delta: "Third ",
+        reasoningDelta: null,
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByText("FirstToken Second Third")).toBeInTheDocument(),
+    );
+
+    act(() => {
+      emitTauriEvent("llm:delta", {
+        streamId: "st_norebind",
+        sessionId: "sess_norebind",
+        messageId: "a_nr",
+        delta: "Fourth.",
+        reasoningDelta: null,
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByText("FirstToken Second Third Fourth.")).toBeInTheDocument(),
+    );
+    expect(vi.mocked(listen).mock.calls.length).toBe(initialListenCallCount);
+  });
+
+  it("clears residual addonSkillIds when TutorDrawer scope context switches", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "skillList").mockResolvedValue([
+      {
+        id: "community.obsidian-markdown",
+        version: "1.0.0",
+        source: "community",
+        stage: "any",
+        scope: ["course"],
+        name: { "zh-CN": "Obsidian 笔记", "en-US": "Obsidian Notes" },
+        description: { "zh-CN": "desc", "en-US": "desc" },
+        params: {},
+        enabled: true,
+        outputType: "document",
+      },
+    ]);
+    const sessionB: TutorSession = {
+      id: "sess_cB_clean",
+      title: "Course B",
+      scopeType: "course",
+      scopeId: "cB",
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockImplementation(async (params) =>
+      params?.scopeId === "cB" ? [sessionB] : [],
+    );
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: sessionB, messages: [] });
+    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_cB",
+      userMessageId: "u_cB",
+      assistantMessageId: "a_cB",
+    });
+
+    useTutorDrawerStore.getState().openTutor({
+      scopeType: "course",
+      scopeId: "cA",
+      label: "Course A",
+    });
+    renderWithProviders(<TutorDrawer />);
+
+    const chip = await screen.findByTestId("skill-addon-chip-community.obsidian-markdown");
+    fireEvent.click(chip);
+    expect(chip).toHaveAttribute("aria-pressed", "true");
+
+    // Switch drawer context to Course B
+    act(() => {
+      useTutorDrawerStore.getState().openTutor({
+        scopeType: "course",
+        scopeId: "cB",
+        label: "Course B",
+      });
+    });
+
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(input, { target: { value: "Hello Course B" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy.mock.calls[0]?.[0]?.addonSkillIds).toBeUndefined();
   });
 });

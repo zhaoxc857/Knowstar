@@ -332,4 +332,87 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
     fireEvent.click(trigger);
     await screen.findByTestId("reader-route-target");
   });
+
+  it("supports Space/1-4 keyboard review shortcuts, resets showBack on card change, and clips KnowledgeGraph SVG text without min-w-full", async () => {
+    const card2: ReviewCardView = {
+      ...CARD_1,
+      id: "rc2",
+      flashcardId: "fc2",
+      front: "Derivative of $e^x$?",
+      back: "$e^x$ back answer",
+    };
+    let dueCards: ReviewCardView[] = [CARD_1, card2];
+    const submittedRatings: Array<{ cardId: string; rating: number }> = [];
+    const longTitleGraph: KnowledgeGraph = {
+      courseId: "c1",
+      nodes: [
+        {
+          ...GRAPH.nodes[0],
+          id: "kp_long",
+          title: "超长多元微积分与高维流形斯托克斯定理综合知识点标题防溢出测试",
+        },
+      ],
+      edges: [],
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "review_due_cards") return [...dueCards];
+      if (cmd === "flashcards_list") return [];
+      if (cmd === "knowledge_graph_get") return longTitleGraph;
+      if (cmd === "review_submit_rating") {
+        const payload = args as { cardId: string; rating: 1 | 2 | 3 | 4 };
+        submittedRatings.push(payload);
+        dueCards = dueCards.filter((c) => c.id !== payload.cardId);
+        return {
+          card: { ...CARD_1, reps: 1, state: "review" },
+          logId: "log_kb",
+          rating: payload.rating,
+          elapsedDays: 0,
+          scheduledDays: 4,
+          nextDueAt: 99999999,
+          stateBefore: "new",
+          stateAfter: "review",
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <div>
+        <input data-testid="external-focus-input" />
+        <ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+      </div>,
+    );
+
+    await screen.findByTestId("review-card-rc1");
+
+    // Space when focused inside an input must NOT flip the card
+    const extInput = screen.getByTestId("external-focus-input");
+    extInput.focus();
+    fireEvent.keyDown(extInput, { key: " ", code: "Space" });
+    expect(screen.queryByTestId("review-card-back")).not.toBeInTheDocument();
+
+    // Blur input: number keys before flipping must NOT rate; Space flips card; key "4" rates Easy (4)
+    extInput.blur();
+    fireEvent.keyDown(window, { key: "4" });
+    expect(submittedRatings).toHaveLength(0);
+
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    expect(await screen.findByTestId("review-card-back")).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "4" });
+    await waitFor(() => expect(submittedRatings).toEqual([{ cardId: "rc1", rating: 4 }]));
+
+    // Next card (rc2) loads with showBack reset to false
+    await screen.findByTestId("review-card-rc2");
+    expect(screen.queryByTestId("review-card-back")).not.toBeInTheDocument();
+
+    // Switch to Knowledge Graph: SVG has no min-w-full and uses clipPath for node text
+    fireEvent.click(screen.getByTestId("review-subtab-graph"));
+    const longNode = await screen.findByTestId("kg-node-kp_long");
+    const svg = longNode.closest("svg")!;
+    expect(svg).not.toHaveClass("min-w-full");
+    expect(svg.querySelector("clipPath")).not.toBeNull();
+    expect(longNode.innerHTML).toContain("ks-kg-clip-");
+  });
 });

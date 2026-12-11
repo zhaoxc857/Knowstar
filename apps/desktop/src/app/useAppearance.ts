@@ -1,5 +1,5 @@
-import { useCallback, useRef } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore } from "react";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   api,
   type AppearanceSettings,
@@ -12,6 +12,7 @@ import {
 export const APPEARANCE_KEY = ["appearance"] as const;
 export const WALLPAPERS_KEY = ["wallpapers"] as const;
 export const WORKSHOP_SCAN_KEY = ["wallpaperEngineScan"] as const;
+export const APPEARANCE_DEBOUNCE_MS = 200;
 
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
   themePreset: "ios26-frost",
@@ -170,6 +171,29 @@ export function isPresetIncompatibleWithTheme(
   return def.fixedPolarity !== null && def.fixedPolarity !== themePolarity;
 }
 
+export function reconcileIncompatiblePresetPatch(
+  appearance: AppearanceSettings,
+  themePolarity: "light" | "dark",
+): Partial<AppearanceSettings> | null {
+  if (!isPresetIncompatibleWithTheme(appearance.themePreset, themePolarity)) {
+    return null;
+  }
+  const prevDef = getPresetDef(appearance.themePreset);
+  const shouldResetBuiltinWallpaper =
+    appearance.wallpaperKind === "builtin" && appearance.wallpaperId === prevDef.wallpaperId;
+  return {
+    themePreset: "ios26-frost",
+    ...(shouldResetBuiltinWallpaper ? { wallpaperId: "aurora-indigo" } : {}),
+  };
+}
+
+export function isSystemReducedTransparencyPreferred(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return Boolean(window.matchMedia("(prefers-reduced-transparency: reduce)")?.matches);
+}
+
 export function isVideoWallpaperRecord(record: WallpaperRecord | null | undefined): boolean {
   if (!record) return false;
   return record.mediaKind === "video" || record.mime.toLowerCase().startsWith("video/");
@@ -190,7 +214,9 @@ function clamp(value: number, min: number, max: number, fallback: number): numbe
 export function applyAppearanceToDocument(appearance: AppearanceSettings): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  const reduced = Boolean(appearance.reducedTransparency);
+  const reduced = Boolean(
+    appearance.reducedTransparency || isSystemReducedTransparencyPreferred(),
+  );
   const clampedOpacity = clamp(appearance.glassOpacity, 0.35, 0.96, 0.72);
   const chromeAlpha = reduced ? 0.96 : clampedOpacity;
   const surfaceAlpha = reduced ? 0.97 : clamp(clampedOpacity + 0.08, 0.48, 0.96, 0.8);
@@ -224,41 +250,68 @@ export function applyAppearanceToDocument(appearance: AppearanceSettings): void 
   root.dataset.reducedTransparency = reduced ? "true" : "false";
 }
 
+interface AppearanceSyncState {
+  seq: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  inflight: number;
+  listeners: Set<() => void>;
+}
+
+const appearanceSyncByClient = new WeakMap<QueryClient, AppearanceSyncState>();
+
+function getAppearanceSyncState(qc: QueryClient): AppearanceSyncState {
+  let state = appearanceSyncByClient.get(qc);
+  if (!state) {
+    state = {
+      seq: 0,
+      timer: null,
+      inflight: 0,
+      listeners: new Set(),
+    };
+    appearanceSyncByClient.set(qc, state);
+  }
+  return state;
+}
+
+function notifyAppearanceSync(state: AppearanceSyncState): void {
+  for (const listener of state.listeners) {
+    listener();
+  }
+}
+
+export interface UpdateAppearanceOptions {
+  debounceMs?: number;
+}
+
 export function useAppearance() {
   const qc = useQueryClient();
-  const pendingMutationsRef = useRef(0);
+  const syncState = getAppearanceSyncState(qc);
+
+  const isSaving = useSyncExternalStore(
+    (cb) => {
+      syncState.listeners.add(cb);
+      return () => {
+        syncState.listeners.delete(cb);
+      };
+    },
+    () => syncState.inflight > 0 || syncState.timer !== null,
+  );
 
   const query = useQuery({
     queryKey: APPEARANCE_KEY,
-    queryFn: async () => (await api.appearanceGet()) ?? DEFAULT_APPEARANCE,
+    queryFn: async () => {
+      const seqBeforeFetch = syncState.seq;
+      const loaded = await api.appearanceGet();
+      if (syncState.seq !== seqBeforeFetch) {
+        return qc.getQueryData<AppearanceSettings>(APPEARANCE_KEY) ?? loaded ?? DEFAULT_APPEARANCE;
+      }
+      return loaded ?? DEFAULT_APPEARANCE;
+    },
   });
 
   const wallpapersQuery = useQuery({
     queryKey: WALLPAPERS_KEY,
     queryFn: async () => (await api.wallpaperList()) ?? [],
-  });
-
-  const mutation = useMutation({
-    mutationFn: async (next: AppearanceSettings) =>
-      (await api.appearanceSet(next)) ?? next,
-    onMutate: async (next) => {
-      pendingMutationsRef.current += 1;
-      await qc.cancelQueries({ queryKey: APPEARANCE_KEY });
-      qc.setQueryData(APPEARANCE_KEY, next);
-      applyAppearanceToDocument(next);
-    },
-    onSuccess: (saved) => {
-      if (saved) {
-        qc.setQueryData(APPEARANCE_KEY, saved);
-        applyAppearanceToDocument(saved);
-      }
-    },
-    onSettled: () => {
-      pendingMutationsRef.current = Math.max(0, pendingMutationsRef.current - 1);
-      if (pendingMutationsRef.current === 0) {
-        void qc.invalidateQueries({ queryKey: APPEARANCE_KEY });
-      }
-    },
   });
 
   const importWallpaperMutation = useMutation({
@@ -288,15 +341,61 @@ export function useAppearance() {
   const wallpapers = wallpapersQuery.data ?? [];
 
   const updateAppearance = useCallback(
-    (patch: Partial<AppearanceSettings> | ((prev: AppearanceSettings) => AppearanceSettings)) => {
+    (
+      patch: Partial<AppearanceSettings> | ((prev: AppearanceSettings) => AppearanceSettings),
+      options?: UpdateAppearanceOptions,
+    ) => {
+      const state = getAppearanceSyncState(qc);
+      state.seq += 1;
+      const writeSeq = state.seq;
+
+      if (state.timer !== null) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+
+      void qc.cancelQueries({ queryKey: APPEARANCE_KEY });
       const base = qc.getQueryData<AppearanceSettings>(APPEARANCE_KEY) ?? appearance;
       const next = typeof patch === "function" ? patch(base) : { ...base, ...patch };
       qc.setQueryData(APPEARANCE_KEY, next);
       applyAppearanceToDocument(next);
-      mutation.mutate(next);
+
+      const flushPersist = (payload: AppearanceSettings, seqAtWrite: number) => {
+        state.inflight += 1;
+        notifyAppearanceSync(state);
+        void Promise.resolve(api.appearanceSet(payload))
+          .then((saved) => {
+            if (seqAtWrite !== state.seq) return;
+            const authoritative = saved ?? payload;
+            qc.setQueryData(APPEARANCE_KEY, authoritative);
+            applyAppearanceToDocument(authoritative);
+          })
+          .catch(() => {
+            if (seqAtWrite === state.seq) {
+              void qc.invalidateQueries({ queryKey: APPEARANCE_KEY });
+            }
+          })
+          .finally(() => {
+            state.inflight = Math.max(0, state.inflight - 1);
+            notifyAppearanceSync(state);
+          });
+      };
+
+      const debounceMs = options?.debounceMs ?? 0;
+      if (debounceMs > 0) {
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          notifyAppearanceSync(state);
+          flushPersist(next, writeSeq);
+        }, debounceMs);
+        notifyAppearanceSync(state);
+      } else {
+        flushPersist(next, writeSeq);
+      }
+
       return next;
     },
-    [appearance, mutation, qc],
+    [appearance, qc],
   );
 
   const applyThemePreset = useCallback(
@@ -305,7 +404,10 @@ export function useAppearance() {
       if (presetId === "custom") {
         return updateAppearance({ themePreset: "custom" });
       }
-      const next = updateAppearance({
+      if (def.fixedPolarity && onPolaritySync) {
+        onPolaritySync(def.fixedPolarity);
+      }
+      return updateAppearance({
         themePreset: presetId,
         wallpaperKind: "builtin",
         wallpaperId: def.wallpaperId,
@@ -315,10 +417,6 @@ export function useAppearance() {
         wallpaperDim: def.wallpaperDim,
         wallpaperBlurPx: def.wallpaperBlurPx,
       });
-      if (def.fixedPolarity && onPolaritySync) {
-        onPolaritySync(def.fixedPolarity);
-      }
-      return next;
     },
     [updateAppearance],
   );
@@ -332,7 +430,7 @@ export function useAppearance() {
     wallpapers,
     isLoading: query.isLoading,
     error: query.error,
-    isSaving: mutation.isPending,
+    isSaving,
     isImportingWallpaper: importWallpaperMutation.isPending,
     isDeletingWallpaper: deleteWallpaperMutation.isPending,
     updateAppearance,

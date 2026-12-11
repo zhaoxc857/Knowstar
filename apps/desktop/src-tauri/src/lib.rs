@@ -65,6 +65,8 @@ pub fn run() {
             };
             std::fs::create_dir_all(&data_dir)?;
             diagnostics::install_panic_hook(data_dir.clone());
+            let startup_app_log_dir = app.path().app_log_dir().ok();
+            diagnostics::rotate_startup_logs(&data_dir, startup_app_log_dir.as_deref());
 
             let db_path = data_dir.join("knowstar.db");
             let conn = db::open_db(&db_path)?;
@@ -224,6 +226,8 @@ pub fn run() {
             commands::skill_import_ksskill,
             commands::diagnostics_export_bundle,
             commands::app_check_update,
+            commands::app_install_update,
+            commands::sidecar_download_models,
             commands::research_project_list,
             commands::research_project_upsert,
             commands::research_project_delete,

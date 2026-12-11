@@ -10,6 +10,7 @@ export interface MindmapNode {
 export interface MindmapData {
   title: string;
   subtitle?: string;
+  lang?: string;
   root: MindmapNode;
 }
 

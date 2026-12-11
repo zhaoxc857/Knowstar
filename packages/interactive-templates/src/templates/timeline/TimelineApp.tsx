@@ -1,14 +1,38 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
+import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
-import { TIMELINE_SAMPLE, type TimelineData } from "./sampleData";
+import { TIMELINE_SAMPLE, type TimelineData, type TimelineEvent, type TimelineStage } from "./sampleData";
 
 function normalizeTimelineData(raw: TimelineData): TimelineData {
-  const events = Array.isArray(raw.events) && raw.events.length > 0 ? raw.events : TIMELINE_SAMPLE.events;
+  if (!raw || !Array.isArray(raw.events) || raw.events.length === 0) {
+    return TIMELINE_SAMPLE;
+  }
+  const stages: TimelineStage[] = Array.isArray(raw.stages)
+    ? raw.stages.map((s) => ({
+        id: String(s.id),
+        label: typeof s.label === "string" ? s.label : String(s.id),
+        color: typeof s.color === "string" && s.color.trim() ? s.color : undefined,
+      }))
+    : [];
+  const events: TimelineEvent[] = raw.events.map((ev) => ({
+    id: typeof ev.id === "string" && ev.id.trim() ? ev.id : undefined,
+    date: typeof ev.date === "string" ? ev.date : "",
+    title: typeof ev.title === "string" ? ev.title : "",
+    stage: typeof ev.stage === "string" && ev.stage.trim() ? ev.stage : undefined,
+    summary: typeof ev.summary === "string" ? ev.summary : "",
+    details: typeof ev.details === "string" && ev.details.trim() ? ev.details : undefined,
+    impact: typeof ev.impact === "string" && ev.impact.trim() ? ev.impact : undefined,
+    tags: Array.isArray(ev.tags)
+      ? ev.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : [],
+  }));
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : TIMELINE_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : TIMELINE_SAMPLE.subtitle,
-    stages: Array.isArray(raw.stages) ? raw.stages : TIMELINE_SAMPLE.stages,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
+    stages,
     events,
   };
 }
@@ -29,6 +53,19 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
       ),
     [initialData],
   );
+
+  const lang = useMemo(
+    () =>
+      resolveTemplateLang(data, [
+        data.title,
+        data.subtitle,
+        ...(data.stages ?? []).map((s) => s.label),
+        ...data.events.slice(0, 6).flatMap((ev) => [ev.title, ev.summary, ev.details]),
+      ]),
+    [data],
+  );
+  const ui = getTemplateUi(lang).timeline;
+  const displayTitle = data.title || ui.defaultTitle;
 
   const [layout, setLayout] = useState<"vertical" | "horizontal">("vertical");
   const [activeStage, setActiveStage] = useState<string>("all");
@@ -86,9 +123,10 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`时间线 · ${data.events.length} 事件`}
+      badge={ui.badge(data.events.length)}
+      lang={lang}
       actions={
         <>
           <button
@@ -97,7 +135,7 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
             onClick={() => setLayout("vertical")}
             data-testid="tl-layout-vertical"
           >
-            ↕ 纵向布局
+            {ui.verticalLayout}
           </button>
           <button
             type="button"
@@ -105,7 +143,7 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
             onClick={() => setLayout("horizontal")}
             data-testid="tl-layout-horizontal"
           >
-            ↔ 横向布局
+            {ui.horizontalLayout}
           </button>
         </>
       }
@@ -119,7 +157,7 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
               onClick={() => setActiveStage("all")}
               data-testid="tl-stage-all"
             >
-              全部阶段 ({data.events.length})
+              {ui.allStages(data.events.length)}
             </button>
             {[...stageMap.entries()].map(([id, label]) => (
               <button
@@ -135,10 +173,10 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
           </div>
           <div style={{ display: "flex", gap: "8px" }}>
             <button type="button" className="ks-btn" onClick={expandAll}>
-              全部展开
+              {ui.expandAll}
             </button>
             <button type="button" className="ks-btn" onClick={collapseAll}>
-              全部收起
+              {ui.collapseAll}
             </button>
           </div>
         </div>
@@ -146,99 +184,113 @@ export const TimelineApp: React.FC<TimelineAppProps> = ({ initialData }) => {
         <input
           type="search"
           className="ks-input"
-          placeholder="搜索时间节点、标题或关键词..."
+          placeholder={ui.searchPlaceholder}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           data-testid="tl-search"
         />
       </div>
 
-      <div
-        data-testid="tl-container"
-        data-layout={layout}
-        style={
-          layout === "horizontal"
-            ? {
-                display: "flex",
-                gap: "14px",
-                overflowX: "auto",
-                paddingBottom: "10px",
-                alignItems: "stretch",
-              }
-            : {
-                display: "flex",
-                flexDirection: "column",
-                gap: "12px",
-                borderLeft: "3px solid var(--ks-accent)",
-                paddingLeft: "18px",
-              }
-        }
-      >
-        {filteredEvents.map(({ ev, idx }) => {
-          const isOpen = Boolean(expanded[idx]);
-          const stageLabel = ev.stage ? stageMap.get(ev.stage) ?? ev.stage : undefined;
-          return (
-            <article
-              key={ev.id || idx}
-              className="ks-card"
-              style={layout === "horizontal" ? { minWidth: "285px", maxWidth: "320px", flex: "0 0 auto" } : undefined}
-              data-testid={`tl-event-${idx}`}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
-                <span className="ks-badge ks-badge-accent">{ev.date}</span>
-                {stageLabel ? <span className="ks-badge">{stageLabel}</span> : null}
-              </div>
-
-              <h2 style={{ margin: "0 0 6px", fontSize: "1.06rem" }}>{ev.title}</h2>
-              <p className="ks-muted" style={{ margin: "0 0 10px", fontSize: "0.93rem" }}>
-                {ev.summary}
-              </p>
-
-              {(ev.details || ev.impact) ? (
-                <button
-                  type="button"
-                  className="ks-btn"
-                  onClick={() => toggleExpand(idx)}
-                  data-testid={`tl-toggle-${idx}`}
-                >
-                  {isOpen ? "收起详情" : "展开详情"}
-                </button>
-              ) : null}
-
-              {isOpen && (ev.details || ev.impact) ? (
-                <div
-                  data-testid={`tl-details-${idx}`}
-                  style={{
-                    marginTop: "10px",
-                    padding: "10px 12px",
-                    borderRadius: "8px",
-                    background: "var(--ks-surface-muted)",
-                    fontSize: "0.9rem",
-                  }}
-                >
-                  {ev.details ? <p style={{ margin: "0 0 6px" }}>{ev.details}</p> : null}
-                  {ev.impact ? (
-                    <p style={{ margin: 0, color: "var(--ks-accent-text)" }}>
-                      <strong>历史意义：</strong>
-                      {ev.impact}
-                    </p>
-                  ) : null}
+      {filteredEvents.length === 0 ? (
+        <div className="ks-card" data-testid="tl-empty" style={{ textAlign: "center", padding: "24px" }}>
+          <p className="ks-muted" style={{ margin: 0 }}>
+            {ui.emptyFilter}
+          </p>
+        </div>
+      ) : (
+        <div
+          data-testid="tl-container"
+          data-layout={layout}
+          style={
+            layout === "horizontal"
+              ? {
+                  display: "flex",
+                  gap: "14px",
+                  overflowX: "auto",
+                  paddingBottom: "10px",
+                  alignItems: "stretch",
+                }
+              : {
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "12px",
+                  borderLeft: "3px solid var(--ks-accent)",
+                  paddingLeft: "18px",
+                }
+          }
+        >
+          {filteredEvents.map(({ ev, idx }) => {
+            const isOpen = Boolean(expanded[idx]);
+            const stageLabel = ev.stage ? stageMap.get(ev.stage) ?? ev.stage : undefined;
+            return (
+              <article
+                key={ev.id || idx}
+                className="ks-card"
+                style={layout === "horizontal" ? { minWidth: "285px", maxWidth: "320px", flex: "0 0 auto" } : undefined}
+                data-testid={`tl-event-${idx}`}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
+                  <span className="ks-badge ks-badge-accent">{ev.date}</span>
+                  {stageLabel ? <span className="ks-badge">{stageLabel}</span> : null}
                 </div>
-              ) : null}
 
-              {ev.tags && ev.tags.length > 0 ? (
-                <div style={{ marginTop: "10px", display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                  {ev.tags.map((tag) => (
-                    <span key={tag} className="ks-badge">
-                      #{tag}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-            </article>
-          );
-        })}
-      </div>
+                <h2 style={{ margin: "0 0 6px", fontSize: "1.06rem" }}>
+                  <MathText text={ev.title} />
+                </h2>
+                <p className="ks-muted" style={{ margin: "0 0 10px", fontSize: "0.93rem" }}>
+                  <MathText text={ev.summary} />
+                </p>
+
+                {(ev.details || ev.impact) ? (
+                  <button
+                    type="button"
+                    className="ks-btn"
+                    onClick={() => toggleExpand(idx)}
+                    data-testid={`tl-toggle-${idx}`}
+                  >
+                    {isOpen ? ui.collapseDetails : ui.expandDetails}
+                  </button>
+                ) : null}
+
+                {isOpen && (ev.details || ev.impact) ? (
+                  <div
+                    data-testid={`tl-details-${idx}`}
+                    style={{
+                      marginTop: "10px",
+                      padding: "10px 12px",
+                      borderRadius: "8px",
+                      background: "var(--ks-surface-muted)",
+                      fontSize: "0.9rem",
+                    }}
+                  >
+                    {ev.details ? (
+                      <p style={{ margin: "0 0 6px" }}>
+                        <MathText text={ev.details} />
+                      </p>
+                    ) : null}
+                    {ev.impact ? (
+                      <p style={{ margin: 0, color: "var(--ks-accent-text)" }}>
+                        <strong>{ui.impactLabel}</strong>
+                        <MathText text={ev.impact} />
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {ev.tags && ev.tags.length > 0 ? (
+                  <div style={{ marginTop: "10px", display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                    {ev.tags.map((tag) => (
+                      <span key={tag} className="ks-badge">
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      )}
     </TemplateShell>
   );
 };

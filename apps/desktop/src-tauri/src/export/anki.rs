@@ -11,7 +11,8 @@ use crate::state::AppState;
 use crate::tasks::repo::extract_citation_chunk_ids;
 use crate::tasks::{ResolvedChunk, chunks_resolve};
 
-use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc};
+use super::preprocess::preprocess_anki_card_pair;
+use super::{atomic_write_bytes, ensure_output_parent_dir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,14 +184,8 @@ fn strip_residual_cite_tokens(input: &str) -> String {
     out
 }
 
-fn format_anki_card_field(
-    raw: &str,
-    citations: &HashMap<String, ResolvedChunk>,
-    out_lang: &str,
-) -> String {
-    let preprocessed =
-        preprocess_knowstar_doc(raw, citations, true, out_lang, PreprocessTarget::Markdown, None);
-    let cleaned = strip_residual_cite_tokens(&preprocessed.markdown);
+fn clean_anki_rendered_segment(raw_md: &str) -> String {
+    let cleaned = strip_residual_cite_tokens(raw_md);
 
     let mut filtered_lines: Vec<String> = Vec::new();
     let mut prev_blank = false;
@@ -220,6 +215,37 @@ fn format_anki_card_field(
     filtered_lines.join("\n").trim().to_string()
 }
 
+#[cfg(test)]
+fn format_anki_card_field(
+    raw: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    out_lang: &str,
+) -> String {
+    let (front_md, _, _) = preprocess_anki_card_pair(raw, "", citations, out_lang);
+    clean_anki_rendered_segment(&front_md)
+}
+
+fn format_anki_card_pair(
+    raw_front: &str,
+    raw_back: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    out_lang: &str,
+) -> Option<(String, String)> {
+    let (front_md, back_md, refs_md) =
+        preprocess_anki_card_pair(raw_front, raw_back, citations, out_lang);
+    let front = clean_anki_rendered_segment(&front_md);
+    let mut back = clean_anki_rendered_segment(&back_md);
+    if front.is_empty() || back.is_empty() {
+        return None;
+    }
+    let refs_trimmed = refs_md.trim();
+    if !refs_trimmed.is_empty() {
+        back.push_str("\n\n");
+        back.push_str(refs_trimmed);
+    }
+    Some((front, back))
+}
+
 pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<ExportAnkiResult> {
     let out_trimmed = req.output_path.trim();
     if out_trimmed.is_empty() {
@@ -245,16 +271,6 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             "outputPath must be a file path, not a directory: {}",
             output_path.display()
         )));
-    }
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to create export directory {}: {e}",
-                parent.display()
-            ))
-        })?;
     }
 
     let explicit_deck = req
@@ -407,18 +423,14 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
     let cards: Vec<ExportAnkiCard> = cards
         .into_iter()
         .filter_map(|card| {
-            let front = format_anki_card_field(&card.front, &citations, &out_lang);
-            let back = format_anki_card_field(&card.back, &citations, &out_lang);
-            if front.is_empty() || back.is_empty() {
-                None
-            } else {
-                Some(ExportAnkiCard {
-                    front,
-                    back,
-                    tags: sanitize_anki_tags(&card.tags),
-                    deck: card.deck,
-                })
-            }
+            let (front, back) =
+                format_anki_card_pair(&card.front, &card.back, &citations, &out_lang)?;
+            Some(ExportAnkiCard {
+                front,
+                back,
+                tags: sanitize_anki_tags(&card.tags),
+                deck: card.deck,
+            })
         })
         .collect();
 
@@ -428,6 +440,7 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
 
     match req.format {
         AnkiExportFormat::Apkg => {
+            ensure_output_parent_dir(&output_path)?;
             let resp = state
                 .sidecar
                 .export_anki(ExportAnkiParams {
@@ -460,17 +473,12 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
                     csv_escape(&deck_str),
                 ));
             }
-            std::fs::write(&output_path, csv.as_bytes()).map_err(|e| {
-                AppError::export_failed(format!(
-                    "Failed to write Anki CSV {}: {e}",
-                    output_path.display()
-                ))
-            })?;
+            let bytes_written = atomic_write_bytes(&output_path, csv.as_bytes())?;
             Ok(ExportAnkiResult {
                 output_path: output_path.to_string_lossy().into_owned(),
                 format: AnkiExportFormat::Csv,
                 card_count: count,
-                bytes_written: csv.len() as u64,
+                bytes_written,
             })
         }
     }
@@ -1092,9 +1100,64 @@ mod tests {
         assert!(sent.cards[0].back.contains("Body text"));
         assert!(sent.cards[0].back.contains("[p.7]"));
         assert_eq!(sent.cards[1].back, "Keep this body.");
-        assert!(sent.cards[2].front.contains("[p.4][1]"));
+        assert_eq!(sent.cards[2].front, "What is the Spectral Theorem? [p.4][1]");
+        assert!(
+            !sent.cards[2].front.contains("## References")
+                && !sent.cards[2].front.contains("orthogonally diagonalizable"),
+            "flashcard front must NEVER append spoiler reference excerpts: {}",
+            sent.cards[2].front
+        );
         assert!(sent.cards[2].back.contains("## References"));
         assert!(sent.cards[2].back.contains("LA Textbook"));
+    }
+
+    #[test]
+    fn format_anki_card_pair_merges_front_and_back_citations_onto_back_only() {
+        let mut citations = HashMap::new();
+        citations.insert(
+            "ck_front".to_string(),
+            ResolvedChunk {
+                chunk_id: "ck_front".to_string(),
+                material_id: "m1".to_string(),
+                material_title: "Book A".to_string(),
+                section_id: "s1".to_string(),
+                section_title: "Sec 1".to_string(),
+                page_start: 10,
+                page_end: 10,
+                bbox_json: None,
+                snippet: "SPOILER_ANSWER_FROM_FRONT_CHUNK".to_string(),
+            },
+        );
+        citations.insert(
+            "ck_back".to_string(),
+            ResolvedChunk {
+                chunk_id: "ck_back".to_string(),
+                material_id: "m1".to_string(),
+                material_title: "Book A".to_string(),
+                section_id: "s2".to_string(),
+                section_title: "Sec 2".to_string(),
+                page_start: 22,
+                page_end: 22,
+                bbox_json: None,
+                snippet: "ADDITIONAL_BACK_EXCERPT".to_string(),
+            },
+        );
+
+        let (front, back) = format_anki_card_pair(
+            "Define X [[cite:ck_front|p.10]]",
+            "X is Y [[cite:ck_front|p.10]] and Z [[cite:ck_back|p.22]].",
+            &citations,
+            "en-US",
+        )
+        .unwrap();
+
+        assert_eq!(front, "Define X [p.10][1]");
+        assert!(!front.contains("SPOILER_ANSWER_FROM_FRONT_CHUNK"));
+        assert!(!front.contains("## References"));
+        assert!(back.contains("X is Y [p.10][1] and Z [p.22][2]."));
+        assert!(back.contains("| [1] | Book A | Sec 1 | p.10 | SPOILER_ANSWER_FROM_FRONT_CHUNK |"));
+        assert!(back.contains("| [2] | Book A | Sec 2 | p.22 | ADDITIONAL_BACK_EXCERPT |"));
+        assert_eq!(back.matches("## References").count(), 1);
     }
 
     #[tokio::test]

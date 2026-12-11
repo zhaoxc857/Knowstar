@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
@@ -20,6 +20,7 @@ use crate::settings::{AppSettings, get_settings};
 use crate::state::AppState;
 
 pub const MAX_LOGS_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_DIAGNOSTIC_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const REDACTED_MARKER: &str = "***REDACTED***";
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -73,7 +74,8 @@ fn is_token_char(b: u8) -> bool {
 }
 
 fn is_bearer_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=')
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'/' | b'=' | b'|')
 }
 
 fn is_kv_key_char(b: u8) -> bool {
@@ -328,6 +330,80 @@ fn try_redact_bearer(input: &str, start: usize, prev: Option<char>) -> Option<(u
     Some((idx, format!("Bearer {REDACTED_MARKER}")))
 }
 
+fn try_redact_url_userinfo(
+    input: &str,
+    start: usize,
+    prev: Option<char>,
+) -> Option<(usize, String)> {
+    if !is_boundary_before(prev) {
+        return None;
+    }
+    let rest = &input[start..];
+    let bytes = rest.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let mut scheme_len = 1usize;
+    while scheme_len < bytes.len()
+        && scheme_len <= 16
+        && (bytes[scheme_len].is_ascii_alphanumeric()
+            || matches!(bytes[scheme_len], b'+' | b'-' | b'.'))
+    {
+        scheme_len += 1;
+    }
+    if scheme_len < 2 || !rest[scheme_len..].starts_with("://") {
+        return None;
+    }
+
+    let auth_start = scheme_len + 3;
+    let mut auth_end = auth_start;
+    while auth_end < bytes.len() {
+        let b = bytes[auth_end];
+        if b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'/' | b'?' | b'#' | b'"' | b'\'' | b'\\' | b')' | b']' | b'}' | b'>' | b',' | b';'
+            )
+        {
+            break;
+        }
+        auth_end += 1;
+    }
+    if auth_end <= auth_start {
+        return None;
+    }
+
+    let authority = &rest[auth_start..auth_end];
+    let at_rel = authority.rfind('@')?;
+    let userinfo = &authority[..at_rel];
+    let host_part = &authority[at_rel + 1..];
+    if userinfo.is_empty() || host_part.is_empty() {
+        return None;
+    }
+
+    let scheme = &rest[..scheme_len];
+    let consumed_through_at = auth_start + at_rel + 1;
+
+    if let Some((user, pass)) = userinfo.split_once(':') {
+        if pass.is_empty() {
+            return None;
+        }
+        return Some((
+            consumed_through_at,
+            format!("{scheme}://{user}:{REDACTED_MARKER}@"),
+        ));
+    }
+
+    if try_redact_prefixed_token(userinfo, 0, None) == Some(userinfo.len()) {
+        return Some((
+            consumed_through_at,
+            format!("{scheme}://{REDACTED_MARKER}@"),
+        ));
+    }
+
+    None
+}
+
 fn try_redact_prefixed_token(input: &str, start: usize, prev: Option<char>) -> Option<usize> {
     if !is_boundary_before(prev) {
         return None;
@@ -335,33 +411,29 @@ fn try_redact_prefixed_token(input: &str, start: usize, prev: Option<char>) -> O
     let rest = &input[start..];
     let bytes = rest.as_bytes();
 
-    if rest.starts_with("sk-ant-") {
-        let mut idx = "sk-ant-".len();
-        while idx < bytes.len() && is_token_char(bytes[idx]) {
-            idx += 1;
-        }
-        if idx - "sk-ant-".len() >= 8 {
-            return Some(idx);
-        }
-    }
-
-    if rest.starts_with("sk-") {
-        let mut idx = "sk-".len();
-        while idx < bytes.len() && is_token_char(bytes[idx]) {
-            idx += 1;
-        }
-        if idx - "sk-".len() >= 8 {
-            return Some(idx);
-        }
-    }
-
-    if rest.starts_with("AIza") {
-        let mut idx = "AIza".len();
-        while idx < bytes.len() && is_token_char(bytes[idx]) {
-            idx += 1;
-        }
-        if idx - "AIza".len() >= 12 {
-            return Some(idx);
+    for &(prefix, min_tail_len) in &[
+        ("sk-ant-", 8usize),
+        ("sk-", 8usize),
+        ("AIza", 12usize),
+        ("github_pat_", 8usize),
+        ("ghp_", 8usize),
+        ("gho_", 8usize),
+        ("ghu_", 8usize),
+        ("ghs_", 8usize),
+        ("ghr_", 8usize),
+        ("gsk_", 8usize),
+        ("xai-", 8usize),
+        ("hf_", 8usize),
+        ("pplx-", 8usize),
+    ] {
+        if rest.starts_with(prefix) {
+            let mut idx = prefix.len();
+            while idx < bytes.len() && is_token_char(bytes[idx]) {
+                idx += 1;
+            }
+            if idx - prefix.len() >= min_tail_len {
+                return Some(idx);
+            }
         }
     }
 
@@ -375,6 +447,12 @@ pub fn redact_secrets(input: &str) -> String {
 
     while i < input.len() {
         if let Some((consumed, replacement)) = try_redact_json_kv(input, i) {
+            out.push_str(&replacement);
+            prev = replacement.chars().last();
+            i += consumed;
+            continue;
+        }
+        if let Some((consumed, replacement)) = try_redact_url_userinfo(input, i, prev) {
             out.push_str(&replacement);
             prev = replacement.chars().last();
             i += consumed;
@@ -544,10 +622,74 @@ fn sanitize_zip_component(raw: &str) -> String {
     }
 }
 
+pub fn rotate_startup_logs(data_dir: &Path, app_log_dir: Option<&Path>) {
+    let data_logs_dir = data_dir.join("logs");
+    if let Err(err) = rotate_logs(&data_logs_dir, MAX_LOGS_TOTAL_BYTES) {
+        log::warn!("Startup data log rotation failed: {err}");
+    }
+    if let Some(app_logs) = app_log_dir {
+        let same_dir = match (fs::canonicalize(&data_logs_dir), fs::canonicalize(app_logs)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => data_logs_dir == app_logs,
+        };
+        if !same_dir && let Err(err) = rotate_logs(app_logs, MAX_LOGS_TOTAL_BYTES) {
+            log::warn!("Startup app log rotation failed: {err}");
+        }
+    }
+}
+
+fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    if max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let file_len = file.metadata()?.len();
+    if file_len <= max_bytes {
+        let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+        file.take(max_bytes).read_to_end(&mut buf)?;
+        return Ok(buf);
+    }
+
+    let offset = file_len - max_bytes;
+    file.seek(SeekFrom::Start(offset))?;
+    let cap = usize::try_from(max_bytes).unwrap_or(10 * 1024 * 1024);
+    let mut tail = Vec::with_capacity(cap);
+    file.take(max_bytes).read_to_end(&mut tail)?;
+
+    let mut start = 0usize;
+    while start < tail.len() && (tail[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let kept = &tail[start..];
+    let skipped = file_len.saturating_sub(kept.len() as u64);
+    let header = format!(
+        "[... truncated {skipped} leading bytes; showing tail {} bytes ...]\n",
+        kept.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + kept.len());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(kept);
+    Ok(out)
+}
+
 pub fn build_diagnostics_zip(
     output_path: &Path,
     log_dirs: &[(&str, &Path)],
     system_info_json: &str,
+) -> AppResult<DiagnosticsExportResult> {
+    build_diagnostics_zip_with_limit(
+        output_path,
+        log_dirs,
+        system_info_json,
+        MAX_DIAGNOSTIC_LOG_FILE_BYTES,
+    )
+}
+
+pub fn build_diagnostics_zip_with_limit(
+    output_path: &Path,
+    log_dirs: &[(&str, &Path)],
+    system_info_json: &str,
+    max_log_file_bytes: u64,
 ) -> AppResult<DiagnosticsExportResult> {
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -596,7 +738,7 @@ pub fn build_diagnostics_zip(
             files.sort();
 
             for file_path in files {
-                let raw_bytes = match fs::read(&file_path) {
+                let raw_bytes = match read_log_tail_bounded(&file_path, max_log_file_bytes) {
                     Ok(bytes) => bytes,
                     Err(err) => {
                         warnings.push(redact_secrets(&format!(
@@ -738,7 +880,6 @@ pub async fn export_diagnostics_bundle(
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::Read as _;
     use tempfile::tempdir;
     use zip::ZipArchive;
 
@@ -1029,5 +1170,78 @@ mod tests {
             .read_to_string(&mut warnings)
             .unwrap();
         assert!(warnings.contains("locked.log"));
+    }
+
+    #[test]
+    fn redact_secrets_masks_url_userinfo_and_github_tokens() {
+        let input = concat!(
+            "proxy=https://alice:s3cr3tP@ss!@proxy.internal:8443/v1?api_key=q_secret_1 ",
+            "repo=https://ghp_1234567890abcdef@github.com/org/repo.git ",
+            "classic=ghp_AbCdEfGh1234567890 ",
+            "fine=github_pat_11ABCDEF0_1234567890xyz ",
+            "sanctum=Bearer 42|sanctum_secret_999 ",
+            "ssh_safe=ssh://git@github.com/org/repo.git"
+        );
+        let redacted = redact_secrets(input);
+        assert!(!redacted.contains("s3cr3tP@ss"));
+        assert!(!redacted.contains("q_secret_1"));
+        assert!(!redacted.contains("1234567890abcdef"));
+        assert!(!redacted.contains("AbCdEfGh1234567890"));
+        assert!(!redacted.contains("11ABCDEF0_1234567890xyz"));
+        assert!(!redacted.contains("sanctum_secret_999"));
+        assert!(redacted.contains("https://alice:***REDACTED***@proxy.internal:8443/v1?api_key=***REDACTED***"));
+        assert!(redacted.contains("https://***REDACTED***@github.com/org/repo.git"));
+        assert!(redacted.contains("ssh://git@github.com/org/repo.git"));
+    }
+
+    #[test]
+    fn startup_log_rotation_and_bounded_zip_tail_read_preserve_utf8_and_redact() {
+        let temp = tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let data_logs = data_dir.join("logs");
+        let app_logs = temp.path().join("app_logs");
+        fs::create_dir_all(&data_logs).unwrap();
+        fs::create_dir_all(&app_logs).unwrap();
+
+        // Populate oversized logs (> 20 MiB total in app_logs) to verify rotate_startup_logs
+        let old_huge = app_logs.join("00-old.log");
+        let recent_ok = app_logs.join("01-recent.log");
+        fs::write(&old_huge, vec![b'x'; 12 * 1024 * 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&recent_ok, vec![b'y'; 9 * 1024 * 1024]).unwrap();
+        rotate_startup_logs(&data_dir, Some(&app_logs));
+        assert!(!old_huge.exists(), "startup log rotation must evict oldest log above cap");
+        assert!(recent_ok.exists());
+        fs::remove_file(&recent_ok).unwrap();
+
+        // Write multi-byte UTF-8 CJK log exceeding custom 512-byte per-file ZIP tail cap
+        let mut oversized = "头部旧日志记录将被截断\n".repeat(40);
+        oversized.push_str("TAIL_MARKER api_key=tail_secret_777 尾部保留正常\n");
+        fs::write(data_logs.join("huge.log"), oversized.as_bytes()).unwrap();
+
+        let out_zip = temp.path().join("bounded.zip");
+        let res = build_diagnostics_zip_with_limit(
+            &out_zip,
+            &[("data-logs", &data_logs)],
+            "{}",
+            256,
+        )
+        .unwrap();
+        assert_eq!(res.log_file_count, 1);
+
+        let file = File::open(&out_zip).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut archived_log = String::new();
+        archive
+            .by_name("logs/data-logs/huge.log")
+            .unwrap()
+            .read_to_string(&mut archived_log)
+            .unwrap();
+        assert!(archived_log.contains("truncated"));
+        assert!(archived_log.contains("TAIL_MARKER"));
+        assert!(archived_log.contains("尾部保留正常"));
+        assert!(!archived_log.contains('\u{FFFD}'));
+        assert!(!archived_log.contains("tail_secret_777"));
+        assert!(archived_log.contains(REDACTED_MARKER));
     }
 }

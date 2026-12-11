@@ -114,15 +114,22 @@ fn resolve_vision_target(conn: &Connection, secrets: &dyn SecretStore) -> Target
 
     let mut saw_missing_key = false;
 
-    for role in [ModelRole::Main, ModelRole::Vision] {
+    for role in [ModelRole::Vision, ModelRole::Main] {
         let Some(model_ref) = settings.roles.get(&role) else {
             continue;
         };
-        let has_vision = match providers::get_model_caps(conn, &model_ref.provider_id, &model_ref.model) {
-            Ok(Some(caps)) => caps.vision,
-            Ok(None) => providers::guess_model_caps(&model_ref.model).vision,
-            Err(_) => false,
-        };
+        let has_vision =
+            match providers::get_model_caps(conn, &model_ref.provider_id, &model_ref.model) {
+                Ok(Some(caps)) => caps.vision,
+                Ok(None) => {
+                    if role == ModelRole::Vision {
+                        true
+                    } else {
+                        providers::guess_model_caps(&model_ref.model).vision
+                    }
+                }
+                Err(_) => role == ModelRole::Vision,
+            };
         if !has_vision {
             continue;
         }
@@ -169,6 +176,22 @@ fn mime_for_image_path(path: &str) -> &'static str {
     }
 }
 
+fn is_transient_vision_error(err: &crate::error::AppError) -> bool {
+    match err.code {
+        "rate_limited" | "network" | "provider_error" => true,
+        "http" => {
+            if let Some(rest) = err.message.strip_prefix("HTTP ") {
+                let code_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(status) = code_str.parse::<u16>() {
+                    return status == 408 || status == 429 || (500..=599).contains(&status);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub async fn enrich_doctree_with_vision<F>(
     llm: &LlmGateway,
     db: &Mutex<Connection>,
@@ -197,6 +220,33 @@ pub async fn enrich_doctree_with_vision_cancellable<F>(
     llm: &LlmGateway,
     db: &Mutex<Connection>,
     secrets: &dyn SecretStore,
+    doctree: &mut DocTree,
+    enable_vision: bool,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> VisionOutcome
+where
+    F: FnMut(u64, u64),
+{
+    enrich_doctree_with_vision_with_sidecar(
+        llm,
+        db,
+        secrets,
+        None,
+        doctree,
+        enable_vision,
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn enrich_doctree_with_vision_with_sidecar<F>(
+    llm: &LlmGateway,
+    db: &Mutex<Connection>,
+    secrets: &dyn SecretStore,
+    sidecar: Option<&dyn SidecarClient>,
     doctree: &mut DocTree,
     enable_vision: bool,
     cancel: CancellationToken,
@@ -283,10 +333,10 @@ where
                     return (idx, coord, None);
                 }
 
-                let bytes = match tokio::fs::read(&image_path).await {
-                    Ok(b) => b,
+                let meta = match tokio::fs::metadata(&image_path).await {
+                    Ok(m) => m,
                     Err(e) => {
-                        log::warn!("Failed to read image {image_path}: {e}");
+                        log::warn!("Failed to stat image {image_path}: {e}");
                         return (
                             idx,
                             coord,
@@ -297,24 +347,87 @@ where
                         );
                     }
                 };
-                if bytes.len() > MAX_VISION_IMAGE_BYTES {
-                    log::warn!("Skipping oversized vision image ({} bytes)", bytes.len());
-                    return (
-                        idx,
-                        coord,
-                        Some(Err((
-                            "vision_failed".to_string(),
-                            format!(
-                                "Vision enrichment skipped oversized image ({} bytes > {} limit)",
-                                bytes.len(),
-                                MAX_VISION_IMAGE_BYTES
-                            ),
-                        ))),
-                    );
-                }
 
-                let mime = mime_for_image_path(&image_path);
-                let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+                let data_uri = if meta.len() > MAX_VISION_IMAGE_BYTES as u64 {
+                    let prepared = if let Some(sc) = sidecar {
+                        sc.prepare_vision_image(image_path.clone(), 1280)
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|p| {
+                                !p.data_base64.is_empty()
+                                    && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(prep) = prepared {
+                        format!("data:{};base64,{}", prep.mime, prep.data_base64)
+                    } else {
+                        log::warn!("Skipping oversized vision image ({} bytes)", meta.len());
+                        return (
+                            idx,
+                            coord,
+                            Some(Err((
+                                "vision_failed".to_string(),
+                                format!(
+                                    "Vision enrichment skipped oversized image ({} bytes > {} limit)",
+                                    meta.len(),
+                                    MAX_VISION_IMAGE_BYTES
+                                ),
+                            ))),
+                        );
+                    }
+                } else {
+                    let bytes = match tokio::fs::read(&image_path).await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            log::warn!("Failed to read image {image_path}: {e}");
+                            return (
+                                idx,
+                                coord,
+                                Some(Err((
+                                    "vision_failed".to_string(),
+                                    format!("Vision enrichment failed to read image: {e}"),
+                                ))),
+                            );
+                        }
+                    };
+                    if bytes.len() > MAX_VISION_IMAGE_BYTES {
+                        let prepared = if let Some(sc) = sidecar {
+                            sc.prepare_vision_image(image_path.clone(), 1280)
+                                .await
+                                .ok()
+                                .flatten()
+                                .filter(|p| {
+                                    !p.data_base64.is_empty()
+                                        && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(prep) = prepared {
+                            format!("data:{};base64,{}", prep.mime, prep.data_base64)
+                        } else {
+                            log::warn!("Skipping oversized vision image ({} bytes)", bytes.len());
+                            return (
+                                idx,
+                                coord,
+                                Some(Err((
+                                    "vision_failed".to_string(),
+                                    format!(
+                                        "Vision enrichment skipped oversized image ({} bytes > {} limit)",
+                                        bytes.len(),
+                                        MAX_VISION_IMAGE_BYTES
+                                    ),
+                                ))),
+                            );
+                        }
+                    } else {
+                        let mime = mime_for_image_path(&image_path);
+                        format!("data:{mime};base64,{}", STANDARD.encode(&bytes))
+                    }
+                };
 
                 let messages = vec![
                     MultimodalMessage {
@@ -361,10 +474,7 @@ where
                         if err.code == "auth" {
                             circuit_tripped.store(true, Ordering::SeqCst);
                             trip_token.cancel();
-                        } else if matches!(
-                            err.code,
-                            "rate_limited" | "network" | "http" | "provider_error"
-                        ) {
+                        } else if is_transient_vision_error(&err) {
                             let prev = consecutive_transient_failures.fetch_add(1, Ordering::SeqCst);
                             if prev + 1 >= MAX_CONSECUTIVE_TRANSIENT_FAILURES {
                                 circuit_tripped.store(true, Ordering::SeqCst);
@@ -535,16 +645,28 @@ pub async fn analyze_mistake_image_with_sidecar(
         }
     };
 
+    let meta = match tokio::fs::metadata(image_path).await {
+        Ok(m) => m,
+        Err(err) => {
+            log::warn!("Failed to stat mistake image for vision analysis: {err}");
+            return MistakeVisionOutcome {
+                analysis: None,
+                vision_used: false,
+                warnings: vec!["vision_failed_ocr_only".to_string()],
+            };
+        }
+    };
+
     let prepared = if let Some(sc) = sidecar {
-        let should_prepare = tokio::fs::metadata(image_path)
-            .await
-            .map(|m| m.len() > 250_000)
-            .unwrap_or(false);
-        if should_prepare {
+        if meta.len() > 250_000 {
             sc.prepare_vision_image(image_path.to_string_lossy().into_owned(), 1280)
                 .await
                 .ok()
                 .flatten()
+                .filter(|p| {
+                    !p.data_base64.is_empty()
+                        && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
+                })
         } else {
             None
         }
@@ -555,6 +677,14 @@ pub async fn analyze_mistake_image_with_sidecar(
     let data_uri = if let Some(prep) = prepared {
         format!("data:{};base64,{}", prep.mime, prep.data_base64)
     } else {
+        if meta.len() > MAX_VISION_IMAGE_BYTES as u64 {
+            log::warn!("Skipping oversized mistake vision image ({} bytes)", meta.len());
+            return MistakeVisionOutcome {
+                analysis: None,
+                vision_used: false,
+                warnings: vec!["vision_failed_ocr_only".to_string()],
+            };
+        }
         let bytes = match tokio::fs::read(image_path).await {
             Ok(b) => b,
             Err(err) => {
@@ -631,12 +761,20 @@ pub async fn analyze_mistake_image_with_sidecar(
 
             let raw = ok.content.trim();
             let candidate = crate::llm::repair::extract_json_str(raw);
-            let parsed = serde_json::from_str::<MistakeVisionAnalysis>(candidate).ok();
+            let repaired = crate::llm::repair::repair_unescaped_latex_in_json(candidate);
+            let parsed = serde_json::from_str::<MistakeVisionAnalysis>(&repaired)
+                .ok()
+                .or_else(|| serde_json::from_str::<MistakeVisionAnalysis>(candidate).ok());
             let analysis = match parsed {
                 Some(mut a) => {
                     if a.stem.trim().is_empty() && !raw.is_empty() {
                         a.stem = ocr_text.trim().to_string();
                     }
+                    a.error_type = a
+                        .error_type
+                        .as_deref()
+                        .and_then(crate::learning::mistakes::normalize_error_type)
+                        .map(ToOwned::to_owned);
                     a
                 }
                 None => MistakeVisionAnalysis {
@@ -1564,5 +1702,228 @@ mod tests {
             outcome.warnings
         );
         assert_eq!(server.received_requests().await.unwrap().len(), MAX_VISION_IMAGES);
+    }
+
+    #[tokio::test]
+    async fn prefers_vision_role_over_main_ignores_400_in_circuit_breaker_and_repairs_mistake_latex()
+    {
+        use crate::sidecar::{
+            EmbedParams, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrParams,
+            OcrResponse, ParseParams, PreparedVisionImage, SidecarInfo, SidecarProgress,
+        };
+        use futures_util::future::BoxFuture;
+        use std::sync::atomic::AtomicUsize;
+        use wiremock::{Request, Respond};
+
+        struct CompressingSidecar;
+        impl SidecarClient for CompressingSidecar {
+            fn ping(&self) -> BoxFuture<'_, crate::error::AppResult<SidecarInfo>> {
+                unreachable!()
+            }
+            fn parse(
+                &self,
+                _p: ParseParams,
+                _tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, crate::error::AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _p: OcrParams) -> BoxFuture<'_, crate::error::AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(
+                &self,
+                _p: EmbedParams,
+            ) -> BoxFuture<'_, crate::error::AppResult<EmbedResponse>> {
+                unreachable!()
+            }
+            fn export_anki(
+                &self,
+                _p: ExportAnkiParams,
+            ) -> BoxFuture<'_, crate::error::AppResult<ExportAnkiResponse>> {
+                unreachable!()
+            }
+            fn prepare_vision_image(
+                &self,
+                _path: String,
+                _max_dim: u32,
+            ) -> BoxFuture<'_, crate::error::AppResult<Option<PreparedVisionImage>>> {
+                Box::pin(async {
+                    Ok(Some(PreparedVisionImage {
+                        mime: "image/jpeg".to_string(),
+                        data_base64: "QUJD".to_string(),
+                        width: 100,
+                        height: 100,
+                        downscaled: true,
+                    }))
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let server_main = MockServer::start().await;
+        let server_vision = MockServer::start().await;
+
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let p_main = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "MainVL".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server_main.uri(),
+                api_key: Some("sk-m".to_string()),
+            },
+        )
+        .unwrap();
+        let p_vis = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "VisionDedicated".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server_vision.uri(),
+                api_key: Some("sk-v".to_string()),
+            },
+        )
+        .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: p_main.id,
+                model: "gpt-4o".to_string(),
+            },
+        );
+        roles.insert(
+            ModelRole::Vision,
+            ModelRef {
+                provider_id: p_vis.id,
+                model: "custom-vision-v1".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Explicit Vision role takes priority over vision-capable Main!
+        let resolved = match resolve_vision_target(&conn, &secrets) {
+            TargetResolution::Ready(t) => t,
+            _ => panic!("expected Ready"),
+        };
+        assert_eq!(resolved.role, ModelRole::Vision);
+        assert_eq!(resolved.model, "custom-vision-v1");
+
+        // 2. Oversized >4MiB doc chart compresses via Sidecar instead of skipping,
+        //    and 4 consecutive HTTP 400 bad-image responses do NOT trip circuit breaker!
+        let big_img = dir.path().join("oversized.png");
+        std::fs::write(&big_img, vec![0u8; MAX_VISION_IMAGE_BYTES + 1024]).unwrap();
+        let mut blocks = Vec::new();
+        for i in 0..5 {
+            let p = if i == 4 {
+                big_img.clone()
+            } else {
+                let p = dir.path().join(format!("bad_{i}.png"));
+                std::fs::write(&p, b"bad").unwrap();
+                p
+            };
+            blocks.push(DocBlock {
+                block_type: "image".to_string(),
+                text: None,
+                page: i + 1,
+                bbox: None,
+                source: Some("native".to_string()),
+                image_path: Some(p.to_string_lossy().into_owned()),
+                slide_image_path: None,
+            });
+        }
+        let mut dt = DocTree {
+            title: "400 Resilience".to_string(),
+            kind: "pdf".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 5,
+            warnings: vec![],
+            sections: vec![DocSection {
+                title: "S1".to_string(),
+                level: 1,
+                page_start: 1,
+                page_end: 5,
+                children: vec![],
+                blocks,
+            }],
+        };
+
+        struct BadThenGoodResponder(AtomicUsize);
+        impl Respond for BadThenGoodResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&req.body);
+                if body.contains("data:image/jpeg;base64,QUJD") {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "choices": [{"message": {"content": "Compressed chart parsed!"}}],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 5}
+                    }))
+                } else {
+                    let _ = self.0.fetch_add(1, Ordering::SeqCst);
+                    ResponseTemplate::new(400).set_body_string("corrupt single image")
+                }
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(BadThenGoodResponder(AtomicUsize::new(0)))
+            .mount(&server_vision)
+            .await;
+
+        let db = Mutex::new(conn);
+        let llm = test_gateway();
+        let out = enrich_doctree_with_vision_with_sidecar(
+            &llm,
+            &db,
+            &secrets,
+            Some(&CompressingSidecar),
+            &mut dt,
+            true,
+            CancellationToken::new(),
+            |_, _| {},
+        )
+        .await;
+        assert!(out.vision_used);
+        assert!(!out.warnings.iter().any(|(c, _)| c == "vision_circuit_open"));
+        assert_eq!(
+            dt.sections[0].blocks[4].text.as_deref(),
+            Some("Compressed chart parsed!")
+        );
+        assert!(server_main.received_requests().await.unwrap().is_empty());
+
+        // 3. Mistake vision repairs unescaped LaTeX and validates/normalizes error_type
+        server_vision.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"stem": "Compute $\frac{\beta}{2} + \theta \neq 0$", "error_type": "invalid_hallucinated_type"}"#
+                    }
+                }],
+                "usage": {"prompt_tokens": 18, "completion_tokens": 9}
+            })))
+            .mount(&server_vision)
+            .await;
+
+        let small_img = dir.path().join("mistake.png");
+        std::fs::write(&small_img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+        let mistake_out = analyze_mistake_image(&llm, &db, &secrets, &small_img, "ocr").await;
+        assert!(mistake_out.vision_used);
+        let analysis = mistake_out.analysis.unwrap();
+        assert!(analysis.stem.contains(r"\frac{\beta}{2}"));
+        assert_eq!(analysis.error_type, None);
     }
 }

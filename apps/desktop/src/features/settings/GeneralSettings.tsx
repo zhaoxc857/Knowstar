@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
@@ -27,12 +27,13 @@ import { useSettings } from "@/app/useSettings";
 import { dispatchOpenOnboarding } from "@/features/onboarding/OnboardingModal";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
 import { useErrorText } from "@/lib/errors";
-import { api, type Theme, type UpdateCheckResult } from "@/lib/ipc";
+import { api, type SidecarProgress, type Theme, type UpdateCheckResult } from "@/lib/ipc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
 export function GeneralSettings() {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const errorText = useErrorText();
   const { settings, error, update } = useSettings();
   const { appearance, updateAppearance } = useAppearance();
@@ -42,12 +43,23 @@ export function GeneralSettings() {
   const [diagnosticsSuccess, setDiagnosticsSuccess] = useState<string | null>(null);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
+  const [downloadingModels, setDownloadingModels] = useState(false);
+  const [modelProgress, setModelProgress] = useState<SidecarProgress | null>(null);
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
 
   const toolsQuery = useQuery({
     queryKey: ["exportTools"],
     queryFn: api.exportCheckTools,
+    staleTime: 30_000,
+  });
+
+  const sidecarQuery = useQuery({
+    queryKey: ["sidecarPing"],
+    queryFn: api.sidecarPing,
     staleTime: 30_000,
   });
 
@@ -84,15 +96,21 @@ export function GeneralSettings() {
   };
 
   const browseTool = async (which: "pandoc" | "typst") => {
-    const picked = await open({ multiple: false, directory: false });
-    if (typeof picked === "string" && picked.trim()) {
-      if (which === "pandoc") {
-        setPandocDraft(null);
-        update({ pandocPath: picked.trim() });
-      } else {
-        setTypstDraft(null);
-        update({ typstPath: picked.trim() });
+    setDiagnosticsError(null);
+    try {
+      const selected = await open({ multiple: false, directory: false });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked === "string" && picked.trim()) {
+        if (which === "pandoc") {
+          setPandocDraft(null);
+          update({ pandocPath: picked.trim() });
+        } else {
+          setTypstDraft(null);
+          update({ typstPath: picked.trim() });
+        }
       }
+    } catch (err) {
+      setDiagnosticsError(errorText(err));
     }
   };
 
@@ -131,7 +149,43 @@ export function GeneralSettings() {
     }
   };
 
+  const handleInstallUpdate = async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateErrorMsg(null);
+    try {
+      const res = await api.appInstallUpdate();
+      setUpdateResult(res);
+    } catch (err) {
+      setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
+  const handleDownloadModels = async () => {
+    if (downloadingModels) return;
+    setDownloadingModels(true);
+    setModelError(null);
+    setModelNotice(null);
+    setModelProgress(null);
+    try {
+      const res = await api.sidecarDownloadModels({ only: "all", force: false }, (ev) => {
+        setModelProgress(ev);
+      });
+      setModelNotice(t("settings.modelsDownloadSuccess", { path: res.modelsDir }));
+      await qc.invalidateQueries({ queryKey: ["sidecarPing"] });
+    } catch (err) {
+      setModelError(errorText(err));
+    } finally {
+      setDownloadingModels(false);
+      setModelProgress(null);
+    }
+  };
+
   const tools = toolsQuery.data;
+  const sidecarInfo = sidecarQuery.data;
+  const allModelsReady = Boolean(sidecarInfo?.bgeM3Ready && sidecarInfo?.rapidocrReady);
 
   return (
     <div className="space-y-4">
@@ -415,27 +469,132 @@ export function GeneralSettings() {
         )}
       </Card>
 
+      <Card data-testid="settings-models-card">
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <CardTitle className="text-base">{t("settings.modelsTitle")}</CardTitle>
+            <CardDescription>{t("settings.modelsDesc")}</CardDescription>
+          </div>
+          <Button
+            type="button"
+            variant={allModelsReady ? "outline" : "default"}
+            size="sm"
+            data-testid="settings-download-models"
+            disabled={downloadingModels}
+            onClick={() => void handleDownloadModels()}
+          >
+            {downloadingModels ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Download className="size-3.5" />
+            )}
+            {downloadingModels
+              ? t("settings.downloadingModels", {
+                  done: modelProgress?.done ?? 0,
+                  total: modelProgress?.total ?? 8,
+                })
+              : allModelsReady
+                ? t("settings.redownloadModels")
+                : t("settings.downloadModels")}
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs">
+              <span className="font-medium">{t("settings.modelBgeM3")}</span>
+              <span
+                className={
+                  sidecarInfo?.bgeM3Ready
+                    ? "inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+                    : "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
+                }
+              >
+                {sidecarInfo?.bgeM3Ready ? (
+                  <CheckCircle2 className="size-3.5" />
+                ) : (
+                  <XCircle className="size-3.5" />
+                )}
+                {sidecarInfo?.bgeM3Ready ? t("settings.modelReady") : t("settings.modelMissing")}
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs">
+              <span className="font-medium">{t("settings.modelRapidOcr")}</span>
+              <span
+                className={
+                  sidecarInfo?.rapidocrReady
+                    ? "inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+                    : "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
+                }
+              >
+                {sidecarInfo?.rapidocrReady ? (
+                  <CheckCircle2 className="size-3.5" />
+                ) : (
+                  <XCircle className="size-3.5" />
+                )}
+                {sidecarInfo?.rapidocrReady ? t("settings.modelReady") : t("settings.modelMissing")}
+              </span>
+            </div>
+          </div>
+          {modelNotice && (
+            <div
+              role="status"
+              data-testid="settings-models-success"
+              className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              {modelNotice}
+            </div>
+          )}
+          {modelError && (
+            <div
+              role="alert"
+              data-testid="settings-models-error"
+              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {modelError}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <CardTitle className="text-base">{t("settings.updaterTitle")}</CardTitle>
             <CardDescription>{t("settings.updaterDesc")}</CardDescription>
           </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="settings-check-updates"
-            disabled={checkingUpdates}
-            onClick={() => void handleCheckUpdates()}
-          >
-            {checkingUpdates ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="size-3.5" />
+          <div className="flex flex-wrap items-center gap-2">
+            {updateResult?.status === "available" && (
+              <Button
+                type="button"
+                size="sm"
+                data-testid="settings-install-update"
+                disabled={installingUpdate}
+                onClick={() => void handleInstallUpdate()}
+              >
+                {installingUpdate ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Download className="size-3.5" />
+                )}
+                {installingUpdate ? t("settings.installingUpdate") : t("settings.installUpdate")}
+              </Button>
             )}
-            {checkingUpdates ? t("settings.checkingUpdates") : t("settings.checkUpdates")}
-          </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="settings-check-updates"
+              disabled={checkingUpdates || installingUpdate}
+              onClick={() => void handleCheckUpdates()}
+            >
+              {checkingUpdates ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="size-3.5" />
+              )}
+              {checkingUpdates ? t("settings.checkingUpdates") : t("settings.checkUpdates")}
+            </Button>
+          </div>
         </CardHeader>
         {(updateResult || updateErrorMsg) && (
           <CardContent>
@@ -450,13 +609,17 @@ export function GeneralSettings() {
                   ? t("settings.updateUnconfigured")
                   : updateResult?.status === "up_to_date"
                     ? t("settings.updateUpToDate", { version: updateResult.currentVersion })
-                    : updateResult?.status === "available"
-                      ? t("settings.updateAvailable", {
+                    : updateResult?.status === "installed"
+                      ? t("settings.updateInstalled", {
                           version: updateResult.latestVersion ?? updateResult.currentVersion,
                         })
-                      : t("settings.updateError", {
-                          message: updateResult?.message ?? t("errors.unknown"),
-                        })}
+                      : updateResult?.status === "available"
+                        ? t("settings.updateAvailable", {
+                            version: updateResult.latestVersion ?? updateResult.currentVersion,
+                          })
+                        : t("settings.updateError", {
+                            message: updateResult?.message ?? t("errors.unknown"),
+                          })}
             </div>
           </CardContent>
         )}

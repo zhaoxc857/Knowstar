@@ -20,7 +20,8 @@ import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { AppearanceProvider } from "@/app/AppearanceProvider";
-import { isPresetIncompatibleWithTheme, useAppearance } from "@/app/useAppearance";
+import { preloadRouteForPathname } from "@/app/router";
+import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
 import { BrandLogo } from "@/components/BrandLogo";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
@@ -119,8 +120,9 @@ export function AppShell() {
   const handleToggleTheme = () => {
     const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
     update({ theme: nextTheme });
-    if (isPresetIncompatibleWithTheme(appearance.themePreset, nextTheme)) {
-      updateAppearance({ themePreset: "ios26-frost" });
+    const patch = reconcileIncompatiblePresetPatch(appearance, nextTheme);
+    if (patch) {
+      updateAppearance(patch);
     }
   };
 
@@ -193,6 +195,12 @@ export function AppShell() {
               to={to}
               end={"end" in rest}
               title={collapsed ? t(`nav.${key}`) : undefined}
+              onMouseEnter={() => {
+                void preloadRouteForPathname(to).catch(() => {});
+              }}
+              onFocus={() => {
+                void preloadRouteForPathname(to).catch(() => {});
+              }}
               className={navItem}
             >
               <Icon className="size-4 shrink-0" />
@@ -242,6 +250,12 @@ export function AppShell() {
           <NavLink
             to="/settings"
             title={collapsed ? t("nav.settings") : undefined}
+            onMouseEnter={() => {
+              void preloadRouteForPathname("/settings").catch(() => {});
+            }}
+            onFocus={() => {
+              void preloadRouteForPathname("/settings").catch(() => {});
+            }}
             className={(s) => cn(navItem(s), collapsed ? "w-9" : "flex-1")}
           >
             <Settings className="size-4 shrink-0" />

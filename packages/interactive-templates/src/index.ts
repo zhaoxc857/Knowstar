@@ -38,3 +38,5 @@ export { MINDMAP_SAMPLE, type MindmapData, type MindmapNode } from "./templates/
 export { compileExpression, evaluateAst, evaluateExpression } from "./shared/safeExpr";
 export { readKsData } from "./shared/ksData";
 export { useKnowStarTheme, resolveInitialTheme, applyThemeToDocument } from "./shared/theme";
+export { getTemplateUi, resolveTemplateLang, type TemplateLang } from "./shared/i18n";
+export { MathText, splitMathSegments } from "./shared/MathText";

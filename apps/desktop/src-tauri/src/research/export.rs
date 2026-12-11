@@ -112,13 +112,49 @@ pub fn extract_markdown_table(content_md: &str) -> AppResult<Vec<Vec<String>>> {
     ))
 }
 
+fn is_pure_negative_number(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('-') else {
+        return false;
+    };
+    let num_part = rest.strip_suffix('%').unwrap_or(rest);
+    if num_part.is_empty() || !num_part.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !num_part
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        return false;
+    }
+    num_part.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn needs_formula_escape(raw: &str) -> bool {
+    if is_pure_negative_number(raw) {
+        return false;
+    }
+    if raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
+        return true;
+    }
+    let trimmed_spaces = raw.trim_start_matches(' ');
+    trimmed_spaces.starts_with(['=', '+', '@'])
+        || (trimmed_spaces.starts_with('-') && !is_pure_negative_number(trimmed_spaces))
+}
+
 fn csv_escape_cell(raw: &str) -> String {
-    let needs_quotes =
-        raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r');
-    if !needs_quotes {
-        raw.to_string()
+    let sanitized = if needs_formula_escape(raw) {
+        format!("'{raw}")
     } else {
-        format!("\"{}\"", raw.replace('"', "\"\""))
+        raw.to_string()
+    };
+    let needs_quotes = sanitized.contains(',')
+        || sanitized.contains('"')
+        || sanitized.contains('\n')
+        || sanitized.contains('\r');
+    if !needs_quotes {
+        sanitized
+    } else {
+        format!("\"{}\"", sanitized.replace('"', "\"\""))
     }
 }
 
@@ -201,5 +237,26 @@ mod tests {
         let rows2 = extract_markdown_table(pipe_optional).unwrap();
         assert_eq!(rows2.len(), 2);
         assert_eq!(rows2[1], vec!["GPT", "Decoder"]);
+    }
+
+    #[test]
+    fn csv_escape_cell_neutralizes_formula_injection_while_preserving_negative_numbers() {
+        assert_eq!(csv_escape_cell("=CMD|'/C calc'!A0"), "'=CMD|'/C calc'!A0");
+        assert_eq!(csv_escape_cell("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+        assert_eq!(csv_escape_cell("-2+3"), "'-2+3");
+        assert_eq!(csv_escape_cell("-cmd"), "'-cmd");
+        assert_eq!(csv_escape_cell("@SUM(1+1)"), "'@SUM(1+1)");
+        assert_eq!(csv_escape_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_escape_cell("\r=1+1"), "\"'\r=1+1\"");
+        assert_eq!(
+            csv_escape_cell("=HYPERLINK(\"http://x\", \"go\")"),
+            "\"'=HYPERLINK(\"\"http://x\"\", \"\"go\"\")\""
+        );
+
+        // Pure negative numbers must not be prefixed with single quote
+        assert_eq!(csv_escape_cell("-42"), "-42");
+        assert_eq!(csv_escape_cell("-3.14"), "-3.14");
+        assert_eq!(csv_escape_cell("-12.5%"), "-12.5%");
+        assert_eq!(csv_escape_cell("-1.5e-4"), "-1.5e-4");
     }
 }

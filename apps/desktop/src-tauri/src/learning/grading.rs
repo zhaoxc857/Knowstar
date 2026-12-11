@@ -478,13 +478,20 @@ fn grade_objective(q: &QuestionView, answer_json: &str) -> AppResult<(bool, f64,
         "fill_blank" => {
             let user_joined = user_parts
                 .iter()
-                .map(|s| normalize_fill_blank(s))
+                .flat_map(|s| s.split(['|', '\u{FF5C}']))
+                .map(normalize_fill_blank)
                 .collect::<Vec<_>>()
                 .join(" | ");
             let alternatives: Vec<String> = q
                 .answer_key
                 .split("||")
-                .map(normalize_fill_blank)
+                .filter(|alt| !alt.trim().is_empty())
+                .map(|alt| {
+                    alt.split(['|', '\u{FF5C}'])
+                        .map(normalize_fill_blank)
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
                 .filter(|s| !s.is_empty())
                 .collect();
             alternatives.iter().any(|alt| alt == &user_joined)
@@ -822,30 +829,88 @@ pub async fn question_submit_attempt_cancellable(
     )?;
 
     if is_correct {
-        crate::learning::mistakes::resolve_mistakes_for_passed_variant(&tx, &q.id, now)?;
-    } else {
-        let mistake_id = Uuid::now_v7().to_string();
-        let default_reason = if is_zh {
-            "作答错误（待 AI 归因分析）"
-        } else {
-            "wrong_attempt"
-        };
-        tx.execute(
-            "INSERT INTO mistake (
-                id, course_id, question_id, attempt_id, kp_id, status,
-                error_type, error_reason, stem, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'open', 'knowledge_gap', ?6, ?7, ?8, ?8)",
-            params![
-                &mistake_id,
-                &q.course_id,
-                &q.id,
-                &attempt_id,
-                &q.kp_id,
-                default_reason,
-                &q.stem,
-                now,
-            ],
+        crate::learning::mistakes::resolve_mistakes_for_passed_variant(
+            &tx,
+            &q.id,
+            &attempt_id,
+            now,
         )?;
+    } else {
+        let existing_open: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, error_reason
+                 FROM mistake
+                 WHERE question_id = ?1 AND status = 'open' AND deleted_at IS NULL
+                 ORDER BY updated_at DESC, created_at DESC
+                 LIMIT 1",
+                [&q.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let mistake_id = if let Some((existing_id, existing_reason)) = existing_open {
+            let wrong_attempts: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*)
+                     FROM attempt
+                     WHERE question_id = ?1 AND is_correct = 0 AND deleted_at IS NULL",
+                    [&q.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(2)
+                .max(2);
+            let can_update_reason = existing_reason.as_deref().is_none_or(|r| {
+                let tr = r.trim();
+                tr.is_empty()
+                    || tr.starts_with("wrong_attempt")
+                    || tr.starts_with("作答错误")
+            });
+            let next_reason = if can_update_reason {
+                if is_zh {
+                    Some(format!(
+                        "作答错误（累计答错 {wrong_attempts} 次，待 AI 归因分析）"
+                    ))
+                } else {
+                    Some(format!("wrong_attempt (x{wrong_attempts})"))
+                }
+            } else {
+                existing_reason
+            };
+            tx.execute(
+                "UPDATE mistake
+                 SET attempt_id = ?1,
+                     kp_id = COALESCE(kp_id, ?2),
+                     error_reason = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![&attempt_id, &q.kp_id, &next_reason, now, &existing_id],
+            )?;
+            existing_id
+        } else {
+            let fresh_id = Uuid::now_v7().to_string();
+            let default_reason = if is_zh {
+                "作答错误（待 AI 归因分析）"
+            } else {
+                "wrong_attempt"
+            };
+            tx.execute(
+                "INSERT INTO mistake (
+                    id, course_id, question_id, attempt_id, kp_id, status,
+                    error_type, error_reason, stem, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'open', 'knowledge_gap', ?6, ?7, ?8, ?8)",
+                params![
+                    &fresh_id,
+                    &q.course_id,
+                    &q.id,
+                    &attempt_id,
+                    &q.kp_id,
+                    default_reason,
+                    &q.stem,
+                    now,
+                ],
+            )?;
+            fresh_id
+        };
         tx.execute(
             "UPDATE attempt SET mistake_id = ?1 WHERE id = ?2",
             params![&mistake_id, &attempt_id],
@@ -942,16 +1007,25 @@ pub async fn attempt_appeal_cancellable(
         tx.execute(
             "UPDATE mistake
              SET status = 'resolved', updated_at = ?1
-             WHERE attempt_id = ?2 AND status IN ('open', 'reviewed') AND deleted_at IS NULL",
-            params![now, &attempt.id],
+             WHERE (attempt_id = ?2 OR (?3 IS NOT NULL AND id = ?3))
+               AND status IN ('open', 'reviewed')
+               AND deleted_at IS NULL",
+            params![now, &attempt.id, &attempt.mistake_id],
         )?;
-        crate::learning::mistakes::resolve_mistakes_for_passed_variant(&tx, &q.id, now)?;
+        crate::learning::mistakes::resolve_mistakes_for_passed_variant(
+            &tx,
+            &q.id,
+            &attempt.id,
+            now,
+        )?;
     } else {
         tx.execute(
             "UPDATE mistake
              SET status = 'open', updated_at = ?1
-             WHERE attempt_id = ?2 AND status = 'resolved' AND deleted_at IS NULL",
-            params![now, &attempt.id],
+             WHERE (attempt_id = ?2 OR (?3 IS NOT NULL AND id = ?3))
+               AND status = 'resolved'
+               AND deleted_at IS NULL",
+            params![now, &attempt.id, &attempt.mistake_id],
         )?;
     }
 
@@ -1327,6 +1401,13 @@ mod tests {
         let fb_neg = sample_question("fill_blank", vec![], "x − y");
         assert!(grade_objective(&fb_neg, "\"x-y\"").unwrap().0);
 
+        let fb_multi_pipe = sample_question("fill_blank", vec![], "x=1|y=2");
+        assert!(grade_objective(&fb_multi_pipe, "\"x = 1 | y = 2\"").unwrap().0);
+        assert!(grade_objective(&fb_multi_pipe, "[\"x = 1\", \"y = 2\"]").unwrap().0);
+        let fb_multi_spaced_key = sample_question("fill_blank", vec![], "x = 1 | y = 2 || x = 2 | y = 1");
+        assert!(grade_objective(&fb_multi_spaced_key, "\"x=1|y=2\"").unwrap().0);
+        assert!(grade_objective(&fb_multi_spaced_key, "\"x=2｜y=1\"").unwrap().0);
+
         assert_eq!(split_multi_items("AC"), vec!["A", "C"]);
     }
 
@@ -1652,10 +1733,19 @@ mod tests {
             let m_rev = mistake_get(&conn, "m_rev").unwrap();
             let m_done = mistake_get(&conn, "m_done").unwrap();
             assert_eq!(m_open.status, "resolved");
+            assert_eq!(
+                m_open.verified_by_attempt_id.as_deref(),
+                Some(pass_obj.id.as_str())
+            );
             assert!(m_open.updated_at > old_ts);
             assert_eq!(m_rev.status, "resolved");
+            assert_eq!(
+                m_rev.verified_by_attempt_id.as_deref(),
+                Some(pass_obj.id.as_str())
+            );
             assert!(m_rev.updated_at > old_ts);
             assert_eq!(m_done.status, "resolved");
+            assert_eq!(m_done.verified_by_attempt_id, None);
             assert_eq!(m_done.updated_at, old_ts);
         }
 
@@ -1705,6 +1795,10 @@ mod tests {
         assert!(pass_subj.is_correct);
         let m_subj = mistake_get(&state.db.lock().unwrap(), "m_subj").unwrap();
         assert_eq!(m_subj.status, "resolved");
+        assert_eq!(
+            m_subj.verified_by_attempt_id.as_deref(),
+            Some(pass_subj.id.as_str())
+        );
         assert!(m_subj.updated_at > old_ts);
     }
 }

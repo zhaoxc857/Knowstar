@@ -69,6 +69,9 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
     uncertainty: string;
     unit: string;
     condition: string;
+    sourceFile: string | null;
+    locator: string | null;
+    sha256: string | null;
     status: ResultFactStatus;
   } | null>(null);
 
@@ -150,6 +153,9 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
         uncertainty: draft.uncertainty.trim() || null,
         unit: draft.unit.trim() || null,
         condition: draft.condition.trim() || null,
+        sourceFile: draft.sourceFile,
+        locator: draft.locator,
+        sha256: draft.sha256,
         status: draft.status,
       }),
     onMutate: () => setActionError(null),
@@ -182,6 +188,9 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
       uncertainty: f?.uncertainty ?? "",
       unit: f?.unit ?? "",
       condition: f?.condition ?? "",
+      sourceFile: f?.sourceFile ?? null,
+      locator: f?.locator ?? null,
+      sha256: f?.sha256 ?? null,
       status: f?.status ?? "observed",
     });
   };
@@ -361,11 +370,17 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
                   <Input
                     data-testid="fact-code-input"
                     value={editingFact.factCode}
-                    onChange={(e) =>
-                      setEditingFact((p) => (p ? { ...p, factCode: e.target.value } : null))
-                    }
+                    readOnly={Boolean(editingFact.id)}
+                    aria-readonly={Boolean(editingFact.id) || undefined}
+                    onChange={(e) => {
+                      if (editingFact.id) return;
+                      setEditingFact((p) => (p ? { ...p, factCode: e.target.value } : null));
+                    }}
                     placeholder="N001 (auto)"
-                    className="h-8 text-xs"
+                    className={cn(
+                      "h-8 text-xs",
+                      editingFact.id && "cursor-not-allowed bg-muted/50 font-mono text-muted-foreground",
+                    )}
                   />
                 </div>
                 <div className="space-y-1 sm:col-span-2">
@@ -605,6 +620,7 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
                             type="button"
                             size="sm"
                             variant="ghost"
+                            data-testid={`edit-fact-${fact.factCode}`}
                             className="h-7 px-2"
                             onClick={() => openEditFact(fact)}
                           >

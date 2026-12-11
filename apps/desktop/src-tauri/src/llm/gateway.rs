@@ -9,7 +9,7 @@ use crate::error::{AppError, AppResult};
 use crate::llm::anthropic::AnthropicProvider;
 use crate::llm::gemini::GeminiProvider;
 use crate::llm::openai_compat::OpenAICompatibleProvider;
-use crate::llm::repair::complete_json_with_repair;
+use crate::llm::repair::complete_json_with_repair_opts;
 use crate::llm::transport::{ByteStream, DirectHttpTransport, Transport, TransportRequest, TransportResponse};
 use crate::llm::{
     ChatMessage, ChatProvider, ChatRole, ModelCaps, TextCompletionRequest, ToolCall,
@@ -193,15 +193,42 @@ pub async fn send_with_retry(
     retry: &RetryConfig,
     cancel: &CancellationToken,
 ) -> AppResult<TransportResponse> {
+    send_with_retry_inner(transport, None, req, retry, cancel).await
+}
+
+pub async fn send_with_retry_limited(
+    transport: &dyn Transport,
+    limiter: &Arc<Semaphore>,
+    req: TransportRequest,
+    retry: &RetryConfig,
+    cancel: &CancellationToken,
+) -> AppResult<TransportResponse> {
+    send_with_retry_inner(transport, Some(limiter), req, retry, cancel).await
+}
+
+async fn send_with_retry_inner(
+    transport: &dyn Transport,
+    limiter: Option<&Arc<Semaphore>>,
+    req: TransportRequest,
+    retry: &RetryConfig,
+    cancel: &CancellationToken,
+) -> AppResult<TransportResponse> {
     for attempt in 0..=retry.max_retries {
         if cancel.is_cancelled() {
             return Err(AppError::cancelled("Cancelled"));
         }
 
+        let permit = match limiter {
+            Some(lim) => Some(acquire_permit(lim, cancel).await?),
+            None => None,
+        };
+
         let res = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::cancelled("Cancelled")),
             r = transport.send(req.clone()) => r,
         };
+        // Always release the concurrency slot before inspecting status or sleeping in backoff.
+        drop(permit);
 
         match res {
             Ok(resp) => {
@@ -255,6 +282,41 @@ pub async fn send_stream_with_retry(
         match transport.send_stream(req.clone(), cancel.clone()).await {
             Ok(stream) => return Ok(stream),
             Err(err) => {
+                if err.code == "auth" || err.code == "cancelled" {
+                    return Err(err);
+                }
+                let (retryable, retry_after) = is_retryable_stream_err(&err);
+                if retryable && attempt < retry.max_retries {
+                    let delay = compute_backoff_delay(retry, attempt, retry_after);
+                    sleep_with_cancel(delay, cancel).await?;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(AppError::unknown("Stream retry loop terminated unexpectedly"))
+}
+
+pub async fn send_stream_with_retry_limited(
+    transport: &dyn Transport,
+    limiter: &Arc<Semaphore>,
+    req: TransportRequest,
+    retry: &RetryConfig,
+    cancel: &CancellationToken,
+) -> AppResult<(ByteStream, OwnedSemaphorePermit)> {
+    for attempt in 0..=retry.max_retries {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cancelled"));
+        }
+
+        let permit = acquire_permit(limiter, cancel).await?;
+        match transport.send_stream(req.clone(), cancel.clone()).await {
+            Ok(stream) => return Ok((stream, permit)),
+            Err(err) => {
+                // Release semaphore slot immediately before backoff sleep.
+                drop(permit);
                 if err.code == "auth" || err.code == "cancelled" {
                     return Err(err);
                 }
@@ -610,6 +672,7 @@ fn parse_json_action_payload(
                 return Err("action='tool_call' must specify at least one tool call".to_string());
             }
 
+            let turn_uid = uuid::Uuid::now_v7().simple().to_string();
             let mut calls = Vec::with_capacity(parsed_calls.len());
             for (idx, (tool_name, args)) in parsed_calls.into_iter().enumerate() {
                 if !allowed_tool_names.iter().any(|allowed| *allowed == tool_name) {
@@ -633,7 +696,7 @@ fn parse_json_action_payload(
                 let arguments_json =
                     serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
                 calls.push(ToolCall {
-                    id: format!("json_call_{idx}"),
+                    id: format!("json_call_{turn_uid}_{idx}"),
                     name: tool_name,
                     arguments_json,
                 });
@@ -706,11 +769,13 @@ async fn complete_with_tools_json_fallback(
     let allowed_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
     let tool_choice = req.tool_choice.clone();
 
-    let (action, usage) = complete_json_with_repair(
+    let (action, usage) = complete_json_with_repair_opts(
         provider,
         &req.model,
         &messages,
         json_mode,
+        req.temperature,
+        req.max_tokens,
         cancel,
         |candidate| parse_json_action_payload(candidate, &allowed_names, &tool_choice),
     )
@@ -1414,5 +1479,158 @@ mod tests {
         assert_eq!(fallback_resp.tool_calls.len(), 1);
         assert_eq!(fallback_resp.tool_calls[0].name, "fetch_chunks_by_id");
         assert_eq!(fallback_resp.usage.prompt_tokens, 25);
+    }
+
+    #[tokio::test]
+    async fn retry_backoff_releases_semaphore_permit_and_fallback_generates_unique_ids_with_params() {
+        // 1. Concurrency=1: first request gets 429 with 3s backoff; second request must NOT block on that sleep!
+        struct BackoffPermitTransport {
+            calls: AtomicUsize,
+            first_entered_backoff: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl Transport for BackoffPermitTransport {
+            async fn send(&self, req: TransportRequest) -> AppResult<TransportResponse> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if req.url.contains("slow") && n == 0 {
+                    self.first_entered_backoff.notify_one();
+                    return Ok(TransportResponse {
+                        status: 429,
+                        headers: vec![("retry-after".to_string(), "3".to_string())],
+                        body: Bytes::from_static(b"rate limited"),
+                    });
+                }
+                Ok(TransportResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: Bytes::from_static(b"{\"ok\":true}"),
+                })
+            }
+
+            async fn send_stream(
+                &self,
+                _req: TransportRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<ByteStream> {
+                unreachable!()
+            }
+        }
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(BackoffPermitTransport {
+            calls: AtomicUsize::new(0),
+            first_entered_backoff: Arc::clone(&notify),
+        });
+        let limiter = Arc::new(Semaphore::new(1));
+        let retry = RetryConfig {
+            max_retries: 1,
+            base_delay: Duration::from_secs(3),
+            max_delay: Duration::from_secs(3),
+            jitter_ratio: 0.0,
+        };
+        let cancel_slow = CancellationToken::new();
+        let cancel_slow_bg = cancel_slow.clone();
+        let t_slow = Arc::clone(&transport);
+        let lim_slow = Arc::clone(&limiter);
+        let retry_slow = retry.clone();
+        let slow_handle = tokio::spawn(async move {
+            send_with_retry_limited(
+                t_slow.as_ref(),
+                &lim_slow,
+                TransportRequest {
+                    method: crate::llm::transport::TransportMethod::Get,
+                    url: "https://api.example.com/slow".to_string(),
+                    headers: vec![],
+                    body: None,
+                    timeout: None,
+                },
+                &retry_slow,
+                &cancel_slow_bg,
+            )
+            .await
+        });
+
+        notify.notified().await;
+        tokio::task::yield_now().await;
+
+        let started = Instant::now();
+        let fast_resp = send_with_retry_limited(
+            transport.as_ref(),
+            &limiter,
+            TransportRequest {
+                method: crate::llm::transport::TransportMethod::Get,
+                url: "https://api.example.com/fast".to_string(),
+                headers: vec![],
+                body: None,
+                timeout: None,
+            },
+            &RetryConfig::no_retry(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fast_resp.status, 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "fast request should not wait for 3s backoff sleep"
+        );
+        cancel_slow.cancel();
+        let _ = slow_handle.await;
+
+        // 2. JSON-action fallback generates unique IDs across rounds and forwards temperature/max_tokens
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"action":"tool_call","tool_name":"rag_search_scope","arguments":{"query":"svd"}}"#
+                    }
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 6 }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut caps = HashMap::new();
+        caps.insert(
+            "no-tools".to_string(),
+            ModelCaps {
+                vision: false,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: Some(32_000),
+            },
+        );
+        let gw = fast_gateway();
+        let provider = gw.provider_for(&cfg_for("p-fb", &server.uri()), caps);
+        let make_req = || ToolCompletionRequest {
+            model: "no-tools".to_string(),
+            messages: vec![ToolChatMessage::user("search")],
+            tools: vec![crate::llm::ToolDef {
+                name: "rag_search_scope".to_string(),
+                description: "Search".to_string(),
+                parameters_schema: serde_json::json!({ "type": "object" }),
+            }],
+            tool_choice: ToolChoice::Auto,
+            temperature: Some(0.42),
+            max_tokens: Some(777),
+        };
+        let r1 = gw
+            .complete_with_tools(provider.as_ref(), make_req(), CancellationToken::new())
+            .await
+            .unwrap();
+        let r2 = gw
+            .complete_with_tools(provider.as_ref(), make_req(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_ne!(r1.tool_calls[0].id, r2.tool_calls[0].id);
+
+        let recorded = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(body["max_tokens"], 777);
+        assert!((body["temperature"].as_f64().unwrap() - 0.42).abs() < 1e-5);
     }
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -230,6 +230,67 @@ export function ReviewPanel({
   const dueCards = useMemo(() => dueCardsQuery.data ?? [], [dueCardsQuery.data]);
   const totalFlashcards = (flashcardsQuery.data ?? []).length;
   const activeCard = dueCards[0] ?? null;
+  const activeCardId = activeCard?.id ?? null;
+
+  const { isPending: isRatingCard, mutate: submitCardRating } = rateMutation;
+
+  useEffect(() => {
+    setShowBack(false);
+  }, [activeCardId]);
+
+  useEffect(() => {
+    if (subTab !== "flashcards" || !activeCardId || cramExportOpen) return;
+
+    const isEditableTarget = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (el.isContentEditable) return true;
+      return Boolean(el.closest("input, textarea, select, [contenteditable='true']"));
+    };
+
+    const isInteractiveTarget = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      return Boolean(el.closest("button, a, [role='button']"));
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) {
+        return;
+      }
+      const target = e.target ?? document.activeElement;
+      if (isEditableTarget(target) || isEditableTarget(document.activeElement)) {
+        return;
+      }
+
+      if (e.key === " " || e.code === "Space") {
+        if (
+          isInteractiveTarget(target) ||
+          isInteractiveTarget(document.activeElement)
+        ) {
+          return;
+        }
+        if (!showBack) {
+          e.preventDefault();
+          setShowBack(true);
+        }
+        return;
+      }
+
+      if (
+        showBack &&
+        !isRatingCard &&
+        (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")
+      ) {
+        e.preventDefault();
+        submitCardRating({
+          cardId: activeCardId,
+          rating: Number(e.key) as FsrsRating,
+        });
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeCardId, cramExportOpen, isRatingCard, showBack, subTab, submitCardRating]);
 
   return (
     <div className="space-y-6" data-testid="review-panel">

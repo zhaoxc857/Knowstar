@@ -1329,5 +1329,51 @@ mod tests {
         assert_eq!(page2_after.items[2].rating, 5);
         assert_eq!(page2_after.items[2].read_status, PaperReadStatus::Reading);
     }
+
+    #[test]
+    fn list_papers_unbounded_returns_all_project_and_library_papers_past_500_cap() {
+        let conn = open_memory().unwrap();
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                title: "Large Corpus Project".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let now = now_millis();
+        for idx in 1..=525 {
+            let pid = format!("paper_unbounded_{idx:04}");
+            conn.execute(
+                "INSERT INTO paper (id, title, authors_json, year, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"Author\"]', 2024, ?3, ?3)",
+                params![pid, format!("Unbounded Paper {idx}"), now + idx],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+                 VALUES (?1, ?2, 'related', ?3)",
+                params![&proj.id, pid, now + idx],
+            )
+            .unwrap();
+        }
+
+        let capped = research_paper_list(
+            &conn,
+            Some(PaperListFilter {
+                project_id: Some(proj.id.clone()),
+                limit: Some(1_000),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(capped.items.len(), 500);
+        assert_eq!(capped.total, 525);
+
+        let all_proj = list_papers_unbounded(&conn, Some(&proj.id)).unwrap();
+        assert_eq!(all_proj.len(), 525);
+        let all_lib = list_papers_unbounded(&conn, None).unwrap();
+        assert_eq!(all_lib.len(), 525);
+    }
 }
 

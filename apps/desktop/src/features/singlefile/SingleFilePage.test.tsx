@@ -164,8 +164,19 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     });
   });
 
-  it("invalidates ['plans'] query when deleting a standalone material", async () => {
+  it("invalidates ['plans'] and all dependent learning caches when deleting a standalone material", async () => {
     const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    const requiredKeys = [
+      "materials",
+      "knowledgePoints",
+      "flashcards",
+      "reviewDueCards",
+      "mistakes",
+      "artifacts",
+      "homeTodayTasks",
+      "todayTasks",
+      "plans",
+    ];
 
     mockIPC((cmd) => {
       if (cmd === "material_list") {
@@ -195,12 +206,62 @@ describe("SingleFilePage & HomePage Quick Import", () => {
 
     renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
     await screen.findByText("Notes.txt");
+    invalidateSpy.mockClear();
 
     fireEvent.click(screen.getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
+    await waitFor(() => {
+      for (const key of requiredKeys) {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [key] });
+      }
+    });
+  });
+
+  it("shows loading indicator instead of flashing EmptyState on deep-linked non-files tab while material_list is loading", async () => {
+    let resolveMaterials!: (items: Material[]) => void;
+
+    mockIPC((cmd) => {
+      if (cmd === "material_list") {
+        return new Promise<Material[]>((res) => {
+          resolveMaterials = res;
+        });
+      }
+      if (cmd === "course_list") return [];
+      if (cmd === "skill_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, {
+      route: "/files?tab=generate&materialId=m_deep",
+      path: "/files",
+    });
+
+    // While loading, must NOT flash EmptyState ("还没有独立学习文件")
+    expect(screen.queryByText("还没有独立学习文件")).not.toBeInTheDocument();
+
+    resolveMaterials([
+      {
+        id: "m_deep",
+        courseId: "c_imp",
+        kind: "pdf",
+        title: "DeepLinkDoc.pdf",
+        filePath: "/docs/DeepLinkDoc.pdf",
+        sha256: "dl1",
+        pageCount: 3,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+
     await waitFor(() =>
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["plans"] }),
+      expect((screen.getByLabelText("当前操作的资料") as HTMLSelectElement).value).toBe("m_deep"),
     );
+    expect(screen.queryByText("还没有独立学习文件")).not.toBeInTheDocument();
   });
 
   it("clears stale actionError when a subsequent deleteMutation runs and succeeds", async () => {

@@ -114,8 +114,9 @@ describe("AppearanceSettings", () => {
     expect(appearance.wallpaperKind).toBe("local");
     expect(appearance.wallpaperId).toBe("wp-local-1");
 
-    // Delete local wallpaper -> falls back to builtin aurora-indigo
+    // Delete local wallpaper via ConfirmModal -> falls back to builtin aurora-indigo
     fireEvent.click(screen.getByTestId("appearance-delete-wp-wp-local-1"));
+    fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
       expect(screen.queryByTestId("appearance-local-wp-wp-local-1")).not.toBeInTheDocument(),
     );
@@ -184,5 +185,70 @@ describe("AppearanceSettings", () => {
     fireEvent.click(screen.getByTestId("appearance-workshop-pick-dir-btn"));
     await waitFor(() => expect(appearance.workshopCustomDir).toBe("E:\\CustomWorkshop\\431960"));
     await waitFor(() => expect(lastScannedCustomDir).toBe("E:\\CustomWorkshop\\431960"));
+  });
+
+  it("debounces rapid slider drags into a single appearance_set write with instant CSS preview, ignores stale responses, and avoids duplicate workshop scans", async () => {
+    let appearance: AppearanceSettings = { ...DEFAULT_APPEARANCE };
+    const setCalls: AppearanceSettings[] = [];
+    let scanCount = 0;
+    let resolveFirstSave!: (val: AppearanceSettings) => void;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") {
+        return { uiLang: "zh-CN", outputLang: null, theme: "dark", roles: {} };
+      }
+      if (cmd === "appearance_get") return appearance;
+      if (cmd === "appearance_set") {
+        const next = (args as { appearance: AppearanceSettings }).appearance;
+        setCalls.push(next);
+        if (setCalls.length === 1 && next.glassOpacity === 0.5) {
+          return new Promise<AppearanceSettings>((res) => {
+            resolveFirstSave = res;
+          });
+        }
+        appearance = next;
+        return appearance;
+      }
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "wallpaper_engine_scan") {
+        scanCount += 1;
+        return { detectedDirs: [], items: [] } satisfies WallpaperEngineScanResult;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<AppearanceSettingsView />);
+    const slider = (await screen.findByTestId("appearance-glass-opacity")) as HTMLInputElement;
+
+    // Rapid drag events within 200ms window: instant CSS preview, single debounced IPC
+    fireEvent.change(slider, { target: { value: "0.60" } });
+    fireEvent.change(slider, { target: { value: "0.52" } });
+    fireEvent.change(slider, { target: { value: "0.50" } });
+    expect(
+      document.documentElement.style.getPropertyValue("--ks-glass-chrome-alpha"),
+    ).toBe("0.50");
+    expect(setCalls).toHaveLength(0);
+
+    await waitFor(() => expect(setCalls).toHaveLength(1));
+    expect(setCalls[0]?.glassOpacity).toBe(0.5);
+
+    // Newer slider movement supersedes the still-in-flight 0.50 request
+    fireEvent.change(slider, { target: { value: "0.85" } });
+    await waitFor(() => expect(setCalls).toHaveLength(2));
+    expect(slider.value).toBe("0.85");
+
+    // Stale 0.50 response resolving late must be ignored and NOT jump slider back to 0.50
+    resolveFirstSave({ ...DEFAULT_APPEARANCE, themePreset: "custom", glassOpacity: 0.5 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(slider.value).toBe("0.85");
+    expect(
+      document.documentElement.style.getPropertyValue("--ks-glass-chrome-alpha"),
+    ).toBe("0.85");
+
+    // Clicking Scan Workshop fires wallpaper_engine_scan strictly once (no double scan)
+    fireEvent.click(screen.getByTestId("appearance-workshop-scan-btn"));
+    await waitFor(() => expect(scanCount).toBe(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(scanCount).toBe(1);
   });
 });

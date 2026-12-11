@@ -42,7 +42,7 @@ use crate::research::{
     S2ApiKeyStatus, ZoteroScanInput,
 };
 use crate::settings::{self, AppSettings, ModelRole};
-use crate::sidecar::SidecarInfo;
+use crate::sidecar::{ModelDownloadResult, SidecarInfo, SidecarProgress};
 use crate::skills::{
     self, SaveCustomSkillInput, SkillDetail, SkillPackageExportResult, SkillPackageImportResult,
     SkillView,
@@ -102,45 +102,55 @@ pub fn appearance_set(
 }
 
 #[tauri::command]
-pub fn wallpaper_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<WallpaperRecord>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    appearance::wallpaper_list(&conn)
+pub async fn wallpaper_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<WallpaperRecord>> {
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || appearance::wallpaper_list_from_state(&st))
+        .await
+        .map_err(|e| AppError::unknown(format!("Wallpaper list task failed: {e}")))?
 }
 
 #[tauri::command]
-pub fn wallpaper_import(
+pub async fn wallpaper_import(
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> AppResult<WallpaperRecord> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    appearance::wallpaper_import(&conn, &state.data_dir, &path)
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || appearance::wallpaper_import_from_state(&st, &path))
+        .await
+        .map_err(|e| AppError::unknown(format!("Wallpaper import task failed: {e}")))?
 }
 
 #[tauri::command]
-pub fn wallpaper_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    appearance::wallpaper_delete(&conn, &state.data_dir, &id)
+pub async fn wallpaper_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || appearance::wallpaper_delete_from_state(&st, &id))
+        .await
+        .map_err(|e| AppError::unknown(format!("Wallpaper delete task failed: {e}")))?
 }
 
 #[tauri::command]
-pub fn wallpaper_read_bytes(
+pub async fn wallpaper_read_bytes(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<tauri::ipc::Response> {
-    let bytes = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        appearance::wallpaper_read_bytes(&conn, &state.data_dir, &id)?
-    };
+    let st = Arc::clone(state.inner());
+    let bytes = tokio::task::spawn_blocking(move || appearance::wallpaper_read_bytes_from_state(&st, &id))
+        .await
+        .map_err(|e| AppError::unknown(format!("Wallpaper read task failed: {e}")))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
-pub fn wallpaper_engine_scan(
+pub async fn wallpaper_engine_scan(
     state: State<'_, Arc<AppState>>,
     custom_dir: Option<String>,
 ) -> AppResult<WallpaperEngineScanResult> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    appearance::wallpaper_engine_scan(&conn, custom_dir.as_deref())
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        appearance::wallpaper_engine_scan_from_state(&st, custom_dir.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Wallpaper Engine scan task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -425,6 +435,25 @@ pub async fn sidecar_ping(state: State<'_, Arc<AppState>>) -> AppResult<SidecarI
 }
 
 #[tauri::command]
+pub async fn sidecar_download_models(
+    state: State<'_, Arc<AppState>>,
+    only: Option<String>,
+    force: Option<bool>,
+    on_event: Channel<SidecarProgress>,
+) -> AppResult<ModelDownloadResult> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            let _ = on_event.send(ev);
+        }
+    });
+    state
+        .sidecar
+        .download_models(only, force.unwrap_or(false), Some(tx))
+        .await
+}
+
+#[tauri::command]
 pub fn course_list(
     state: State<'_, Arc<AppState>>,
     include_implicit: Option<bool>,
@@ -524,25 +553,29 @@ pub fn material_move_to_course(
 }
 
 #[tauri::command]
-pub fn material_read_bytes(
+pub async fn material_read_bytes(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<tauri::ipc::Response> {
-    let bytes = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        materials::material_read_bytes(&conn, &state.data_dir, &id)?
-    };
+    let st = Arc::clone(state.inner());
+    let bytes = tokio::task::spawn_blocking(move || materials::material_read_bytes_from_state(&st, &id))
+        .await
+        .map_err(|e| AppError::unknown(format!("Material read task failed: {e}")))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
-pub fn material_read_slide_image(
+pub async fn material_read_slide_image(
     state: State<'_, Arc<AppState>>,
     material_id: String,
     page: i32,
 ) -> AppResult<String> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    materials::material_read_slide_image(&conn, &state.data_dir, &material_id, page)
+    let st = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        materials::material_read_slide_image_from_state(&st, &material_id, page)
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Slide image read task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -1075,12 +1108,51 @@ pub fn mistake_update_status(
 }
 
 #[tauri::command]
-pub fn mistake_read_image(
+pub async fn mistake_read_image(
     state: State<'_, Arc<AppState>>,
     mistake_id: String,
 ) -> AppResult<String> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    learning::mistake_read_image(&conn, &state.data_dir, &mistake_id)
+    use base64::Engine as _;
+
+    let raw_path = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let view = learning::mistake_get(&conn, &mistake_id)?;
+        view.source_image_path
+            .ok_or_else(|| AppError::file_not_found("Mistake has no attached image"))?
+    };
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = data_dir.join("mistakes");
+        let canonical_root = std::fs::canonicalize(&root)
+            .map_err(|_| AppError::file_not_found("Mistakes image directory not found"))?;
+        let canonical_file = std::fs::canonicalize(&raw_path)
+            .map_err(|_| AppError::file_not_found("Mistake image file not found"))?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(AppError::invalid_input(
+                "Mistake image path is outside allowed storage root",
+            ));
+        }
+        let bytes = std::fs::read(&canonical_file)?;
+        let ext = canonical_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let mime = match ext.as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "tiff" | "tif" => "image/tiff",
+            _ => "image/png",
+        };
+        Ok(format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        ))
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Mistake image read task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -1425,6 +1497,14 @@ pub async fn app_check_update(
     _state: State<'_, Arc<AppState>>,
 ) -> AppResult<UpdateCheckResult> {
     updater::check_for_updates(&app).await
+}
+
+#[tauri::command]
+pub async fn app_install_update(
+    app: tauri::AppHandle,
+    _state: State<'_, Arc<AppState>>,
+) -> AppResult<UpdateCheckResult> {
+    updater::install_update(&app).await
 }
 
 // R1-R5: Research Hub Commands

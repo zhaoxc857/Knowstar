@@ -30,7 +30,8 @@ use crate::skills::loader::{
     resolve_addon_skill_guidance,
 };
 use crate::skills::template::{
-    build_jinja_env, eval_when, render_inline_template, resolve_out_lang,
+    build_jinja_env, eval_when, render_inline_template, resolve_detail_instructions,
+    resolve_out_lang,
 };
 use crate::state::AppState;
 use crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers;
@@ -39,7 +40,7 @@ use crate::tasks::repo::{
     checkpoint_step_completed, checkpoint_step_failed, checkpoint_step_running,
     checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
     finalize_task_completed, finalize_task_failed, get_task_record, get_task_step_records,
-    get_task_view, mark_task_cancelled, reset_failed_steps_and_claim,
+    get_task_view, mark_task_cancelled_with_flag, reset_failed_steps_and_claim,
 };
 use crate::tasks::types::{
     RunSkillRequest, TaskEmitter, TaskEvent, TaskStatus, TaskStepStatus, TaskView,
@@ -1096,11 +1097,13 @@ pub fn cancel_task(state: &Arc<AppState>, task_id: &str, emit: &TaskEmitter) -> 
         cancel.cancel();
     }
 
-    let view = {
+    let (view, transitioned) = {
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        mark_task_cancelled(&mut conn, task_id)?
+        mark_task_cancelled_with_flag(&mut conn, task_id)?
     };
-    emit(TaskEvent::Cancelled { task: view.clone() });
+    if transitioned {
+        emit(TaskEvent::Cancelled { task: view.clone() });
+    }
     Ok(view)
 }
 
@@ -1219,6 +1222,9 @@ async fn execute_single_step_record(
 
     match exec_result {
         Ok((out_val, pt, ct, cost)) => {
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled("Task cancelled"));
+            }
             let out_json = serde_json::to_string(&out_val)?;
             let (done_cnt, total_cnt) = {
                 let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -1548,11 +1554,14 @@ async fn execute_task_loop(
             "brief" => "basic",
             _ => "intermediate",
         };
+        let detail_instructions =
+            resolve_detail_instructions(&persisted.detail, &persisted.out_lang);
         let mut root_ctx = serde_json::json!({
             "scope": persisted.request.scope_kind,
             "scopeId": persisted.request.scope_id,
             "out_lang": persisted.out_lang,
             "detail": persisted.detail,
+            "detail_instructions": detail_instructions,
             "custom_prompt": persisted.custom_prompt,
             "knowledgePoints": prereq_ctx.knowledge_points,
             "prereqSummary": prereq_ctx.prereq_summary,
@@ -1673,6 +1682,7 @@ async fn execute_task_loop(
                     let base_ctx_arc = Arc::new(root_ctx.clone());
                     let scope_arc = Arc::new(scope.clone());
                     let sub_defs = Arc::new(step_def.steps.clone());
+                    let map_cancel = cancel.child_token();
 
                     let item_outcomes: Vec<(usize, AppResult<serde_json::Value>)> =
                         stream::iter(sorted_items)
@@ -1682,11 +1692,14 @@ async fn execute_task_loop(
                                 let base_ctx = Arc::clone(&base_ctx_arc);
                                 let scope_ref = Arc::clone(&scope_arc);
                                 let sub_defs = Arc::clone(&sub_defs);
-                                let cancel = cancel.clone();
+                                let branch_cancel = map_cancel.clone();
                                 let emit = Arc::clone(&emit);
                                 let tid = task_id.to_string();
 
                                 async move {
+                                    if branch_cancel.is_cancelled() {
+                                        return (idx, Err(AppError::cancelled("Task cancelled")));
+                                    }
                                     let mut item_ctx = (*base_ctx).clone();
                                     if let Some(obj) = item_ctx.as_object_mut() {
                                         obj.insert(
@@ -1781,13 +1794,17 @@ async fn execute_task_loop(
                                                     );
                                                 }
                                             }
-                                            Err(e) => return (idx, Err(e)),
+                                            Err(e) => {
+                                                branch_cancel.cancel();
+                                                return (idx, Err(e));
+                                            }
                                         }
                                     }
 
                                     let mut last_output: Option<serde_json::Value> = None;
                                     for sub_def in sub_defs.iter() {
                                         let Some(sub_rec) = subs.get(&sub_def.id) else {
+                                            branch_cancel.cancel();
                                             return (
                                                 idx,
                                                 Err(AppError::db(format!(
@@ -1806,7 +1823,7 @@ async fn execute_task_loop(
                                                 item: Some(&item),
                                                 env: &env,
                                                 ctx_val: &item_ctx,
-                                                cancel: &cancel,
+                                                cancel: &branch_cancel,
                                                 emit: &emit,
                                             },
                                         )
@@ -1822,7 +1839,15 @@ async fn execute_task_loop(
                                                 }
                                             }
                                             Ok(None) => {}
-                                            Err(e) => return (idx, Err(e)),
+                                            Err(e) => {
+                                                if matches!(
+                                                    e.code,
+                                                    "auth" | "provider_not_configured" | "cancelled"
+                                                ) {
+                                                    branch_cancel.cancel();
+                                                }
+                                                return (idx, Err(e));
+                                            }
                                         }
                                     }
 
@@ -1841,22 +1866,29 @@ async fn execute_task_loop(
                             .collect()
                             .await;
 
+                    if cancel.is_cancelled() {
+                        return Err(AppError::cancelled("Task cancelled"));
+                    }
+
                     let mut sorted_outcomes = item_outcomes;
                     sorted_outcomes.sort_by_key(|(idx, _)| *idx);
 
-                    let mut first_err: Option<AppError> = None;
+                    let mut first_non_cancel_err: Option<AppError> = None;
+                    let mut fallback_err: Option<AppError> = None;
                     let mut collected = Vec::with_capacity(sorted_outcomes.len());
                     for (_idx, res) in sorted_outcomes {
                         match res {
                             Ok(v) => collected.push(v),
                             Err(e) => {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
+                                if e.code != "cancelled" && first_non_cancel_err.is_none() {
+                                    first_non_cancel_err = Some(e);
+                                } else if fallback_err.is_none() {
+                                    fallback_err = Some(e);
                                 }
                             }
                         }
                     }
-                    if let Some(e) = first_err {
+                    if let Some(e) = first_non_cancel_err.or(fallback_err) {
                         return Err(e);
                     }
                     let formatted_map_text = collected
@@ -1921,6 +1953,7 @@ async fn execute_task_loop(
 
                     let base_ctx_arc = Arc::new(root_ctx.clone());
                     let scope_arc = Arc::new(scope.clone());
+                    let parallel_cancel = cancel.child_token();
 
                     let branch_outcomes: Vec<(usize, String, AppResult<Option<serde_json::Value>>)> =
                         stream::iter(branches)
@@ -1929,7 +1962,7 @@ async fn execute_task_loop(
                                 let env = Arc::clone(&env);
                                 let base_ctx = Arc::clone(&base_ctx_arc);
                                 let scope_ref = Arc::clone(&scope_arc);
-                                let cancel = cancel.clone();
+                                let branch_cancel = parallel_cancel.clone();
                                 let emit = Arc::clone(&emit);
                                 let tid = task_id.to_string();
                                 let branch_id = branch_def.id.clone();
@@ -1945,11 +1978,14 @@ async fn execute_task_loop(
                                             item: None,
                                             env: &env,
                                             ctx_val: &base_ctx,
-                                            cancel: &cancel,
+                                            cancel: &branch_cancel,
                                             emit: &emit,
                                         },
                                     )
                                     .await;
+                                    if res.is_err() {
+                                        branch_cancel.cancel();
+                                    }
                                     (idx, branch_id, res)
                                 }
                             })
@@ -1957,10 +1993,15 @@ async fn execute_task_loop(
                             .collect()
                             .await;
 
+                    if cancel.is_cancelled() {
+                        return Err(AppError::cancelled("Task cancelled"));
+                    }
+
                     let mut sorted_outcomes = branch_outcomes;
                     sorted_outcomes.sort_by_key(|(idx, _, _)| *idx);
 
-                    let mut first_err: Option<AppError> = None;
+                    let mut first_non_cancel_err: Option<AppError> = None;
+                    let mut fallback_err: Option<AppError> = None;
                     let mut branch_outputs = serde_json::Map::new();
                     let mut parallel_entry = serde_json::Map::new();
                     for (_idx, branch_id, res) in sorted_outcomes {
@@ -1974,13 +2015,15 @@ async fn execute_task_loop(
                             }
                             Ok(None) => {}
                             Err(e) => {
-                                if first_err.is_none() {
-                                    first_err = Some(e);
+                                if e.code != "cancelled" && first_non_cancel_err.is_none() {
+                                    first_non_cancel_err = Some(e);
+                                } else if fallback_err.is_none() {
+                                    fallback_err = Some(e);
                                 }
                             }
                         }
                     }
-                    if let Some(e) = first_err {
+                    if let Some(e) = first_non_cancel_err.or(fallback_err) {
                         return Err(e);
                     }
 
@@ -2092,6 +2135,9 @@ async fn execute_task_loop(
                             }
                         };
 
+                        if cancel.is_cancelled() {
+                            return Err(AppError::cancelled("Task cancelled"));
+                        }
                         let out_json = serde_json::to_string(&out_val)?;
                         let (done_cnt, total_cnt) = {
                             let mut conn =
@@ -2157,6 +2203,9 @@ async fn execute_task_loop(
                     } else if rec.view.status == TaskStepStatus::Skipped {
                         continue;
                     } else {
+                        if cancel.is_cancelled() {
+                            return Err(AppError::cancelled("Task cancelled"));
+                        }
                         let payload_json = build_checkpoint_payload_json(step_def, &env, &root_ctx)?;
                         let awaiting_view = {
                             let mut conn =
@@ -2212,6 +2261,10 @@ async fn execute_task_loop(
                     }
                 }
             }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Task cancelled"));
         }
 
         // Persist final output artifact / knowledge points
@@ -2343,6 +2396,9 @@ async fn execute_task_loop(
             artifact_id_opt = Some(aid);
         }
 
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Task cancelled"));
+        }
         let completed_view = {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             finalize_task_completed(&conn, task_id, artifact_id_opt.as_deref())?
@@ -2368,11 +2424,13 @@ async fn execute_task_loop(
         }
         Err(err) => {
             if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
+                let (view, transitioned) = {
                     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, task_id)?
+                    mark_task_cancelled_with_flag(&mut conn, task_id)?
                 };
-                emit(TaskEvent::Cancelled { task: view });
+                if transitioned {
+                    emit(TaskEvent::Cancelled { task: view });
+                }
                 Err(err)
             } else {
                 let view = {

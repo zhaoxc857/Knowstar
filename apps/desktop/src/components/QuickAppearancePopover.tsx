@@ -12,8 +12,9 @@ import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useWallpaperPowerSave } from "@/app/AppearanceProvider";
 import {
+  APPEARANCE_DEBOUNCE_MS,
   BUILTIN_WALLPAPERS,
-  isPresetIncompatibleWithTheme,
+  reconcileIncompatiblePresetPatch,
   THEME_PRESETS,
   useAppearance,
 } from "@/app/useAppearance";
@@ -62,8 +63,9 @@ export function QuickAppearancePopover() {
     updateSettings({ theme: nextTheme });
     const targetPolarity =
       nextTheme === "system" ? resolvedTheme : nextTheme;
-    if (isPresetIncompatibleWithTheme(appearance.themePreset, targetPolarity)) {
-      updateAppearance({ themePreset: "ios26-frost" });
+    const patch = reconcileIncompatiblePresetPatch(appearance, targetPolarity);
+    if (patch) {
+      updateAppearance(patch);
     }
   };
 
@@ -217,10 +219,13 @@ export function QuickAppearancePopover() {
                 data-testid="quick-glass-opacity"
                 value={appearance.glassOpacity}
                 onChange={(e) =>
-                  updateAppearance({
-                    themePreset: "custom",
-                    glassOpacity: Number(e.target.value),
-                  })
+                  updateAppearance(
+                    {
+                      themePreset: "custom",
+                      glassOpacity: Number(e.target.value),
+                    },
+                    { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                  )
                 }
                 className="w-full accent-primary"
               />
@@ -243,10 +248,13 @@ export function QuickAppearancePopover() {
                 data-testid="quick-glass-blur"
                 value={appearance.glassBlurPx}
                 onChange={(e) =>
-                  updateAppearance({
-                    themePreset: "custom",
-                    glassBlurPx: Number(e.target.value),
-                  })
+                  updateAppearance(
+                    {
+                      themePreset: "custom",
+                      glassBlurPx: Number(e.target.value),
+                    },
+                    { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                  )
                 }
                 className="w-full accent-primary"
               />
@@ -269,10 +277,13 @@ export function QuickAppearancePopover() {
                 data-testid="quick-wallpaper-dim"
                 value={appearance.wallpaperDim}
                 onChange={(e) =>
-                  updateAppearance({
-                    themePreset: "custom",
-                    wallpaperDim: Number(e.target.value),
-                  })
+                  updateAppearance(
+                    {
+                      themePreset: "custom",
+                      wallpaperDim: Number(e.target.value),
+                    },
+                    { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                  )
                 }
                 className="w-full accent-primary"
               />

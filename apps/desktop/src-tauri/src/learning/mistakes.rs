@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -622,11 +623,26 @@ pub fn mistake_get(conn: &Connection, mistake_id: &str) -> AppResult<MistakeView
         .ok_or_else(|| AppError::mistake_not_found(trimmed))
 }
 
+const MAX_MISTAKE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
 fn is_allowed_image_ext(ext: &str) -> bool {
     matches!(
         ext,
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tiff" | "tif"
     )
+}
+
+fn has_valid_image_magic(magic: &[u8]) -> bool {
+    magic.starts_with(b"\x89PNG\r\n\x1a\n")
+        || (magic.len() >= 3 && magic.starts_with(&[0xFF, 0xD8, 0xFF]))
+        || (magic.len() >= 12 && &magic[0..4] == b"RIFF" && &magic[8..12] == b"WEBP")
+        || magic.starts_with(b"BM")
+        || magic.starts_with(b"GIF87a")
+        || magic.starts_with(b"GIF89a")
+        || magic.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || magic.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+        || magic.starts_with(&[0x49, 0x49, 0x2B, 0x00])
+        || magic.starts_with(&[0x4D, 0x4D, 0x00, 0x2B])
 }
 
 pub async fn mistake_create_from_image(
@@ -636,6 +652,11 @@ pub async fn mistake_create_from_image(
     let course_id = req.course_id.trim().to_string();
     if course_id.is_empty() {
         return Err(AppError::invalid_input("courseId cannot be empty"));
+    }
+    if course_id == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        return Err(AppError::invalid_input(
+            "Cannot create study mistakes in system Research Library container",
+        ));
     }
     let image_input = req.image_path.trim().to_string();
     if image_input.is_empty() {
@@ -657,15 +678,21 @@ pub async fn mistake_create_from_image(
 
     {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        let course_exists: bool = conn
+        let course_implicit: Option<i64> = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+                "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
                 [&course_id],
-                |r| r.get::<_, i64>(0),
+                |r| r.get(0),
             )
-            .map(|v| v != 0)?;
-        if !course_exists {
-            return Err(AppError::course_not_found(&course_id));
+            .optional()?;
+        match course_implicit {
+            None => return Err(AppError::course_not_found(&course_id)),
+            Some(2) => {
+                return Err(AppError::invalid_input(
+                    "Cannot create study mistakes in system Research Library container",
+                ));
+            }
+            Some(_) => {}
         }
 
         if let Some(ref kp_id) = explicit_kp {
@@ -706,6 +733,27 @@ pub async fn mistake_create_from_image(
         return Err(AppError::unsupported_format(format!(
             "Unsupported mistake image format: .{ext}"
         )));
+    }
+
+    let meta = std::fs::metadata(&src_path)?;
+    if meta.len() == 0 {
+        return Err(AppError::invalid_input("Mistake image file cannot be empty"));
+    }
+    if meta.len() > MAX_MISTAKE_IMAGE_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Mistake image exceeds maximum allowed size of 20 MiB ({} bytes)",
+            meta.len()
+        )));
+    }
+    {
+        let mut file = std::fs::File::open(&src_path)?;
+        let mut header = [0u8; 16];
+        let read_len = file.read(&mut header)?;
+        if !has_valid_image_magic(&header[..read_len]) {
+            return Err(AppError::unsupported_format(
+                "Invalid or corrupted image file header (magic bytes mismatch)",
+            ));
+        }
     }
 
     let mistake_id = Uuid::now_v7().to_string();
@@ -834,7 +882,7 @@ pub async fn mistake_create_from_image(
     let now = now_millis();
     let question_id = Uuid::now_v7().to_string();
 
-    {
+    let persist_res: AppResult<MistakeView> = (|| {
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let tx = conn.transaction()?;
 
@@ -917,11 +965,15 @@ pub async fn mistake_create_from_image(
         )?;
 
         tx.commit()?;
-    }
+        mistake_get(&conn, &mistake_id)
+    })();
 
-    let mistake = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        mistake_get(&conn, &mistake_id)?
+    let mistake = match persist_res {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = std::fs::remove_file(&canonical_dest);
+            return Err(err);
+        }
     };
 
     Ok(MistakeCreateFromImageResult {
@@ -1076,6 +1128,7 @@ pub fn mistake_read_image(
         "webp" => "image/webp",
         "gif" => "image/gif",
         "bmp" => "image/bmp",
+        "tiff" | "tif" => "image/tiff",
         _ => "image/png",
     };
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
@@ -1093,19 +1146,26 @@ pub fn mistake_variants_list(conn: &Connection, mistake_id: &str) -> AppResult<V
 }
 
 /// Automatically marks any linked parent mistake (`open` or `reviewed`) as `resolved`
-/// with `updated_at = now_ms` when a learner passes a variant question linked via `mistake_variant`.
+/// with `verified_by_attempt_id` and `updated_at = now_ms` when a learner passes a variant question.
 pub(crate) fn resolve_mistakes_for_passed_variant(
     conn: &Connection,
     question_id: &str,
+    attempt_id: &str,
     now_ms: i64,
 ) -> AppResult<usize> {
     let trimmed = question_id.trim();
     if trimmed.is_empty() {
         return Ok(0);
     }
+    let verified_att = {
+        let att = attempt_id.trim();
+        if att.is_empty() { None } else { Some(att) }
+    };
     let changed = conn.execute(
         "UPDATE mistake
-         SET status = 'resolved', updated_at = ?1
+         SET status = 'resolved',
+             verified_by_attempt_id = COALESCE(?3, verified_by_attempt_id),
+             updated_at = ?1
          WHERE id IN (
              SELECT mv.mistake_id
              FROM mistake_variant mv
@@ -1113,7 +1173,7 @@ pub(crate) fn resolve_mistakes_for_passed_variant(
          )
            AND status IN ('open', 'reviewed')
            AND deleted_at IS NULL",
-        params![now_ms, trimmed],
+        params![now_ms, trimmed, verified_att],
     )?;
     Ok(changed)
 }
@@ -1238,16 +1298,6 @@ pub async fn mistake_export(
             "outputPath must be a file path, got directory: {}",
             output_path.display()
         )));
-    }
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to create export directory {}: {e}",
-                parent.display()
-            ))
-        })?;
     }
 
     let (settings, mistakes, citation_map, doc_title, out_lang) = {
@@ -1417,6 +1467,7 @@ pub async fn mistake_export(
 
             if m.error_reason.as_deref().is_some_and(|s| !s.trim().is_empty())
                 || m.diagnosis.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || m.flawed_rule.as_deref().is_some_and(|s| !s.trim().is_empty())
             {
                 md.push_str("> [!WARNING]\n");
                 if let Some(ref r) = m.error_reason
@@ -1449,11 +1500,21 @@ pub async fn mistake_export(
                         }
                     }
                 }
+                if let Some(ref fr) = m.flawed_rule
+                    && !fr.trim().is_empty()
+                {
+                    push_callout_labeled_field(
+                        &mut md,
+                        if is_zh { "错误认知规则" } else { "Flawed Rule" },
+                        fr,
+                    );
+                }
                 md.push('\n');
             }
 
             if m.answer_key.as_deref().is_some_and(|s| !s.trim().is_empty())
                 || m.explanation.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || m.invariant_rule.as_deref().is_some_and(|s| !s.trim().is_empty())
             {
                 md.push_str("> [!TIP]\n");
                 if let Some(ref ak) = m.answer_key
@@ -1472,6 +1533,15 @@ pub async fn mistake_export(
                         &mut md,
                         if is_zh { "解析" } else { "Explanation" },
                         exp,
+                    );
+                }
+                if let Some(ref ir) = m.invariant_rule
+                    && !ir.trim().is_empty()
+                {
+                    push_callout_labeled_field(
+                        &mut md,
+                        if is_zh { "核心不变量规则" } else { "Invariant Rule" },
+                        ir,
                     );
                 }
                 md.push('\n');
@@ -1506,6 +1576,17 @@ pub async fn mistake_export(
 
         (settings, md, cit_map, title, out_lang)
     };
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to create export directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
 
     let doc_stem = output_path
         .file_stem()
@@ -2707,5 +2788,124 @@ mod tests {
         assert_eq!(m2.flawed_rule, None);
         assert_eq!(m2.invariant_rule, None);
         assert_eq!(m2.verified_by_attempt_id, None);
+    }
+
+    #[tokio::test]
+    async fn mistake_export_includes_cognitive_rules_delays_dir_creation_and_validates_image_magic_and_tiff_mime() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(data_dir.join("mistakes")).unwrap();
+        let conn = open_db(&data_dir.join("mistakes_extra.db")).unwrap();
+        crate::research::ensure_research_library_course(&conn).unwrap();
+        let course = course_create(&conn, "Rules Export Course", None).unwrap();
+        let now = now_millis();
+
+        let tiff_file = data_dir.join("mistakes").join("scan.tiff");
+        std::fs::write(&tiff_file, [0x49u8, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]).unwrap();
+
+        conn.execute(
+            "INSERT INTO mistake (
+                id, course_id, status, error_type, stem,
+                flawed_rule, invariant_rule, source_image_path, created_at, updated_at
+             ) VALUES (
+                'mis_exp_rules', ?1, 'open', 'concept_unclear', 'Why is (A+B)^2 != A^2 + 2AB + B^2 for matrices?',
+                'Assumed AB = BA always holds', 'Matrix multiplication is non-commutative: (A+B)^2 = A^2 + AB + BA + B^2',
+                ?2, ?3, ?3
+             )",
+            params![course.id, tiff_file.to_string_lossy().as_ref(), now],
+        )
+        .unwrap();
+
+        // 1. .tiff mistake image reads with image/tiff MIME
+        let tiff_uri = mistake_read_image(&conn, &data_dir, "mis_exp_rules").unwrap();
+        assert!(tiff_uri.starts_with("data:image/tiff;base64,"), "got {tiff_uri}");
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: data_dir.clone(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        // 2. Empty filter result must NOT create output parent directory on disk
+        let no_match_parent = dir.path().join("must_not_be_created");
+        let no_match_err = mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: Some("resolved".to_string()),
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: no_match_parent.join("out.md").to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(no_match_err.code, "invalid_input");
+        assert!(!no_match_parent.exists(), "output parent dir should not be created when 0 mistakes match");
+
+        // 3. Valid export includes flawed_rule and invariant_rule
+        let ok_out = dir.path().join("exported_rules").join("rules.md");
+        mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id.clone()),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: ok_out.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: Some("Rules Export".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        let md_text = std::fs::read_to_string(&ok_out).unwrap();
+        assert!(md_text.contains("Assumed AB = BA always holds"), "md={md_text}");
+        assert!(md_text.contains("Matrix multiplication is non-commutative"), "md={md_text}");
+
+        // 4. mistake_create_from_image rejects Research Library container & spoofed magic bytes
+        let spoof_png = dir.path().join("spoof.png");
+        std::fs::write(&spoof_png, b"<!DOCTYPE html>not a png").unwrap();
+
+        let res_lib_err = mistake_create_from_image(
+            &state,
+            MistakeCreateFromImageRequest {
+                course_id: crate::research::RESEARCH_LIBRARY_COURSE_ID.to_string(),
+                image_path: spoof_png.to_string_lossy().into_owned(),
+                kp_id: None,
+                notes: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(res_lib_err.code, "invalid_input");
+
+        let magic_err = mistake_create_from_image(
+            &state,
+            MistakeCreateFromImageRequest {
+                course_id: course.id,
+                image_path: spoof_png.to_string_lossy().into_owned(),
+                kp_id: None,
+                notes: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(magic_err.code, "unsupported_format");
     }
 }

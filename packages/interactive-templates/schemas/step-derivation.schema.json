@@ -8,6 +8,7 @@
   "properties": {
     "title": { "type": "string", "minLength": 1 },
     "subtitle": { "type": "string" },
+    "lang": { "type": "string" },
     "problem": { "type": "string", "minLength": 1 },
     "conclusion": { "type": "string" },
     "steps": {

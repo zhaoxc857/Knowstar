@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -108,10 +108,34 @@ export function MistakesPanel({
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [photoWarnings, setPhotoWarnings] = useState<string[]>([]);
 
-  // Per-mistake notes draft, image preview, and error feedback
+  // Per-mistake notes draft, image preview, per-item pending trackers, and error feedback
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [imagePreviews, setImagePreviews] = useState<Record<string, string>>({});
+  const [updatingById, setUpdatingById] = useState<Record<string, number>>({});
+  const [savingNotesById, setSavingNotesById] = useState<Record<string, number>>({});
+  const [classifyingById, setClassifyingById] = useState<Record<string, number>>({});
+  const [generatingVariantById, setGeneratingVariantById] = useState<Record<string, number>>({});
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const incPending = (
+    setter: Dispatch<SetStateAction<Record<string, number>>>,
+    id: string,
+  ) => {
+    setter((prev) => ({ ...prev, [id]: (prev[id] ?? 0) + 1 }));
+  };
+
+  const decPending = (
+    setter: Dispatch<SetStateAction<Record<string, number>>>,
+    id: string,
+  ) => {
+    setter((prev) => {
+      const nextCount = (prev[id] ?? 0) - 1;
+      if (nextCount > 0) return { ...prev, [id]: nextCount };
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+  };
 
   // Export modal state
   const [exportOpen, setExportOpen] = useState(false);
@@ -202,15 +226,35 @@ export function MistakesPanel({
       notes?: string | null;
       errorType?: MistakeErrorType | null;
     }) => api.mistakeUpdateStatus(req),
-    onMutate: () => setActionError(null),
-    onSuccess: async () => {
+    onMutate: (req) => {
+      setActionError(null);
+      incPending(setUpdatingById, req.mistakeId);
+      if (req.notes !== undefined) {
+        incPending(setSavingNotesById, req.mistakeId);
+      }
+    },
+    onSuccess: async (_saved, req) => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["mistakes"] }),
         qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
         qc.invalidateQueries({ queryKey: ["todayTasks"] }),
       ]);
+      if (req.notes !== undefined) {
+        setNoteDrafts((prev) => {
+          if (!(req.mistakeId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[req.mistakeId];
+          return copy;
+        });
+      }
     },
     onError: (err) => setActionError(errorText(err)),
+    onSettled: (_data, _err, req) => {
+      decPending(setUpdatingById, req.mistakeId);
+      if (req.notes !== undefined) {
+        decPending(setSavingNotesById, req.mistakeId);
+      }
+    },
   });
 
   const classifyAllMutation = useMutation({
@@ -242,11 +286,17 @@ export function MistakesPanel({
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
-    onMutate: () => setActionError(null),
+    onMutate: (mistakeId) => {
+      setActionError(null);
+      incPending(setClassifyingById, mistakeId);
+    },
     onSuccess: (task) => {
       openDrawer(task.id);
     },
     onError: (err) => setActionError(errorText(err)),
+    onSettled: (_data, _err, mistakeId) => {
+      decPending(setClassifyingById, mistakeId);
+    },
   });
 
   const variantMutation = useMutation({
@@ -261,26 +311,37 @@ export function MistakesPanel({
         },
         (ev) => applyTaskEventToCache(qc, ev),
       ),
-    onMutate: () => setActionError(null),
+    onMutate: (mistakeId) => {
+      setActionError(null);
+      incPending(setGeneratingVariantById, mistakeId);
+    },
     onSuccess: (task) => {
       openDrawer(task.id);
     },
     onError: (err) => setActionError(errorText(err)),
+    onSettled: (_data, _err, mistakeId) => {
+      decPending(setGeneratingVariantById, mistakeId);
+    },
   });
 
   const handleBrowsePhoto = async () => {
     setPhotoError(null);
-    const selected = await open({
-      multiple: false,
-      filters: [
-        {
-          name: t("mistakes.photo.filterName"),
-          extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"],
-        },
-      ],
-    });
-    if (typeof selected === "string" && selected) {
-      setImagePath(selected);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: t("mistakes.photo.filterName"),
+            extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff"],
+          },
+        ],
+      });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked === "string" && picked.trim()) {
+        setImagePath(picked.trim());
+      }
+    } catch (err) {
+      setPhotoError(errorText(err));
     }
   };
 
@@ -440,9 +501,27 @@ export function MistakesPanel({
           )}
 
           {photoWarnings.length > 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300">
-              <AlertTriangle className="size-4 shrink-0" />
-              <span>{t("mistakes.photo.ocrOnlyNotice")}</span>
+            <div
+              role="status"
+              data-testid="mistake-photo-warnings"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <div className="space-y-0.5">
+                {Array.from(
+                  new Set(
+                    photoWarnings
+                      .map((w) =>
+                        w === "vision_skipped_ocr_only"
+                          ? t("mistakes.photo.ocrOnlyNotice")
+                          : w.trim(),
+                      )
+                      .filter(Boolean),
+                  ),
+                ).map((msg, idx) => (
+                  <div key={idx}>{msg}</div>
+                ))}
+              </div>
             </div>
           )}
         </CardContent>
@@ -508,6 +587,10 @@ export function MistakesPanel({
           {mistakes.map((m) => {
             const draftNotes = noteDrafts[m.id] ?? m.notes ?? "";
             const previewUri = imagePreviews[m.id];
+            const isUpdatingThis = Boolean(updatingById[m.id]);
+            const isSavingNotesThis = Boolean(savingNotesById[m.id]);
+            const isClassifyingThis = Boolean(classifyingById[m.id]);
+            const isGeneratingVariantThis = Boolean(generatingVariantById[m.id]);
 
             return (
               <Card key={m.id} data-testid={`mistake-card-${m.id}`}>
@@ -536,6 +619,7 @@ export function MistakesPanel({
                         aria-label={t("mistakes.card.statusSelect")}
                         data-testid={`mistake-status-select-${m.id}`}
                         value={m.status}
+                        disabled={isUpdatingThis}
                         onChange={(e) =>
                           updateMutation.mutate({
                             mistakeId: m.id,
@@ -570,7 +654,7 @@ export function MistakesPanel({
                         size="sm"
                         variant="outline"
                         data-testid={`mistake-classify-${m.id}`}
-                        disabled={classifyOneMutation.isPending}
+                        disabled={isClassifyingThis}
                         onClick={() => classifyOneMutation.mutate(m.id)}
                       >
                         <Sparkles className="size-3.5" />
@@ -582,11 +666,11 @@ export function MistakesPanel({
                         size="sm"
                         variant="outline"
                         data-testid={`mistake-variant-${m.id}`}
-                        disabled={variantMutation.isPending}
+                        disabled={isGeneratingVariantThis}
                         onClick={() => variantMutation.mutate(m.id)}
                       >
                         <Wand2 className="size-3.5" />
-                        {variantMutation.isPending
+                        {isGeneratingVariantThis
                           ? t("mistakes.card.generatingVariant")
                           : t("mistakes.card.generateVariant")}
                       </Button>
@@ -749,7 +833,7 @@ export function MistakesPanel({
                         size="sm"
                         variant="secondary"
                         data-testid={`mistake-notes-save-${m.id}`}
-                        disabled={updateMutation.isPending}
+                        disabled={isUpdatingThis}
                         onClick={() =>
                           updateMutation.mutate({
                             mistakeId: m.id,
@@ -757,7 +841,7 @@ export function MistakesPanel({
                           })
                         }
                       >
-                        {updateMutation.isPending
+                        {isSavingNotesThis
                           ? t("mistakes.card.savingNotes")
                           : t("mistakes.card.saveNotes")}
                       </Button>

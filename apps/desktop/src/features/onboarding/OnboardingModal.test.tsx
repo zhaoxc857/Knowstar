@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/app/AppShell";
 import { OnboardingModal } from "./OnboardingModal";
 import i18n from "@/i18n";
-import type { AppSettings, ProviderView } from "@/lib/ipc";
+import {
+  ANTHROPIC_BASE_URL,
+  GEMINI_BASE_URL,
+  type AppSettings,
+  type ProviderView,
+} from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 
 describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
@@ -307,5 +312,81 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
     expect(upsertCalls).toHaveLength(2);
     expect(upsertCalls[1].id).toBe("p1");
     expect(providers).toHaveLength(1);
+  });
+
+  it("supports Anthropic and Gemini presets and auto-saves + fetches models on Step 2 Next when API key is filled", async () => {
+    let settings: AppSettings = {
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "light",
+      roles: {},
+      onboardingCompleted: false,
+    };
+    const fetchedProviderIds: string[] = [];
+    const upsertedKinds: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "settings_set") {
+        settings = (args as { settings: AppSettings }).settings;
+        return undefined;
+      }
+      if (cmd === "providers_list") return [];
+      if (cmd === "provider_upsert") {
+        const input = (
+          args as { input: { name: string; kind: ProviderView["kind"]; baseUrl: string } }
+        ).input;
+        upsertedKinds.push(input.kind);
+        return {
+          id: "prov-gem-auto",
+          name: input.name,
+          kind: input.kind,
+          baseUrl: input.baseUrl,
+          hasKey: true,
+          models: [],
+        } satisfies ProviderView;
+      }
+      if (cmd === "provider_fetch_models") {
+        fetchedProviderIds.push((args as { id: string }).id);
+        return [
+          {
+            id: "gemini-2.5-flash",
+            caps: { vision: true, json: true, tools: true, reasoning: true },
+          },
+        ];
+      }
+      if (cmd === "provider_test") {
+        return { latencyMs: 18, modelCount: 1 };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<OnboardingModal isOpen onClose={vi.fn()} />);
+
+    await screen.findByTestId("onboarding-step-1");
+    fireEvent.click(screen.getByTestId("onboarding-next-btn"));
+    await screen.findByTestId("onboarding-step-2");
+
+    fireEvent.click(screen.getByTestId("onboarding-preset-anthropic"));
+    expect(screen.getByTestId("onboarding-base-url")).toHaveValue(ANTHROPIC_BASE_URL);
+    expect(screen.getByTestId("onboarding-model-id")).toHaveValue("claude-sonnet-4-20250514");
+
+    fireEvent.click(screen.getByTestId("onboarding-preset-gemini"));
+    expect(screen.getByTestId("onboarding-base-url")).toHaveValue(GEMINI_BASE_URL);
+    expect(screen.getByTestId("onboarding-model-id")).toHaveValue("gemini-2.5-flash");
+
+    // Fill API key and click Next directly without clicking Save & Test
+    fireEvent.change(screen.getByTestId("onboarding-api-key"), {
+      target: { value: "AIza-auto-save-key" },
+    });
+    fireEvent.click(screen.getByTestId("onboarding-next-btn"));
+
+    expect(await screen.findByTestId("onboarding-step-3")).toBeInTheDocument();
+    expect(upsertedKinds).toEqual(["gemini"]);
+    expect(fetchedProviderIds).toEqual(["prov-gem-auto"]);
+    expect(settings.roles.main).toEqual({
+      providerId: "prov-gem-auto",
+      model: "gemini-2.5-flash",
+    });
   });
 });

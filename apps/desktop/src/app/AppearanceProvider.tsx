@@ -3,10 +3,13 @@ import { useQuery } from "@tanstack/react-query";
 import {
   applyAppearanceToDocument,
   BUILTIN_WALLPAPERS,
+  isSystemReducedTransparencyPreferred,
   isVideoWallpaperRecord,
+  reconcileIncompatiblePresetPatch,
   useAppearance,
   WORKSHOP_SCAN_KEY,
 } from "@/app/useAppearance";
+import { useSettings } from "@/app/useSettings";
 import { api, getKsMediaUrl } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
@@ -21,6 +24,9 @@ export function useWallpaperPowerSave(reducedTransparency: boolean): boolean {
     typeof document !== "undefined" ? Boolean(document.hidden) : false,
   );
   const [isWindowBlurred, setIsWindowBlurred] = useState<boolean>(false);
+  const [systemReducedTransparency, setSystemReducedTransparency] = useState<boolean>(() =>
+    isSystemReducedTransparencyPreferred(),
+  );
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") return;
@@ -35,18 +41,30 @@ export function useWallpaperPowerSave(reducedTransparency: boolean): boolean {
       setIsWindowBlurred(false);
     };
 
+    const reducedMq =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-transparency: reduce)")
+        : null;
+    const handleReducedChange = () => {
+      setSystemReducedTransparency(Boolean(reducedMq?.matches));
+    };
+
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("focus", handleWindowFocus);
+    reducedMq?.addEventListener?.("change", handleReducedChange);
 
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("focus", handleWindowFocus);
+      reducedMq?.removeEventListener?.("change", handleReducedChange);
     };
   }, []);
 
-  const isPaused = Boolean(reducedTransparency || isDocumentHidden || isWindowBlurred);
+  const isPaused = Boolean(
+    reducedTransparency || systemReducedTransparency || isDocumentHidden || isWindowBlurred,
+  );
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -58,7 +76,13 @@ export function useWallpaperPowerSave(reducedTransparency: boolean): boolean {
 }
 
 export function AppearanceProvider() {
-  const { appearance, wallpapers } = useAppearance();
+  const { settings, isLoading: isSettingsLoading, resolvedTheme } = useSettings();
+  const {
+    appearance,
+    wallpapers,
+    isLoading: isAppearanceLoading,
+    updateAppearance,
+  } = useAppearance();
   const isWallpaperPaused = useWallpaperPowerSave(Boolean(appearance.reducedTransparency));
   const [localBlobUrl, setLocalBlobUrl] = useState<string | null>(null);
   const [failedWorkshopVideoId, setFailedWorkshopVideoId] = useState<string | null>(null);
@@ -67,7 +91,30 @@ export function AppearanceProvider() {
 
   useEffect(() => {
     applyAppearanceToDocument(appearance);
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-transparency: reduce)");
+    const onMqChange = () => applyAppearanceToDocument(appearance);
+    mq?.addEventListener?.("change", onMqChange);
+    return () => {
+      mq?.removeEventListener?.("change", onMqChange);
+    };
   }, [appearance]);
+
+  useEffect(() => {
+    if (isSettingsLoading || isAppearanceLoading || !settings) return;
+    const effectivePolarity = settings.theme === "system" ? resolvedTheme : settings.theme;
+    const patch = reconcileIncompatiblePresetPatch(appearance, effectivePolarity);
+    if (patch) {
+      updateAppearance(patch);
+    }
+  }, [
+    appearance,
+    isAppearanceLoading,
+    isSettingsLoading,
+    resolvedTheme,
+    settings,
+    updateAppearance,
+  ]);
 
   const localWallpaperId =
     appearance.wallpaperKind === "local" ? appearance.wallpaperId : null;

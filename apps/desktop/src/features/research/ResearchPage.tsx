@@ -182,8 +182,31 @@ export function ResearchPage() {
   const [searchActionError, setSearchActionError] = useState<string | null>(null);
 
   // Library tab state
+  const urlSearchQuery = searchParams.get("search") ?? "";
+  const highlightedPaperId = searchParams.get("paperId");
   const [libViewMode, setLibViewMode] = useState<"card" | "list">("card");
-  const [libSearch, setLibSearch] = useState("");
+  const [libSearch, setLibSearch] = useState(() => urlSearchQuery);
+  const [debouncedLibSearch, setDebouncedLibSearch] = useState(() => urlSearchQuery.trim());
+  const lastUrlSearchRef = useRef(urlSearchQuery);
+
+  useEffect(() => {
+    if (lastUrlSearchRef.current === urlSearchQuery) return;
+    lastUrlSearchRef.current = urlSearchQuery;
+    setLibSearch(urlSearchQuery);
+    setDebouncedLibSearch(urlSearchQuery.trim());
+  }, [urlSearchQuery]);
+
+  useEffect(() => {
+    const trimmed = libSearch.trim();
+    if (!trimmed) {
+      setDebouncedLibSearch("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedLibSearch(trimmed);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [libSearch]);
   const [libProjectId, setLibProjectId] = useState("");
   const [libReadStatus, setLibReadStatus] = useState<string>("");
   const [libTag, setLibTag] = useState("");
@@ -232,7 +255,7 @@ export function ResearchPage() {
         projectId: libProjectId || null,
         readStatus: libReadStatus || null,
         tag: libTag.trim() || null,
-        search: libSearch.trim() || null,
+        search: debouncedLibSearch || null,
         hasPdf: libHasPdf ? true : null,
         limit: LIBRARY_PAGE_SIZE,
         offset: libOffset,
@@ -243,7 +266,7 @@ export function ResearchPage() {
         projectId: libProjectId || null,
         readStatus: (libReadStatus || null) as PaperReadStatus | null,
         tag: libTag.trim() || null,
-        search: libSearch.trim() || null,
+        search: debouncedLibSearch || null,
         hasPdf: libHasPdf ? true : null,
         limit: LIBRARY_PAGE_SIZE,
         offset: libOffset,
@@ -348,7 +371,11 @@ export function ResearchPage() {
             }
           : prev,
       );
-      await qc.invalidateQueries({ queryKey: ["researchPapers"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
+      ]);
     },
     onError: (err) => setSearchActionError(errorText(err)),
   });
@@ -420,7 +447,12 @@ export function ResearchPage() {
             }
           : prev,
       );
-      await qc.invalidateQueries({ queryKey: ["researchPapers"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+        qc.invalidateQueries({ queryKey: ["materials"] }),
+        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
+      ]);
     } catch (err) {
       setSearchActionError(errorText(err));
     } finally {
@@ -476,6 +508,8 @@ export function ResearchPage() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["researchPapers"] }),
         qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+        qc.invalidateQueries({ queryKey: ["materials"] }),
+        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
       ]);
     } catch (err) {
       setLibraryError(errorText(err));
@@ -514,6 +548,17 @@ export function ResearchPage() {
     },
     onError: (err) => setProjectError(errorText(err)),
   });
+
+  useEffect(() => {
+    if (!projectModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !upsertProjectMutation.isPending) {
+        setProjectModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [projectModal, upsertProjectMutation.isPending]);
 
   const deleteProjectMutation = useMutation({
     mutationFn: (id: string) => api.researchProjectDelete(id),
@@ -1277,7 +1322,13 @@ export function ResearchPage() {
               {libraryPapers.map((paper) => {
                 const checked = selectedPaperIds.includes(paper.id);
                 return (
-                  <Card key={paper.id} data-testid={`library-paper-${paper.id}`}>
+                  <Card
+                    key={paper.id}
+                    data-testid={`library-paper-${paper.id}`}
+                    className={cn(
+                      highlightedPaperId === paper.id && "border-primary ring-2 ring-primary/45",
+                    )}
+                  >
                     <CardContent className="space-y-2.5 pt-4 text-xs">
                       <div className="flex items-start justify-between gap-2">
                         <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
@@ -1608,7 +1659,15 @@ export function ResearchPage() {
       <PaperImportModal
         isOpen={importModalOpen}
         onClose={() => setImportModalOpen(false)}
-        onImported={() => setLibPage(0)}
+        onImported={() => {
+          setLibPage(0);
+          void Promise.all([
+            qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+            qc.invalidateQueries({ queryKey: ["researchProjects"] }),
+            qc.invalidateQueries({ queryKey: ["materials"] }),
+            qc.invalidateQueries({ queryKey: ["citationGraph"] }),
+          ]);
+        }}
       />
 
       {/* Citation Export Modal */}
@@ -1771,6 +1830,16 @@ export function ResearchPage() {
                 <X className="size-4" />
               </Button>
             </div>
+
+            {projectError && (
+              <div
+                role="alert"
+                data-testid="research-project-modal-error"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+              >
+                {projectError}
+              </div>
+            )}
 
             <div className="space-y-3 text-sm">
               <div className="space-y-1">

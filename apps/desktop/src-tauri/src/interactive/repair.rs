@@ -57,6 +57,35 @@ impl Drop for RepairInFlightGuard {
     }
 }
 
+fn truncate_html_for_llm_prompt(html: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if html.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let marker = "\n<!-- [HTML truncated to fit repair prompt budget] -->\n";
+    if max_bytes <= marker.len() {
+        let mut end = max_bytes.min(html.len());
+        while end > 0 && !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        return std::borrow::Cow::Borrowed(&html[..end]);
+    }
+    let budget = max_bytes - marker.len();
+    let mut head_end = (budget * 2) / 3;
+    while head_end > 0 && !html.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let tail_budget = budget - head_end;
+    let mut tail_start = html.len().saturating_sub(tail_budget);
+    while tail_start < html.len() && !html.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut out = String::with_capacity(head_end + marker.len() + (html.len() - tail_start));
+    out.push_str(&html[..head_end]);
+    out.push_str(marker);
+    out.push_str(&html[tail_start..]);
+    std::borrow::Cow::Owned(out)
+}
+
 fn extract_html_from_llm(raw: &str) -> String {
     let trimmed = raw.trim();
     let unfenced = strip_code_fences(trimmed);
@@ -150,11 +179,10 @@ pub async fn repair_interactive_artifact(
     );
 
     let cancel = CancellationToken::new();
-    let (candidate_html, updated_ks_data) = if artifact.content_md.len() > MAX_INLINE_HTML_FOR_LLM_BYTES
-        && let Some(tpl) = template_opt
-    {
+    let (candidate_html, updated_ks_data) = if let Some(tpl) = template_opt {
         let current_ks = meta
             .get("ksData")
+            .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         let messages = vec![
@@ -211,6 +239,8 @@ pub async fn repair_interactive_artifact(
         let injected = inject_ks_data(&tpl.html_template, &serialized)?;
         (injected, Some(parsed))
     } else {
+        let prompt_html =
+            truncate_html_for_llm_prompt(&artifact.content_md, MAX_INLINE_HTML_FOR_LLM_BYTES);
         let messages = vec![
             ChatMessage {
                 role: ChatRole::System,
@@ -220,7 +250,7 @@ pub async fn repair_interactive_artifact(
                 role: ChatRole::User,
                 content: format!(
                     "The interactive HTML raised this runtime error:\n{}\n\nCurrent HTML:\n{}\n\nReturn the repaired complete HTML document.",
-                    err_details, artifact.content_md
+                    err_details, prompt_html
                 ),
             },
         ];
@@ -665,5 +695,134 @@ mod tests {
         );
         let err2 = res2.unwrap_err();
         assert_eq!(err2.code, "repair_in_progress");
+    }
+
+    #[tokio::test]
+    async fn repair_uses_structured_ks_data_when_template_exists_and_truncates_oversized_free_html() {
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        if ver < 8 {
+            conn.execute_batch(include_str!(
+                "../../migrations/0008_interactive_and_skills.sql"
+            ))
+            .unwrap();
+        }
+        let server = MockServer::start().await;
+
+        let secrets = Arc::new(MemoryStore::new());
+        let prov = upsert_provider(
+            &conn,
+            secrets.as_ref(),
+            ProviderInput {
+                id: None,
+                name: "MockRepairStructured".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: server.uri(),
+                api_key: Some("sk-repair-test".to_string()),
+            },
+        )
+        .unwrap();
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "mock-model".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let now = now_millis();
+        // Insert a compact custom template (< 60 KB!) to verify template_opt.is_some() drives JSON repair
+        conn.execute(
+            "INSERT INTO interactive_template (
+                id, slug, name_json, description_json, category,
+                html_template, json_schema, source, created_at, updated_at, deleted_at
+             ) VALUES (
+                'tpl_mini', 'mini-cards', '{\"en-US\":\"Mini\"}', '{}', 'memory',
+                '<!doctype html><html><body><script type=\"application/json\" id=\"ks-data\">{}</script><div>MiniTpl</div></body></html>',
+                '{\"type\":\"object\",\"required\":[\"title\"]}', 'custom', ?1, ?1, NULL
+             )",
+            params![now],
+        )
+        .unwrap();
+
+        let course = course_create(&conn, "Template Repair Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, skill_id, stage, output_type, title, content_md, out_lang, metadata_json, created_at, updated_at)
+             VALUES ('art_tpl_small', ?1, 'interactive.mini-cards', 'learn', 'interactive_html', 'Small Tpl',
+                     '<!doctype html><html><body><script type=\"application/json\" id=\"ks-data\">{\"bad\":1}</script><div>MiniTpl</div></body></html>',
+                     'en-US', '{\"templateSlug\":\"mini-cards\",\"ksData\":{\"bad\":1},\"repairRounds\":0}', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets,
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"title\":\"Repaired Structured Data\"}"
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let res = repair_interactive_artifact(
+            &state,
+            "art_tpl_small",
+            SandboxRuntimeError {
+                artifact_id: "art_tpl_small".to_string(),
+                message: "TypeError: cards is undefined".to_string(),
+                line: Some(1),
+                col: Some(1),
+                stack: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(res.artifact.content_md.contains("MiniTpl"));
+        assert!(res.artifact.content_md.contains("Repaired Structured Data"));
+        let updated_meta: Value = serde_json::from_str(&res.artifact.metadata_json).unwrap();
+        assert_eq!(updated_meta["ksData"]["title"], "Repaired Structured Data");
+
+        // Verify UTF-8 safe truncation for oversized free-HTML prompts
+        let huge_html = format!(
+            "<!doctype html><html><body>{}</body></html>",
+            "中".repeat(30_000)
+        );
+        assert!(huge_html.len() > MAX_INLINE_HTML_FOR_LLM_BYTES);
+        let truncated = truncate_html_for_llm_prompt(&huge_html, MAX_INLINE_HTML_FOR_LLM_BYTES);
+        assert!(truncated.len() <= MAX_INLINE_HTML_FOR_LLM_BYTES);
+        assert!(truncated.contains("HTML truncated to fit repair prompt budget"));
+        assert!(truncated.starts_with("<!doctype html>"));
+        assert!(truncated.ends_with("</body></html>"));
     }
 }

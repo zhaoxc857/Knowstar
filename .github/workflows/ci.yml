@@ -22,12 +22,32 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
 
-  rust:
-    name: Rust Backend Tests
+  contracts:
+    name: Cross-Stack Contracts & Icon Verification
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv --directory sidecar sync
+      - run: uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
+      - run: uv --directory sidecar run python ../scripts/generate_icons.py --verify
+
+  rust:
+    name: Rust Backend Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
       - name: Install Tauri v2 Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -44,10 +64,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
       - name: Ensure frontendDist directory exists for Tauri context
+        shell: bash
         run: mkdir -p apps/desktop/dist
       - run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
-      - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+      - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
   sidecar:
     name: Python Sidecar Tests & Bundle

@@ -25,7 +25,7 @@ export function readKsData<T extends object>(fallback: T, validator?: (raw: Reco
     if (validator && !validator(record)) {
       return fallback;
     }
-    return { ...fallback, ...record } as T;
+    return record as unknown as T;
   } catch {
     return fallback;
   }

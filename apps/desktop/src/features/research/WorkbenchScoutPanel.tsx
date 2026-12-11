@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { DocRenderer } from "@/components/DocRenderer";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -149,7 +150,9 @@ export interface WorkbenchScoutPanelProps {
   epistemicMode?: EpistemicMode;
   onEpistemicReport?: (report: EpistemicValidationReport) => void;
   autoRunScoutToken?: number;
+  onConsumeAutoRunScout?: () => void;
   autoRunAdvisorToken?: number;
+  onConsumeAutoRunAdvisor?: () => void;
 }
 
 export function WorkbenchScoutPanel({
@@ -158,7 +161,9 @@ export function WorkbenchScoutPanel({
   epistemicMode,
   onEpistemicReport,
   autoRunScoutToken = 0,
+  onConsumeAutoRunScout,
   autoRunAdvisorToken = 0,
+  onConsumeAutoRunAdvisor,
 }: WorkbenchScoutPanelProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
@@ -195,12 +200,14 @@ export function WorkbenchScoutPanel({
 
   // Evidence matrix editor state
   const [editingEvidence, setEditingEvidence] = useState<{
+    id?: string | null;
     paperId: string;
     problem: string;
     method: string;
     assumptions: string;
     datasets: string;
     baselines: string;
+    metrics?: unknown;
     limitations: string;
     riskOfBias: string;
     verifiedByHuman: boolean;
@@ -304,19 +311,32 @@ export function WorkbenchScoutPanel({
         protocolText,
         t("researchWorkbench.scout.invalidProtocolJson"),
       );
+      const existingCriteria =
+        charterQuery.data?.screeningCriteria &&
+        typeof charterQuery.data.screeningCriteria === "object" &&
+        !Array.isArray(charterQuery.data.screeningCriteria)
+          ? { ...charterQuery.data.screeningCriteria }
+          : {};
+      if (inclusionCriteria.trim()) {
+        existingCriteria.inclusion = inclusionCriteria.trim();
+      } else {
+        delete existingCriteria.inclusion;
+      }
+      if (exclusionCriteria.trim()) {
+        existingCriteria.exclusion = exclusionCriteria.trim();
+      } else {
+        delete existingCriteria.exclusion;
+      }
       return researchWorkbenchApi.charterUpsert({
         projectId,
-        rq: rq.trim() || null,
+        rq: rq.trim(),
         subQuestions: subQuestionsText
           .split("\n")
           .map((s) => s.trim())
           .filter(Boolean),
-        scopeIn: scopeIn.trim() || null,
-        scopeOut: scopeOut.trim() || null,
-        screeningCriteria: {
-          ...(inclusionCriteria.trim() ? { inclusion: inclusionCriteria.trim() } : {}),
-          ...(exclusionCriteria.trim() ? { exclusion: exclusionCriteria.trim() } : {}),
-        },
+        scopeIn: scopeIn.trim(),
+        scopeOut: scopeOut.trim(),
+        screeningCriteria: existingCriteria,
         hypotheses,
         protocol,
         targetVenue,
@@ -415,27 +435,32 @@ export function WorkbenchScoutPanel({
 
   const lastScoutTokenRef = useRef(0);
   useEffect(() => {
-    if (
-      autoRunScoutToken > 0 &&
-      autoRunScoutToken !== lastScoutTokenRef.current &&
-      !runScoutMutation.isPending
-    ) {
+    if (autoRunScoutToken === 0) {
+      lastScoutTokenRef.current = 0;
+      return;
+    }
+    if (autoRunScoutToken !== lastScoutTokenRef.current && !runScoutMutation.isPending) {
       lastScoutTokenRef.current = autoRunScoutToken;
+      onConsumeAutoRunScout?.();
       runScoutMutation.mutate();
     }
-  }, [autoRunScoutToken, runScoutMutation]);
+  }, [autoRunScoutToken, onConsumeAutoRunScout, runScoutMutation]);
 
   const lastAdvisorTokenRef = useRef(0);
   useEffect(() => {
+    if (autoRunAdvisorToken === 0) {
+      lastAdvisorTokenRef.current = 0;
+      return;
+    }
     if (
-      autoRunAdvisorToken > 0 &&
       autoRunAdvisorToken !== lastAdvisorTokenRef.current &&
       !runDesignAdvisorMutation.isPending
     ) {
       lastAdvisorTokenRef.current = autoRunAdvisorToken;
+      onConsumeAutoRunAdvisor?.();
       runDesignAdvisorMutation.mutate();
     }
-  }, [autoRunAdvisorToken, runDesignAdvisorMutation]);
+  }, [autoRunAdvisorToken, onConsumeAutoRunAdvisor, runDesignAdvisorMutation]);
 
   const decideSingleMutation = useMutation({
     mutationFn: (decisions: ScreeningDecisionItem[]) =>
@@ -524,6 +549,7 @@ export function WorkbenchScoutPanel({
   const saveEvidenceMutation = useMutation({
     mutationFn: (payload: NonNullable<typeof editingEvidence>) =>
       researchWorkbenchApi.evidenceUpsert({
+        ...(payload.id ? { id: payload.id } : {}),
         projectId,
         paperId: payload.paperId,
         problem: payload.problem.trim() || null,
@@ -531,6 +557,7 @@ export function WorkbenchScoutPanel({
         assumptions: payload.assumptions.trim() || null,
         datasets: payload.datasets.trim() || null,
         baselines: payload.baselines.trim() || null,
+        ...(payload.metrics !== undefined ? { metrics: payload.metrics } : {}),
         limitations: payload.limitations.trim() || null,
         riskOfBias: payload.riskOfBias.trim() || null,
         verifiedByHuman: payload.verifiedByHuman,
@@ -555,12 +582,14 @@ export function WorkbenchScoutPanel({
 
   const openEvidenceEditor = (paperId: string, existing?: PaperEvidence) => {
     setEditingEvidence({
+      id: existing?.id ?? null,
       paperId,
       problem: existing?.problem ?? "",
       method: existing?.method ?? "",
       assumptions: existing?.assumptions ?? "",
       datasets: existing?.datasets ?? "",
       baselines: existing?.baselines ?? "",
+      metrics: existing?.metrics,
       limitations: existing?.limitations ?? "",
       riskOfBias: existing?.riskOfBias ?? "",
       verifiedByHuman: existing?.verifiedByHuman ?? true,
@@ -862,12 +891,15 @@ export function WorkbenchScoutPanel({
                 </div>
               </div>
               {lastAdvisorRun.outcome.finalText && (
-                <p
-                  data-testid="advisor-critique-text"
-                  className="whitespace-pre-wrap text-xs text-foreground"
-                >
-                  {lastAdvisorRun.outcome.finalText}
-                </p>
+                <div data-testid="advisor-critique-text" className="text-xs text-foreground">
+                  <DocRenderer
+                    content={
+                      lastAdvisorRun.outcome.epistemicReport?.sanitizedText?.trim() ||
+                      lastAdvisorRun.outcome.finalText
+                    }
+                    autoResolveCitations={false}
+                  />
+                </div>
               )}
               {lastAdvisorRun.proposedPatch != null && (
                 <div className="space-y-1">
@@ -983,10 +1015,19 @@ export function WorkbenchScoutPanel({
                 </div>
               </div>
               {scoutSummary && (
-                <p className="whitespace-pre-wrap text-xs text-muted-foreground">
-                  {scoutSummary}
-                </p>
+                <div data-testid="scout-summary-report" className="text-xs text-foreground">
+                  <DocRenderer content={scoutSummary} autoResolveCitations={false} />
+                </div>
               )}
+            </div>
+          )}
+
+          {!awaitingTask && scoutSummary && (
+            <div
+              data-testid="scout-summary-report"
+              className="ks-glass-surface rounded-lg border border-[var(--ks-glass-border)] p-3 text-xs text-foreground"
+            >
+              <DocRenderer content={scoutSummary} autoResolveCitations={false} />
             </div>
           )}
 
@@ -1195,6 +1236,7 @@ export function WorkbenchScoutPanel({
               </div>
               <div className="grid gap-2 md:grid-cols-2">
                 <Input
+                  data-testid="evidence-problem-input"
                   value={editingEvidence.problem}
                   onChange={(e) =>
                     setEditingEvidence((p) => (p ? { ...p, problem: e.target.value } : null))
@@ -1203,6 +1245,7 @@ export function WorkbenchScoutPanel({
                   className="h-8 text-xs"
                 />
                 <Input
+                  data-testid="evidence-method-input"
                   value={editingEvidence.method}
                   onChange={(e) =>
                     setEditingEvidence((p) => (p ? { ...p, method: e.target.value } : null))
@@ -1211,6 +1254,20 @@ export function WorkbenchScoutPanel({
                   className="h-8 text-xs"
                 />
                 <Input
+                  data-testid="evidence-assumptions-input"
+                  value={editingEvidence.assumptions}
+                  onChange={(e) =>
+                    setEditingEvidence((p) => (p ? { ...p, assumptions: e.target.value } : null))
+                  }
+                  placeholder={t("researchWorkbench.scout.colAssumptions", {
+                    defaultValue: i18n.language.startsWith("zh")
+                      ? "核心假设 (Assumptions)"
+                      : "Assumptions",
+                  })}
+                  className="h-8 text-xs md:col-span-2"
+                />
+                <Input
+                  data-testid="evidence-datasets-input"
                   value={editingEvidence.datasets}
                   onChange={(e) =>
                     setEditingEvidence((p) => (p ? { ...p, datasets: e.target.value } : null))
@@ -1219,6 +1276,7 @@ export function WorkbenchScoutPanel({
                   className="h-8 text-xs"
                 />
                 <Input
+                  data-testid="evidence-baselines-input"
                   value={editingEvidence.baselines}
                   onChange={(e) =>
                     setEditingEvidence((p) => (p ? { ...p, baselines: e.target.value } : null))
@@ -1227,6 +1285,7 @@ export function WorkbenchScoutPanel({
                   className="h-8 text-xs"
                 />
                 <Input
+                  data-testid="evidence-limitations-input"
                   value={editingEvidence.limitations}
                   onChange={(e) =>
                     setEditingEvidence((p) => (p ? { ...p, limitations: e.target.value } : null))
@@ -1235,6 +1294,7 @@ export function WorkbenchScoutPanel({
                   className="h-8 text-xs"
                 />
                 <Input
+                  data-testid="evidence-risk-input"
                   value={editingEvidence.riskOfBias}
                   onChange={(e) =>
                     setEditingEvidence((p) => (p ? { ...p, riskOfBias: e.target.value } : null))
@@ -1326,6 +1386,7 @@ export function WorkbenchScoutPanel({
                             type="button"
                             size="sm"
                             variant="ghost"
+                            data-testid={`evidence-edit-${ev.paperId}`}
                             className="h-7 px-2 text-xs"
                             onClick={() => openEvidenceEditor(ev.paperId, ev)}
                           >

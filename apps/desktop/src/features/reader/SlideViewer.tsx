@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { BookmarkCheck, ChevronLeft, ChevronRight, StickyNote } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -24,11 +24,14 @@ interface SlideViewerProps {
   onPageChange: (page: number) => void;
 }
 
+const SLIDE_IMAGE_GC_TIME_MS = 5 * 60 * 1000;
+
 function SlideThumbnail({
   materialId,
   slide,
   active,
   cited,
+  stripRef,
   buttonRef,
   onClick,
 }: {
@@ -36,19 +39,54 @@ function SlideThumbnail({
   slide: SlideImage;
   active: boolean;
   cited: boolean;
+  stripRef?: RefObject<HTMLDivElement | null>;
   buttonRef?: (el: HTMLButtonElement | null) => void;
   onClick: () => void;
 }) {
   const { t } = useTranslation();
+  const localBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [inViewport, setInViewport] = useState(
+    () => active || cited || typeof IntersectionObserver === "undefined",
+  );
+  const isVisible = active || cited || inViewport;
+
+  useEffect(() => {
+    if (isVisible) return;
+    const el = localBtnRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setInViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting || entry.intersectionRatio > 0)) {
+          setInViewport(true);
+          observer.disconnect();
+        }
+      },
+      {
+        root: stripRef?.current ?? null,
+        rootMargin: "160px",
+      },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isVisible, stripRef]);
+
   const imgQuery = useQuery({
     queryKey: ["slide-image", materialId, slide.page],
     queryFn: () => api.materialReadSlideImage(materialId, slide.page),
-    staleTime: Infinity,
+    enabled: isVisible,
+    staleTime: SLIDE_IMAGE_GC_TIME_MS,
+    gcTime: SLIDE_IMAGE_GC_TIME_MS,
   });
 
   return (
     <button
-      ref={buttonRef}
+      ref={(el) => {
+        localBtnRef.current = el;
+        buttonRef?.(el);
+      }}
       type="button"
       onClick={onClick}
       data-testid={`slide-thumb-${slide.page}`}
@@ -92,6 +130,7 @@ export function SlideViewer({
   const { t } = useTranslation();
   const errorText = useErrorText();
   const thumbRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const stripRef = useRef<HTMLDivElement | null>(null);
 
   const sortedSlides = useMemo(() => [...slides].sort((a, b) => a.page - b.page), [slides]);
 
@@ -136,7 +175,8 @@ export function SlideViewer({
     queryKey: ["slide-image", materialId, activeSlide?.page ?? page],
     queryFn: () => api.materialReadSlideImage(materialId, activeSlide!.page),
     enabled: Boolean(activeSlide),
-    staleTime: Infinity,
+    staleTime: SLIDE_IMAGE_GC_TIME_MS,
+    gcTime: SLIDE_IMAGE_GC_TIME_MS,
   });
 
   useEffect(() => {
@@ -279,7 +319,7 @@ export function SlideViewer({
         </div>
       </div>
 
-      <div className="ks-glass-dense flex gap-2 overflow-x-auto border-t p-3">
+      <div ref={stripRef} className="ks-glass-dense flex gap-2 overflow-x-auto border-t p-3">
         {sortedSlides.map((slide) => (
           <SlideThumbnail
             key={slide.page}
@@ -291,6 +331,7 @@ export function SlideViewer({
                 slide.page >= activeCitation.pageStart &&
                 slide.page <= Math.max(activeCitation.pageStart, activeCitation.pageEnd),
             )}
+            stripRef={stripRef}
             buttonRef={(el) => {
               thumbRefs.current[slide.page] = el;
             }}

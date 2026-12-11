@@ -18,7 +18,7 @@ import type {
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { PracticePanel } from "./PracticePanel";
-import { QuizRunner } from "./QuizRunner";
+import { QuizRunner, stripRedundantOptionPrefix } from "./QuizRunner";
 
 const MATERIAL: Material = {
   id: "mat-1",
@@ -737,5 +737,68 @@ describe("PracticePanel", () => {
     expect(screen.queryByTestId("quiz-latest-result")).not.toBeInTheDocument();
     expect(screen.queryByText("STALE_Q1_FEEDBACK_ON_Q2")).not.toBeInTheDocument();
     expect(screen.queryByText("STALE_Q1_APPEAL_ON_Q2")).not.toBeInTheDocument();
+  });
+
+  it("preserves E. coli, C. elegans, e.g., H.264, and A.I. options without false prefix truncation", async () => {
+    const academicOptions = [
+      "E. coli",
+      "e.g. bacteriophage lambda",
+      "C. elegans",
+      "H.264",
+      "A.I.",
+    ];
+    expect(stripRedundantOptionPrefix("E. coli", "A", academicOptions)).toBe("E. coli");
+    expect(stripRedundantOptionPrefix("e.g. bacteriophage lambda", "B", academicOptions)).toBe(
+      "e.g. bacteriophage lambda",
+    );
+    expect(stripRedundantOptionPrefix("C. elegans", "C", academicOptions)).toBe("C. elegans");
+    expect(stripRedundantOptionPrefix("H.264", "D", academicOptions)).toBe("H.264");
+    expect(stripRedundantOptionPrefix("A.I.", "E", academicOptions)).toBe("A.I.");
+    expect(stripRedundantOptionPrefix("e.g. model", "E")).toBe("e.g. model");
+    expect(stripRedundantOptionPrefix("A.I. agent", "A")).toBe("A.I. agent");
+    expect(stripRedundantOptionPrefix("H.264 codec", "H")).toBe("H.264 codec");
+
+    const prefixedAcademic = [
+      "A. E. coli",
+      "B. C. elegans",
+      "C. e.g. yeast",
+      "D. H.264",
+      "E. A.I.",
+    ];
+    expect(stripRedundantOptionPrefix(prefixedAcademic[0], "A", prefixedAcademic)).toBe("E. coli");
+    expect(stripRedundantOptionPrefix(prefixedAcademic[1], "B", prefixedAcademic)).toBe(
+      "C. elegans",
+    );
+    expect(stripRedundantOptionPrefix(prefixedAcademic[2], "C", prefixedAcademic)).toBe(
+      "e.g. yeast",
+    );
+    expect(stripRedundantOptionPrefix(prefixedAcademic[3], "D", prefixedAcademic)).toBe("H.264");
+    expect(stripRedundantOptionPrefix(prefixedAcademic[4], "E", prefixedAcademic)).toBe("A.I.");
+
+    const bioQ: QuestionView = {
+      ...Q_OBJ,
+      id: "q-bio-academic",
+      kind: "single_choice",
+      stem: "Which model organism or standard fits?",
+      options: academicOptions,
+      answerKey: "E. coli",
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "question_get") return bioQ;
+      if (cmd === "attempts_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(
+      <QuizRunner questionIds={["q-bio-academic"]} kpById={new Map()} onBackToBank={() => {}} />,
+    );
+
+    const card = await screen.findByTestId("quiz-question-q-bio-academic");
+    expect(within(card).getByText("E. coli")).toBeInTheDocument();
+    expect(within(card).getByText("e.g. bacteriophage lambda")).toBeInTheDocument();
+    expect(within(card).getByText("C. elegans")).toBeInTheDocument();
+    expect(within(card).getByText("H.264")).toBeInTheDocument();
+    expect(within(card).getByText("A.I.")).toBeInTheDocument();
   });
 });

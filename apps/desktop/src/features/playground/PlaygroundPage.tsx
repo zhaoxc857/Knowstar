@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { MessageSquarePlus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -31,6 +31,12 @@ const PLAYGROUND_SCOPES: readonly ("global" | "course" | "plan" | "material")[] 
   "plan",
   "material",
 ] as const;
+
+function isDraftableScope(
+  sc: TutorScopeType,
+): sc is "global" | "course" | "plan" | "material" {
+  return sc === "global" || sc === "course" || sc === "plan" || sc === "material";
+}
 
 const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
 const SMART_SKILL_EVENT = "knowstar:smart-skill-mode";
@@ -121,22 +127,37 @@ export function PlaygroundPage() {
     enabled: Boolean(sessionIdParam),
   });
 
+  const sessions = sessionsQuery.data ?? [];
+  const activeSession =
+    sessionDetailQuery.data?.session ??
+    sessions.find((s) => s.id === sessionIdParam) ??
+    null;
+
   const coursesQuery = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
     queryFn: async () => (await api.courseList(false)) ?? [],
-    enabled: draftScopeType === "course",
+    enabled: draftScopeType === "course" || activeSession?.scopeType === "course",
   });
 
   const plansQuery = useQuery({
     queryKey: ["plans"],
     queryFn: async () => (await api.planList()) ?? [],
-    enabled: draftScopeType === "plan",
+    enabled: draftScopeType === "plan" || activeSession?.scopeType === "plan",
   });
 
   const materialsQuery = useQuery({
     queryKey: ["materials", { scope: "playground" }],
     queryFn: async () => (await api.materialList({})) ?? [],
-    enabled: draftScopeType === "material",
+    enabled:
+      draftScopeType === "material" ||
+      activeSession?.scopeType === "material" ||
+      activeSession?.scopeType === "paper",
+  });
+
+  const researchProjectsQuery = useQuery({
+    queryKey: ["researchProjects"],
+    queryFn: async () => (await api.researchProjectList()) ?? [],
+    enabled: activeSession?.scopeType === "research_project",
   });
 
   const deleteMutation = useMutation({
@@ -161,14 +182,9 @@ export function PlaygroundPage() {
     onError: (err) => setPageError(errorText(err)),
   });
 
-  const sessions = sessionsQuery.data ?? [];
   const detailError =
     sessionIdParam && sessionDetailQuery.error ? errorText(sessionDetailQuery.error) : null;
   const displayError = pageError ?? detailError;
-  const activeSession =
-    sessionDetailQuery.data?.session ??
-    sessions.find((s) => s.id === sessionIdParam) ??
-    null;
 
   // Sync draft scope controls when selecting an existing session
   useEffect(() => {
@@ -180,30 +196,84 @@ export function PlaygroundPage() {
       activeSession.scopeType === "material"
     ) {
       setDraftScopeType(activeSession.scopeType);
-      setDraftScopeTargetId(activeSession.scopeId ?? "");
+      setDraftScopeTargetId(
+        activeSession.scopeType === "material"
+          ? (activeSession.scopeId ?? activeSession.materialId ?? "")
+          : (activeSession.scopeId ?? ""),
+      );
     }
   }, [activeSession]);
 
+  const displayedScopeType: TutorScopeType = activeSession
+    ? activeSession.scopeType
+    : draftScopeType;
+
   const targetOptions = useMemo(() => {
-    if (draftScopeType === "course") {
+    if (displayedScopeType === "course") {
       return (coursesQuery.data ?? []).map((c) => ({ id: c.id, label: c.title }));
     }
-    if (draftScopeType === "plan") {
+    if (displayedScopeType === "plan") {
       return (plansQuery.data ?? []).map((p) => ({ id: p.id, label: p.title }));
     }
-    if (draftScopeType === "material") {
+    if (displayedScopeType === "material") {
       return (materialsQuery.data ?? []).map((m) => ({ id: m.id, label: m.title }));
     }
     return [];
-  }, [coursesQuery.data, draftScopeType, materialsQuery.data, plansQuery.data]);
+  }, [coursesQuery.data, displayedScopeType, materialsQuery.data, plansQuery.data]);
 
   const effectiveTargetId = useMemo(() => {
-    if (draftScopeType === "global") return null;
+    if (!isDraftableScope(displayedScopeType) || displayedScopeType === "global") {
+      return null;
+    }
+    if (activeSession && activeSession.scopeType === displayedScopeType) {
+      const sessionTarget =
+        displayedScopeType === "material"
+          ? (activeSession.scopeId ?? activeSession.materialId)
+          : activeSession.scopeId;
+      if (sessionTarget) return sessionTarget;
+    }
     if (draftScopeTargetId && targetOptions.some((o) => o.id === draftScopeTargetId)) {
       return draftScopeTargetId;
     }
     return targetOptions[0]?.id ?? null;
-  }, [draftScopeTargetId, draftScopeType, targetOptions]);
+  }, [activeSession, displayedScopeType, draftScopeTargetId, targetOptions]);
+
+  const activeScopeDetailLabel = useMemo(() => {
+    if (!activeSession || isDraftableScope(activeSession.scopeType)) return null;
+    if (activeSession.scopeType === "research_project" && activeSession.scopeId) {
+      const proj = (researchProjectsQuery.data ?? []).find(
+        (p) => p.id === activeSession.scopeId,
+      );
+      if (proj) return proj.title;
+    }
+    if (activeSession.scopeType === "paper") {
+      const matId = activeSession.materialId ?? activeSession.scopeId;
+      const mat = matId
+        ? (materialsQuery.data ?? []).find((m) => m.id === matId)
+        : undefined;
+      if (mat) return mat.title;
+    }
+    return (
+      activeSession.title?.trim() ||
+      activeSession.scopeId ||
+      activeSession.kpId ||
+      activeSession.mistakeId ||
+      activeSession.artifactId ||
+      activeSession.materialId ||
+      null
+    );
+  }, [activeSession, materialsQuery.data, researchProjectsQuery.data]);
+
+  const effectiveScopeKey = activeSession
+    ? `${activeSession.scopeType}:${activeSession.scopeId ?? activeSession.materialId ?? activeSession.kpId ?? activeSession.mistakeId ?? activeSession.artifactId ?? ""}`
+    : `${draftScopeType}:${effectiveTargetId ?? ""}`;
+  const prevScopeKeyRef = useRef(effectiveScopeKey);
+  useEffect(() => {
+    if (prevScopeKeyRef.current !== effectiveScopeKey) {
+      prevScopeKeyRef.current = effectiveScopeKey;
+      setAddonSkillIds([]);
+    }
+  }, [effectiveScopeKey]);
 
   function selectSession(sessionId: string | null) {
     stream.resetStream();
@@ -223,6 +293,7 @@ export function PlaygroundPage() {
   }
 
   function handleScopeTypeChange(nextScope: "global" | "course" | "plan" | "material") {
+    setAddonSkillIds([]);
     setDraftScopeType(nextScope);
     setDraftScopeTargetId("");
     if (sessionIdParam) {
@@ -231,6 +302,7 @@ export function PlaygroundPage() {
   }
 
   function handleScopeTargetChange(nextTargetId: string) {
+    setAddonSkillIds([]);
     setDraftScopeTargetId(nextTargetId);
     if (sessionIdParam) {
       selectSession(null);
@@ -300,13 +372,24 @@ export function PlaygroundPage() {
               aria-label={t("playground.scopeLabel")}
               data-testid="playground-scope-type"
               className="w-36"
-              value={draftScopeType}
-              onChange={(e) =>
-                handleScopeTypeChange(
-                  e.target.value as "global" | "course" | "plan" | "material",
-                )
-              }
+              value={displayedScopeType}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (
+                  val === "global" ||
+                  val === "course" ||
+                  val === "plan" ||
+                  val === "material"
+                ) {
+                  handleScopeTypeChange(val);
+                }
+              }}
             >
+              {!isDraftableScope(displayedScopeType) && (
+                <option value={displayedScopeType}>
+                  {t(`playground.scopes.${displayedScopeType}`)}
+                </option>
+              )}
               {PLAYGROUND_SCOPES.map((sc) => (
                 <option key={sc} value={sc}>
                   {t(`playground.scopes.${sc}`)}
@@ -314,7 +397,7 @@ export function PlaygroundPage() {
               ))}
             </Select>
 
-            {draftScopeType !== "global" && (
+            {isDraftableScope(displayedScopeType) && displayedScopeType !== "global" && (
               <Select
                 aria-label={t("playground.scopeTargetPlaceholder")}
                 data-testid="playground-scope-target"
@@ -322,7 +405,13 @@ export function PlaygroundPage() {
                 value={effectiveTargetId ?? ""}
                 onChange={(e) => handleScopeTargetChange(e.target.value)}
               >
-                {targetOptions.length === 0 ? (
+                {effectiveTargetId &&
+                  !targetOptions.some((opt) => opt.id === effectiveTargetId) && (
+                    <option value={effectiveTargetId}>
+                      {activeSession?.title || effectiveTargetId}
+                    </option>
+                  )}
+                {targetOptions.length === 0 && !effectiveTargetId ? (
                   <option value="">{t("playground.scopeTargetPlaceholder")}</option>
                 ) : (
                   targetOptions.map((opt) => (
@@ -332,6 +421,16 @@ export function PlaygroundPage() {
                   ))
                 )}
               </Select>
+            )}
+
+            {!isDraftableScope(displayedScopeType) && activeScopeDetailLabel && (
+              <Badge
+                data-testid="playground-session-scope-detail"
+                className="max-w-52 truncate bg-muted text-xs text-foreground"
+                title={activeScopeDetailLabel}
+              >
+                {activeScopeDetailLabel}
+              </Badge>
             )}
 
             <span className="text-sm text-muted-foreground">{t("playground.role")}</span>

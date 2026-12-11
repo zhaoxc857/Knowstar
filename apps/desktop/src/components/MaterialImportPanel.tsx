@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -22,6 +22,7 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
   const { t } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
+  const visionCheckboxId = useId();
 
   const [filePath, setFilePath] = useState("");
   const [enableVision, setEnableVision] = useState(false);
@@ -34,58 +35,119 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [legacyErrorDetail, setLegacyErrorDetail] = useState<string | null>(null);
 
-  const runImport = async (rawPath: string) => {
-    const trimmed = rawPath.trim();
-    if (!trimmed || importing) return;
+  const importQueueRef = useRef<string[]>([]);
+  const processingQueueRef = useRef(false);
+  const mountedRef = useRef(true);
+  const latestContextRef = useRef({
+    courseId,
+    enableVision,
+    onImported,
+    errorText,
+    qc,
+  });
 
-    setImporting(true);
-    setProgress(null);
-    setWarnings([]);
-    setDedupId(null);
-    setReadyMaterial(null);
-    setErrorMsg(null);
-    setLegacyErrorDetail(null);
+  useEffect(() => {
+    latestContextRef.current = {
+      courseId,
+      enableVision,
+      onImported,
+      errorText,
+      qc,
+    };
+  }, [courseId, enableVision, errorText, onImported, qc]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      importQueueRef.current = [];
+    };
+  }, []);
+
+  const enqueueImports = useCallback(async (rawPaths: string[]) => {
+    const normalizedPaths = rawPaths.map((p) => p.trim()).filter(Boolean);
+    if (normalizedPaths.length === 0) return;
+
+    importQueueRef.current.push(...normalizedPaths);
+    if (processingQueueRef.current) {
+      return;
+    }
+
+    processingQueueRef.current = true;
+    if (mountedRef.current) {
+      setImporting(true);
+    }
 
     try {
-      const mat = await api.materialImport(
-        { path: trimmed, courseId, enableVision },
-        (ev: ImportEvent) => {
-          if (ev.type === "progress") {
-            setProgress({ stage: ev.stage, done: ev.done, total: ev.total });
-          } else if (ev.type === "deduplicated") {
-            setDedupId(ev.materialId);
-          } else if (ev.type === "warning") {
-            setWarnings((prev) => [...prev, { code: ev.code, message: ev.message }]);
-          } else if (ev.type === "ready") {
-            setReadyMaterial(ev.material);
-          } else if (ev.type === "error") {
-            if (ev.code === LEGACY_FORMAT_ERROR_CODE) {
-              setLegacyErrorDetail(ev.message);
-            } else {
-              setErrorMsg(errorText({ code: ev.code, message: ev.message }));
-            }
+      while (importQueueRef.current.length > 0 && mountedRef.current) {
+        const nextPath = importQueueRef.current.shift()!;
+        const {
+          courseId: activeCourseId,
+          enableVision: activeVision,
+          onImported: activeOnImported,
+          errorText: activeErrorText,
+          qc: activeQc,
+        } = latestContextRef.current;
+
+        setFilePath(nextPath);
+        setProgress(null);
+        setWarnings([]);
+        setDedupId(null);
+        setReadyMaterial(null);
+        setErrorMsg(null);
+        setLegacyErrorDetail(null);
+
+        try {
+          const mat = await api.materialImport(
+            { path: nextPath, courseId: activeCourseId, enableVision: activeVision },
+            (ev: ImportEvent) => {
+              if (!mountedRef.current) return;
+              if (ev.type === "progress") {
+                setProgress({ stage: ev.stage, done: ev.done, total: ev.total });
+              } else if (ev.type === "deduplicated") {
+                setDedupId(ev.materialId);
+              } else if (ev.type === "warning") {
+                setWarnings((prev) => [...prev, { code: ev.code, message: ev.message }]);
+              } else if (ev.type === "ready") {
+                setReadyMaterial(ev.material);
+              } else if (ev.type === "error") {
+                if (ev.code === LEGACY_FORMAT_ERROR_CODE) {
+                  setLegacyErrorDetail(ev.message);
+                } else {
+                  setErrorMsg(
+                    latestContextRef.current.errorText({ code: ev.code, message: ev.message }),
+                  );
+                }
+              }
+            },
+          );
+          if (mountedRef.current) {
+            setReadyMaterial((prev) => prev ?? mat);
+            setFilePath("");
           }
-        },
-      );
-      setReadyMaterial((prev) => prev ?? mat);
-      setFilePath("");
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-        qc.invalidateQueries({ queryKey: ["usageSummary"] }),
-        qc.invalidateQueries({ queryKey: ["providerBalance"] }),
-      ]);
-      onImported?.(mat);
-    } catch (err) {
-      if (isLegacyFormatError(err)) {
-        setLegacyErrorDetail((err as { message: string }).message || "");
-      } else {
-        setErrorMsg(errorText(err));
+          await Promise.all([
+            activeQc.invalidateQueries({ queryKey: ["materials"] }),
+            activeQc.invalidateQueries({ queryKey: ["courses"] }),
+            activeQc.invalidateQueries({ queryKey: ["usageSummary"] }),
+            activeQc.invalidateQueries({ queryKey: ["providerBalance"] }),
+          ]);
+          activeOnImported?.(mat);
+        } catch (err) {
+          if (!mountedRef.current) break;
+          if (isLegacyFormatError(err)) {
+            setLegacyErrorDetail((err as { message: string }).message || "");
+          } else {
+            setErrorMsg(activeErrorText(err));
+          }
+        }
       }
     } finally {
-      setImporting(false);
+      processingQueueRef.current = false;
+      if (mountedRef.current) {
+        setImporting(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
@@ -105,10 +167,8 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
             setDragging(false);
           } else if (payload.type === "drop") {
             setDragging(false);
-            const first = payload.paths[0];
-            if (first) {
-              setFilePath(first);
-              void runImport(first);
+            if (payload.paths.length > 0) {
+              void enqueueImports(payload.paths);
             }
           }
         })
@@ -127,12 +187,12 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
       active = false;
       unlisten?.();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [courseId, enableVision]);
+  }, [enqueueImports]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    void runImport(filePath);
+    if (importing) return;
+    void enqueueImports([filePath]);
   };
 
   const handleBrowse = async () => {
@@ -147,10 +207,14 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
           },
         ],
       });
-      const picked = Array.isArray(selected) ? selected[0] : selected;
-      if (typeof picked === "string" && picked.trim()) {
-        setFilePath(picked);
-        void runImport(picked);
+      const pickedList = Array.isArray(selected)
+        ? selected.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
+        : typeof selected === "string" && selected.trim()
+          ? [selected]
+          : [];
+      if (pickedList.length > 0) {
+        setFilePath(pickedList[0]);
+        void enqueueImports(pickedList);
       }
     } catch (err) {
       setErrorMsg(errorText(err));
@@ -201,18 +265,22 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
           </Button>
         </div>
 
-        <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <input
+            id={visionCheckboxId}
             type="checkbox"
             checked={enableVision}
             onChange={(e) => setEnableVision(e.target.checked)}
             disabled={importing}
-            className="size-3.5 rounded border-input accent-primary"
+            className="size-3.5 cursor-pointer rounded border-input accent-primary"
           />
-          <Label className="cursor-pointer text-xs font-normal text-muted-foreground">
+          <Label
+            htmlFor={visionCheckboxId}
+            className="cursor-pointer text-xs font-normal text-muted-foreground"
+          >
             {t("import.enableVision")}
           </Label>
-        </label>
+        </div>
       </form>
 
       {importing && progress && (

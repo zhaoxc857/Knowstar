@@ -8,7 +8,12 @@ import sys
 import threading
 from typing import Any
 
-from ks_sidecar.rpc import execute_parsed_request, is_inline_method, parse_rpc_line
+from ks_sidecar.rpc import (
+    execute_parsed_request,
+    handle_download_models as download_models,
+    is_inline_method,
+    parse_rpc_line,
+)
 
 
 def _prewarm_sidecar_modules() -> None:
@@ -16,6 +21,7 @@ def _prewarm_sidecar_modules() -> None:
     # read loop to avoid Windows import/stdio deadlocks inside worker threads.
     import ks_sidecar.anki  # noqa: F401, PLC0415
     import ks_sidecar.embed  # noqa: F401, PLC0415
+    import ks_sidecar.model_downloader  # noqa: F401, PLC0415
     import ks_sidecar.ocr  # noqa: F401, PLC0415
     import ks_sidecar.parsers  # noqa: F401, PLC0415
 

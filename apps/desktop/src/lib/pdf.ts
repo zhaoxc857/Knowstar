@@ -13,10 +13,15 @@ export async function getPdfJsModule(): Promise<PdfJsModule> {
     cachedPdfJsPromise = Promise.all([
       import("pdfjs-dist/legacy/build/pdf.mjs"),
       import("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url"),
-    ]).then(([pdfjsLib, workerMod]) => {
-      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
-      return pdfjsLib;
-    });
+    ])
+      .then(([pdfjsLib, workerMod]) => {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
+        return pdfjsLib;
+      })
+      .catch((err) => {
+        cachedPdfJsPromise = null;
+        throw err;
+      });
   }
   return cachedPdfJsPromise;
 }

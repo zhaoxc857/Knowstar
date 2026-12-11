@@ -20,6 +20,7 @@ export interface ConceptEdge {
 export interface ConceptMapData {
   title: string;
   subtitle?: string;
+  lang?: string;
   nodes: ConceptNode[];
   edges: ConceptEdge[];
 }

@@ -162,14 +162,15 @@ export function GenerationPanel({
     [allSectionIdSet, selectedSectionIds],
   );
 
-  // Reset chapter selection whenever scopeId changes (even if mounted without key)
+  // Reset chapter selection and stale startError whenever scopeId or scopeKind changes
   useEffect(() => {
     setSelectAllChapters(true);
     setSelectedSectionIds([]);
     setPendingCustomInit(false);
     setChapterSearch("");
     setCollapsedMaterials({});
-  }, [scopeId]);
+    setStartError(null);
+  }, [scopeId, scopeKind]);
 
   // Prune stale sectionIds if materials or sections change under the current scope
   useEffect(() => {

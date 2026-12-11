@@ -32,6 +32,20 @@ pub struct SidecarInfo {
     pub searched_model_paths: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDownloadResult {
+    #[serde(alias = "models_dir")]
+    pub models_dir: String,
+    pub only: String,
+    #[serde(default, alias = "bge_m3_ready")]
+    pub bge_m3_ready: bool,
+    #[serde(default, alias = "rapidocr_ready")]
+    pub rapidocr_ready: bool,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedVisionImage {
     pub data_base64: String,
@@ -242,6 +256,19 @@ pub trait SidecarClient: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn download_models(
+        &self,
+        _only: Option<String>,
+        _force: bool,
+        _progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<ModelDownloadResult>> {
+        Box::pin(async {
+            Err(AppError::sidecar_unavailable(
+                "download_models is not supported by mock SidecarClient",
+            ))
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -383,11 +410,15 @@ fn map_rpc_error(method: &str, err: RpcError) -> AppError {
         Some("ocr_failed") => return AppError::ocr_failed(err.message),
         Some("embed_failed") => return AppError::embed_failed(err.message),
         Some("file_not_found") => return AppError::file_not_found(&err.message),
+        Some("invalid_input") => return AppError::invalid_input(err.message),
         _ => {}
     }
 
     if err.code == -32010 {
         return AppError::legacy_format_needs_libreoffice(err.message);
+    }
+    if err.code == -32602 {
+        return AppError::invalid_input(err.message);
     }
 
     let detail = format!("RPC error {}: {}", err.code, err.message);
@@ -397,6 +428,59 @@ fn map_rpc_error(method: &str, err: RpcError) -> AppError {
         "embed" => AppError::embed_failed(detail),
         "export_anki" => AppError::export_failed(detail),
         _ => AppError::sidecar_unavailable(detail),
+    }
+}
+
+fn classify_sidecar_stderr_line(line: &str, in_traceback: &mut bool) -> Option<log::Level> {
+    let trimmed_end = line.trim_end_matches(['\r', '\n']);
+    let trimmed = trimmed_end.trim();
+    if trimmed.is_empty() {
+        *in_traceback = false;
+        return None;
+    }
+
+    if trimmed.contains("Traceback") {
+        *in_traceback = true;
+        return Some(log::Level::Error);
+    }
+
+    if *in_traceback {
+        if trimmed_end.starts_with(' ')
+            || trimmed_end.starts_with('\t')
+            || trimmed.starts_with("During handling of")
+            || trimmed.starts_with("The above exception")
+        {
+            return Some(log::Level::Error);
+        }
+        if !trimmed.starts_with('[') {
+            *in_traceback = false;
+            return Some(log::Level::Error);
+        }
+        *in_traceback = false;
+    }
+
+    if trimmed.contains("ERROR") || trimmed.contains("CRITICAL") || trimmed.contains("FATAL") {
+        Some(log::Level::Error)
+    } else if trimmed.contains("WARNING") || trimmed.contains("WARN") {
+        Some(log::Level::Warn)
+    } else {
+        Some(log::Level::Debug)
+    }
+}
+
+struct PendingDropGuard<'a> {
+    pending: &'a Mutex<HashMap<u64, PendingEntry>>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingDropGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut guard) = self.pending.try_lock()
+        {
+            guard.remove(&self.id);
+        }
     }
 }
 
@@ -437,6 +521,39 @@ impl SidecarManager {
         let val = self.call("ping", Value::Object(Default::default())).await?;
         serde_json::from_value(val).map_err(|e| {
             AppError::sidecar_unavailable(format!("Invalid sidecar ping response: {e}"))
+        })
+    }
+
+    pub async fn download_models(
+        &self,
+        only: Option<String>,
+        force: bool,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> AppResult<ModelDownloadResult> {
+        let target_only = only
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "all".to_string());
+        if !matches!(target_only.as_str(), "all" | "bge-m3" | "rapidocr") {
+            return Err(AppError::invalid_input(format!(
+                "Invalid model target '{target_only}': expected 'all', 'bge-m3', or 'rapidocr'"
+            )));
+        }
+        let models_dir = self
+            .data_dir
+            .as_ref()
+            .map(|d| d.join("models").to_string_lossy().to_string());
+        let params = serde_json::json!({
+            "models_dir": models_dir,
+            "only": target_only,
+            "force": force,
+        });
+        let val = self
+            .call_with_options("download_models", params, LONG_RPC_IDLE_TIMEOUT, progress_tx)
+            .await?;
+        self.embed_epoch.fetch_add(1, Ordering::Relaxed);
+        serde_json::from_value(val).map_err(|e| {
+            AppError::sidecar_unavailable(format!("Invalid sidecar download_models response: {e}"))
         })
     }
 
@@ -505,25 +622,32 @@ impl SidecarManager {
             return Err(err);
         }
 
+        let mut drop_guard = PendingDropGuard {
+            pending: &self.pending,
+            id,
+            armed: true,
+        };
+
         let start = tokio::time::Instant::now();
         let max_total = idle_timeout.saturating_mul(10);
 
         loop {
             let elapsed = start.elapsed();
             if elapsed >= max_total {
+                drop_guard.armed = false;
                 let has_other_active = {
                     let mut pending_guard = self.pending.lock().await;
                     pending_guard.remove(&id);
-                    method == "ping"
-                        && pending_guard
-                            .values()
-                            .any(|e| e.generation == proc_generation && e.method != "ping")
+                    pending_guard.retain(|_, e| !e.tx.is_closed());
+                    pending_guard
+                        .values()
+                        .any(|e| e.generation == proc_generation)
                 };
                 let msg = format!("Sidecar RPC '{method}' exceeded maximum duration");
                 if !has_other_active {
                     self.reset_process(proc_generation, &msg).await;
                 } else {
-                    log::warn!("{msg}; keeping sidecar alive because non-ping RPCs are active");
+                    log::warn!("{msg}; keeping sidecar alive because other RPCs are active");
                 }
                 return Err(AppError::sidecar_unavailable(msg));
             }
@@ -536,6 +660,7 @@ impl SidecarManager {
             tokio::select! {
                 biased;
                 res = &mut rx => {
+                    drop_guard.armed = false;
                     return match res {
                         Ok(inner) => inner,
                         Err(_) => {
@@ -549,19 +674,20 @@ impl SidecarManager {
                     continue;
                 }
                 _ = &mut timer => {
+                    drop_guard.armed = false;
                     let has_other_active = {
                         let mut pending_guard = self.pending.lock().await;
                         pending_guard.remove(&id);
-                        method == "ping"
-                            && pending_guard
-                                .values()
-                                .any(|e| e.generation == proc_generation && e.method != "ping")
+                        pending_guard.retain(|_, e| !e.tx.is_closed());
+                        pending_guard
+                            .values()
+                            .any(|e| e.generation == proc_generation)
                     };
                     let msg = format!("Sidecar RPC '{method}' timed out");
                     if !has_other_active {
                         self.reset_process(proc_generation, &msg).await;
                     } else {
-                        log::warn!("{msg}; keeping sidecar alive because non-ping RPCs are active");
+                        log::warn!("{msg}; keeping sidecar alive because other RPCs are active");
                     }
                     return Err(AppError::sidecar_unavailable(msg));
                 }
@@ -672,8 +798,19 @@ impl SidecarManager {
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
+            let mut in_traceback = false;
             while let Ok(Some(line)) = lines.next_line().await {
-                log::debug!("[sidecar stderr] {line}");
+                if let Some(level) = classify_sidecar_stderr_line(&line, &mut in_traceback) {
+                    let redacted = crate::diagnostics::redact_secrets(line.trim_end());
+                    match level {
+                        log::Level::Error => log::error!("[sidecar stderr] {redacted}"),
+                        log::Level::Warn => log::warn!("[sidecar stderr] {redacted}"),
+                        log::Level::Info => log::info!("[sidecar stderr] {redacted}"),
+                        log::Level::Debug | log::Level::Trace => {
+                            log::debug!("[sidecar stderr] {redacted}");
+                        }
+                    }
+                }
             }
         });
 
@@ -840,18 +977,17 @@ impl SidecarManager {
             let data_models_ok = data_models.as_ref().is_some_and(|p| p.is_dir());
 
             if !has_override && !exe_models_ok && !parent_models_ok {
-                if let Some(ref dm) = data_models
-                    && data_models_ok
-                {
+                if let Some(ref dm) = data_models {
                     cmd.env("KNOWSTAR_MODELS_DIR", dm);
-                } else {
+                }
+                if !data_models_ok {
                     let searched: Vec<String> = [exe_models, parent_models, data_models]
                         .into_iter()
                         .flatten()
                         .map(|p| p.display().to_string())
                         .collect();
                     log::warn!(
-                        "Sidecar models directory not found in release paths ({}); set KNOWSTAR_MODELS_DIR if OCR/embeddings fail",
+                        "Sidecar models directory not yet present in release paths ({}); models can be downloaded into data_dir/models in Settings",
                         searched.join(", ")
                     );
                 }
@@ -878,6 +1014,15 @@ impl SidecarClient for SidecarManager {
 
     fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move { SidecarManager::shutdown(self).await })
+    }
+
+    fn download_models(
+        &self,
+        only: Option<String>,
+        force: bool,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<ModelDownloadResult>> {
+        Box::pin(async move { SidecarManager::download_models(self, only, force, progress_tx).await })
     }
 
     fn parse(
@@ -1210,6 +1355,121 @@ for line in sys.stdin:
         let parsed: ParseResponse = serde_json::from_value(parse_val).unwrap();
         assert_eq!(parsed.doctree.title, "LongDoc");
         assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn short_non_ping_rpc_timeout_does_not_kill_active_long_parse() {
+        use std::sync::atomic::AtomicUsize;
+
+        let script = r#"
+import sys, json, time, threading
+lock = threading.Lock()
+def handle(req):
+    rid = req["id"]
+    m = req["method"]
+    if m == "prepare_image":
+        time.sleep(0.40)
+        return
+    time.sleep(0.28)
+    res = {"doctree":{"title":"50PageAcademicPdf","kind":"pdf","lang":"en","page_count":50,"sections":[],"warnings":[]}}
+    with lock:
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}), flush=True)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    threading.Thread(target=handle, args=(req,), daemon=True).start()
+"#;
+        let script_owned = script.to_string();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_cb = Arc::clone(&spawn_count);
+        let mgr = Arc::new(SidecarManager::with_command_builder(Box::new(move || {
+            spawn_count_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(python_script_command(&script_owned))
+        })));
+
+        let mgr_parse = Arc::clone(&mgr);
+        let parse_fut = tokio::spawn(async move {
+            mgr_parse
+                .call_with_options(
+                    "parse",
+                    serde_json::json!({"path": "50pages.pdf"}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let prep_err = mgr
+            .call_with_options(
+                "prepare_image",
+                serde_json::json!({"path": "huge.png", "max_dim": 1280}),
+                Duration::from_millis(45),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(prep_err.code, "sidecar_unavailable");
+        assert!(prep_err.message.contains("timed out"));
+
+        let parse_val = parse_fut
+            .await
+            .unwrap()
+            .expect("active 50-page parse must survive prepare_image timeout");
+        let parsed: ParseResponse = serde_json::from_value(parse_val).unwrap();
+        assert_eq!(parsed.doctree.title, "50PageAcademicPdf");
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn map_rpc_error_maps_invalid_input_and_stderr_classifier_grades_lines() {
+        let structured = map_rpc_error(
+            "export_anki",
+            RpcError {
+                code: -32602,
+                message: "cards must not be empty".to_string(),
+                data: Some(serde_json::json!({"error_code": "invalid_input"})),
+            },
+        );
+        assert_eq!(structured.code, "invalid_input");
+
+        let bare_invalid_params = map_rpc_error(
+            "embed",
+            RpcError {
+                code: -32602,
+                message: "batch_size must be positive".to_string(),
+                data: None,
+            },
+        );
+        assert_eq!(bare_invalid_params.code, "invalid_input");
+
+        let mut in_tb = false;
+        assert_eq!(
+            classify_sidecar_stderr_line("[ks-sidecar] WARNING OCR fallback", &mut in_tb),
+            Some(log::Level::Warn)
+        );
+        assert_eq!(
+            classify_sidecar_stderr_line("[ks-sidecar] ERROR Unhandled exception", &mut in_tb),
+            Some(log::Level::Error)
+        );
+        assert_eq!(
+            classify_sidecar_stderr_line("Traceback (most recent call last):", &mut in_tb),
+            Some(log::Level::Error)
+        );
+        assert!(in_tb);
+        assert_eq!(
+            classify_sidecar_stderr_line("  File \"parsers.py\", line 42, in parse", &mut in_tb),
+            Some(log::Level::Error)
+        );
+        assert_eq!(
+            classify_sidecar_stderr_line("RuntimeError: model failed", &mut in_tb),
+            Some(log::Level::Error)
+        );
+        assert!(!in_tb);
+        assert_eq!(
+            classify_sidecar_stderr_line("[ks-sidecar] INFO ready", &mut in_tb),
+            Some(log::Level::Debug)
+        );
     }
 
     #[cfg(windows)]

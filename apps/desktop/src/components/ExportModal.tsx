@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -135,7 +136,11 @@ export function ExportDialog({
   ...rest
 }: ExportDialogProps) {
   if (!isOpen) return null;
-  return <ExportDialogInner key={sessionKey ?? "default"} onClose={onClose} {...rest} />;
+  const dialog = <ExportDialogInner key={sessionKey ?? "default"} onClose={onClose} {...rest} />;
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(dialog, document.body);
+  }
+  return dialog;
 }
 
 export function ExportModal({
@@ -653,7 +658,7 @@ function ExportDialogInner({
             <div
               role="status"
               data-testid={ids.success}
-              className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+              className="space-y-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
             >
               <div className="flex items-center gap-1.5 font-medium">
                 <CheckCircle2 className="size-4 shrink-0" />
@@ -667,6 +672,30 @@ function ExportDialogInner({
               <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
                 {exportResult.outputPath}
               </code>
+              {(exportResult.missingCitations > 0 ||
+                (exportResult.warnings?.length ?? 0) > 0) && (
+                <div
+                  data-testid="export-result-warnings"
+                  className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-200"
+                >
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>{t("export.warningsTitle")}</span>
+                  </div>
+                  <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                    {exportResult.missingCitations > 0 && (
+                      <li data-testid="export-missing-citations-warning">
+                        {t("export.missingCitationsWarning", {
+                          count: exportResult.missingCitations,
+                        })}
+                      </li>
+                    )}
+                    {(exportResult.warnings ?? []).map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </div>

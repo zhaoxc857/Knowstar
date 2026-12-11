@@ -16,6 +16,9 @@ fn settings_cache() -> &'static Mutex<HashMap<String, AppSettings>> {
 }
 
 pub(crate) fn db_main_file_path(conn: &Connection) -> String {
+    if let Some(path) = conn.path() {
+        return path.to_owned();
+    }
     let mut stmt = match conn.prepare("PRAGMA database_list") {
         Ok(s) => s,
         Err(_) => return String::new(),

@@ -13,6 +13,7 @@ export interface QuizQuestion {
 export interface QuizData {
   title: string;
   subtitle?: string;
+  lang?: string;
   questions: QuizQuestion[];
 }
 
@@ -33,7 +34,7 @@ export const QUIZ_SAMPLE: QuizData = {
       id: "q2",
       type: "multi",
       knowledgePoint: "排序稳定性",
-      prompt: "以下哪些排序算法在标准实现下属于**稳定排序**（Stable Sort）？（多选）",
+      prompt: "以下哪些排序算法在标准实现下属于稳定排序（Stable Sort）？（多选）",
       options: ["归并排序 (Merge Sort)", "快速排序 (Quick Sort)", "插入排序 (Insertion Sort)", "堆排序 (Heap Sort)"],
       answer: [0, 2],
       explanation: "归并排序与插入排序在相等元素相遇时不改变其相对顺序，属于稳定排序；标准快速排序与堆排序均涉及跨区间交换，不稳定。",

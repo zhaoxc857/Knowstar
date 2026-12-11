@@ -24,20 +24,20 @@ use crate::research::agents_runner::{
 use crate::research::epistemic::{
     EpistemicValidateInput, EpistemicValidationReport, validate_epistemic_output,
 };
-use crate::research::library::{research_paper_list, research_project_get};
+use crate::research::library::{list_papers_unbounded, research_project_get};
 use crate::research::linter::{ManuscriptLintReport, run_manuscript_linters};
-use crate::research::types::PaperListFilter;
 use crate::research::workbench::{
-    ClaimAudit, ManuscriptSection, ManuscriptSectionUpsertInput, PaperEvidence,
-    PaperEvidenceUpsertInput, ResearchCharter, ResearchCharterUpsertInput, ResearchDatasetSpec,
-    ResearchDatasetSpecUpsertInput, ResearchExperimentPlan, ResearchExperimentPlanUpsertInput,
-    ResearchScreening, ResultFact, ResultFactImportReport, ResultFactStatus,
-    ResultFactUpsertInput, ScreeningDecisionItem, ScreeningStage, batch_decide_screening,
-    delete_dataset_spec, delete_experiment_plan, get_charter, import_result_facts_from_csv,
-    import_result_facts_from_file, import_result_facts_from_json, list_claim_audits,
-    list_dataset_specs, list_experiment_plans, list_manuscript_sections, list_paper_evidence,
-    list_result_facts, list_screening, upsert_charter, upsert_dataset_spec,
-    upsert_experiment_plan, upsert_manuscript_section, upsert_paper_evidence, upsert_result_fact,
+    ClaimAudit, ManuscriptSection, ManuscriptSectionStatus, ManuscriptSectionUpsertInput,
+    PaperEvidence, PaperEvidenceUpsertInput, ResearchCharter, ResearchCharterUpsertInput,
+    ResearchDatasetSpec, ResearchDatasetSpecUpsertInput, ResearchExperimentPlan,
+    ResearchExperimentPlanUpsertInput, ResearchScreening, ResultFact, ResultFactImportReport,
+    ResultFactStatus, ResultFactUpsertInput, ScreeningDecisionItem, ScreeningStage,
+    batch_decide_screening, delete_dataset_spec, delete_experiment_plan, ensure_project_exists,
+    get_charter, import_result_facts_from_csv, import_result_facts_from_file,
+    import_result_facts_from_json, list_claim_audits, list_dataset_specs, list_experiment_plans,
+    list_manuscript_sections, list_paper_evidence, list_result_facts, list_screening,
+    upsert_charter, upsert_dataset_spec, upsert_experiment_plan, upsert_manuscript_section,
+    upsert_paper_evidence, upsert_result_fact,
 };
 use crate::settings;
 use crate::skills::template::resolve_out_lang;
@@ -79,12 +79,40 @@ pub fn delete_manuscript_section(
     project_id: &str,
     section_id: &str,
 ) -> AppResult<bool> {
+    use rusqlite::OptionalExtension;
+
     let pid = project_id.trim();
     let sid = section_id.trim();
     if pid.is_empty() || sid.is_empty() {
         return Err(AppError::invalid_input(
             "projectId and sectionId cannot be empty",
         ));
+    }
+    ensure_project_exists(conn, pid)?;
+    if let Some((owner_pid, slug, status_raw)) = conn
+        .query_row(
+            "SELECT project_id, slug, status FROM manuscript_section WHERE id = ?1",
+            [sid],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        if owner_pid != pid {
+            return Err(AppError::invalid_input(format!(
+                "Manuscript section '{sid}' belongs to a different research project"
+            )));
+        }
+        if ManuscriptSectionStatus::from_db(&status_raw)? == ManuscriptSectionStatus::Locked {
+            return Err(AppError::invalid_input(format!(
+                "manuscript_section_locked: Manuscript section '{slug}' is locked and cannot be deleted until unlocked"
+            )));
+        }
     }
     let deleted = conn.execute(
         "DELETE FROM manuscript_section WHERE id = ?1 AND project_id = ?2",
@@ -344,15 +372,7 @@ pub fn compile_manuscript_to_artifact(
     let normalized_md = normalize_knowstar_markdown(&raw_md);
     let cited_ids = extract_cited_chunk_ids(&normalized_md);
 
-    let papers = research_paper_list(
-        conn,
-        Some(PaperListFilter {
-            project_id: Some(project_id.clone()),
-            limit: Some(500),
-            ..Default::default()
-        }),
-    )?
-    .items;
+    let papers = list_papers_unbounded(conn, Some(&project_id))?;
     let paper_ids: Vec<String> = papers.into_iter().map(|p| p.id).collect();
     let target_venue = charter
         .as_ref()
@@ -890,9 +910,7 @@ mod tests {
     use crate::llm::gateway::LlmGateway;
     use crate::research::library::{research_paper_create, research_project_upsert};
     use crate::research::types::{PaperCreateInput, ResearchProjectInput};
-    use crate::research::workbench::{
-        ManuscriptSectionStatus, ResearchCharterUpsertInput, upsert_charter,
-    };
+    use crate::research::workbench::{ResearchCharterUpsertInput, upsert_charter};
     use crate::secrets::MemoryStore;
     use crate::sidecar::SidecarManager;
 
@@ -1069,5 +1087,64 @@ mod tests {
                 .unwrap();
             assert!(refs_bib.contains("Attention Is All You Need"));
         }
+    }
+
+    #[test]
+    fn compile_manuscript_includes_over_500_paper_ids_and_delete_blocks_locked_section() {
+        let conn = open_memory().unwrap();
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                title: "Compile Over 500".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let now = now_millis();
+        for idx in 1..=515 {
+            let pid = format!("p_comp_{idx:04}");
+            conn.execute(
+                "INSERT INTO paper (id, title, authors_json, year, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"Ada\"]', 2025, ?3, ?3)",
+                params![pid, format!("Compile Paper {idx}"), now + idx],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+                 VALUES (?1, ?2, 'related', ?3)",
+                params![&proj.id, pid, now + idx],
+            )
+            .unwrap();
+        }
+        let sec = upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                project_id: proj.id.clone(),
+                ord: Some(0),
+                slug: "intro".to_string(),
+                title: "Introduction".to_string(),
+                draft_md: Some("Locked intro body.".to_string()),
+                status: Some(ManuscriptSectionStatus::Locked),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let err = delete_manuscript_section(&conn, &proj.id, &sec.id).unwrap_err();
+        assert!(err.message.contains("manuscript_section_locked"));
+
+        let compiled = compile_manuscript_to_artifact(
+            &conn,
+            CompileManuscriptInput {
+                project_id: proj.id.clone(),
+                title: None,
+                resolve_facts: Some(true),
+                include_glossary: Some(false),
+            },
+        )
+        .unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&compiled.metadata_json).unwrap();
+        assert_eq!(meta["paperIds"].as_array().unwrap().len(), 515);
     }
 }

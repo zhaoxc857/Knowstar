@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::research::bibtex::{AcademicBibliography, build_academic_bibliography};
-use crate::research::library::research_paper_list;
-use crate::research::types::PaperListFilter;
+use crate::research::library::list_papers_unbounded;
 use crate::research::workbench::{
     ManuscriptSection, ResultFact, ResultFactStatus, get_charter, list_manuscript_sections,
     list_result_facts,
@@ -78,15 +77,7 @@ pub fn run_manuscript_linters(
 
     let sections = list_manuscript_sections(conn, pid)?;
     let facts = list_result_facts(conn, pid)?;
-    let papers = research_paper_list(
-        conn,
-        Some(PaperListFilter {
-            project_id: Some(pid.to_string()),
-            limit: Some(1_000),
-            ..Default::default()
-        }),
-    )?
-    .items;
+    let papers = list_papers_unbounded(conn, Some(pid))?;
     let bib = build_academic_bibliography(&papers);
 
     let mut issues: Vec<LintIssue> = Vec::new();
@@ -2058,6 +2049,74 @@ mod tests {
         assert!(
             !report.issues.iter().any(|i| i.code == "missing_result_fact"),
             "lowercase {{fact:n001}} must not trigger missing_result_fact: {:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn linter_resolves_citations_beyond_500_project_papers_without_truncation() {
+        let conn = open_memory().unwrap();
+        let (project_id, _) = seed_project_with_chunk_and_paper(&conn);
+        let now = crate::db::now_millis();
+        for idx in 1..=510 {
+            let pid = format!("p_bulk_{idx:04}");
+            let title = if idx == 1 {
+                "Earliest Paper Beyond Five Hundred".to_string()
+            } else {
+                format!("Bulk Paper {idx:04}")
+            };
+            let authors_json = if idx == 1 {
+                "[\"Zelda Turing\"]"
+            } else {
+                "[\"Bulk Author\"]"
+            };
+            conn.execute(
+                "INSERT INTO paper (id, title, authors_json, year, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 2021, ?4, ?4)",
+                rusqlite::params![pid, title, authors_json, now + i64::from(idx)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+                 VALUES (?1, ?2, 'related', ?3)",
+                rusqlite::params![&project_id, pid, now + i64::from(idx)],
+            )
+            .unwrap();
+        }
+
+        upsert_charter(
+            &conn,
+            ResearchCharterUpsertInput {
+                project_id: project_id.clone(),
+                target_venue: Some("generic".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                project_id: project_id.clone(),
+                ord: Some(0),
+                slug: "related".to_string(),
+                title: "Related Work".to_string(),
+                draft_md: Some(
+                    "The oldest paper beyond the 500-item cap \\cite{turing2021earliest} (@turing2021earliest) resolves."
+                        .to_string(),
+                ),
+                status: Some(ManuscriptSectionStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let report = run_manuscript_linters(&conn, &project_id).unwrap();
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.code == "broken_bib_citation"),
+            "Paper #511 citekey must not be truncated out: {:?}",
             report.issues
         );
     }

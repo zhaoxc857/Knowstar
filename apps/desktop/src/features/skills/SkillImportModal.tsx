@@ -62,7 +62,9 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
   }, [importing, onClose]);
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    inputEl.value = "";
     if (!file) return;
     const text = await file.text();
     setMarkdown(text);
@@ -291,45 +293,71 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
             />
           </div>
 
-          {(warnings.length > 0 || skippedScripts.length > 0) && (
-            <div
-              role="status"
-              data-testid="skill-import-warnings"
-              className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200"
-            >
-              {successMsg && (
-                <div className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
-                  <CheckCircle2 className="size-4 shrink-0" />
-                  <span>{successMsg}</span>
+          {(() => {
+            const scriptsDisabledText = t("skills.scriptsDisabledWarning");
+            const uniqueWarnings = Array.from(
+              new Set(warnings.map((w) => w.trim()).filter(Boolean)),
+            );
+            const uniqueSkipped = Array.from(
+              new Set(skippedScripts.map((s) => s.trim()).filter(Boolean)),
+            );
+            if (uniqueWarnings.length === 0 && uniqueSkipped.length === 0) {
+              return null;
+            }
+            const isScriptDisabledWarn = (w: string) =>
+              w === scriptsDisabledText ||
+              w.includes("附带脚本已默认禁用") ||
+              w.toLowerCase().includes("bundled scripts are disabled");
+            const showScriptsHeader =
+              uniqueSkipped.length > 0 || uniqueWarnings.some(isScriptDisabledWarn);
+            const extraWarnings = showScriptsHeader
+              ? uniqueWarnings.filter((w) => !isScriptDisabledWarn(w))
+              : uniqueWarnings;
+
+            return (
+              <div
+                role="status"
+                data-testid="skill-import-warnings"
+                className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200"
+              >
+                {successMsg && (
+                  <div className="flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="size-4 shrink-0" />
+                    <span>{successMsg}</span>
+                  </div>
+                )}
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="space-y-1">
+                    {showScriptsHeader && (
+                      <div className="font-semibold">{scriptsDisabledText}</div>
+                    )}
+                    {extraWarnings.map((w, idx) => (
+                      <div key={idx}>{w}</div>
+                    ))}
+                    {uniqueSkipped.length > 0 && (
+                      <div className="font-mono text-[11px]">
+                        {t("skills.skippedScriptsLabel", {
+                          scripts: uniqueSkipped.join(", "),
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              )}
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                <div className="space-y-1">
-                  <div className="font-semibold">{t("skills.scriptsDisabledWarning")}</div>
-                  {warnings.map((w, idx) => (
-                    <div key={idx}>{w}</div>
-                  ))}
-                  {skippedScripts.length > 0 && (
-                    <div className="font-mono text-[11px]">
-                      {t("skills.skippedScriptsLabel", { scripts: skippedScripts.join(", ") })}
-                    </div>
-                  )}
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="skill-import-warnings-close"
+                    onClick={onClose}
+                  >
+                    {t("common.close")}
+                  </Button>
                 </div>
               </div>
-              <div className="flex justify-end">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  data-testid="skill-import-warnings-close"
-                  onClick={onClose}
-                >
-                  {t("common.close")}
-                </Button>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {error && (
             <div

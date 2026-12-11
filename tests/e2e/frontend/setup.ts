@@ -505,6 +505,64 @@ export interface MockDailyTask {
   updatedAt?: number;
 }
 
+export interface MockAppearanceSettings {
+  themePreset:
+    | "ios26-frost"
+    | "midnight-aurora"
+    | "warm-parchment"
+    | "ocean-glass"
+    | "nebula-amethyst"
+    | "pure-minimal"
+    | "custom";
+  wallpaperKind: "none" | "builtin" | "local" | "workshop";
+  wallpaperId: string | null;
+  wallpaperFit: "cover" | "contain" | "fill";
+  glassOpacity: number;
+  glassBlurPx: number;
+  glassSaturatePct: number;
+  wallpaperDim: number;
+  wallpaperBlurPx: number;
+  accentColor: string | null;
+  highContrastText: boolean;
+  reducedTransparency: boolean;
+  workshopCustomDir?: string | null;
+  wallpaperVideoMuted?: boolean;
+  wallpaperPlaybackRate?: number;
+}
+
+export interface MockWallpaperRecord {
+  id: string;
+  name: string;
+  filePath: string;
+  mime: string;
+  mediaKind?: "image" | "video";
+  width: number | null;
+  height: number | null;
+  bytesSize: number;
+  createdAt: number;
+}
+
+export interface MockAgentMemoryRecord {
+  id: string;
+  scopeKind: "global" | "course" | "research_project";
+  scopeId: string;
+  category:
+    | "hypothesis"
+    | "dataset_spec"
+    | "weakness_profile"
+    | "finding"
+    | "preference"
+    | "constraint";
+  memoryKey: string;
+  content: string;
+  sourceAgentId: string | null;
+  confidence: number;
+  pinned: boolean;
+  accessCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface MockState {
   settings: {
     uiLang: "zh-CN" | "en-US";
@@ -515,6 +573,24 @@ export interface MockState {
     typstPath?: string | null;
     onboardingCompleted?: boolean;
   };
+  appearance: MockAppearanceSettings;
+  wallpapers: MockWallpaperRecord[];
+  wallpaperBytes: Record<string, number[] | ArrayBuffer | Uint8Array>;
+  workshopScanResult: {
+    detectedDirs: string[];
+    items: Array<{
+      id: string;
+      title: string;
+      itemType?: string;
+      playbackMode: "native_video" | "preview_ambient_fallback";
+      hasPreview?: boolean;
+      preview?: string | null;
+      previewPath?: string | null;
+      file?: string | null;
+      tags?: string[];
+    }>;
+  };
+  agentMemories: MockAgentMemoryRecord[];
   providers: Array<{
     id: string;
     name: string;
@@ -605,6 +681,23 @@ function makeBuiltinInteractiveTemplates(): MockInteractiveTemplate[] {
   }));
 }
 
+function makeDefaultMockAppearance(): MockAppearanceSettings {
+  return {
+    themePreset: "ios26-frost",
+    wallpaperKind: "builtin",
+    wallpaperId: "aurora-indigo",
+    wallpaperFit: "cover",
+    glassOpacity: 0.72,
+    glassBlurPx: 20,
+    glassSaturatePct: 160,
+    wallpaperDim: 0.22,
+    wallpaperBlurPx: 0,
+    accentColor: null,
+    highContrastText: true,
+    reducedTransparency: false,
+  };
+}
+
 export function createInitialMockState(): MockState {
   return {
     settings: {
@@ -614,6 +707,14 @@ export function createInitialMockState(): MockState {
       roles: {},
       onboardingCompleted: true,
     },
+    appearance: makeDefaultMockAppearance(),
+    wallpapers: [],
+    wallpaperBytes: {},
+    workshopScanResult: {
+      detectedDirs: [],
+      items: [],
+    },
+    agentMemories: [],
     providers: [],
     courses: [],
     materials: [],
@@ -1163,7 +1264,21 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     case "chat_cancel":
       return undefined;
     case "sidecar_ping":
-      return { version: "0.1.0", python: "3.12.14" };
+      return {
+        version: "0.1.0",
+        python: "3.12.14",
+        modelsDir: "/mock/data/models",
+        bgeM3Ready: true,
+        rapidocrReady: true,
+      };
+    case "sidecar_download_models":
+      return {
+        modelsDir: "/mock/data/models",
+        only: String(args.only ?? "all"),
+        bgeM3Ready: true,
+        rapidocrReady: true,
+        files: [],
+      };
 
     // M1 IPC handlers
     case "course_list": {
@@ -3297,7 +3412,214 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       };
     }
     case "app_check_update":
+    case "app_install_update":
       return structuredClone(mockState.updateCheckResult);
+
+    // Liquid Glass Appearance & Wallpaper Engine
+    case "appearance_get":
+      return structuredClone(mockState.appearance);
+    case "appearance_set": {
+      const next = (args.appearance ?? {}) as Partial<MockAppearanceSettings>;
+      mockState.appearance = {
+        ...mockState.appearance,
+        ...structuredClone(next),
+      };
+      return structuredClone(mockState.appearance);
+    }
+    case "appearance_reset": {
+      mockState.appearance = makeDefaultMockAppearance();
+      return structuredClone(mockState.appearance);
+    }
+    case "wallpaper_list":
+      return structuredClone(mockState.wallpapers);
+    case "wallpaper_import":
+    case "wallpaper_import_local": {
+      const rawPath = String(args.path ?? "").trim();
+      if (!rawPath) {
+        throw { code: "invalid_input", message: "Wallpaper path cannot be empty" };
+      }
+      const lower = rawPath.toLowerCase();
+      if (lower.endsWith(".svg") || lower.endsWith(".svgz")) {
+        throw { code: "unsupported_format", message: "SVG wallpapers are rejected for security" };
+      }
+      const isVideo = lower.endsWith(".mp4") || lower.endsWith(".webm");
+      const mime = lower.endsWith(".mp4")
+        ? "video/mp4"
+        : lower.endsWith(".webm")
+          ? "video/webm"
+          : lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+            ? "image/jpeg"
+            : lower.endsWith(".webp")
+              ? "image/webp"
+              : lower.endsWith(".gif")
+                ? "image/gif"
+                : lower.endsWith(".avif")
+                  ? "image/avif"
+                  : "image/png";
+      const fileName = rawPath.split(/[/\\]/).pop() || "wallpaper";
+      const rec: MockWallpaperRecord = {
+        id: nextId("wp"),
+        name: fileName.replace(/\.[^.]+$/, "") || fileName,
+        filePath: rawPath,
+        mime,
+        mediaKind: isVideo ? "video" : "image",
+        width: 1920,
+        height: 1080,
+        bytesSize: 4096,
+        createdAt: Date.now(),
+      };
+      mockState.wallpapers = [rec, ...mockState.wallpapers];
+      return structuredClone(rec);
+    }
+    case "wallpaper_delete":
+    case "wallpaper_delete_local": {
+      const id = String(args.id ?? "");
+      mockState.wallpapers = mockState.wallpapers.filter((w) => w.id !== id);
+      delete mockState.wallpaperBytes[id];
+      if (mockState.appearance.wallpaperKind === "local" && mockState.appearance.wallpaperId === id) {
+        mockState.appearance = {
+          ...mockState.appearance,
+          wallpaperKind: "builtin",
+          wallpaperId: "aurora-indigo",
+        };
+      }
+      return undefined;
+    }
+    case "wallpaper_read_bytes": {
+      const id = String(args.id ?? "");
+      const raw = mockState.wallpaperBytes[id] ?? [137, 80, 78, 71];
+      return toDetachedArrayBuffer(raw);
+    }
+    case "wallpaper_engine_scan":
+    case "wallpaper_workshop_scan":
+      return structuredClone(mockState.workshopScanResult);
+
+    // Scoped Cross-Session Agent Memory
+    case "agent_memories_list": {
+      const filter = (args.filter ?? null) as {
+        scopeKind?: "global" | "course" | "research_project" | null;
+        scopeId?: string | null;
+        category?: string | null;
+        query?: string | null;
+        includeGlobal?: boolean;
+        pinnedOnly?: boolean;
+        limit?: number | null;
+      } | null;
+      let items = [...mockState.agentMemories];
+      if (filter?.scopeKind) {
+        const targetScope = filter.scopeKind;
+        const targetId = (filter.scopeId ?? "").trim();
+        items = items.filter((m) => {
+          if (filter.includeGlobal && m.scopeKind === "global") return true;
+          if (m.scopeKind !== targetScope) return false;
+          if (targetScope === "global") return true;
+          return targetId ? m.scopeId === targetId : true;
+        });
+      }
+      if (filter?.category) {
+        items = items.filter((m) => m.category === filter.category);
+      }
+      if (filter?.pinnedOnly) {
+        items = items.filter((m) => m.pinned);
+      }
+      if (filter?.query?.trim()) {
+        const q = filter.query.trim().toLowerCase();
+        items = items.filter(
+          (m) =>
+            m.memoryKey.toLowerCase().includes(q) ||
+            m.content.toLowerCase().includes(q) ||
+            (m.sourceAgentId ?? "").toLowerCase().includes(q),
+        );
+      }
+      items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+      if (typeof filter?.limit === "number" && filter.limit > 0) {
+        items = items.slice(0, filter.limit);
+      }
+      return structuredClone(items);
+    }
+    case "agent_memory_upsert": {
+      const input = (args.input ?? {}) as {
+        id?: string | null;
+        scopeKind: "global" | "course" | "research_project";
+        scopeId?: string | null;
+        category: MockAgentMemoryRecord["category"];
+        memoryKey: string;
+        content: string;
+        sourceAgentId?: string | null;
+        confidence?: number | null;
+        pinned?: boolean | null;
+      };
+      const now = Date.now();
+      const scopeKind = input.scopeKind ?? "global";
+      const scopeId = scopeKind === "global" ? "" : (input.scopeId ?? "").trim();
+      const memoryKey = (input.memoryKey ?? "").trim();
+      const existing = input.id
+        ? mockState.agentMemories.find((m) => m.id === input.id)
+        : mockState.agentMemories.find(
+            (m) =>
+              m.scopeKind === scopeKind &&
+              m.scopeId === scopeId &&
+              m.memoryKey === memoryKey,
+          );
+      if (existing) {
+        existing.scopeKind = scopeKind;
+        existing.scopeId = scopeId;
+        existing.category = input.category;
+        existing.memoryKey = memoryKey;
+        existing.content = input.content;
+        if (input.sourceAgentId !== undefined) {
+          existing.sourceAgentId = input.sourceAgentId ?? null;
+        }
+        if (typeof input.confidence === "number") {
+          existing.confidence = Math.min(1, Math.max(0, input.confidence));
+        }
+        if (typeof input.pinned === "boolean") {
+          existing.pinned = input.pinned;
+        }
+        existing.updatedAt = now;
+        return structuredClone(existing);
+      }
+      const created: MockAgentMemoryRecord = {
+        id: nextId("mem"),
+        scopeKind,
+        scopeId,
+        category: input.category,
+        memoryKey,
+        content: input.content,
+        sourceAgentId: input.sourceAgentId ?? null,
+        confidence:
+          typeof input.confidence === "number"
+            ? Math.min(1, Math.max(0, input.confidence))
+            : 0.85,
+        pinned: Boolean(input.pinned),
+        accessCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      mockState.agentMemories.unshift(created);
+      return structuredClone(created);
+    }
+    case "agent_memory_delete": {
+      const id = String(args.id ?? "");
+      const prevLen = mockState.agentMemories.length;
+      mockState.agentMemories = mockState.agentMemories.filter((m) => m.id !== id);
+      return mockState.agentMemories.length < prevLen;
+    }
+    case "agent_memories_clear": {
+      const scopeKind = String(args.scopeKind ?? "global");
+      const scopeId = scopeKind === "global" ? "" : String(args.scopeId ?? "").trim();
+      const keepPinned = args.keepPinned !== false;
+      let removed = 0;
+      mockState.agentMemories = mockState.agentMemories.filter((m) => {
+        const scopeMatches =
+          m.scopeKind === scopeKind && (scopeKind === "global" || !scopeId || m.scopeId === scopeId);
+        if (!scopeMatches) return true;
+        if (keepPinned && m.pinned) return true;
+        removed += 1;
+        return false;
+      });
+      return removed;
+    }
     default:
       throw { code: "unknown", message: `Unmocked IPC command: ${cmd}` };
   }
@@ -3310,6 +3632,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 // Initialize i18n cleanly before tests run
 import { initI18n } from "@/i18n";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 beforeAll(async () => {
@@ -3339,14 +3662,16 @@ afterEach(() => {
     window.location.hash = "";
   }
   document.documentElement.classList.remove("dark");
-  mockState.importErrorCode = null;
-  mockState.exportErrorCode = null;
-  mockState.taskErrorCode = null;
-  mockState.tutorErrorCode = null;
-  mockState.tutorAutoStream = true;
-  mockState.tutorStreamText = "Mock response ready.";
-  mockState.tutorAutoSelectedSkills = [];
-  mockState.ksskillImportConfig = null;
+  document.documentElement.removeAttribute("style");
+  delete document.documentElement.dataset.themePreset;
+  delete document.documentElement.dataset.highContrast;
+  delete document.documentElement.dataset.reducedTransparency;
+  delete document.documentElement.dataset.wallpaperPaused;
+  resetMockState();
+  useTaskDrawerStore.setState({
+    isOpen: false,
+    selectedTaskId: null,
+  });
   useTutorDrawerStore.setState({
     isOpen: false,
     selectedSessionId: null,

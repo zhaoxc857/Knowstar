@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as d3 from "d3";
+import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
+import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
 import { MINDMAP_SAMPLE, type MindmapData, type MindmapNode } from "./sampleData";
 
@@ -16,13 +18,65 @@ interface IndexedNode {
 
 const BRANCH_COLORS = ["#2563eb", "#16a34a", "#d97706", "#7c3aed", "#db2777", "#0891b2"];
 
-function normalizeMindmapData(raw: MindmapData): MindmapData {
-  const root = raw.root && typeof raw.root.label === "string" ? raw.root : MINDMAP_SAMPLE.root;
+function normalizeMindmapNode(node: MindmapNode): MindmapNode {
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : MINDMAP_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : MINDMAP_SAMPLE.subtitle,
-    root,
+    id: typeof node.id === "string" && node.id.trim() ? node.id : undefined,
+    label: typeof node.label === "string" ? node.label : "",
+    note: typeof node.note === "string" && node.note.trim() ? node.note : undefined,
+    color: typeof node.color === "string" && node.color.trim() ? node.color : undefined,
+    collapsed: typeof node.collapsed === "boolean" ? node.collapsed : undefined,
+    children: Array.isArray(node.children) ? node.children.map(normalizeMindmapNode) : [],
   };
+}
+
+function normalizeMindmapData(raw: MindmapData): MindmapData {
+  if (
+    !raw ||
+    !raw.root ||
+    typeof raw.root !== "object" ||
+    typeof raw.root.label !== "string" ||
+    !raw.root.label.trim()
+  ) {
+    return MINDMAP_SAMPLE;
+  }
+  return {
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
+    root: normalizeMindmapNode(raw.root),
+  };
+}
+
+function collectMindmapTexts(node: MindmapNode, out: Array<string | undefined>): void {
+  if (out.length >= 16) return;
+  out.push(node.label, node.note);
+  for (const child of node.children ?? []) {
+    collectMindmapTexts(child, out);
+    if (out.length >= 16) break;
+  }
+}
+
+function estimateLabelPx(label: string): number {
+  let px = 0;
+  for (const ch of label) {
+    px += ch.charCodeAt(0) > 0x2ff ? 13 : 7.5;
+  }
+  return px;
+}
+
+function resolveBranchColor(
+  node: d3.HierarchyPointNode<IndexedNode>,
+  fallbackIdx: number,
+): string {
+  if (node.data.color) return node.data.color;
+  let anc: d3.HierarchyPointNode<IndexedNode> = node;
+  while (anc.depth > 1 && anc.parent) {
+    anc = anc.parent;
+  }
+  if (anc.data.color) return anc.data.color;
+  const branchIdx =
+    anc.depth === 1 ? (anc.parent?.children?.indexOf(anc) ?? fallbackIdx) : fallbackIdx;
+  return BRANCH_COLORS[Math.max(0, branchIdx) % BRANCH_COLORS.length];
 }
 
 function buildInitialCollapsed(node: MindmapNode, path: string, out: Record<string, boolean>): void {
@@ -72,6 +126,14 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
       ),
     [initialData],
   );
+
+  const lang = useMemo(() => {
+    const texts: Array<string | undefined> = [data.title, data.subtitle];
+    collectMindmapTexts(data.root, texts);
+    return resolveTemplateLang(data, texts);
+  }, [data]);
+  const ui = getTemplateUi(lang).mindmap;
+  const displayTitle = data.title || ui.defaultTitle;
 
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
@@ -147,16 +209,17 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`思维导图 · ${layout.nodes.length} 可见节点`}
+      badge={ui.badge(layout.nodes.length)}
+      lang={lang}
       actions={
         <>
           <button type="button" className="ks-btn" onClick={() => setCollapsed({})} data-testid="mm-expand-all">
-            全部展开
+            {ui.expandAll}
           </button>
           <button type="button" className="ks-btn" onClick={handleCollapseDepth2} data-testid="mm-collapse-l2">
-            折叠二级
+            {ui.collapseL2}
           </button>
           <button type="button" className="ks-btn" onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))} data-testid="mm-zoom-in">
             ＋
@@ -173,7 +236,7 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
             }}
             data-testid="mm-zoom-reset"
           >
-            复位视图
+            {ui.resetView}
           </button>
         </>
       }
@@ -183,13 +246,13 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
           type="search"
           className="ks-input"
           style={{ flex: "1 1 240px" }}
-          placeholder="搜索导图节点..."
+          placeholder={ui.searchPlaceholder}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           data-testid="mm-search"
         />
         <span className="ks-badge" data-testid="mm-zoom-label">
-          缩放 {Math.round(zoom * 100)}%
+          {ui.zoomLabel(Math.round(zoom * 100))}
         </span>
       </div>
 
@@ -231,8 +294,7 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
               const ty = link.target.x;
               const mx = (sx + tx) / 2;
               const pathD = `M${sx},${sy} C${mx},${sy} ${mx},${ty} ${tx},${ty}`;
-              const topBranchIdx = link.target.depth === 1 ? (link.target.parent?.children?.indexOf(link.target) ?? idx) : idx;
-              const color = link.target.data.color || BRANCH_COLORS[topBranchIdx % BRANCH_COLORS.length];
+              const color = resolveBranchColor(link.target, idx);
               return (
                 <path
                   key={`${link.source.data.key}->${link.target.data.key}`}
@@ -250,9 +312,15 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
               const y = node.x;
               const isSelected = selectedKey === node.data.key;
               const isCollapsed = Boolean(collapsed[node.data.key]);
-              const isMatch = query.length > 0 && node.data.label.toLowerCase().includes(query);
-              const boxWidth = Math.min(180, Math.max(92, node.data.label.length * 13 + 28));
-              const accent = node.data.color || BRANCH_COLORS[idx % BRANCH_COLORS.length];
+              const isMatch =
+                query.length > 0 &&
+                (node.data.label.toLowerCase().includes(query) ||
+                  (node.data.note ?? "").toLowerCase().includes(query));
+              const boxWidth = Math.min(
+                192,
+                Math.max(92, Math.ceil(estimateLabelPx(node.data.label)) + (node.data.hasChildren ? 38 : 26)),
+              );
+              const accent = resolveBranchColor(node, idx);
 
               return (
                 <g
@@ -263,6 +331,7 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
                   style={{ cursor: "pointer" }}
                   data-testid={`mm-node-${node.data.key}`}
                 >
+                  <title>{node.data.label}</title>
                   <rect
                     x={-12}
                     y={-18}
@@ -303,9 +372,11 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
         <section className="ks-card" data-testid="mm-inspector">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-              <span className="ks-badge ks-badge-accent">当前节点</span>
-              <strong>{selectedNode.label}</strong>
-              {selectedNode.hasChildren ? <span className="ks-badge">{selectedNode.childCount} 个分支</span> : null}
+              <span className="ks-badge ks-badge-accent">{ui.selectedNodeBadge}</span>
+              <strong>
+                <MathText text={selectedNode.label} />
+              </strong>
+              {selectedNode.hasChildren ? <span className="ks-badge">{ui.branchCount(selectedNode.childCount)}</span> : null}
             </div>
             {selectedNode.hasChildren ? (
               <button
@@ -314,11 +385,15 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
                 onClick={() => toggleNodeCollapse(selectedNode.key)}
                 data-testid="mm-inspector-toggle"
               >
-                {collapsed[selectedNode.key] ? "展开子节点" : "折叠子节点"}
+                {collapsed[selectedNode.key] ? ui.expandChildren : ui.collapseChildren}
               </button>
             ) : null}
           </div>
-          {selectedNode.note ? <p className="ks-muted" style={{ margin: "8px 0 0" }}>{selectedNode.note}</p> : null}
+          {selectedNode.note ? (
+            <p className="ks-muted" style={{ margin: "8px 0 0" }}>
+              <MathText text={selectedNode.note} />
+            </p>
+          ) : null}
         </section>
       ) : null}
     </TemplateShell>

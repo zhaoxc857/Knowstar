@@ -1,33 +1,64 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { getTemplateUi, resolveTemplateLang, type TemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
 import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
 import { QUIZ_SAMPLE, type QuizData, type QuizQuestion } from "./sampleData";
 
 function normalizeQuizData(raw: QuizData): QuizData {
-  const questions =
-    Array.isArray(raw.questions) && raw.questions.length > 0 ? raw.questions : QUIZ_SAMPLE.questions;
+  if (!raw || !Array.isArray(raw.questions) || raw.questions.length === 0) {
+    return QUIZ_SAMPLE;
+  }
+  const questions: QuizQuestion[] = raw.questions.map((q) => ({
+    id: typeof q.id === "string" && q.id.trim() ? q.id : undefined,
+    type: q.type,
+    prompt: typeof q.prompt === "string" ? q.prompt : "",
+    options: Array.isArray(q.options) ? q.options : undefined,
+    answer: q.answer,
+    explanation: typeof q.explanation === "string" && q.explanation.trim() ? q.explanation : undefined,
+    knowledgePoint:
+      typeof q.knowledgePoint === "string" && q.knowledgePoint.trim() ? q.knowledgePoint : undefined,
+  }));
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : QUIZ_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : QUIZ_SAMPLE.subtitle,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
     questions,
   };
 }
 
-function getEffectiveOptions(q: QuizQuestion): string[] {
+function getEffectiveOptions(q: QuizQuestion, lang: TemplateLang = "zh-CN"): string[] {
   if (q.type === "tf") {
-    return Array.isArray(q.options) && q.options.length === 2 ? q.options : ["正确 (True)", "错误 (False)"];
+    return Array.isArray(q.options) && q.options.length === 2
+      ? q.options
+      : [...getTemplateUi(lang).quiz.defaultTfOptions];
   }
   return Array.isArray(q.options) ? q.options : [];
 }
 
+function parseOptionIndexString(trimmed: string, optionsLen: number): number | null {
+  if (trimmed.length === 0 || !/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const asInt = Number(trimmed);
+  if (Number.isInteger(asInt) && asInt >= 0 && asInt < optionsLen) {
+    return asInt;
+  }
+  return null;
+}
+
 function resolveSingleTargetIndex(q: QuizQuestion, options: string[]): number {
-  if (typeof q.answer === "number") return q.answer;
+  if (typeof q.answer === "number") {
+    return Number.isInteger(q.answer) && q.answer >= 0 && q.answer < options.length ? q.answer : -1;
+  }
   if (typeof q.answer === "string") {
     const trimmed = q.answer.trim();
-    const asInt = Number(trimmed);
-    if (Number.isInteger(asInt) && asInt >= 0 && asInt < options.length) {
-      return asInt;
+    if (trimmed.length === 0) {
+      return -1;
+    }
+    const numIdx = parseOptionIndexString(trimmed, options.length);
+    if (numIdx !== null) {
+      return numIdx;
     }
     if (/^[A-Za-z]$/.test(trimmed)) {
       const letterIdx = trimmed.toUpperCase().charCodeAt(0) - 65;
@@ -40,14 +71,32 @@ function resolveSingleTargetIndex(q: QuizQuestion, options: string[]): number {
 }
 
 function resolveMultiTargetIndices(q: QuizQuestion, options: string[]): number[] {
-  const rawList = Array.isArray(q.answer) ? q.answer : [q.answer];
+  let rawList: Array<unknown>;
+  if (Array.isArray(q.answer)) {
+    rawList = q.answer;
+  } else if (
+    typeof q.answer === "string" &&
+    q.answer.includes(",") &&
+    options.findIndex((o) => o.trim() === String(q.answer).trim()) < 0
+  ) {
+    rawList = q.answer.split(",");
+  } else {
+    rawList = [q.answer];
+  }
+
   const indices = new Set<number>();
   for (const item of rawList) {
-    if (typeof item === "number" && item >= 0 && item < options.length) {
-      indices.add(item);
+    if (typeof item === "number") {
+      if (Number.isInteger(item) && item >= 0 && item < options.length) {
+        indices.add(item);
+      }
     } else if (typeof item === "string") {
       const trimmed = item.trim();
-      if (/^[A-Za-z]$/.test(trimmed)) {
+      if (trimmed.length === 0) continue;
+      const numIdx = parseOptionIndexString(trimmed, options.length);
+      if (numIdx !== null) {
+        indices.add(numIdx);
+      } else if (/^[A-Za-z]$/.test(trimmed)) {
         const li = trimmed.toUpperCase().charCodeAt(0) - 65;
         if (li >= 0 && li < options.length) indices.add(li);
       } else {
@@ -59,14 +108,70 @@ function resolveMultiTargetIndices(q: QuizQuestion, options: string[]): number[]
   return [...indices].sort((a, b) => a - b);
 }
 
-function resolveTfAnswer(q: QuizQuestion): boolean {
-  if (typeof q.answer === "boolean") return q.answer;
-  if (typeof q.answer === "number") return q.answer === 0;
-  if (typeof q.answer === "string") {
-    const s = q.answer.trim().toLowerCase();
-    return s === "true" || s === "t" || s === "1" || s === "正确" || s === "对";
+function interpretTfOptionBool(optText: string, optIdx: number): boolean {
+  const s = optText.trim().toLowerCase();
+  if (/^(false|错误|错|否)\b/.test(s)) return false;
+  if (/^(true|正确|对|是)\b/.test(s)) return true;
+  return optIdx === 0;
+}
+
+function normalizeTfBoolean(raw: unknown, customOptions?: string[]): boolean | null {
+  if (typeof raw === "boolean") return raw;
+  const hasCustomTwo = Array.isArray(customOptions) && customOptions.length === 2;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === "true" ||
+      lower === "t" ||
+      lower === "yes" ||
+      lower === "y" ||
+      lower === "正确" ||
+      lower === "对" ||
+      lower === "是"
+    ) {
+      return true;
+    }
+    if (
+      lower === "false" ||
+      lower === "f" ||
+      lower === "no" ||
+      lower === "n" ||
+      lower === "错误" ||
+      lower === "错" ||
+      lower === "否"
+    ) {
+      return false;
+    }
+    if (hasCustomTwo) {
+      if (customOptions[0].trim().toLowerCase() === lower) {
+        return interpretTfOptionBool(customOptions[0], 0);
+      }
+      if (customOptions[1].trim().toLowerCase() === lower) {
+        return interpretTfOptionBool(customOptions[1], 1);
+      }
+      if (lower === "0" || lower === "a") return interpretTfOptionBool(customOptions[0], 0);
+      if (lower === "1" || lower === "b") return interpretTfOptionBool(customOptions[1], 1);
+    } else {
+      if (lower === "1" || lower === "a") return true;
+      if (lower === "0" || lower === "b") return false;
+    }
+    return null;
   }
-  return false;
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    if (hasCustomTwo) {
+      if (raw === 0 || raw === 1) return interpretTfOptionBool(customOptions[raw], raw);
+    } else {
+      if (raw === 1) return true;
+      if (raw === 0) return false;
+    }
+  }
+  return null;
+}
+
+function resolveTfAnswer(q: QuizQuestion): boolean | null {
+  return normalizeTfBoolean(q.answer, q.options);
 }
 
 function resolveFillAnswers(q: QuizQuestion): string[] {
@@ -82,24 +187,27 @@ function isQuestionAnswered(q: QuizQuestion, resp: UserResponse | undefined): bo
   if (resp === undefined) return false;
   if (q.type === "single") return typeof resp === "number";
   if (q.type === "multi") return Array.isArray(resp) && resp.length > 0;
-  if (q.type === "tf") return typeof resp === "boolean";
+  if (q.type === "tf") return normalizeTfBoolean(resp, q.options) !== null;
   if (q.type === "fill") return typeof resp === "string" && resp.trim().length > 0;
   return false;
 }
 
-function gradeQuestion(q: QuizQuestion, resp: UserResponse | undefined): boolean {
+function gradeQuestion(q: QuizQuestion, resp: UserResponse | undefined, lang: TemplateLang = "zh-CN"): boolean {
   if (!isQuestionAnswered(q, resp)) return false;
-  const options = getEffectiveOptions(q);
+  const options = getEffectiveOptions(q, lang);
   if (q.type === "single") {
-    return resp === resolveSingleTargetIndex(q, options);
+    const targetIdx = resolveSingleTargetIndex(q, options);
+    return targetIdx >= 0 && resp === targetIdx;
   }
   if (q.type === "multi") {
     const expected = resolveMultiTargetIndices(q, options);
     const actual = Array.isArray(resp) ? [...resp].sort((a, b) => a - b) : [];
-    return expected.length === actual.length && expected.every((v, i) => v === actual[i]);
+    return expected.length > 0 && expected.length === actual.length && expected.every((v, i) => v === actual[i]);
   }
   if (q.type === "tf") {
-    return resp === resolveTfAnswer(q);
+    const expectedTf = resolveTfAnswer(q);
+    const actualTf = normalizeTfBoolean(resp, q.options);
+    return expectedTf !== null && actualTf !== null && actualTf === expectedTf;
   }
   if (q.type === "fill") {
     const actual = String(resp).trim().toLowerCase();
@@ -108,8 +216,8 @@ function gradeQuestion(q: QuizQuestion, resp: UserResponse | undefined): boolean
   return false;
 }
 
-function formatExpectedAnswer(q: QuizQuestion): string {
-  const options = getEffectiveOptions(q);
+function formatExpectedAnswer(q: QuizQuestion, lang: TemplateLang = "zh-CN"): string {
+  const options = getEffectiveOptions(q, lang);
   if (q.type === "single") {
     const idx = resolveSingleTargetIndex(q, options);
     return idx >= 0 ? options[idx] : String(q.answer);
@@ -119,17 +227,31 @@ function formatExpectedAnswer(q: QuizQuestion): string {
     return idxs.map((i) => options[i]).join(" / ");
   }
   if (q.type === "tf") {
-    return resolveTfAnswer(q) ? options[0] : options[1];
+    const expected = resolveTfAnswer(q);
+    if (expected === null) return String(q.answer);
+    const matchIdx = options.findIndex((opt, i) => interpretTfOptionBool(opt, i) === expected);
+    return matchIdx >= 0 ? options[matchIdx] : expected ? options[0] : options[1];
   }
   return resolveFillAnswers(q).join(" / ");
 }
 
-function formatUserResponse(q: QuizQuestion, resp: UserResponse | undefined): string {
-  if (!isQuestionAnswered(q, resp)) return "未作答";
-  const options = getEffectiveOptions(q);
+function formatUserResponse(
+  q: QuizQuestion,
+  resp: UserResponse | undefined,
+  lang: TemplateLang = "zh-CN",
+): string {
+  const ui = getTemplateUi(lang).quiz;
+  if (!isQuestionAnswered(q, resp)) return ui.unanswered;
+  const options = getEffectiveOptions(q, lang);
   if (q.type === "single" && typeof resp === "number") return options[resp] ?? String(resp);
   if (q.type === "multi" && Array.isArray(resp)) return resp.map((i) => options[i] ?? String(i)).join(" / ");
-  if (q.type === "tf" && typeof resp === "boolean") return resp ? options[0] : options[1];
+  if (q.type === "tf") {
+    const val = normalizeTfBoolean(resp, q.options);
+    if (val !== null) {
+      const matchIdx = options.findIndex((opt, i) => interpretTfOptionBool(opt, i) === val);
+      return matchIdx >= 0 ? options[matchIdx] : val ? options[0] : options[1];
+    }
+  }
   return String(resp);
 }
 
@@ -150,6 +272,18 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
     [initialData],
   );
 
+  const lang = useMemo(
+    () =>
+      resolveTemplateLang(data, [
+        data.title,
+        data.subtitle,
+        ...data.questions.slice(0, 6).flatMap((q) => [q.prompt, q.explanation, ...(q.options ?? [])]),
+      ]),
+    [data],
+  );
+  const ui = getTemplateUi(lang).quiz;
+  const displayTitle = data.title || ui.defaultTitle;
+
   const [responses, setResponses] = useState<Record<number, UserResponse>>({});
   const [graded, setGraded] = useState<Record<number, boolean>>({});
   const [openExplanations, setOpenExplanations] = useState<Record<number, boolean>>({});
@@ -169,7 +303,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
     data.questions.forEach((q, idx) => {
       if (graded[idx]) {
         gradedCount++;
-        if (gradeQuestion(q, responses[idx])) {
+        if (gradeQuestion(q, responses[idx], lang)) {
           correctCount++;
         } else {
           wrongIndices.push(idx);
@@ -182,9 +316,11 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
       correctCount,
       wrongIndices,
     };
-  }, [data.questions, graded, responses]);
+  }, [data.questions, graded, responses, lang]);
 
   const handleGradeOne = (idx: number) => {
+    const q = data.questions[idx];
+    if (!q || !isQuestionAnswered(q, responses[idx])) return;
     setGraded((prev) => ({ ...prev, [idx]: true }));
     setOpenExplanations((prev) => ({ ...prev, [idx]: true }));
   };
@@ -220,25 +356,21 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
     ? summary.wrongIndices
     : data.questions.map((_, idx) => idx);
 
-  const typeLabel: Record<QuizQuestion["type"], string> = {
-    single: "单选题",
-    multi: "多选题",
-    tf: "判断题",
-    fill: "填空题",
-  };
+  const typeLabel: Record<QuizQuestion["type"], string> = ui.types;
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`测验 · ${summary.total} 题`}
+      badge={ui.badge(summary.total)}
+      lang={lang}
       actions={
         <>
           <button type="button" className="ks-btn ks-btn-primary" onClick={handleGradeAll} data-testid="quiz-grade-all">
-            ✓ 全部判分
+            {ui.gradeAll}
           </button>
           <button type="button" className="ks-btn" onClick={handleReset} data-testid="quiz-reset">
-            ↺ 重新作答
+            {ui.reset}
           </button>
         </>
       }
@@ -249,11 +381,11 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
       >
         <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", alignItems: "center" }}>
           <span className="ks-badge ks-badge-accent" data-testid="quiz-score">
-            已判分 {summary.gradedCount} / {summary.total} · 正确 {summary.correctCount}
+            {ui.scoreSummary(summary.gradedCount, summary.total, summary.correctCount)}
           </span>
           {summary.gradedCount > 0 ? (
             <span className={`ks-badge ${summary.wrongIndices.length === 0 ? "ks-badge-success" : "ks-badge-danger"}`}>
-              错题 {summary.wrongIndices.length} 道
+              {ui.wrongCount(summary.wrongIndices.length)}
             </span>
           ) : null}
         </div>
@@ -264,7 +396,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
             onClick={() => setWrongOnly((v) => !v)}
             data-testid="quiz-wrong-only"
           >
-            {wrongOnly ? "显示全部题目" : `只看错题 (${summary.wrongIndices.length})`}
+            {wrongOnly ? ui.showAllQuestions : ui.wrongOnlyBtn(summary.wrongIndices.length)}
           </button>
         ) : null}
       </div>
@@ -273,16 +405,18 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
         {displayedIndices.map((qIdx) => {
           const q = data.questions[qIdx];
           const resp = responses[qIdx];
+          const answered = isQuestionAnswered(q, resp);
           const isGraded = Boolean(graded[qIdx]);
-          const isCorrect = isGraded ? gradeQuestion(q, resp) : false;
-          const options = getEffectiveOptions(q);
+          const isCorrect = isGraded ? gradeQuestion(q, resp, lang) : false;
+          const options = getEffectiveOptions(q, lang);
           const showExp = Boolean(openExplanations[qIdx]);
+          const respTf = q.type === "tf" ? normalizeTfBoolean(resp, q.options) : null;
 
           return (
             <section key={q.id || qIdx} className="ks-card" data-testid={`quiz-question-${qIdx}`}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" }}>
                 <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                  <span className="ks-badge ks-badge-accent">第 {qIdx + 1} 题</span>
+                  <span className="ks-badge ks-badge-accent">{ui.questionIndex(qIdx + 1)}</span>
                   <span className="ks-badge">{typeLabel[q.type]}</span>
                   {q.knowledgePoint ? <span className="ks-badge">{q.knowledgePoint}</span> : null}
                 </div>
@@ -291,7 +425,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                     className={`ks-badge ${isCorrect ? "ks-badge-success" : "ks-badge-danger"}`}
                     data-testid={`quiz-result-${qIdx}`}
                   >
-                    {isCorrect ? "✓ 回答正确" : "✕ 回答有误"}
+                    {isCorrect ? ui.correctBadge : ui.wrongBadge}
                   </span>
                 ) : null}
               </div>
@@ -303,9 +437,10 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
               {q.type === "single" || q.type === "tf" ? (
                 <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                   {options.map((opt, optIdx) => {
+                    const optBool = q.type === "tf" ? interpretTfOptionBool(opt, optIdx) : false;
                     const selected =
                       q.type === "tf"
-                        ? (resp === true && optIdx === 0) || (resp === false && optIdx === 1)
+                        ? respTf !== null && respTf === optBool
                         : resp === optIdx;
                     return (
                       <label
@@ -318,7 +453,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                           borderRadius: "8px",
                           border: `1px solid ${selected ? "var(--ks-accent)" : "var(--ks-border)"}`,
                           background: selected ? "var(--ks-accent-soft)" : "var(--ks-surface-muted)",
-                          cursor: "pointer",
+                          cursor: isGraded ? "default" : "pointer",
                         }}
                       >
                         <input
@@ -329,7 +464,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                           onChange={() =>
                             setResponses((prev) => ({
                               ...prev,
-                              [qIdx]: q.type === "tf" ? optIdx === 0 : optIdx,
+                              [qIdx]: q.type === "tf" ? optBool : optIdx,
                             }))
                           }
                         />
@@ -357,7 +492,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                           borderRadius: "8px",
                           border: `1px solid ${selected ? "var(--ks-accent)" : "var(--ks-border)"}`,
                           background: selected ? "var(--ks-accent-soft)" : "var(--ks-surface-muted)",
-                          cursor: "pointer",
+                          cursor: isGraded ? "default" : "pointer",
                         }}
                       >
                         <input
@@ -380,7 +515,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                   <input
                     type="text"
                     className="ks-input"
-                    placeholder="请输入答案..."
+                    placeholder={ui.fillPlaceholder}
                     value={typeof resp === "string" ? resp : ""}
                     disabled={isGraded}
                     onChange={(e) => setResponses((prev) => ({ ...prev, [qIdx]: e.target.value }))}
@@ -394,10 +529,11 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                   <button
                     type="button"
                     className="ks-btn ks-btn-primary"
+                    disabled={!answered}
                     onClick={() => handleGradeOne(qIdx)}
                     data-testid={`quiz-check-${qIdx}`}
                   >
-                    提交本题
+                    {ui.submitOne}
                   </button>
                 ) : null}
                 {q.explanation ? (
@@ -407,12 +543,15 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                     onClick={() => setOpenExplanations((prev) => ({ ...prev, [qIdx]: !showExp }))}
                     data-testid={`quiz-explain-toggle-${qIdx}`}
                   >
-                    {showExp ? "收起解析" : "查看解析"}
+                    {showExp ? ui.hideExplanation : ui.showExplanation}
                   </button>
                 ) : null}
                 {isGraded && !isCorrect ? (
                   <span className="ks-subtle">
-                    参考答案：<strong style={{ color: "var(--ks-success)" }}><MathText text={formatExpectedAnswer(q)} /></strong>
+                    {ui.referenceAnswer}
+                    <strong style={{ color: "var(--ks-success)" }}>
+                      <MathText text={formatExpectedAnswer(q, lang)} />
+                    </strong>
                   </span>
                 ) : null}
               </div>
@@ -429,7 +568,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                     fontSize: "0.92rem",
                   }}
                 >
-                  <strong>解析：</strong>
+                  <strong>{ui.explanationLabel}</strong>
                   <MathText text={q.explanation} />
                 </div>
               ) : null}
@@ -441,7 +580,7 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
       {summary.wrongIndices.length > 0 ? (
         <section className="ks-card" style={{ marginTop: "18px", borderColor: "var(--ks-danger)" }} data-testid="quiz-wrong-summary">
           <h2 style={{ margin: "0 0 10px", fontSize: "1.08rem", color: "var(--ks-danger)" }}>
-            错题汇总（{summary.wrongIndices.length} 道）
+            {ui.wrongSummaryTitle(summary.wrongIndices.length)}
           </h2>
           <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
             {summary.wrongIndices.map((idx) => {
@@ -456,12 +595,19 @@ export const QuizApp: React.FC<QuizAppProps> = ({ initialData }) => {
                   }}
                 >
                   <div style={{ fontWeight: 600, marginBottom: "4px" }}>
-                    第 {idx + 1} 题：<MathText text={q.prompt} />
+                    {ui.questionPrefix(idx + 1)}
+                    <MathText text={q.prompt} />
                   </div>
                   <div className="ks-subtle">
-                    你的回答：<span style={{ color: "var(--ks-danger)" }}><MathText text={formatUserResponse(q, responses[idx])} /></span>
+                    {ui.yourAnswer}
+                    <span style={{ color: "var(--ks-danger)" }}>
+                      <MathText text={formatUserResponse(q, responses[idx], lang)} />
+                    </span>
                     {" · "}
-                    正确答案：<span style={{ color: "var(--ks-success)" }}><MathText text={formatExpectedAnswer(q)} /></span>
+                    {ui.correctAnswer}
+                    <span style={{ color: "var(--ks-success)" }}>
+                      <MathText text={formatExpectedAnswer(q, lang)} />
+                    </span>
                   </div>
                 </div>
               );

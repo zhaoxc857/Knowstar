@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookmarkPlus, CheckCircle2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -31,7 +32,7 @@ export function FlashcardQuickModal({
   onSaved,
 }: FlashcardQuickModalProps) {
   if (!isOpen) return null;
-  return (
+  const modal = (
     <FlashcardQuickModalInner
       key={`${initialFront}:${courseId ?? ""}:${materialId ?? ""}:${planId ?? ""}`}
       onClose={onClose}
@@ -44,6 +45,10 @@ export function FlashcardQuickModal({
       onSaved={onSaved}
     />
   );
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(modal, document.body);
+  }
+  return modal;
 }
 
 function FlashcardQuickModalInner({

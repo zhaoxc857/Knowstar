@@ -18,6 +18,13 @@ function stageToTab(stage: LearningStage): string {
   return stage === "learn" ? "generate" : stage;
 }
 
+export function formatLocalDateYmd(d = new Date()): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
 function stageBadgeClass(stage: LearningStage): string {
   switch (stage) {
     case "preview":
@@ -71,7 +78,7 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
   });
 
   const tasks = useMemo(() => scheduleQuery.data ?? [], [scheduleQuery.data]);
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = formatLocalDateYmd();
 
   const groupedByDate = useMemo(() => {
     const map = new Map<string, PlanDailyTaskView[]>();

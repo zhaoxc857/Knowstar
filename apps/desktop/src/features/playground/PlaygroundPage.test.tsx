@@ -369,4 +369,88 @@ describe("PlaygroundPage", () => {
       "community.feynman-explainer",
     );
   });
+
+  it("displays true scope for non-draft sessions (research_project) and clears addonSkillIds on scope switch", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "researchProjectList").mockResolvedValue([
+      {
+        id: "rp_42",
+        title: "Quantum Error Correction",
+        description: null,
+        field: "Quantum Computing",
+        tags: ["qec"],
+        status: "active",
+        paperCount: 4,
+        finishedCount: 2,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+    vi.spyOn(api, "skillList").mockResolvedValue([
+      {
+        id: "community.obsidian-markdown",
+        version: "1.0.0",
+        source: "community",
+        stage: "any",
+        scope: ["research_project", "course"],
+        name: { "zh-CN": "Obsidian", "en-US": "Obsidian" },
+        description: { "zh-CN": "d", "en-US": "d" },
+        params: {},
+        enabled: true,
+        outputType: "document",
+      },
+    ]);
+    const rpSession = makeSession(
+      "s_rp",
+      "QEC Discussion",
+      "research_project",
+      "rp_42",
+    );
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([rpSession]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: rpSession, messages: [] });
+    vi.spyOn(api, "courseList").mockResolvedValue([
+      {
+        id: "c1",
+        title: "Linear Algebra",
+        description: null,
+        isImplicit: false,
+        materialCount: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+    const createdGlobal = makeSession("s_new_global", "Global Chat", "global", null);
+    vi.spyOn(api, "tutorSessionCreate").mockResolvedValue(createdGlobal);
+    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_pg_scope",
+      userMessageId: "u_pg_s",
+      assistantMessageId: "a_pg_s",
+    });
+
+    renderWithProviders(<PlaygroundPage />, {
+      route: "/playground?sessionId=s_rp",
+      path: "/playground",
+    });
+
+    const scopeSelect = (await screen.findByTestId("playground-scope-type")) as HTMLSelectElement;
+    await waitFor(() => expect(scopeSelect.value).toBe("research_project"));
+    expect(await screen.findByTestId("playground-session-scope-detail")).toHaveTextContent(
+      "Quantum Error Correction",
+    );
+
+    // Select an addon skill on research_project session, then switch scope to global
+    const chip = await screen.findByTestId("skill-addon-chip-community.obsidian-markdown");
+    fireEvent.click(chip);
+    expect(chip).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.change(scopeSelect, { target: { value: "global" } });
+    await waitFor(() => expect(scopeSelect.value).toBe("global"));
+
+    const textarea = await screen.findByPlaceholderText(/Ask something|输入问题/);
+    fireEvent.change(textarea, { target: { value: "Fresh global question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy.mock.calls[0]?.[0]?.addonSkillIds).toBeUndefined();
+  });
 });

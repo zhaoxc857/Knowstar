@@ -15,7 +15,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use knowstar_lib::db::{ensure_sqlite_vec, now_millis, open_db, open_memory, run_migrations};
+use knowstar_lib::db::{
+    LATEST_SCHEMA_VERSION, ensure_sqlite_vec, now_millis, open_db, open_memory, run_migrations,
+};
 use knowstar_lib::llm::ModelCaps;
 use knowstar_lib::llm::gateway::{LlmGateway, RetryConfig};
 use knowstar_lib::llm::transport::DirectHttpTransport;
@@ -306,12 +308,13 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         8
     );
 
-    // Upgrade v8 -> HEAD (v11: includes 0009, 0010, 0011) via canonical run_migrations
+    // Upgrade v8 -> HEAD (LATEST_SCHEMA_VERSION = 12: includes 0009..0012) via canonical run_migrations
     run_migrations(&mut v8_conn).unwrap();
     run_migrations(&mut v8_conn).unwrap(); // idempotent
+    assert_eq!(LATEST_SCHEMA_VERSION, 12);
     assert_eq!(
         v8_conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),
-        11
+        LATEST_SCHEMA_VERSION
     );
 
     for tbl in [
@@ -320,6 +323,9 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         "research_project_paper",
         "paper_citation_edge",
         "paper_note",
+        "agent_memories",
+        "research_dataset_spec",
+        "research_experiment_plan",
     ] {
         let exists: bool = v8_conn
             .query_row(
@@ -328,15 +334,29 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(exists, "Expected migration 0009 table {tbl}");
+        assert!(exists, "Expected migrated table {tbl}");
     }
 
-    // Fresh open_memory also starts at HEAD (v11)
+    // Fresh open_memory also starts at HEAD (LATEST_SCHEMA_VERSION = 12)
     let mut mem = open_memory().unwrap();
     assert_eq!(
         mem.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),
-        11
+        LATEST_SCHEMA_VERSION
     );
+    for tbl in [
+        "agent_memories",
+        "research_dataset_spec",
+        "research_experiment_plan",
+    ] {
+        let exists: bool = mem
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [tbl],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "Expected migration 0012 table {tbl} in fresh memory DB");
+    }
 
     // __research_library__ course is hidden from explicit & standalone course/material lists
     ensure_research_library_course(&mem).unwrap();

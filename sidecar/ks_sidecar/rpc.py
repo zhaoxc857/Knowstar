@@ -108,6 +108,53 @@ def _handle_prepare_image(
     return handle_prepare_image(params)
 
 
+def handle_download_models(
+    params: dict[str, Any],
+    emit_progress: ProgressFn | None = None,
+) -> dict[str, Any]:
+    from ks_sidecar.model_downloader import download_models_bundle  # noqa: PLC0415
+
+    models_dir = params.get("models_dir")
+    if models_dir is not None and not isinstance(models_dir, str):
+        raise RpcException(
+            -32602,
+            "Invalid params: 'models_dir' must be a string or null",
+            {"error_code": "invalid_input"},
+        )
+
+    only = params.get("only", "all")
+    if not isinstance(only, str) or only not in ("all", "bge-m3", "rapidocr"):
+        raise RpcException(
+            -32602,
+            "Invalid params: 'only' must be 'all', 'bge-m3', or 'rapidocr'",
+            {"error_code": "invalid_input"},
+        )
+
+    force = params.get("force", False)
+    if not isinstance(force, bool):
+        raise RpcException(
+            -32602,
+            "Invalid params: 'force' must be a boolean",
+            {"error_code": "invalid_input"},
+        )
+
+    try:
+        return download_models_bundle(
+            models_dir=models_dir,
+            only=only,
+            force=force,
+            emit_progress=emit_progress,
+        )
+    except RpcException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise RpcException(
+            -32017,
+            f"Model download failed: {exc}",
+            {"error_code": "model_download_failed"},
+        ) from exc
+
+
 METHODS: dict[str, RpcHandler] = {
     "ping": _handle_ping,
     "shutdown": _handle_shutdown,
@@ -116,6 +163,7 @@ METHODS: dict[str, RpcHandler] = {
     "embed": _handle_embed,
     "export_anki": _handle_export_anki,
     "prepare_image": _handle_prepare_image,
+    "download_models": handle_download_models,
 }
 
 

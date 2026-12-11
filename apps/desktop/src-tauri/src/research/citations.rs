@@ -12,7 +12,7 @@ use crate::research::library::{
     S2_API_KEY_SECRET_NAME, find_existing_paper_id, normalize_arxiv_id, normalize_doi,
     research_paper_get, research_project_get,
 };
-use crate::research::providers::ProviderEndpoints;
+use crate::research::providers::{ProviderEndpoints, encode_url_path_identifier};
 use crate::research::types::{
     CitationEdgeKind, CitationGraphEdge, CitationGraphFetchInput, CitationGraphNode,
     CitationGraphViewData, PaperReadStatus, PaperView,
@@ -145,8 +145,10 @@ async fn resolve_external_ids_for_paper(
 
     if openalex_id.is_none() {
         let oa_base = endpoints.openalex_base_url.trim_end_matches('/');
-        if let Some(ref doi) = paper.doi {
-            let url = format!("{oa_base}/https://doi.org/{doi}");
+        if let Some(ref doi) = paper.doi
+            && let Ok(enc_doi) = encode_url_path_identifier(doi, true)
+        {
+            let url = format!("{oa_base}/https://doi.org/{enc_doi}");
             if let Ok(json) = citation_get_json(http, &url, None, endpoints.max_retry_wait_ms).await
                 && let Some(id) = json.get("id").and_then(|v| v.as_str())
             {
@@ -186,12 +188,15 @@ async fn resolve_external_ids_for_paper(
     if s2_id.is_none() {
         let s2_base = endpoints.s2_base_url.trim_end_matches('/');
         let lookup = if let Some(ref doi) = paper.doi {
-            Some(format!("{s2_base}/paper/DOI:{doi}?fields=paperId"))
+            encode_url_path_identifier(doi, true)
+                .ok()
+                .map(|enc| format!("{s2_base}/paper/DOI:{enc}?fields=paperId"))
         } else {
             paper
                 .arxiv_id
-                .as_ref()
-                .map(|aid| format!("{s2_base}/paper/ARXIV:{aid}?fields=paperId"))
+                .as_deref()
+                .and_then(|aid| encode_url_path_identifier(aid, true).ok())
+                .map(|enc| format!("{s2_base}/paper/ARXIV:{enc}?fields=paperId"))
         };
         if let Some(url) = lookup
             && let Ok(json) =
@@ -379,11 +384,13 @@ async fn fetch_edges_for_paper(
     let mut records = Vec::new();
     let mut seen_keys: HashSet<(String, &'static str)> = HashSet::new();
 
-    if let Some(ref s2_id) = paper.s2_id {
+    if let Some(ref s2_id) = paper.s2_id
+        && let Ok(enc_s2) = encode_url_path_identifier(s2_id, false)
+    {
         let s2_base = endpoints.s2_base_url.trim_end_matches('/');
         let fields = "title,authors,year,externalIds,url,openAccessPdf,citationCount,abstract";
-        let refs_url = format!("{s2_base}/paper/{s2_id}/references?fields={fields}&limit=40");
-        let cits_url = format!("{s2_base}/paper/{s2_id}/citations?fields={fields}&limit=40");
+        let refs_url = format!("{s2_base}/paper/{enc_s2}/references?fields={fields}&limit=40");
+        let cits_url = format!("{s2_base}/paper/{enc_s2}/citations?fields={fields}&limit=40");
         let (refs_res, cits_res) = tokio::join!(
             citation_get_json(http, &refs_url, s2_api_key, endpoints.max_retry_wait_ms),
             citation_get_json(http, &cits_url, s2_api_key, endpoints.max_retry_wait_ms)
@@ -438,8 +445,10 @@ async fn fetch_edges_for_paper(
             }
         }
 
-        if records.iter().all(|r| r.edge_kind != CitationEdgeKind::Cites) {
-            let work_url = format!("{oa_base}/{short_id}");
+        if records.iter().all(|r| r.edge_kind != CitationEdgeKind::Cites)
+            && let Ok(enc_short) = encode_url_path_identifier(&short_id, false)
+        {
+            let work_url = format!("{oa_base}/{enc_short}");
             if let Ok(work_json) =
                 citation_get_json(http, &work_url, None, endpoints.max_retry_wait_ms).await
                 && let Some(ref_ids) = work_json.get("referenced_works").and_then(|v| v.as_array())
@@ -993,5 +1002,70 @@ mod tests {
         assert_eq!(updated_seed.s2_id.as_deref(), Some("s2_seed_1"));
         let offline = research_citation_graph_get(&conn, Some(&seed.id), None).unwrap();
         assert_eq!(offline.edges.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn citation_graph_encodes_special_doi_chars_and_blocks_traversal_s2_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/s2/paper/DOI:10.1002/%28sici%291097%3Fa%3D1%23b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "paperId": "../admin"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let seed = research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "SICI Special DOI Paper".to_string(),
+                doi: Some("10.1002/(sici)1097?a=1#b".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::with_dirs(None, Some(dir.path().to_path_buf()))),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+        let endpoints = ProviderEndpoints {
+            arxiv_base_url: format!("{}/arxiv", server.uri()),
+            openalex_base_url: format!("{}/openalex", server.uri()),
+            s2_base_url: format!("{}/s2", server.uri()),
+            crossref_base_url: format!("{}/crossref", server.uri()),
+            max_retry_wait_ms: 5,
+        };
+
+        let _ = fetch_citation_graph_with_endpoints(
+            &state,
+            CitationGraphFetchInput {
+                paper_id: Some(seed.id),
+                project_id: None,
+                force_refresh: Some(true),
+            },
+            &endpoints,
+        )
+        .await
+        .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        assert!(
+            !reqs.iter().any(|r| r.url.path().contains("/admin")),
+            "traversal s2_id '../admin' must never escape /s2/paper/ path: {reqs:?}"
+        );
     }
 }

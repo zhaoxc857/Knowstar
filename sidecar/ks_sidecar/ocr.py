@@ -11,23 +11,40 @@ from typing import Any
 
 import numpy as np
 
+from ks_sidecar import ONNX_INFER_LOCK
 from ks_sidecar.paths import find_rapidocr_files, format_searched_paths, get_rapidocr_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 OCR_CACHE_MAX_ENTRIES = 256
 
 _engine_lock = threading.Lock()
-_ocr_infer_lock = threading.Lock()
+_ocr_infer_lock = ONNX_INFER_LOCK
 _engine: Any = None
 _engine_key: tuple[str, ...] | None = None
+_engine_epoch: int = 0
+_last_engine_ref: Any = None
 
 _ocr_cache_lock = threading.Lock()
 _ocr_cache: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
 
 
+def get_ocr_engine_epoch() -> int:
+    with _engine_lock:
+        return _engine_epoch
+
+
 def clear_ocr_cache() -> None:
     with _ocr_cache_lock:
         _ocr_cache.clear()
+
+
+def _resolve_engine_epoch(engine: Any) -> int:
+    global _engine_epoch, _last_engine_ref
+    with _engine_lock:
+        if engine is not _last_engine_ref:
+            _engine_epoch += 1
+            _last_engine_ref = engine
+        return _engine_epoch
 
 
 def _copy_ocr_result(res: dict[str, Any]) -> dict[str, Any]:
@@ -52,7 +69,7 @@ def _ensure_rapidocr_stderr_logging() -> None:
 
 
 def _get_engine() -> Any:
-    global _engine, _engine_key
+    global _engine, _engine_key, _engine_epoch, _last_engine_ref
 
     model_files = find_rapidocr_files()
     if model_files is None:
@@ -92,6 +109,8 @@ def _get_engine() -> Any:
 
             _engine = RapidOCR(params=params)
             _engine_key = key
+            _engine_epoch += 1
+            _last_engine_ref = _engine
             _ensure_rapidocr_stderr_logging()
             return _engine
         except RpcException:
@@ -121,7 +140,7 @@ def ocr_image(
     color_format: str = "rgb",
 ) -> dict[str, Any]:
     engine = _get_engine()
-    engine_key = id(engine)
+    engine_key = _resolve_engine_epoch(engine)
     cache_digest: str | None = None
 
     if isinstance(image_input, (str, Path)):
@@ -244,15 +263,27 @@ def handle_ocr(
 ) -> dict[str, Any]:
     images = params.get("images")
     if not isinstance(images, list):
-        raise RpcException(-32602, "Invalid params: 'images' must be a list")
+        raise RpcException(
+            -32602,
+            "Invalid params: 'images' must be a list",
+            {"error_code": "invalid_input"},
+        )
 
     validated: list[tuple[Path, int | None]] = []
     for idx, entry in enumerate(images):
         if not isinstance(entry, dict):
-            raise RpcException(-32602, f"Invalid params: images[{idx}] must be an object")
+            raise RpcException(
+                -32602,
+                f"Invalid params: images[{idx}] must be an object",
+                {"error_code": "invalid_input"},
+            )
         raw_path = entry.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
-            raise RpcException(-32602, f"Invalid params: images[{idx}].path must be a non-empty string")
+            raise RpcException(
+                -32602,
+                f"Invalid params: images[{idx}].path must be a non-empty string",
+                {"error_code": "invalid_input"},
+            )
         img_path = Path(raw_path).expanduser()
         if not img_path.is_file():
             raise RpcException(
@@ -262,7 +293,11 @@ def handle_ocr(
             )
         page_val = entry.get("page")
         if page_val is not None and (isinstance(page_val, bool) or not isinstance(page_val, int)):
-            raise RpcException(-32602, f"Invalid params: images[{idx}].page must be an integer")
+            raise RpcException(
+                -32602,
+                f"Invalid params: images[{idx}].page must be an integer",
+                {"error_code": "invalid_input"},
+            )
         validated.append((img_path, page_val))
 
     total = len(validated)

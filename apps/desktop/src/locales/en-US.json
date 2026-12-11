@@ -38,7 +38,13 @@
     "toggleTheme": "Toggle theme",
     "pages": "{{count}} pages",
     "untitled": "Untitled",
-    "advancedOptions": "Advanced options"
+    "advancedOptions": "Advanced options",
+    "routeErrorTitle": "Something went wrong",
+    "routeErrorDesc": "An unexpected error occurred while rendering this view. You can reload or return to Home.",
+    "backToHome": "Back to Home",
+    "reloadApp": "Reload",
+    "notFoundTitle": "Page not found",
+    "notFoundDesc": "The requested route does not exist or may have been moved."
   },
   "home": {
     "welcome": "Welcome to KnowStar",
@@ -617,7 +623,20 @@
     "updateUnconfigured": "Online updates are not enabled in this build",
     "updateUpToDate": "You are on the latest version (v{{version}})",
     "updateAvailable": "New version available: v{{version}}",
+    "updateInstalled": "Update v{{version}} installed. Restart KnowStar to apply.",
+    "installUpdate": "Download & Install",
+    "installingUpdate": "Installing…",
     "updateError": "Update check failed: {{message}}",
+    "modelsTitle": "Local ONNX Models (RAG & OCR)",
+    "modelsDesc": "Download offline bge-m3 dense embedding and RapidOCR models for semantic retrieval and scanned PDF parsing.",
+    "modelBgeM3": "bge-m3 INT8 Vector Model",
+    "modelRapidOcr": "RapidOCR v4 Vision Model",
+    "modelReady": "Ready",
+    "modelMissing": "Not installed",
+    "downloadModels": "Download Missing Models",
+    "redownloadModels": "Verify / Re-download",
+    "downloadingModels": "Downloading ({{done}}/{{total}})…",
+    "modelsDownloadSuccess": "Offline ONNX models ready in {{path}}",
     "appearance": {
       "presetsTitle": "Theme Presets & Liquid Glass",
       "presetsDesc": "Choose an iOS 26 translucent glass preset or tune wallpaper and optical parameters below.",
@@ -765,7 +784,8 @@
       "answer": "Answer",
       "explanation": "Explanation",
       "invalidNotice": "Invalid question block format; showing raw content"
-    }
+    },
+    "externalImageBlocked": "External image blocked for privacy: {{label}}"
   },
   "workspace": {
     "tabs": {
@@ -851,7 +871,8 @@
       "cancel": "Cancel",
       "resume": "Resume",
       "retryFailed": "Retry failed",
-      "openArtifact": "Open artifact"
+      "openArtifact": "Open artifact",
+      "openApproval": "Review & approve in project"
     }
   },
   "kp": {
@@ -934,6 +955,8 @@
     "submit": "Export",
     "exporting": "Exporting…",
     "success": "Successfully exported {{count}} artifact(s):",
+    "warningsTitle": "Export warnings",
+    "missingCitationsWarning": "{{count}} citation source(s) could not be resolved and were degraded in the exported file.",
     "toolsStatus": {
       "title": "Export toolchain status",
       "checking": "Checking tools…",
@@ -1756,6 +1779,7 @@
       "colDatasets": "Datasets",
       "colBaselines": "Baselines",
       "colLimitations": "Limitations",
+      "colAssumptions": "Assumptions",
       "colRiskOfBias": "Risk of Bias"
     },
     "results": {
@@ -1802,6 +1826,9 @@
       "editorHint": "Use {{fact:N###}} for verified metrics, [claim:C1] for explicit claim tags, and \\cite{key} or [[cite:chunkId|p.N]] for citations.",
       "saveSectionBtn": "Save Section",
       "sectionSaved": "Section saved (version v{{version}}).",
+      "deleteConfirm": "Delete manuscript section \"{{title}}\"? This action cannot be undone.",
+      "discardConfirmTitle": "Discard unsaved section changes?",
+      "discardConfirmDesc": "You have unsaved edits in the current section. Switching or creating a new section will discard them.",
       "createFirstSection": "Create First Section",
       "titleLabel": "Section Title",
       "slugLabel": "Slug",

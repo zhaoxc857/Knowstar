@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,14 @@ use crate::error::{AppError, AppResult};
 use crate::learning::mastery::compute_kp_mastery_for_ids;
 use crate::learning::practice::question_get;
 use crate::llm::{
-    ChatProvider, ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolResult, Usage,
+    ChatProvider, ChatRole, ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolResult, Usage,
 };
 use crate::providers;
+use crate::rag::chunker::estimate_tokens;
+use crate::research::epistemic::{
+    EpistemicMode, build_epistemic_contract_block, validate_epistemic_output,
+};
+use crate::research::linter::LintSeverity;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
@@ -31,6 +36,252 @@ use crate::tutor::types::{CreateTutorSessionInput, TutorMessage, TutorSession};
 const MAX_TOOL_ROUNDS_PER_TURN: usize = 6;
 const SOCRATIC_MAX_HINT_LEVEL: u32 = 4;
 const SOCRATIC_REVEAL_UNLOCK_MIN_HINTS: u32 = 3;
+
+static AGENT_SESSION_TURN_LOCKS: LazyLock<
+    std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn acquire_session_turn_mutex(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = session_id.trim().to_string();
+    let mut guard = AGENT_SESSION_TURN_LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, arc| Arc::strong_count(arc) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn truncate_for_token_budget(text: &str, max_tokens: usize) -> String {
+    if max_tokens == 0 || estimate_tokens(text) <= max_tokens {
+        return text.to_string();
+    }
+    let char_indices: Vec<(usize, char)> = text.char_indices().collect();
+    let mut lo = 0usize;
+    let mut hi = char_indices.len().min(max_tokens.saturating_mul(6).max(32));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let byte_end = if mid >= char_indices.len() {
+            text.len()
+        } else {
+            char_indices[mid].0
+        };
+        if estimate_tokens(&text[..byte_end]) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let cut_byte = if lo >= char_indices.len() {
+        text.len()
+    } else {
+        char_indices[lo].0
+    };
+    format!(
+        "{}… [truncated for context budget]",
+        text[..cut_byte].trim_end()
+    )
+}
+
+fn select_budgeted_prior_history(
+    prior_visible: &[TutorMessage],
+    history_token_budget: usize,
+    per_msg_cap: usize,
+) -> Vec<ToolChatMessage> {
+    if history_token_budget == 0 || prior_visible.is_empty() {
+        return Vec::new();
+    }
+    let eligible: Vec<&TutorMessage> = prior_visible
+        .iter()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
+        .collect();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+
+    let mut kept_rev: Vec<ToolChatMessage> = Vec::new();
+    let mut used_tokens = 0usize;
+    for msg in eligible.iter().rev() {
+        let clamped = truncate_for_token_budget(&msg.content, per_msg_cap);
+        let tok = estimate_tokens(&clamped).max(1);
+        if !kept_rev.is_empty() && used_tokens + tok > history_token_budget {
+            break;
+        }
+        let final_content = if kept_rev.is_empty() && tok > history_token_budget {
+            truncate_for_token_budget(&clamped, history_token_budget)
+        } else {
+            clamped
+        };
+        used_tokens = used_tokens.saturating_add(estimate_tokens(&final_content).max(1));
+        if msg.role == "assistant" {
+            kept_rev.push(ToolChatMessage::assistant(final_content));
+        } else {
+            kept_rev.push(ToolChatMessage::user(final_content));
+        }
+    }
+
+    let dropped_older = kept_rev.len() < eligible.len();
+    kept_rev.reverse();
+    if dropped_older
+        && kept_rev
+            .first()
+            .is_some_and(|m| m.role == ChatRole::Assistant)
+    {
+        kept_rev.remove(0);
+    }
+    kept_rev
+}
+
+fn replace_token_outside_fenced_code(text: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !text.contains(needle) {
+        return text.to_string();
+    }
+    let mut out_lines = Vec::new();
+    let mut in_fence = false;
+    let mut fence_ch = '`';
+    let mut fence_len = 0usize;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some(fc) = trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let fl = trimmed.chars().take_while(|&c| c == fc).count();
+            if fl >= 3 {
+                if !in_fence && (fc != '`' || !trimmed[fl..].contains('`')) {
+                    in_fence = true;
+                    fence_ch = fc;
+                    fence_len = fl;
+                    out_lines.push(line.to_string());
+                    continue;
+                } else if in_fence
+                    && fc == fence_ch
+                    && fl >= fence_len
+                    && trimmed[fl..].trim().is_empty()
+                {
+                    in_fence = false;
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+            }
+        }
+        if in_fence {
+            out_lines.push(line.to_string());
+        } else {
+            out_lines.push(line.replace(needle, replacement));
+        }
+    }
+    out_lines.join("\n")
+}
+
+fn apply_epistemic_guard_to_output(
+    conn: &Connection,
+    row: &StoredAgentSessionRow,
+    session_state: &mut AgentSessionState,
+    normalized_content: &str,
+    observed_tool_outputs: &[String],
+) -> AppResult<String> {
+    let Some(mode) = session_state.epistemic_mode else {
+        return Ok(normalized_content.to_string());
+    };
+    let (resolved_scope, resolved_scope_id) =
+        crate::tutor::memory::resolve_memory_scope_for_context(
+            conn,
+            &row.session.scope_type,
+            row.session.scope_id.as_deref().unwrap_or(""),
+        );
+    let project_id_opt = (resolved_scope == crate::tutor::memory::AgentMemoryScope::ResearchProject
+        && !resolved_scope_id.trim().is_empty())
+    .then_some(resolved_scope_id.as_str());
+
+    let tool_refs: Vec<&str> = observed_tool_outputs.iter().map(String::as_str).collect();
+    let report = validate_epistemic_output(
+        conn,
+        project_id_opt,
+        mode,
+        normalized_content,
+        &tool_refs,
+        &session_state.out_lang,
+    )?;
+
+    let is_zh = session_state.out_lang.to_ascii_lowercase().starts_with("zh");
+    match mode {
+        EpistemicMode::Exploration => {
+            if report.error_count > 0 {
+                let summary = if is_zh {
+                    format!(
+                        "探索态学术防火墙：已拦截 {} 处未核实 DOI / 引用标识",
+                        report.error_count
+                    )
+                } else {
+                    format!(
+                        "Exploration epistemic guard: blocked {} unverified identifier(s)",
+                        report.error_count
+                    )
+                };
+                session_state.tool_events.push(AgentToolEvent {
+                    tool_name: "epistemic_guard".to_string(),
+                    summary,
+                    is_error: true,
+                });
+            }
+            Ok(report.sanitized_text)
+        }
+        EpistemicMode::Grounded => {
+            if report.passed {
+                return Ok(normalized_content.to_string());
+            }
+            let mut scrubbed = normalized_content.to_string();
+            for v in &report.violations {
+                if v.severity == LintSeverity::Error
+                    && matches!(
+                        v.code.as_str(),
+                        "unresolved_grounded_citation" | "unresolved_or_pending_fact"
+                    )
+                    && let Some(raw_tok) = v.raw.as_deref().filter(|s| !s.is_empty())
+                {
+                    let label = v.token.as_deref().unwrap_or(raw_tok);
+                    let replacement = if is_zh {
+                        format!("[拦截未核实引用: {label}]")
+                    } else {
+                        format!("[Blocked Unverified Citation: {label}]")
+                    };
+                    scrubbed = replace_token_outside_fenced_code(&scrubbed, raw_tok, &replacement);
+                }
+            }
+            let note = if is_zh {
+                format!(
+                    "\n\n> [严谨态事实核验提示] 检测到 {} 处未绑定数据库证据的引用或指标，已自动拦截或标注待核实。",
+                    report.error_count
+                )
+            } else {
+                format!(
+                    "\n\n> [Grounded Epistemic Audit] Intercepted {} unverified citation(s) or unbound empirical claim(s).",
+                    report.error_count
+                )
+            };
+            scrubbed.push_str(&note);
+            let summary = if is_zh {
+                format!(
+                    "严谨态事实核验：拦截 {} 处未绑定证据的引用或指标",
+                    report.error_count
+                )
+            } else {
+                format!(
+                    "Grounded epistemic guard: intercepted {} unverified citation(s)/claim(s)",
+                    report.error_count
+                )
+            };
+            session_state.tool_events.push(AgentToolEvent {
+                tool_name: "epistemic_guard".to_string(),
+                summary,
+                is_error: true,
+            });
+            Ok(scrubbed)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1384,6 +1635,8 @@ fn render_agent_prompts(
     latest_learner_input: Option<&str>,
     live_variant_status: Option<&str>,
 ) -> AppResult<(String, String)> {
+    // Keep `pre_hydrated` strictly session-static so `messages[0]` (System) preserves a
+    // byte-identical KV-cache prefix across every turn of the session.
     let mut pre_hydrated = state.pre_hydrated_context.clone().unwrap_or_default();
 
     let mut entity_lines = Vec::new();
@@ -1407,27 +1660,14 @@ fn render_agent_prompts(
         pre_hydrated.push_str(&entity_lines.join("\n"));
     }
 
-    if manifest.id == "socratic-coach" {
-        let mut guardrail = String::new();
-        if state.reveal_unlocked {
-            guardrail.push_str(
-                "\n\n### Runtime Hint-Ladder Guardrail [REVEAL UNLOCKED — L4]\n\
-                 The learner has progressed through the hint ladder and explicitly unlocked the targeted reveal. \
-                 Explain the blocked step clearly, connect it to the invariant rule, invite the learner to verify the remaining step, \
-                 and call `log_scaffolding_session` (plus `queue_variant_drill` if `hints_used >= 2`).",
-            );
-        } else {
-            guardrail.push_str(&format!(
-                "\n\n### Runtime Hint-Ladder Guardrail [STRICT ANTI-SPOILER ACTIVE — Tier L{}/{}]\n\
-                 `reveal_unlocked` is FALSE. You MUST NOT reveal the final answer, final numerical/symbolic result, \
-                 or full derivation. Follow phase `{}` strictly and ask ONE focused guiding question.",
-                state.hint_level, state.max_hint_level, state.phase
-            ));
-        }
+    let mut dynamic_user_blocks: Vec<String> = Vec::new();
 
+    if manifest.id == "socratic-coach" {
         let mut private_ref = Vec::new();
         if let Some(ref ans) = state.private_answer_key {
-            private_ref.push(format!("Private Answer Key (NEVER leak while reveal_unlocked=false): {ans}"));
+            private_ref.push(format!(
+                "Private Answer Key (NEVER leak while reveal_unlocked=false): {ans}"
+            ));
         }
         if let Some(ref rubric) = state.private_rubric {
             private_ref.push(format!("Private Rubric: {rubric}"));
@@ -1436,10 +1676,33 @@ fn render_agent_prompts(
             private_ref.push(format!("Private Explanation: {expl}"));
         }
         if !private_ref.is_empty() {
-            guardrail.push_str("\n\n### Private Server-Side Reference (For Diagnosis Only)\n");
-            guardrail.push_str(&private_ref.join("\n"));
+            if !pre_hydrated.is_empty() {
+                pre_hydrated.push_str("\n\n");
+            }
+            pre_hydrated.push_str("### Private Server-Side Reference (For Diagnosis Only)\n");
+            pre_hydrated.push_str(&private_ref.join("\n"));
         }
-        pre_hydrated.push_str(&guardrail);
+
+        dynamic_user_blocks.push(format!(
+            "### Current Session State\n- Phase: `{}`\n- Hints Used Tier: `{}/{}`\n- Learner Attempts: `{}`\n- Reveal Unlocked: `{}`",
+            state.phase, state.hint_level, state.max_hint_level, state.turn_count, state.reveal_unlocked
+        ));
+        if state.reveal_unlocked {
+            dynamic_user_blocks.push(
+                "### Runtime Hint-Ladder Guardrail [REVEAL UNLOCKED — L4]\n\
+                 The learner has progressed through the hint ladder and explicitly unlocked the targeted reveal. \
+                 Explain the blocked step clearly, connect it to the invariant rule, invite the learner to verify the remaining step, \
+                 and call `log_scaffolding_session` (plus `queue_variant_drill` if `hints_used >= 2`)."
+                    .to_string(),
+            );
+        } else {
+            dynamic_user_blocks.push(format!(
+                "### Runtime Hint-Ladder Guardrail [STRICT ANTI-SPOILER ACTIVE — Tier L{}/{}]\n\
+                 `reveal_unlocked` is FALSE. You MUST NOT reveal the final answer, final numerical/symbolic result, \
+                 or full derivation. Follow phase `{}` strictly and ask ONE focused guiding question.",
+                state.hint_level, state.max_hint_level, state.phase
+            ));
+        }
     } else if manifest.id == "feynman-examiner" {
         let phase_directive = match state.phase.as_str() {
             "elicit_explanation" => {
@@ -1483,8 +1746,33 @@ fn render_agent_prompts(
             }
             _ => "Follow the dual-role examination protocol.",
         };
-        pre_hydrated.push_str(&format!("\n\n### Runtime Phase Directive\n{phase_directive}"));
+        dynamic_user_blocks.push(format!(
+            "### Current Examination State\n- Phase: `{}`\n- Probing Rounds Completed: `{}`\n- Turn Count: `{}`\n- Defense Mode: `{}`",
+            state.phase, state.probe_count, state.turn_count, state.defense_mode
+        ));
+        dynamic_user_blocks.push(format!("### Runtime Phase Directive\n{phase_directive}"));
     } else if manifest.id == "misconception-diagnostician" {
+        let mut private_ref = Vec::new();
+        if let Some(ref ans) = state.private_answer_key {
+            private_ref.push(format!(
+                "Private Answer Key (strictly server-side for diagnosis — NEVER dump verbatim during elicit_reasoning): {ans}"
+            ));
+        }
+        if let Some(ref rubric) = state.private_rubric {
+            private_ref.push(format!("Private Rubric: {rubric}"));
+        }
+        if let Some(ref expl) = state.private_explanation {
+            private_ref.push(format!("Private Explanation: {expl}"));
+        }
+        if !private_ref.is_empty() {
+            if !pre_hydrated.is_empty() {
+                pre_hydrated.push_str("\n\n");
+            }
+            pre_hydrated
+                .push_str("### Private Server-Side Reference (For Clinical Diagnosis Only)\n");
+            pre_hydrated.push_str(&private_ref.join("\n"));
+        }
+
         let phase_directive = match state.phase.as_str() {
             "elicit_reasoning" => {
                 "Phase is `elicit_reasoning`: Warmly ask ONE clinical question inviting the learner to reconstruct the step or assumption behind their wrong answer. DO NOT reveal the private answer key or lecture the solution yet."
@@ -1506,65 +1794,58 @@ fn render_agent_prompts(
             }
             _ => "Follow the clinical refutation diagnosis protocol.",
         };
-        pre_hydrated.push_str(&format!("\n\n### Runtime Phase Directive\n{phase_directive}"));
 
-        if let Some(variant_status) = live_variant_status
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            pre_hydrated.push_str("\n\n### Live Variant Verification Gate Status\n");
-            pre_hydrated.push_str(variant_status);
+        let mut state_lines = vec![
+            "### Current Diagnostic State".to_string(),
+            format!("- Phase: `{}`", state.phase),
+            format!("- Turns Completed: `{}`", state.turn_count),
+            format!("- Mistake Resolved: `{}`", state.mistake_resolved),
+        ];
+        if let Some(ref fr) = state.flawed_rule {
+            state_lines.push(format!("- Diagnosed Flawed Rule: {fr}"));
         }
+        if let Some(ref ir) = state.invariant_rule {
+            state_lines.push(format!("- Repaired Invariant Rule: {ir}"));
+        }
+        dynamic_user_blocks.push(state_lines.join("\n"));
+        dynamic_user_blocks.push(format!("### Runtime Phase Directive\n{phase_directive}"));
 
-        let mut private_ref = Vec::new();
-        if let Some(ref ans) = state.private_answer_key {
-            private_ref.push(format!(
-                "Private Answer Key (strictly server-side for diagnosis — NEVER dump verbatim during elicit_reasoning): {ans}"
+        if let Some(variant_status) = live_variant_status.map(str::trim).filter(|s| !s.is_empty()) {
+            dynamic_user_blocks.push(format!(
+                "### Live Variant Verification Gate Status\n{variant_status}"
             ));
         }
-        if let Some(ref rubric) = state.private_rubric {
-            private_ref.push(format!("Private Rubric: {rubric}"));
-        }
-        if let Some(ref expl) = state.private_explanation {
-            private_ref.push(format!("Private Explanation: {expl}"));
-        }
-        if !private_ref.is_empty() {
-            pre_hydrated.push_str("\n\n### Private Server-Side Reference (For Clinical Diagnosis Only)\n");
-            pre_hydrated.push_str(&private_ref.join("\n"));
-        }
+    } else {
+        dynamic_user_blocks.push(format!(
+            "### Current Session State\n- Phase: `{}`\n- Turn Count: `{}`",
+            state.phase, state.turn_count
+        ));
+    }
+
+    if let Some(ep_mode) = state.epistemic_mode {
+        dynamic_user_blocks.push(build_epistemic_contract_block(ep_mode, &state.out_lang));
     }
 
     let ctx = if manifest.id == "socratic-coach" {
         json!({
-            "state": {
-                "phase": state.phase,
-                "hint_tier": state.hint_level,
-                "attempts": state.turn_count,
-                "reveal_unlocked": state.reveal_unlocked,
-            },
+            "state": serde_json::Value::Null,
             "preHydratedContext": pre_hydrated,
             "targetQuestion": state.target_prompt_text,
             "learnerInput": latest_learner_input,
         })
     } else if manifest.id == "misconception-diagnostician" {
         json!({
-            "state": {
-                "phase": state.phase,
-                "turn_count": state.turn_count,
-                "flawed_rule": state.flawed_rule,
-                "invariant_rule": state.invariant_rule,
-                "mistake_resolved": state.mistake_resolved,
-            },
+            "state": serde_json::Value::Null,
             "preHydratedContext": pre_hydrated,
             "targetMistake": state.target_prompt_text,
             "learnerInput": latest_learner_input,
         })
     } else {
         json!({
-            "state": {
-                "phase": state.phase,
-                "probe_count": state.probe_count,
-                "defense_mode": state.defense_mode,
+            "state": if state.defense_mode {
+                json!({ "defense_mode": true })
+            } else {
+                serde_json::Value::Null
             },
             "preHydratedContext": pre_hydrated,
             "targetKnowledgePoint": if state.defense_mode {
@@ -1577,7 +1858,22 @@ fn render_agent_prompts(
     };
 
     let rendered = manifest.render_prompt(&state.out_lang, &ctx)?;
-    Ok(split_rendered_prompt(&rendered))
+    let (mut sys, base_usr) = split_rendered_prompt(&rendered);
+    if state.defense_mode {
+        sys = sys
+            .replace(
+                "\n\n## Current Examination State\n- Phase: `elicit_explanation`\n- Probing Rounds Completed: `0`",
+                "",
+            )
+            .replace(
+                "\n\n## 当前费曼考核状态\n- 当前阶段：`elicit_explanation`\n- 已探测轮次：`0`",
+                "",
+            );
+    }
+    if !base_usr.is_empty() {
+        dynamic_user_blocks.push(base_usr);
+    }
+    Ok((sys, dynamic_user_blocks.join("\n\n")))
 }
 
 fn effective_role_for_turn(manifest: &AgentManifest, session_state: &AgentSessionState) -> ModelRole {
@@ -1602,12 +1898,14 @@ fn effective_role_for_turn(manifest: &AgentManifest, session_state: &AgentSessio
     }
 }
 
+type ResolvedAgentProvider = (String, String, ModelRole, Arc<dyn ChatProvider>, u32);
+
 fn resolve_agent_provider(
     state: &Arc<AppState>,
     session: &TutorSession,
     manifest: &AgentManifest,
     session_state: &AgentSessionState,
-) -> AppResult<(String, String, ModelRole, Arc<dyn ChatProvider>)> {
+) -> AppResult<ResolvedAgentProvider> {
     let conn = state
         .db
         .lock()
@@ -1617,11 +1915,11 @@ fn resolve_agent_provider(
     let explicit_provider = normalize_opt(session.provider_id.as_deref());
     let explicit_model = normalize_opt(session.model_id.as_deref());
 
-    let (provider_id, model, cfg, caps) = match (explicit_provider, explicit_model) {
+    let (provider_id, model, actual_role, cfg, caps) = match (explicit_provider, explicit_model) {
         (Some(pid), Some(mid)) => {
             let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &pid)?;
             let caps = providers::load_model_caps_map(&conn, &pid)?;
-            (pid, mid, cfg, caps)
+            (pid, mid, role, cfg, caps)
         }
         _ => {
             let target = match resolve_role_target(&conn, state.secrets.as_ref(), role) {
@@ -1634,13 +1932,16 @@ fn resolve_agent_provider(
             (
                 target.config.id.clone(),
                 target.model,
+                target.role,
                 target.config,
                 target.model_caps,
             )
         }
     };
     let provider = state.llm.provider_for(&cfg, caps);
-    Ok((provider_id, model, role, provider))
+    let model_caps = provider.capabilities(&model);
+    let effective_cw = providers::effective_context_window(&model_caps, &model);
+    Ok((provider_id, model, actual_role, provider, effective_cw))
 }
 
 fn summarize_tool_event(
@@ -1897,8 +2198,13 @@ async fn execute_agent_llm_turn(
     latest_learner_input: Option<&str>,
     is_opening: bool,
 ) -> AppResult<AgentSessionSnapshot> {
-    let (provider_id, model, role, provider) =
+    let turn_user_ts = now_iso();
+    let (provider_id, model, actual_role, provider, effective_cw) =
         resolve_agent_provider(state, &row.session, manifest, session_state)?;
+
+    let cw_usize = (effective_cw as usize).max(512);
+    let memories_char_budget = (((cw_usize * 6) / 100) * 3).clamp(300, 2_400);
+    let tool_output_token_cap = ((cw_usize * 15) / 100).clamp(64, 8_000);
 
     let (prior_visible, live_variant_status, scoped_memories_block) = {
         let conn = state
@@ -1919,7 +2225,7 @@ async fn execute_agent_llm_turn(
             &conn,
             &row.session.scope_type,
             row.session.scope_id.as_deref().unwrap_or(""),
-            2_400,
+            memories_char_budget,
         )
         .unwrap_or_default();
         (visible, variant_status, mem_block)
@@ -1938,6 +2244,15 @@ async fn execute_agent_llm_turn(
             rendered_user_section
         );
     }
+
+    let fixed_tokens = estimate_tokens(&system_prompt)
+        .saturating_add(estimate_tokens(&rendered_user_section))
+        .saturating_add(256);
+    let remaining_for_history = cw_usize.saturating_sub(fixed_tokens).max(64);
+    let history_token_budget = ((cw_usize * 35) / 100)
+        .min(remaining_for_history)
+        .clamp(64, 48_000);
+    let per_history_msg_cap = (history_token_budget / 2).max(48);
 
     let mut messages: Vec<ToolChatMessage> = Vec::new();
     messages.push(ToolChatMessage::system(system_prompt));
@@ -1974,23 +2289,17 @@ async fn execute_agent_llm_turn(
         };
         messages.push(ToolChatMessage::user(opening_prompt));
     } else {
-        let total = prior_visible.len();
-        for (idx, msg) in prior_visible.iter().enumerate() {
-            let is_last = idx + 1 == total;
-            match msg.role.as_str() {
-                "user" => {
-                    if is_last && !rendered_user_section.trim().is_empty() {
-                        messages.push(ToolChatMessage::user(rendered_user_section.clone()));
-                    } else {
-                        messages.push(ToolChatMessage::user(msg.content.clone()));
-                    }
-                }
-                "assistant" => {
-                    messages.push(ToolChatMessage::assistant(msg.content.clone()));
-                }
-                _ => {}
-            }
-        }
+        messages.extend(select_budgeted_prior_history(
+            &prior_visible,
+            history_token_budget,
+            per_history_msg_cap,
+        ));
+        let current_user_msg = if rendered_user_section.trim().is_empty() {
+            latest_learner_input.unwrap_or("").to_string()
+        } else {
+            rendered_user_section
+        };
+        messages.push(ToolChatMessage::user(current_user_msg));
     }
 
     let tool_registry = ToolRegistry::with_learning_tools();
@@ -2014,6 +2323,8 @@ async fn execute_agent_llm_turn(
     let mut queued_variant_in_turn = false;
     let mut debrief_highlights: Vec<String> = Vec::new();
     let mut turn_tool_summaries: Vec<String> = Vec::new();
+    let mut observed_tool_outputs: Vec<String> = Vec::new();
+    let mut inserted_internal_msg_ids: Vec<String> = Vec::new();
 
     for round in 0..=MAX_TOOL_ROUNDS_PER_TURN {
         let remaining_budget = manifest
@@ -2040,10 +2351,23 @@ async fn execute_agent_llm_turn(
             max_tokens: Some(2048),
         };
 
-        let resp = state
+        let resp = match state
             .llm
             .complete_with_tools(provider.as_ref(), req, cancel.clone())
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if !inserted_internal_msg_ids.is_empty()
+                    && let Ok(conn) = state.db.lock()
+                {
+                    for mid in &inserted_internal_msg_ids {
+                        let _ = conn.execute("DELETE FROM tutor_message WHERE id = ?1", [mid]);
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         total_usage.prompt_tokens = total_usage
             .prompt_tokens
@@ -2055,7 +2379,7 @@ async fn execute_agent_llm_turn(
         if (resp.usage.prompt_tokens > 0 || resp.usage.completion_tokens > 0)
             && let Ok(conn) = state.db.lock()
         {
-            let _ = providers::record_usage(&conn, &provider_id, &model, role, &resp.usage);
+            let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, &resp.usage);
         }
 
         if let Some(ref content) = resp.content
@@ -2096,6 +2420,7 @@ async fn execute_agent_llm_turn(
                 },
             )?;
         }
+        inserted_internal_msg_ids.push(internal_ast_id);
         messages.push(ToolChatMessage::assistant_tool_calls(
             resp.content.unwrap_or_default(),
             resp.tool_calls.clone(),
@@ -2245,6 +2570,9 @@ async fn execute_agent_llm_turn(
                             summary: summary.clone(),
                             is_error: output.is_error,
                         });
+                        if !output.is_error {
+                            observed_tool_outputs.push(output.content.clone());
+                        }
                         turn_tool_summaries.push(summary);
                         output.to_tool_result(call)
                     }
@@ -2296,7 +2624,14 @@ async fn execute_agent_llm_turn(
                     },
                 )?;
             }
-            messages.push(ToolChatMessage::from_tool_result(&tool_result));
+            inserted_internal_msg_ids.push(tool_msg_id);
+            let budgeted_tool_result = ToolResult {
+                call_id: tool_result.call_id,
+                name: tool_result.name,
+                content: truncate_for_token_budget(&tool_result.content, tool_output_token_cap),
+                is_error: tool_result.is_error,
+            };
+            messages.push(ToolChatMessage::from_tool_result(&budgeted_tool_result));
         }
     }
 
@@ -2340,36 +2675,82 @@ async fn execute_agent_llm_turn(
         }
     }
 
-    let normalized_content = normalize_tutor_citations(final_text.trim());
+    let raw_normalized_content = normalize_tutor_citations(final_text.trim());
+    let user_msg_id = Uuid::now_v7().to_string();
     let final_msg_id = Uuid::now_v7().to_string();
     let final_ts = now_iso();
-    let updated_state_json = serde_json::to_string(session_state)?;
 
     let snapshot = {
         let conn = state
             .db
             .lock()
             .map_err(|_| AppError::db("DB lock poisoned"))?;
-        let (_, citations_json) = resolve_and_serialize_citations(&conn, &normalized_content)
-            .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
-        agent_message_insert(
+        let final_content = apply_epistemic_guard_to_output(
             &conn,
-            InsertAgentMessageParams {
-                id: &final_msg_id,
-                session_id: &row.session.id,
-                role: "assistant",
-                content: &normalized_content,
-                citations_json: Some(&citations_json),
-                context_snippet: None,
-                token_in: total_usage.prompt_tokens,
-                token_out: total_usage.completion_tokens,
-                created_at: &final_ts,
-                tool_calls_json: None,
-                tool_call_id: None,
-                visibility: "visible",
-            },
+            row,
+            session_state,
+            &raw_normalized_content,
+            &observed_tool_outputs,
         )?;
-        agent_session_update_state(&conn, &row.session.id, &updated_state_json, &final_ts)?;
+        let (_, citations_json) = resolve_and_serialize_citations(&conn, &final_content)
+            .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+        let updated_state_json = serde_json::to_string(session_state)?;
+
+        conn.execute_batch("SAVEPOINT sp_agent_turn_commit;")?;
+        let commit_res: AppResult<()> = (|| {
+            if !is_opening
+                && let Some(user_text) = latest_learner_input
+            {
+                agent_message_insert(
+                    &conn,
+                    InsertAgentMessageParams {
+                        id: &user_msg_id,
+                        session_id: &row.session.id,
+                        role: "user",
+                        content: user_text,
+                        citations_json: None,
+                        context_snippet: None,
+                        token_in: 0,
+                        token_out: 0,
+                        created_at: &turn_user_ts,
+                        tool_calls_json: None,
+                        tool_call_id: None,
+                        visibility: "visible",
+                    },
+                )?;
+            }
+            agent_message_insert(
+                &conn,
+                InsertAgentMessageParams {
+                    id: &final_msg_id,
+                    session_id: &row.session.id,
+                    role: "assistant",
+                    content: &final_content,
+                    citations_json: Some(&citations_json),
+                    context_snippet: None,
+                    token_in: total_usage.prompt_tokens,
+                    token_out: total_usage.completion_tokens,
+                    created_at: &final_ts,
+                    tool_calls_json: None,
+                    tool_call_id: None,
+                    visibility: "visible",
+                },
+            )?;
+            agent_session_update_state(&conn, &row.session.id, &updated_state_json, &final_ts)?;
+            Ok(())
+        })();
+        match commit_res {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT sp_agent_turn_commit;")?;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT sp_agent_turn_commit; RELEASE SAVEPOINT sp_agent_turn_commit;",
+                );
+                return Err(err);
+            }
+        }
+
         let refreshed_row = agent_session_get_row(&conn, &row.session.id)?;
         build_snapshot(&conn, &refreshed_row, manifest, session_state)?
     };
@@ -2384,7 +2765,7 @@ pub async fn agent_session_start(
     let manifest = resolve_learning_manifest(&input.agent_id)?;
     let generate_opening = input.generate_opening.unwrap_or(true);
 
-    let (row, mut session_state, has_visible_messages) = {
+    let (mut row, mut session_state, has_visible_messages) = {
         let conn = state
             .db
             .lock()
@@ -2398,7 +2779,10 @@ pub async fn agent_session_start(
                     sid, existing.agent_id, manifest.id
                 )));
             }
-            let parsed = parse_session_state(&existing.state_json, &manifest)?;
+            let mut parsed = parse_session_state(&existing.state_json, &manifest)?;
+            if let Some(ep_mode) = input.epistemic_mode {
+                parsed.epistemic_mode = Some(ep_mode);
+            }
             let vis = agent_messages_list_visible(&conn, &existing.session.id)?;
             (existing, parsed, !vis.is_empty())
         } else {
@@ -2416,12 +2800,15 @@ pub async fn agent_session_start(
                     10,
                 )?;
                 for candidate in recent {
-                    if let Ok(parsed) = parse_session_state(&candidate.state_json, &manifest)
+                    if let Ok(mut parsed) = parse_session_state(&candidate.state_json, &manifest)
                         && !parsed.completed
                         && parsed.question_id == target_qid
                         && parsed.mistake_id == target_mistake
                         && (target_kp.is_none() || parsed.kp_id == target_kp)
                     {
+                        if let Some(ep_mode) = input.epistemic_mode {
+                            parsed.epistemic_mode = Some(ep_mode);
+                        }
                         let vis = agent_messages_list_visible(&conn, &candidate.session.id)?;
                         resumed = Some((candidate, parsed, !vis.is_empty()));
                         break;
@@ -2442,12 +2829,40 @@ pub async fn agent_session_start(
     };
 
     if generate_opening && !has_visible_messages {
-        execute_agent_llm_turn(&state, &row, &manifest, &mut session_state, None, true).await
+        let session_lock = acquire_session_turn_mutex(&row.session.id);
+        let _turn_guard = session_lock.lock().await;
+        let already_opened = {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            row = agent_session_get_row(&conn, &row.session.id)?;
+            let mut refreshed_state = parse_session_state(&row.state_json, &manifest)?;
+            if let Some(ep_mode) = input.epistemic_mode {
+                refreshed_state.epistemic_mode = Some(ep_mode);
+            }
+            session_state = refreshed_state;
+            !agent_messages_list_visible(&conn, &row.session.id)?.is_empty()
+        };
+        if already_opened {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            build_snapshot(&conn, &row, &manifest, &session_state)
+        } else {
+            execute_agent_llm_turn(&state, &row, &manifest, &mut session_state, None, true).await
+        }
     } else {
         let conn = state
             .db
             .lock()
             .map_err(|_| AppError::db("DB lock poisoned"))?;
+        if input.epistemic_mode.is_some() {
+            let updated_json = serde_json::to_string(&session_state)?;
+            agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
+            row = agent_session_get_row(&conn, &row.session.id)?;
+        }
         build_snapshot(&conn, &row, &manifest, &session_state)
     }
 }
@@ -2471,6 +2886,9 @@ pub async fn agent_session_send_turn(
     if trimmed_content.is_empty() {
         return Err(AppError::invalid_input("Message content cannot be empty"));
     }
+
+    let session_lock = acquire_session_turn_mutex(&input.session_id);
+    let _turn_guard = session_lock.lock().await;
 
     let request_reveal = input.request_reveal.unwrap_or(false);
     let finish_audit = input.finish_audit.unwrap_or(false);
@@ -2506,30 +2924,9 @@ pub async fn agent_session_send_turn(
             ));
         }
 
+        // Advance phase/turn_count strictly in memory; atomic persistence happens only
+        // after the LLM turn (and any tool rounds) completes successfully.
         advance_state_before_turn(&manifest, &mut session_state, request_reveal, finish_audit);
-
-        let user_msg_id = Uuid::now_v7().to_string();
-        let user_ts = now_iso();
-        agent_message_insert(
-            &conn,
-            InsertAgentMessageParams {
-                id: &user_msg_id,
-                session_id: &row.session.id,
-                role: "user",
-                content: &trimmed_content,
-                citations_json: None,
-                context_snippet: None,
-                token_in: 0,
-                token_out: 0,
-                created_at: &user_ts,
-                tool_calls_json: None,
-                tool_call_id: None,
-                visibility: "visible",
-            },
-        )?;
-
-        let pre_state_json = serde_json::to_string(&session_state)?;
-        agent_session_update_state(&conn, &row.session.id, &pre_state_json, &user_ts)?;
         (row, manifest, session_state)
     };
 
@@ -3896,11 +4293,12 @@ mod tests {
             (row, parsed)
         };
 
-        // Only Main configured -> resolves Main's model cleanly instead of erroring
-        let (_pid1, model1, role1, _prov1) =
+        // Only Main configured -> resolves Main's model cleanly and reports actual fallback role Main
+        let (_pid1, model1, role1, _prov1, cw1) =
             resolve_agent_provider(&state, &row.session, feynman, &parsed_state).unwrap();
-        assert_eq!(role1, ModelRole::Reasoner);
+        assert_eq!(role1, ModelRole::Main);
         assert_eq!(model1, "mock-agent-model");
+        assert_eq!(cw1, 32_000);
 
         // Configure distinct Reasoner model -> escalates to reasoner model
         {
@@ -3929,10 +4327,11 @@ mod tests {
             );
             set_settings(&conn, &app_settings).unwrap();
         }
-        let (_pid2, model2, role2, _prov2) =
+        let (_pid2, model2, role2, _prov2, cw2) =
             resolve_agent_provider(&state, &row.session, feynman, &parsed_state).unwrap();
         assert_eq!(role2, ModelRole::Reasoner);
         assert_eq!(model2, "reasoner-model-v2");
+        assert_eq!(cw2, 64_000);
     }
 
     #[tokio::test]
@@ -4119,21 +4518,28 @@ mod tests {
             epistemic_mode: None,
         };
 
-        let (sys_audit, _) =
+        let (sys_audit, usr_audit) =
             render_agent_prompts(feynman, &make_state("rubric_audit", false), Some("Done"), None)
                 .unwrap();
-        assert!(sys_audit.contains("Call `record_teachback_evidence`"));
+        assert!(usr_audit.contains("Call `record_teachback_evidence`"));
+        assert!(!sys_audit.contains("Probing Rounds Completed"));
 
         for dm in [false, true] {
-            let (sys_debrief, _) = render_agent_prompts(
+            let (sys_debrief, usr_debrief) = render_agent_prompts(
                 feynman,
                 &make_state("debrief", dm),
                 Some("Follow-up question about singular values?"),
                 None,
             )
             .unwrap();
+            if !dm {
+                assert_eq!(
+                    sys_audit, sys_debrief,
+                    "System prompt must remain byte-identical across phases for KV-cache reuse"
+                );
+            }
             assert!(
-                sys_debrief.contains("Do NOT call `record_teachback_evidence` again"),
+                usr_debrief.contains("Do NOT call `record_teachback_evidence` again"),
                 "debrief (defense_mode={dm}) must prohibit duplicate record_teachback_evidence"
             );
         }
@@ -4260,5 +4666,285 @@ mod tests {
             "empty tool-only stop must persist non-empty fallback summary"
         );
         assert!(last_b.content.contains("Logged scaffolding evidence"));
+    }
+
+    #[tokio::test]
+    async fn agent_session_llm_failure_leaves_phase_and_messages_uncorrupted() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("atomic_rollback.db")).unwrap();
+        let (_course_id, kp_id, q_id, _chunk_id) = seed_course_kp_question(&conn);
+        let state = test_state(conn, dir.path());
+
+        let server = MockServer::start().await;
+        configure_mock_provider(&state, &server.uri());
+
+        struct ToolThenFailResponder {
+            calls: Arc<AtomicUsize>,
+            kp_id: String,
+        }
+        impl Respond for ToolThenFailResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                match idx {
+                    // Round 0 returns a read-only tool call, then Round 1 fails with HTTP 500!
+                    0 => ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "tc_fail_r0",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_kp_mastery_and_prereqs",
+                                        "arguments": json!({ "kp_id": self.kp_id }).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                    })),
+                    1 => ResponseTemplate::new(500).set_body_json(json!({
+                        "error": { "message": "upstream gateway boom", "type": "server_error" }
+                    })),
+                    _ => ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "Recovered cleanly on retry: what does positive semidefiniteness tell you?"
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 30, "completion_tokens": 18 }
+                    })),
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ToolThenFailResponder {
+                calls: Arc::clone(&calls),
+                kp_id,
+            })
+            .mount(&server)
+            .await;
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "socratic-coach".to_string(),
+                question_id: Some(q_id),
+                out_lang: Some("en-US".to_string()),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.phase, "diagnose");
+        assert_eq!(started.turn_count, 0);
+        assert_eq!(started.hint_level, 0);
+
+        // Failing turn MUST NOT advance persisted phase/turn_count/hint_level or leave orphan messages
+        let err = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "My first attempt that hits upstream 500".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.message.is_empty());
+
+        let after_fail = agent_session_get(state.as_ref(), &started.session.id).unwrap();
+        assert_eq!(after_fail.phase, "diagnose");
+        assert_eq!(after_fail.turn_count, 0);
+        assert_eq!(after_fail.hint_level, 0);
+        assert!(after_fail.messages.is_empty());
+        {
+            let conn = state.db.lock().unwrap();
+            let all_msgs = agent_messages_list_all(&conn, &started.session.id).unwrap();
+            assert!(
+                all_msgs.is_empty(),
+                "transient internal tool messages must be cleaned up on failed turn"
+            );
+        }
+
+        // Subsequent retry starts cleanly from turn 1 / hint_tier_1
+        let recovered = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "Retrying my first attempt".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.phase, "hint_tier_1");
+        assert_eq!(recovered.turn_count, 1);
+        assert_eq!(recovered.hint_level, 1);
+        assert_eq!(recovered.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn agent_session_kv_cache_prefix_concurrency_epistemic_and_context_budget() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("kv_epistemic_budget.db")).unwrap();
+        let (_course_id, _kp_id, q_id, chunk_id) = seed_course_kp_question(&conn);
+        let state = test_state(conn, dir.path());
+
+        let server = MockServer::start().await;
+        configure_mock_provider(&state, &server.uri());
+        // Configure a tight context window (900 tokens) to exercise sliding history trimming
+        {
+            let conn = state.db.lock().unwrap();
+            let app_settings = crate::settings::get_settings(&conn).unwrap();
+            let main_ref = app_settings.roles.get(&ModelRole::Main).unwrap();
+            set_model_caps(
+                &conn,
+                &main_ref.provider_id,
+                &main_ref.model,
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: true,
+                    reasoning: false,
+                    context_window: Some(900),
+                },
+            )
+            .unwrap();
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(25))
+                    .set_body_json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": format!(
+                                    "我们猜想奇异值分解满足非负约束 [[cite:{chunk_id}|p.4]]，但伪造引用 [cite:ck_hallucinated_999|p.1] 与 doi: 10.9999/fake-paper-2026 会被拦截。"
+                                )
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 45, "completion_tokens": 30 }
+                    })),
+            )
+            .mount(&server)
+            .await;
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "socratic-coach".to_string(),
+                question_id: Some(q_id),
+                out_lang: Some("zh-CN".to_string()),
+                epistemic_mode: Some(EpistemicMode::Exploration),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Fire two concurrent turns on the SAME session_id: per-session mutex must serialize them cleanly
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let sid1 = started.session.id.clone();
+        let sid2 = started.session.id.clone();
+        let long_msg_1 = format!("EARLY_TURN_MARKER_ALPHA {}", "矩阵奇异值推导分析 ".repeat(60));
+        let long_msg_2 = format!("SECOND_TURN_MARKER_BETA {}", "正定对称矩阵特征值验证 ".repeat(60));
+        let (r1, r2) = tokio::join!(
+            agent_session_send_turn(
+                s1,
+                AgentSessionSendInput {
+                    session_id: sid1,
+                    content: long_msg_1,
+                    ..Default::default()
+                }
+            ),
+            agent_session_send_turn(
+                s2,
+                AgentSessionSendInput {
+                    session_id: sid2,
+                    content: long_msg_2,
+                    ..Default::default()
+                }
+            )
+        );
+        let _ = r1.unwrap();
+        let _ = r2.unwrap();
+
+        // Send a 3rd turn so sliding window trims earliest turn under the 900-token context window
+        let snap3 = agent_session_send_turn(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "LATEST_TURN_MARKER_GAMMA 请继续提示下一步".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(snap3.turn_count, 3);
+        assert_eq!(snap3.hint_level, 3);
+        assert_eq!(snap3.phase, "hint_tier_3");
+        assert_eq!(snap3.messages.len(), 6);
+
+        // Verify Exploration epistemic_mode auto-tagged `[待验证假设]`, preserved real chunkId, and scrubbed fake chunkId & fake DOI!
+        let last_reply = &snap3.messages.last().unwrap().content;
+        assert!(
+            last_reply.contains("[待验证假设]"),
+            "Exploration mode should auto-badge speculative line: {last_reply}"
+        );
+        assert!(
+            last_reply.contains(&format!("[[cite:{chunk_id}|p.4]]")),
+            "Verified DB chunk citation must survive: {last_reply}"
+        );
+        assert!(
+            !last_reply.contains("[[cite:ck_hallucinated_999"),
+            "Fabricated chunkId must be scrubbed: {last_reply}"
+        );
+        assert!(
+            last_reply.contains("[拦截未核实标识: 10.9999/fake-paper-2026]"),
+            "Fabricated DOI must be blocked: {last_reply}"
+        );
+        assert!(
+            snap3
+                .tool_events
+                .iter()
+                .any(|e| e.tool_name == "epistemic_guard" && e.is_error)
+        );
+
+        // Inspect captured upstream requests:
+        // (1) System message (`messages[0]`) is 100% byte-identical across all 3 turns (KV-cache prefix stability)
+        // (2) Under the tight 900-token window, Turn 3 dropped `EARLY_TURN_MARKER_ALPHA` from prompt history
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        let b0: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let b1: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+        let b2: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+        let sys0 = b0["messages"][0]["content"].as_str().unwrap();
+        let sys1 = b1["messages"][0]["content"].as_str().unwrap();
+        let sys2 = b2["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(sys0, sys1);
+        assert_eq!(sys1, sys2);
+
+        let req3_str = String::from_utf8_lossy(&reqs[2].body);
+        assert!(req3_str.contains("LATEST_TURN_MARKER_GAMMA"));
+        assert!(
+            !req3_str.contains("EARLY_TURN_MARKER_ALPHA"),
+            "Sliding token budget should trim oldest turn from prompt under tight context_window"
+        );
     }
 }

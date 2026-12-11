@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type SearchHit } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
@@ -85,5 +85,43 @@ describe("SearchPanel", () => {
     );
     expect(screen.getByTestId("search-not-ready")).toHaveTextContent("索引未完成");
     expect(screen.getByLabelText("检索与引用")).toBeDisabled();
+  });
+
+  it("ignores stale out-of-order search responses and clears results when scope changes", async () => {
+    let resolveSlow!: (hits: SearchHit[]) => void;
+    let callIdx = 0;
+    vi.spyOn(api, "ragSearch").mockImplementation(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<SearchHit[]>((resolve) => {
+          resolveSlow = resolve;
+        });
+      }
+      return Promise.resolve([HITS[0]]);
+    });
+
+    const { rerender } = renderWithProviders(
+      <SearchPanel materialId="m1" onSelectHit={vi.fn()} />,
+    );
+
+    const input = screen.getByLabelText("检索与引用");
+    fireEvent.change(input, { target: { value: "slow query" } });
+    fireEvent.submit(input.closest("form")!);
+
+    fireEvent.change(input, { target: { value: "fast query" } });
+    fireEvent.submit(input.closest("form")!);
+
+    expect(await screen.findByText("辛钦大数定律")).toBeInTheDocument();
+
+    // Resolve the older slow query AFTER the fast query succeeded -> must be ignored
+    await act(async () => {
+      resolveSlow([HITS[1]]);
+    });
+    expect(screen.queryByText("大数定律的产生")).not.toBeInTheDocument();
+    expect(screen.getByText("辛钦大数定律")).toBeInTheDocument();
+
+    // Switching materialId clears old hits immediately
+    rerender(<SearchPanel materialId="m2" onSelectHit={vi.fn()} />);
+    await waitFor(() => expect(screen.queryByText("辛钦大数定律")).not.toBeInTheDocument());
   });
 });

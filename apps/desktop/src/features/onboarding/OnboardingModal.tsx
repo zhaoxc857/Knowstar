@@ -17,8 +17,10 @@ import { Input, Label } from "@/components/ui/form";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
 import { useErrorText } from "@/lib/errors";
 import {
+  ANTHROPIC_BASE_URL,
   api,
   DEEPSEEK_BASE_URL,
+  GEMINI_BASE_URL,
   type AppSettings,
   type ImportEvent,
   type Material,
@@ -41,6 +43,40 @@ export interface OnboardingModalProps {
   onClose: () => void;
 }
 
+type OnboardingPreset = "deepseek" | "anthropic" | "gemini" | "custom";
+
+const ONBOARDING_PRESETS: Record<
+  Exclude<OnboardingPreset, "custom">,
+  { kind: ProviderKind; name: string; baseUrl: string; modelId: string }
+> = {
+  deepseek: {
+    kind: "deepseek",
+    name: "DeepSeek",
+    baseUrl: DEEPSEEK_BASE_URL,
+    modelId: "deepseek-chat",
+  },
+  anthropic: {
+    kind: "anthropic",
+    name: "Anthropic",
+    baseUrl: ANTHROPIC_BASE_URL,
+    modelId: "claude-sonnet-4-20250514",
+  },
+  gemini: {
+    kind: "gemini",
+    name: "Gemini",
+    baseUrl: GEMINI_BASE_URL,
+    modelId: "gemini-2.5-flash",
+  },
+};
+
+const PRESET_NAMES = new Set(["DeepSeek", "Anthropic", "Gemini"]);
+const PRESET_URLS = new Set([DEEPSEEK_BASE_URL, ANTHROPIC_BASE_URL, GEMINI_BASE_URL]);
+const PRESET_MODELS = new Set([
+  "deepseek-chat",
+  "claude-sonnet-4-20250514",
+  "gemini-2.5-flash",
+]);
+
 const THEMES: Theme[] = ["system", "light", "dark"];
 
 export function OnboardingModal({ isOpen, onClose }: OnboardingModalProps) {
@@ -58,11 +94,12 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   const [finishing, setFinishing] = useState(false);
 
   // Step 2: Model API setup
-  const [preset, setPreset] = useState<"deepseek" | "custom">("deepseek");
+  const [preset, setPreset] = useState<OnboardingPreset>("deepseek");
   const [providerName, setProviderName] = useState("DeepSeek");
   const [baseUrl, setBaseUrl] = useState(DEEPSEEK_BASE_URL);
   const [apiKey, setApiKey] = useState("");
   const [modelId, setModelId] = useState("deepseek-chat");
+  const [modelConfigDirty, setModelConfigDirty] = useState(false);
   const [testingModel, setTestingModel] = useState(false);
   const [modelSuccess, setModelSuccess] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
@@ -111,23 +148,24 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isBusy]);
 
-  const selectPreset = (nextPreset: "deepseek" | "custom") => {
+  const selectPreset = (nextPreset: OnboardingPreset) => {
     setPreset(nextPreset);
     setModelError(null);
     setModelSuccess(null);
-    if (nextPreset === "deepseek") {
-      setProviderName("DeepSeek");
-      setBaseUrl(DEEPSEEK_BASE_URL);
-      setModelId("deepseek-chat");
+    if (nextPreset !== "custom") {
+      const def = ONBOARDING_PRESETS[nextPreset];
+      setProviderName(def.name);
+      setBaseUrl(def.baseUrl);
+      setModelId(def.modelId);
     } else {
-      setProviderName((cur) => (cur === "DeepSeek" ? "OpenAI Compatible" : cur));
-      setBaseUrl((cur) => (cur === DEEPSEEK_BASE_URL ? "" : cur));
-      setModelId((cur) => (cur === "deepseek-chat" ? "" : cur));
+      setProviderName((cur) => (PRESET_NAMES.has(cur) ? "OpenAI Compatible" : cur));
+      setBaseUrl((cur) => (PRESET_URLS.has(cur) ? "" : cur));
+      setModelId((cur) => (PRESET_MODELS.has(cur) ? "" : cur));
     }
   };
 
-  const handleSaveAndTestModel = async () => {
-    if (testingModel) return;
+  const handleSaveAndTestModel = async (): Promise<boolean> => {
+    if (testingModel) return false;
     setModelError(null);
     setModelSuccess(null);
 
@@ -135,7 +173,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
     const trimmedUrl = baseUrl.trim();
     const trimmedKey = apiKey.trim();
     const trimmedModel = modelId.trim();
-    const kind: ProviderKind = preset === "deepseek" ? "deepseek" : "openai_compatible";
+    const kind: ProviderKind =
+      preset === "custom" ? "openai_compatible" : ONBOARDING_PRESETS[preset].kind;
 
     const existing =
       (providersQuery.data ?? []).find(
@@ -149,7 +188,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
     if (!trimmedName || !trimmedUrl || (!trimmedKey && !existing?.hasKey) || !trimmedModel) {
       setModelError(t("errors.invalid_input"));
-      return;
+      return false;
     }
 
     setTestingModel(true);
@@ -161,11 +200,18 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         baseUrl: trimmedUrl,
         ...(trimmedKey ? { apiKey: trimmedKey } : {}),
       });
-      lastUpsertedProviderRef.current = saved;
+      const fetchedModels = await api.providerFetchModels(saved.id).catch(() => undefined);
+      const hydratedSaved: ProviderView =
+        fetchedModels && fetchedModels.length > 0
+          ? { ...saved, models: fetchedModels }
+          : saved;
+      lastUpsertedProviderRef.current = hydratedSaved;
       qc.setQueryData<ProviderView[]>(["providers"], (prev) => {
         const list = prev ?? [];
-        const idx = list.findIndex((p) => p.id === saved.id);
-        return idx >= 0 ? list.map((p, i) => (i === idx ? saved : p)) : [...list, saved];
+        const idx = list.findIndex((p) => p.id === hydratedSaved.id);
+        return idx >= 0
+          ? list.map((p, i) => (i === idx ? hydratedSaved : p))
+          : [...list, hydratedSaved];
       });
       await qc.invalidateQueries({ queryKey: ["providers"] });
       const testRes = await api.providerTest(saved.id);
@@ -186,12 +232,24 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         qc.invalidateQueries({ queryKey: SETTINGS_KEY }),
       ]);
       setApiKey("");
+      setModelConfigDirty(false);
       setModelSuccess(t("onboarding.testSuccess", { latency: testRes.latencyMs }));
+      return true;
     } catch (err) {
       setModelError(errorText(err));
+      return false;
     } finally {
       setTestingModel(false);
     }
+  };
+
+  const handleStep2Next = async () => {
+    if (isBusy) return;
+    if (apiKey.trim().length > 0 || modelConfigDirty) {
+      const ok = await handleSaveAndTestModel();
+      if (!ok) return;
+    }
+    setStep(3);
   };
 
   const handleImportFirstMaterial = async () => {
@@ -366,7 +424,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <p className="mt-0.5 text-xs text-muted-foreground">{t("onboarding.step2Desc")}</p>
               </div>
 
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <Button
                   type="button"
                   size="sm"
@@ -375,6 +433,24 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                   onClick={() => selectPreset("deepseek")}
                 >
                   {t("onboarding.presetDeepseek")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={preset === "anthropic" ? "default" : "outline"}
+                  data-testid="onboarding-preset-anthropic"
+                  onClick={() => selectPreset("anthropic")}
+                >
+                  {t("settings.models.kinds.anthropic")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={preset === "gemini" ? "default" : "outline"}
+                  data-testid="onboarding-preset-gemini"
+                  onClick={() => selectPreset("gemini")}
+                >
+                  {t("settings.models.kinds.gemini")}
                 </Button>
                 <Button
                   type="button"
@@ -394,7 +470,10 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                     id="onboarding-provider-name"
                     data-testid="onboarding-provider-name"
                     value={providerName}
-                    onChange={(e) => setProviderName(e.target.value)}
+                    onChange={(e) => {
+                      setModelConfigDirty(true);
+                      setProviderName(e.target.value);
+                    }}
                   />
                 </div>
                 <div className="space-y-1">
@@ -403,8 +482,13 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                     id="onboarding-model-id"
                     data-testid="onboarding-model-id"
                     value={modelId}
-                    onChange={(e) => setModelId(e.target.value)}
-                    placeholder="deepseek-chat"
+                    onChange={(e) => {
+                      setModelConfigDirty(true);
+                      setModelId(e.target.value);
+                    }}
+                    placeholder={
+                      preset === "custom" ? "gpt-4o" : ONBOARDING_PRESETS[preset].modelId
+                    }
                   />
                 </div>
               </div>
@@ -415,8 +499,15 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                   id="onboarding-base-url"
                   data-testid="onboarding-base-url"
                   value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder={DEEPSEEK_BASE_URL}
+                  onChange={(e) => {
+                    setModelConfigDirty(true);
+                    setBaseUrl(e.target.value);
+                  }}
+                  placeholder={
+                    preset === "custom"
+                      ? "https://api.example.com/v1"
+                      : ONBOARDING_PRESETS[preset].baseUrl
+                  }
                 />
               </div>
 
@@ -427,7 +518,10 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                   type="password"
                   data-testid="onboarding-api-key"
                   value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  onChange={(e) => {
+                    setModelConfigDirty(true);
+                    setApiKey(e.target.value);
+                  }}
                   placeholder={t("onboarding.apiKeyPlaceholder")}
                 />
               </div>
@@ -578,7 +672,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                   size="sm"
                   data-testid="onboarding-next-btn"
                   disabled={isBusy}
-                  onClick={() => setStep(3)}
+                  onClick={() => void handleStep2Next()}
                 >
                   {t("onboarding.next")}
                 </Button>

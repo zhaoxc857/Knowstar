@@ -444,24 +444,36 @@ impl<'a> LatexConverter<'a> {
                     && level <= 2
                     && (heading_plain.eq_ignore_ascii_case("abstract") || heading_plain == "摘要")
                 {
-                    let mut abs_lines = Vec::new();
+                    let mut abs_paragraphs: Vec<String> = Vec::new();
+                    let mut cur_para: Vec<String> = Vec::new();
                     let mut j = i + 1;
                     while j < lines.len() && lines[j].trim().is_empty() {
                         j += 1;
                     }
                     while j < lines.len() {
                         let candidate = lines[j].trim();
-                        if candidate.is_empty()
-                            || parse_atx_heading(candidate).is_some()
+                        if candidate.is_empty() {
+                            if !cur_para.is_empty() {
+                                abs_paragraphs.push(cur_para.join(" "));
+                                cur_para.clear();
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        if parse_atx_heading(candidate).is_some()
+                            || is_horizontal_rule(candidate)
                             || parse_fence_open(lines[j].trim_start()).is_some()
                         {
                             break;
                         }
-                        abs_lines.push(self.render_inline(candidate));
+                        cur_para.push(self.render_inline(candidate));
                         j += 1;
                     }
-                    if !abs_lines.is_empty() {
-                        extracted_abstract = Some(abs_lines.join(" "));
+                    if !cur_para.is_empty() {
+                        abs_paragraphs.push(cur_para.join(" "));
+                    }
+                    if !abs_paragraphs.is_empty() {
+                        extracted_abstract = Some(abs_paragraphs.join("\n\n"));
                         i = j;
                         continue;
                     }
@@ -545,13 +557,36 @@ impl<'a> LatexConverter<'a> {
                 }
             }
 
-            // 7. Standalone image paragraph -> LaTeX figure environment
+            // 7. Standalone image paragraph (Markdown or HTML <img>) -> LaTeX figure environment
             if let Some((alt, dest)) = parse_standalone_image(trimmed, &self.ref_defs) {
                 let block = self.handle_image(&alt, &dest, true);
                 out.push_str(&block);
                 out.push_str("\n\n");
                 i += 1;
                 continue;
+            }
+            if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<img") {
+                let mut joined = trimmed.to_string();
+                let mut end_line = i;
+                while super::preprocess::has_unclosed_html_img(&joined)
+                    && end_line + 1 < lines.len()
+                    && !lines[end_line + 1].trim().is_empty()
+                {
+                    end_line += 1;
+                    joined.push(' ');
+                    joined.push_str(lines[end_line].trim());
+                }
+                if let Some(parsed) = super::preprocess::parse_html_img_tag(&joined)
+                    && parsed.consumed == joined.len()
+                {
+                    let block = self.handle_html_img(&parsed, true);
+                    if !block.is_empty() {
+                        out.push_str(&block);
+                        out.push_str("\n\n");
+                    }
+                    i = end_line + 1;
+                    continue;
+                }
             }
 
             // 8. Blockquotes & GitHub Callouts
@@ -656,7 +691,16 @@ impl<'a> LatexConverter<'a> {
                 {
                     break;
                 }
-                para_lines.push(self.render_inline(cur_trim));
+                let mut combined = cur_trim.to_string();
+                while super::preprocess::has_unclosed_html_img(&combined)
+                    && j + 1 < lines.len()
+                    && !lines[j + 1].trim().is_empty()
+                {
+                    j += 1;
+                    combined.push(' ');
+                    combined.push_str(lines[j].trim());
+                }
+                para_lines.push(self.render_inline(&combined));
                 j += 1;
             }
             if !para_lines.is_empty() {
@@ -873,6 +917,16 @@ impl<'a> LatexConverter<'a> {
                 }
             }
 
+            // 5.5. Inline raw HTML <img ...>
+            if bytes[idx] == b'<'
+                && let Some(parsed) = super::preprocess::parse_html_img_tag(&line[idx..])
+            {
+                let rendered = self.handle_html_img(&parsed, false);
+                out.push_str(&rendered);
+                idx += parsed.consumed;
+                continue;
+            }
+
             // 6. Bracketed Pandoc citation [@key, p. 3; @key2]
             if bytes[idx] == b'['
                 && self.include_citations
@@ -902,26 +956,23 @@ impl<'a> LatexConverter<'a> {
                 continue;
             }
 
-            // 8. Narrative @citekey in prose
+            // 8. Narrative @citekey in prose (strictly matched against linked bibliography)
             if bytes[idx] == b'@' && self.include_citations {
-                let prev_char = out.chars().last();
-                let boundary_ok = match prev_char {
-                    None => true,
-                    Some(c) => !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '+' | '/'),
-                };
+                let prev_src_char = line[..idx].chars().next_back();
+                let boundary_ok = prev_src_char.is_none_or(|c| {
+                    !c.is_ascii_alphanumeric()
+                        && !matches!(c, '_' | '.' | '+' | '-' | '/' | '%' | '=' | '@' | '\\')
+                });
                 if boundary_ok && let Some(ident_len) = scan_citekey_ident(&line[idx + 1..]) {
                     let ident = &line[idx + 1..idx + 1 + ident_len];
-                    let resolved = self
-                        .bibliography
-                        .and_then(|b| b.resolve_key(ident))
-                        .map(ToOwned::to_owned)
-                        .or_else(|| {
-                            if looks_like_academic_citekey(ident) {
-                                Some(ident.to_string())
-                            } else {
-                                None
-                            }
-                        });
+                    let after_ident = &line[idx + 1 + ident_len..];
+                    let resolved = if after_ident.starts_with('@') {
+                        None
+                    } else {
+                        self.bibliography
+                            .and_then(|b| b.resolve_key(ident))
+                            .map(ToOwned::to_owned)
+                    };
                     if let Some(key) = resolved {
                         self.record_bib_key(&key);
                         out.push_str(&self.format_narrative_cite(&key));
@@ -1085,9 +1136,9 @@ impl<'a> LatexConverter<'a> {
         if inner.is_empty() || !inner.contains('@') {
             return None;
         }
-        // Make sure it isn't a markdown link `[text](url)`
+        // Make sure it isn't a markdown link `[text](url)` or `[text][ref]`
         let after = &s[1 + close + 1..];
-        if after.starts_with('(') {
+        if after.starts_with('(') || after.starts_with('[') {
             return None;
         }
 
@@ -1102,7 +1153,17 @@ impl<'a> LatexConverter<'a> {
             let after_at = p_no_minus.strip_prefix('@')?;
             let ident_len = scan_citekey_ident(after_at)?;
             let ident = &after_at[..ident_len];
-            let rest = after_at[ident_len..].trim();
+            let tail = &after_at[ident_len..];
+            if !tail.is_empty()
+                && !tail.starts_with(',')
+                && !tail.starts_with(char::is_whitespace)
+            {
+                return None;
+            }
+            if tail.contains('@') {
+                return None;
+            }
+            let rest = tail.trim();
             let loc_raw = rest.strip_prefix(',').unwrap_or(rest).trim();
 
             if let Some(canonical) = self
@@ -1135,6 +1196,35 @@ impl<'a> LatexConverter<'a> {
         }
         let rendered = self.format_parenthetical_cite(&keys, single_locator.as_deref());
         Some((rendered, 1 + close + 1))
+    }
+
+    fn handle_html_img(
+        &mut self,
+        parsed: &super::preprocess::ParsedHtmlImg,
+        as_figure_block: bool,
+    ) -> String {
+        let clean_alt: String = parsed
+            .alt
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        let Some(raw_src) = parsed.src.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            self.add_warning("asset_skipped");
+            return fallback_image_latex(&clean_alt);
+        };
+        let lower = raw_src.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("//")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("javascript:")
+            || lower.starts_with("vbscript:")
+            || raw_src.starts_with('#')
+        {
+            self.add_warning("asset_skipped");
+            return fallback_image_latex(&clean_alt);
+        }
+        self.handle_image(&clean_alt, raw_src, as_figure_block)
     }
 
     fn handle_image(&mut self, alt: &str, raw_dest: &str, as_figure_block: bool) -> String {
@@ -1222,7 +1312,7 @@ impl<'a> LatexConverter<'a> {
         let rel_path = if let Some(existing) = self.figures_by_canonical.get(&canonical_src) {
             existing.clone()
         } else {
-            let Ok(raw_bytes) = std::fs::read(&canonical_src) else {
+            let Ok(raw_bytes) = super::image_util::read_bounded_local_image(&canonical_src) else {
                 self.add_warning("asset_skipped");
                 return fallback_image_latex(alt);
             };
@@ -1493,46 +1583,51 @@ pub fn export_latex_zip(
         allowed_asset_root,
     );
 
-    let file = std::fs::File::create(output_path)
-        .map_err(|e| AppError::export_failed(format!("Failed to create LaTeX ZIP archive: {e}")))?;
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let bytes_written = super::atomic_write_file(output_path, |file| {
+        let mut zip = ZipWriter::new(&mut *file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    zip.start_file("main.tex", options)
-        .map_err(|e| AppError::export_failed(format!("ZIP start_file main.tex failed: {e}")))?;
-    zip.write_all(converted.main_tex.as_bytes())
-        .map_err(|e| AppError::export_failed(format!("ZIP write main.tex failed: {e}")))?;
+        zip.start_file("main.tex", options)
+            .map_err(|e| AppError::export_failed(format!("ZIP start_file main.tex failed: {e}")))?;
+        zip.write_all(converted.main_tex.as_bytes())
+            .map_err(|e| AppError::export_failed(format!("ZIP write main.tex failed: {e}")))?;
 
-    zip.start_file("references.bib", options)
-        .map_err(|e| {
+        zip.start_file("references.bib", options).map_err(|e| {
             AppError::export_failed(format!("ZIP start_file references.bib failed: {e}"))
         })?;
-    zip.write_all(converted.references_bib.as_bytes())
-        .map_err(|e| AppError::export_failed(format!("ZIP write references.bib failed: {e}")))?;
-
-    zip.start_file("README_BUILD.txt", options).map_err(|e| {
-        AppError::export_failed(format!("ZIP start_file README_BUILD.txt failed: {e}"))
-    })?;
-    zip.write_all(converted.readme_txt.as_bytes())
-        .map_err(|e| AppError::export_failed(format!("ZIP write README_BUILD.txt failed: {e}")))?;
-
-    for fig in &converted.figures {
-        zip.start_file(&fig.archive_rel_path, options)
+        zip.write_all(converted.references_bib.as_bytes())
             .map_err(|e| {
+                AppError::export_failed(format!("ZIP write references.bib failed: {e}"))
+            })?;
+
+        zip.start_file("README_BUILD.txt", options).map_err(|e| {
+            AppError::export_failed(format!("ZIP start_file README_BUILD.txt failed: {e}"))
+        })?;
+        zip.write_all(converted.readme_txt.as_bytes())
+            .map_err(|e| {
+                AppError::export_failed(format!("ZIP write README_BUILD.txt failed: {e}"))
+            })?;
+
+        for fig in &converted.figures {
+            zip.start_file(&fig.archive_rel_path, options)
+                .map_err(|e| {
+                    AppError::export_failed(format!(
+                        "ZIP start_file {} failed: {e}",
+                        fig.archive_rel_path
+                    ))
+                })?;
+            zip.write_all(&fig.bytes).map_err(|e| {
                 AppError::export_failed(format!(
-                    "ZIP start_file {} failed: {e}",
+                    "ZIP write {} failed: {e}",
                     fig.archive_rel_path
                 ))
             })?;
-        zip.write_all(&fig.bytes).map_err(|e| {
-            AppError::export_failed(format!("ZIP write {} failed: {e}", fig.archive_rel_path))
-        })?;
-    }
+        }
 
-    zip.finish()
-        .map_err(|e| AppError::export_failed(format!("Failed to finalize LaTeX ZIP: {e}")))?;
-
-    let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+        zip.finish()
+            .map_err(|e| AppError::export_failed(format!("Failed to finalize LaTeX ZIP: {e}")))?;
+        Ok(())
+    })?;
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().into_owned(),
@@ -1569,12 +1664,20 @@ fn find_closing_ticks(bytes: &[u8], mut pos: usize, tick_len: usize) -> Option<u
     None
 }
 
+fn next_escaped_advance(s: &str, backslash_pos: usize) -> usize {
+    1 + s[backslash_pos + 1..]
+        .chars()
+        .next()
+        .map(char::len_utf8)
+        .unwrap_or(0)
+}
+
 fn find_closing_dollars(s: &str, dollar_len: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
         if bytes[pos] == b'\\' {
-            pos += 2;
+            pos += next_escaped_advance(s, pos);
             continue;
         }
         if bytes[pos] == b'$' {
@@ -1584,7 +1687,7 @@ fn find_closing_dollars(s: &str, dollar_len: usize) -> Option<usize> {
             }
             pos += run;
         } else {
-            pos += 1;
+            pos += s[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
         }
     }
     None
@@ -1595,7 +1698,7 @@ fn find_closing_delim(s: &str, delim: &str) -> Option<usize> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         if bytes[pos] == b'\\' {
-            pos += 2;
+            pos += next_escaped_advance(s, pos);
             continue;
         }
         if bytes[pos] == b'`' {
@@ -1627,7 +1730,7 @@ fn find_closing_single_star(s: &str) -> Option<usize> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         if bytes[pos] == b'\\' {
-            pos += 2;
+            pos += next_escaped_advance(s, pos);
             continue;
         }
         if bytes[pos] == b'`' {
@@ -1664,7 +1767,7 @@ fn find_closing_word_underscore(s: &str) -> Option<usize> {
     let mut pos = 0usize;
     while pos < bytes.len() {
         if bytes[pos] == b'\\' {
-            pos += 2;
+            pos += next_escaped_advance(s, pos);
             continue;
         }
         if bytes[pos] == b'`' {
@@ -1770,7 +1873,19 @@ fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
     if !rest.starts_with(' ') && !rest.starts_with('\t') {
         return None;
     }
-    let text = rest.trim().trim_end_matches('#').trim();
+    let trimmed_rest = rest.trim();
+    let without_trailing = trimmed_rest.trim_end_matches('#');
+    let text = if without_trailing.len() < trimmed_rest.len() {
+        if without_trailing.is_empty() {
+            ""
+        } else if without_trailing.ends_with([' ', '\t']) {
+            without_trailing.trim_end()
+        } else {
+            trimmed_rest
+        }
+    } else {
+        trimmed_rest
+    };
     if text.is_empty() {
         None
     } else {
@@ -2507,5 +2622,76 @@ mod tests {
             "single-pass template replacement must never corrupt literal placeholders inside body"
         );
         assert!(res.main_tex.contains(r"\bibliography{references}"));
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_after_backslash_atx_csharp_multipara_abstract_emails_and_html_img() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        let data_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let valid_png = data_dir.path().join("fig.png");
+        let outside_png = outside_dir.path().join("leak.png");
+        std::fs::write(&valid_png, VALID_1X1_PNG).unwrap();
+        std::fs::write(&outside_png, VALID_1X1_PNG).unwrap();
+
+        let bad_svg_b64 = STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#);
+
+        let paper = make_sample_paper(Some("mat_1"));
+        let bib = build_academic_bibliography(&[paper]);
+
+        let md = format!(
+            concat!(
+                "# Abstract\n\n",
+                "First abstract paragraph.\n\n",
+                "Second abstract paragraph.\n\n",
+                "# C#\n\n",
+                "## Closing Hashes ##\n\n",
+                "Paths: **C:\\中文** and ***D:\\目录*** and *a\\中* and _a\\中_ and $x\\text{{中}}$ and trailing **end\\**\n\n",
+                "Emails & handles: support@company2024.com, user-1@vaswani2017attention.org, @user2024, @Override, and known @vaswani2017attention.\n\n",
+                "<img src=\"{}\" alt=\"HtmlAllowed\" />\n\n",
+                "Inline bad: <img src=\"https://127.0.0.1/ssrf.png\" alt=\"HtmlRemote\"> and <img src=\"{}\" alt=\"HtmlOutside\"> and <img src=\"data:image/svg+xml;base64,{}\" alt=\"HtmlEvilSvg\">\n",
+            ),
+            valid_png.display(),
+            outside_png.display(),
+            bad_svg_b64,
+        );
+
+        let res = convert_markdown_to_latex(
+            "UTF-8 & Safety Regression",
+            &md,
+            &HashMap::new(),
+            Some(&bib),
+            true,
+            AcademicVenue::Neurips,
+            "zh-CN",
+            Some(data_dir.path()),
+        );
+
+        assert!(
+            res.main_tex
+                .contains("First abstract paragraph.\n\nSecond abstract paragraph."),
+            "multi-paragraph abstract must preserve paragraph separation: {}",
+            res.main_tex
+        );
+        assert!(res.main_tex.contains(r"\section{C\#}"));
+        assert!(res.main_tex.contains(r"\subsection{Closing Hashes}"));
+        assert!(res.main_tex.contains(r"\textbf{C:\textbackslash{}中文}"));
+        assert!(res.main_tex.contains(r"\textbf{\emph{D:\textbackslash{}目录}}"));
+        assert!(res.main_tex.contains(r"\emph{a\textbackslash{}中}"));
+        assert!(res.main_tex.contains("support@company2024.com"));
+        assert!(res.main_tex.contains("user-1@vaswani2017attention.org"));
+        assert!(res.main_tex.contains("@user2024"));
+        assert!(!res.main_tex.contains(r"\citet{user2024}"));
+        assert!(!res.main_tex.contains(r"\citet{company2024}"));
+        assert!(res.main_tex.contains(r"\citet{vaswani2017attention}"));
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
+        assert!(res.main_tex.contains(r"\includegraphics[width=0.85\linewidth]{figures/1_fig.png}"));
+        assert!(res.main_tex.contains("[HtmlRemote]"));
+        assert!(res.main_tex.contains("[HtmlOutside]"));
+        assert!(res.main_tex.contains("[HtmlEvilSvg]"));
+        assert!(!res.main_tex.contains("127.0.0.1"));
+        assert!(!res.main_tex.contains("leak.png"));
     }
 }

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import html
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -453,8 +455,26 @@ def handle_export_anki(
         if emit_progress is not None:
             emit_progress("export_anki", exported, total)
 
-    package = genanki.Package(list(decks_by_name.values()))
-    package.write_to_file(str(out_path))
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=f".{out_path.stem}.",
+        suffix=".apkg.tmp",
+        dir=str(out_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(raw_tmp)
+    try:
+        package = genanki.Package(list(decks_by_name.values()))
+        package.write_to_file(str(tmp_path))
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            raise RpcException(
+                -32016,
+                "Failed to write Anki .apkg archive",
+                {"error_code": "export_failed"},
+            )
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return {
         "path": str(out_path),

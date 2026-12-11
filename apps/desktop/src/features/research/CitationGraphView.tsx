@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookmarkPlus,
+  BookOpen,
   Download,
   ExternalLink,
   Loader2,
@@ -25,12 +26,66 @@ import {
   type CitationGraphNode,
   type CitationGraphNodeStatus,
   type PaperIngestEvent,
+  type PaperListResponse,
+  type PaperView,
 } from "@/lib/ipc";
 import { useDocumentDark } from "@/lib/useDocumentDark";
 
 export interface CitationGraphViewProps {
   projectId?: string | null;
   paperId?: string | null;
+  papers?: PaperView[];
+}
+
+const NODE_WIDTH = 200;
+const NODE_HEIGHT = 64;
+
+export function computeCitationEdgePath(
+  from: { x: number; y: number; layer: number },
+  to: { x: number; y: number; layer: number },
+): string {
+  const y1 = from.y + NODE_HEIGHT / 2;
+  const y2 = to.y + NODE_HEIGHT / 2;
+  if (from.x < to.x) {
+    const x1 = from.x + NODE_WIDTH;
+    const x2 = to.x;
+    const mx = (x1 + x2) / 2;
+    return `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+  }
+  if (from.x > to.x) {
+    const x1 = from.x;
+    const x2 = to.x + NODE_WIDTH;
+    const mx = (x1 + x2) / 2;
+    return `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+  }
+  const x1 = from.x + NODE_WIDTH;
+  const x2 = to.x + NODE_WIDTH;
+  const arcOffset = Math.min(72, Math.max(32, Math.abs(y2 - y1) * 0.35));
+  const cx = x1 + arcOffset;
+  return `M ${x1} ${from.y + 22} C ${cx} ${from.y + 22}, ${cx} ${to.y + 42}, ${x2} ${to.y + 42}`;
+}
+
+export function truncateSvgNodeTitle(title: string, maxUnits = 24): string {
+  let units = 0;
+  let out = "";
+  for (const ch of title) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isWide =
+      (code >= 0x1100 && code <= 0x115f) ||
+      (code >= 0x2e80 && code <= 0xa4cf) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6);
+    const w = isWide ? 2 : 1;
+    if (units + w > maxUnits) {
+      return `${out}…`;
+    }
+    units += w;
+    out += ch;
+  }
+  return out;
 }
 
 const LIGHT_STATUS_COLORS: Record<
@@ -92,12 +147,13 @@ interface PositionedNode {
   layer: number;
 }
 
-export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps) {
+export function CitationGraphView({ projectId, paperId, papers }: CitationGraphViewProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
   const navigate = useNavigate();
   const isDark = useDocumentDark();
+  const clipPrefix = useId().replace(/[^a-zA-Z0-9_-]/g, "_");
 
   const statusColors = isDark ? DARK_STATUS_COLORS : LIGHT_STATUS_COLORS;
   const edgeStroke = isDark ? "#64748b" : "#94a3b8";
@@ -330,7 +386,7 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
       }
     }
 
-    const width = Math.max(680, padX * 2 + (maxLayer + 1) * nodeW + maxLayer * colGap);
+    const width = Math.max(680, padX * 2 + 48 + (maxLayer + 1) * nodeW + maxLayer * colGap);
     const height = Math.max(260, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
     return { positions, posById, width, height };
   }, [visibleNodes]);
@@ -343,6 +399,55 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
       null,
     [selectedNodeId, visibleNodes],
   );
+
+  const paperById = useMemo(() => {
+    const map = new Map<string, PaperView>();
+    for (const p of papers ?? []) {
+      map.set(p.id, p);
+    }
+    const cachedLists = qc.getQueriesData<PaperListResponse>({ queryKey: ["researchPapers"] });
+    for (const [, list] of cachedLists) {
+      for (const p of list?.items ?? []) {
+        if (!map.has(p.id)) map.set(p.id, p);
+      }
+    }
+    return map;
+  }, [papers, qc]);
+
+  const selectedPaperQuery = useQuery({
+    queryKey: ["researchPaper", selectedNode?.paperId ?? null],
+    queryFn: () => api.researchPaperGet(selectedNode!.paperId!),
+    enabled: Boolean(
+      selectedNode?.paperId &&
+        selectedNode.status !== "recommended" &&
+        !paperById.has(selectedNode.paperId),
+    ),
+    retry: false,
+  });
+
+  const selectedLibraryPaper = useMemo(() => {
+    if (!selectedNode?.paperId || selectedNode.status === "recommended") return null;
+    return paperById.get(selectedNode.paperId) ?? selectedPaperQuery.data ?? null;
+  }, [paperById, selectedNode, selectedPaperQuery.data]);
+
+  const handleLocateOrOpenNode = (node: CitationGraphNode) => {
+    if (!node.paperId || node.status === "recommended") return;
+    const known =
+      paperById.get(node.paperId) ??
+      (selectedLibraryPaper?.id === node.paperId ? selectedLibraryPaper : null);
+    if (known?.materialId) {
+      navigate(`/reader/${known.materialId}`);
+      return;
+    }
+    const params = new URLSearchParams({
+      tab: "library",
+      paperId: node.paperId,
+    });
+    if (node.title.trim()) {
+      params.set("search", node.title.trim());
+    }
+    navigate(`/research?${params.toString()}`);
+  };
 
   const dateFmt = useMemo(
     () =>
@@ -542,17 +647,18 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                 >
                   <path d="M 0 1 L 7 4 L 0 7 z" fill={edgeStroke} />
                 </marker>
+                {layout.positions.map(({ x, y }, idx) => (
+                  <clipPath key={idx} id={`${clipPrefix}_node_clip_${idx}`}>
+                    <rect x={x + 10} y={y + 6} width={NODE_WIDTH - 20} height={NODE_HEIGHT - 12} rx={6} />
+                  </clipPath>
+                ))}
               </defs>
 
               {visibleEdges.map((edge) => {
                 const from = layout.posById.get(edge.sourceNodeId);
                 const to = layout.posById.get(edge.targetNodeId);
                 if (!from || !to) return null;
-                const x1 = from.x + 200;
-                const y1 = from.y + 32;
-                const x2 = to.x;
-                const y2 = to.y + 32;
-                const mx = (x1 + x2) / 2;
+                const d = computeCitationEdgePath(from, to);
                 const highlighted =
                   selectedNode &&
                   (edge.sourceNodeId === selectedNode.nodeId ||
@@ -560,7 +666,8 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                 return (
                   <path
                     key={edge.id}
-                    d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                    data-testid={`cg-edge-${edge.id}`}
+                    d={d}
                     fill="none"
                     stroke={highlighted ? edgeHighlight : edgeStroke}
                     strokeWidth={highlighted ? 2.2 : 1.4}
@@ -570,14 +677,14 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                 );
               })}
 
-              {layout.positions.map(({ node, x, y }) => {
+              {layout.positions.map(({ node, x, y }, idx) => {
                 const palette = statusColors[node.status] ?? statusColors.recommended;
                 const isSelected = selectedNode?.nodeId === node.nodeId;
-                const label =
-                  node.title.length > 22 ? `${node.title.slice(0, 21)}…` : node.title;
+                const label = truncateSvgNodeTitle(node.title, 24);
                 const sub = `${node.year ?? "—"} · ${t("research.search.citationsCount", {
                   count: node.citationCount,
                 })}`;
+                const clipId = `${clipPrefix}_node_clip_${idx}`;
                 return (
                   <g
                     key={node.nodeId}
@@ -586,6 +693,7 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                     data-testid={`cg-node-${node.nodeId}`}
                     data-status={node.status}
                     onClick={() => setSelectedNodeId(node.nodeId)}
+                    onDoubleClick={() => handleLocateOrOpenNode(node)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
@@ -594,22 +702,25 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                     }}
                     className="cursor-pointer focus:outline-none"
                   >
+                    <title>{node.title}</title>
                     <rect
                       x={x}
                       y={y}
-                      width={200}
-                      height={64}
+                      width={NODE_WIDTH}
+                      height={NODE_HEIGHT}
                       rx={10}
                       fill={palette.fill}
                       stroke={palette.stroke}
                       strokeWidth={isSelected ? 3 : 1.5}
                     />
-                    <text x={x + 12} y={y + 26} fontSize={13} fontWeight={600} fill={textPrimary}>
-                      {label}
-                    </text>
-                    <text x={x + 12} y={y + 46} fontSize={11} fill={textSecondary}>
-                      {sub}
-                    </text>
+                    <g clipPath={`url(#${clipId})`}>
+                      <text x={x + 12} y={y + 26} fontSize={13} fontWeight={600} fill={textPrimary}>
+                        {label}
+                      </text>
+                      <text x={x + 12} y={y + 46} fontSize={11} fill={textSecondary}>
+                        {sub}
+                      </text>
+                    </g>
                   </g>
                 );
               })}
@@ -700,13 +811,34 @@ export function CitationGraphView({ projectId, paperId }: CitationGraphViewProps
                     </Button>
                   )}
 
+                  {selectedLibraryPaper?.materialId && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid="cg-open-reader-btn"
+                      onClick={() => navigate(`/reader/${selectedLibraryPaper.materialId}`)}
+                    >
+                      <BookOpen className="size-3.5" />
+                      {t("research.search.openReader")}
+                    </Button>
+                  )}
+
                   {selectedNode.paperId && selectedNode.status !== "recommended" && (
                     <Button
                       type="button"
                       size="sm"
                       variant="outline"
                       data-testid="cg-open-in-library-btn"
-                      onClick={() => navigate("/research?tab=library")}
+                      onClick={() => {
+                        const params = new URLSearchParams({
+                          tab: "library",
+                          paperId: selectedNode.paperId!,
+                        });
+                        if (selectedNode.title.trim()) {
+                          params.set("search", selectedNode.title.trim());
+                        }
+                        navigate(`/research?${params.toString()}`);
+                      }}
                     >
                       {t("research.graph.openInLibrary")}
                     </Button>

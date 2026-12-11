@@ -1,8 +1,10 @@
 import { useEffect, useId, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Code2, Layers, Sparkles, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/form";
@@ -35,7 +37,11 @@ export function InteractiveStudioModal({
   ...rest
 }: InteractiveStudioModalProps) {
   if (!isOpen) return null;
-  return <InteractiveStudioModalInner {...rest} />;
+  const modal = <InteractiveStudioModalInner {...rest} />;
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(modal, document.body);
+  }
+  return modal;
 }
 
 function InteractiveStudioModalInner({
@@ -58,6 +64,8 @@ function InteractiveStudioModalInner({
   const [rawHtml, setRawHtml] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [pendingDeleteTemplate, setPendingDeleteTemplate] =
+    useState<InteractiveTemplateView | null>(null);
 
   const templatesQuery = useQuery({
     queryKey: ["interactiveTemplates"],
@@ -117,21 +125,27 @@ function InteractiveStudioModalInner({
       setStatusMsg(null);
     },
     onSuccess: async () => {
+      setPendingDeleteTemplate(null);
       setStatusMsg(t("interactive.templateDeleted"));
       await qc.invalidateQueries({ queryKey: ["interactiveTemplates"] });
     },
-    onError: (err) => setErrorMsg(errorText(err)),
+    onError: (err) => {
+      setPendingDeleteTemplate(null);
+      setErrorMsg(errorText(err));
+    },
   });
+
+  const isBusy = createMutation.isPending || deleteTemplateMutation.isPending;
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !createMutation.isPending && !deleteTemplateMutation.isPending) {
+      if (e.key === "Escape" && !pendingDeleteTemplate && !isBusy) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [createMutation.isPending, deleteTemplateMutation.isPending, onClose]);
+  }, [isBusy, onClose, pendingDeleteTemplate]);
 
   const builtinTemplates = templates.filter((tpl) => tpl.source === "builtin");
   const customTemplates = templates.filter((tpl) => tpl.source !== "builtin");
@@ -144,45 +158,46 @@ function InteractiveStudioModalInner({
         : false;
 
   return (
-    <div
-      data-testid="interactive-studio-modal-backdrop"
-      className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !createMutation.isPending) {
-          onClose();
-        }
-      }}
-    >
+    <>
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        data-testid="interactive-studio-modal"
-        className="ks-glass-dense flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border"
+        data-testid="interactive-studio-modal-backdrop"
+        className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+        onClick={(e) => {
+          if (e.target === e.currentTarget && !isBusy && !pendingDeleteTemplate) {
+            onClose();
+          }
+        }}
       >
-        <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <Sparkles className="size-4 text-primary" />
-              <h2 id={titleId} className="text-base font-semibold">
-                {t("interactive.studio")}
-              </h2>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+          data-testid="interactive-studio-modal"
+          className="ks-glass-dense flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border"
+        >
+          <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <Sparkles className="size-4 text-primary" />
+                <h2 id={titleId} className="text-base font-semibold">
+                  {t("interactive.studio")}
+                </h2>
+              </div>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t("interactive.studioDesc")}
+              </p>
             </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              {t("interactive.studioDesc")}
-            </p>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t("common.close")}
+              disabled={isBusy}
+              onClick={onClose}
+            >
+              <X className="size-4" />
+            </Button>
           </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={t("common.close")}
-            disabled={createMutation.isPending}
-            onClick={onClose}
-          >
-            <X className="size-4" />
-          </Button>
-        </div>
 
         <div className="flex items-center gap-1 border-b border-border bg-muted/30 px-5 py-2">
           <button
@@ -412,7 +427,7 @@ function InteractiveStudioModalInner({
                             size="sm"
                             data-testid={`interactive-delete-template-${tpl.id}`}
                             disabled={deleteTemplateMutation.isPending}
-                            onClick={() => deleteTemplateMutation.mutate(tpl.id)}
+                            onClick={() => setPendingDeleteTemplate(tpl)}
                           >
                             <Trash2 className="size-3.5 text-destructive" />
                             {t("interactive.deleteTemplate")}
@@ -446,30 +461,56 @@ function InteractiveStudioModalInner({
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
-          <Button
-            type="button"
-            variant="outline"
-            disabled={createMutation.isPending}
-            onClick={onClose}
-          >
-            {t("common.close")}
-          </Button>
-          {tab !== "manage" && (
+          <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
             <Button
               type="button"
-              data-testid="interactive-generate-btn"
-              disabled={!canSubmit || createMutation.isPending}
-              onClick={() => createMutation.mutate()}
+              variant="outline"
+              disabled={isBusy}
+              onClick={onClose}
             >
-              <Sparkles className="size-4" />
-              {createMutation.isPending
-                ? t("interactive.generating")
-                : t("interactive.generate")}
+              {t("common.close")}
             </Button>
-          )}
+            {tab !== "manage" && (
+              <Button
+                type="button"
+                data-testid="interactive-generate-btn"
+                disabled={!canSubmit || isBusy}
+                onClick={() => createMutation.mutate()}
+              >
+                <Sparkles className="size-4" />
+                {createMutation.isPending
+                  ? t("interactive.generating")
+                  : t("interactive.generate")}
+              </Button>
+            )}
+          </div>
         </div>
       </div>
-    </div>
+
+      <ConfirmModal
+        isOpen={Boolean(pendingDeleteTemplate)}
+        title={t("interactive.deleteTemplate")}
+        description={t("interactive.deleteTemplateConfirm", {
+          name: pendingDeleteTemplate
+            ? pickLocalizedText(
+                pendingDeleteTemplate.name,
+                i18n.language,
+                pendingDeleteTemplate.slug,
+              )
+            : "",
+        })}
+        isPending={deleteTemplateMutation.isPending}
+        onCancel={() => {
+          if (!deleteTemplateMutation.isPending) {
+            setPendingDeleteTemplate(null);
+          }
+        }}
+        onConfirm={() => {
+          if (pendingDeleteTemplate) {
+            deleteTemplateMutation.mutate(pendingDeleteTemplate.id);
+          }
+        }}
+      />
+    </>
   );
 }

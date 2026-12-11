@@ -10,6 +10,7 @@ export interface FlashcardItem {
 export interface FlashcardsData {
   title: string;
   subtitle?: string;
+  lang?: string;
   cards: FlashcardItem[];
 }
 

@@ -10,6 +10,7 @@ export interface DerivationStep {
 export interface StepDerivationData {
   title: string;
   subtitle?: string;
+  lang?: string;
   problem: string;
   conclusion?: string;
   steps: DerivationStep[];

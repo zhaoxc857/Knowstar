@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,9 @@ use zip::write::SimpleFileOptions;
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+
+use super::preprocess::strip_knowstar_cite_tokens_plain;
+use super::{atomic_write_bytes, atomic_write_file};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,16 +60,56 @@ fn count_nodes(node: &MindmapNode) -> usize {
     1 + node.children.iter().map(count_nodes).sum::<usize>()
 }
 
-fn xml_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+fn is_valid_xml10_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+fn sanitize_mindmap_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .chars()
+        .filter(|&c| is_valid_xml10_char(c))
+        .collect()
+}
+
+fn xml_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in sanitize_mindmap_text(raw).chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_escape_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in sanitize_mindmap_text(raw).chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' => out.push_str("&#10;"),
+            '\t' => out.push_str("&#9;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn html_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
+    sanitize_mindmap_text(raw)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -155,14 +198,23 @@ fn build_kp_note(
     labels: MindmapLabels,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    let trimmed_summary = kp.summary.trim();
+    let stripped_cites = strip_knowstar_cite_tokens_plain(&kp.summary);
+    let cleaned_summary = sanitize_mindmap_text(stripped_cites.trim());
+    let trimmed_summary = cleaned_summary.trim();
     if !trimmed_summary.is_empty() {
         parts.push(trimmed_summary.to_string());
     }
     if let Some(prereqs) = prereq_map.get(&kp.id)
         && !prereqs.is_empty()
     {
-        parts.push(format!("{}{}", labels.prereq_prefix, prereqs.join(", ")));
+        let clean_prereqs: Vec<String> = prereqs
+            .iter()
+            .map(|p| sanitize_mindmap_text(strip_knowstar_cite_tokens_plain(p).trim()))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !clean_prereqs.is_empty() {
+            parts.push(format!("{}{}", labels.prereq_prefix, clean_prereqs.join(", ")));
+        }
     }
     if parts.is_empty() {
         None
@@ -178,7 +230,7 @@ fn kp_to_mindmap_node(
 ) -> MindmapNode {
     MindmapNode {
         id: kp.id.clone(),
-        label: kp.title.clone(),
+        label: sanitize_mindmap_text(strip_knowstar_cite_tokens_plain(&kp.title).trim()),
         note: build_kp_note(kp, prereq_map, labels),
         children: Vec::new(),
     }
@@ -484,29 +536,80 @@ fn build_mindmap_tree(
     let mut root_children: Vec<MindmapNode> = Vec::new();
 
     if !kps.is_empty() {
+        let mut kp_mat_ids: Vec<String> = Vec::new();
+        let mut seen_mats: HashSet<String> = HashSet::new();
+        let mut orphan_sec_ids: Vec<String> = Vec::new();
+        let mut seen_orphan_secs: HashSet<String> = HashSet::new();
+        let mut kp_ids: Vec<String> = Vec::with_capacity(kps.len());
+
+        for kp in &kps {
+            kp_ids.push(kp.id.clone());
+            if let Some(ref mid) = kp.material_id {
+                if seen_mats.insert(mid.clone()) {
+                    kp_mat_ids.push(mid.clone());
+                }
+            } else if let Some(ref sid) = kp.section_id
+                && seen_orphan_secs.insert(sid.clone())
+            {
+                orphan_sec_ids.push(sid.clone());
+            }
+        }
+
         let mut mat_titles: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
+        for chunk in kp_mat_ids.chunks(400) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("?{n}")).collect();
+            let sql = format!(
                 "SELECT m.id, m.title
                  FROM material m
                  JOIN course c ON c.id = m.course_id
-                 WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL",
-            )?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
+                 WHERE m.id IN ({}) AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = chunk.iter().map(|id| SqlValue::Text(id.clone()));
+            for row in stmt.query_map(params_from_iter(params), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
                 let (mid, title) = row?;
-                mat_titles.insert(mid, title);
+                mat_titles.insert(mid, sanitize_mindmap_text(&title));
             }
         }
+
+        let mut sec_mat_ids = kp_mat_ids;
+        for chunk in orphan_sec_ids.chunks(400) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("?{n}")).collect();
+            let sql = format!(
+                "SELECT DISTINCT material_id FROM section WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = chunk.iter().map(|id| SqlValue::Text(id.clone()));
+            for row in stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))? {
+                let mid = row?;
+                if seen_mats.insert(mid.clone()) {
+                    sec_mat_ids.push(mid);
+                }
+            }
+        }
+
         let mut sec_map: HashMap<String, SectionRow> = HashMap::new();
         let mut sec_ordered_ids: Vec<String> = Vec::new();
-        {
-            let mut stmt = conn.prepare("SELECT id, parent_id, title FROM section ORDER BY ord ASC, id ASC")?;
-            for row in stmt.query_map([], |r| {
+        for chunk in sec_mat_ids.chunks(400) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("?{n}")).collect();
+            let sql = format!(
+                "SELECT id, parent_id, title
+                 FROM section
+                 WHERE material_id IN ({})
+                 ORDER BY ord ASC, id ASC",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params = chunk.iter().map(|id| SqlValue::Text(id.clone()));
+            for row in stmt.query_map(params_from_iter(params), |r| {
                 Ok(SectionRow {
                     id: r.get(0)?,
                     parent_id: r.get(1)?,
-                    title: r.get(2)?,
+                    title: sanitize_mindmap_text(&r.get::<_, String>(2)?),
                 })
             })? {
                 let sec = row?;
@@ -516,21 +619,33 @@ fn build_mindmap_tree(
         }
 
         let mut prereq_map: HashMap<String, Vec<String>> = HashMap::new();
-        {
-            let mut estmt = conn.prepare(
-                "SELECT kpp.kp_id, pre.title
+        let mut prereq_edges: Vec<(String, String)> = Vec::new();
+        for chunk in kp_ids.chunks(400) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("?{n}")).collect();
+            let sql = format!(
+                "SELECT kpp.kp_id, kpp.prereq_kp_id, pre.title
                  FROM knowledge_point_prereq kpp
                  JOIN knowledge_point pre ON pre.id = kpp.prereq_kp_id
                  JOIN course prec ON prec.id = pre.course_id
                  LEFT JOIN material prem ON prem.id = pre.material_id
-                 WHERE pre.deleted_at IS NULL
+                 WHERE kpp.kp_id IN ({})
+                   AND pre.deleted_at IS NULL
                    AND prec.deleted_at IS NULL
                    AND (pre.material_id IS NULL OR prem.deleted_at IS NULL)
-                 ORDER BY kpp.strength DESC, pre.title ASC",
-            )?;
-            for row in estmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
-                let (dep_id, pre_title) = row?;
+                 ORDER BY kpp.strength DESC, pre.title ASC, kpp.kp_id ASC",
+                placeholders.join(", ")
+            );
+            let mut estmt = conn.prepare(&sql)?;
+            let params = chunk.iter().map(|id| SqlValue::Text(id.clone()));
+            for row in estmt.query_map(params_from_iter(params), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (dep_id, pre_id, pre_title) = row?;
+                prereq_edges.push((pre_id, dep_id.clone()));
                 let list = prereq_map.entry(dep_id).or_default();
                 if !list.contains(&pre_title) {
                     list.push(pre_title);
@@ -591,10 +706,7 @@ fn build_mindmap_tree(
             let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
             let mut has_parent: HashSet<String> = HashSet::new();
 
-            let mut estmt = conn.prepare("SELECT prereq_kp_id, kp_id FROM knowledge_point_prereq")?;
-            for row in estmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
-                let (pre, dep) = row?;
+            for (pre, dep) in prereq_edges {
                 if kp_map.contains_key(&pre) && kp_map.contains_key(&dep) && has_parent.insert(dep.clone()) {
                     children_map.entry(pre).or_default().push(dep);
                 }
@@ -631,7 +743,9 @@ fn build_mindmap_tree(
                     .unwrap_or_default();
                 Some(MindmapNode {
                     id: kp.id.clone(),
-                    label: kp.title.clone(),
+                    label: sanitize_mindmap_text(
+                        strip_knowstar_cite_tokens_plain(&kp.title).trim(),
+                    ),
                     note: build_kp_note(kp, prereq_map, labels),
                     children,
                 })
@@ -782,7 +896,7 @@ fn build_mindmap_tree(
 
     Ok(MindmapNode {
         id: Uuid::now_v7().to_string(),
-        label: root_title,
+        label: sanitize_mindmap_text(&root_title),
         note: None,
         children: root_children,
     })
@@ -1020,7 +1134,7 @@ fn to_xmind_topic(node: &MindmapNode) -> serde_json::Value {
     obj
 }
 
-fn write_xmind_zip(root: &MindmapNode, output_path: &PathBuf) -> AppResult<u64> {
+fn write_xmind_zip(root: &MindmapNode, output_path: &Path) -> AppResult<u64> {
     let sheet_id = Uuid::now_v7().to_string();
     let content = serde_json::json!([
         {
@@ -1043,40 +1157,39 @@ fn write_xmind_zip(root: &MindmapNode, output_path: &PathBuf) -> AppResult<u64> 
         }
     });
 
-    let file = std::fs::File::create(output_path).map_err(|e| {
-        AppError::export_failed(format!(
-            "Failed to create XMind file {}: {e}",
-            output_path.display()
-        ))
-    })?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let content_bytes = serde_json::to_vec_pretty(&content)?;
+    let metadata_bytes = serde_json::to_vec_pretty(&metadata)?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
 
-    zip.start_file("content.json", opts)
-        .map_err(|e| AppError::export_failed(format!("XMind zip error: {e}")))?;
-    zip.write_all(serde_json::to_string_pretty(&content)?.as_bytes())?;
+    atomic_write_file(output_path, |file| {
+        let mut zip = zip::ZipWriter::new(&mut *file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    zip.start_file("metadata.json", opts)
-        .map_err(|e| AppError::export_failed(format!("XMind zip error: {e}")))?;
-    zip.write_all(serde_json::to_string_pretty(&metadata)?.as_bytes())?;
+        zip.start_file("content.json", opts)
+            .map_err(|e| AppError::export_failed(format!("XMind zip error: {e}")))?;
+        zip.write_all(&content_bytes)?;
 
-    zip.start_file("manifest.json", opts)
-        .map_err(|e| AppError::export_failed(format!("XMind zip error: {e}")))?;
-    zip.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
+        zip.start_file("metadata.json", opts)
+            .map_err(|e| AppError::export_failed(format!("XMind zip error: {e}")))?;
+        zip.write_all(&metadata_bytes)?;
 
-    zip.finish()
-        .map_err(|e| AppError::export_failed(format!("XMind zip finish error: {e}")))?;
+        zip.start_file("manifest.json", opts)
+            .map_err(|e| AppError::export_failed(format!("XMind zip error: {e}")))?;
+        zip.write_all(&manifest_bytes)?;
 
-    Ok(std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
+        zip.finish()
+            .map_err(|e| AppError::export_failed(format!("XMind zip finish error: {e}")))?;
+        Ok(())
+    })
 }
 
 fn write_opml_outline(out: &mut String, node: &MindmapNode, indent: usize) {
     let pad = " ".repeat(indent);
-    let text_attr = xml_escape(&node.label);
+    let text_attr = xml_escape_attr(&node.label);
     let note_attr = node
         .note
         .as_deref()
-        .map(|n| format!(" _note=\"{}\"", xml_escape(n)))
+        .map(|n| format!(" _note=\"{}\"", xml_escape_attr(n)))
         .unwrap_or_default();
 
     if node.children.is_empty() {
@@ -1094,7 +1207,10 @@ fn render_opml(root: &MindmapNode) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<opml version=\"2.0\">\n");
     out.push_str("  <head>\n");
-    out.push_str(&format!("    <title>{}</title>\n", xml_escape(&root.label)));
+    out.push_str(&format!(
+        "    <title>{}</title>\n",
+        xml_escape_text(&root.label)
+    ));
     out.push_str("  </head>\n");
     out.push_str("  <body>\n");
     write_opml_outline(&mut out, root, 4);
@@ -1123,16 +1239,6 @@ pub fn export_mindmap_with_locale(
             output_path.display()
         )));
     }
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to create export directory {}: {e}",
-                parent.display()
-            ))
-        })?;
-    }
 
     let (root, labels) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
@@ -1145,24 +1251,12 @@ pub fn export_mindmap_with_locale(
     let bytes_written = match req.format {
         MindmapFormat::MarkmapHtml => {
             let html = render_markmap_html(&root, labels)?;
-            std::fs::write(&output_path, html.as_bytes()).map_err(|e| {
-                AppError::export_failed(format!(
-                    "Failed to write Markmap HTML {}: {e}",
-                    output_path.display()
-                ))
-            })?;
-            html.len() as u64
+            atomic_write_bytes(&output_path, html.as_bytes())?
         }
         MindmapFormat::Xmind => write_xmind_zip(&root, &output_path)?,
         MindmapFormat::Opml => {
             let opml = render_opml(&root);
-            std::fs::write(&output_path, opml.as_bytes()).map_err(|e| {
-                AppError::export_failed(format!(
-                    "Failed to write OPML {}: {e}",
-                    output_path.display()
-                ))
-            })?;
-            opml.len() as u64
+            atomic_write_bytes(&output_path, opml.as_bytes())?
         }
     };
 
@@ -1495,5 +1589,96 @@ mod tests {
         assert!(opml.contains("ZeroCycleA"));
         assert!(opml.contains("ZeroCycleB"));
         assert!(opml.contains("ZeroSelfCycle"));
+    }
+
+    #[test]
+    fn mindmap_strips_cite_tokens_encodes_opml_newlines_and_strips_xml_ctrl_chars() {
+        use quick_xml::Reader as XmlReader;
+        use quick_xml::events::Event;
+
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_db(&data_dir.join("mindmap_clean.db")).unwrap();
+        let course = course_create(&conn, "Clean\x07 Course", None).unwrap();
+        let other_course = course_create(&conn, "Unrelated Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('kp_1', ?1, 'Eigenvalues\x01 [[cite:ck_1|p.2]]', 'Line one [[cite:0193aaaa-bbbb-cccc-dddd-eeeeeeeeeeee|p.4]].\nLine\x02 two $[[cite:ck_2]]$.', ?2, ?2),
+                    ('kp_2', ?1, 'Matrices', 'Foundation', ?2, ?2),
+                    ('kp_other', ?3, 'OtherSecretKP', 'Should never be scanned', ?2, ?2)",
+            params![course.id, now, other_course.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength) VALUES ('kp_1', 'kp_2', 1.0)",
+            [],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir,
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        let opml_path = dir.path().join("clean.opml");
+        export_mindmap_with_locale(
+            &state,
+            ExportMindmapRequest {
+                course_id: Some(course.id),
+                material_id: None,
+                plan_id: None,
+                format: MindmapFormat::Opml,
+                output_path: opml_path.to_string_lossy().into_owned(),
+                title: None,
+            },
+            Some("en-US"),
+        )
+        .unwrap();
+
+        let opml = std::fs::read_to_string(&opml_path).unwrap();
+        assert!(!opml.contains("[[cite:"), "OPML leaked [[cite:: {opml}");
+        assert!(!opml.contains("0193aaaa"), "OPML leaked chunk UUID: {opml}");
+        assert!(!opml.contains("OtherSecretKP"));
+        assert!(!opml.contains('\x01') && !opml.contains('\x02') && !opml.contains('\x07'));
+        assert!(
+            opml.contains("&#10;"),
+            "OPML multi-line _note attribute must encode newlines as &#10;: {opml}"
+        );
+
+        // Parse with strict XML reader and verify _note attribute decodes back with preserved newlines
+        let mut reader = XmlReader::from_str(&opml);
+        let mut found_note = None;
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Start(e) | Event::Empty(e) => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "_note" {
+                            found_note = Some(
+                                a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    .unwrap()
+                                    .into_owned(),
+                            );
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        let note = found_note.expect("expected _note attribute on KP outline");
+        assert!(note.contains("Line one.\nLine two.\nPrerequisites: Matrices"), "got note: {note:?}");
     }
 }

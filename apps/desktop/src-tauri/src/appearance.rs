@@ -22,7 +22,16 @@ const MAX_WORKSHOP_PROJECT_JSON_BYTES: u64 = 512 * 1024;
 const MAX_WORKSHOP_VDF_BYTES: u64 = 1024 * 1024;
 const MAX_WORKSHOP_SCAN_ITEMS: usize = 500;
 const KS_MEDIA_MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
-const KS_MEDIA_MAX_UNRANGED_BYTES: u64 = 16 * 1024 * 1024;
+const KS_MEDIA_ALLOWED_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:1420",
+    "http://127.0.0.1:1420",
+    "ks-media://localhost",
+    "http://ks-media.localhost",
+    "https://ks-media.localhost",
+];
 
 static APPEARANCE_CACHE: OnceLock<Mutex<HashMap<String, AppearanceSettings>>> = OnceLock::new();
 
@@ -365,6 +374,30 @@ pub fn wallpaper_list(conn: &Connection) -> AppResult<Vec<WallpaperRecord>> {
     Ok(existing)
 }
 
+pub fn wallpaper_list_from_state(state: &AppState) -> AppResult<Vec<WallpaperRecord>> {
+    let records = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        load_wallpaper_records(&conn)?
+    };
+    let total_before = records.len();
+    let existing: Vec<WallpaperRecord> = records
+        .into_iter()
+        .filter(|rec| Path::new(&rec.file_path).is_file())
+        .collect();
+    if existing.len() != total_before {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let latest = load_wallpaper_records(&conn)?;
+        let existing_ids: HashSet<&str> = existing.iter().map(|r| r.id.as_str()).collect();
+        let pruned: Vec<WallpaperRecord> = latest
+            .into_iter()
+            .filter(|rec| existing_ids.contains(rec.id.as_str()) || Path::new(&rec.file_path).is_file())
+            .collect();
+        save_wallpaper_records(&conn, &pruned)?;
+        return Ok(pruned);
+    }
+    Ok(existing)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RasterFormat {
     Png,
@@ -648,11 +681,10 @@ fn read_header_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result
     Ok(filled)
 }
 
-pub fn wallpaper_import(
-    conn: &Connection,
+fn stage_wallpaper_import_file(
     data_dir: &Path,
     source_path: &str,
-) -> AppResult<WallpaperRecord> {
+) -> AppResult<(WallpaperRecord, PathBuf)> {
     let trimmed = source_path.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("Wallpaper path cannot be empty"));
@@ -731,7 +763,7 @@ pub fn wallpaper_import(
         }
 
         let record = WallpaperRecord {
-            id: id.clone(),
+            id,
             name: display_name,
             file_path: dest_path.to_string_lossy().into_owned(),
             mime: video_fmt.mime().to_string(),
@@ -742,14 +774,7 @@ pub fn wallpaper_import(
             created_at: now_millis(),
         };
 
-        let mut records = load_wallpaper_records(conn)?;
-        records.insert(0, record.clone());
-        if let Err(err) = save_wallpaper_records(conn, &records) {
-            let _ = std::fs::remove_file(&dest_path);
-            return Err(err);
-        }
-
-        return Ok(record);
+        return Ok((record, dest_path));
     }
 
     let format = RasterFormat::from_extension(ext)?;
@@ -790,7 +815,7 @@ pub fn wallpaper_import(
     }
 
     let record = WallpaperRecord {
-        id: id.clone(),
+        id,
         name: display_name,
         file_path: dest_path.to_string_lossy().into_owned(),
         mime: format.mime().to_string(),
@@ -801,13 +826,52 @@ pub fn wallpaper_import(
         created_at: now_millis(),
     };
 
-    let mut records = load_wallpaper_records(conn)?;
+    Ok((record, dest_path))
+}
+
+fn commit_wallpaper_record(
+    conn: &Connection,
+    record: &WallpaperRecord,
+    dest_path: &Path,
+) -> AppResult<()> {
+    let mut records = match load_wallpaper_records(conn) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = std::fs::remove_file(dest_path);
+            return Err(err);
+        }
+    };
     records.insert(0, record.clone());
     if let Err(err) = save_wallpaper_records(conn, &records) {
-        let _ = std::fs::remove_file(&dest_path);
+        let _ = std::fs::remove_file(dest_path);
         return Err(err);
     }
+    Ok(())
+}
 
+pub fn wallpaper_import(
+    conn: &Connection,
+    data_dir: &Path,
+    source_path: &str,
+) -> AppResult<WallpaperRecord> {
+    let (record, dest_path) = stage_wallpaper_import_file(data_dir, source_path)?;
+    commit_wallpaper_record(conn, &record, &dest_path)?;
+    Ok(record)
+}
+
+pub fn wallpaper_import_from_state(
+    state: &AppState,
+    source_path: &str,
+) -> AppResult<WallpaperRecord> {
+    let (record, dest_path) = stage_wallpaper_import_file(&state.data_dir, source_path)?;
+    let conn = match state.db.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(AppError::db("DB lock poisoned"));
+        }
+    };
+    commit_wallpaper_record(&conn, &record, &dest_path)?;
     Ok(record)
 }
 
@@ -822,28 +886,24 @@ impl FlushExt for std::fs::File {
     }
 }
 
-pub fn wallpaper_delete(conn: &Connection, data_dir: &Path, id: &str) -> AppResult<()> {
-    let trimmed_id = id.trim();
-    if trimmed_id.is_empty() {
-        return Err(AppError::invalid_input("Wallpaper id cannot be empty"));
+fn remove_confined_wallpaper_file(data_dir: &Path, removed_file_path: &str) {
+    let dir = wallpapers_dir(data_dir);
+    if dir.exists()
+        && let Ok(canonical_dir) = std::fs::canonicalize(&dir)
+        && let Ok(canonical_file) = std::fs::canonicalize(removed_file_path)
+        && canonical_file.starts_with(&canonical_dir)
+    {
+        let _ = std::fs::remove_file(canonical_file);
     }
+}
 
+fn detach_wallpaper_record_in_db(conn: &Connection, trimmed_id: &str) -> AppResult<WallpaperRecord> {
     let mut records = load_wallpaper_records(conn)?;
     let Some(idx) = records.iter().position(|r| r.id == trimmed_id) else {
         return Err(AppError::file_not_found(trimmed_id));
     };
     let removed = records.remove(idx);
-
     save_wallpaper_records(conn, &records)?;
-
-    let dir = wallpapers_dir(data_dir);
-    if dir.exists()
-        && let Ok(canonical_dir) = std::fs::canonicalize(&dir)
-        && let Ok(canonical_file) = std::fs::canonicalize(&removed.file_path)
-        && canonical_file.starts_with(&canonical_dir)
-    {
-        let _ = std::fs::remove_file(canonical_file);
-    }
 
     let current = get_appearance(conn)?;
     if current.wallpaper_kind == WallpaperKind::Local
@@ -857,7 +917,51 @@ pub fn wallpaper_delete(conn: &Connection, data_dir: &Path, id: &str) -> AppResu
         set_appearance(conn, &fallback)?;
     }
 
+    Ok(removed)
+}
+
+pub fn wallpaper_delete(conn: &Connection, data_dir: &Path, id: &str) -> AppResult<()> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err(AppError::invalid_input("Wallpaper id cannot be empty"));
+    }
+    let removed = detach_wallpaper_record_in_db(conn, trimmed_id)?;
+    remove_confined_wallpaper_file(data_dir, &removed.file_path);
     Ok(())
+}
+
+pub fn wallpaper_delete_from_state(state: &AppState, id: &str) -> AppResult<()> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err(AppError::invalid_input("Wallpaper id cannot be empty"));
+    }
+    let removed = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        detach_wallpaper_record_in_db(&conn, trimmed_id)?
+    };
+    remove_confined_wallpaper_file(&state.data_dir, &removed.file_path);
+    Ok(())
+}
+
+fn read_confined_wallpaper_bytes(
+    data_dir: &Path,
+    record_id: &str,
+    record_file_path: &str,
+) -> AppResult<Vec<u8>> {
+    let dir = wallpapers_dir(data_dir);
+    let canonical_dir = std::fs::canonicalize(&dir)
+        .map_err(|_| AppError::file_not_found("Wallpapers directory missing"))?;
+    let target = PathBuf::from(record_file_path);
+    let canonical_target =
+        std::fs::canonicalize(&target).map_err(|_| AppError::file_not_found(record_id))?;
+
+    if !canonical_target.starts_with(&canonical_dir) {
+        return Err(AppError::invalid_input(
+            "Wallpaper file path escapes wallpapers directory",
+        ));
+    }
+
+    Ok(std::fs::read(&canonical_target)?)
 }
 
 pub fn wallpaper_read_bytes(
@@ -876,20 +980,25 @@ pub fn wallpaper_read_bytes(
         .find(|r| r.id == trimmed_id)
         .ok_or_else(|| AppError::file_not_found(trimmed_id))?;
 
-    let dir = wallpapers_dir(data_dir);
-    let canonical_dir = std::fs::canonicalize(&dir)
-        .map_err(|_| AppError::file_not_found("Wallpapers directory missing"))?;
-    let target = PathBuf::from(&record.file_path);
-    let canonical_target = std::fs::canonicalize(&target)
-        .map_err(|_| AppError::file_not_found(&record.id))?;
+    read_confined_wallpaper_bytes(data_dir, &record.id, &record.file_path)
+}
 
-    if !canonical_target.starts_with(&canonical_dir) {
-        return Err(AppError::invalid_input(
-            "Wallpaper file path escapes wallpapers directory",
-        ));
+pub fn wallpaper_read_bytes_from_state(state: &AppState, id: &str) -> AppResult<Vec<u8>> {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return Err(AppError::invalid_input("Wallpaper id cannot be empty"));
     }
 
-    Ok(std::fs::read(&canonical_target)?)
+    let record = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let records = load_wallpaper_records(&conn)?;
+        records
+            .into_iter()
+            .find(|r| r.id == trimmed_id)
+            .ok_or_else(|| AppError::file_not_found(trimmed_id))?
+    };
+
+    read_confined_wallpaper_bytes(&state.data_dir, &record.id, &record.file_path)
 }
 
 // ============================================================================
@@ -1355,15 +1464,13 @@ pub fn wallpaper_engine_scan_with_roots(
     parsed_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
 
     let mut items = Vec::with_capacity(parsed_items.len());
+    let mut next_cache = HashMap::with_capacity(parsed_items.len());
+    for (_, item, verified) in parsed_items {
+        next_cache.insert(item.id.clone(), verified);
+        items.push(item);
+    }
     if let Ok(mut cache) = workshop_asset_cache().lock() {
-        for (_, item, verified) in parsed_items {
-            cache.insert(item.id.clone(), verified);
-            items.push(item);
-        }
-    } else {
-        for (_, item, _) in parsed_items {
-            items.push(item);
-        }
+        *cache = next_cache;
     }
 
     WallpaperEngineScanResult {
@@ -1372,27 +1479,50 @@ pub fn wallpaper_engine_scan_with_roots(
     }
 }
 
-pub fn wallpaper_engine_scan(
-    conn: &Connection,
+fn collect_workshop_custom_dirs(
     custom_dir: Option<&str>,
-) -> AppResult<WallpaperEngineScanResult> {
+    saved_custom_dir: Option<&str>,
+) -> Vec<PathBuf> {
     let mut custom_dirs = Vec::new();
     if let Some(dir) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
         custom_dirs.push(PathBuf::from(dir));
     }
-    if let Ok(app) = get_appearance(conn)
-        && let Some(saved_dir) = app
-            .workshop_custom_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
+    if let Some(saved_dir) = saved_custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(saved_dir);
         if !custom_dirs.contains(&pb) {
             custom_dirs.push(pb);
         }
     }
+    custom_dirs
+}
 
+pub fn wallpaper_engine_scan(
+    conn: &Connection,
+    custom_dir: Option<&str>,
+) -> AppResult<WallpaperEngineScanResult> {
+    let saved_dir = get_appearance(conn)
+        .ok()
+        .and_then(|app| app.workshop_custom_dir);
+    let custom_dirs = collect_workshop_custom_dirs(custom_dir, saved_dir.as_deref());
+    let steam_roots = default_os_steam_roots();
+    Ok(wallpaper_engine_scan_with_roots(
+        &steam_roots,
+        &custom_dirs,
+        false,
+    ))
+}
+
+pub fn wallpaper_engine_scan_from_state(
+    state: &AppState,
+    custom_dir: Option<&str>,
+) -> AppResult<WallpaperEngineScanResult> {
+    let saved_dir = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        get_appearance(&conn)
+            .ok()
+            .and_then(|app| app.workshop_custom_dir)
+    };
+    let custom_dirs = collect_workshop_custom_dirs(custom_dir, saved_dir.as_deref());
     let steam_roots = default_os_steam_roots();
     Ok(wallpaper_engine_scan_with_roots(
         &steam_roots,
@@ -1508,41 +1638,49 @@ fn mime_for_media_path(path: &Path, fallback: Option<&str>) -> &'static str {
     }
 }
 
-fn build_ks_media_error_response(status: u16, msg: &str) -> tauri::http::Response<Vec<u8>> {
-    tauri::http::Response::builder()
+fn resolve_ks_media_cors_origin(
+    req: &tauri::http::Request<Vec<u8>>,
+) -> Result<&'static str, ()> {
+    if let Some(raw_origin) = req.headers().get("origin") {
+        let origin_str = raw_origin.to_str().map_err(|_| ())?.trim().trim_end_matches('/');
+        for &allowed in KS_MEDIA_ALLOWED_ORIGINS {
+            if origin_str.eq_ignore_ascii_case(allowed) {
+                return Ok(allowed);
+            }
+        }
+        return Err(());
+    }
+    let uri_str = req.uri().to_string();
+    if uri_str.starts_with("http://") || uri_str.starts_with("https://") {
+        Ok("http://tauri.localhost")
+    } else {
+        Ok("tauri://localhost")
+    }
+}
+
+fn build_ks_media_error_response(
+    cors_origin: Option<&'static str>,
+    status: u16,
+    msg: &str,
+) -> tauri::http::Response<Vec<u8>> {
+    let mut builder = tauri::http::Response::builder()
         .status(status)
         .header("Content-Type", "text/plain; charset=utf-8")
         .header("X-Content-Type-Options", "nosniff")
-        .header("Access-Control-Allow-Origin", "*")
+        .header("Vary", "Origin");
+    if let Some(origin) = cors_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
         .body(msg.as_bytes().to_vec())
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
-fn resolve_workshop_asset_on_demand(
-    conn: &Connection,
-    workshop_id: &str,
-    want_preview: bool,
-) -> Option<PathBuf> {
-    if let Ok(cache) = workshop_asset_cache().lock()
-        && let Some(entry) = cache.get(workshop_id)
-    {
-        let candidate = if want_preview {
-            entry.preview_path.as_ref()
-        } else {
-            entry.media_path.as_ref().or(entry.preview_path.as_ref())
-        }?;
-        if let Ok(canon_asset) = std::fs::canonicalize(candidate)
-            && canon_asset.is_file()
-            && canon_asset.starts_with(&entry.canonical_item_dir)
-        {
-            return Some(canon_asset);
-        }
-    }
-
-    // Cold-start fallback: locate `<workshop_id>` under verified roots and populate cache
-    let _ = wallpaper_engine_scan(conn, None).ok()?;
-    let cache = workshop_asset_cache().lock().ok()?;
-    let entry = cache.get(workshop_id)?;
+fn lookup_cached_workshop_asset(workshop_id: &str, want_preview: bool) -> Option<PathBuf> {
+    let entry = {
+        let cache = workshop_asset_cache().lock().ok()?;
+        cache.get(workshop_id)?.clone()
+    };
     let candidate = if want_preview {
         entry.preview_path.as_ref()
     } else {
@@ -1554,6 +1692,20 @@ fn resolve_workshop_asset_on_demand(
     } else {
         None
     }
+}
+
+fn resolve_workshop_asset_on_demand_from_state(
+    state: &AppState,
+    workshop_id: &str,
+    want_preview: bool,
+) -> Option<PathBuf> {
+    if let Some(cached) = lookup_cached_workshop_asset(workshop_id, want_preview) {
+        return Some(cached);
+    }
+
+    // Cold-start fallback: read saved custom dir under brief DB lock, scan disks unlocked
+    let _ = wallpaper_engine_scan_from_state(state, None).ok()?;
+    lookup_cached_workshop_asset(workshop_id, want_preview)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1608,76 +1760,115 @@ pub fn handle_ks_media_request(
     state: &AppState,
     req: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
+    let Ok(cors_origin) = resolve_ks_media_cors_origin(req) else {
+        return build_ks_media_error_response(None, 403, "Disallowed ks-media request origin");
+    };
+
     if req.method() == tauri::http::Method::OPTIONS {
         return tauri::http::Response::builder()
             .status(204)
-            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Origin", cors_origin)
             .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
             .header("Access-Control-Allow-Headers", "Range")
             .header("Accept-Ranges", "bytes")
+            .header("Vary", "Origin")
             .body(Vec::new())
             .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
     }
 
     let uri_str = req.uri().to_string();
     let Some(route) = parse_ks_media_uri(&uri_str) else {
-        return build_ks_media_error_response(400, "Invalid ks-media URI");
+        return build_ks_media_error_response(Some(cors_origin), 400, "Invalid ks-media URI");
     };
 
-    let resolved: Result<(PathBuf, &'static str), (u16, &'static str)> = {
-        let Ok(conn) = state.db.lock() else {
-            return build_ks_media_error_response(500, "Database unavailable");
-        };
-        match route {
-            KsMediaRoute::Local { id } => {
+    let resolved: Result<(PathBuf, &'static str), (u16, &'static str)> = match route {
+        KsMediaRoute::Local { id } => {
+            let record = {
+                let Ok(conn) = state.db.lock() else {
+                    return build_ks_media_error_response(
+                        Some(cors_origin),
+                        500,
+                        "Database unavailable",
+                    );
+                };
                 let records = match load_wallpaper_records(&conn) {
                     Ok(r) => r,
-                    Err(_) => return build_ks_media_error_response(500, "Failed to load wallpapers"),
-                };
-                let Some(record) = records.into_iter().find(|r| r.id == id) else {
-                    return build_ks_media_error_response(404, "Wallpaper not found");
-                };
-                let dir = wallpapers_dir(&state.data_dir);
-                let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
-                    return build_ks_media_error_response(404, "Wallpapers directory missing");
-                };
-                let Ok(canonical_target) = std::fs::canonicalize(&record.file_path) else {
-                    return build_ks_media_error_response(404, "Wallpaper file missing");
-                };
-                if !canonical_target.starts_with(&canonical_dir) {
-                    Err((403, "Wallpaper path escapes wallpapers directory"))
-                } else {
-                    let mime = mime_for_media_path(&canonical_target, Some(&record.mime));
-                    Ok((canonical_target, mime))
-                }
-            }
-            KsMediaRoute::Workshop { id, preview } => {
-                match resolve_workshop_asset_on_demand(&conn, &id, preview) {
-                    Some(canonical_asset) => {
-                        let mime = mime_for_media_path(&canonical_asset, None);
-                        Ok((canonical_asset, mime))
+                    Err(_) => {
+                        return build_ks_media_error_response(
+                            Some(cors_origin),
+                            500,
+                            "Failed to load wallpapers",
+                        );
                     }
-                    None => Err((404, "Workshop media asset not found")),
+                };
+                match records.into_iter().find(|r| r.id == id) {
+                    Some(rec) => rec,
+                    None => {
+                        return build_ks_media_error_response(
+                            Some(cors_origin),
+                            404,
+                            "Wallpaper not found",
+                        );
+                    }
                 }
+            };
+
+            let dir = wallpapers_dir(&state.data_dir);
+            let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
+                return build_ks_media_error_response(
+                    Some(cors_origin),
+                    404,
+                    "Wallpapers directory missing",
+                );
+            };
+            let Ok(canonical_target) = std::fs::canonicalize(&record.file_path) else {
+                return build_ks_media_error_response(
+                    Some(cors_origin),
+                    404,
+                    "Wallpaper file missing",
+                );
+            };
+            if !canonical_target.starts_with(&canonical_dir) {
+                Err((403, "Wallpaper path escapes wallpapers directory"))
+            } else {
+                let mime = mime_for_media_path(&canonical_target, Some(&record.mime));
+                Ok((canonical_target, mime))
+            }
+        }
+        KsMediaRoute::Workshop { id, preview } => {
+            match resolve_workshop_asset_on_demand_from_state(state, &id, preview) {
+                Some(canonical_asset) => {
+                    let mime = mime_for_media_path(&canonical_asset, None);
+                    Ok((canonical_asset, mime))
+                }
+                None => Err((404, "Workshop media asset not found")),
             }
         }
     };
 
     let (canonical_path, mime) = match resolved {
         Ok(pair) => pair,
-        Err((code, msg)) => return build_ks_media_error_response(code, msg),
+        Err((code, msg)) => return build_ks_media_error_response(Some(cors_origin), code, msg),
     };
 
     let mut file = match std::fs::File::open(&canonical_path) {
         Ok(f) => f,
-        Err(_) => return build_ks_media_error_response(404, "Media file unavailable"),
+        Err(_) => {
+            return build_ks_media_error_response(Some(cors_origin), 404, "Media file unavailable");
+        }
     };
     let total_len = match file.metadata() {
         Ok(m) => m.len(),
-        Err(_) => return build_ks_media_error_response(500, "Failed to read media metadata"),
+        Err(_) => {
+            return build_ks_media_error_response(
+                Some(cors_origin),
+                500,
+                "Failed to read media metadata",
+            );
+        }
     };
     if total_len == 0 {
-        return build_ks_media_error_response(404, "Media file is empty");
+        return build_ks_media_error_response(Some(cors_origin), 404, "Media file is empty");
     }
 
     let is_head = req.method() == tauri::http::Method::HEAD;
@@ -1696,7 +1887,8 @@ pub fn handle_ks_media_request(
                         .header("Accept-Ranges", "bytes")
                         .header("Content-Range", format!("bytes */{total_len}"))
                         .header("X-Content-Type-Options", "nosniff")
-                        .header("Access-Control-Allow-Origin", "*")
+                        .header("Access-Control-Allow-Origin", cors_origin)
+                        .header("Vary", "Origin")
                         .body(Vec::new())
                         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
                 }
@@ -1717,7 +1909,8 @@ pub fn handle_ks_media_request(
                     .header("Accept-Ranges", "bytes")
                     .header("Content-Range", format!("bytes */{total_len}"))
                     .header("X-Content-Type-Options", "nosniff")
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Allow-Origin", cors_origin)
+                    .header("Vary", "Origin")
                     .body(Vec::new())
                     .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
             }
@@ -1727,11 +1920,19 @@ pub fn handle_ks_media_request(
         let mut buf = Vec::new();
         if !is_head {
             if file.seek(SeekFrom::Start(start)).is_err() {
-                return build_ks_media_error_response(500, "Failed to seek media file");
+                return build_ks_media_error_response(
+                    Some(cors_origin),
+                    500,
+                    "Failed to seek media file",
+                );
             }
             buf.reserve(slice_len as usize);
             if file.take(slice_len).read_to_end(&mut buf).is_err() {
-                return build_ks_media_error_response(500, "Failed to read media range");
+                return build_ks_media_error_response(
+                    Some(cors_origin),
+                    500,
+                    "Failed to read media range",
+                );
             }
         }
 
@@ -1742,7 +1943,8 @@ pub fn handle_ks_media_request(
             .header("Content-Range", format!("bytes {start}-{end}/{total_len}"))
             .header("Content-Length", slice_len.to_string())
             .header("X-Content-Type-Options", "nosniff")
-            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Origin", cors_origin)
+            .header("Vary", "Origin")
             .header(
                 "Access-Control-Expose-Headers",
                 "Accept-Ranges, Content-Range, Content-Length",
@@ -1751,50 +1953,42 @@ pub fn handle_ks_media_request(
             .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
     }
 
-    if total_len <= KS_MEDIA_MAX_UNRANGED_BYTES {
-        let mut buf = Vec::new();
-        if !is_head {
-            buf.reserve(total_len as usize);
-            if file.read_to_end(&mut buf).is_err() {
-                return build_ks_media_error_response(500, "Failed to read media file");
-            }
-        }
-        return tauri::http::Response::builder()
-            .status(200)
-            .header("Content-Type", mime)
-            .header("Accept-Ranges", "bytes")
-            .header("Content-Length", total_len.to_string())
-            .header("X-Content-Type-Options", "nosniff")
-            .header("Access-Control-Allow-Origin", "*")
-            .header(
-                "Access-Control-Expose-Headers",
-                "Accept-Ranges, Content-Length",
-            )
-            .body(buf)
-            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+    let max_unranged_bytes = if mime.starts_with("image/") {
+        MAX_WALLPAPER_BYTES as u64
+    } else {
+        MAX_VIDEO_WALLPAPER_BYTES
+    };
+    if !is_head && total_len > max_unranged_bytes {
+        return build_ks_media_error_response(
+            Some(cors_origin),
+            413,
+            "Media file exceeds maximum size for unranged request",
+        );
     }
 
-    // Large file (> 16 MiB) requested without Range header: serve bounded 2 MiB initial 206 chunk
-    let end = (KS_MEDIA_MAX_RANGE_CHUNK - 1).min(total_len - 1);
-    let slice_len = end + 1;
     let mut buf = Vec::new();
     if !is_head {
-        buf.reserve(slice_len as usize);
-        if file.take(slice_len).read_to_end(&mut buf).is_err() {
-            return build_ks_media_error_response(500, "Failed to read initial media chunk");
+        buf.reserve(total_len as usize);
+        if file.take(max_unranged_bytes).read_to_end(&mut buf).is_err() {
+            return build_ks_media_error_response(
+                Some(cors_origin),
+                500,
+                "Failed to read media file",
+            );
         }
     }
+
     tauri::http::Response::builder()
-        .status(206)
+        .status(200)
         .header("Content-Type", mime)
         .header("Accept-Ranges", "bytes")
-        .header("Content-Range", format!("bytes 0-{end}/{total_len}"))
-        .header("Content-Length", slice_len.to_string())
+        .header("Content-Length", total_len.to_string())
         .header("X-Content-Type-Options", "nosniff")
-        .header("Access-Control-Allow-Origin", "*")
+        .header("Access-Control-Allow-Origin", cors_origin)
+        .header("Vary", "Origin")
         .header(
             "Access-Control-Expose-Headers",
-            "Accept-Ranges, Content-Range, Content-Length",
+            "Accept-Ranges, Content-Length",
         )
         .body(buf)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
@@ -2232,5 +2426,94 @@ mod tests {
         let resp_w_prev = handle_ks_media_request(&state, &req_w_prev);
         assert_eq!(resp_w_prev.status().as_u16(), 200);
         assert_eq!(resp_w_prev.headers().get("Content-Type").unwrap(), "image/png");
+    }
+
+    #[test]
+    fn ks_media_serves_full_200_for_large_unranged_static_images_and_restricts_cors_origins() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let conn = open_memory().unwrap();
+        let state = build_test_app_state(conn, data_dir);
+
+        // 17 MiB PNG (> old 16 MiB unranged cutoff, <= 25 MiB MAX_WALLPAPER_BYTES)
+        let large_len = 17 * 1024 * 1024;
+        let mut large_png = minimal_png_bytes(3840, 2160);
+        large_png.resize(large_len, 0xAB);
+        let src_png = dir.path().join("uhd_wallpaper.png");
+        std::fs::write(&src_png, &large_png).unwrap();
+
+        let rec = wallpaper_import_from_state(&state, src_png.to_str().unwrap()).unwrap();
+        assert_eq!(rec.bytes_size, large_len as u64);
+
+        let req_img = tauri::http::Request::builder()
+            .method("GET")
+            .uri(format!("http://ks-media.localhost/local/{}", rec.id))
+            .header("Origin", "http://tauri.localhost")
+            .body(Vec::new())
+            .unwrap();
+        let resp_img = handle_ks_media_request(&state, &req_img);
+        assert_eq!(resp_img.status().as_u16(), 200);
+        assert_eq!(resp_img.body().len(), large_len);
+        assert_eq!(
+            resp_img.headers().get("Access-Control-Allow-Origin").unwrap(),
+            "http://tauri.localhost"
+        );
+
+        let req_dev = tauri::http::Request::builder()
+            .method("OPTIONS")
+            .uri(format!("http://ks-media.localhost/local/{}", rec.id))
+            .header("Origin", "http://localhost:1420")
+            .body(Vec::new())
+            .unwrap();
+        let resp_dev = handle_ks_media_request(&state, &req_dev);
+        assert_eq!(resp_dev.status().as_u16(), 204);
+        assert_eq!(
+            resp_dev.headers().get("Access-Control-Allow-Origin").unwrap(),
+            "http://localhost:1420"
+        );
+
+        for untrusted in ["https://evil.example", "http://ks-sandbox.localhost", "null"] {
+            let req_bad = tauri::http::Request::builder()
+                .method("GET")
+                .uri(format!("http://ks-media.localhost/local/{}", rec.id))
+                .header("Origin", untrusted)
+                .body(Vec::new())
+                .unwrap();
+            let resp_bad = handle_ks_media_request(&state, &req_bad);
+            assert_eq!(resp_bad.status().as_u16(), 403);
+            assert!(resp_bad.headers().get("Access-Control-Allow-Origin").is_none());
+        }
+    }
+
+    #[test]
+    fn workshop_rescan_atomically_replaces_asset_cache_and_evicts_uninstalled_items() {
+        let dir = tempdir().unwrap();
+        let custom_root = dir.path().join("custom_workshop");
+        let item_a = custom_root.join("2001");
+        let item_b = custom_root.join("2002");
+        std::fs::create_dir_all(&item_a).unwrap();
+        std::fs::create_dir_all(&item_b).unwrap();
+
+        for (item_dir, title) in [(&item_a, "First"), (&item_b, "Second")] {
+            std::fs::write(item_dir.join("preview.png"), minimal_png_bytes(32, 32)).unwrap();
+            std::fs::write(
+                item_dir.join("project.json"),
+                format!(r#"{{"title":"{title}","type":"scene","preview":"preview.png"}}"#),
+            )
+            .unwrap();
+        }
+
+        let first_scan =
+            wallpaper_engine_scan_with_roots(&[], std::slice::from_ref(&custom_root), false);
+        assert_eq!(first_scan.items.len(), 2);
+        assert!(workshop_asset_cache().lock().unwrap().contains_key("2001"));
+
+        std::fs::remove_dir_all(&item_a).unwrap();
+        let second_scan =
+            wallpaper_engine_scan_with_roots(&[], std::slice::from_ref(&custom_root), false);
+        assert_eq!(second_scan.items.len(), 1);
+        assert_eq!(second_scan.items[0].id, "2002");
+        assert!(!workshop_asset_cache().lock().unwrap().contains_key("2001"));
     }
 }

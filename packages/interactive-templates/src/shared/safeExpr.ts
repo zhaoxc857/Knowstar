@@ -45,6 +45,50 @@ const FUNCTIONS: Record<string, (...args: number[]) => number> = {
   clamp: (v, lo, hi) => Math.min(Math.max(v, lo), hi),
 };
 
+const FUNCTION_ARITY: Record<string, { min: number; max: number }> = {
+  sin: { min: 1, max: 1 },
+  cos: { min: 1, max: 1 },
+  tan: { min: 1, max: 1 },
+  asin: { min: 1, max: 1 },
+  acos: { min: 1, max: 1 },
+  atan: { min: 1, max: 1 },
+  atan2: { min: 2, max: 2 },
+  sinh: { min: 1, max: 1 },
+  cosh: { min: 1, max: 1 },
+  tanh: { min: 1, max: 1 },
+  exp: { min: 1, max: 1 },
+  log: { min: 1, max: 2 },
+  ln: { min: 1, max: 1 },
+  log10: { min: 1, max: 1 },
+  log2: { min: 1, max: 1 },
+  sqrt: { min: 1, max: 1 },
+  abs: { min: 1, max: 1 },
+  floor: { min: 1, max: 1 },
+  ceil: { min: 1, max: 1 },
+  round: { min: 1, max: 1 },
+  sign: { min: 1, max: 1 },
+  min: { min: 2, max: Number.POSITIVE_INFINITY },
+  max: { min: 2, max: Number.POSITIVE_INFINITY },
+  pow: { min: 2, max: 2 },
+  clamp: { min: 3, max: 3 },
+};
+
+function assertFunctionArity(fnName: string, argCount: number): void {
+  const rule = FUNCTION_ARITY[fnName];
+  if (!rule) {
+    throw new Error(`Disallowed function: ${fnName}`);
+  }
+  if (argCount < rule.min || argCount > rule.max) {
+    const expected =
+      rule.min === rule.max
+        ? `${rule.min}`
+        : Number.isFinite(rule.max)
+          ? `${rule.min}..${rule.max}`
+          : `at least ${rule.min}`;
+    throw new Error(`Function "${fnName}" expects ${expected} argument(s), got ${argCount}`);
+  }
+}
+
 export type ExprNode =
   | { kind: "number"; value: number }
   | { kind: "var"; name: string }
@@ -63,21 +107,40 @@ function tokenize(input: string): Token[] {
     }
     if ((ch >= "0" && ch <= "9") || (ch === "." && i + 1 < input.length && input[i + 1] >= "0" && input[i + 1] <= "9")) {
       let end = i;
-      let hasDot = false;
-      while (end < input.length) {
-        const c = input[end];
-        if (c >= "0" && c <= "9") {
+      while (end < input.length && input[end] >= "0" && input[end] <= "9") {
+        end++;
+      }
+      if (end < input.length && input[end] === ".") {
+        end++;
+        while (end < input.length && input[end] >= "0" && input[end] <= "9") {
           end++;
-        } else if (c === "." && !hasDot) {
-          hasDot = true;
+        }
+      }
+      if (end < input.length && input[end] === ".") {
+        throw new Error(`Invalid number literal at position ${i}`);
+      }
+      if (end < input.length && (input[end] === "e" || input[end] === "E")) {
+        end++;
+        if (end < input.length && (input[end] === "+" || input[end] === "-")) {
           end++;
-        } else if ((c === "e" || c === "E") && end > i) {
+        }
+        const expDigitsStart = end;
+        while (end < input.length && input[end] >= "0" && input[end] <= "9") {
           end++;
-          if (end < input.length && (input[end] === "+" || input[end] === "-")) {
-            end++;
-          }
-        } else {
-          break;
+        }
+        if (end === expDigitsStart) {
+          throw new Error(`Invalid exponent in number literal at position ${i}`);
+        }
+        if (
+          end < input.length &&
+          (input[end] === "." ||
+            input[end] === "e" ||
+            input[end] === "E" ||
+            (input[end] >= "a" && input[end] <= "z") ||
+            (input[end] >= "A" && input[end] <= "Z") ||
+            input[end] === "_")
+        ) {
+          throw new Error(`Invalid decimal or trailing exponent at position ${i}`);
         }
       }
       const num = Number(input.slice(i, end));
@@ -230,6 +293,7 @@ class Parser {
         if (!(close?.type === "paren" && close.value === ")")) {
           throw new Error(`Expected closing parenthesis for ${tok.value}`);
         }
+        assertFunctionArity(tok.value, args.length);
         return { kind: "call", fn: tok.value, args };
       }
       return { kind: "var", name: tok.value };
@@ -298,6 +362,7 @@ export function evaluateAst(node: ExprNode, vars: Record<string, number>): numbe
       if (!Object.prototype.hasOwnProperty.call(FUNCTIONS, node.fn)) {
         throw new Error(`Disallowed function: ${node.fn}`);
       }
+      assertFunctionArity(node.fn, node.args.length);
       const fn = FUNCTIONS[node.fn];
       const evaluatedArgs = node.args.map((arg) => evaluateAst(arg, vars));
       return fn(...evaluatedArgs);

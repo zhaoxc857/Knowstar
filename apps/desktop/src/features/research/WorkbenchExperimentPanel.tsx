@@ -157,6 +157,7 @@ export interface WorkbenchExperimentPanelProps {
   epistemicMode?: EpistemicMode;
   onEpistemicReport?: (report: EpistemicValidationReport) => void;
   autoRunToken?: number;
+  onConsumeAutoRun?: () => void;
 }
 
 export function WorkbenchExperimentPanel({
@@ -164,6 +165,7 @@ export function WorkbenchExperimentPanel({
   epistemicMode = "grounded",
   onEpistemicReport,
   autoRunToken = 0,
+  onConsumeAutoRun,
 }: WorkbenchExperimentPanelProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
@@ -174,6 +176,7 @@ export function WorkbenchExperimentPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [lastRun, setLastRun] = useState<ExperimentAnalystRunResult | null>(null);
   const [draft, setDraft] = useState<ExperimentFormDraft | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ResearchExperimentPlan | null>(null);
 
   const plansQuery = useQuery({
@@ -233,15 +236,16 @@ export function WorkbenchExperimentPanel({
 
   const lastHandledTokenRef = useRef(0);
   useEffect(() => {
-    if (
-      autoRunToken > 0 &&
-      autoRunToken !== lastHandledTokenRef.current &&
-      !runAnalystMutation.isPending
-    ) {
+    if (autoRunToken === 0) {
+      lastHandledTokenRef.current = 0;
+      return;
+    }
+    if (autoRunToken !== lastHandledTokenRef.current && !runAnalystMutation.isPending) {
       lastHandledTokenRef.current = autoRunToken;
+      onConsumeAutoRun?.();
       runAnalystMutation.mutate();
     }
-  }, [autoRunToken, runAnalystMutation]);
+  }, [autoRunToken, onConsumeAutoRun, runAnalystMutation]);
 
   const upsertMutation = useMutation({
     mutationFn: async (formDraft: ExperimentFormDraft) => {
@@ -305,6 +309,7 @@ export function WorkbenchExperimentPanel({
   const openCreateDraft = () => {
     setActionError(null);
     setNotice(null);
+    setAdvancedOpen(false);
     setDraft({
       id: null,
       title: "",
@@ -324,6 +329,8 @@ export function WorkbenchExperimentPanel({
     setActionError(null);
     setNotice(null);
     const statsObj = normalizeJsonRecord(plan.statisticalTests, plan.statisticalTestsJson);
+    const statsText = Object.keys(statsObj).length > 0 ? JSON.stringify(statsObj, null, 2) : "";
+    setAdvancedOpen(Boolean(statsText || plan.anomalyNotes));
     setDraft({
       id: plan.id,
       title: plan.title,
@@ -332,7 +339,7 @@ export function WorkbenchExperimentPanel({
       baselinesText: normalizeStringArray(plan.baselines, plan.baselinesJson).join("\n"),
       ablationsText: normalizeStringArray(plan.ablations, plan.ablationsJson).join("\n"),
       metricsText: normalizeStringArray(plan.metrics, plan.metricsJson).join("\n"),
-      statsText: Object.keys(statsObj).length > 0 ? JSON.stringify(statsObj, null, 2) : "",
+      statsText,
       boundFactCodes: normalizeStringArray(plan.boundFactCodes, plan.boundFactCodesJson),
       interpretationMd: plan.interpretationMd ?? "",
       anomalyNotes: plan.anomalyNotes ?? "",
@@ -676,11 +683,15 @@ export function WorkbenchExperimentPanel({
               </div>
 
               <details
-                open={Boolean(draft.statsText || draft.anomalyNotes)}
+                open={advancedOpen}
                 className="ks-glass-surface rounded-xl border border-[var(--ks-glass-border)] p-3"
               >
                 <summary
                   data-testid="experiment-advanced-toggle"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setAdvancedOpen((prev) => !prev);
+                  }}
                   className="flex cursor-pointer list-none items-center justify-between font-medium text-foreground"
                 >
                   <span>{t("common.advancedOptions")}</span>

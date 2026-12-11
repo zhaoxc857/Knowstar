@@ -6,51 +6,27 @@ use tempfile::tempdir;
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
+use crate::research::bibtex::AcademicBibliography;
 use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 
 use super::discovery::{apply_no_window, resolve_pandoc};
-use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc};
-use super::{ExportFormat, ExportResult};
+use super::preprocess::{
+    CollectedAsset, PreprocessTarget, materialize_data_uri_images_for_pandoc,
+    preprocess_knowstar_doc_with_bib,
+};
+use super::{ExportFormat, ExportResult, atomic_copy_file};
 
 const REFERENCE_DOCX_BYTES: &[u8] = include_bytes!("../../assets/reference.docx");
 const KNOWSTAR_DOCX_LUA: &str = include_str!("../../assets/pandoc/knowstar-docx.lua");
-const PANDOC_FROM_FORMAT: &str =
+const PANDOC_FROM_FORMAT_NO_CITATIONS: &str =
     "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+const PANDOC_FROM_FORMAT_WITH_CITATIONS: &str =
+    "markdown+citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 
-#[allow(clippy::too_many_arguments)]
-pub async fn export_docx(
-    content_md: &str,
-    citations: &HashMap<String, ResolvedChunk>,
-    include_citations: bool,
-    out_lang: &str,
-    output_path: &Path,
-    artifact_count: usize,
-    settings: &AppSettings,
-    resource_dir: Option<&Path>,
-    allowed_asset_root: Option<&Path>,
-) -> AppResult<ExportResult> {
-    let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
-
-    let preprocessed = preprocess_knowstar_doc(
-        content_md,
-        citations,
-        include_citations,
-        out_lang,
-        PreprocessTarget::PandocDocx,
-        allowed_asset_root,
-    );
-
-    let temp = tempdir()
-        .map_err(|e| AppError::export_failed(format!("Failed to create temp directory: {e}")))?;
-    let input_md = temp.path().join("input.md");
-    let lua_filter = temp.path().join("knowstar-docx.lua");
-    let ref_docx = temp.path().join("reference.docx");
-    let temp_out = temp.path().join("output.docx");
-
-    // Stage bounded local assets into temp/assets so Pandoc resolves them via relative paths.
-    for asset in &preprocessed.assets {
-        let dest = temp.path().join(&asset.archive_rel_path);
+fn stage_docx_assets(temp_dir: &Path, assets: &[CollectedAsset]) -> AppResult<()> {
+    for asset in assets {
+        let dest = temp_dir.join(&asset.archive_rel_path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
                 AppError::export_failed(format!("Failed to stage DOCX asset dir: {e}"))
@@ -72,34 +48,210 @@ pub async fn export_docx(
             })?;
         }
     }
+    Ok(())
+}
 
-    std::fs::write(&input_md, preprocessed.markdown.as_bytes())
-        .map_err(|e| AppError::export_failed(format!("Failed to write staging Markdown: {e}")))?;
+#[allow(clippy::too_many_arguments)]
+pub async fn export_docx(
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    allowed_asset_root: Option<&Path>,
+) -> AppResult<ExportResult> {
+    export_docx_with_bibliography(
+        content_md,
+        citations,
+        None,
+        include_citations,
+        out_lang,
+        output_path,
+        artifact_count,
+        settings,
+        resource_dir,
+        allowed_asset_root,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_docx_with_bibliography(
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    bibliography: Option<&AcademicBibliography>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    allowed_asset_root: Option<&Path>,
+) -> AppResult<ExportResult> {
+    let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
+
+    let try_citeproc = include_citations && bibliography.is_some_and(|b| !b.is_empty());
+
+    let mut preprocessed = preprocess_knowstar_doc_with_bib(
+        content_md,
+        citations,
+        if try_citeproc { bibliography } else { None },
+        include_citations,
+        out_lang,
+        PreprocessTarget::PandocDocx,
+        allowed_asset_root,
+    );
+
+    let temp = tempdir()
+        .map_err(|e| AppError::export_failed(format!("Failed to create temp directory: {e}")))?;
+    let input_md = temp.path().join("input.md");
+    let lua_filter = temp.path().join("knowstar-docx.lua");
+    let ref_docx = temp.path().join("reference.docx");
+    let references_bib = temp.path().join("references.bib");
+    let temp_out = temp.path().join("output.docx");
+
     std::fs::write(&lua_filter, KNOWSTAR_DOCX_LUA.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write DOCX Lua filter: {e}")))?;
     std::fs::write(&ref_docx, REFERENCE_DOCX_BYTES)
         .map_err(|e| AppError::export_failed(format!("Failed to write reference.docx: {e}")))?;
 
-    let mut cmd = Command::new(&pandoc_bin);
-    cmd.current_dir(temp.path())
-        .arg(&input_md)
-        .arg(format!("--from={PANDOC_FROM_FORMAT}"))
-        .arg("--to=docx")
-        .arg("--lua-filter")
-        .arg(&lua_filter)
-        .arg(format!("--reference-doc={}", ref_docx.display()))
-        .arg("--resource-path")
-        .arg(temp.path())
-        .arg("--output")
-        .arg(&temp_out);
+    let (staged_md, extra_assets, mut any_data_skipped) =
+        materialize_data_uri_images_for_pandoc(&preprocessed.markdown, preprocessed.assets.len());
+    stage_docx_assets(temp.path(), &preprocessed.assets)?;
+    stage_docx_assets(temp.path(), &extra_assets)?;
 
-    apply_no_window(&mut cmd);
-    cmd.kill_on_drop(true);
+    let mut citeproc_fallback_used = false;
+    let output = if try_citeproc && let Some(bib) = bibliography {
+        std::fs::write(&references_bib, bib.bibtex_content.as_bytes()).map_err(|e| {
+            AppError::export_failed(format!("Failed to write staging references.bib: {e}"))
+        })?;
+        let refs_heading = if out_lang.to_ascii_lowercase().starts_with("zh") {
+            "## 参考文献"
+        } else {
+            "## References"
+        };
+        let md_for_citeproc = if staged_md.contains("{#refs}") {
+            staged_md
+        } else {
+            format!("{}\n\n{refs_heading}\n\n::: {{#refs}}\n:::\n", staged_md.trim_end())
+        };
+        std::fs::write(&input_md, md_for_citeproc.as_bytes()).map_err(|e| {
+            AppError::export_failed(format!("Failed to write staging Markdown: {e}"))
+        })?;
 
-    let output = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| AppError::export_failed("Pandoc DOCX export timed out after 120s"))?
-        .map_err(|e| AppError::export_failed(format!("Failed to execute pandoc: {e}")))?;
+        let mut cmd = Command::new(&pandoc_bin);
+        cmd.current_dir(temp.path())
+            .arg(&input_md)
+            .arg(format!("--from={PANDOC_FROM_FORMAT_WITH_CITATIONS}"))
+            .arg("--to=docx")
+            .arg("--citeproc")
+            .arg("--bibliography")
+            .arg(&references_bib)
+            .arg("--lua-filter")
+            .arg(&lua_filter)
+            .arg(format!("--reference-doc={}", ref_docx.display()))
+            .arg("--resource-path")
+            .arg(temp.path());
+        if preprocessed.used_academic_citekeys.is_empty() {
+            cmd.arg("--metadata=nocite:@*");
+        }
+        cmd.arg("--output").arg(&temp_out);
+        apply_no_window(&mut cmd);
+        cmd.kill_on_drop(true);
+
+        let first_try = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+            .await
+            .map_err(|_| AppError::export_failed("Pandoc DOCX export timed out after 120s"))?
+            .map_err(|e| AppError::export_failed(format!("Failed to execute pandoc: {e}")))?;
+
+        if first_try.status.success() {
+            first_try
+        } else {
+            // Graceful fallback when Pandoc --citeproc fails (e.g. custom binary or malformed BibTeX)
+            citeproc_fallback_used = true;
+            let md_bib_view = preprocess_knowstar_doc_with_bib(
+                content_md,
+                citations,
+                Some(bib),
+                include_citations,
+                out_lang,
+                PreprocessTarget::Markdown,
+                allowed_asset_root,
+            );
+            preprocessed = preprocess_knowstar_doc_with_bib(
+                &md_bib_view.markdown,
+                &HashMap::new(),
+                None,
+                false,
+                out_lang,
+                PreprocessTarget::PandocDocx,
+                allowed_asset_root,
+            );
+            preprocessed.missing_citations = md_bib_view.missing_citations;
+            for w in md_bib_view.warnings {
+                if !preprocessed.warnings.contains(&w) {
+                    preprocessed.warnings.push(w);
+                }
+            }
+            let (fb_md, fb_extra, fb_skipped) = materialize_data_uri_images_for_pandoc(
+                &preprocessed.markdown,
+                preprocessed.assets.len(),
+            );
+            any_data_skipped = any_data_skipped || fb_skipped;
+            stage_docx_assets(temp.path(), &preprocessed.assets)?;
+            stage_docx_assets(temp.path(), &fb_extra)?;
+            std::fs::write(&input_md, fb_md.as_bytes()).map_err(|e| {
+                AppError::export_failed(format!("Failed to write fallback Markdown: {e}"))
+            })?;
+
+            let mut fb_cmd = Command::new(&pandoc_bin);
+            fb_cmd
+                .current_dir(temp.path())
+                .arg(&input_md)
+                .arg(format!("--from={PANDOC_FROM_FORMAT_NO_CITATIONS}"))
+                .arg("--to=docx")
+                .arg("--lua-filter")
+                .arg(&lua_filter)
+                .arg(format!("--reference-doc={}", ref_docx.display()))
+                .arg("--resource-path")
+                .arg(temp.path())
+                .arg("--output")
+                .arg(&temp_out);
+            apply_no_window(&mut fb_cmd);
+            fb_cmd.kill_on_drop(true);
+            tokio::time::timeout(Duration::from_secs(120), fb_cmd.output())
+                .await
+                .map_err(|_| AppError::export_failed("Pandoc DOCX export timed out after 120s"))?
+                .map_err(|e| AppError::export_failed(format!("Failed to execute pandoc: {e}")))?
+        }
+    } else {
+        std::fs::write(&input_md, staged_md.as_bytes())
+            .map_err(|e| AppError::export_failed(format!("Failed to write staging Markdown: {e}")))?;
+
+        let mut cmd = Command::new(&pandoc_bin);
+        cmd.current_dir(temp.path())
+            .arg(&input_md)
+            .arg(format!("--from={PANDOC_FROM_FORMAT_NO_CITATIONS}"))
+            .arg("--to=docx")
+            .arg("--lua-filter")
+            .arg(&lua_filter)
+            .arg(format!("--reference-doc={}", ref_docx.display()))
+            .arg("--resource-path")
+            .arg(temp.path())
+            .arg("--output")
+            .arg(&temp_out);
+
+        apply_no_window(&mut cmd);
+        cmd.kill_on_drop(true);
+
+        tokio::time::timeout(Duration::from_secs(120), cmd.output())
+            .await
+            .map_err(|_| AppError::export_failed("Pandoc DOCX export timed out after 120s"))?
+            .map_err(|e| AppError::export_failed(format!("Failed to execute pandoc: {e}")))?
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -111,6 +263,12 @@ pub async fn export_docx(
     }
 
     let mut warnings = preprocessed.warnings;
+    if any_data_skipped && !warnings.iter().any(|w| w == "asset_skipped") {
+        warnings.push("asset_skipped".to_string());
+    }
+    if citeproc_fallback_used && !warnings.iter().any(|w| w == "citeproc_fallback") {
+        warnings.push("citeproc_fallback".to_string());
+    }
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     for line in stderr_str.lines() {
         let trimmed = line.trim();
@@ -126,14 +284,7 @@ pub async fn export_docx(
         }
     }
 
-    std::fs::copy(&temp_out, output_path).map_err(|e| {
-        AppError::export_failed(format!(
-            "Failed to write DOCX output {}: {e}",
-            output_path.display()
-        ))
-    })?;
-
-    let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let bytes_written = atomic_copy_file(&temp_out, output_path)?;
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().into_owned(),

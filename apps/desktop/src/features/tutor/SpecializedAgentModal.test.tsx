@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Route, useLocation } from "react-router";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { SelectionActionMenu } from "@/components/SelectionActionMenu";
 import { QuizRunner } from "@/features/practice/QuizRunner";
@@ -683,5 +684,170 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     await waitFor(() => expect(startInputs).toHaveLength(2));
     expect(await screen.findByTestId("agent-modal-input")).toHaveValue("");
     expect(screen.queryByTestId("feynman-transfer-context-banner")).not.toBeInTheDocument();
+  });
+
+  it("blocks Enter during IME composition, shows optimistic user bubble while sending, and closes modal on citation jump", async () => {
+    const sendInputs: AgentSessionSendInput[] = [];
+    let resolveSend!: (snap: AgentSessionSnapshot) => void;
+    const onClose = vi.fn();
+
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        return makeSnapshot({
+          messages: [
+            {
+              id: "m_cited",
+              sessionId: "sess_agent_1",
+              role: "assistant",
+              content: "See theorem in [[cite:ck_1|p.5]].",
+              citations: [
+                {
+                  chunkId: "ck_1",
+                  materialId: "mat_42",
+                  materialTitle: "Linear Algebra",
+                  sectionId: "s1",
+                  sectionTitle: "Eigenvalues",
+                  pageStart: 5,
+                  pageEnd: 5,
+                  bboxJson: null,
+                  snippet: "Av = lambda v",
+                },
+              ],
+              citationsJson: null,
+              contextSnippet: null,
+              tokenIn: 10,
+              tokenOut: 10,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+        });
+      }
+      if (cmd === "agent_session_send") {
+        sendInputs.push((args as { input: AgentSessionSendInput }).input);
+        return new Promise<AgentSessionSnapshot>((res) => {
+          resolveSend = res;
+        });
+      }
+      return undefined;
+    });
+
+    function LocProbe() {
+      const loc = useLocation();
+      return <div data-testid="agent-loc-probe">{`${loc.pathname}${loc.search}`}</div>;
+    }
+
+    renderWithProviders(
+      <>
+        <LocProbe />
+        <SpecializedAgentModal isOpen onClose={onClose} agentId="socratic-coach" kpId="kp_1" />
+      </>,
+      {
+        route: "/courses/c1",
+        path: "/courses/:courseId",
+        extraRoutes: [
+          <Route key="reader" path="/reader/:materialId" element={<LocProbe />} />,
+        ],
+      },
+    );
+
+    const input = await screen.findByTestId("agent-modal-input");
+    fireEvent.change(input, { target: { value: "特征值非零推导" } });
+
+    // IME composition Enter must NOT send
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true, keyCode: 229 });
+    expect(sendInputs).toHaveLength(0);
+
+    // Normal Enter sends and immediately shows optimistic user bubble
+    fireEvent.keyDown(input, { key: "Enter", isComposing: false });
+    await waitFor(() => expect(sendInputs).toHaveLength(1));
+    expect(await screen.findByTestId("agent-msg-user")).toHaveTextContent("特征值非零推导");
+
+    resolveSend(
+      makeSnapshot({
+        turnCount: 1,
+        messages: [
+          ...makeSnapshot().messages,
+          {
+            id: "m_u_done",
+            sessionId: "sess_agent_1",
+            role: "user",
+            content: "特征值非零推导",
+            citations: [],
+            citationsJson: null,
+            contextSnippet: null,
+            tokenIn: 0,
+            tokenOut: 0,
+            createdAt: "2026-01-01T00:00:02.000Z",
+          },
+        ],
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("agent-modal-sending")).not.toBeInTheDocument(),
+    );
+
+    // Re-start to inspect citation jump closing modal
+    fireEvent.click(screen.getByTestId("agent-modal-close"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("navigates to reader and invokes onClose when clicking a citation inside SpecializedAgentModal", async () => {
+    const onClose = vi.fn();
+    mockIPC((cmd) => {
+      if (cmd === "agent_session_start") {
+        return makeSnapshot({
+          messages: [
+            {
+              id: "m_cite_jump",
+              sessionId: "sess_agent_1",
+              role: "assistant",
+              content: "Refer to [[cite:ck_jump|p.9]].",
+              citations: [
+                {
+                  chunkId: "ck_jump",
+                  materialId: "mat_99",
+                  materialTitle: "Matrix Analysis",
+                  sectionId: "s9",
+                  sectionTitle: "SVD",
+                  pageStart: 9,
+                  pageEnd: 9,
+                  bboxJson: null,
+                  snippet: "U Sigma V^T",
+                },
+              ],
+              citationsJson: null,
+              contextSnippet: null,
+              tokenIn: 10,
+              tokenOut: 10,
+              createdAt: "2026-01-01T00:00:01.000Z",
+            },
+          ],
+        });
+      }
+      return undefined;
+    });
+
+    function ReaderProbe() {
+      const loc = useLocation();
+      return <div data-testid="reader-jump-probe">{`${loc.pathname}${loc.search}`}</div>;
+    }
+
+    renderWithProviders(
+      <SpecializedAgentModal isOpen onClose={onClose} agentId="socratic-coach" kpId="kp_1" />,
+      {
+        route: "/courses/c1",
+        path: "/courses/:courseId",
+        extraRoutes: [
+          <Route key="reader" path="/reader/:materialId" element={<ReaderProbe />} />,
+        ],
+      },
+    );
+
+    const triggers = await screen.findAllByTestId("citation-link-trigger");
+    fireEvent.click(triggers[0]);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(await screen.findByTestId("reader-jump-probe")).toHaveTextContent(
+      "/reader/mat_99?page=9&chunkId=ck_jump",
+    );
   });
 });

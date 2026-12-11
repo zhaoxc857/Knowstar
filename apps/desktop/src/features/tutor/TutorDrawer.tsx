@@ -144,11 +144,12 @@ export function TutorDrawer() {
 
   const { resetStream } = stream;
 
-  // Reset new-draft flag and isolate active stream whenever scope/entity context changes externally
+  // Reset new-draft flag, clear residual addon skills, and isolate active stream whenever scope/entity context changes externally
   useEffect(() => {
     resetStream();
     setIsNewDraft(false);
     setDrawerError(null);
+    setAddonSkillIds([]);
   }, [
     context.scopeType,
     context.scopeId,

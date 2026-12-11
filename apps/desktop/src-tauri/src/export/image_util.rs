@@ -1,4 +1,5 @@
 use std::io::{Cursor, Read};
+use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -6,9 +7,33 @@ use flate2::read::ZlibDecoder;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 
-const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 32_768;
 const MAX_RGBA_BYTES: usize = 256 * 1024 * 1024;
+const MAX_TIFF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREALLOC_STRIP_BYTES: usize = 64 * 1024;
+
+pub fn read_bounded_local_image(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat image {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err("image path is not a regular file".to_string());
+    }
+    let len = meta.len();
+    if len == 0 || len > MAX_IMAGE_BYTES as u64 {
+        return Err("image file is empty or exceeds size limit".to_string());
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity(len as usize);
+    file.take((MAX_IMAGE_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read image {}: {e}", path.display()))?;
+    if buf.is_empty() || buf.len() > MAX_IMAGE_BYTES {
+        return Err("image file is empty or exceeds size limit".to_string());
+    }
+    Ok(buf)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedTypstImage {
@@ -346,6 +371,9 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
                 restart_interval = u16::from_be_bytes([payload[0], payload[1]]);
             }
             0xC0..=0xC2 => {
+                if sof.is_some() {
+                    return Err("duplicate JPEG SOF marker".to_string());
+                }
                 sof = Some(parse_jpeg_sof(marker, payload)?);
             }
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
@@ -626,7 +654,12 @@ fn parse_jpeg_sof(marker: u8, payload: &[u8]) -> Result<JpegSof, String> {
     let height = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
     let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
     let comp_count = usize::from(payload[5]);
-    if !matches!(precision, 8 | 12 | 16)
+    let precision_ok = match marker {
+        0xC0 => precision == 8,
+        0xC1 | 0xC2 => matches!(precision, 8 | 12),
+        _ => false,
+    };
+    if !precision_ok
         || !matches!(comp_count, 1 | 3 | 4)
         || payload.len() != 6 + comp_count * 3
     {
@@ -703,6 +736,17 @@ fn parse_jpeg_sos(payload: &[u8], sof: &JpegSof) -> Result<JpegSosHeader, String
     if ss > se || se > 63 || ah > 13 || al > 13 {
         return Err("invalid JPEG SOS spectral selection".to_string());
     }
+    if sof.marker == 0xC2 {
+        if ss == 0 && se != 0 {
+            return Err("invalid progressive JPEG SOS mixing DC and AC".to_string());
+        }
+        if ss > 0 && comps.len() != 1 {
+            return Err("invalid progressive JPEG interleaved AC scan".to_string());
+        }
+        if ah != 0 && ah != al + 1 {
+            return Err("invalid progressive JPEG successive approximation".to_string());
+        }
+    }
     Ok(JpegSosHeader {
         comps,
         ss,
@@ -732,7 +776,7 @@ fn validate_jpeg_scan(
             if sos.ss == 0 && sos.ah == 0 && dc_tables[c.dc_id].is_none() {
                 return Err("JPEG scan missing DC Huffman table".to_string());
             }
-            if sos.se > 0 && sos.ah == 0 && ac_tables[c.ac_id].is_none() {
+            if sos.se > 0 && ac_tables[c.ac_id].is_none() {
                 return Err("JPEG scan missing AC Huffman table".to_string());
             }
         }
@@ -2429,18 +2473,66 @@ fn validate_svg(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+fn is_disallowed_svg_element(local_name: &str) -> bool {
+    matches!(
+        local_name.to_ascii_lowercase().as_str(),
+        "script"
+            | "foreignobject"
+            | "iframe"
+            | "embed"
+            | "object"
+            | "applet"
+            | "frame"
+            | "frameset"
+            | "base"
+    )
+}
+
+fn is_svg_css_url_attr(key_local: &str) -> bool {
+    matches!(
+        key_local.to_ascii_lowercase().as_str(),
+        "style"
+            | "fill"
+            | "stroke"
+            | "filter"
+            | "clip-path"
+            | "mask"
+            | "marker"
+            | "marker-start"
+            | "marker-mid"
+            | "marker-end"
+            | "cursor"
+            | "mask-image"
+            | "background"
+            | "background-image"
+            | "border-image"
+            | "shape-inside"
+            | "shape-outside"
+            | "offset-path"
+    )
+}
+
 fn validate_svg_element_attrs(
     local_name: &str,
     attrs: quick_xml::events::attributes::Attributes<'_>,
 ) -> Result<(), String> {
+    if is_disallowed_svg_element(local_name) {
+        return Err(format!("disallowed active SVG element: <{local_name}>"));
+    }
     let is_image = local_name.eq_ignore_ascii_case("image");
     let is_fe_image = local_name.eq_ignore_ascii_case("feimage");
-    let is_use = local_name.eq_ignore_ascii_case("use");
 
     for attr_res in attrs {
         let attr = attr_res.map_err(|e| format!("invalid SVG XML attribute: {e}"))?;
+        let raw_key: &str = attr.key.as_ref();
         let key_q = attr.key.local_name();
         let key_local: &str = key_q.as_ref();
+        if (key_local.len() >= 2 && key_local[..2].eq_ignore_ascii_case("on"))
+            || (raw_key.len() >= 2 && raw_key[..2].eq_ignore_ascii_case("on"))
+        {
+            return Err(format!("disallowed SVG event handler attribute: {raw_key}"));
+        }
+
         let val = attr
             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map_err(|e| format!("invalid SVG attribute value: {e}"))?;
@@ -2451,13 +2543,32 @@ fn validate_svg_element_attrs(
             ));
         }
 
-        if key_local.eq_ignore_ascii_case("style") {
-            validate_svg_css_urls(&val)?;
-        } else if key_local.eq_ignore_ascii_case("href") {
-            if is_image || is_fe_image {
+        if key_local.eq_ignore_ascii_case("attributename") {
+            let target = val.trim().to_ascii_lowercase();
+            if target.starts_with("on")
+                || matches!(target.as_str(), "href" | "xlink:href" | "src")
+            {
+                return Err(format!(
+                    "disallowed SVG animation target attributeName: {val}"
+                ));
+            }
+        }
+
+        if key_local.eq_ignore_ascii_case("href") || key_local.eq_ignore_ascii_case("src") {
+            if key_local.eq_ignore_ascii_case("href") && (is_image || is_fe_image) {
                 validate_svg_image_href(&val, is_fe_image)?;
-            } else if is_use {
+            } else {
                 validate_svg_use_href(&val)?;
+            }
+        } else if is_svg_css_url_attr(key_local) {
+            validate_svg_css_urls(&val)?;
+        } else if val.contains(['(', '\\', '@']) {
+            let decoded_lower = unescape_css(&strip_css_comments(&val)).to_ascii_lowercase();
+            if decoded_lower.contains("url(")
+                || decoded_lower.contains("@import")
+                || decoded_lower.contains("image-set(")
+            {
+                validate_svg_css_urls(&val)?;
             }
         }
     }
@@ -2527,11 +2638,71 @@ fn strip_css_comments(css: &str) -> String {
     out
 }
 
+fn unescape_css(css: &str) -> String {
+    if !css.contains('\\') {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                out.push('\u{FFFD}');
+                break;
+            }
+            if bytes[i + 1] == b'\r' {
+                i += if bytes.get(i + 2) == Some(&b'\n') { 3 } else { 2 };
+                continue;
+            }
+            if matches!(bytes[i + 1], b'\n' | b'\x0C') {
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1].is_ascii_hexdigit() {
+                let mut j = i + 1;
+                let mut code: u32 = 0;
+                while j < bytes.len() && j - (i + 1) < 6 && bytes[j].is_ascii_hexdigit() {
+                    code = (code << 4) | (bytes[j] as char).to_digit(16).unwrap_or(0);
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    if bytes[j] == b'\r' && bytes.get(j + 1) == Some(&b'\n') {
+                        j += 2;
+                    } else if matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+                        j += 1;
+                    }
+                }
+                let decoded =
+                    if code == 0 || (0xD800..=0xDFFF).contains(&code) || code > 0x10FFFF {
+                        '\u{FFFD}'
+                    } else {
+                        char::from_u32(code).unwrap_or('\u{FFFD}')
+                    };
+                out.push(decoded);
+                i = j;
+                continue;
+            }
+            let ch = css[i + 1..].chars().next().unwrap_or('\u{FFFD}');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn validate_svg_css_urls(css: &str) -> Result<(), String> {
-    let stripped = strip_css_comments(css);
+    let stripped = unescape_css(&strip_css_comments(css));
     let lower = stripped.to_ascii_lowercase();
     if lower.contains("@import") {
         return Err("SVG CSS @import is not allowed".to_string());
+    }
+    if lower.contains("image-set(") {
+        return Err("SVG CSS image-set() is not allowed".to_string());
     }
     let bytes = stripped.as_bytes();
     let lower_bytes = lower.as_bytes();
@@ -2545,7 +2716,7 @@ fn validate_svg_css_urls(css: &str) -> Result<(), String> {
             let b = bytes[i];
             if let Some(q) = quote {
                 if b == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    i += 1 + stripped[i + 1..].chars().next().map_or(1, char::len_utf8);
                     continue;
                 }
                 if b == q {
@@ -2557,7 +2728,7 @@ fn validate_svg_css_urls(css: &str) -> Result<(), String> {
                 closed = true;
                 break;
             }
-            i += 1;
+            i += stripped[i..].chars().next().map_or(1, char::len_utf8);
         }
         if !closed {
             return Err("unclosed CSS url() in SVG".to_string());
@@ -2569,7 +2740,12 @@ fn validate_svg_css_urls(css: &str) -> Result<(), String> {
         {
             arg = arg[1..arg.len() - 1].trim();
         }
-        if !arg.starts_with('#') || arg.len() < 2 || arg[1..].chars().any(char::is_whitespace) {
+        if !arg.starts_with('#')
+            || arg.len() < 2
+            || arg[1..]
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '\\'))
+        {
             return Err("SVG CSS url() external or non-fragment reference is not allowed".to_string());
         }
         pos = i + 1;
@@ -3163,15 +3339,39 @@ fn decode_tiff_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
 
     let samples_in_chunk = if planar_config == 2 { 1 } else { samples_per_pixel };
-    let row_bytes = (w * samples_in_chunk * (bps as usize)).div_ceil(8);
-    let mut raw_image = vec![0u8; h * planes_count * row_bytes];
+    let row_bytes = w
+        .checked_mul(samples_in_chunk)
+        .and_then(|v| v.checked_mul(bps as usize))
+        .ok_or_else(|| "TIFF row stride overflow".to_string())?
+        .div_ceil(8);
+    let total_raw_bytes = h
+        .checked_mul(planes_count)
+        .and_then(|v| v.checked_mul(row_bytes))
+        .ok_or_else(|| "TIFF raw buffer size overflow".to_string())?;
+    let total_rgba_bytes = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "TIFF RGBA buffer size overflow".to_string())?;
+    if total_raw_bytes > MAX_TIFF_DECOMPRESSED_BYTES
+        || total_rgba_bytes > MAX_TIFF_DECOMPRESSED_BYTES
+    {
+        return Err("TIFF decompressed buffer exceeds hard memory limit".to_string());
+    }
+    let mut raw_image = vec![0u8; total_raw_bytes];
+    let mut cumulative_decompressed = 0usize;
 
     for plane in 0..planes_count {
         for strip_idx in 0..strips_per_plane {
             let flat_idx = plane * strips_per_plane + strip_idx;
             let off = strip_offsets[flat_idx] as usize;
             let rows_in_this_strip = (h - strip_idx * rows_per_strip).min(rows_per_strip);
-            let expected_len = rows_in_this_strip * row_bytes;
+            let expected_len = rows_in_this_strip
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "TIFF strip length overflow".to_string())?;
+            cumulative_decompressed = cumulative_decompressed
+                .checked_add(expected_len)
+                .filter(|&sum| sum <= MAX_TIFF_DECOMPRESSED_BYTES)
+                .ok_or_else(|| "TIFF decompressed data exceeds hard byte limit".to_string())?;
             let end = if let Some(ref counts) = strip_byte_counts {
                 let cnt = counts
                     .get(flat_idx)
@@ -3195,12 +3395,15 @@ fn decode_tiff_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                 }
                 5 => decode_tiff_lzw(compressed, expected_len)?,
                 8 | 32946 => {
-                    let limit = u64::try_from(expected_len.saturating_add(1)).unwrap_or(u64::MAX);
+                    let max_take = expected_len
+                        .min(MAX_TIFF_DECOMPRESSED_BYTES)
+                        .saturating_add(1);
+                    let limit = u64::try_from(max_take).unwrap_or(u64::MAX);
                     let mut dec = ZlibDecoder::new(compressed).take(limit);
-                    let mut buf = Vec::with_capacity(expected_len);
+                    let mut buf = Vec::with_capacity(expected_len.min(MAX_PREALLOC_STRIP_BYTES));
                     dec.read_to_end(&mut buf)
                         .map_err(|e| format!("TIFF deflate decode failed: {e}"))?;
-                    if buf.len() > expected_len {
+                    if buf.len() > expected_len || buf.len() > MAX_TIFF_DECOMPRESSED_BYTES {
                         return Err("decompressed TIFF strip exceeds expected length".to_string());
                     }
                     buf
@@ -3251,7 +3454,7 @@ fn decode_tiff_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
 
-    let mut rgba = vec![255u8; w * h * 4];
+    let mut rgba = vec![255u8; total_rgba_bytes];
     let read_sample_u8 = |buf: &[u8], bit_offset: usize| -> u8 {
         match bps {
             1 => ((buf[bit_offset / 8] >> (7 - (bit_offset % 8))) & 1) * 255,
@@ -3349,7 +3552,10 @@ fn decode_tiff_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 fn decode_packbits(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected_len);
+    if expected_len > MAX_TIFF_DECOMPRESSED_BYTES {
+        return Err("TIFF PackBits strip exceeds hard byte limit".to_string());
+    }
+    let mut out = Vec::with_capacity(expected_len.min(MAX_PREALLOC_STRIP_BYTES));
     let mut i = 0usize;
     while i < src.len() && out.len() < expected_len {
         let n = src[i] as i8;
@@ -3359,14 +3565,22 @@ fn decode_packbits(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
             if i + count > src.len() {
                 return Err("truncated PackBits literal run".to_string());
             }
-            out.extend_from_slice(&src[i..i + count]);
+            if out.len().saturating_add(count) > MAX_TIFF_DECOMPRESSED_BYTES {
+                return Err("TIFF PackBits output exceeds hard byte limit".to_string());
+            }
+            let take = count.min(expected_len - out.len());
+            out.extend_from_slice(&src[i..i + take]);
             i += count;
         } else if n != -128 {
             let count = usize::from((-n) as u8) + 1;
             if i >= src.len() {
                 return Err("truncated PackBits repeat byte".to_string());
             }
-            out.extend(std::iter::repeat_n(src[i], count));
+            if out.len().saturating_add(count) > MAX_TIFF_DECOMPRESSED_BYTES {
+                return Err("TIFF PackBits output exceeds hard byte limit".to_string());
+            }
+            let take = count.min(expected_len - out.len());
+            out.extend(std::iter::repeat_n(src[i], take));
             i += 1;
         }
     }
@@ -3377,8 +3591,15 @@ fn decode_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     const CLEAR: u16 = 256;
     const EOI: u16 = 257;
 
+    if expected_len > MAX_TIFF_DECOMPRESSED_BYTES {
+        return Err("TIFF LZW strip exceeds hard byte limit".to_string());
+    }
+
     let mut bit_pos = 0usize;
-    let total_bits = src.len() * 8;
+    let total_bits = src
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| "TIFF LZW stream bit length overflow".to_string())?;
     let read_bits = |pos: &mut usize, width: usize| -> Option<u16> {
         if *pos + width > total_bits {
             return None;
@@ -3397,7 +3618,7 @@ fn decode_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
     table.resize(258, Vec::new());
     let mut code_bits = 9usize;
     let mut old_code: Option<u16> = None;
-    let mut out = Vec::with_capacity(expected_len);
+    let mut out = Vec::with_capacity(expected_len.min(MAX_PREALLOC_STRIP_BYTES));
 
     while out.len() < expected_len {
         let Some(code) = read_bits(&mut bit_pos, code_bits) else {
@@ -3424,7 +3645,11 @@ fn decode_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
             return Err("corrupt TIFF LZW code".to_string());
         };
 
-        out.extend_from_slice(&entry);
+        if out.len().saturating_add(entry.len()) > MAX_TIFF_DECOMPRESSED_BYTES {
+            return Err("TIFF LZW decompressed stream exceeds hard byte limit".to_string());
+        }
+        let take = entry.len().min(expected_len - out.len());
+        out.extend_from_slice(&entry[..take]);
 
         if let Some(prev) = old_code
             && table.len() < 4096
@@ -3440,6 +3665,14 @@ fn decode_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
             }
         }
         old_code = Some(code);
+    }
+
+    if out.len() == expected_len
+        && (bit_pos / 8).saturating_add(2) < src.len()
+        && let Some(trailing) = read_bits(&mut bit_pos, code_bits)
+        && trailing != EOI
+    {
+        return Err("decompressed TIFF LZW strip exceeds expected length".to_string());
     }
 
     Ok(out)
@@ -3873,5 +4106,97 @@ mod tests {
                 "valid SVG with standard XML entities / plain PUBLIC DOCTYPE / XML 1.0 whitespace refs must pass"
             );
         }
+    }
+
+    #[test]
+    fn validate_svg_blocks_active_tags_event_handlers_presentation_urls_and_css_hex_escapes() {
+        let active_or_exfil_svgs: &[&[u8]] = &[
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="10" height="10"><body xmlns="http://www.w3.org/1999/xhtml"><iframe src="http://127.0.0.1"/></body></foreignObject></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><iframe src="http://127.0.0.1"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><embed src="http://127.0.0.1"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><object data="http://127.0.0.1"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="1" height="1"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect onclick="fetch('//evil')" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><text>x</text></a></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/p.svg#g)" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect stroke="url(http://127.0.0.1/s)" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect filter="url(http://127.0.0.1/f#a)" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect clip-path="url(//evil.example/c#p)" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect mask="url(file:///etc/passwd#m)" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:\75\72\6c(http://127.0.0.1/hex)" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="u\000072l('https://evil.example/hex2')" width="5" height="5"/></svg>"#,
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><style>\40 import 'https://evil.example/x.css';</style></svg>"#,
+        ];
+        for payload in active_or_exfil_svgs {
+            assert!(
+                prepare_typst_local_image(payload, Some("svg")).is_err(),
+                "SVG active/exfil payload must be rejected: {}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+
+        let safe_fragment_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+            <defs>
+                <linearGradient id="g1"><stop offset="0" stop-color="blue"/></linearGradient>
+                <clipPath id="c1"><rect width="10" height="10"/></clipPath>
+                <mask id="m1"><rect width="10" height="10" fill="white"/></mask>
+                <filter id="f1"><feGaussianBlur stdDeviation="1"/></filter>
+            </defs>
+            <rect width="10" height="10" fill="url(#g1)" stroke="url('#g1')" clip-path="url(#c1)" mask="url(#m1)" filter="url(#f1)"/>
+        </svg>"#;
+        assert!(prepare_typst_local_image(safe_fragment_svg, Some("svg")).is_ok());
+    }
+
+    #[test]
+    fn progressive_jpeg_sof2_dimensions_and_tiff_memory_cap_are_enforced() {
+        // Oversized progressive JPEG SOF2 (0xFFC2, 40000x40000 > MAX_DIMENSION) rejected
+        let oversized_sof2 = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC2, 0x00, 0x0B, 8, 0x9C, 0x40, 0x9C, 0x40, 1, 1, 0x11, 0, // SOF2 40000x40000
+            0xFF, 0xD9,
+        ];
+        assert!(prepare_typst_local_image(&oversized_sof2, Some("jpg")).is_err());
+
+        // Forged 8192x4096 16-bit RGBA TIFF (raw = 256 MiB > MAX_TIFF_DECOMPRESSED_BYTES) rejected immediately without OOM
+        let mut big_tiff = Vec::new();
+        big_tiff.extend_from_slice(b"II\x2A\x00");
+        big_tiff.extend_from_slice(&8u32.to_le_bytes());
+        big_tiff.extend_from_slice(&8u16.to_le_bytes());
+        let mut push_tag = |tag: u16, ty: u16, count: u32, val: u32| {
+            big_tiff.extend_from_slice(&tag.to_le_bytes());
+            big_tiff.extend_from_slice(&ty.to_le_bytes());
+            big_tiff.extend_from_slice(&count.to_le_bytes());
+            if ty == 3 && count == 1 {
+                big_tiff.extend_from_slice(&(val as u16).to_le_bytes());
+                big_tiff.extend_from_slice(&0u16.to_le_bytes());
+            } else {
+                big_tiff.extend_from_slice(&val.to_le_bytes());
+            }
+        };
+        let bps_off = 8u32 + 2 + 8 * 12 + 4;
+        let strip_off = bps_off + 8;
+        push_tag(256, 4, 1, 8192);
+        push_tag(257, 4, 1, 4096);
+        push_tag(258, 3, 4, bps_off);
+        push_tag(259, 3, 1, 5); // LZW
+        push_tag(262, 3, 1, 2); // RGB
+        push_tag(273, 4, 1, strip_off);
+        push_tag(277, 3, 1, 4);
+        push_tag(279, 4, 1, 4);
+        big_tiff.extend_from_slice(&0u32.to_le_bytes());
+        big_tiff.extend_from_slice(&[16, 0, 16, 0, 16, 0, 16, 0]);
+        big_tiff.extend_from_slice(&[0x80, 0x00, 0x80, 0x40]);
+        assert!(prepare_typst_local_image(&big_tiff, Some("tiff")).is_err());
+
+        // read_bounded_local_image verifies metadata before reading
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_bounded_local_image(dir.path()).is_err());
+        let empty_p = dir.path().join("empty.png");
+        std::fs::write(&empty_p, b"").unwrap();
+        assert!(read_bounded_local_image(&empty_p).is_err());
+        let ok_p = dir.path().join("ok.png");
+        std::fs::write(&ok_p, VALID_1X1_PNG).unwrap();
+        assert_eq!(read_bounded_local_image(&ok_p).unwrap(), VALID_1X1_PNG);
     }
 }

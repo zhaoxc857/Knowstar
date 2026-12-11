@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use rusqlite::{OptionalExtension, params_from_iter, types::Value as SqlValue};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::Serialize;
 use serde_json::json;
 
@@ -22,6 +22,285 @@ fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
     } else {
         (head, false)
     }
+}
+
+fn tool_access_denied(msg: impl Into<String>) -> AppError {
+    AppError::new("tool_access_denied", msg.into())
+}
+
+fn ensure_material_belongs_to_course(
+    conn: &Connection,
+    material_id: &str,
+    course_id: &str,
+) -> AppResult<()> {
+    let matches_course: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM material
+             WHERE id = ?1 AND course_id = ?2 AND deleted_at IS NULL
+         )",
+        params![material_id, course_id],
+        |r| r.get(0),
+    )?;
+    if !matches_course {
+        return Err(tool_access_denied(format!(
+            "Cross-scope access denied: material '{material_id}' does not belong to course '{course_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_material_belongs_to_plan(
+    conn: &Connection,
+    material_id: &str,
+    plan_id: &str,
+) -> AppResult<()> {
+    let matches_plan: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM plan_material pm
+             JOIN material m ON m.id = pm.material_id
+             WHERE pm.plan_id = ?1 AND pm.material_id = ?2 AND m.deleted_at IS NULL
+         ) OR EXISTS(
+             SELECT 1 FROM study_plan sp
+             JOIN material m ON m.course_id = sp.course_id
+             WHERE sp.id = ?1 AND m.id = ?2 AND sp.deleted_at IS NULL AND m.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM plan_material pm2 WHERE pm2.plan_id = ?1)
+         )",
+        params![plan_id, material_id],
+        |r| r.get(0),
+    )?;
+    if !matches_plan {
+        return Err(tool_access_denied(format!(
+            "Cross-scope access denied: material '{material_id}' does not belong to plan '{plan_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_chunk_in_scope(
+    conn: &Connection,
+    scope_kind: &str,
+    scope_id: &str,
+    chunk_id: &str,
+    chunk_material_id: &str,
+    chunk_course_id: &str,
+) -> AppResult<bool> {
+    let sk = scope_kind.trim().to_ascii_lowercase();
+    let sid = scope_id.trim();
+    if sid.is_empty() || sk.is_empty() || sk == "global" {
+        return Ok(true);
+    }
+    let allowed = match sk.as_str() {
+        "course" => chunk_course_id == sid,
+        "material" => chunk_material_id == sid,
+        "plan" | "study_plan" => ensure_material_belongs_to_plan(conn, chunk_material_id, sid).is_ok(),
+        "kp" | "knowledge_point" => {
+            let kp_course: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM knowledge_point WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            kp_course.as_deref() == Some(chunk_course_id)
+        }
+        "mistake" => {
+            let m_course: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            m_course.as_deref() == Some(chunk_course_id)
+        }
+        "paper" => {
+            let p_mat: Option<String> = conn
+                .query_row(
+                    "SELECT material_id FROM paper WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            p_mat.as_deref() == Some(chunk_material_id)
+        }
+        "research_project" | "project" | "researchproject" => {
+            let cite_needle = format!("%[[cite:{chunk_id}%");
+            let link_needle = format!("%chunk:{chunk_id}%");
+            conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM research_project_paper rpp
+                     JOIN paper p ON p.id = rpp.paper_id
+                     WHERE rpp.project_id = ?1
+                       AND p.material_id = ?2
+                       AND p.deleted_at IS NULL
+                 ) OR EXISTS(
+                     SELECT 1 FROM manuscript_section ms
+                     WHERE ms.project_id = ?1
+                       AND ms.draft_md LIKE ?3
+                 ) OR EXISTS(
+                     SELECT 1 FROM claim_audit ca
+                     WHERE ca.project_id = ?1
+                       AND ca.evidence_links_json LIKE ?4
+                 )",
+                params![sid, chunk_material_id, cite_needle, link_needle],
+                |r| r.get(0),
+            )?
+        }
+        _ => true,
+    };
+    Ok(allowed)
+}
+
+fn ensure_artifact_in_scope(
+    conn: &Connection,
+    ctx: &ToolContext,
+    detail: &crate::tasks::types::ArtifactDetail,
+) -> AppResult<()> {
+    let sk = ctx.scope_kind.trim().to_ascii_lowercase();
+    let sid = ctx.scope_id.trim();
+    if sid.is_empty() || sk.is_empty() || sk == "global" {
+        return Ok(());
+    }
+
+    let resolve_artifact_course = || -> AppResult<Option<String>> {
+        if let Some(ref cid) = detail.summary.course_id {
+            return Ok(Some(cid.clone()));
+        }
+        if let Some(ref mid) = detail.summary.material_id {
+            return conn
+                .query_row(
+                    "SELECT course_id FROM material WHERE id = ?1 AND deleted_at IS NULL",
+                    [mid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(Into::into);
+        }
+        if let Some(ref pid) = detail.summary.plan_id {
+            return conn
+                .query_row(
+                    "SELECT course_id FROM study_plan WHERE id = ?1 AND deleted_at IS NULL",
+                    [pid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map(|o| o.flatten())
+                .map_err(Into::into);
+        }
+        Ok(None)
+    };
+
+    let allowed = match sk.as_str() {
+        "course" => resolve_artifact_course()?.as_deref() == Some(sid),
+        "material" => {
+            detail.summary.material_id.as_deref() == Some(sid)
+                || conn.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM artifact_section asec
+                         JOIN section s ON s.id = asec.section_id
+                         WHERE asec.artifact_id = ?1 AND s.material_id = ?2
+                     )",
+                    params![&detail.summary.id, sid],
+                    |r| r.get::<_, bool>(0),
+                )?
+        }
+        "plan" | "study_plan" => {
+            detail.summary.plan_id.as_deref() == Some(sid)
+                || detail
+                    .summary
+                    .material_id
+                    .as_deref()
+                    .is_some_and(|mid| ensure_material_belongs_to_plan(conn, mid, sid).is_ok())
+        }
+        "kp" | "knowledge_point" => {
+            let kp_course: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM knowledge_point WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            kp_course.is_some() && resolve_artifact_course()? == kp_course
+        }
+        "mistake" => {
+            let m_course: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            m_course.is_some() && resolve_artifact_course()? == m_course
+        }
+        "research_project" | "project" | "researchproject" => conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM artifact a
+                 LEFT JOIN task t ON t.id = a.task_id
+                 WHERE a.id = ?1
+                   AND (
+                       (t.scope_kind IN ('research_project', 'project') AND t.scope_id = ?2)
+                       OR json_extract(a.metadata_json, '$.researchProjectId') = ?2
+                       OR EXISTS (
+                           SELECT 1 FROM research_project_paper rpp
+                           LEFT JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
+                           WHERE rpp.project_id = ?2
+                             AND (
+                                 (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
+                                 OR json_extract(a.metadata_json, '$.paperId') = rpp.paper_id
+                                 OR (a.material_id IS NOT NULL AND a.material_id = p.material_id)
+                                 OR (
+                                     json_type(a.metadata_json, '$.paperIds') = 'array'
+                                     AND EXISTS (
+                                         SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
+                                         WHERE je.value = rpp.paper_id
+                                     )
+                                 )
+                             )
+                       )
+                   )
+             )",
+            params![&detail.summary.id, sid],
+            |r| r.get(0),
+        )?,
+        "paper" => conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM artifact a
+                 LEFT JOIN task t ON t.id = a.task_id
+                 WHERE a.id = ?1
+                   AND (
+                       (t.scope_kind = 'paper' AND t.scope_id = ?2)
+                       OR json_extract(a.metadata_json, '$.paperId') = ?2
+                       OR (
+                           a.material_id IS NOT NULL
+                           AND a.material_id = (
+                               SELECT p.material_id FROM paper p WHERE p.id = ?2 AND p.deleted_at IS NULL
+                           )
+                       )
+                       OR (
+                           json_type(a.metadata_json, '$.paperIds') = 'array'
+                           AND EXISTS (
+                               SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
+                               WHERE je.value = ?2
+                           )
+                       )
+                   )
+             )",
+            params![&detail.summary.id, sid],
+            |r| r.get(0),
+        )?,
+        _ => true,
+    };
+
+    if !allowed {
+        return Err(tool_access_denied(format!(
+            "Cross-scope access denied: artifact '{}' does not belong to active {} scope '{}'",
+            detail.summary.id, ctx.scope_kind, sid
+        )));
+    }
+    Ok(())
 }
 
 pub struct RagSearchScopeTool;
@@ -91,6 +370,14 @@ impl AgentTool for RagSearchScopeTool {
 
         let hits = match scope_kind.as_str() {
             "course" if !scope_id.is_empty() => {
+                if let Some(ref mid) = material_override {
+                    let conn = ctx
+                        .state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    ensure_material_belongs_to_course(&conn, mid, &scope_id)?;
+                }
                 rag_search(
                     &ctx.state,
                     query,
@@ -102,9 +389,24 @@ impl AgentTool for RagSearchScopeTool {
                 .await?
             }
             "material" if !scope_id.is_empty() => {
+                if let Some(ref mid) = material_override
+                    && mid != &scope_id
+                {
+                    return Err(tool_access_denied(format!(
+                        "Cross-scope access denied: active material scope is '{scope_id}', cannot query '{mid}'"
+                    )));
+                }
                 rag_search(&ctx.state, query, None, Some(scope_id), None, Some(limit)).await?
             }
             "plan" | "study_plan" if !scope_id.is_empty() => {
+                if let Some(ref mid) = material_override {
+                    let conn = ctx
+                        .state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    ensure_material_belongs_to_plan(&conn, mid, &scope_id)?;
+                }
                 rag_search(
                     &ctx.state,
                     query,
@@ -132,6 +434,13 @@ impl AgentTool for RagSearchScopeTool {
                 };
                 match linked_material_id {
                     Some(mid) => {
+                        if let Some(ref req_mid) = material_override
+                            && req_mid != &mid
+                        {
+                            return Err(tool_access_denied(format!(
+                                "Cross-scope access denied: material '{req_mid}' is not linked to paper '{scope_id}'"
+                            )));
+                        }
                         rag_search(&ctx.state, query, None, Some(mid), None, Some(limit)).await?
                     }
                     None => {
@@ -142,7 +451,7 @@ impl AgentTool for RagSearchScopeTool {
                     }
                 }
             }
-            "research_project" if !scope_id.is_empty() => {
+            "research_project" | "project" | "researchproject" if !scope_id.is_empty() => {
                 let project_material_ids: Vec<String> = {
                     let conn = ctx
                         .state
@@ -160,6 +469,13 @@ impl AgentTool for RagSearchScopeTool {
                     let rows = stmt.query_map([&scope_id], |r| r.get::<_, String>(0))?;
                     rows.collect::<Result<Vec<_>, _>>()?
                 };
+                if let Some(ref req_mid) = material_override
+                    && !project_material_ids.iter().any(|m| m == req_mid)
+                {
+                    return Err(tool_access_denied(format!(
+                        "Cross-scope access denied: material '{req_mid}' does not belong to research project '{scope_id}'"
+                    )));
+                }
                 if project_material_ids.is_empty() {
                     return Ok(ToolOutput::ok(
                         format!(
@@ -186,14 +502,19 @@ impl AgentTool for RagSearchScopeTool {
                         .db
                         .lock()
                         .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    conn.query_row(
-                        "SELECT course_id, material_id
-                         FROM knowledge_point
-                         WHERE id = ?1 AND deleted_at IS NULL",
-                        [&scope_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?
+                    let found: Option<(String, Option<String>)> = conn
+                        .query_row(
+                            "SELECT course_id, material_id
+                             FROM knowledge_point
+                             WHERE id = ?1 AND deleted_at IS NULL",
+                            [&scope_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let (Some((cid, _)), Some(req_mid)) = (&found, &material_override) {
+                        ensure_material_belongs_to_course(&conn, req_mid, cid)?;
+                    }
+                    found
                 };
                 match kp_scope {
                     Some((course_id, kp_mat_id)) => {
@@ -210,6 +531,45 @@ impl AgentTool for RagSearchScopeTool {
                     None => {
                         return Ok(ToolOutput::ok(
                             format!("Knowledge point '{scope_id}' not found."),
+                            Some(json!({ "hits": [] })),
+                        ));
+                    }
+                }
+            }
+            "mistake" if !scope_id.is_empty() => {
+                let mistake_course: Option<String> = {
+                    let conn = ctx
+                        .state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let cid: Option<String> = conn
+                        .query_row(
+                            "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                            [&scope_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let (Some(c), Some(req_mid)) = (&cid, &material_override) {
+                        ensure_material_belongs_to_course(&conn, req_mid, c)?;
+                    }
+                    cid
+                };
+                match mistake_course {
+                    Some(cid) => {
+                        rag_search(
+                            &ctx.state,
+                            query,
+                            Some(cid),
+                            material_override,
+                            None,
+                            Some(limit),
+                        )
+                        .await?
+                    }
+                    None => {
+                        return Ok(ToolOutput::ok(
+                            format!("Mistake '{scope_id}' not found."),
                             Some(json!({ "hits": [] })),
                         ));
                     }
@@ -342,7 +702,7 @@ impl AgentTool for FetchChunksByIdTool {
                 let placeholders = vec!["?"; batch.len()].join(", ");
                 let sql = format!(
                     "SELECT c.id, c.material_id, m.title, c.section_id, s.title,
-                            c.page_start, c.page_end, c.text
+                            c.page_start, c.page_end, c.text, m.course_id
                      FROM chunk c
                      JOIN section s ON s.id = c.section_id
                      JOIN material m ON m.id = c.material_id
@@ -358,21 +718,38 @@ impl AgentTool for FetchChunksByIdTool {
                 let mut stmt = conn.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(bind), |r| {
                     let raw_text: String = r.get(7)?;
+                    let chunk_course_id: String = r.get(8)?;
                     let (text, truncated) = truncate_chars(&raw_text, max_chars);
-                    Ok(FetchedChunkRecord {
-                        chunk_id: r.get(0)?,
-                        material_id: r.get(1)?,
-                        material_title: r.get(2)?,
-                        section_id: r.get(3)?,
-                        section_title: r.get(4)?,
-                        page_start: r.get(5)?,
-                        page_end: r.get(6)?,
-                        text,
-                        truncated,
-                    })
+                    Ok((
+                        FetchedChunkRecord {
+                            chunk_id: r.get(0)?,
+                            material_id: r.get(1)?,
+                            material_title: r.get(2)?,
+                            section_id: r.get(3)?,
+                            section_title: r.get(4)?,
+                            page_start: r.get(5)?,
+                            page_end: r.get(6)?,
+                            text,
+                            truncated,
+                        },
+                        chunk_course_id,
+                    ))
                 })?;
                 for row in rows {
-                    let rec = row?;
+                    let (rec, chunk_course_id) = row?;
+                    if !ensure_chunk_in_scope(
+                        &conn,
+                        &ctx.scope_kind,
+                        &ctx.scope_id,
+                        &rec.chunk_id,
+                        &rec.material_id,
+                        &chunk_course_id,
+                    )? {
+                        return Err(tool_access_denied(format!(
+                            "Cross-scope access denied: chunk '{}' does not belong to active {} scope '{}'",
+                            rec.chunk_id, ctx.scope_kind, ctx.scope_id
+                        )));
+                    }
                     map.insert(rec.chunk_id.clone(), rec);
                 }
             }
@@ -481,7 +858,9 @@ impl AgentTool for ReadArtifactTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            artifact_get(&conn, &artifact_id)?
+            let loaded = artifact_get(&conn, &artifact_id)?;
+            ensure_artifact_in_scope(&conn, ctx, &loaded)?;
+            loaded
         };
 
         let (body, truncated) = truncate_chars(&detail.content_md, max_chars);
@@ -736,6 +1115,17 @@ impl AgentTool for SaveAgentMemoryTool {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let requested_scope_id = args
+            .get("scopeId")
+            .or_else(|| args.get("scope_id"))
+            .or_else(|| args.get("courseId"))
+            .or_else(|| args.get("course_id"))
+            .or_else(|| args.get("projectId"))
+            .or_else(|| args.get("project_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let confidence = args.get("confidence").and_then(|v| v.as_f64());
         let pinned = args.get("pinned").and_then(|v| v.as_bool());
 
@@ -748,6 +1138,15 @@ impl AgentTool for SaveAgentMemoryTool {
             let (default_scope, default_scope_id) =
                 resolve_memory_scope_for_context(&conn, &ctx.scope_kind, &ctx.scope_id);
 
+            if let Some(req_sid) = requested_scope_id
+                && (default_scope == AgentMemoryScope::Global || req_sid != default_scope_id)
+            {
+                return Err(tool_access_denied(format!(
+                    "Cross-scope memory write denied: cannot target scope id '{req_sid}' from active {} scope '{}'",
+                    ctx.scope_kind, ctx.scope_id
+                )));
+            }
+
             let (eff_scope_kind, eff_scope_id) = match requested_scope {
                 Some(raw) => {
                     let parsed = AgentMemoryScope::from_raw(raw)?;
@@ -756,7 +1155,14 @@ impl AgentTool for SaveAgentMemoryTool {
                         sc if sc == default_scope && !default_scope_id.is_empty() => {
                             (sc.as_str().to_string(), Some(default_scope_id))
                         }
-                        _ => ("global".to_string(), None),
+                        sc => {
+                            return Err(tool_access_denied(format!(
+                                "Cross-scope memory write denied: requested scopeKind '{}' is incompatible with active {} scope (resolved '{}')",
+                                sc.as_str(),
+                                ctx.scope_kind,
+                                default_scope.as_str()
+                            )));
+                        }
                     }
                 }
                 None => (

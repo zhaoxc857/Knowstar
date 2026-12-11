@@ -1,16 +1,28 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
 import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
-import { STEP_DERIVATION_SAMPLE, type StepDerivationData } from "./sampleData";
+import { STEP_DERIVATION_SAMPLE, type DerivationStep, type StepDerivationData } from "./sampleData";
 
 function normalizeDerivationData(raw: StepDerivationData): StepDerivationData {
-  const steps = Array.isArray(raw.steps) && raw.steps.length > 0 ? raw.steps : STEP_DERIVATION_SAMPLE.steps;
+  if (!raw || !Array.isArray(raw.steps) || raw.steps.length === 0) {
+    return STEP_DERIVATION_SAMPLE;
+  }
+  const steps: DerivationStep[] = raw.steps.map((s) => ({
+    id: typeof s.id === "string" && s.id.trim() ? s.id : undefined,
+    title: typeof s.title === "string" ? s.title : "",
+    expression: typeof s.expression === "string" ? s.expression : "",
+    rule: typeof s.rule === "string" ? s.rule : "",
+    explanation: typeof s.explanation === "string" ? s.explanation : "",
+    hint: typeof s.hint === "string" && s.hint.trim() ? s.hint : undefined,
+  }));
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : STEP_DERIVATION_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : STEP_DERIVATION_SAMPLE.subtitle,
-    problem: typeof raw.problem === "string" && raw.problem.trim() ? raw.problem : STEP_DERIVATION_SAMPLE.problem,
-    conclusion: typeof raw.conclusion === "string" ? raw.conclusion : STEP_DERIVATION_SAMPLE.conclusion,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
+    problem: typeof raw.problem === "string" && raw.problem.trim() ? raw.problem : "",
+    conclusion: typeof raw.conclusion === "string" && raw.conclusion.trim() ? raw.conclusion : undefined,
     steps,
   };
 }
@@ -32,6 +44,20 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
     [initialData],
   );
 
+  const lang = useMemo(
+    () =>
+      resolveTemplateLang(data, [
+        data.title,
+        data.subtitle,
+        data.problem,
+        data.conclusion,
+        ...data.steps.slice(0, 6).flatMap((s) => [s.title, s.rule, s.explanation]),
+      ]),
+    [data],
+  );
+  const ui = getTemplateUi(lang).stepDerivation;
+  const displayTitle = data.title || ui.defaultTitle;
+
   const [revealedCount, setRevealedCount] = useState(1);
   const [hintsOpen, setHintsOpen] = useState<Record<number, boolean>>({});
 
@@ -47,9 +73,10 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`分步推导 · ${revealedCount} / ${total} 步`}
+      badge={ui.badge(revealedCount, total)}
+      lang={lang}
       actions={
         <>
           <button
@@ -58,7 +85,7 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
             onClick={() => setRevealedCount(1)}
             data-testid="sd-reset"
           >
-            ↺ 重置
+            {ui.reset}
           </button>
           <button
             type="button"
@@ -67,19 +94,21 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
             disabled={allRevealed}
             data-testid="sd-reveal-all"
           >
-            全部展开
+            {ui.revealAll}
           </button>
         </>
       }
     >
-      <section className="ks-card" style={{ marginBottom: "16px", borderLeft: "4px solid var(--ks-accent)" }}>
-        <div className="ks-badge ks-badge-accent" style={{ marginBottom: "8px" }}>
-          已知条件 / 命题
-        </div>
-        <div style={{ fontSize: "1.03rem" }}>
-          <MathText text={data.problem} />
-        </div>
-      </section>
+      {data.problem ? (
+        <section className="ks-card" style={{ marginBottom: "16px", borderLeft: "4px solid var(--ks-accent)" }}>
+          <div className="ks-badge ks-badge-accent" style={{ marginBottom: "8px" }}>
+            {ui.problemBadge}
+          </div>
+          <div style={{ fontSize: "1.03rem" }}>
+            <MathText text={data.problem} />
+          </div>
+        </section>
+      ) : null}
 
       {activeStep ? (
         <section
@@ -98,7 +127,7 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
         >
           <div>
             <div className="ks-subtle" style={{ color: "var(--ks-accent-text)", fontWeight: 600 }}>
-              当前高亮变换依据（第 {activeIdx + 1} 步）
+              {ui.activeRuleHeader(activeIdx + 1)}
             </div>
             <div style={{ fontWeight: 700, fontSize: "1rem", marginTop: "2px" }}>
               <MathText text={activeStep.rule} />
@@ -112,7 +141,7 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
               onClick={() => setRevealedCount((c) => Math.max(1, c - 1))}
               data-testid="sd-prev"
             >
-              ← 上一步
+              {ui.prevStep}
             </button>
             <button
               type="button"
@@ -121,7 +150,7 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
               onClick={() => setRevealedCount((c) => Math.min(total, c + 1))}
               data-testid="sd-next"
             >
-              下一步 →
+              {ui.nextStep}
             </button>
           </div>
         </section>
@@ -143,11 +172,14 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
                 <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-                  <span className={`ks-badge ${isActive ? "ks-badge-accent" : ""}`}>步骤 {idx + 1}</span>
-                  <strong>{step.title}</strong>
+                  <span className={`ks-badge ${isActive ? "ks-badge-accent" : ""}`}>{ui.stepBadge(idx + 1)}</span>
+                  <strong>
+                    <MathText text={step.title} />
+                  </strong>
                 </div>
                 <span className="ks-badge ks-badge-success">
-                  依据：<MathText text={step.rule} />
+                  {ui.rulePrefix}
+                  <MathText text={step.rule} />
                 </span>
               </div>
 
@@ -174,7 +206,7 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
                     onClick={() => setHintsOpen((prev) => ({ ...prev, [idx]: !isHintOpen }))}
                     data-testid={`sd-hint-toggle-${idx}`}
                   >
-                    {isHintOpen ? "隐藏思路提示" : "💡 思路提示"}
+                    {isHintOpen ? ui.hideHint : ui.showHint}
                   </button>
                   {isHintOpen ? (
                     <div
@@ -204,7 +236,7 @@ export const StepDerivationApp: React.FC<StepDerivationAppProps> = ({ initialDat
           data-testid="sd-conclusion"
         >
           <div className="ks-badge ks-badge-success" style={{ marginBottom: "6px" }}>
-            推导结论
+            {ui.conclusionBadge}
           </div>
           <div style={{ fontSize: "1.03rem" }}>
             <MathText text={data.conclusion} />

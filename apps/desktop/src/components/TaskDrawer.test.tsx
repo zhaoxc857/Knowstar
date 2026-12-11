@@ -362,4 +362,84 @@ describe("TaskDrawer", () => {
     );
     expect(called.some((c) => c.cmd === "task_resume")).toBe(false);
   });
+
+  it("sets aria-modal=true, navigates to research project for awaiting_approval tasks, and invalidates all 9+ research lifecycle caches", async () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
+
+    for (const agentId of [
+      "literature-scout",
+      "research-design-advisor",
+      "dataset-architect",
+      "experiment-analyst",
+      "manuscript-drafter",
+      "claim-citation-auditor",
+    ]) {
+      spy.mockClear();
+      applyTaskEventToCache(qc, {
+        type: "completed",
+        task: {
+          ...TASKS[3],
+          id: `t_${agentId}`,
+          kind: "agent",
+          skillId: agentId,
+          scopeKind: "research_project",
+          scopeId: "proj_9",
+          status: "completed",
+        },
+        artifactId: null,
+      });
+
+      const keys = spy.mock.calls.map((c) => c[0]?.queryKey);
+      for (const expectedKey of [
+        "researchEvidence",
+        "researchPapers",
+        "researchProjects",
+        "researchScoutTasks",
+        "researchResultFacts",
+        "researchDatasetSpecs",
+        "researchExperimentPlans",
+        "researchManuscript",
+        "researchClaimAudits",
+      ]) {
+        expect(keys).toContainEqual([expectedKey]);
+      }
+    }
+
+    const awaitingTask: TaskView = {
+      ...TASKS[0],
+      id: "t_hitl_jump",
+      kind: "agent",
+      skillId: "literature-scout",
+      scopeKind: "research_project",
+      scopeId: "proj_hitl_42",
+      status: "awaiting_approval",
+      errorCode: null,
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "task_list") return [awaitingTask];
+      if (cmd === "task_get") return { task: awaitingTask, steps: [] } satisfies TaskDetailView;
+      return undefined;
+    });
+
+    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_hitl_jump" });
+    renderWithProviders(<TaskDrawer />, {
+      route: "/courses",
+      path: "/courses",
+      extraRoutes: [
+        <Route
+          key="researchProj"
+          path="/research/:projectId"
+          element={<div data-testid="research-project-approval-dest" />}
+        />,
+      ],
+    });
+
+    const dialog = await screen.findByTestId("task-drawer");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    fireEvent.click(await screen.findByTestId("task-open-approval-btn"));
+    expect(await screen.findByTestId("research-project-approval-dest")).toBeInTheDocument();
+    expect(useTaskDrawerStore.getState().isOpen).toBe(false);
+  });
 });

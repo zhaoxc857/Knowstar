@@ -13,8 +13,9 @@ use crate::skills::research_registry::{RESEARCH_SKILLS, is_research_slug, resear
 use crate::skills::template::{build_jinja_env, render_inline_template};
 
 pub const MAX_ADDON_SKILLS: usize = 4;
-pub const MAX_ADDON_CHARS_PER_SKILL: usize = 4_000;
-pub const MAX_ADDON_CHARS_TOTAL: usize = 12_000;
+pub const MAX_ADDON_CHARS_PER_SKILL: usize = 6_000;
+pub const MAX_ADDON_CHARS_TOTAL: usize = 16_000;
+const MAX_STEP_NESTING_DEPTH: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -253,6 +254,191 @@ fn wrap_skill_md_prompt_template(body: &str, output_rules: &str) -> String {
     )
 }
 
+fn summarize_addon_skill_body(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    if max_chars < 600 {
+        return truncate_chars(input, max_chars);
+    }
+
+    // Split into logical markdown blocks starting at `\n## ` or `\n### ` boundaries.
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for (idx, _) in input.match_indices("\n##") {
+        let after = &input[idx + 3..];
+        if after.starts_with(' ') || after.starts_with("# ") {
+            let seg = input[start..idx].trim();
+            if !seg.is_empty() {
+                blocks.push(seg);
+            }
+            start = idx + 1;
+        }
+    }
+    let last_seg = input[start..].trim();
+    if !last_seg.is_empty() {
+        blocks.push(last_seg);
+    }
+
+    if blocks.len() <= 2 {
+        let tail_budget = (max_chars / 3).min(1_600);
+        let marker = "\n\n[... middle examples omitted ...]\n\n";
+        let head_budget = max_chars.saturating_sub(tail_budget + marker.chars().count());
+        let total = input.chars().count();
+        let head: String = input.chars().take(head_budget).collect();
+        let tail: String = input
+            .chars()
+            .skip(total.saturating_sub(tail_budget))
+            .collect();
+        return format!("{}{marker}{}", head.trim_end(), tail.trim_start());
+    }
+
+    let is_low_signal_tail = |blk: &str| -> bool {
+        let first_line = blk.lines().next().unwrap_or("").trim().to_ascii_lowercase();
+        first_line.starts_with("## source")
+            || first_line.starts_with("## license")
+            || first_line.starts_with("## references")
+            || first_line.starts_with("## 信息来源")
+            || first_line.starts_with("## 来源")
+    };
+    let is_priority_tail = |blk: &str| -> bool {
+        let first_line = blk.lines().next().unwrap_or("").trim().to_ascii_lowercase();
+        first_line.contains("output format")
+            || first_line.contains("writing the prompts")
+            || first_line.contains("when not to")
+            || first_line.contains("checklist")
+            || first_line.contains("summary")
+            || first_line.contains("what to return")
+            || first_line.contains("输出")
+            || first_line.contains("清单")
+            || first_line.contains("何时不")
+            || first_line.contains("检查")
+    };
+
+    let tail_budget = (max_chars * 32 / 100).min(2_000);
+    let mut tail_indices: Vec<usize> = Vec::new();
+    let mut tail_chars = 0usize;
+    for idx in (1..blocks.len()).rev() {
+        let blk = blocks[idx];
+        if tail_indices.is_empty() && is_low_signal_tail(blk) {
+            continue;
+        }
+        let b_len = blk.chars().count();
+        let sep = if tail_indices.is_empty() { 0 } else { 2 };
+        if tail_chars + sep + b_len <= tail_budget {
+            tail_indices.push(idx);
+            tail_chars += sep + b_len;
+            if tail_indices.len() >= 2 && !is_priority_tail(blocks[idx.saturating_sub(1)]) {
+                break;
+            }
+        } else if tail_indices.is_empty() {
+            tail_indices.push(idx);
+            break;
+        } else {
+            break;
+        }
+    }
+    tail_indices.reverse();
+
+    let first_tail_idx = tail_indices.first().copied().unwrap_or(blocks.len());
+    let mut tail_text = tail_indices
+        .iter()
+        .map(|&i| blocks[i])
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if tail_text.chars().count() > tail_budget {
+        tail_text = truncate_chars(&tail_text, tail_budget);
+    }
+
+    let checklist_budget = (max_chars * 18 / 100).min(1_100);
+    let joiner_overhead = 96usize;
+    let head_budget = max_chars
+        .saturating_sub(tail_text.chars().count())
+        .saturating_sub(checklist_budget)
+        .saturating_sub(joiner_overhead);
+
+    let mut head_blocks: Vec<String> = Vec::new();
+    let mut head_chars = 0usize;
+    let mut head_end_idx = 0usize;
+    for (idx, &blk) in blocks[..first_tail_idx].iter().enumerate() {
+        let b_len = blk.chars().count();
+        let sep = if head_blocks.is_empty() { 0 } else { 2 };
+        if head_chars + sep + b_len <= head_budget {
+            head_blocks.push(blk.to_string());
+            head_chars += sep + b_len;
+            head_end_idx = idx + 1;
+        } else {
+            if head_blocks.is_empty() {
+                head_blocks.push(truncate_chars(blk, head_budget.max(200)));
+                head_end_idx = 1;
+            }
+            break;
+        }
+    }
+    let head_text = head_blocks.join("\n\n");
+
+    let mut middle_lines: Vec<String> = Vec::new();
+    let mut middle_chars = 0usize;
+    if head_end_idx < first_tail_idx {
+        let mid_slice = &blocks[head_end_idx..first_tail_idx];
+        let compact_headings_only = mid_slice.len() > 10;
+        for &blk in mid_slice {
+            let mut lines = blk.lines().map(str::trim).filter(|l| !l.is_empty());
+            let Some(heading) = lines.next() else {
+                continue;
+            };
+            let entry = if compact_headings_only {
+                format!("- {}", truncate_chars(heading, 64))
+            } else {
+                let summary_hint = lines
+                    .find(|l| {
+                        !l.starts_with('>')
+                            && !l.starts_with("```")
+                            && !l.starts_with("**Before")
+                            && !l.starts_with("**改写前")
+                    })
+                    .map(|l| truncate_chars(l, 72))
+                    .unwrap_or_default();
+                if summary_hint.is_empty() {
+                    format!("- {heading}")
+                } else {
+                    format!("- {heading}: {summary_hint}")
+                }
+            };
+            let e_len = entry.chars().count() + 1;
+            if middle_chars + e_len > checklist_budget {
+                break;
+            }
+            middle_chars += e_len;
+            middle_lines.push(entry);
+        }
+    }
+
+    let mut parts = Vec::with_capacity(3);
+    if !head_text.is_empty() {
+        parts.push(head_text);
+    }
+    if !middle_lines.is_empty() {
+        parts.push(format!(
+            "[Condensed Checklist of Remaining Rules]\n{}",
+            middle_lines.join("\n")
+        ));
+    }
+    if !tail_text.is_empty() {
+        parts.push(tail_text);
+    }
+
+    let assembled = parts.join("\n\n");
+    if assembled.chars().count() <= max_chars {
+        assembled
+    } else {
+        truncate_chars(&assembled, max_chars)
+    }
+}
+
 fn truncate_chars(input: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -344,6 +530,19 @@ fn structured_output_rules_for_schema(schema: &str) -> &'static str {
 }
 
 fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> AppResult<()> {
+    validate_steps_with_depth(steps, seen_ids, 0)
+}
+
+fn validate_steps_with_depth(
+    steps: &[SkillStepDef],
+    seen_ids: &mut HashSet<String>,
+    depth: usize,
+) -> AppResult<()> {
+    if depth > MAX_STEP_NESTING_DEPTH {
+        return Err(AppError::skill_invalid(format!(
+            "Skill step nesting depth exceeds maximum allowed ({MAX_STEP_NESTING_DEPTH})"
+        )));
+    }
     if steps.is_empty() {
         return Err(AppError::skill_invalid("Skill steps cannot be empty"));
     }
@@ -366,15 +565,46 @@ fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> App
             )));
         }
         if step.step_use == StepKind::Map {
+            if depth > 0 {
+                return Err(AppError::skill_invalid(format!(
+                    "Map step '{}' cannot be nested inside another composite step",
+                    step.id
+                )));
+            }
             if step.over.as_deref().map(str::trim).unwrap_or("").is_empty() {
                 return Err(AppError::skill_invalid(format!(
                     "Map step '{}' must define 'over'",
                     step.id
                 )));
             }
+            if step.steps.is_empty() {
+                return Err(AppError::skill_invalid(format!(
+                    "Map step '{}' must define non-empty 'steps'",
+                    step.id
+                )));
+            }
+            for sub in &step.steps {
+                if matches!(
+                    sub.step_use,
+                    StepKind::Map | StepKind::Reduce | StepKind::Parallel | StepKind::Checkpoint
+                ) {
+                    return Err(AppError::skill_invalid(format!(
+                        "Map step '{}' cannot nest '{}' sub-step '{}'",
+                        step.id,
+                        sub.step_use.as_str(),
+                        sub.id
+                    )));
+                }
+            }
             let mut sub_seen = HashSet::new();
-            validate_steps(&step.steps, &mut sub_seen)?;
+            validate_steps_with_depth(&step.steps, &mut sub_seen, depth + 1)?;
         } else if step.step_use == StepKind::Parallel {
+            if depth > 0 {
+                return Err(AppError::skill_invalid(format!(
+                    "Parallel step '{}' cannot be nested inside another composite step",
+                    step.id
+                )));
+            }
             if step.steps.is_empty() {
                 return Err(AppError::skill_invalid(format!(
                     "Parallel step '{}' must define non-empty 'steps'",
@@ -395,7 +625,7 @@ fn validate_steps(steps: &[SkillStepDef], seen_ids: &mut HashSet<String>) -> App
                 }
             }
             let mut sub_seen = HashSet::new();
-            validate_steps(&step.steps, &mut sub_seen)?;
+            validate_steps_with_depth(&step.steps, &mut sub_seen, depth + 1)?;
         } else if step.step_use == StepKind::Reduce {
             let mode = step
                 .with
@@ -906,7 +1136,8 @@ pub fn seed_community_skills(conn: &Connection) -> AppResult<()> {
 
 pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
     let mut stmt = conn.prepare(
-        "SELECT slug, source, definition_yaml, enabled, attribution_json
+        "SELECT slug, version, source, stage, scope_json, name_json, description_json,
+                definition_yaml, enabled, attribution_json
          FROM skill
          WHERE deleted_at IS NULL
          ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'research' THEN 1 WHEN 'community' THEN 2 ELSE 3 END ASC, slug ASC",
@@ -916,30 +1147,101 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, i64>(3)? != 0,
-            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, i64>(8)? != 0,
+            r.get::<_, Option<String>>(9)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (_slug, source, yaml, enabled, attribution_raw) = row?;
-        let def = parse_and_validate_skill_yaml(&yaml)?;
-        let params_val = serde_json::to_value(&def.params)?;
-        let attribution = parse_attribution_json(attribution_raw.as_deref());
-        out.push(SkillView {
-            id: def.id,
-            version: def.version,
+        let (
+            slug,
+            db_version,
             source,
-            stage: def.stage,
-            scope: def.scope,
-            name: def.name,
-            description: def.description,
-            params: params_val,
+            db_stage,
+            scope_json,
+            name_json,
+            description_json,
+            yaml,
             enabled,
-            output_type: def.output.output_type,
-            attribution,
-        });
+            attribution_raw,
+        ) = row?;
+        let attribution = parse_attribution_json(attribution_raw.as_deref());
+        match parse_and_validate_skill_yaml(&yaml) {
+            Ok(def) => {
+                let params_val = serde_json::to_value(&def.params)?;
+                out.push(SkillView {
+                    id: def.id,
+                    version: def.version,
+                    source,
+                    stage: def.stage,
+                    scope: def.scope,
+                    name: def.name,
+                    description: def.description,
+                    params: params_val,
+                    enabled,
+                    output_type: def.output.output_type,
+                    attribution,
+                });
+            }
+            Err(err) => {
+                log::warn!(
+                    "skill_list: degraded invalid skill '{}' (source={}): {}",
+                    slug,
+                    source,
+                    err
+                );
+                let scope = serde_json::from_str::<Vec<String>>(&scope_json).unwrap_or_default();
+                let name = serde_json::from_str::<HashMap<String, String>>(&name_json)
+                    .ok()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| {
+                        HashMap::from([
+                            ("zh-CN".to_string(), slug.clone()),
+                            ("en-US".to_string(), slug.clone()),
+                        ])
+                    });
+                let description =
+                    serde_json::from_str::<HashMap<String, String>>(&description_json)
+                        .unwrap_or_else(|_| name.clone());
+                let output_type = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("output")
+                            .and_then(|o| o.get("type"))
+                            .and_then(|t| t.as_str())
+                            .map(|s| s.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "document".to_string());
+                out.push(SkillView {
+                    id: slug,
+                    version: if db_version.trim().is_empty() {
+                        "0.0.0".to_string()
+                    } else {
+                        db_version
+                    },
+                    source,
+                    stage: if db_stage.trim().is_empty() {
+                        "any".to_string()
+                    } else {
+                        db_stage
+                    },
+                    scope,
+                    name,
+                    description,
+                    params: serde_json::json!({}),
+                    enabled,
+                    output_type,
+                    attribution,
+                });
+            }
+        }
     }
     Ok(out)
 }
@@ -1027,7 +1329,13 @@ fn validate_steps_templates(
     env: &minijinja::Environment<'static>,
     check_env: &mut minijinja::Environment<'static>,
     inline_idx: &mut usize,
+    depth: usize,
 ) -> AppResult<()> {
+    if depth > MAX_STEP_NESTING_DEPTH {
+        return Err(AppError::skill_invalid(format!(
+            "Skill step template validation exceeded maximum nesting depth ({MAX_STEP_NESTING_DEPTH})"
+        )));
+    }
     for step in steps {
         if let Some(ref when_expr) = step.when {
             let trimmed = when_expr.trim();
@@ -1046,20 +1354,29 @@ fn validate_steps_templates(
             }
         }
 
-        let with_prompt_raw = step
-            .with
-            .get("prompt")
-            .and_then(|v| v.as_str())
+        // `Checkpoint` and `AgentLoop` use `with.prompt` as inline human/agent instructions,
+        // NOT as a prompt template file path in `templates`.
+        let step_prompt_raw = step
+            .prompt
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if step.step_use == StepKind::Llm || step.prompt.is_some() || with_prompt_raw.is_some() {
-            let prompt_raw = step
-                .prompt
-                .as_deref()
+        let with_prompt_raw = if matches!(step.step_use, StepKind::Llm | StepKind::Reduce) {
+            step.with
+                .get("prompt")
+                .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or(with_prompt_raw)
-                .unwrap_or("");
+        } else {
+            None
+        };
+        let expects_template_file = !matches!(step.step_use, StepKind::Checkpoint | StepKind::AgentLoop)
+            && (step.step_use == StepKind::Llm
+                || step_prompt_raw.is_some()
+                || with_prompt_raw.is_some());
+
+        if expects_template_file {
+            let prompt_raw = step_prompt_raw.or(with_prompt_raw).unwrap_or("");
             if !prompt_raw.is_empty() {
                 for lang in ["zh-CN", "en-US"] {
                     let resolved = render_inline_template(
@@ -1090,6 +1407,22 @@ fn validate_steps_templates(
             }
         }
 
+        if step.step_use == StepKind::Checkpoint
+            && let Some(cp_prompt) = step.with.get("prompt").and_then(|v| v.as_str())
+            && (cp_prompt.contains("{{") || cp_prompt.contains("{%"))
+        {
+            *inline_idx += 1;
+            let name = format!("__inline_checkpoint_{inline_idx}__");
+            check_env
+                .add_template_owned(name, cp_prompt.to_string())
+                .map_err(|e| {
+                    AppError::skill_invalid(format!(
+                        "Invalid inline checkpoint prompt template in step '{}': {e}",
+                        step.id
+                    ))
+                })?;
+        }
+
         if step.step_use == StepKind::Render
             && let Some(inline_tmpl) = step.with.get("template").and_then(|v| v.as_str())
         {
@@ -1106,7 +1439,14 @@ fn validate_steps_templates(
         }
 
         if matches!(step.step_use, StepKind::Map | StepKind::Parallel) {
-            validate_steps_templates(&step.steps, templates, env, check_env, inline_idx)?;
+            validate_steps_templates(
+                &step.steps,
+                templates,
+                env,
+                check_env,
+                inline_idx,
+                depth + 1,
+            )?;
         }
     }
     Ok(())
@@ -1119,7 +1459,14 @@ pub fn validate_skill_templates(
     let env = build_jinja_env(templates)?;
     let mut check_env = build_jinja_env(templates)?;
     let mut inline_idx = 0usize;
-    validate_steps_templates(&def.steps, templates, &env, &mut check_env, &mut inline_idx)?;
+    validate_steps_templates(
+        &def.steps,
+        templates,
+        &env,
+        &mut check_env,
+        &mut inline_idx,
+        0,
+    )?;
 
     check_env
         .add_template_owned("__output_from__".to_string(), def.output.from.clone())
@@ -2440,7 +2787,7 @@ pub fn resolve_addon_skill_guidance(
     let primary_trimmed = primary_slug.map(str::trim).filter(|s| !s.is_empty());
     let mut resolved_ids: Vec<String> = Vec::new();
     let mut seen_canonical: HashSet<String> = HashSet::new();
-    let mut sections: Vec<String> = Vec::new();
+    let mut sections: Vec<(String, String)> = Vec::new();
 
     struct AddonSkillRow {
         slug: String,
@@ -2547,14 +2894,29 @@ pub fn resolve_addon_skill_guidance(
         };
 
         let neutralized = neutralize_prompt_markers(with_adaptation.trim());
-        let capped_body = truncate_chars(&neutralized, MAX_ADDON_CHARS_PER_SKILL);
         resolved_ids.push(slug.clone());
-        if !capped_body.is_empty() {
-            sections.push(format!("#### Add-on Skill: {slug}\n{capped_body}"));
+        if !neutralized.is_empty() {
+            sections.push((slug, neutralized));
         }
     }
 
-    let joined = sections.join("\n\n");
+    let count = sections.len();
+    let per_skill_budget = if count <= 1 {
+        MAX_ADDON_CHARS_PER_SKILL
+    } else {
+        (MAX_ADDON_CHARS_TOTAL / count)
+            .saturating_sub(64)
+            .clamp(1_000, MAX_ADDON_CHARS_PER_SKILL)
+    };
+    let rendered_sections: Vec<String> = sections
+        .into_iter()
+        .map(|(slug, body)| {
+            let capped_body = summarize_addon_skill_body(&body, per_skill_budget);
+            format!("#### Add-on Skill: {slug}\n{capped_body}")
+        })
+        .collect();
+
+    let joined = rendered_sections.join("\n\n");
     let guidance = truncate_chars(&joined, MAX_ADDON_CHARS_TOTAL);
     let est_tokens = if guidance.is_empty() {
         0
@@ -3441,7 +3803,7 @@ mod tests {
             skill_toggle(&conn, s, true).unwrap();
         }
 
-        // Single Chinese addon must truncate strictly on UTF-8 char boundaries <= 4000 chars body
+        // Single Chinese addon must summarize strictly on UTF-8 char boundaries <= MAX_ADDON_CHARS_PER_SKILL
         let zh_res = resolve_addon_skill_guidance(
             &conn,
             Some("ks.learn.lecture-notes"),
@@ -3456,12 +3818,11 @@ mod tests {
         let header = "#### Add-on Skill: community.humanizer-zh\n";
         assert!(zh_res.guidance.starts_with(header));
         let zh_body = &zh_res.guidance[header.len()..];
-        assert_eq!(zh_body.chars().count(), MAX_ADDON_CHARS_PER_SKILL);
-        assert!(zh_body.ends_with('…'));
+        assert!(zh_body.chars().count() <= MAX_ADDON_CHARS_PER_SKILL);
         assert!(zh_body.contains("KnowStar Runtime Adaptation:"));
         assert!(zh_res.est_tokens > 0);
 
-        // 4 large addons must cap total guidance <= 12,000 chars strictly
+        // 4 large addons must cap total guidance <= MAX_ADDON_CHARS_TOTAL strictly
         let four_res = resolve_addon_skill_guidance(
             &conn,
             Some("ks.learn.lecture-notes"),
@@ -3470,7 +3831,35 @@ mod tests {
         .unwrap();
         assert_eq!(four_res.skill_ids.len(), 4);
         assert!(four_res.guidance.chars().count() <= MAX_ADDON_CHARS_TOTAL);
-        assert_eq!(four_res.guidance.chars().count(), MAX_ADDON_CHARS_TOTAL);
+
+        // Discernment-nudge tail Output format & Humanizer checklist/tail rules must survive summarization!
+        skill_toggle(&conn, "community.discernment-nudge", true).unwrap();
+        let nudge_res = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &["community.discernment-nudge".to_string()],
+        )
+        .unwrap();
+        assert!(
+            nudge_res.guidance.contains("## Output format")
+                && nudge_res
+                    .guidance
+                    .contains("A few things worth a second look:"),
+            "discernment-nudge tail output format was lost: {}",
+            nudge_res.guidance
+        );
+        let hum_res = resolve_addon_skill_guidance(
+            &conn,
+            Some("ks.learn.lecture-notes"),
+            &["community.humanizer".to_string()],
+        )
+        .unwrap();
+        assert!(
+            hum_res.guidance.contains("Chatbot residue")
+                && hum_res.guidance.contains("## When not to act"),
+            "humanizer checklist/tail rules were lost: {}",
+            hum_res.guidance
+        );
 
         // 5 distinct non-primary addons must return skill_invalid
         let too_many_err = resolve_addon_skill_guidance(
@@ -3817,6 +4206,55 @@ output:
         assert_eq!(def.steps[0].step_use, StepKind::AgentLoop);
         assert_eq!(def.steps[1].step_use, StepKind::Checkpoint);
         assert_eq!(def.steps[2].step_use, StepKind::Render);
+
+        // validate_skill_templates must NOT treat Checkpoint / AgentLoop inline `with.prompt` as a missing file!
+        validate_skill_templates(&def, &HashMap::new())
+            .expect("inline Checkpoint/AgentLoop with.prompt must pass template validation");
+
+        // Nesting map/checkpoint inside map must fail validation
+        let bad_nested_map = r#"
+id: custom.bad-nested-map
+version: "2.0.0"
+name: { zh-CN: "坏", en-US: "Bad" }
+description: { zh-CN: "坏", en-US: "Bad" }
+stage: research
+scope: [research_project]
+steps:
+  - id: outer
+    use: map
+    over: papers
+    steps:
+      - id: inner
+        use: map
+        over: sections
+        steps:
+          - id: ctx
+            use: retrieve
+output: { type: document, from: "{{ outer.output }}" }
+"#;
+        assert_eq!(
+            parse_and_validate_skill_yaml(bad_nested_map)
+                .unwrap_err()
+                .code,
+            "skill_invalid"
+        );
+
+        // Corrupted custom YAML in SQLite must degrade gracefully in skill_list instead of crashing the whole list!
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO skill (id, slug, version, source, stage, scope_json, name_json, description_json, definition_yaml, enabled, created_at, updated_at)
+             VALUES ('bad-row-1', 'custom.corrupted-yaml', '1.0.0', 'custom', 'learn', '[\"course\"]', '{\"zh-CN\":\"损坏技能\",\"en-US\":\"Broken Skill\"}', '{\"zh-CN\":\"描述\",\"en-US\":\"Desc\"}', '::: not valid yaml ::: [', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let all_skills = skill_list(&conn).expect("skill_list must survive a corrupted custom row");
+        assert!(
+            all_skills.iter().any(|s| s.id == "custom.corrupted-yaml"),
+            "degraded row should still appear using fallback table columns"
+        );
+        assert!(all_skills.iter().any(|s| s.id == "ks.learn.lecture-notes"));
 
         // Nesting checkpoint inside parallel must fail validation
         let bad_nested_cp = r#"

@@ -442,4 +442,39 @@ describe("ExportModal", () => {
       },
     ]);
   });
+
+  it("displays export warnings and missingCitations details in success state and portals modal to document.body", async () => {
+    vi.mocked(save).mockResolvedValue("C:\\exports\\warned.md");
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") return ALL_TOOLS_READY;
+      if (cmd === "export_artifact") {
+        const { req } = args as { req: ExportArtifactRequest };
+        return {
+          outputPath: req.outputPath,
+          format: req.format,
+          bytesWritten: 1536,
+          artifactCount: 1,
+          missingCitations: 3,
+          warnings: ["Skipped unresolved figure asset fig2.png"],
+        };
+      }
+      return undefined;
+    });
+
+    const { container } = renderWithProviders(
+      <div className="overflow-hidden">
+        <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />
+      </div>,
+    );
+
+    await screen.findByText("Pandoc 就绪");
+    // Portaled outside the local overflow-hidden container directly into document.body
+    expect(container.querySelector('[data-testid="export-modal"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="export-modal"]')).not.toBeNull();
+
+    fireEvent.click(screen.getByTestId("export-submit-btn"));
+    const warningsBox = await screen.findByTestId("export-result-warnings");
+    expect(warningsBox).toHaveTextContent("3");
+    expect(warningsBox).toHaveTextContent("Skipped unresolved figure asset fig2.png");
+  });
 });

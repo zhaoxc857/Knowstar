@@ -29,9 +29,38 @@ export interface QuizRunnerProps {
   onBackToBank: () => void;
 }
 
-function stripRedundantOptionPrefix(raw: string, letter: string): string {
+function buildOptionPrefixRegex(letter: string): RegExp {
+  return new RegExp(
+    `^(?:[（(]${letter}[）)]\\s*|${letter}\\s*[、：）]\\s*|${letter}\\s*[.:)](?:\\s+|$))`,
+  );
+}
+
+export function stripRedundantOptionPrefix(
+  raw: string,
+  letter: string,
+  allOptions?: readonly string[],
+): string {
   const trimmed = raw.trim();
-  const re = new RegExp(`^(?:[（(]?${letter}[）)]|[A-H])\\s*[.、:：)\\）]\\s*`, "i");
+  if (!/^[A-Z]$/.test(letter)) return trimmed;
+  const re = buildOptionPrefixRegex(letter);
+  if (!re.test(trimmed)) return trimmed;
+
+  if (allOptions && allOptions.length >= 2) {
+    let matchedCount = 0;
+    let firstMatchesA = false;
+    for (let i = 0; i < allOptions.length; i += 1) {
+      const expected = String.fromCharCode(65 + i);
+      if (!/^[A-Z]$/.test(expected)) continue;
+      if (buildOptionPrefixRegex(expected).test(allOptions[i].trim())) {
+        matchedCount += 1;
+        if (i === 0) firstMatchesA = true;
+      }
+    }
+    if (matchedCount < 2 || (!firstMatchesA && matchedCount < allOptions.length - 1)) {
+      return trimmed;
+    }
+  }
+
   const stripped = trimmed.replace(re, "").trim();
   return stripped.length > 0 ? stripped : trimmed;
 }
@@ -214,7 +243,7 @@ export function QuizRunner({
         : [];
 
   const formatChoiceDisplay = (opt: string, letter: string): string => {
-    const stripped = stripRedundantOptionPrefix(opt, letter);
+    const stripped = stripRedundantOptionPrefix(opt, letter, choiceOptions);
     if (q?.kind !== "tf") return stripped;
     const normalized = stripped.trim().toLowerCase();
     if (/^(true|t|正确|对|是)$/.test(normalized)) {
@@ -373,7 +402,7 @@ export function QuizRunner({
                     {choiceOptions.map((opt, idx) => {
                       const letter = String.fromCharCode(65 + idx);
                       const checked = selectedMulti.includes(opt);
-                      const displayOpt = stripRedundantOptionPrefix(opt, letter);
+                      const displayOpt = stripRedundantOptionPrefix(opt, letter, choiceOptions);
                       return (
                         <label
                           key={`${idx}-${opt}`}

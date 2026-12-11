@@ -43,7 +43,7 @@ export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
   });
 
   const deepseekProvider = (providersQuery.data ?? []).find(
-    (p) => (p.kind === "deepseek" || p.baseUrl.toLowerCase().includes("deepseek")) && p.hasKey,
+    (p) => p.kind === "deepseek" && p.hasKey,
   );
   const hasAnyKeyedProvider = (providersQuery.data ?? []).some((p) => p.hasKey);
   const nonDeepseekOnly = !deepseekProvider && hasAnyKeyedProvider;

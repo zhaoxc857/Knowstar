@@ -117,6 +117,7 @@ export function PdfViewer({
     if (!raw) return;
 
     let cancelled = false;
+    const textLayerEl = textLayerRef.current;
     const loadingTask = loadPdfDocument(raw);
 
     loadingTask.promise
@@ -131,6 +132,8 @@ export function PdfViewer({
       })
       .catch((err) => {
         if (!cancelled) {
+          textLayerRef.current?.replaceChildren();
+          setViewportSize(null);
           setRenderError(errorText(err));
           onDocumentError?.();
         }
@@ -138,6 +141,7 @@ export function PdfViewer({
 
     return () => {
       cancelled = true;
+      textLayerEl?.replaceChildren();
       setPdfDoc(null);
       setViewportSize(null);
       void loadingTask.destroy();
@@ -146,12 +150,38 @@ export function PdfViewer({
   }, [bytesQuery.data, materialId]);
 
   useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === "ArrowLeft" && safePage > 1) {
+        onPageChange(safePage - 1);
+      } else if (e.key === "ArrowRight" && safePage < effectiveTotal) {
+        onPageChange(safePage + 1);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [effectiveTotal, onPageChange, safePage]);
+
+  useEffect(() => {
     const canvas = canvasRef.current;
     if (!pdfDoc || !canvas) return;
 
     let cancelled = false;
     let renderTask: PdfRenderTask | null = null;
     let textLayer: { render: () => Promise<void>; cancel: () => void } | null = null;
+    setRenderError(null);
+    textLayerRef.current?.replaceChildren();
 
     pdfDoc
       .getPage(safePage)
@@ -208,6 +238,8 @@ export function PdfViewer({
         ) {
           return;
         }
+        textLayerRef.current?.replaceChildren();
+        setViewportSize(null);
         setRenderError(errorText(err));
       });
 

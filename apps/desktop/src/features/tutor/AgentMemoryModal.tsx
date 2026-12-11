@@ -26,6 +26,7 @@ import {
   type AgentMemoryScope,
 } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
+import { api } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 export interface AgentMemoryModalProps {
@@ -119,10 +120,39 @@ function AgentMemoryModalBody({
 
   const [draft, setDraft] = useState<MemoryDraftState | null>(null);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState<AgentMemoryRecord | null>(null);
+  const [manualFilterId, setManualFilterId] = useState(false);
+  const [manualDraftId, setManualDraftId] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const effectiveScopeId = activeScope === "global" ? "" : scopeIdFilter.trim();
+
+  const coursesQuery = useQuery({
+    queryKey: ["courses", { includeImplicit: false }],
+    queryFn: async () => (await api.courseList(false)) ?? [],
+    enabled: activeScope === "course" || draft?.scopeKind === "course",
+  });
+
+  const projectsQuery = useQuery({
+    queryKey: ["researchProjects"],
+    queryFn: async () => (await api.researchProjectList()) ?? [],
+    enabled:
+      activeScope === "research_project" || draft?.scopeKind === "research_project",
+  });
+
+  const getScopeOptions = (scope: AgentMemoryScope) => {
+    if (scope === "course") {
+      return (coursesQuery.data ?? []).map((c) => ({ id: c.id, title: c.title }));
+    }
+    if (scope === "research_project") {
+      return (projectsQuery.data ?? []).map((p) => ({ id: p.id, title: p.title }));
+    }
+    return [];
+  };
+
+  const filterScopeOptions = getScopeOptions(activeScope);
+  const draftScopeOptions = draft ? getScopeOptions(draft.scopeKind) : [];
 
   const memoriesQuery = useQuery({
     queryKey: [
@@ -146,13 +176,22 @@ function AgentMemoryModalBody({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !confirmClearOpen) {
+      if (e.key === "Escape" && !confirmClearOpen && !confirmDeleteItem) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmClearOpen, onClose]);
+  }, [confirmClearOpen, confirmDeleteItem, onClose]);
+
+  const scopedUnpinnedCount = useMemo(() => {
+    if (activeScope !== "global" && !effectiveScopeId) return 0;
+    return (memoriesQuery.data ?? []).filter((m) => {
+      if (m.pinned) return false;
+      if (activeScope === "global") return m.scopeKind === "global";
+      return m.scopeKind === activeScope && m.scopeId === effectiveScopeId;
+    }).length;
+  }, [activeScope, effectiveScopeId, memoriesQuery.data]);
 
   const filteredMemories = useMemo(() => {
     const list = memoriesQuery.data ?? [];
@@ -200,19 +239,27 @@ function AgentMemoryModalBody({
       setNotice(null);
     },
     onSuccess: async () => {
+      setConfirmDeleteItem(null);
       setNotice(t("agentMemory.deletedNotice"));
       await qc.invalidateQueries({ queryKey: ["agentMemories"] });
     },
-    onError: (err) => setActionError(errorText(err)),
+    onError: (err) => {
+      setConfirmDeleteItem(null);
+      setActionError(errorText(err));
+    },
   });
 
   const clearMutation = useMutation({
-    mutationFn: () =>
-      agentApi.agentMemoriesClear(
+    mutationFn: async () => {
+      if (activeScope !== "global" && !effectiveScopeId) {
+        throw new Error(t("errors.invalid_input"));
+      }
+      return agentApi.agentMemoriesClear(
         activeScope,
-        activeScope === "global" ? null : effectiveScopeId || null,
+        activeScope === "global" ? null : effectiveScopeId,
         true,
-      ),
+      );
+    },
     onMutate: () => {
       setActionError(null);
       setNotice(null);
@@ -265,14 +312,16 @@ function AgentMemoryModalBody({
   };
 
   const handleScopeSwitch = (nextScope: AgentMemoryScope) => {
+    if (nextScope === activeScope) return;
     setActiveScope(nextScope);
+    setManualFilterId(false);
     if (nextScope === "global") {
       setScopeIdFilter("");
       setIncludeGlobal(false);
     } else {
-      if (!scopeIdFilter.trim() && normalizedDefaultId && defaultScopeKind === nextScope) {
-        setScopeIdFilter(normalizedDefaultId);
-      }
+      setScopeIdFilter(
+        normalizedDefaultId && defaultScopeKind === nextScope ? normalizedDefaultId : "",
+      );
       setIncludeGlobal(true);
     }
   };
@@ -312,7 +361,12 @@ function AgentMemoryModalBody({
       data-testid="agent-memory-modal-backdrop"
       className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !upsertMutation.isPending && !confirmClearOpen) {
+        if (
+          e.target === e.currentTarget &&
+          !upsertMutation.isPending &&
+          !confirmClearOpen &&
+          !confirmDeleteItem
+        ) {
           onClose();
         }
       }}
@@ -420,9 +474,13 @@ function AgentMemoryModalBody({
                 data-testid="memory-clear-unpinned-btn"
                 disabled={
                   clearMutation.isPending ||
-                  (memoriesQuery.data ?? []).filter((m) => !m.pinned).length === 0
+                  (activeScope !== "global" && !effectiveScopeId) ||
+                  scopedUnpinnedCount === 0
                 }
-                onClick={() => setConfirmClearOpen(true)}
+                onClick={() => {
+                  if (activeScope !== "global" && !effectiveScopeId) return;
+                  setConfirmClearOpen(true);
+                }}
               >
                 <Trash2 className="size-3.5 text-destructive" />
                 {t("agentMemory.clearUnpinnedBtn")}
@@ -442,13 +500,57 @@ function AgentMemoryModalBody({
               />
             </div>
             {activeScope !== "global" && (
-              <Input
-                data-testid="memory-scope-id-filter"
-                value={scopeIdFilter}
-                onChange={(e) => setScopeIdFilter(e.target.value)}
-                placeholder={t("agentMemory.scopeIdPlaceholder")}
-                className="h-8 w-44 text-xs"
-              />
+              <div className="flex items-center gap-1">
+                {filterScopeOptions.length > 0 && !manualFilterId ? (
+                  <Select
+                    aria-label={t("agentMemory.scopeIdLabel")}
+                    data-testid="memory-scope-id-filter"
+                    value={scopeIdFilter}
+                    onChange={(e) => setScopeIdFilter(e.target.value)}
+                    className="h-8 w-48 text-xs"
+                  >
+                    <option value="">{t("playground.scopeTargetPlaceholder")}</option>
+                    {effectiveScopeId &&
+                      !filterScopeOptions.some((o) => o.id === effectiveScopeId) && (
+                        <option value={effectiveScopeId}>
+                          {scopeTitle &&
+                          effectiveScopeId === normalizedDefaultId &&
+                          activeScope === defaultScopeKind
+                            ? `${scopeTitle} (${effectiveScopeId})`
+                            : effectiveScopeId}
+                        </option>
+                      )}
+                    {filterScopeOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.title}
+                      </option>
+                    ))}
+                  </Select>
+                ) : (
+                  <Input
+                    aria-label={t("agentMemory.scopeIdLabel")}
+                    data-testid="memory-scope-id-filter"
+                    value={scopeIdFilter}
+                    onChange={(e) => setScopeIdFilter(e.target.value)}
+                    placeholder={t("agentMemory.scopeIdPlaceholder")}
+                    className="h-8 w-44 text-xs"
+                  />
+                )}
+                {filterScopeOptions.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    data-testid="memory-scope-id-mode-toggle"
+                    aria-label={t("common.edit")}
+                    title={t("common.edit")}
+                    onClick={() => setManualFilterId((v) => !v)}
+                    className="size-8 shrink-0"
+                  >
+                    <Edit3 className="size-3.5" />
+                  </Button>
+                )}
+              </div>
             )}
           </div>
 
@@ -523,6 +625,7 @@ function AgentMemoryModalBody({
                     value={draft.scopeKind}
                     onChange={(e) => {
                       const next = e.target.value as AgentMemoryScope;
+                      setManualDraftId(false);
                       setDraft((prev) =>
                         prev
                           ? {
@@ -531,7 +634,11 @@ function AgentMemoryModalBody({
                               scopeId:
                                 next === "global"
                                   ? ""
-                                  : prev.scopeId || normalizedDefaultId,
+                                  : next === activeScope && effectiveScopeId
+                                    ? effectiveScopeId
+                                    : next === defaultScopeKind
+                                      ? normalizedDefaultId
+                                      : "",
                             }
                           : prev,
                       );
@@ -549,15 +656,54 @@ function AgentMemoryModalBody({
                 {draft.scopeKind !== "global" && (
                   <div className="space-y-1">
                     <Label className="text-xs">{t("agentMemory.scopeIdLabel")}</Label>
-                    <Input
-                      data-testid="memory-scope-id-input"
-                      value={draft.scopeId}
-                      onChange={(e) =>
-                        setDraft((prev) => (prev ? { ...prev, scopeId: e.target.value } : prev))
-                      }
-                      placeholder={t("agentMemory.scopeIdPlaceholder")}
-                      className="h-8 text-xs"
-                    />
+                    <div className="flex items-center gap-1">
+                      {draftScopeOptions.length > 0 && !manualDraftId ? (
+                        <Select
+                          aria-label={t("agentMemory.scopeIdLabel")}
+                          data-testid="memory-scope-id-input"
+                          value={draft.scopeId}
+                          onChange={(e) =>
+                            setDraft((prev) => (prev ? { ...prev, scopeId: e.target.value } : prev))
+                          }
+                          className="h-8 flex-1 text-xs"
+                        >
+                          <option value="">{t("playground.scopeTargetPlaceholder")}</option>
+                          {draft.scopeId.trim() &&
+                            !draftScopeOptions.some((o) => o.id === draft.scopeId.trim()) && (
+                              <option value={draft.scopeId.trim()}>{draft.scopeId.trim()}</option>
+                            )}
+                          {draftScopeOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.title}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <Input
+                          aria-label={t("agentMemory.scopeIdLabel")}
+                          data-testid="memory-scope-id-input"
+                          value={draft.scopeId}
+                          onChange={(e) =>
+                            setDraft((prev) => (prev ? { ...prev, scopeId: e.target.value } : prev))
+                          }
+                          placeholder={t("agentMemory.scopeIdPlaceholder")}
+                          className="h-8 flex-1 text-xs"
+                        />
+                      )}
+                      {draftScopeOptions.length > 0 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          aria-label={t("common.edit")}
+                          title={t("common.edit")}
+                          onClick={() => setManualDraftId((v) => !v)}
+                          className="size-8 shrink-0"
+                        >
+                          <Edit3 className="size-3.5" />
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -682,6 +828,14 @@ function AgentMemoryModalBody({
               <Loader2 className="size-4 animate-spin text-primary" />
               <span>{t("common.loading")}</span>
             </div>
+          ) : memoriesQuery.error ? (
+            <div
+              role="alert"
+              data-testid="memory-query-error"
+              className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              {errorText(memoriesQuery.error)}
+            </div>
           ) : filteredMemories.length === 0 ? (
             <EmptyState
               icon={Sparkles}
@@ -790,7 +944,7 @@ function AgentMemoryModalBody({
                         aria-label={t("common.delete")}
                         data-testid={`memory-delete-btn-${item.id}`}
                         disabled={deleteMutation.isPending}
-                        onClick={() => deleteMutation.mutate(item.id)}
+                        onClick={() => setConfirmDeleteItem(item)}
                       >
                         <Trash2 className="size-3.5 text-destructive" />
                       </Button>
@@ -808,7 +962,30 @@ function AgentMemoryModalBody({
           description={t("agentMemory.clearConfirmDesc")}
           isPending={clearMutation.isPending}
           onCancel={() => setConfirmClearOpen(false)}
-          onConfirm={() => clearMutation.mutate()}
+          onConfirm={() => {
+            if (activeScope !== "global" && !effectiveScopeId) {
+              setConfirmClearOpen(false);
+              return;
+            }
+            clearMutation.mutate();
+          }}
+        />
+
+        <ConfirmModal
+          isOpen={Boolean(confirmDeleteItem)}
+          title={
+            confirmDeleteItem
+              ? `${t("common.delete")} · ${confirmDeleteItem.memoryKey}`
+              : t("common.delete")
+          }
+          description={confirmDeleteItem?.content ?? ""}
+          isPending={deleteMutation.isPending}
+          onCancel={() => setConfirmDeleteItem(null)}
+          onConfirm={() => {
+            if (confirmDeleteItem) {
+              deleteMutation.mutate(confirmDeleteItem.id);
+            }
+          }}
         />
       </div>
     </div>

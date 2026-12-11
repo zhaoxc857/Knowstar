@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 
+use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::learning::mastery::{KpMasteryMetric, compute_kp_mastery_for_ids};
 use crate::skills::executor::ScopeContext;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -49,36 +51,66 @@ pub struct PrereqCheckReport {
     pub items: Vec<PrereqItem>,
 }
 
-fn kp_attempt_stats(conn: &Connection, kp_id: &str) -> AppResult<(i64, Option<f64>)> {
-    let (count, avg_score): (i64, Option<f64>) = conn.query_row(
-        "SELECT COUNT(a.id), AVG(CASE WHEN a.max_score > 0 THEN a.score / a.max_score ELSE a.score END)
-         FROM attempt a
-         JOIN question q ON q.id = a.question_id
-         JOIN course c ON c.id = q.course_id
-         LEFT JOIN material qm ON qm.id = q.material_id
-         JOIN question_kp qk ON qk.question_id = q.id
-         WHERE qk.kp_id = ?1
-           AND a.deleted_at IS NULL
-           AND q.deleted_at IS NULL
-           AND c.deleted_at IS NULL
-           AND (q.material_id IS NULL OR qm.deleted_at IS NULL)",
-        [kp_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if count == 0 {
-        Ok((0, None))
-    } else {
-        Ok((count, avg_score.map(|v| v.clamp(0.0, 1.0))))
+const PREVIEW_BATCH_SIZE: usize = 200;
+
+fn load_tested_signal_kp_ids(
+    conn: &Connection,
+    kp_ids: &[String],
+) -> AppResult<HashSet<String>> {
+    let mut tested = HashSet::new();
+    if kp_ids.is_empty() {
+        return Ok(tested);
     }
+    for batch in kp_ids.chunks(PREVIEW_BATCH_SIZE) {
+        let ph = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+
+        let ev_sql = format!(
+            "SELECT DISTINCT le.kp_id
+             FROM learning_evidence le
+             WHERE le.kp_id IN ({ph})"
+        );
+        let mut ev_stmt = conn.prepare(&ev_sql)?;
+        for r in ev_stmt.query_map(params_from_iter(bind.clone()), |r| r.get::<_, String>(0))? {
+            tested.insert(r?);
+        }
+
+        let rc_sql = format!(
+            "SELECT DISTINCT COALESCE(rc.kp_id, fc.kp_id)
+             FROM review_card rc
+             JOIN course c ON c.id = rc.course_id
+             LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
+             WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({ph})
+               AND rc.reps > 0
+               AND rc.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)"
+        );
+        let mut rc_stmt = conn.prepare(&rc_sql)?;
+        for r in rc_stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))? {
+            tested.insert(r?);
+        }
+    }
+    Ok(tested)
 }
 
-fn status_from_stats(attempts: i64, accuracy: Option<f64>) -> &'static str {
-    if attempts == 0 {
-        "untested"
-    } else if accuracy.unwrap_or(0.0) >= 0.75 {
+fn status_from_mastery_metric(
+    metric: Option<&KpMasteryMetric>,
+    has_extra_signal: bool,
+) -> &'static str {
+    let Some(m) = metric else {
+        return "untested";
+    };
+    if m.tier == "mastered" {
         "mastered"
-    } else {
+    } else if m.attempt_count > 0
+        || m.open_mistake_count > 0
+        || m.mastery_score > 0.0
+        || has_extra_signal
+    {
         "needs_review"
+    } else {
+        "untested"
     }
 }
 
@@ -140,6 +172,11 @@ pub fn build_prereq_context(
         }
     }
 
+    let kp_id_list: Vec<String> = raw_kps.iter().map(|(id, _, _)| id.clone()).collect();
+    let now = now_millis();
+    let metrics = compute_kp_mastery_for_ids(conn, &kp_id_list, now)?;
+    let extra_signals = load_tested_signal_kp_ids(conn, &kp_id_list)?;
+
     let mut out = Vec::with_capacity(raw_kps.len());
     let mut summary_lines = Vec::new();
 
@@ -160,9 +197,11 @@ pub fn build_prereq_context(
             .query_map([&kp_id], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let (past_attempts, past_accuracy) = kp_attempt_stats(conn, &kp_id)?;
-        let status = status_from_stats(past_attempts, past_accuracy);
-        if !prereq_titles.is_empty() || past_attempts > 0 {
+        let metric = metrics.get(&kp_id);
+        let past_attempts = metric.map(|m| m.attempt_count).unwrap_or(0);
+        let past_accuracy = metric.and_then(|m| m.accuracy);
+        let status = status_from_mastery_metric(metric, extra_signals.contains(&kp_id));
+        if !prereq_titles.is_empty() || status != "untested" {
             let acc_str = past_accuracy
                 .map(|a| format!("{:.0}%", a * 100.0))
                 .unwrap_or_else(|| "N/A".to_string());
@@ -433,14 +472,22 @@ pub fn preview_prereq_check(
             .collect()
     };
 
+    let eval_kp_ids: Vec<String> = eval_ids.iter().map(|(id, _, _, _)| id.clone()).collect();
+    let now = now_millis();
+    let mastery_map = compute_kp_mastery_for_ids(conn, &eval_kp_ids, now)?;
+    let extra_signals = load_tested_signal_kp_ids(conn, &eval_kp_ids)?;
+
     let mut items = Vec::with_capacity(eval_ids.len());
     let mut mastered_count = 0usize;
     let mut needs_review_count = 0usize;
     let mut untested_count = 0usize;
 
     for (kp_id, kp_title, req_ids, req_titles) in eval_ids {
-        let (past_attempts, past_accuracy) = kp_attempt_stats(conn, &kp_id)?;
-        let status = status_from_stats(past_attempts, past_accuracy).to_string();
+        let metric = mastery_map.get(&kp_id);
+        let past_attempts = metric.map(|m| m.attempt_count).unwrap_or(0);
+        let past_accuracy = metric.and_then(|m| m.accuracy);
+        let status =
+            status_from_mastery_metric(metric, extra_signals.contains(&kp_id)).to_string();
         match status.as_str() {
             "mastered" => mastered_count += 1,
             "needs_review" => needs_review_count += 1,
@@ -692,7 +739,7 @@ mod tests {
         conn.execute(
             "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
              VALUES ('q_del_mat', ?1, 'pm1_del', 'mcq', 'basic', 'Q Del', '[]', 'A', ?2, ?2),
-                    ('q_act_mat', ?1, 'pm2_act', 'mcq', 'basic', 'Q Act', '[]', 'A', ?2, ?2)",
+                    ('q_act_mat', ?1, 'pm2_act', 'mcq', 'intermediate', 'Q Act', '[]', 'A', ?2, ?2)",
             params![course.id, now],
         )
         .unwrap();
@@ -733,5 +780,61 @@ mod tests {
         let ctx_m2 = ctx.knowledge_points.iter().find(|k| k.id == "kp_pm2_act").unwrap();
         assert_eq!(ctx_m2.past_attempts, 1);
         assert_eq!(ctx_m2.past_accuracy, Some(1.0));
+    }
+
+    #[test]
+    fn preview_prereq_check_unifies_fsrs_and_learning_evidence_readiness() {
+        use crate::learning::evidence::{
+            LearningEvidenceInput, LearningEvidenceSource, record_learning_evidence,
+        };
+
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("preview_unified.db")).unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Unified Readiness Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, importance, created_at, updated_at)
+             VALUES ('kp_pre_tb', ?1, 'Prereq Teachback', 'Mastered via teachback', 5, ?2, ?2),
+                    ('kp_pre_fsrs', ?1, 'Prereq FSRS', 'Reviewed via FSRS', 4, ?2, ?2),
+                    ('kp_target', ?1, 'Target Advanced', 'Depends on prereqs', 5, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+             VALUES ('kp_target', 'kp_pre_tb', 1.0),
+                    ('kp_target', 'kp_pre_fsrs', 0.9)",
+            [],
+        )
+        .unwrap();
+
+        // Zero attempts on both prerequisites, but kp_pre_tb has strong teachback evidence (0.95)
+        // and kp_pre_fsrs has mature FSRS review card (stability 30d).
+        record_learning_evidence(
+            &conn,
+            LearningEvidenceInput {
+                kp_id: "kp_pre_tb".to_string(),
+                source_kind: LearningEvidenceSource::Teachback,
+                score: 0.95,
+                difficulty_weight: Some(1.0),
+                hints_used: Some(0),
+                confidence: Some(5),
+                metadata_json: None,
+                created_at: Some(now),
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_card (id, course_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, last_review_at, created_at, updated_at)
+             VALUES ('rc_pre_mature', ?1, 'kp_pre_fsrs', 'F', 'B', 'review', 5, 0, 30.0, 4.0, ?2, ?3, ?3, ?3)",
+            params![course.id, now + 10 * 86_400_000, now],
+        )
+        .unwrap();
+
+        let rep = preview_prereq_check(&conn, Some(&course.id), None, None, None).unwrap();
+        assert_eq!(rep.overall_status, "ready");
+        assert_eq!(rep.mastered_count, 2);
+        assert_eq!(rep.untested_count, 0);
     }
 }

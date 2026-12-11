@@ -1334,9 +1334,11 @@ pub fn retrieve_chunks_sync(
         .flat_map(|s| s.section_ids.iter().cloned())
         .collect();
 
+    let mut allowed_sub_set: Option<HashSet<String>> = None;
     if !explicit_sec_ids.is_empty() {
         let sub_ids = expand_section_subtree(conn, &explicit_sec_ids)?;
         if !sub_ids.is_empty() {
+            allowed_sub_set = Some(sub_ids.iter().cloned().collect());
             let mat_ids: Vec<String> = scope.materials.iter().map(|m| m.0.clone()).collect();
             let sec_ph = vec!["?"; sub_ids.len()].join(", ");
             let mat_ph = vec!["?"; mat_ids.len()].join(", ");
@@ -1393,6 +1395,9 @@ pub fn retrieve_chunks_sync(
 
     if include_neighbors && !chunks.is_empty() && (top_k == 0 || chunks.len() < top_k) {
         expand_neighbors_batched(conn, &mut chunks, &mat_ord_map)?;
+        if let Some(ref allowed_secs) = allowed_sub_set {
+            chunks.retain(|c| allowed_secs.contains(&c.section_id));
+        }
     }
 
     if top_k > 0 && chunks.len() > top_k {
@@ -1477,11 +1482,54 @@ pub async fn execute_retrieve_step(
         }
     };
 
+    let mut has_rag_hits = false;
     let item_has_empty_material = item.is_some_and(|i| i.material_id.trim().is_empty());
     if let Some(query) = query_opt
         && !scope.materials.is_empty()
         && !item_has_empty_material
     {
+        let (allowed_section_ids, virtual_page_bounds): (
+            Option<HashSet<String>>,
+            Option<(i32, i32)>,
+        ) = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            if let Some(sec_item) = item {
+                if !sec_item.is_virtual && !sec_item.section_ids.is_empty() {
+                    let expanded = expand_section_subtree(&conn, &sec_item.section_ids)?;
+                    if expanded.is_empty() {
+                        (None, Some((sec_item.page_start, sec_item.page_end)))
+                    } else {
+                        (Some(expanded.into_iter().collect()), None)
+                    }
+                } else {
+                    (None, Some((sec_item.page_start, sec_item.page_end)))
+                }
+            } else {
+                let explicit_sec_ids: Vec<String> = scope
+                    .sections
+                    .iter()
+                    .filter(|s| !s.is_virtual)
+                    .flat_map(|s| s.section_ids.iter().cloned())
+                    .collect();
+                if explicit_sec_ids.is_empty() {
+                    (None, None)
+                } else {
+                    let expanded = expand_section_subtree(&conn, &explicit_sec_ids)?;
+                    if expanded.is_empty() {
+                        (None, None)
+                    } else {
+                        (Some(expanded.into_iter().collect()), None)
+                    }
+                }
+            }
+        };
+
+        let rag_fetch_limit = if allowed_section_ids.is_some() || virtual_page_bounds.is_some() {
+            (top_k.max(8).saturating_mul(3) as u32).clamp(12, 50)
+        } else {
+            (top_k.max(1) as u32).clamp(1, 50)
+        };
+
         let search_res = if scope.scope_kind == "research_project" {
             let scoped_mat_ids: Vec<String> = if let Some(sec_item) = item {
                 vec![sec_item.material_id.clone()]
@@ -1495,7 +1543,7 @@ pub async fn execute_retrieve_step(
                 None,
                 None,
                 Some(scoped_mat_ids),
-                Some((top_k as u32).clamp(1, 50)),
+                Some(rag_fetch_limit),
             )
             .await
         } else {
@@ -1519,7 +1567,7 @@ pub async fn execute_retrieve_step(
                 course_filter,
                 mat_filter,
                 plan_filter,
-                Some((top_k as u32).clamp(1, 50)),
+                Some(rag_fetch_limit),
             )
             .await
         };
@@ -1539,14 +1587,14 @@ pub async fn execute_retrieve_step(
                 scope.materials.iter().map(|m| m.0.clone()).collect()
             };
             if !hit_ids.is_empty() && !allowed_mat_ids.is_empty() {
+                let mat_ord_map: HashMap<String, i64> = scope
+                    .materials
+                    .iter()
+                    .map(|(mid, _, _, _, ord)| (mid.clone(), *ord))
+                    .collect();
                 let mut rag_by_id: HashMap<String, RetrievedChunk> = HashMap::new();
                 {
                     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let mat_ord_map: HashMap<String, i64> = scope
-                        .materials
-                        .iter()
-                        .map(|(mid, _, _, _, ord)| (mid.clone(), *ord))
-                        .collect();
                     let placeholders = vec!["?"; hit_ids.len()].join(", ");
                     let mat_ph = vec!["?"; allowed_mat_ids.len()].join(", ");
                     let sql = format!(
@@ -1585,7 +1633,14 @@ pub async fn execute_retrieve_step(
                     })?;
                     for r in rows {
                         let chunk = r?;
-                        rag_by_id.insert(chunk.id.clone(), chunk);
+                        let in_sec = allowed_section_ids
+                            .as_ref()
+                            .is_none_or(|set| set.contains(&chunk.section_id));
+                        let in_pages = virtual_page_bounds
+                            .is_none_or(|(ps, pe)| chunk.page_end >= ps && chunk.page_start <= pe);
+                        if in_sec && in_pages {
+                            rag_by_id.insert(chunk.id.clone(), chunk);
+                        }
                     }
                 }
                 let mut rag_chunks: Vec<RetrievedChunk> = hit_ids
@@ -1593,9 +1648,44 @@ pub async fn execute_retrieve_step(
                     .filter_map(|id| rag_by_id.remove(id))
                     .collect();
                 if !rag_chunks.is_empty() {
+                    has_rag_hits = true;
                     if top_k > 0 && rag_chunks.len() > top_k {
                         rag_chunks.truncate(top_k);
                     }
+                    let direct_ids: HashSet<String> =
+                        rag_chunks.iter().map(|c| c.id.clone()).collect();
+
+                    if include_neighbors && (top_k == 0 || rag_chunks.len() < top_k) {
+                        let mut expanded = rag_chunks.clone();
+                        {
+                            let conn =
+                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            expand_neighbors_batched(&conn, &mut expanded, &mat_ord_map)?;
+                        }
+                        let mut neighbor_only: Vec<RetrievedChunk> = expanded
+                            .into_iter()
+                            .filter(|c| {
+                                !direct_ids.contains(&c.id)
+                                    && allowed_section_ids
+                                        .as_ref()
+                                        .is_none_or(|set| set.contains(&c.section_id))
+                                    && virtual_page_bounds
+                                        .is_none_or(|(ps, pe)| c.page_end >= ps && c.page_start <= pe)
+                            })
+                            .collect();
+                        neighbor_only.sort_by(|a, b| {
+                            a.material_ord
+                                .cmp(&b.material_ord)
+                                .then_with(|| a.ord.cmp(&b.ord))
+                                .then_with(|| a.id.cmp(&b.id))
+                        });
+                        if top_k > 0 {
+                            let rem = top_k.saturating_sub(rag_chunks.len());
+                            neighbor_only.truncate(rem);
+                        }
+                        rag_chunks.extend(neighbor_only);
+                    }
+
                     let rag_seen: HashSet<String> =
                         rag_chunks.iter().map(|c| c.id.clone()).collect();
                     let mut backfill: Vec<RetrievedChunk> = chunks
@@ -1603,6 +1693,9 @@ pub async fn execute_retrieve_step(
                         .filter(|c| !rag_seen.contains(&c.id))
                         .collect();
                     if top_k == 0 {
+                        if item.is_none() && !has_kp_priority && backfill.len() > 1 {
+                            backfill = interleave_balanced_chunks(backfill, None);
+                        }
                         rag_chunks.extend(backfill);
                     } else if rag_chunks.len() < top_k {
                         let remaining = top_k - rag_chunks.len();
@@ -1621,13 +1714,9 @@ pub async fn execute_retrieve_step(
                         }
                         rag_chunks.extend(backfill);
                     }
+                    // Keep RAG relevance priority (`[direct_hits..., neighbors..., backfill...]`)
+                    // until AFTER token-budget trimming, then sort into reading order!
                     chunks = rag_chunks;
-                    chunks.sort_by(|a, b| {
-                        a.material_ord
-                            .cmp(&b.material_ord)
-                            .then_with(|| a.ord.cmp(&b.ord))
-                            .then_with(|| a.id.cmp(&b.id))
-                    });
                 }
             }
         }
@@ -1657,7 +1746,7 @@ pub async fn execute_retrieve_step(
         .or_else(|| model_cw.map(|w| ((w as f64) * 0.55) as usize))
         .map(|b| b.clamp(1_500, 48_000));
 
-    if item.is_none() && !has_kp_priority && chunks.len() > 1 {
+    if item.is_none() && !has_kp_priority && !has_rag_hits && chunks.len() > 1 {
         chunks = interleave_balanced_chunks(chunks, None);
     }
 
@@ -2479,17 +2568,140 @@ pub fn execute_render_step(
     Ok(serde_json::json!({ "text": rendered }))
 }
 
-fn mime_for_image_path(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        _ => "image/png",
+pub const MAX_VISION_SINGLE_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+pub const MAX_VISION_STEP_TOTAL_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+const ALLOWED_VISION_SUBDIRS: &[&str] = &["materials", "mistakes"];
+
+fn detect_image_mime_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
     }
+}
+
+async fn resolve_and_read_controlled_vision_image(
+    data_dir: &Path,
+    raw_path: &str,
+    total_bytes_so_far: &mut u64,
+) -> AppResult<(Vec<u8>, &'static str)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(AppError::invalid_input(
+            "Vision image path is empty or contains null byte",
+        ));
+    }
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::invalid_input(format!(
+            "Vision image path '{trimmed}' must not contain '..' path traversal"
+        )));
+    }
+
+    let candidate = if Path::new(trimmed).is_absolute() {
+        std::path::PathBuf::from(trimmed)
+    } else {
+        data_dir.join(trimmed)
+    };
+
+    let mut allowed_roots = Vec::with_capacity(ALLOWED_VISION_SUBDIRS.len());
+    let mut lexical_roots = Vec::with_capacity(ALLOWED_VISION_SUBDIRS.len());
+    for subdir in ALLOWED_VISION_SUBDIRS {
+        let dir_path = data_dir.join(subdir);
+        lexical_roots.push(dir_path.clone());
+        if let Ok(canon_root) = tokio::fs::canonicalize(&dir_path).await {
+            allowed_roots.push(canon_root);
+        }
+    }
+
+    let sym_meta = match tokio::fs::symlink_metadata(&candidate).await {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::file_not_found(trimmed));
+        }
+        Err(_) => {
+            let lexically_inside = lexical_roots.iter().any(|r| candidate.starts_with(r))
+                || allowed_roots.iter().any(|r| candidate.starts_with(r));
+            if !lexically_inside {
+                return Err(AppError::invalid_input(format!(
+                    "Vision image path '{trimmed}' is outside controlled data directories (materials/, mistakes/)"
+                )));
+            }
+            return Err(AppError::file_not_found(trimmed));
+        }
+    };
+
+    if sym_meta.file_type().is_symlink() {
+        return Err(AppError::invalid_input(format!(
+            "Vision step refuses symbolic link image path '{trimmed}'"
+        )));
+    }
+
+    let canonical_file = tokio::fs::canonicalize(&candidate).await.map_err(|_| {
+        AppError::invalid_input(format!(
+            "Vision image path '{trimmed}' could not be canonicalized inside controlled directories"
+        ))
+    })?;
+
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical_file.starts_with(root))
+    {
+        return Err(AppError::invalid_input(format!(
+            "Vision image path '{trimmed}' is outside controlled data directories (materials/, mistakes/)"
+        )));
+    }
+
+    let meta = tokio::fs::metadata(&canonical_file).await.map_err(|e| {
+        AppError::file_not_found(&format!("{trimmed} ({e})"))
+    })?;
+    if !meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Vision image path '{trimmed}' is not a regular file"
+        )));
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err(AppError::invalid_input(format!(
+            "Vision image '{trimmed}' is empty"
+        )));
+    }
+    if file_len > MAX_VISION_SINGLE_IMAGE_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Vision image '{trimmed}' ({file_len} bytes) exceeds 15 MiB single-image limit"
+        )));
+    }
+    let next_total = total_bytes_so_far.saturating_add(file_len);
+    if next_total > MAX_VISION_STEP_TOTAL_IMAGE_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Vision step total image size ({next_total} bytes) exceeds 30 MiB step limit"
+        )));
+    }
+    *total_bytes_so_far = next_total;
+
+    let bytes = tokio::fs::read(&canonical_file).await.map_err(|e| {
+        AppError::file_not_found(&format!("{trimmed} ({e})"))
+    })?;
+    if (bytes.len() as u64) > MAX_VISION_SINGLE_IMAGE_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Vision image '{trimmed}' exceeds 15 MiB single-image limit"
+        )));
+    }
+    let mime = detect_image_mime_from_magic(&bytes).ok_or_else(|| {
+        AppError::invalid_input(format!(
+            "Vision image '{trimmed}' failed image magic-byte validation (expected PNG, JPEG, GIF, or WEBP)"
+        ))
+    })?;
+
+    Ok((bytes, mime))
 }
 
 pub async fn execute_vision_step(
@@ -2535,23 +2747,26 @@ pub async fn execute_vision_step(
             .to_string()
     };
 
-    let target = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Vision)?
-    };
-    let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
-
+    let mut total_image_bytes: u64 = 0;
     let mut parts = vec![VisionContentPart::Text { text: instruction }];
-    for img_path in image_paths {
-        let bytes = tokio::fs::read(&img_path).await.map_err(|e| {
-            AppError::file_not_found(&format!("{img_path} ({e})"))
-        })?;
-        let mime = mime_for_image_path(&img_path);
+    for img_path in &image_paths {
+        let (bytes, mime) = resolve_and_read_controlled_vision_image(
+            &state.data_dir,
+            img_path,
+            &mut total_image_bytes,
+        )
+        .await?;
         let url = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
         parts.push(VisionContentPart::ImageUrl {
             image_url: ImageUrlDetail { url },
         });
     }
+
+    let target = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Vision)?
+    };
+    let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
 
     let messages = vec![MultimodalMessage {
         role: ChatRole::User,
@@ -3004,6 +3219,8 @@ pub fn persist_knowledge_points(
         .clone()
         .or_else(|| scope.materials.first().map(|m| m.1.clone()))
         .ok_or_else(|| AppError::invalid_input("Cannot resolve courseId for knowledge points"))?;
+    let allowed_material_ids: HashSet<&str> =
+        scope.materials.iter().map(|m| m.0.as_str()).collect();
 
     for item in &payload.knowledge_points {
         let clean_title = item.title.trim();
@@ -3011,7 +3228,7 @@ pub fn persist_knowledge_points(
             continue;
         }
 
-        // Resolve valid chunk IDs and infer material_id / section_id / course_id.
+        // Resolve valid chunk IDs strictly within scope.materials (or default_course_id when scope.materials is empty)
         let mut valid_chunk_ids: Vec<String> = Vec::new();
         let mut inferred_material_id = scope.material_id.clone();
         let mut inferred_section_id: Option<String> = None;
@@ -3033,6 +3250,14 @@ pub fn persist_knowledge_points(
                 )
                 .optional()?;
             if let Some((mid, sid, course)) = row {
+                let in_scope = if !allowed_material_ids.is_empty() {
+                    allowed_material_ids.contains(mid.as_str())
+                } else {
+                    course == default_course_id
+                };
+                if !in_scope {
+                    continue;
+                }
                 if !valid_chunk_ids.contains(&cid.to_string()) {
                     valid_chunk_ids.push(cid.to_string());
                 }
@@ -3047,13 +3272,25 @@ pub fn persist_knowledge_points(
         }
 
         if let Some(ref explicit_sec) = item.section_id {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM section WHERE id = ?1)",
-                [explicit_sec.trim()],
-                |r| r.get(0),
-            )?;
-            if exists {
-                inferred_section_id = Some(explicit_sec.trim().to_string());
+            let sec_row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT s.material_id, m.course_id
+                     FROM section s
+                     JOIN material m ON m.id = s.material_id
+                     WHERE s.id = ?1 AND m.deleted_at IS NULL",
+                    [explicit_sec.trim()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((sec_mid, sec_cid)) = sec_row {
+                let sec_allowed = if !allowed_material_ids.is_empty() {
+                    allowed_material_ids.contains(sec_mid.as_str())
+                } else {
+                    sec_cid == inferred_course_id
+                };
+                if sec_allowed {
+                    inferred_section_id = Some(explicit_sec.trim().to_string());
+                }
             }
         }
 
@@ -3136,6 +3373,7 @@ pub fn persist_knowledge_points(
         persisted_kps.push((kp_id, item.prerequisites.clone()));
     }
 
+    let count = persisted_kps.len();
     for (kp_id, prereqs) in persisted_kps {
         for prereq_title in prereqs {
             let norm = prereq_title.trim().to_lowercase();
@@ -3152,7 +3390,6 @@ pub fn persist_knowledge_points(
         }
     }
 
-    let count = title_to_id.len();
     tx.commit()?;
     Ok(count)
 }
@@ -3624,6 +3861,19 @@ pub fn persist_mistake_classification(
             }
         }
     }
+    if scope.scope_kind == "mistake"
+        && let Some(hint_mid) = mistake_id_hint.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(mcid) = tx
+            .query_row(
+                "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                [hint_mid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        && seen_courses.insert(mcid.clone())
+    {
+        scope_courses.push(mcid);
+    }
     if !scope_courses.is_empty() {
         let mut stmt = tx.prepare(
             "SELECT kp.id, kp.title
@@ -3657,6 +3907,25 @@ pub fn persist_mistake_classification(
         let Some(mid) = target_id else {
             continue;
         };
+        if scope.scope_kind == "mistake"
+            && let Some(hint_mid) = mistake_id_hint.map(str::trim).filter(|s| !s.is_empty())
+            && mid != hint_mid
+        {
+            continue;
+        }
+        let mistake_course_id: Option<String> = tx
+            .query_row(
+                "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                [mid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(mcid) = mistake_course_id else {
+            continue;
+        };
+        if !scope_courses.is_empty() && !scope_courses.contains(&mcid) {
+            continue;
+        }
 
         let norm_type = crate::learning::mistakes::normalize_error_type(&item.error_type)
             .unwrap_or("knowledge_gap");
@@ -3692,8 +3961,8 @@ pub fn persist_mistake_classification(
                  diagnosis = COALESCE(?3, diagnosis),
                  kp_id = COALESCE(?4, kp_id),
                  updated_at = ?5
-             WHERE id = ?6 AND deleted_at IS NULL",
-            params![norm_type, reason, diag, resolved_kp, now, mid],
+             WHERE id = ?6 AND course_id = ?7 AND deleted_at IS NULL",
+            params![norm_type, reason, diag, resolved_kp, now, mid, mcid],
         )?;
         if changed > 0 {
             updated += 1;
@@ -3788,21 +4057,33 @@ pub fn persist_flashcards_from_skill(
             ));
         }
 
+        let allowed_fc_mats: HashSet<&str> =
+            scope.materials.iter().map(|m| m.0.as_str()).collect();
         let mut cite_tokens = Vec::new();
         for raw_cid in &item.citations {
             let cid = raw_cid.trim();
             if cid.is_empty() {
                 continue;
             }
-            if let Ok(Some(page)) = tx
+            if let Ok(Some((page, mid, kcid))) = tx
                 .query_row(
-                    "SELECT page_start FROM chunk WHERE id = ?1",
+                    "SELECT c.page_start, c.material_id, m.course_id
+                     FROM chunk c
+                     JOIN material m ON m.id = c.material_id
+                     WHERE c.id = ?1 AND m.deleted_at IS NULL",
                     [cid],
-                    |r| r.get::<_, i32>(0),
+                    |r| Ok((r.get::<_, i32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
                 )
                 .optional()
             {
-                cite_tokens.push(format!("[[cite:{cid}|p.{}]]", page.max(1)));
+                let in_scope = if !allowed_fc_mats.is_empty() {
+                    allowed_fc_mats.contains(mid.as_str())
+                } else {
+                    scope_courses.contains(&kcid)
+                };
+                if in_scope {
+                    cite_tokens.push(format!("[[cite:{cid}|p.{}]]", page.max(1)));
+                }
             }
         }
         if !cite_tokens.is_empty() {
@@ -4274,16 +4555,26 @@ mod tests {
         )
         .unwrap();
 
-        let m1_body = "Eigenvalue spectral theorem proof and matrix analysis. ".repeat(35);
+        let eigen_body = "Eigenvalue spectral theorem proof and matrix analysis. ".repeat(35);
         let other_body = "Graph theory connectivity and spanning trees overview. ".repeat(35);
         for i in 0..4 {
             let s1 = if i < 2 { "s1_a" } else { "s1_b" };
             let s2 = if i < 2 { "s2_a" } else { "s2_b" };
             let s3 = if i < 2 { "s3_a" } else { "s3_b" };
+            let m1_text = if i == 3 {
+                format!("M1 chunk {i}: {eigen_body}")
+            } else {
+                format!("M1 chunk {i}: {other_body}")
+            };
+            let m3_text = if i == 3 {
+                format!("M3 chunk {i}: {eigen_body}")
+            } else {
+                format!("M3 chunk {i}: {other_body}")
+            };
             conn.execute(
                 "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
                  VALUES (?1, ?2, 'm1', ?3, ?4, 1, 1, NULL, 550)",
-                params![format!("m1_chk_{i}"), s1, i, format!("M1 chunk {i}: {m1_body}")],
+                params![format!("m1_chk_{i}"), s1, i, m1_text],
             )
             .unwrap();
             conn.execute(
@@ -4295,7 +4586,7 @@ mod tests {
             conn.execute(
                 "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
                  VALUES (?1, ?2, 'm3', ?3, ?4, 1, 1, NULL, 550)",
-                params![format!("m3_chk_{i}"), s3, i, format!("M3 chunk {i}: {other_body}")],
+                params![format!("m3_chk_{i}"), s3, i, m3_text],
             )
             .unwrap();
         }
@@ -4896,5 +5187,218 @@ mod tests {
         assert_eq!(picked.first().unwrap().ord, 0);
         assert_eq!(picked.last().unwrap().ord, 29);
         assert!(picked.windows(2).all(|w| w[0].ord < w[1].ord));
+    }
+
+    #[tokio::test]
+    async fn p0_1_vision_step_enforces_data_dir_confinement_size_cap_and_magic_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let materials_dir = data_dir.join("materials");
+        let mistakes_dir = data_dir.join("mistakes");
+        std::fs::create_dir_all(&materials_dir).unwrap();
+        std::fs::create_dir_all(&mistakes_dir).unwrap();
+
+        // Write ks.db inside data_dir (outside materials/ and mistakes/), a fake .png text file, and a real PNG
+        let ks_db_path = data_dir.join("ks.db");
+        std::fs::write(&ks_db_path, b"SQLite format 3\0secret database payload").unwrap();
+
+        let fake_png = materials_dir.join("disguised.png");
+        std::fs::write(&fake_png, b"SQLite format 3\0not an image").unwrap();
+
+        let real_png = mistakes_dir.join("valid.png");
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_bytes.extend_from_slice(&[0u8; 32]);
+        std::fs::write(&real_png, &png_bytes).unwrap();
+
+        let mut total = 0u64;
+        // 1. Reject reading ks.db inside data_dir
+        let db_err = resolve_and_read_controlled_vision_image(
+            data_dir,
+            &ks_db_path.to_string_lossy(),
+            &mut total,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(db_err.code, "invalid_input");
+
+        // 2. Reject '..' traversal attempt
+        let trav_err = resolve_and_read_controlled_vision_image(
+            data_dir,
+            "materials/../ks.db",
+            &mut total,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(trav_err.code, "invalid_input");
+
+        // 3. Reject disguised non-image file inside materials/
+        let magic_err = resolve_and_read_controlled_vision_image(
+            data_dir,
+            &fake_png.to_string_lossy(),
+            &mut total,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(magic_err.code, "invalid_input");
+
+        // 4. Allow valid PNG inside mistakes/
+        let (ok_bytes, mime) = resolve_and_read_controlled_vision_image(
+            data_dir,
+            "mistakes/valid.png",
+            &mut total,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(ok_bytes, png_bytes);
+    }
+
+    #[tokio::test]
+    async fn retrieve_query_honors_section_subtree_and_persistence_enforces_scope_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_memory().unwrap();
+        let now = now_millis();
+        let c1 = course_create(&conn, "Course 1", None).unwrap();
+        let c2 = course_create(&conn, "Course 2", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_c1', ?1, 'pdf', 'C1.pdf', '/tmp/c1.pdf', 'h1', 4, 'ready', ?3, ?3),
+                    ('m_c2', ?2, 'pdf', 'C2.pdf', '/tmp/c2.pdf', 'h2', 4, 'ready', ?3, ?3)",
+            params![&c1.id, &c2.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_1', 'm_c1', NULL, 0, 1, 'Chapter 1', 1, 2),
+                    ('sec_2', 'm_c1', NULL, 1, 1, 'Chapter 2', 3, 4),
+                    ('sec_c2', 'm_c2', NULL, 0, 1, 'Other Course Sec', 1, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+             VALUES ('chk_s1_0', 'sec_1', 'm_c1', 0, 'Intro to Chapter 1 context neighbor.', 1, 1, 20),
+                    ('chk_s1_1', 'sec_1', 'm_c1', 1, 'Banach contraction mapping fixed point theorem in Chapter 1.', 1, 1, 20),
+                    ('chk_s2_0', 'sec_2', 'm_c1', 2, 'Banach contraction mapping out-of-section Chapter 2.', 3, 3, 20),
+                    ('chk_c2_0', 'sec_c2', 'm_c2', 0, 'Other course secret chunk.', 1, 1, 20)",
+            [],
+        )
+        .unwrap();
+
+        // Pre-seed 2 existing KPs in Course 1 and a mistake in Course 2
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, difficulty, importance, tags_json, created_at, updated_at)
+             VALUES ('kp_old_1', ?1, 'm_c1', 'Old KP 1', 'S1', 2, 2, '[]', ?2, ?2),
+                    ('kp_old_2', ?1, 'm_c1', 'Old KP 2', 'S2', 2, 2, '[]', ?2, ?2)",
+            params![&c1.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, stem, error_type, status, created_at, updated_at)
+             VALUES ('mis_c2_secret', ?1, 'Secret stem', 'knowledge_gap', 'open', ?2, ?2)",
+            params![&c2.id, now],
+        )
+        .unwrap();
+
+        // 1. persist_knowledge_points returns exact persisted_kps.len() (1, NOT 3!) and rejects cross-course chunk chk_c2_0
+        let scope_c1 = resolve_scope_context(&conn, "material", "m_c1", Some(&["sec_1".to_string()])).unwrap();
+        let kp_count = persist_knowledge_points(
+            &mut conn,
+            "task_kp_1",
+            &scope_c1,
+            &KnowledgePointsEnvelope {
+                knowledge_points: vec![KnowledgePointPayloadItem {
+                    title: "Banach Fixed Point".to_string(),
+                    summary: "Contraction mapping".to_string(),
+                    difficulty: 3,
+                    importance: 5,
+                    tags: vec!["analysis".to_string()],
+                    chunk_ids: vec!["chk_s1_1".to_string(), "chk_c2_0".to_string()],
+                    prerequisites: Vec::new(),
+                    section_id: None,
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(kp_count, 1, "must return persisted_kps.len(), not pre-existing course KP count");
+        let leaked_link: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM knowledge_point_chunk WHERE chunk_id = 'chk_c2_0')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!leaked_link, "cross-course chunk must never be linked");
+
+        // 2. persist_mistake_classification refuses to mutate Course 2 mistake when scoped to Course 1
+        let updated_mis = persist_mistake_classification(
+            &mut conn,
+            &scope_c1,
+            None,
+            &serde_json::json!({
+                "mistake_id": "mis_c2_secret",
+                "error_type": "calculation_error",
+                "diagnosis": "Unauthorized cross-course overwrite"
+            }),
+        )
+        .unwrap();
+        assert_eq!(updated_mis, 0);
+
+        // 3. execute_retrieve_step with query + scope.sections=['sec_1'] + include_neighbors=true
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: std::sync::Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            tasks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        });
+        let step = SkillStepDef {
+            id: "ctx".to_string(),
+            step_use: crate::skills::loader::StepKind::Retrieve,
+            over: None,
+            role: None,
+            prompt: None,
+            when: None,
+            with: serde_yaml_ng::from_str(
+                "top_k: 4\ninclude_neighbors: true\nquery: \"Banach contraction\"\n",
+            )
+            .unwrap(),
+            output: None,
+            steps: Vec::new(),
+        };
+        let env = minijinja::Environment::new();
+        let out = execute_retrieve_step(
+            &state,
+            &scope_c1,
+            &step,
+            None,
+            &env,
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        let chunk_ids: Vec<&str> = out["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert!(chunk_ids.contains(&"chk_s1_1"));
+        assert!(
+            chunk_ids.contains(&"chk_s1_0"),
+            "expected neighbor chunk chk_s1_0 to be expanded: {chunk_ids:?}"
+        );
+        assert!(
+            !chunk_ids.contains(&"chk_s2_0"),
+            "out-of-section chunk chk_s2_0 must be excluded by scope.sections: {chunk_ids:?}"
+        );
     }
 }

@@ -345,3 +345,44 @@ def test_t2_r2_10_1_no_window_confirm_in_desktop_src() -> None:
 
     assert scanned >= 20, f"Expected >=20 source files scanned, got {scanned}"
     assert not offenders, f"Found disallowed native confirm()/window.confirm() calls in: {offenders}"
+
+
+@pytest.mark.r2
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_t1_r2_11_1_ks_media_protocol_security_contract() -> None:
+    """T1-R2-11-1: ks-media:// custom URI streamer enforces canonicalize boundary checks, nosniff headers, and SVG blocking."""
+    lib_rs = _strip_rust_comments((SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8"))
+    appearance_rs = _strip_rust_comments((SRC_TAURI / "src" / "appearance.rs").read_text(encoding="utf-8"))
+
+    # 1. lib.rs registers the ks-media custom URI scheme protocol
+    assert '"ks-media"' in lib_rs, 'lib.rs must register the "ks-media" custom URI scheme protocol'
+
+    # 2. appearance.rs enforces canonicalize + starts_with path containment for ks-media and wallpaper reads
+    assert "pub fn handle_ks_media_request" in appearance_rs, (
+        "handle_ks_media_request missing from appearance.rs"
+    )
+    assert "canonicalize" in appearance_rs, (
+        "appearance.rs must canonicalize resolved media paths before serving bytes"
+    )
+    assert re.search(
+        r"canonical_target\.starts_with\(\s*&canonical_dir\s*\)|canon_asset\.starts_with\(\s*&entry\.canonical_item_dir\s*\)",
+        appearance_rs,
+    ), "appearance.rs must verify canonicalized media path starts_with canonical root directory"
+
+    # 3. ks-media responses set X-Content-Type-Options: nosniff
+    nosniff_hits = re.findall(
+        r'\.header\(\s*"X-Content-Type-Options"\s*,\s*"nosniff"\s*\)',
+        appearance_rs,
+    )
+    assert len(nosniff_hits) >= 2, (
+        f"Expected X-Content-Type-Options: nosniff on ks-media responses, found {len(nosniff_hits)}"
+    )
+
+    # 4. SVG / SVGZ wallpapers are explicitly rejected on import and never served as image/svg+xml
+    assert re.search(r'"svg"\s*\|\s*"svgz"\s*=>\s*Err\(', appearance_rs), (
+        "appearance.rs must explicitly reject svg/svgz wallpaper formats"
+    )
+    assert "image/svg+xml" not in appearance_rs, (
+        "appearance.rs must never serve image/svg+xml over ks-media://"
+    )

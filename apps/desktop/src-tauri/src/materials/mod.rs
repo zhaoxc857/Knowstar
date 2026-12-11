@@ -441,6 +441,44 @@ pub(crate) fn row_to_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Mate
     ))
 }
 
+fn row_to_material_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
+    let id: String = row.get(0)?;
+    let course_id: String = row.get(1)?;
+    let kind_raw: String = row.get(2)?;
+    let title: String = row.get(3)?;
+    let file_path: String = row.get(4)?;
+    let sha256: String = row.get(5)?;
+    let page_count: i32 = row.get(6)?;
+    let status_raw: String = row.get(7)?;
+    let lang: Option<String> = row.get(8)?;
+    let vision_used: i64 = row.get(9)?;
+    let vision_skipped_reason: Option<String> = row.get(10)?;
+    let warnings_json: String = row.get(11)?;
+    let created_at: i64 = row.get(12)?;
+    let updated_at: i64 = row.get(13)?;
+
+    let warnings: Vec<String> = serde_json::from_str(&warnings_json).unwrap_or_default();
+    let kind = MaterialKind::from_db(&kind_raw).unwrap_or(MaterialKind::Txt);
+    let parse_status = ParseStatus::from_db(&status_raw).unwrap_or(ParseStatus::Pending);
+
+    Ok(Material {
+        id,
+        course_id,
+        kind,
+        title,
+        file_path,
+        sha256,
+        page_count,
+        parse_status,
+        lang,
+        vision_used: vision_used != 0,
+        vision_skipped_reason,
+        warnings,
+        created_at,
+        updated_at,
+    })
+}
+
 pub(crate) fn get_material(conn: &Connection, id: &str) -> AppResult<(Material, Option<String>)> {
     let row: Option<(Material, Option<String>)> = conn
         .query_row(
@@ -465,7 +503,7 @@ pub fn material_list(
     let mut sql = String::from(
         "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
                 m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
-                m.text_content, m.created_at, m.updated_at
+                m.created_at, m.updated_at
          FROM material m
          JOIN course c ON c.id = m.course_id
          WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL",
@@ -483,11 +521,10 @@ pub fn material_list(
     sql.push_str(" ORDER BY m.created_at DESC, m.id DESC");
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(bind), row_to_material)?;
+    let rows = stmt.query_map(params_from_iter(bind), row_to_material_summary)?;
     let mut out = Vec::new();
     for row in rows {
-        let (mat, _) = row?;
-        out.push(mat);
+        out.push(row?);
     }
     Ok(out)
 }
@@ -549,8 +586,29 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     let now = now_millis();
     let tx = conn.transaction()?;
 
+    let mut slide_paths: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT image_path FROM material_slide WHERE material_id = ?1")?;
+        for r in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+            slide_paths.push(r?);
+        }
+    }
+    let cache_slides_json: Option<String> = tx
+        .query_row(
+            "SELECT slides_json FROM material_cache WHERE sha256 = ?1",
+            [&mat.sha256],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let shared_file_refs: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM material WHERE file_path = ?1 AND id != ?2 AND deleted_at IS NULL",
+        params![&mat.file_path, id],
+        |r| r.get(0),
+    )?;
+
     tx.execute("DELETE FROM chunk_vec WHERE material_id = ?1", [id])?;
     tx.execute("DELETE FROM chunk WHERE material_id = ?1", [id])?;
+    tx.execute("DELETE FROM material_slide WHERE material_id = ?1", [id])?;
     tx.execute("DELETE FROM plan_material WHERE material_id = ?1", [id])?;
     tx.execute(
         "UPDATE paper SET material_id = NULL, updated_at = ?2 WHERE material_id = ?1 AND deleted_at IS NULL",
@@ -587,6 +645,47 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     }
 
     tx.commit()?;
+
+    // Clean up managed material copy & unreferenced slide/image assets under `materials/` outside transaction.
+    let file_path = Path::new(&mat.file_path);
+    let in_managed_materials_dir = file_path
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        == Some("materials");
+    if shared_file_refs == 0 && in_managed_materials_dir {
+        if file_path.is_file() {
+            let _ = std::fs::remove_file(file_path);
+        }
+        let cache_raw = cache_slides_json.as_deref().unwrap_or("");
+        for sp in &slide_paths {
+            if !cache_raw.contains(sp.as_str()) {
+                let p = Path::new(sp);
+                if p.is_file() {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(sdir) = p.parent() {
+                    let _ = std::fs::remove_dir(sdir);
+                    if let Some(adir) = sdir.parent() {
+                        let _ = std::fs::remove_dir(adir);
+                    }
+                }
+            }
+        }
+        let sibling_asset_dir = file_path.with_extension("");
+        if sibling_asset_dir.is_dir() {
+            let images_sub = sibling_asset_dir.join("images");
+            if images_sub.is_dir() {
+                let _ = std::fs::remove_dir_all(&images_sub);
+            }
+            let slides_sub = sibling_asset_dir.join("slides");
+            if slides_sub.is_dir() {
+                let _ = std::fs::remove_dir(&slides_sub);
+            }
+            let _ = std::fs::remove_dir(&sibling_asset_dir);
+        }
+    }
+
     Ok(())
 }
 
@@ -1106,12 +1205,26 @@ pub fn material_move_to_course(
     Ok(updated)
 }
 
-pub fn material_read_bytes(conn: &Connection, data_dir: &Path, id: &str) -> AppResult<Vec<u8>> {
-    let (mat, _) = get_material(conn, id)?;
-    let path = Path::new(&mat.file_path);
+pub fn resolve_material_file_path(
+    conn: &Connection,
+    data_dir: &Path,
+    id: &str,
+) -> AppResult<std::path::PathBuf> {
+    let raw_file_path: Option<String> = conn
+        .query_row(
+            "SELECT m.file_path
+             FROM material m
+             JOIN course c ON c.id = m.course_id
+             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let raw_file_path = raw_file_path.ok_or_else(|| AppError::material_not_found(id))?;
+    let path = Path::new(&raw_file_path);
     let canonical_path = std::fs::canonicalize(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            AppError::file_not_found(&mat.file_path)
+            AppError::file_not_found(&raw_file_path)
         } else {
             AppError::from(e)
         }
@@ -1119,29 +1232,59 @@ pub fn material_read_bytes(conn: &Connection, data_dir: &Path, id: &str) -> AppR
     let materials_root = data_dir.join("materials");
     let canonical_root = std::fs::canonicalize(&materials_root).map_err(|_| {
         AppError::invalid_input(format!(
-            "Material path '{}' is outside the materials directory",
-            mat.file_path
+            "Material path '{raw_file_path}' is outside the materials directory"
         ))
     })?;
     if !canonical_path.starts_with(&canonical_root) {
         return Err(AppError::invalid_input(format!(
-            "Material path '{}' is outside the materials directory",
-            mat.file_path
+            "Material path '{raw_file_path}' is outside the materials directory"
         )));
     }
     if !canonical_path.is_file() {
-        return Err(AppError::file_not_found(&mat.file_path));
+        return Err(AppError::file_not_found(&raw_file_path));
     }
+    Ok(canonical_path)
+}
+
+pub fn material_read_bytes(conn: &Connection, data_dir: &Path, id: &str) -> AppResult<Vec<u8>> {
+    let canonical_path = resolve_material_file_path(conn, data_dir, id)?;
     Ok(std::fs::read(&canonical_path)?)
 }
 
-pub fn material_read_slide_image(
+/// Resolves and validates the confined material path under `state.db.lock()`, immediately
+/// releases the DB lock, and reads disk bytes outside the mutex.
+pub fn material_read_bytes_from_state(
+    state: &crate::state::AppState,
+    id: &str,
+) -> AppResult<Vec<u8>> {
+    let canonical_path = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        resolve_material_file_path(&conn, &state.data_dir, id)?
+    };
+    Ok(std::fs::read(&canonical_path)?)
+}
+
+pub fn resolve_material_slide_path(
     conn: &Connection,
     data_dir: &Path,
     material_id: &str,
     page: i32,
-) -> AppResult<String> {
-    let _ = get_material(conn, material_id)?;
+) -> AppResult<std::path::PathBuf> {
+    let mat_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM material m
+                JOIN course c ON c.id = m.course_id
+                WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+             )",
+            [material_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)?;
+    if !mat_exists {
+        return Err(AppError::material_not_found(material_id));
+    }
     let image_path: Option<String> = conn
         .query_row(
             "SELECT image_path FROM material_slide WHERE material_id = ?1 AND page = ?2",
@@ -1175,8 +1318,11 @@ pub fn material_read_slide_image(
     if !canonical_path.is_file() {
         return Err(AppError::file_not_found(&image_path));
     }
+    Ok(canonical_path)
+}
 
-    let bytes = std::fs::read(&canonical_path)?;
+fn encode_slide_image_data_uri(canonical_path: &Path) -> AppResult<String> {
+    let bytes = std::fs::read(canonical_path)?;
     let ext = canonical_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1186,8 +1332,31 @@ pub fn material_read_slide_image(
         Some("webp") => "image/webp",
         _ => "image/png",
     };
-
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+pub fn material_read_slide_image(
+    conn: &Connection,
+    data_dir: &Path,
+    material_id: &str,
+    page: i32,
+) -> AppResult<String> {
+    let canonical_path = resolve_material_slide_path(conn, data_dir, material_id, page)?;
+    encode_slide_image_data_uri(&canonical_path)
+}
+
+/// Resolves and validates the confined slide path under `state.db.lock()`, immediately
+/// releases the DB lock, and reads/encodes slide bytes outside the mutex.
+pub fn material_read_slide_image_from_state(
+    state: &crate::state::AppState,
+    material_id: &str,
+    page: i32,
+) -> AppResult<String> {
+    let canonical_path = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        resolve_material_slide_path(&conn, &state.data_dir, material_id, page)?
+    };
+    encode_slide_image_data_uri(&canonical_path)
 }
 
 fn load_plan_material_ids(conn: &Connection, plan_id: &str) -> AppResult<Vec<String>> {
@@ -1310,7 +1479,27 @@ pub fn plan_upsert(conn: &mut Connection, input: StudyPlanInput) -> AppResult<St
         .map(ToOwned::to_owned);
 
     if let Some(ref cid) = course_id {
-        let _ = get_course(conn, cid)?;
+        if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+            return Err(AppError::invalid_input(
+                "Cannot create study plans for system Research Library container",
+            ));
+        }
+        let raw_implicit: Option<i64> = conn
+            .query_row(
+                "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
+                [cid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw_implicit {
+            None => return Err(AppError::course_not_found(cid)),
+            Some(2) => {
+                return Err(AppError::invalid_input(
+                    "Cannot create study plans for system Research Library container",
+                ));
+            }
+            Some(_) => {}
+        }
     }
 
     let mut seen = HashSet::new();
@@ -1320,7 +1509,12 @@ pub fn plan_upsert(conn: &mut Connection, input: StudyPlanInput) -> AppResult<St
         if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
             continue;
         }
-        let _ = get_material(conn, &trimmed)?;
+        let (mat, _) = get_material(conn, &trimmed)?;
+        if mat.course_id == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+            return Err(AppError::invalid_input(
+                "Cannot attach Research Library paper materials to a study plan",
+            ));
+        }
         deduped_materials.push(trimmed);
     }
 
@@ -2298,5 +2492,98 @@ mod tests {
         let move_out_err =
             material_move_to_course(&mut conn, "mat_res_1", &real_course.id).unwrap_err();
         assert_eq!(move_out_err.code, "invalid_input");
+
+        let plan_course_err = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Illegal Research Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(crate::research::RESEARCH_LIBRARY_COURSE_ID.to_string()),
+                material_ids: vec![],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(plan_course_err.code, "invalid_input");
+
+        let plan_mat_err = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Illegal Research Material Plan".to_string(),
+                goal: None,
+                deadline: None,
+                course_id: Some(real_course.id),
+                material_ids: vec!["mat_res_1".to_string()],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(plan_mat_err.code, "invalid_input");
+    }
+
+    #[test]
+    fn material_read_from_state_releases_lock_and_delete_cleans_managed_files() {
+        use std::sync::{Arc, Mutex};
+        use crate::llm::gateway::LlmGateway;
+        use crate::secrets::MemoryStore;
+        use crate::sidecar::SidecarManager;
+        use crate::state::AppState;
+
+        let dir = tempdir().unwrap();
+        let materials_dir = dir.path().join("materials");
+        let slides_dir = materials_dir.join("m_clean").join("slides");
+        std::fs::create_dir_all(&slides_dir).unwrap();
+        let pdf_file = materials_dir.join("m_clean.pdf");
+        let slide_file = slides_dir.join("slide_1.png");
+        std::fs::write(&pdf_file, b"%PDF-1.4 state read").unwrap();
+        std::fs::write(&slide_file, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "State Read Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, text_content, created_at, updated_at)
+             VALUES ('m_clean', ?1, 'pdf', 'CleanDoc', ?2, 'sha-clean', 1, 'ready', 'huge body omitted from material_list', ?3, ?3)",
+            params![course.id, pdf_file.to_string_lossy().as_ref(), now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material_slide (material_id, page, image_path, notes) VALUES ('m_clean', 1, ?1, NULL)",
+            [slide_file.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        };
+
+        assert_eq!(
+            material_read_bytes_from_state(&state, "m_clean").unwrap(),
+            b"%PDF-1.4 state read"
+        );
+        let uri = material_read_slide_image_from_state(&state, "m_clean", 1).unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"));
+
+        {
+            let mut conn = state.db.lock().unwrap();
+            let listed = material_list(&conn, Some(&course.id), false).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].id, "m_clean");
+            material_delete(&mut conn, "m_clean").unwrap();
+        }
+        assert!(!pdf_file.exists(), "managed material file copy must be removed on material_delete");
+        assert!(!slide_file.exists(), "unreferenced slide image must be removed on material_delete");
     }
 }

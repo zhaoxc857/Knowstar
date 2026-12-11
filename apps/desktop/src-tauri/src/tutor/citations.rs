@@ -56,6 +56,21 @@ fn find_closing_math(line: &str, mut pos: usize, dollar_len: usize) -> Option<us
     None
 }
 
+fn find_closing_code_ticks(bytes: &[u8], mut pos: usize, ticks: usize) -> Option<usize> {
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let run = count_char_run(bytes, pos, b'`');
+            if run == ticks {
+                return Some(pos);
+            }
+            pos += run;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
 fn parse_fence_open(trimmed: &str) -> Option<(u8, usize)> {
     let bytes = trimmed.as_bytes();
     let ch = *bytes.first()?;
@@ -272,7 +287,9 @@ fn normalize_line_citations(line: &str, start_in_display_math: bool) -> (String,
                     let ticks = count_char_run(bytes, i, b'`');
                     out.push_str(&line[i..i + ticks]);
                     i += ticks;
-                    state = ScanState::InlineCode { ticks };
+                    if find_closing_code_ticks(bytes, i, ticks).is_some() {
+                        state = ScanState::InlineCode { ticks };
+                    }
                     continue;
                 }
                 if bytes[i] == b'$' && !is_escaped(bytes, i) {
@@ -484,7 +501,9 @@ fn collect_line_citation_ids(
                 if bytes[i] == b'`' {
                     let ticks = count_char_run(bytes, i, b'`');
                     i += ticks;
-                    state = ScanState::InlineCode { ticks };
+                    if find_closing_code_ticks(bytes, i, ticks).is_some() {
+                        state = ScanState::InlineCode { ticks };
+                    }
                     continue;
                 }
                 if bytes[i] == b'$' && !is_escaped(bytes, i) {
@@ -564,4 +583,40 @@ pub fn resolve_and_serialize_citations(
     let resolved = tasks::chunks_resolve(conn, &chunk_ids)?;
     let json = serde_json::to_string(&resolved)?;
     Ok((resolved, json))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_backticks_do_not_swallow_following_citations() {
+        let single_unclosed = "Note an unmatched `backtick before [cite:c1|p.2] and [[cite:c2|p.3]].";
+        let norm_single = normalize_tutor_citations(single_unclosed);
+        assert!(
+            norm_single.contains("[[cite:c1|p.2]]") && norm_single.contains("[[cite:c2|p.3]]"),
+            "norm_single={norm_single}"
+        );
+        assert_eq!(
+            extract_citation_ids(&norm_single),
+            vec!["c1".to_string(), "c2".to_string()]
+        );
+
+        let double_unclosed = "Stray ``double backtick with `closed_inner` and [cite:c3|p.4]";
+        let norm_double = normalize_tutor_citations(double_unclosed);
+        assert!(
+            norm_double.contains("[[cite:c3|p.4]]"),
+            "norm_double={norm_double}"
+        );
+        assert_eq!(extract_citation_ids(&norm_double), vec!["c3".to_string()]);
+
+        let properly_closed = "Inline code `[cite:skip_code]` but real [cite:keep_real|p.9].";
+        let norm_closed = normalize_tutor_citations(properly_closed);
+        assert!(norm_closed.contains("`[cite:skip_code]`"));
+        assert!(norm_closed.contains("[[cite:keep_real|p.9]]"));
+        assert_eq!(
+            extract_citation_ids(&norm_closed),
+            vec!["keep_real".to_string()]
+        );
+    }
 }

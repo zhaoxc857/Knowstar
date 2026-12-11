@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckSquare, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { DocRenderer } from "@/components/DocRenderer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
@@ -158,43 +159,57 @@ export function ReproChecklistPanel({
                 </div>
                 <div className="space-y-1.5">
                   {catItems.map((item) => (
-                    <label
+                    <div
                       key={item.id}
                       data-testid={`repro-item-${item.id}`}
-                      className="ks-glass-surface flex cursor-pointer items-start justify-between gap-2 rounded-xl border border-[var(--ks-glass-border)] p-2.5 hover:bg-accent/40"
+                      className="ks-glass-surface rounded-xl border border-[var(--ks-glass-border)] p-2.5 hover:bg-accent/40"
                     >
-                      <span className="flex min-w-0 items-start gap-2">
-                        <input
-                          type="checkbox"
-                          checked={item.checked}
-                          disabled={updateMutation.isPending}
-                          onChange={() => handleToggle(item.id)}
-                          className="mt-0.5 size-4 shrink-0 accent-primary"
-                        />
-                        <span
+                      <label className="flex cursor-pointer items-start justify-between gap-2">
+                        <span className="flex min-w-0 items-start gap-2">
+                          <input
+                            type="checkbox"
+                            checked={item.checked}
+                            disabled={updateMutation.isPending}
+                            onChange={() => handleToggle(item.id)}
+                            className="mt-0.5 size-4 shrink-0 accent-primary"
+                          />
+                          <span
+                            className={cn(
+                              "leading-relaxed",
+                              item.checked && "line-through text-muted-foreground",
+                            )}
+                          >
+                            {item.item}
+                          </span>
+                        </span>
+                        <Badge
                           className={cn(
-                            "leading-relaxed",
-                            item.checked && "line-through text-muted-foreground",
+                            "shrink-0 text-[10px]",
+                            item.status === "present"
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                              : item.status === "missing"
+                                ? "border-destructive/40 bg-destructive/10 text-destructive"
+                                : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
                           )}
                         >
-                          {item.item}
-                        </span>
-                      </span>
-                      <Badge
-                        className={cn(
-                          "shrink-0 text-[10px]",
-                          item.status === "present"
-                            ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                            : item.status === "missing"
-                              ? "border-destructive/40 bg-destructive/10 text-destructive"
-                              : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
-                        )}
-                      >
-                        {t(`research.workspace.review.reproStatuses.${item.status}`, {
-                          defaultValue: item.status,
-                        })}
-                      </Badge>
-                    </label>
+                          {t(`research.workspace.review.reproStatuses.${item.status}`, {
+                            defaultValue: item.status,
+                          })}
+                        </Badge>
+                      </label>
+                      {item.evidenceCitation?.trim() && (
+                        <div
+                          data-testid={`repro-evidence-${item.id}`}
+                          className="mt-1.5 pl-6 text-[11px] text-muted-foreground"
+                        >
+                          <DocRenderer
+                            content={item.evidenceCitation}
+                            inline
+                            autoResolveCitations
+                          />
+                        </div>
+                      )}
+                    </div>
                   ))}
                 </div>
               </div>

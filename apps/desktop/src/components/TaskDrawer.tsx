@@ -39,6 +39,34 @@ function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskVie
   return copy;
 }
 
+const RESEARCH_LIFECYCLE_AGENTS = new Set([
+  "literature-scout",
+  "research-design-advisor",
+  "dataset-architect",
+  "experiment-analyst",
+  "manuscript-drafter",
+  "claim-citation-auditor",
+]);
+
+function invalidateResearchLifecycleCaches(qc: QueryClient) {
+  for (const key of [
+    "researchArtifacts",
+    "researchCharter",
+    "researchScreening",
+    "researchEvidence",
+    "researchPapers",
+    "researchProjects",
+    "researchScoutTasks",
+    "researchResultFacts",
+    "researchDatasetSpecs",
+    "researchExperimentPlans",
+    "researchManuscript",
+    "researchClaimAudits",
+  ]) {
+    void qc.invalidateQueries({ queryKey: [key] });
+  }
+}
+
 function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   const invalidate = (key: string) => {
     void qc.invalidateQueries({ queryKey: [key] });
@@ -49,27 +77,22 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   invalidate("providerBalance");
 
   const skillId = task.skillId?.trim() ?? "";
+  const normalizedAgentId = skillId.replace(/^ks\.research\./, "");
   const scopeKind = task.scopeKind.trim();
 
   if (task.kind === "agent") {
     invalidate("agentMemories");
   }
 
+  if (RESEARCH_LIFECYCLE_AGENTS.has(skillId) || RESEARCH_LIFECYCLE_AGENTS.has(normalizedAgentId)) {
+    invalidateResearchLifecycleCaches(qc);
+    return;
+  }
+
   if (task.kind === "agent" && scopeKind === "research_project") {
     invalidate("researchArtifacts");
     invalidate("researchCharter");
-    if (skillId === "literature-scout") {
-      invalidate("researchScreening");
-    } else if (skillId === "dataset-architect") {
-      invalidate("researchDatasetSpecs");
-    } else if (skillId === "experiment-analyst") {
-      invalidate("researchExperimentPlans");
-    } else if (skillId === "claim-citation-auditor") {
-      invalidate("researchClaimAudits");
-    } else if (skillId === "manuscript-drafter") {
-      invalidate("researchManuscript");
-      invalidate("researchClaimAudits");
-    }
+    invalidate("researchProjects");
     return;
   }
 
@@ -451,6 +474,15 @@ export function TaskDrawer() {
     navigate(`/artifacts/${artifactId}`);
   };
 
+  const handleOpenApprovalProject = (task: TaskView) => {
+    const targetPath =
+      task.scopeKind === "research_project" && task.scopeId.trim()
+        ? `/research/${task.scopeId.trim()}`
+        : "/research";
+    closeDrawer();
+    navigate(targetPath);
+  };
+
   return (
     <div
       className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end"
@@ -461,6 +493,7 @@ export function TaskDrawer() {
     >
       <aside
         role="dialog"
+        aria-modal="true"
         aria-label={t("tasks.drawerTitle")}
         data-testid="task-drawer"
         className="ks-glass-dense flex h-full w-full max-w-2xl flex-col border-l"
@@ -658,6 +691,18 @@ export function TaskDrawer() {
                     >
                       <RotateCcw className="size-3.5" />
                       {t("tasks.actions.retryFailed")}
+                    </Button>
+                  )}
+
+                  {selectedTask.status === "awaiting_approval" && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid="task-open-approval-btn"
+                      onClick={() => handleOpenApprovalProject(selectedTask)}
+                    >
+                      <ExternalLink className="size-3.5" />
+                      {t("tasks.actions.openApproval")}
                     </Button>
                   )}
 

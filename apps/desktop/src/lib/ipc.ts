@@ -166,6 +166,21 @@ export interface SidecarInfo {
   searchedModelPaths?: string[];
 }
 
+export interface SidecarProgress {
+  id: number;
+  stage: string;
+  done: number;
+  total: number;
+}
+
+export interface ModelDownloadResult {
+  modelsDir: string;
+  only: string;
+  bgeM3Ready: boolean;
+  rapidocrReady: boolean;
+  files: string[];
+}
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
@@ -225,6 +240,20 @@ export const api = {
   },
   chatCancel: (streamId: string) => invoke<void>("chat_cancel", { streamId }),
   sidecarPing: () => invoke<SidecarInfo>("sidecar_ping"),
+  sidecarDownloadModels: (
+    params?: { only?: "all" | "bge-m3" | "rapidocr"; force?: boolean },
+    onProgress?: (ev: SidecarProgress) => void,
+  ) => {
+    const channel = new Channel<SidecarProgress>();
+    if (onProgress) {
+      channel.onmessage = onProgress;
+    }
+    return invoke<ModelDownloadResult>("sidecar_download_models", {
+      only: params?.only ?? "all",
+      force: params?.force ?? false,
+      onEvent: channel,
+    });
+  },
 
   // M1: Courses, Materials, Reader, Search & Study Plans
   courseList: (includeImplicit = false) => invoke<Course[]>("course_list", { includeImplicit }),
@@ -581,6 +610,7 @@ export const api = {
   diagnosticsExportBundle: (outputPath: string) =>
     invoke<DiagnosticsExportResult>("diagnostics_export_bundle", { outputPath }),
   appCheckUpdate: () => invoke<UpdateCheckResult>("app_check_update"),
+  appInstallUpdate: () => invoke<UpdateCheckResult>("app_install_update"),
 
   // R1-R5: Research Hub
   researchProjectList: () => invoke<ResearchProjectView[]>("research_project_list"),

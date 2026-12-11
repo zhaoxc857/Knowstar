@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -682,7 +683,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn ensure_project_exists(conn: &Connection, project_id: &str) -> AppResult<()> {
+pub(crate) fn ensure_project_exists(conn: &Connection, project_id: &str) -> AppResult<()> {
     let trimmed = project_id.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("projectId cannot be empty"));
@@ -737,9 +738,7 @@ fn next_fact_code_number(conn: &Connection, project_id: &str) -> AppResult<u32> 
 
 pub fn get_charter(conn: &Connection, project_id: &str) -> AppResult<Option<ResearchCharter>> {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, trimmed)?;
     let row = conn
         .query_row(
             "SELECT project_id, rq, sub_questions_json, scope_in, scope_out,
@@ -798,6 +797,16 @@ pub fn upsert_charter(
     ensure_project_exists(conn, &project_id)?;
 
     let existing = get_charter(conn, &project_id)?;
+    if let Some(ref ex) = existing
+        && ex.status == CharterStatus::Locked
+    {
+        let explicitly_unlocking = matches!(input.status, Some(CharterStatus::Draft));
+        if !explicitly_unlocking {
+            return Err(AppError::invalid_input(
+                "charter_locked: Research charter is locked and cannot be modified until unlocked",
+            ));
+        }
+    }
     let now = now_millis();
 
     let rq = input.rq.or_else(|| existing.as_ref().and_then(|c| c.rq.clone()));
@@ -954,7 +963,16 @@ pub fn upsert_screening(
     }
 
     let now = now_millis();
-    let id = opt_trimmed(input.id.as_deref()).unwrap_or_else(|| Uuid::now_v7().to_string());
+    let req_id = opt_trimmed(input.id.as_deref());
+    if let Some(ref check_id) = req_id
+        && let Some(ex) = get_screening_by_id(conn, check_id)?
+        && ex.project_id != project_id
+    {
+        return Err(AppError::invalid_input(format!(
+            "Screening record '{check_id}' belongs to a different research project"
+        )));
+    }
+    let id = req_id.unwrap_or_else(|| Uuid::now_v7().to_string());
     let authors = input.authors.unwrap_or_default();
     let authors_json = serde_json::to_string(&authors)?;
     let stage = input.stage.unwrap_or(ScreeningStage::Candidate);
@@ -978,7 +996,8 @@ pub fn upsert_screening(
             stage = excluded.stage,
             reason = excluded.reason,
             decided_by = excluded.decided_by,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at
+         WHERE research_screening.project_id = excluded.project_id",
         params![
             &id,
             &project_id,
@@ -1006,9 +1025,7 @@ pub fn list_screening(
     stage: Option<ScreeningStage>,
 ) -> AppResult<Vec<ResearchScreening>> {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, trimmed)?;
 
     let mut out = Vec::new();
     if let Some(st) = stage {
@@ -1133,10 +1150,54 @@ pub fn upsert_paper_evidence(
     }
 
     let now = now_millis();
-    let id = opt_trimmed(input.id.as_deref()).unwrap_or_else(|| Uuid::now_v7().to_string());
-    let metrics = input.metrics.unwrap_or_else(|| serde_json::json!([]));
-    let metrics_json = serde_json::to_string(&metrics)?;
-    let verified = i64::from(input.verified_by_human.unwrap_or(false));
+    let req_id = opt_trimmed(input.id.as_deref());
+    if let Some(ref check_id) = req_id
+        && let Some((owner_pid, owner_paper_id)) = conn
+            .query_row(
+                "SELECT project_id, paper_id FROM paper_evidence WHERE id = ?1",
+                [check_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+    {
+        if owner_pid != project_id {
+            return Err(AppError::invalid_input(format!(
+                "Paper evidence '{check_id}' belongs to a different research project"
+            )));
+        }
+        if owner_paper_id != paper_id {
+            return Err(AppError::invalid_input(format!(
+                "Paper evidence '{check_id}' belongs to a different paper in project '{project_id}'"
+            )));
+        }
+    }
+
+    let existing_meta: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT id, metrics_json, verified_by_human
+             FROM paper_evidence
+             WHERE project_id = ?1 AND paper_id = ?2",
+            params![&project_id, &paper_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let id = existing_meta
+        .as_ref()
+        .map(|e| e.0.clone())
+        .or(req_id)
+        .unwrap_or_else(|| Uuid::now_v7().to_string());
+    let metrics_json = match input.metrics {
+        Some(v) => serde_json::to_string(&v)?,
+        None => existing_meta
+            .as_ref()
+            .map(|e| e.1.clone())
+            .unwrap_or_else(|| "[]".to_string()),
+    };
+    let verified = i64::from(match input.verified_by_human {
+        Some(v) => v,
+        None => existing_meta.as_ref().is_some_and(|e| e.2 != 0),
+    });
 
     conn.execute(
         "INSERT INTO paper_evidence (
@@ -1184,9 +1245,7 @@ pub fn upsert_paper_evidence(
 
 pub fn list_paper_evidence(conn: &Connection, project_id: &str) -> AppResult<Vec<PaperEvidence>> {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, trimmed)?;
     let mut stmt = conn.prepare(
         "SELECT id, project_id, paper_id, problem, method, assumptions, datasets,
                 baselines, metrics_json, limitations, risk_of_bias, verified_by_human, updated_at
@@ -1248,15 +1307,111 @@ pub fn upsert_result_fact(
         return Err(AppError::invalid_input("result_fact metric cannot be empty"));
     }
 
-    let fact_code = match opt_trimmed(input.fact_code.as_deref()) {
-        Some(code) => code,
-        None => format!("N{:03}", next_fact_code_number(conn, &project_id)?),
+    let req_id = opt_trimmed(input.id.as_deref());
+    let existing_by_id: Option<ResultFact> = if let Some(ref check_id) = req_id {
+        let found = conn
+            .query_row(
+                "SELECT id, project_id, fact_code, metric, value, uncertainty, unit,
+                        condition, source_file, locator, sha256, status, created_at, updated_at
+                 FROM result_fact
+                 WHERE id = ?1",
+                [check_id],
+                map_result_fact_row,
+            )
+            .optional()?;
+        if let Some(ref ex) = found
+            && ex.project_id != project_id
+        {
+            return Err(AppError::invalid_input(format!(
+                "Result fact '{check_id}' belongs to a different research project"
+            )));
+        }
+        found
+    } else {
+        None
     };
 
-    let status = input.status.unwrap_or(ResultFactStatus::Observed);
+    let explicit_code = opt_trimmed(input.fact_code.as_deref()).map(|c| c.to_ascii_uppercase());
+    let fact_code = match (&existing_by_id, explicit_code) {
+        (_, Some(code)) => code,
+        (Some(ex), None) => ex.fact_code.trim().to_ascii_uppercase(),
+        (None, None) => format!("N{:03}", next_fact_code_number(conn, &project_id)?),
+    };
+
+    let status = input
+        .status
+        .or_else(|| existing_by_id.as_ref().map(|e| e.status))
+        .unwrap_or(ResultFactStatus::Observed);
     let value = input.value.trim().to_string();
     let now = now_millis();
-    let id = opt_trimmed(input.id.as_deref()).unwrap_or_else(|| Uuid::now_v7().to_string());
+
+    if let Some(ref ex) = existing_by_id {
+        let conflict_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM result_fact
+                 WHERE project_id = ?1 AND UPPER(fact_code) = ?2 AND id != ?3",
+                params![&project_id, &fact_code, &ex.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict_id.is_some() {
+            return Err(AppError::invalid_input(format!(
+                "fact_code '{fact_code}' already exists on another result_fact in project '{project_id}'"
+            )));
+        }
+
+        conn.execute(
+            "UPDATE result_fact
+             SET fact_code = ?1,
+                 metric = ?2,
+                 value = ?3,
+                 uncertainty = ?4,
+                 unit = ?5,
+                 condition = ?6,
+                 source_file = COALESCE(?7, source_file),
+                 locator = COALESCE(?8, locator),
+                 sha256 = COALESCE(?9, sha256),
+                 status = ?10,
+                 updated_at = ?11
+             WHERE id = ?12 AND project_id = ?13",
+            params![
+                &fact_code,
+                &metric,
+                &value,
+                opt_trimmed(input.uncertainty.as_deref()),
+                opt_trimmed(input.unit.as_deref()),
+                opt_trimmed(input.condition.as_deref()),
+                opt_trimmed(input.source_file.as_deref()),
+                opt_trimmed(input.locator.as_deref()),
+                opt_trimmed(input.sha256.as_deref()),
+                status.as_str(),
+                now,
+                &ex.id,
+                &project_id
+            ],
+        )?;
+
+        return conn
+            .query_row(
+                "SELECT id, project_id, fact_code, metric, value, uncertainty, unit,
+                        condition, source_file, locator, sha256, status, created_at, updated_at
+                 FROM result_fact
+                 WHERE id = ?1 AND project_id = ?2",
+                params![&ex.id, &project_id],
+                map_result_fact_row,
+            )
+            .map_err(Into::into);
+    }
+
+    // Normalize any legacy mixed-case fact_code row in this project before ON CONFLICT(project_id, fact_code)
+    conn.execute(
+        "UPDATE result_fact
+         SET fact_code = ?1
+         WHERE project_id = ?2 AND UPPER(fact_code) = ?1 AND fact_code != ?1",
+        params![&fact_code, &project_id],
+    )?;
+
+    let id = req_id.unwrap_or_else(|| Uuid::now_v7().to_string());
 
     conn.execute(
         "INSERT INTO result_fact (
@@ -1269,9 +1424,9 @@ pub fn upsert_result_fact(
             uncertainty = excluded.uncertainty,
             unit = excluded.unit,
             condition = excluded.condition,
-            source_file = excluded.source_file,
-            locator = excluded.locator,
-            sha256 = excluded.sha256,
+            source_file = COALESCE(excluded.source_file, result_fact.source_file),
+            locator = COALESCE(excluded.locator, result_fact.locator),
+            sha256 = COALESCE(excluded.sha256, result_fact.sha256),
             status = excluded.status,
             updated_at = excluded.updated_at",
         params![
@@ -1304,9 +1459,7 @@ pub fn upsert_result_fact(
 
 pub fn list_result_facts(conn: &Connection, project_id: &str) -> AppResult<Vec<ResultFact>> {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, trimmed)?;
     let mut stmt = conn.prepare(
         "SELECT id, project_id, fact_code, metric, value, uncertainty, unit,
                 condition, source_file, locator, sha256, status, created_at, updated_at
@@ -1373,52 +1526,138 @@ pub fn upsert_manuscript_section(
 
     let now = now_millis();
     let id = opt_trimmed(input.id.as_deref()).unwrap_or_else(|| Uuid::now_v7().to_string());
-    let existing: Option<(i64, String, String, String, String)> = conn
+    struct ExistingSectionMeta {
+        project_id: String,
+        parent_id: Option<String>,
+        ord: i64,
+        slug: String,
+        version: i64,
+        outline_json: String,
+        draft_md: String,
+        glossary_json: String,
+        status: ManuscriptSectionStatus,
+    }
+    let existing: Option<ExistingSectionMeta> = conn
         .query_row(
-            "SELECT version, outline_json, draft_md, glossary_json, status
+            "SELECT project_id, parent_id, ord, slug, version, outline_json, draft_md, glossary_json, status
              FROM manuscript_section
              WHERE id = ?1",
             [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                let status_raw: String = r.get(8)?;
+                let status = ManuscriptSectionStatus::from_db(&status_raw).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        8,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            e.message,
+                        )),
+                    )
+                })?;
+                Ok(ExistingSectionMeta {
+                    project_id: r.get(0)?,
+                    parent_id: r.get(1)?,
+                    ord: r.get(2)?,
+                    slug: r.get(3)?,
+                    version: r.get(4)?,
+                    outline_json: r.get(5)?,
+                    draft_md: r.get(6)?,
+                    glossary_json: r.get(7)?,
+                    status,
+                })
+            },
         )
         .optional()?;
+
+    if let Some(ref ex) = existing {
+        if ex.project_id != project_id {
+            return Err(AppError::invalid_input(format!(
+                "Manuscript section '{id}' belongs to a different research project"
+            )));
+        }
+        if ex.status == ManuscriptSectionStatus::Locked {
+            let explicitly_unlocking = matches!(
+                input.status,
+                Some(
+                    ManuscriptSectionStatus::Outline
+                        | ManuscriptSectionStatus::Draft
+                        | ManuscriptSectionStatus::Audited
+                )
+            );
+            if !explicitly_unlocking {
+                return Err(AppError::invalid_input(format!(
+                    "manuscript_section_locked: Manuscript section '{}' is locked and cannot be modified until unlocked",
+                    ex.slug
+                )));
+            }
+        }
+    }
+
+    let parent_id = match input.parent_id {
+        Some(ref raw) => opt_trimmed(Some(raw)),
+        None => existing.as_ref().and_then(|e| e.parent_id.clone()),
+    };
+    if let Some(ref pid_sec) = parent_id {
+        if pid_sec == &id {
+            return Err(AppError::invalid_input(
+                "Manuscript section cannot be its own parent",
+            ));
+        }
+        if let Some(parent_proj) = conn
+            .query_row(
+                "SELECT project_id FROM manuscript_section WHERE id = ?1",
+                [pid_sec],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            && parent_proj != project_id
+        {
+            return Err(AppError::invalid_input(format!(
+                "Parent manuscript section '{pid_sec}' belongs to a different research project"
+            )));
+        }
+    }
 
     let outline_json = match input.outline {
         Some(v) => serde_json::to_string(&v)?,
         None => existing
             .as_ref()
-            .map(|e| e.1.clone())
+            .map(|e| e.outline_json.clone())
             .unwrap_or_else(|| "[]".to_string()),
     };
     let draft_md = input
         .draft_md
-        .or_else(|| existing.as_ref().map(|e| e.2.clone()))
+        .or_else(|| existing.as_ref().map(|e| e.draft_md.clone()))
         .unwrap_or_default();
     let glossary_json = match input.glossary {
         Some(g) => serde_json::to_string(&g)?,
         None => existing
             .as_ref()
-            .map(|e| e.3.clone())
+            .map(|e| e.glossary_json.clone())
             .unwrap_or_else(|| "{}".to_string()),
     };
     let status = match input.status {
         Some(s) => s,
         None => existing
             .as_ref()
-            .and_then(|e| ManuscriptSectionStatus::from_db(&e.4).ok())
+            .map(|e| e.status)
             .unwrap_or(ManuscriptSectionStatus::Outline),
     };
     let version = match existing {
-        Some((prev_ver, ref prev_outline, ref prev_draft, _, _)) => {
-            if prev_draft != &draft_md || prev_outline != &outline_json {
-                prev_ver + 1
+        Some(ref ex) => {
+            if ex.draft_md != draft_md || ex.outline_json != outline_json {
+                ex.version + 1
             } else {
-                prev_ver
+                ex.version
             }
         }
         None => 1,
     };
-    let ord = input.ord.unwrap_or(0);
+    let ord = input
+        .ord
+        .or_else(|| existing.as_ref().map(|e| e.ord))
+        .unwrap_or(0);
 
     conn.execute(
         "INSERT INTO manuscript_section (
@@ -1435,11 +1674,12 @@ pub fn upsert_manuscript_section(
             glossary_json = excluded.glossary_json,
             version = excluded.version,
             status = excluded.status,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at
+         WHERE manuscript_section.project_id = excluded.project_id",
         params![
             &id,
             &project_id,
-            opt_trimmed(input.parent_id.as_deref()),
+            parent_id,
             ord,
             &slug,
             &title,
@@ -1456,8 +1696,8 @@ pub fn upsert_manuscript_section(
         "SELECT id, project_id, parent_id, ord, slug, title,
                 outline_json, draft_md, glossary_json, version, status, updated_at
          FROM manuscript_section
-         WHERE id = ?1",
-        [&id],
+         WHERE id = ?1 AND project_id = ?2",
+        params![&id, &project_id],
         map_manuscript_section_row,
     )
     .map_err(Into::into)
@@ -1468,9 +1708,7 @@ pub fn list_manuscript_sections(
     project_id: &str,
 ) -> AppResult<Vec<ManuscriptSection>> {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, trimmed)?;
     let mut stmt = conn.prepare(
         "SELECT id, project_id, parent_id, ord, slug, title,
                 outline_json, draft_md, glossary_json, version, status, updated_at
@@ -1544,7 +1782,37 @@ pub fn upsert_claim_audit(
     let review_items_json = serde_json::to_string(&review_items)?;
     let audit_status = input.audit_status.unwrap_or(ClaimAuditStatus::Unverified);
     let now = now_millis();
-    let id = opt_trimmed(input.id.as_deref()).unwrap_or_else(|| Uuid::now_v7().to_string());
+    let req_id = opt_trimmed(input.id.as_deref());
+    if let Some(ref check_id) = req_id
+        && let Some(owner_pid) = conn
+            .query_row(
+                "SELECT project_id FROM claim_audit WHERE id = ?1",
+                [check_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        && owner_pid != project_id
+    {
+        return Err(AppError::invalid_input(format!(
+            "Claim audit '{check_id}' belongs to a different research project"
+        )));
+    }
+    let section_id = opt_trimmed(input.section_id.as_deref());
+    if let Some(ref sec_id) = section_id
+        && let Some(sec_proj) = conn
+            .query_row(
+                "SELECT project_id FROM manuscript_section WHERE id = ?1",
+                [sec_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        && sec_proj != project_id
+    {
+        return Err(AppError::invalid_input(format!(
+            "Manuscript section '{sec_id}' belongs to a different research project"
+        )));
+    }
+    let id = req_id.unwrap_or_else(|| Uuid::now_v7().to_string());
 
     conn.execute(
         "INSERT INTO claim_audit (
@@ -1560,11 +1828,12 @@ pub fn upsert_claim_audit(
             audit_status = excluded.audit_status,
             auditor_note = excluded.auditor_note,
             review_items_json = excluded.review_items_json,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at
+         WHERE claim_audit.project_id = excluded.project_id",
         params![
             &id,
             &project_id,
-            opt_trimmed(input.section_id.as_deref()),
+            section_id,
             &claim_code,
             &claim_text,
             &claim_hash,
@@ -1580,8 +1849,8 @@ pub fn upsert_claim_audit(
         "SELECT id, project_id, section_id, claim_code, claim_text, claim_hash,
                 evidence_links_json, audit_status, auditor_note, review_items_json, updated_at
          FROM claim_audit
-         WHERE id = ?1",
-        [&id],
+         WHERE id = ?1 AND project_id = ?2",
+        params![&id, &project_id],
         map_claim_audit_row,
     )
     .map_err(Into::into)
@@ -1593,9 +1862,7 @@ pub fn list_claim_audits(
     section_id: Option<&str>,
 ) -> AppResult<Vec<ClaimAudit>> {
     let trimmed = project_id.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, trimmed)?;
 
     let mut out = Vec::new();
     if let Some(sec) = opt_trimmed(section_id) {
@@ -1710,6 +1977,8 @@ pub fn find_existing_dataset_spec(
     id_opt: Option<&str>,
     name: &str,
 ) -> AppResult<Option<ResearchDatasetSpec>> {
+    let pid = project_id.trim();
+    ensure_project_exists(conn, pid)?;
     if let Some(id) = opt_trimmed(id_opt)
         && let Some(found) = conn
             .query_row(
@@ -1718,7 +1987,7 @@ pub fn find_existing_dataset_spec(
                         sample_size_target, license, status, created_at, updated_at
                  FROM research_dataset_spec
                  WHERE id = ?1 AND project_id = ?2",
-                params![&id, project_id],
+                params![&id, pid],
                 map_dataset_spec_row,
             )
             .optional()?
@@ -1732,7 +2001,7 @@ pub fn find_existing_dataset_spec(
                 sample_size_target, license, status, created_at, updated_at
          FROM research_dataset_spec
          WHERE project_id = ?1 AND name = ?2",
-        params![project_id, name],
+        params![pid, name],
         map_dataset_spec_row,
     )
     .optional()
@@ -1744,9 +2013,7 @@ pub fn list_dataset_specs(
     project_id: &str,
 ) -> AppResult<Vec<ResearchDatasetSpec>> {
     let pid = project_id.trim();
-    if pid.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, pid)?;
     let mut stmt = conn.prepare(
         "SELECT id, project_id, name, role, source_provenance, schema_json,
                 split_strategy_json, leakage_checks_json, bias_notes, quality_rubric,
@@ -1775,6 +2042,21 @@ pub fn upsert_dataset_spec(
         return Err(AppError::invalid_input(
             "Dataset spec name cannot be empty",
         ));
+    }
+
+    if let Some(req_id) = opt_trimmed(input.id.as_deref())
+        && let Some(owner_pid) = conn
+            .query_row(
+                "SELECT project_id FROM research_dataset_spec WHERE id = ?1",
+                [&req_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        && owner_pid != project_id
+    {
+        return Err(AppError::invalid_input(format!(
+            "Dataset spec '{req_id}' belongs to a different research project"
+        )));
     }
 
     let existing = find_existing_dataset_spec(conn, &project_id, input.id.as_deref(), &name)?;
@@ -1841,8 +2123,22 @@ pub fn upsert_dataset_spec(
         .unwrap_or_else(|| Uuid::now_v7().to_string());
 
     if existing.is_some() {
+        if let Some((conflict_name, conflict_status_raw)) = conn
+            .query_row(
+                "SELECT name, status FROM research_dataset_spec
+                 WHERE project_id = ?1 AND name = ?2 AND id != ?3",
+                params![&project_id, &name, &target_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            && DatasetSpecStatus::from_db(&conflict_status_raw)? == DatasetSpecStatus::Frozen
+        {
+            return Err(AppError::invalid_input(format!(
+                "dataset_spec_frozen: Dataset spec '{conflict_name}' is frozen and cannot be overwritten until unfrozen"
+            )));
+        }
         conn.execute(
-            "DELETE FROM research_dataset_spec WHERE project_id = ?1 AND name = ?2 AND id != ?3",
+            "DELETE FROM research_dataset_spec WHERE project_id = ?1 AND name = ?2 AND id != ?3 AND status != 'frozen'",
             params![&project_id, &name, &target_id],
         )?;
         conn.execute(
@@ -1924,8 +2220,34 @@ pub fn delete_dataset_spec(conn: &Connection, project_id: &str, id: &str) -> App
             "projectId and dataset spec id cannot be empty",
         ));
     }
+    ensure_project_exists(conn, pid)?;
+    if let Some((owner_pid, ds_name, status_raw)) = conn
+        .query_row(
+            "SELECT project_id, name, status FROM research_dataset_spec WHERE id = ?1",
+            [sid],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        if owner_pid != pid {
+            return Err(AppError::invalid_input(format!(
+                "Dataset spec '{sid}' belongs to a different research project"
+            )));
+        }
+        if DatasetSpecStatus::from_db(&status_raw)? == DatasetSpecStatus::Frozen {
+            return Err(AppError::invalid_input(format!(
+                "dataset_spec_frozen: Dataset spec '{ds_name}' is frozen and cannot be deleted until unfrozen"
+            )));
+        }
+    }
     let deleted = conn.execute(
-        "DELETE FROM research_dataset_spec WHERE id = ?1 AND project_id = ?2",
+        "DELETE FROM research_dataset_spec WHERE id = ?1 AND project_id = ?2 AND status != 'frozen'",
         params![sid, pid],
     )?;
     Ok(deleted > 0)
@@ -1989,9 +2311,7 @@ pub fn list_experiment_plans(
     project_id: &str,
 ) -> AppResult<Vec<ResearchExperimentPlan>> {
     let pid = project_id.trim();
-    if pid.is_empty() {
-        return Err(AppError::invalid_input("projectId cannot be empty"));
-    }
+    ensure_project_exists(conn, pid)?;
     let mut stmt = conn.prepare(
         "SELECT id, project_id, title, hypothesis_ref, baselines_json, ablations_json,
                 metrics_json, statistical_tests_json, bound_fact_codes_json,
@@ -2024,6 +2344,19 @@ pub fn upsert_experiment_plan(
 
     let existing: Option<ResearchExperimentPlan> =
         if let Some(id) = opt_trimmed(input.id.as_deref()) {
+            if let Some(owner_pid) = conn
+                .query_row(
+                    "SELECT project_id FROM research_experiment_plan WHERE id = ?1",
+                    [&id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                && owner_pid != project_id
+            {
+                return Err(AppError::invalid_input(format!(
+                    "Experiment plan '{id}' belongs to a different research project"
+                )));
+            }
             conn.query_row(
                 "SELECT id, project_id, title, hypothesis_ref, baselines_json, ablations_json,
                         metrics_json, statistical_tests_json, bound_fact_codes_json,
@@ -2214,6 +2547,20 @@ pub fn delete_experiment_plan(conn: &Connection, project_id: &str, id: &str) -> 
         return Err(AppError::invalid_input(
             "projectId and experiment plan id cannot be empty",
         ));
+    }
+    ensure_project_exists(conn, pid)?;
+    if let Some(owner_pid) = conn
+        .query_row(
+            "SELECT project_id FROM research_experiment_plan WHERE id = ?1",
+            [eid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        && owner_pid != pid
+    {
+        return Err(AppError::invalid_input(format!(
+            "Experiment plan '{eid}' belongs to a different research project"
+        )));
     }
     let deleted = conn.execute(
         "DELETE FROM research_experiment_plan WHERE id = ?1 AND project_id = ?2",
@@ -2935,6 +3282,7 @@ fn persist_parsed_facts(
 
     for row in rows {
         let code = if let Some(explicit) = row.fact_code {
+            let explicit = explicit.trim().to_ascii_uppercase();
             if let Some(n) = parse_fact_code_num(&explicit)
                 && n > max_num
             {
@@ -3030,6 +3378,8 @@ pub fn import_result_facts_from_json(
     persist_parsed_facts(conn, project_id, source_file, digest, rows)
 }
 
+const MAX_RESULT_FACT_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
 pub fn import_result_facts_from_file(
     conn: &mut Connection,
     project_id: &str,
@@ -3038,12 +3388,51 @@ pub fn import_result_facts_from_file(
     if !path.exists() {
         return Err(AppError::file_not_found(&path.display().to_string()));
     }
-    let bytes = std::fs::read(path)?;
-    let source_file = path
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Result facts path '{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_RESULT_FACT_FILE_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Result facts file '{}' exceeds maximum allowed size of 20 MiB ({} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_RESULT_FACT_FILE_BYTES as usize));
+    std::fs::File::open(path)?
+        .take(MAX_RESULT_FACT_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RESULT_FACT_FILE_BYTES {
+        return Err(AppError::invalid_input(format!(
+            "Result facts file '{}' exceeds maximum allowed size of 20 MiB",
+            path.display()
+        )));
+    }
+
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical_norm = canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let path_tag = &sha256_hex(canonical_norm.as_bytes())[..8];
+    let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| path.display().to_string());
+        .unwrap_or("results");
+    let source_file = match canonical
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(parent) => format!("{parent}/{file_name}#{path_tag}"),
+        None => format!("{file_name}#{path_tag}"),
+    };
 
     let ext = path
         .extension()
@@ -3206,6 +3595,10 @@ mod tests {
         .unwrap();
         assert_eq!(ev1.id, ev2.id);
         assert!(ev2.verified_by_human);
+        assert_eq!(
+            ev2.metrics,
+            serde_json::json!([{"name": "BLEU", "value": 28.4}])
+        );
         assert_eq!(list_paper_evidence(&conn, &project_id).unwrap().len(), 1);
 
         // 4. Result Fact
@@ -3336,7 +3729,7 @@ latency_ms,null,,,Baseline,\n";
         std::fs::write(&json_path, json_payload).unwrap();
 
         let r2 = import_result_facts_from_file(&mut conn, &project_id, &json_path).unwrap();
-        assert_eq!(r2.source_file, "metrics.json");
+        assert!(r2.source_file.contains("metrics.json"));
         assert_eq!(r2.sha256, sha256_hex(json_payload));
         assert_eq!(r2.imported_count, 2);
         assert_eq!(r2.facts[0].fact_code, "N005");
@@ -3462,5 +3855,315 @@ latency_ms,null,,,Baseline,\n";
 
         assert!(delete_experiment_plan(&conn, &project_id, &ok_plan.id).unwrap());
         assert!(delete_dataset_spec(&conn, &project_id, &ds.id).unwrap());
+    }
+
+    #[test]
+    fn guards_locks_cross_project_ids_partial_upserts_soft_delete_and_file_import_bounds() {
+        use crate::research::library::research_project_delete;
+        use crate::research::workbench_commands::delete_manuscript_section;
+
+        let mut conn = open_memory().unwrap();
+        let (proj_a, paper_a) = seed_project_and_paper(&conn);
+        let (proj_b, _paper_b) = seed_project_and_paper(&conn);
+
+        // 1. Frozen dataset spec blocks delete & blocks rename-collision overwrite from another spec
+        let frozen_ds = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                project_id: proj_a.clone(),
+                name: "GoldEval-v1".to_string(),
+                status: Some(DatasetSpecStatus::Frozen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let draft_ds = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                project_id: proj_a.clone(),
+                name: "Scratch-v1".to_string(),
+                status: Some(DatasetSpecStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let del_frozen_err = delete_dataset_spec(&conn, &proj_a, &frozen_ds.id).unwrap_err();
+        assert!(del_frozen_err.message.contains("dataset_spec_frozen"));
+
+        let rename_clobber_err = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: Some(draft_ds.id.clone()),
+                project_id: proj_a.clone(),
+                name: "GoldEval-v1".to_string(),
+                status: Some(DatasetSpecStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(rename_clobber_err.message.contains("dataset_spec_frozen"));
+        assert_eq!(list_dataset_specs(&conn, &proj_a).unwrap().len(), 2);
+
+        // 2. Charter lock & Manuscript section lock block mutations & deletion unless explicitly unlocked
+        upsert_charter(
+            &conn,
+            ResearchCharterUpsertInput {
+                project_id: proj_a.clone(),
+                rq: Some("Locked RQ".to_string()),
+                status: Some(CharterStatus::Locked),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let charter_err = upsert_charter(
+            &conn,
+            ResearchCharterUpsertInput {
+                project_id: proj_a.clone(),
+                rq: Some("Tampered RQ".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(charter_err.message.contains("charter_locked"));
+
+        let parent_sec = upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                project_id: proj_a.clone(),
+                ord: Some(10),
+                slug: "parent".to_string(),
+                title: "Parent".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut gloss = BTreeMap::new();
+        gloss.insert("KV".to_string(), "Key-Value Cache".to_string());
+        let child_sec = upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                id: None,
+                project_id: proj_a.clone(),
+                parent_id: Some(parent_sec.id.clone()),
+                ord: Some(7),
+                slug: "method".to_string(),
+                title: "Method".to_string(),
+                outline: Some(serde_json::json!(["Step 1", "Step 2"])),
+                draft_md: Some("Draft v1".to_string()),
+                glossary: Some(gloss),
+                status: Some(ManuscriptSectionStatus::Draft),
+            },
+        )
+        .unwrap();
+        // Partial update omitting ord / parent_id / outline / glossary preserves all of them
+        let child_partial = upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                id: Some(child_sec.id.clone()),
+                project_id: proj_a.clone(),
+                slug: "method".to_string(),
+                title: "Method Updated".to_string(),
+                draft_md: Some("Draft v2".to_string()),
+                status: Some(ManuscriptSectionStatus::Locked),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(child_partial.ord, 7);
+        assert_eq!(
+            child_partial.parent_id.as_deref(),
+            Some(parent_sec.id.as_str())
+        );
+        assert_eq!(
+            child_partial.outline,
+            serde_json::json!(["Step 1", "Step 2"])
+        );
+        assert_eq!(
+            child_partial.glossary.get("KV").map(String::as_str),
+            Some("Key-Value Cache")
+        );
+
+        // Locked section blocks update and delete
+        assert!(
+            upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    id: Some(child_sec.id.clone()),
+                    project_id: proj_a.clone(),
+                    slug: "method".to_string(),
+                    title: "Tampered".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .message
+            .contains("manuscript_section_locked")
+        );
+        assert!(
+            delete_manuscript_section(&conn, &proj_a, &child_sec.id)
+                .unwrap_err()
+                .message
+                .contains("manuscript_section_locked")
+        );
+
+        // 3. Partial updates on result_fact (uppercase + provenance COALESCE + id lookup) & paper_evidence
+        let imported = import_result_facts_from_csv(
+            &mut conn,
+            &proj_a,
+            "bench.csv",
+            b"metric,value\nacc,91.2%\n",
+        )
+        .unwrap();
+        let f0 = &imported.facts[0];
+        let updated_fact = upsert_result_fact(
+            &conn,
+            ResultFactUpsertInput {
+                id: Some(f0.id.clone()),
+                project_id: proj_a.clone(),
+                fact_code: Some("  n001 ".to_string()),
+                metric: "acc".to_string(),
+                value: "91.8".to_string(),
+                unit: Some("%".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated_fact.id, f0.id);
+        assert_eq!(updated_fact.fact_code, "N001");
+        assert_eq!(updated_fact.source_file.as_deref(), Some("bench.csv"));
+        assert_eq!(updated_fact.locator.as_deref(), Some("row:1"));
+        assert_eq!(updated_fact.sha256, f0.sha256);
+
+        let ev_init = upsert_paper_evidence(
+            &conn,
+            PaperEvidenceUpsertInput {
+                project_id: proj_a.clone(),
+                paper_id: paper_a.clone(),
+                metrics: Some(serde_json::json!([{"F1": 90.1}])),
+                verified_by_human: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ev_partial = upsert_paper_evidence(
+            &conn,
+            PaperEvidenceUpsertInput {
+                project_id: proj_a.clone(),
+                paper_id: paper_a.clone(),
+                limitations: Some("Small batch".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ev_partial.id, ev_init.id);
+        assert!(ev_partial.verified_by_human);
+        assert_eq!(ev_partial.metrics, serde_json::json!([{"F1": 90.1}]));
+
+        // 4. Cross-project `id` hijack attempts must fail on every blackboard table
+        assert!(
+            upsert_manuscript_section(
+                &conn,
+                ManuscriptSectionUpsertInput {
+                    id: Some(parent_sec.id.clone()),
+                    project_id: proj_b.clone(),
+                    slug: "hijack".to_string(),
+                    title: "Hijack".to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            upsert_result_fact(
+                &conn,
+                ResultFactUpsertInput {
+                    id: Some(f0.id.clone()),
+                    project_id: proj_b.clone(),
+                    metric: "acc".to_string(),
+                    value: "0.0".to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let sc_a = upsert_screening(
+            &conn,
+            ResearchScreeningUpsertInput {
+                project_id: proj_a.clone(),
+                title: "Proj A Candidate".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            upsert_screening(
+                &conn,
+                ResearchScreeningUpsertInput {
+                    id: Some(sc_a.id.clone()),
+                    project_id: proj_b.clone(),
+                    title: "Cross Overwrite".to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let ca_a = upsert_claim_audit(
+            &conn,
+            ClaimAuditUpsertInput {
+                project_id: proj_a.clone(),
+                claim_code: "C1".to_string(),
+                claim_text: "Proj A Claim".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            upsert_claim_audit(
+                &conn,
+                ClaimAuditUpsertInput {
+                    id: Some(ca_a.id.clone()),
+                    project_id: proj_b.clone(),
+                    claim_code: "C1".to_string(),
+                    claim_text: "Hijack".to_string(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        // 5. Subdirectory same-named `results.csv` isolation & >20 MiB file rejection
+        let dir = tempdir().unwrap();
+        let sub_a = dir.path().join("run_a");
+        let sub_b = dir.path().join("run_b");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        let csv_a = sub_a.join("results.csv");
+        let csv_b = sub_b.join("results.csv");
+        std::fs::write(&csv_a, b"metric,value\nem,80.1\n").unwrap();
+        std::fs::write(&csv_b, b"metric,value\nem,85.4\n").unwrap();
+
+        let rep_a1 = import_result_facts_from_file(&mut conn, &proj_b, &csv_a).unwrap();
+        let rep_a2 = import_result_facts_from_file(&mut conn, &proj_b, &csv_a).unwrap();
+        let rep_b = import_result_facts_from_file(&mut conn, &proj_b, &csv_b).unwrap();
+        assert_eq!(rep_a1.facts[0].fact_code, rep_a2.facts[0].fact_code);
+        assert_ne!(rep_a1.facts[0].fact_code, rep_b.facts[0].fact_code);
+        assert_eq!(list_result_facts(&conn, &proj_b).unwrap().len(), 2);
+
+        let huge_path = dir.path().join("huge.csv");
+        let huge_file = std::fs::File::create(&huge_path).unwrap();
+        huge_file.set_len(MAX_RESULT_FACT_FILE_BYTES + 1).unwrap();
+        assert!(import_result_facts_from_file(&mut conn, &proj_b, &huge_path).is_err());
+
+        // 6. Soft-deleted project blocks blackboard reads & writes
+        research_project_delete(&mut conn, &proj_b).unwrap();
+        assert_eq!(
+            list_result_facts(&conn, &proj_b).unwrap_err().code,
+            "research_project_not_found"
+        );
+        assert_eq!(
+            get_charter(&conn, &proj_b).unwrap_err().code,
+            "research_project_not_found"
+        );
     }
 }

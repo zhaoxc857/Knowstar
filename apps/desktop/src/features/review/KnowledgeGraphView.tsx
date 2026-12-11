@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, Download, Network, Play, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
@@ -80,6 +80,22 @@ interface PositionedNode {
   layer: number;
 }
 
+function truncateGraphNodeTitle(title: string, maxUnits = 20): string {
+  const trimmed = title.trim();
+  let units = 0;
+  let out = "";
+  for (const ch of trimmed) {
+    const code = ch.codePointAt(0) ?? 0;
+    const w = code > 0x2e7f ? 2 : 1;
+    if (units + w > maxUnits) {
+      return `${out}…`;
+    }
+    units += w;
+    out += ch;
+  }
+  return trimmed;
+}
+
 export function KnowledgeGraphView({
   courseId,
   materialId,
@@ -97,6 +113,7 @@ export function KnowledgeGraphView({
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const clipPrefix = useId().replace(/:/g, "");
   const [mindmapFormat, setMindmapFormat] = useState<MindmapExportFormat>("markmap_html");
   const [exportResult, setExportResult] = useState<ExportMindmapResult | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -374,7 +391,7 @@ export function KnowledgeGraphView({
               width={Math.round(layout.width * zoom)}
               height={Math.round(layout.height * zoom)}
               viewBox={`0 0 ${layout.width} ${layout.height}`}
-              className="block min-w-full"
+              className="block"
             >
               <defs>
                 <marker
@@ -387,6 +404,11 @@ export function KnowledgeGraphView({
                 >
                   <path d="M 0 1 L 7 4 L 0 7 z" fill={edgeStroke} />
                 </marker>
+                {layout.positions.map(({ node, x, y }, idx) => (
+                  <clipPath key={node.id} id={`ks-kg-clip-${clipPrefix}-${idx}`}>
+                    <rect x={x + 8} y={y + 4} width={164} height={52} rx={6} />
+                  </clipPath>
+                ))}
               </defs>
 
               {edges.map((edge) => {
@@ -412,12 +434,12 @@ export function KnowledgeGraphView({
                 );
               })}
 
-              {layout.positions.map(({ node, x, y }) => {
+              {layout.positions.map(({ node, x, y }, idx) => {
                 const palette = tierColors[node.tier] ?? tierColors.weak;
                 const isSelected = selectedNode?.id === node.id;
                 const pct = Math.round(node.masteryScore * 100);
-                const label =
-                  node.title.length > 20 ? `${node.title.slice(0, 19)}…` : node.title;
+                const label = truncateGraphNodeTitle(node.title, 20);
+                const clipId = `ks-kg-clip-${clipPrefix}-${idx}`;
                 return (
                   <g
                     key={node.id}
@@ -434,6 +456,7 @@ export function KnowledgeGraphView({
                     }}
                     className="cursor-pointer focus:outline-none"
                   >
+                    <title>{node.title}</title>
                     <rect
                       x={x}
                       y={y}
@@ -444,12 +467,20 @@ export function KnowledgeGraphView({
                       stroke={palette.stroke}
                       strokeWidth={isSelected ? 3 : 1.5}
                     />
-                    <text x={x + 12} y={y + 24} fontSize={13} fontWeight={600} fill={textPrimary}>
-                      {label}
-                    </text>
-                    <text x={x + 12} y={y + 44} fontSize={11} fill={textSecondary}>
-                      {t("review.graph.masteryPct", { pct })}
-                    </text>
+                    <g clipPath={`url(#${clipId})`}>
+                      <text
+                        x={x + 12}
+                        y={y + 24}
+                        fontSize={13}
+                        fontWeight={600}
+                        fill={textPrimary}
+                      >
+                        {label}
+                      </text>
+                      <text x={x + 12} y={y + 44} fontSize={11} fill={textSecondary}>
+                        {t("review.graph.masteryPct", { pct })}
+                      </text>
+                    </g>
                   </g>
                 );
               })}

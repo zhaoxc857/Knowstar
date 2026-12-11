@@ -303,6 +303,55 @@ describe("PlansPage & PlanDetailPage", () => {
     expect(savedInput!.courseId).toBeNull();
   });
 
+  it("preserves plan.courseId when clicking Edit before course_list finishes loading", async () => {
+    let resolveCourses!: (courses: Course[]) => void;
+    let savedInput: StudyPlanInput | null = null;
+    const planWithCourse: StudyPlan = {
+      id: "p_race_course",
+      title: "Slow Course Plan",
+      goal: null,
+      deadline: null,
+      courseId: "c1",
+      materialIds: ["m1"],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "plan_list") return [planWithCourse];
+      if (cmd === "course_list") {
+        return new Promise<Course[]>((res) => {
+          resolveCourses = res;
+        });
+      }
+      if (cmd === "material_list") return SAMPLE_MATERIALS;
+      if (cmd === "plan_upsert") {
+        savedInput = (args as { input: StudyPlanInput }).input;
+        return planWithCourse;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<PlansPage />, { route: "/plans", path: "/plans" });
+    await screen.findByText("Slow Course Plan");
+
+    // Click Edit while course_list is still pending
+    fireEvent.click(screen.getByLabelText("编辑"));
+    const courseSelect = screen.getByLabelText("主关联课程（可选）") as HTMLSelectElement;
+    expect(courseSelect.value).toBe("c1");
+
+    // Resolve courses -> select keeps "c1" ("Calculus") instead of clearing to ""
+    resolveCourses(SAMPLE_COURSES);
+    await waitFor(() =>
+      expect(screen.getByRole("option", { name: "Calculus" })).toBeInTheDocument(),
+    );
+    expect(courseSelect.value).toBe("c1");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(savedInput).not.toBeNull());
+    expect(savedInput!.courseId).toBe("c1");
+  });
+
   it("generates daily schedule and toggles daily task completion on PlanDetailPage", async () => {
     const plan: StudyPlan = {
       id: "p_sched",

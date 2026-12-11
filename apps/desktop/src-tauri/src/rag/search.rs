@@ -23,10 +23,12 @@ const QUERY_EMBED_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const HYBRID_SEARCH_CACHE_CAP: usize = 256;
 const HYBRID_SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_CACHED_QUERY_BYTES: usize = 1024;
-const LEXICAL_INDEX_CACHE_CAP: usize = 64;
+const LEXICAL_INDEX_CACHE_CAP: usize = 512;
+const LEXICAL_INDEX_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 type QueryCacheKey = (PathBuf, usize, u64, usize, String);
 type HybridSearchCacheKey = (String, usize, u64, [u8; 32], String, usize);
+type RawLexicalChunkRow = (String, i64, String, String);
 
 struct LruSlot<K, V> {
     key: K,
@@ -38,7 +40,8 @@ struct LruSlot<K, V> {
 struct O1LruCache<K, V> {
     cap: usize,
     map: HashMap<K, usize>,
-    slots: Vec<LruSlot<K, V>>,
+    slots: Vec<Option<LruSlot<K, V>>>,
+    free_slots: Vec<usize>,
     head: Option<usize>,
     tail: Option<usize>,
 }
@@ -49,8 +52,34 @@ impl<K: Eq + Hash + Clone, V: Clone> O1LruCache<K, V> {
             cap: cap.max(1),
             map: HashMap::with_capacity(cap.min(64)),
             slots: Vec::with_capacity(cap.min(64)),
+            free_slots: Vec::new(),
             head: None,
             tail: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn unlink_slot(&mut self, idx: usize, prev: Option<usize>, next: Option<usize>) {
+        if let Some(p) = prev {
+            if let Some(ps) = self.slots[p].as_mut() {
+                ps.next = next;
+            }
+        } else if self.head == Some(idx) {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(ns) = self.slots[n].as_mut() {
+                ns.prev = prev;
+            }
+        } else if self.tail == Some(idx) {
+            self.tail = prev;
         }
     }
 
@@ -58,21 +87,19 @@ impl<K: Eq + Hash + Clone, V: Clone> O1LruCache<K, V> {
         if self.head == Some(idx) {
             return;
         }
-        let prev = self.slots[idx].prev;
-        let next = self.slots[idx].next;
-        if let Some(p) = prev {
-            self.slots[p].next = next;
+        let Some((prev, next)) = self.slots[idx].as_ref().map(|s| (s.prev, s.next)) else {
+            return;
+        };
+        self.unlink_slot(idx, prev, next);
+        let old_head = self.head;
+        if let Some(slot) = self.slots[idx].as_mut() {
+            slot.prev = None;
+            slot.next = old_head;
         }
-        if let Some(n) = next {
-            self.slots[n].prev = prev;
-        }
-        if self.tail == Some(idx) {
-            self.tail = prev;
-        }
-        self.slots[idx].prev = None;
-        self.slots[idx].next = self.head;
-        if let Some(h) = self.head {
-            self.slots[h].prev = Some(idx);
+        if let Some(h) = old_head
+            && let Some(hs) = self.slots[h].as_mut()
+        {
+            hs.prev = Some(idx);
         }
         self.head = Some(idx);
         if self.tail.is_none() {
@@ -80,10 +107,15 @@ impl<K: Eq + Hash + Clone, V: Clone> O1LruCache<K, V> {
         }
     }
 
+    fn peek(&self, key: &K) -> Option<&V> {
+        let idx = *self.map.get(key)?;
+        self.slots[idx].as_ref().map(|s| &s.val)
+    }
+
     fn get_ref(&mut self, key: &K) -> Option<&V> {
         let idx = *self.map.get(key)?;
         self.move_to_front(idx);
-        Some(&self.slots[idx].val)
+        self.slots[idx].as_ref().map(|s| &s.val)
     }
 
     #[cfg(test)]
@@ -91,36 +123,59 @@ impl<K: Eq + Hash + Clone, V: Clone> O1LruCache<K, V> {
         self.get_ref(key).cloned()
     }
 
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let idx = self.map.remove(key)?;
+        let slot = self.slots[idx].take()?;
+        self.unlink_slot(idx, slot.prev, slot.next);
+        self.free_slots.push(idx);
+        Some(slot.val)
+    }
+
+    fn pop_lru(&mut self) -> Option<(K, V)> {
+        let tail_idx = self.tail?;
+        let slot = self.slots[tail_idx].take()?;
+        self.map.remove(&slot.key);
+        self.unlink_slot(tail_idx, slot.prev, slot.next);
+        self.free_slots.push(tail_idx);
+        Some((slot.key, slot.val))
+    }
+
     fn insert(&mut self, key: K, val: V) {
         if let Some(&idx) = self.map.get(&key) {
-            self.slots[idx].val = val;
+            if let Some(slot) = self.slots[idx].as_mut() {
+                slot.val = val;
+            }
             self.move_to_front(idx);
             return;
         }
-        if self.slots.len() < self.cap {
-            let idx = self.slots.len();
-            self.slots.push(LruSlot {
-                key: key.clone(),
-                val,
-                prev: None,
-                next: self.head,
-            });
-            if let Some(h) = self.head {
-                self.slots[h].prev = Some(idx);
-            }
-            self.head = Some(idx);
-            if self.tail.is_none() {
-                self.tail = Some(idx);
-            }
-            self.map.insert(key, idx);
-            return;
+        if self.map.len() >= self.cap {
+            let _ = self.pop_lru();
         }
-        let evict_idx = self.tail.expect("non-empty LRU has tail");
-        self.map.remove(&self.slots[evict_idx].key);
-        self.slots[evict_idx].key = key.clone();
-        self.slots[evict_idx].val = val;
-        self.map.insert(key, evict_idx);
-        self.move_to_front(evict_idx);
+        let old_head = self.head;
+        let new_slot = Some(LruSlot {
+            key: key.clone(),
+            val,
+            prev: None,
+            next: old_head,
+        });
+        let idx = if let Some(free_idx) = self.free_slots.pop() {
+            self.slots[free_idx] = new_slot;
+            free_idx
+        } else {
+            let next_idx = self.slots.len();
+            self.slots.push(new_slot);
+            next_idx
+        };
+        if let Some(h) = old_head
+            && let Some(hs) = self.slots[h].as_mut()
+        {
+            hs.prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+        self.map.insert(key, idx);
     }
 }
 
@@ -148,11 +203,12 @@ impl QueryEmbedCache {
     }
 
     fn get_with_ttl(&mut self, key: &QueryCacheKey, ttl: Duration) -> Option<Vec<f32>> {
-        let entry = self.lru.get_ref(key)?;
-        if entry.inserted_at.elapsed() > ttl {
+        let expired = self.lru.peek(key)?.inserted_at.elapsed() > ttl;
+        if expired {
+            self.lru.remove(key);
             return None;
         }
-        Some(entry.vec.clone())
+        self.lru.get_ref(key).map(|entry| entry.vec.clone())
     }
 
     fn insert(&mut self, key: QueryCacheKey, vec: Vec<f32>) {
@@ -196,11 +252,12 @@ impl HybridSearchCache {
     }
 
     fn get_with_ttl(&mut self, key: &HybridSearchCacheKey, ttl: Duration) -> Option<Vec<SearchHit>> {
-        let entry = self.lru.get_ref(key)?;
-        if entry.inserted_at.elapsed() > ttl {
+        let expired = self.lru.peek(key)?.inserted_at.elapsed() > ttl;
+        if expired {
+            self.lru.remove(key);
             return None;
         }
-        Some(entry.hits.clone())
+        self.lru.get_ref(key).map(|entry| entry.hits.clone())
     }
 
     fn insert(&mut self, key: HybridSearchCacheKey, hits: Vec<SearchHit>) {
@@ -220,58 +277,74 @@ fn hybrid_search_cache() -> &'static Mutex<HybridSearchCache> {
     HYBRID_SEARCH_CACHE.get_or_init(|| Mutex::new(HybridSearchCache::default()))
 }
 
-fn compute_scope_fingerprints_hash(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MaterialFingerprint {
+    updated_at: i64,
+    sha256: String,
+    chunk_count: i64,
+    max_chunk_rowid: i64,
+}
+
+struct MaterialScopeMeta {
+    id: String,
+    title: String,
+    fingerprint: MaterialFingerprint,
+}
+
+fn load_scope_material_metas(
     conn: &Connection,
     eligible_ids: &[String],
-    has_vecs: bool,
-) -> AppResult<[u8; 32]> {
-    let mut rows_acc: Vec<(String, String, i64, i64, i64)> =
-        Vec::with_capacity(eligible_ids.len());
+) -> AppResult<Vec<MaterialScopeMeta>> {
+    let mut metas = Vec::with_capacity(eligible_ids.len());
     for batch in eligible_ids.chunks(MATERIAL_BATCH_SIZE) {
         let placeholders = build_placeholders(batch.len());
         let sql = format!(
-            "SELECT m.id, m.title, m.updated_at, COUNT(c.id), COALESCE(SUM(LENGTH(c.text)), 0)
+            "SELECT m.id, m.title, m.sha256, m.updated_at,
+                    (SELECT COUNT(*) FROM chunk c WHERE c.material_id = m.id),
+                    (SELECT COALESCE(MAX(c.rowid), 0) FROM chunk c WHERE c.material_id = m.id)
              FROM material m
-             LEFT JOIN chunk c ON c.material_id = m.id
-             WHERE m.id IN ({placeholders})
-             GROUP BY m.id"
+             WHERE m.id IN ({placeholders})"
         );
         let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-            ))
+            Ok(MaterialScopeMeta {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                fingerprint: MaterialFingerprint {
+                    sha256: r.get(2)?,
+                    updated_at: r.get(3)?,
+                    chunk_count: r.get(4)?,
+                    max_chunk_rowid: r.get(5)?,
+                },
+            })
         })?;
         for r in rows {
-            rows_acc.push(r?);
+            metas.push(r?);
         }
     }
-    rows_acc.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut hasher = Sha256::new();
-    hasher.update([u8::from(has_vecs)]);
-    for (mid, title, updated_at, chunk_count, total_text_len) in rows_acc {
-        hasher.update(mid.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(title.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(updated_at.to_le_bytes());
-        hasher.update(chunk_count.to_le_bytes());
-        hasher.update(total_text_len.to_le_bytes());
-    }
-    Ok(hasher.finalize().into())
+    metas.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(metas)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MaterialFingerprint {
-    updated_at: i64,
-    chunk_count: i64,
-    total_text_len: i64,
+fn compute_scope_fingerprints_hash_from_metas(
+    metas: &[MaterialScopeMeta],
+    has_vecs: bool,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(has_vecs)]);
+    for m in metas {
+        hasher.update(m.id.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(m.title.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(m.fingerprint.sha256.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(m.fingerprint.updated_at.to_le_bytes());
+        hasher.update(m.fingerprint.chunk_count.to_le_bytes());
+        hasher.update(m.fingerprint.max_chunk_rowid.to_le_bytes());
+    }
+    hasher.finalize().into()
 }
 
 struct IndexedChunk {
@@ -290,16 +363,19 @@ struct MaterialLexicalIndex {
     cjk_bigrams: HashMap<[char; 2], Vec<usize>>,
     cjk_unigrams: HashMap<char, Vec<usize>>,
     ascii_words: HashMap<String, Vec<usize>>,
+    approx_bytes: usize,
 }
 
 struct LexicalIndexCache {
     lru: O1LruCache<(String, String), Arc<MaterialLexicalIndex>>,
+    total_bytes: usize,
 }
 
 impl Default for LexicalIndexCache {
     fn default() -> Self {
         Self {
             lru: O1LruCache::new(LEXICAL_INDEX_CACHE_CAP),
+            total_bytes: 0,
         }
     }
 }
@@ -308,16 +384,33 @@ impl LexicalIndexCache {
     fn get_if_fresh(
         &mut self,
         key: &(String, String),
-        fp: MaterialFingerprint,
+        fp: &MaterialFingerprint,
     ) -> Option<Arc<MaterialLexicalIndex>> {
-        let entry = self.lru.get_ref(key)?;
-        if entry.fingerprint != fp {
+        let stale = &self.lru.peek(key)?.fingerprint != fp;
+        if stale {
+            if let Some(removed) = self.lru.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+            }
             return None;
         }
-        Some(Arc::clone(entry))
+        self.lru.get_ref(key).cloned()
     }
 
     fn insert(&mut self, key: (String, String), idx: Arc<MaterialLexicalIndex>) {
+        if let Some(prev) = self.lru.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+        while self.lru.len() >= LEXICAL_INDEX_CACHE_CAP
+            || (self.total_bytes.saturating_add(idx.approx_bytes) > LEXICAL_INDEX_CACHE_MAX_BYTES
+                && !self.lru.is_empty())
+        {
+            if let Some((_, evicted)) = self.lru.pop_lru() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(idx.approx_bytes);
         self.lru.insert(key, idx);
     }
 }
@@ -416,11 +509,80 @@ fn find_spaced_cjk_byte(text: &str, query_term: &str) -> Option<usize> {
     None
 }
 
-fn build_material_lexical_index(
+/// Extracts contiguous CJK bigrams and isolated CJK unigrams using the exact same
+/// non-CJK boundary rule (breaking on digits/ASCII letters) as `build_material_lexical_index_from_rows`.
+fn collect_cjk_index_probes(compact_term: &str) -> (Vec<[char; 2]>, Vec<char>) {
+    let mut bigrams = Vec::new();
+    let mut solo_unigrams = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let flush_run =
+        |run: &mut Vec<char>, bigrams: &mut Vec<[char; 2]>, solo: &mut Vec<char>| {
+            if run.len() >= 2 {
+                for pair in run.windows(2) {
+                    let bi = [pair[0], pair[1]];
+                    if !bigrams.contains(&bi) {
+                        bigrams.push(bi);
+                    }
+                }
+            } else if let Some(&ch) = run.first()
+                && !solo.contains(&ch)
+            {
+                solo.push(ch);
+            }
+            run.clear();
+        };
+
+    for ch in compact_term.chars() {
+        if is_cjk_char(ch) {
+            run.push(ch);
+        } else {
+            flush_run(&mut run, &mut bigrams, &mut solo_unigrams);
+        }
+    }
+    flush_run(&mut run, &mut bigrams, &mut solo_unigrams);
+    (bigrams, solo_unigrams)
+}
+
+fn recall_chunks_for_cjk_term(
+    mat_idx: &MaterialLexicalIndex,
+    term_lower: &str,
+    out: &mut HashSet<usize>,
+) {
+    let compact = strip_whitespace_lower(term_lower);
+    if compact.is_empty() {
+        return;
+    }
+    let (bigrams, solo_unigrams) = collect_cjk_index_probes(&compact);
+    if bigrams.is_empty() && solo_unigrams.is_empty() {
+        return;
+    }
+
+    let mut smallest_list: Option<&[usize]> = None;
+    for bi in &bigrams {
+        let Some(list) = mat_idx.cjk_bigrams.get(bi) else {
+            return;
+        };
+        if smallest_list.is_none_or(|cur| list.len() < cur.len()) {
+            smallest_list = Some(list.as_slice());
+        }
+    }
+    for ch in &solo_unigrams {
+        let Some(list) = mat_idx.cjk_unigrams.get(ch) else {
+            return;
+        };
+        if smallest_list.is_none_or(|cur| list.len() < cur.len()) {
+            smallest_list = Some(list.as_slice());
+        }
+    }
+    if let Some(list) = smallest_list {
+        out.extend(list.iter().copied());
+    }
+}
+
+fn fetch_raw_material_chunks(
     conn: &Connection,
     material_id: &str,
-    fingerprint: MaterialFingerprint,
-) -> AppResult<MaterialLexicalIndex> {
+) -> AppResult<Vec<RawLexicalChunkRow>> {
     let mut stmt = conn.prepare(
         "SELECT c.id, c.ord, c.text, s.title
          FROM chunk c
@@ -436,14 +598,24 @@ fn build_material_lexical_index(
             r.get::<_, String>(3)?,
         ))
     })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
 
-    let mut chunks = Vec::new();
+fn build_material_lexical_index_from_rows(
+    raw_rows: Vec<RawLexicalChunkRow>,
+    fingerprint: MaterialFingerprint,
+) -> MaterialLexicalIndex {
+    let mut chunks = Vec::with_capacity(raw_rows.len());
     let mut cjk_bigrams: HashMap<[char; 2], Vec<usize>> = HashMap::new();
     let mut cjk_unigrams: HashMap<char, Vec<usize>> = HashMap::new();
     let mut ascii_words: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut approx_bytes: usize = std::mem::size_of::<MaterialLexicalIndex>();
 
-    for row in rows {
-        let (chunk_id, ord, text, title) = row?;
+    for (chunk_id, ord, text, title) in raw_rows {
         let chunk_idx = chunks.len();
         let lower_text = text.to_lowercase();
         let lower_title = title.to_lowercase();
@@ -480,6 +652,17 @@ fn build_material_lexical_index(
             }
         }
 
+        approx_bytes = approx_bytes.saturating_add(
+            std::mem::size_of::<IndexedChunk>()
+                + chunk_id.len()
+                + lower_text.len()
+                + lower_title.len()
+                + compact_text.len()
+                + compact_title.len()
+                + word_set.len() * 32
+                + (seen_uni.len() + seen_bi.len()) * 16,
+        );
+
         chunks.push(IndexedChunk {
             chunk_id,
             ord,
@@ -491,93 +674,108 @@ fn build_material_lexical_index(
         });
     }
 
-    Ok(MaterialLexicalIndex {
+    MaterialLexicalIndex {
         fingerprint,
         chunks,
         cjk_bigrams,
         cjk_unigrams,
         ascii_words,
-    })
+        approx_bytes,
+    }
 }
 
-fn load_material_lexical_indices(
+struct PendingLexicalBuild {
+    material_id: String,
+    fingerprint: MaterialFingerprint,
+    raw_rows: Vec<RawLexicalChunkRow>,
+}
+
+struct StagedLexicalInputs {
+    db_path: String,
+    cached_indices: Vec<Arc<MaterialLexicalIndex>>,
+    pending_builds: Vec<PendingLexicalBuild>,
+}
+
+fn stage_material_lexical_inputs(
     conn: &Connection,
-    eligible_ids: &[String],
-) -> AppResult<Vec<Arc<MaterialLexicalIndex>>> {
-    if eligible_ids.is_empty() {
-        return Ok(Vec::new());
+    metas: &[MaterialScopeMeta],
+) -> AppResult<StagedLexicalInputs> {
+    if metas.is_empty() {
+        return Ok(StagedLexicalInputs {
+            db_path: String::new(),
+            cached_indices: Vec::new(),
+            pending_builds: Vec::new(),
+        });
     }
     let db_path = db_main_file_path(conn);
-    let mut fps: HashMap<String, MaterialFingerprint> = HashMap::new();
-    for batch in eligible_ids.chunks(MATERIAL_BATCH_SIZE) {
-        let placeholders = build_placeholders(batch.len());
-        let sql = format!(
-            "SELECT m.id, m.updated_at, COUNT(c.id), COALESCE(SUM(LENGTH(c.text)), 0)
-             FROM material m
-             LEFT JOIN chunk c ON c.material_id = m.id
-             WHERE m.id IN ({placeholders})
-             GROUP BY m.id"
-        );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                MaterialFingerprint {
-                    updated_at: r.get(1)?,
-                    chunk_count: r.get(2)?,
-                    total_text_len: r.get(3)?,
-                },
-            ))
-        })?;
-        for r in rows {
-            let (mid, fp) = r?;
-            fps.insert(mid, fp);
-        }
-    }
+    let mut cached_indices = Vec::with_capacity(metas.len());
+    let mut missing: Vec<(&str, &MaterialFingerprint)> = Vec::new();
 
-    let mut out = Vec::with_capacity(eligible_ids.len());
     if db_path.is_empty() {
-        for mid in eligible_ids {
-            if let Some(&fp) = fps.get(mid) {
-                out.push(Arc::new(build_material_lexical_index(conn, mid, fp)?));
-            }
+        for m in metas {
+            missing.push((m.id.as_str(), &m.fingerprint));
         }
-        return Ok(out);
-    }
-
-    let mut missing: Vec<(String, MaterialFingerprint)> = Vec::new();
-    {
+    } else {
         let mut cache = lexical_index_cache()
             .lock()
             .map_err(|_| AppError::db("Lexical cache lock poisoned"))?;
-        for mid in eligible_ids {
-            if let Some(&fp) = fps.get(mid) {
-                let key = (db_path.clone(), mid.clone());
-                if let Some(hit) = cache.get_if_fresh(&key, fp) {
-                    out.push(hit);
-                } else {
-                    missing.push((mid.clone(), fp));
-                }
+        for m in metas {
+            let key = (db_path.clone(), m.id.clone());
+            if let Some(hit) = cache.get_if_fresh(&key, &m.fingerprint) {
+                cached_indices.push(hit);
+            } else {
+                missing.push((m.id.as_str(), &m.fingerprint));
             }
         }
     }
 
-    if !missing.is_empty() {
-        let mut built = Vec::with_capacity(missing.len());
-        for (mid, fp) in missing {
-            let idx = Arc::new(build_material_lexical_index(conn, &mid, fp)?);
-            built.push((mid, idx));
-        }
+    let mut pending_builds = Vec::with_capacity(missing.len());
+    for (mid, fp) in missing {
+        let raw_rows = fetch_raw_material_chunks(conn, mid)?;
+        pending_builds.push(PendingLexicalBuild {
+            material_id: mid.to_string(),
+            fingerprint: fp.clone(),
+            raw_rows,
+        });
+    }
+
+    Ok(StagedLexicalInputs {
+        db_path,
+        cached_indices,
+        pending_builds,
+    })
+}
+
+fn finalize_material_lexical_indices(
+    staged: StagedLexicalInputs,
+) -> AppResult<Vec<Arc<MaterialLexicalIndex>>> {
+    let mut out = staged.cached_indices;
+    if staged.pending_builds.is_empty() {
+        return Ok(out);
+    }
+
+    let mut built = Vec::with_capacity(staged.pending_builds.len());
+    for item in staged.pending_builds {
+        let idx = Arc::new(build_material_lexical_index_from_rows(
+            item.raw_rows,
+            item.fingerprint,
+        ));
+        built.push((item.material_id, idx));
+    }
+
+    if !staged.db_path.is_empty() {
         let mut cache = lexical_index_cache()
             .lock()
             .map_err(|_| AppError::db("Lexical cache lock poisoned"))?;
         for (mid, idx) in built {
-            cache.insert((db_path.clone(), mid), Arc::clone(&idx));
+            cache.insert((staged.db_path.clone(), mid), Arc::clone(&idx));
+            out.push(idx);
+        }
+    } else {
+        for (_, idx) in built {
             out.push(idx);
         }
     }
-
     Ok(out)
 }
 
@@ -954,27 +1152,65 @@ fn partition_query_terms(query: &str) -> PartitionedQuery {
     }
 }
 
-fn lexical_search_scored(
+fn long_term_matches_strings(
+    term_lower: &str,
+    lower_text: &str,
+    lower_title: &str,
+    compact_text: &str,
+    compact_title: &str,
+) -> bool {
+    if lower_text.contains(term_lower) || lower_title.contains(term_lower) {
+        return true;
+    }
+    if term_lower.chars().any(is_cjk_char) {
+        let compact_term = strip_whitespace_lower(term_lower);
+        !compact_term.is_empty()
+            && (compact_text.contains(&compact_term) || compact_title.contains(&compact_term))
+    } else {
+        compact_text.contains(term_lower) || compact_title.contains(term_lower)
+    }
+}
+
+fn long_term_matches_title(term_lower: &str, lower_title: &str, compact_title: &str) -> bool {
+    if lower_title.contains(term_lower) {
+        return true;
+    }
+    if term_lower.chars().any(is_cjk_char) {
+        let compact_term = strip_whitespace_lower(term_lower);
+        !compact_term.is_empty() && compact_title.contains(&compact_term)
+    } else {
+        compact_title.contains(term_lower)
+    }
+}
+
+type RawFtsRow = (String, f64, String, i64, String);
+
+struct StagedLexicalQuery {
+    trimmed_query: String,
+    terms: PartitionedQuery,
+    fts_rows: Vec<RawFtsRow>,
+    lexical_inputs: Option<StagedLexicalInputs>,
+}
+
+fn stage_lexical_search_db(
     conn: &Connection,
     query: &str,
     eligible_ids: &[String],
+    metas: &[MaterialScopeMeta],
     candidate_k: usize,
-) -> AppResult<Vec<LexicalHit>> {
+) -> AppResult<Option<StagedLexicalQuery>> {
     let sanitized = sanitize_search_query(query);
-    let trimmed = sanitized.as_str();
-    if eligible_ids.is_empty() || candidate_k == 0 || trimmed.is_empty() {
-        return Ok(Vec::new());
+    if eligible_ids.is_empty() || candidate_k == 0 || sanitized.is_empty() {
+        return Ok(None);
     }
 
-    let terms = partition_query_terms(trimmed);
+    let terms = partition_query_terms(&sanitized);
     if terms.long_fts_terms.is_empty() && terms.short_terms.is_empty() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
-    let lower_query = trimmed.to_lowercase();
-    let total_query_terms = (terms.long_raw_lower.len() + terms.short_lower.len()).max(1);
     let sql_limit = (candidate_k.saturating_mul(8)).max(250) as i64;
-    let mut candidates: HashMap<String, LexicalCandidate> = HashMap::new();
+    let mut fts_rows: Vec<RawFtsRow> = Vec::new();
 
     if !terms.long_fts_terms.is_empty() {
         let fts_expr = terms.long_fts_terms.join(" OR ");
@@ -1008,77 +1244,8 @@ fn lexical_search_scored(
                     r.get::<_, String>(4)?,
                 ))
             })?;
-
             for r in rows {
-                let (chunk_id, bm25_score, text, ord, sec_title) = r?;
-                let lower_text = text.to_lowercase();
-                let lower_title = sec_title.to_lowercase();
-                let compact_text = strip_whitespace_lower(&text);
-                let compact_title = strip_whitespace_lower(&sec_title);
-
-                let long_matches = terms
-                    .long_raw_lower
-                    .iter()
-                    .filter(|t| {
-                        lower_text.contains(t.as_str())
-                            || lower_title.contains(t.as_str())
-                            || compact_text.contains(t.as_str())
-                    })
-                    .count()
-                    .max(1);
-                let short_matches = terms
-                    .short_lower
-                    .iter()
-                    .filter(|t| {
-                        short_term_matches_strings(
-                            t.as_str(),
-                            &lower_text,
-                            &lower_title,
-                            &compact_text,
-                            &compact_title,
-                        )
-                    })
-                    .count();
-                let title_matches = terms
-                    .long_raw_lower
-                    .iter()
-                    .filter(|t| lower_title.contains(t.as_str()) || compact_title.contains(t.as_str()))
-                    .count()
-                    + terms
-                        .short_lower
-                        .iter()
-                        .filter(|t| short_term_matches_title(t.as_str(), &lower_title, &compact_title))
-                        .count();
-                let exact_phrase =
-                    lower_text.contains(&lower_query) || lower_title.contains(&lower_query);
-                let compact_phrase = !terms.compact_query.is_empty()
-                    && terms.compact_query.chars().count() >= 2
-                    && (compact_text.contains(&terms.compact_query)
-                        || compact_title.contains(&terms.compact_query));
-
-                candidates
-                    .entry(chunk_id)
-                    .and_modify(|e| {
-                        e.has_fts = true;
-                        if bm25_score < e.bm25 {
-                            e.bm25 = bm25_score;
-                        }
-                        e.long_matches = e.long_matches.max(long_matches);
-                        e.short_matches = e.short_matches.max(short_matches);
-                        e.title_matches = e.title_matches.max(title_matches);
-                        e.exact_phrase |= exact_phrase;
-                        e.compact_phrase |= compact_phrase;
-                    })
-                    .or_insert(LexicalCandidate {
-                        has_fts: true,
-                        bm25: bm25_score,
-                        long_matches,
-                        short_matches,
-                        title_matches,
-                        exact_phrase,
-                        compact_phrase,
-                        ord,
-                    });
+                fts_rows.push(r?);
             }
         }
     }
@@ -1088,8 +1255,116 @@ fn lexical_search_scored(
         .iter()
         .any(|t| t.chars().any(is_cjk_char));
 
-    if !terms.short_terms.is_empty() || needs_cjk_spaced_recall {
-        let indices = load_material_lexical_indices(conn, eligible_ids)?;
+    let lexical_inputs = if !terms.short_terms.is_empty() || needs_cjk_spaced_recall {
+        Some(stage_material_lexical_inputs(conn, metas)?)
+    } else {
+        None
+    };
+
+    Ok(Some(StagedLexicalQuery {
+        trimmed_query: sanitized,
+        terms,
+        fts_rows,
+        lexical_inputs,
+    }))
+}
+
+fn evaluate_staged_lexical_query(
+    staged: StagedLexicalQuery,
+    candidate_k: usize,
+) -> AppResult<Vec<LexicalHit>> {
+    let StagedLexicalQuery {
+        trimmed_query,
+        terms,
+        fts_rows,
+        lexical_inputs,
+    } = staged;
+
+    let lower_query = trimmed_query.to_lowercase();
+    let total_query_terms = (terms.long_raw_lower.len() + terms.short_lower.len()).max(1);
+    let mut candidates: HashMap<String, LexicalCandidate> = HashMap::new();
+
+    for (chunk_id, bm25_score, text, ord, sec_title) in fts_rows {
+        let lower_text = text.to_lowercase();
+        let lower_title = sec_title.to_lowercase();
+        let compact_text = strip_whitespace_lower(&text);
+        let compact_title = strip_whitespace_lower(&sec_title);
+
+        let long_matches = terms
+            .long_raw_lower
+            .iter()
+            .filter(|t| {
+                long_term_matches_strings(
+                    t.as_str(),
+                    &lower_text,
+                    &lower_title,
+                    &compact_text,
+                    &compact_title,
+                )
+            })
+            .count()
+            .max(1);
+        let short_matches = terms
+            .short_lower
+            .iter()
+            .filter(|t| {
+                short_term_matches_strings(
+                    t.as_str(),
+                    &lower_text,
+                    &lower_title,
+                    &compact_text,
+                    &compact_title,
+                )
+            })
+            .count();
+        let title_matches = terms
+            .long_raw_lower
+            .iter()
+            .filter(|t| long_term_matches_title(t.as_str(), &lower_title, &compact_title))
+            .count()
+            + terms
+                .short_lower
+                .iter()
+                .filter(|t| short_term_matches_title(t.as_str(), &lower_title, &compact_title))
+                .count();
+        let exact_phrase = lower_text.contains(&lower_query) || lower_title.contains(&lower_query);
+        let compact_phrase = !terms.compact_query.is_empty()
+            && terms.compact_query.chars().count() >= 2
+            && (compact_text.contains(&terms.compact_query)
+                || compact_title.contains(&terms.compact_query));
+
+        candidates
+            .entry(chunk_id)
+            .and_modify(|e| {
+                e.has_fts = true;
+                if bm25_score < e.bm25 {
+                    e.bm25 = bm25_score;
+                }
+                e.long_matches = e.long_matches.max(long_matches);
+                e.short_matches = e.short_matches.max(short_matches);
+                e.title_matches = e.title_matches.max(title_matches);
+                e.exact_phrase |= exact_phrase;
+                e.compact_phrase |= compact_phrase;
+            })
+            .or_insert(LexicalCandidate {
+                has_fts: true,
+                bm25: bm25_score,
+                long_matches,
+                short_matches,
+                title_matches,
+                exact_phrase,
+                compact_phrase,
+                ord,
+            });
+    }
+
+    let needs_cjk_spaced_recall = terms
+        .long_raw_lower
+        .iter()
+        .any(|t| t.chars().any(is_cjk_char));
+
+    if let Some(inputs) = lexical_inputs {
+        let indices = finalize_material_lexical_indices(inputs)?;
         for mat_idx in indices {
             let mut matched_chunk_indices: HashSet<usize> = HashSet::new();
 
@@ -1099,16 +1374,7 @@ fn lexical_search_scored(
                         matched_chunk_indices.extend(list.iter().copied());
                     }
                 } else if term_lower.chars().any(is_cjk_char) {
-                    let cjk_chars: Vec<char> = term_lower.chars().filter(|c| is_cjk_char(*c)).collect();
-                    if cjk_chars.len() >= 2 {
-                        if let Some(list) = mat_idx.cjk_bigrams.get(&[cjk_chars[0], cjk_chars[1]]) {
-                            matched_chunk_indices.extend(list.iter().copied());
-                        }
-                    } else if let Some(&c0) = cjk_chars.first()
-                        && let Some(list) = mat_idx.cjk_unigrams.get(&c0)
-                    {
-                        matched_chunk_indices.extend(list.iter().copied());
-                    }
+                    recall_chunks_for_cjk_term(&mat_idx, term_lower, &mut matched_chunk_indices);
                 } else {
                     for (ci, chk) in mat_idx.chunks.iter().enumerate() {
                         if chk.lower_text.contains(term_lower.as_str())
@@ -1122,11 +1388,12 @@ fn lexical_search_scored(
 
             if needs_cjk_spaced_recall {
                 for term_lower in &terms.long_raw_lower {
-                    let cjk_chars: Vec<char> = term_lower.chars().filter(|c| is_cjk_char(*c)).collect();
-                    if cjk_chars.len() >= 2
-                        && let Some(list) = mat_idx.cjk_bigrams.get(&[cjk_chars[0], cjk_chars[1]])
-                    {
-                        matched_chunk_indices.extend(list.iter().copied());
+                    if term_lower.chars().any(is_cjk_char) {
+                        recall_chunks_for_cjk_term(
+                            &mat_idx,
+                            term_lower,
+                            &mut matched_chunk_indices,
+                        );
                     }
                 }
             }
@@ -1137,10 +1404,13 @@ fn lexical_search_scored(
                     .long_raw_lower
                     .iter()
                     .filter(|t| {
-                        chk.lower_text.contains(t.as_str())
-                            || chk.lower_title.contains(t.as_str())
-                            || chk.compact_text.contains(t.as_str())
-                            || chk.compact_title.contains(t.as_str())
+                        long_term_matches_strings(
+                            t.as_str(),
+                            &chk.lower_text,
+                            &chk.lower_title,
+                            &chk.compact_text,
+                            &chk.compact_title,
+                        )
                     })
                     .count();
                 let short_matches = terms
@@ -1169,7 +1439,11 @@ fn lexical_search_scored(
                     .long_raw_lower
                     .iter()
                     .filter(|t| {
-                        chk.lower_title.contains(t.as_str()) || chk.compact_title.contains(t.as_str())
+                        long_term_matches_title(
+                            t.as_str(),
+                            &chk.lower_title,
+                            &chk.compact_title,
+                        )
                     })
                     .count()
                     + terms
@@ -1242,6 +1516,24 @@ fn lexical_search_scored(
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+fn lexical_search_scored(
+    conn: &Connection,
+    query: &str,
+    eligible_ids: &[String],
+    candidate_k: usize,
+) -> AppResult<Vec<LexicalHit>> {
+    if eligible_ids.is_empty() || candidate_k == 0 {
+        return Ok(Vec::new());
+    }
+    let metas = load_scope_material_metas(conn, eligible_ids)?;
+    let Some(staged) = stage_lexical_search_db(conn, query, eligible_ids, &metas, candidate_k)?
+    else {
+        return Ok(Vec::new());
+    };
+    evaluate_staged_lexical_query(staged, candidate_k)
 }
 
 #[cfg(test)]
@@ -1444,7 +1736,7 @@ pub async fn rag_search_materials(
     let sidecar_ptr = Arc::as_ptr(&state.sidecar) as *const () as usize;
     let embed_epoch = state.sidecar.embed_cache_epoch();
 
-    let (eligible_ids, fts_ranked, has_vecs, hybrid_cache_key) = {
+    let (eligible_ids, staged_lexical, has_vecs, hybrid_cache_key) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let eligible_ids = resolve_eligible_material_ids(
             &conn,
@@ -1457,6 +1749,7 @@ pub async fn rag_search_materials(
             return Ok(Vec::new());
         }
         let has_vecs = has_any_chunk_vectors(&conn, &eligible_ids)?;
+        let metas = load_scope_material_metas(&conn, &eligible_ids)?;
         let hybrid_key = if trimmed.len() <= MAX_CACHED_QUERY_BYTES {
             let db_path = db_main_file_path(&conn);
             let scope_db_id = if !db_path.is_empty() {
@@ -1464,7 +1757,7 @@ pub async fn rag_search_materials(
             } else {
                 format!("mem:{:p}", Arc::as_ptr(state))
             };
-            let fp_hash = compute_scope_fingerprints_hash(&conn, &eligible_ids, has_vecs)?;
+            let fp_hash = compute_scope_fingerprints_hash_from_metas(&metas, has_vecs);
             let key = (
                 scope_db_id,
                 sidecar_ptr,
@@ -1482,10 +1775,17 @@ pub async fn rag_search_materials(
         } else {
             None
         };
-        let fts_ranked = lexical_search_scored(&conn, &trimmed, &eligible_ids, candidate_k)?;
-        (eligible_ids, fts_ranked, has_vecs, hybrid_key)
+        let staged = stage_lexical_search_db(&conn, &trimmed, &eligible_ids, &metas, candidate_k)?;
+        (eligible_ids, staged, has_vecs, hybrid_key)
     };
 
+    // Build any missing in-memory CJK/ASCII inverted indices and score lexical candidates outside state.db.lock().
+    let fts_ranked = match staged_lexical {
+        Some(staged) => evaluate_staged_lexical_query(staged, candidate_k)?,
+        None => Vec::new(),
+    };
+
+    let mut degraded_without_vec = false;
     let vec_ranked = if has_vecs {
         let cache_key = if trimmed.len() <= MAX_CACHED_QUERY_BYTES {
             Some((
@@ -1506,38 +1806,69 @@ pub async fn rag_search_materials(
                 .and_then(|mut cache| cache.get(key))
         });
 
-        let query_emb = if let Some(emb) = cached_emb {
-            emb
+        let query_emb_opt = if let Some(emb) = cached_emb {
+            Some(emb)
         } else {
-            let resp = state
+            match state
                 .sidecar
                 .embed(EmbedParams {
                     texts: vec![trimmed.clone()],
                     batch_size: Some(1),
                 })
-                .await?;
-
-            let emb = resp
-                .embeddings
-                .into_iter()
-                .next()
-                .filter(|v| v.len() == EMBEDDING_DIM)
-                .ok_or_else(|| {
-                    AppError::embed_failed(format!(
-                        "Expected 1 embedding of dimension {EMBEDDING_DIM} for search query"
-                    ))
-                })?;
-
-            if let Some(key) = cache_key
-                && let Ok(mut cache) = query_embed_cache().lock()
+                .await
             {
-                cache.insert(key, emb.clone());
+                Ok(resp) => match resp
+                    .embeddings
+                    .into_iter()
+                    .next()
+                    .filter(|v| v.len() == EMBEDDING_DIM)
+                {
+                    Some(emb) => {
+                        if let Some(key) = cache_key
+                            && let Ok(mut cache) = query_embed_cache().lock()
+                        {
+                            cache.insert(key, emb.clone());
+                        }
+                        Some(emb)
+                    }
+                    None => {
+                        log::warn!(
+                            "Sidecar embed returned unexpected dimension (dim={}) during RAG search; degrading to lexical results",
+                            resp.dim
+                        );
+                        degraded_without_vec = true;
+                        None
+                    }
+                },
+                Err(err) => {
+                    log::warn!(
+                        "Sidecar embed failed during RAG search ({}: {}); degrading to lexical results",
+                        err.code,
+                        err.message
+                    );
+                    degraded_without_vec = true;
+                    None
+                }
             }
-            emb
         };
 
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        vector_search_scored(&conn, &query_emb, &eligible_ids, candidate_k)?
+        if let Some(query_emb) = query_emb_opt {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            match vector_search_scored(&conn, &query_emb, &eligible_ids, candidate_k) {
+                Ok(scored) => scored,
+                Err(err) => {
+                    log::warn!(
+                        "Vector search failed during RAG search ({}: {}); degrading to lexical results",
+                        err.code,
+                        err.message
+                    );
+                    degraded_without_vec = true;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -1594,7 +1925,8 @@ pub async fn rag_search_materials(
     }
 
     if rrf_scores.is_empty() {
-        if let Some(key) = hybrid_cache_key
+        if !degraded_without_vec
+            && let Some(key) = hybrid_cache_key
             && let Ok(mut hcache) = hybrid_search_cache().lock()
         {
             hcache.insert(key, Vec::new());
@@ -1615,40 +1947,87 @@ pub async fn rag_search_materials(
     }
     ranked.truncate(limit);
 
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    let mut hits = Vec::with_capacity(ranked.len());
-
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.material_id, m.title, m.course_id, c.section_id, s.title,
-                c.page_start, c.page_end, c.bbox_json, c.text
-         FROM chunk c
-         JOIN section s ON s.id = c.section_id
-         JOIN material m ON m.id = c.material_id
-         WHERE c.id = ?1 AND m.deleted_at IS NULL",
-    )?;
-
-    for (chunk_id, score) in ranked {
-        if let Ok(hit) = stmt.query_row([&chunk_id], |r| {
-            let text: String = r.get(9)?;
-            Ok(SearchHit {
-                chunk_id: r.get(0)?,
-                material_id: r.get(1)?,
-                material_title: r.get(2)?,
-                course_id: r.get(3)?,
-                section_id: r.get(4)?,
-                section_title: r.get(5)?,
-                page_start: r.get(6)?,
-                page_end: r.get(7)?,
-                bbox_json: r.get(8)?,
-                snippet: build_snippet(&text, &trimmed, 200),
-                score,
-            })
-        }) {
-            hits.push(hit);
+    type RawHydratedChunk = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        i32,
+        i32,
+        Option<String>,
+        String,
+    );
+    let mut hydrated_by_id: HashMap<String, RawHydratedChunk> = HashMap::with_capacity(ranked.len());
+    {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        for batch in ranked.chunks(MATERIAL_BATCH_SIZE) {
+            let placeholders = build_placeholders(batch.len());
+            let sql = format!(
+                "SELECT c.id, c.material_id, m.title, m.course_id, c.section_id, s.title,
+                        c.page_start, c.page_end, c.bbox_json, c.text
+                 FROM chunk c
+                 JOIN section s ON s.id = c.section_id
+                 JOIN material m ON m.id = c.material_id
+                 WHERE c.id IN ({placeholders}) AND m.deleted_at IS NULL"
+            );
+            let bind: Vec<SqlValue> = batch.iter().map(|(cid, _)| SqlValue::Text(cid.clone())).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i32>(6)?,
+                        r.get::<_, i32>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, String>(9)?,
+                    ),
+                ))
+            })?;
+            for row in rows {
+                let (cid, payload) = row?;
+                hydrated_by_id.insert(cid, payload);
+            }
         }
     }
 
-    if let Some(key) = hybrid_cache_key
+    let mut hits = Vec::with_capacity(ranked.len());
+    for (chunk_id, score) in ranked {
+        if let Some((
+            mat_id,
+            mat_title,
+            cid,
+            sec_id,
+            sec_title,
+            page_start,
+            page_end,
+            bbox_json,
+            text,
+        )) = hydrated_by_id.remove(&chunk_id)
+        {
+            hits.push(SearchHit {
+                chunk_id,
+                material_id: mat_id,
+                material_title: mat_title,
+                course_id: cid,
+                section_id: sec_id,
+                section_title: sec_title,
+                page_start,
+                page_end,
+                bbox_json,
+                snippet: build_snippet(&text, &trimmed, 200),
+                score,
+            });
+        }
+    }
+
+    if !degraded_without_vec
+        && let Some(key) = hybrid_cache_key
         && let Ok(mut hcache) = hybrid_search_cache().lock()
     {
         hcache.insert(key, hits.clone());
@@ -2615,12 +2994,150 @@ mod tests {
         .unwrap();
         assert_eq!(hits_after.len(), 2);
 
-        // Verify QueryEmbedCache TTL expiration helper
-        let mut qcache = QueryEmbedCache::default();
-        let qkey = (PathBuf::from("db"), 1usize, 0u64, EMBEDDING_DIM, "q".to_string());
-        qcache.insert(qkey.clone(), vec![0.5; EMBEDDING_DIM]);
-        assert!(qcache.get_with_ttl(&qkey, Duration::from_secs(60)).is_some());
+        // Verify QueryEmbedCache TTL expiration helper does NOT promote expired entry ahead of live LRU
+        let mut qcache = QueryEmbedCache {
+            lru: O1LruCache::new(2),
+        };
+        let qkey1 = (PathBuf::from("db"), 1usize, 0u64, EMBEDDING_DIM, "q1".to_string());
+        let qkey2 = (PathBuf::from("db"), 1usize, 0u64, EMBEDDING_DIM, "q2".to_string());
+        let qkey3 = (PathBuf::from("db"), 1usize, 0u64, EMBEDDING_DIM, "q3".to_string());
+        qcache.insert(qkey1.clone(), vec![0.5; EMBEDDING_DIM]);
+        qcache.insert(qkey2.clone(), vec![0.25; EMBEDDING_DIM]);
+        assert!(qcache.get_with_ttl(&qkey1, Duration::from_secs(60)).is_some());
         std::thread::sleep(Duration::from_millis(5));
-        assert!(qcache.get_with_ttl(&qkey, Duration::ZERO).is_none());
+        // Expire qkey1 with ZERO ttl -> must remove qkey1 without making qkey2 the eviction victim
+        assert!(qcache.get_with_ttl(&qkey1, Duration::ZERO).is_none());
+        qcache.insert(qkey3.clone(), vec![0.75; EMBEDDING_DIM]);
+        assert!(
+            qcache.get_with_ttl(&qkey2, Duration::from_secs(60)).is_some(),
+            "live entry qkey2 must not be evicted after expired qkey1 lookup"
+        );
+        assert!(qcache.get_with_ttl(&qkey3, Duration::from_secs(60)).is_some());
+    }
+
+    #[tokio::test]
+    async fn sidecar_embed_failure_gracefully_degrades_to_lexical_without_caching_degraded_state() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyEmbedSidecar {
+            fail_embed: AtomicBool,
+        }
+
+        impl SidecarClient for FlakyEmbedSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async {
+                    Ok(SidecarInfo {
+                        version: "0.1.0".into(),
+                        python: "3.12.0".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn parse(
+                &self,
+                _params: ParseParams,
+                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                let should_fail = self.fail_embed.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if should_fail {
+                        return Err(AppError::embed_failed("sidecar process temporarily crashed"));
+                    }
+                    Ok(EmbedResponse {
+                        embeddings: params.texts.iter().map(|t| mock_vec_for_text(t)).collect(),
+                        dim: EMBEDDING_DIM,
+                    })
+                })
+            }
+            fn export_anki(
+                &self,
+                _params: crate::sidecar::ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Resilient RAG", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_deg', ?1, 'pdf', 'Notes', '/tmp/deg.pdf', 'sha-deg', 5, 'ready', ?2, ?2)",
+            rusqlite::params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s_deg', 'm_deg', NULL, 0, 1, 'Sec', 1, 5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('c_lex', 's_deg', 'm_deg', 0, '第 1 章 导 论：介绍 图 2 与 3 维 特征值分解', 1, 1, NULL, 16),
+                    ('c_sem_only', 's_deg', 'm_deg', 1, 'pure semantic linear operator spectrum', 2, 2, NULL, 8)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES ('c_lex', 'm_deg', ?1), ('c_sem_only', 'm_deg', ?1)",
+            [f32_slice_to_le_bytes(&mock_vec_for_text("特征值"))],
+        )
+        .unwrap();
+
+        let sidecar = Arc::new(FlakyEmbedSidecar {
+            fail_embed: AtomicBool::new(true),
+        });
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: sidecar.clone(),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+        });
+
+        // 1. While sidecar.embed fails, rag_search degrades smoothly to lexical results instead of returning Err!
+        //    Also verifies mixed CJK-digit spaced recall ("第1章", "图2", "3维", "第1章导论")!
+        for mixed_q in ["第1章", "图2", "3维", "第1章导论"] {
+            let hits = rag_search(&state, mixed_q.to_string(), None, None, None, Some(5))
+                .await
+                .unwrap();
+            assert_eq!(
+                hits.first().map(|h| h.chunk_id.as_str()),
+                Some("c_lex"),
+                "mixed CJK-digit query {mixed_q:?} failed to recall spaced chunk"
+            );
+        }
+
+        let degraded_hits = rag_search(&state, "特征值".to_string(), None, None, None, Some(5))
+            .await
+            .unwrap();
+        assert_eq!(degraded_hits.len(), 1);
+        assert_eq!(degraded_hits[0].chunk_id, "c_lex");
+
+        // 2. Once sidecar recovers, identical query is NOT stuck on cached degraded lexical-only hits!
+        sidecar.fail_embed.store(false, Ordering::SeqCst);
+        let recovered_hits = rag_search(&state, "特征值".to_string(), None, None, None, Some(5))
+            .await
+            .unwrap();
+        assert!(
+            recovered_hits.iter().any(|h| h.chunk_id == "c_sem_only"),
+            "recovered search must execute vector branch instead of serving cached degraded hits: {:?}",
+            recovered_hits
+        );
     }
 }

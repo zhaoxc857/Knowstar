@@ -52,19 +52,6 @@ pub fn is_updater_configured(app: &tauri::AppHandle) -> bool {
     has_updater_config(app.config())
 }
 
-pub fn maybe_register_updater<R: tauri::Runtime>(
-    builder: tauri::Builder<R>,
-    config: &tauri::Config,
-) -> tauri::Builder<R> {
-    if has_updater_config(config) {
-        UPDATER_REGISTERED.store(true, Ordering::Relaxed);
-        builder.plugin(tauri_plugin_updater::Builder::new().build())
-    } else {
-        log::info!("Updater pubkey/endpoints not configured; skipping updater plugin registration");
-        builder
-    }
-}
-
 pub fn register_updater_if_configured<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> AppResult<bool> {
@@ -106,6 +93,63 @@ pub async fn check_for_updates(app: &tauri::AppHandle) -> AppResult<UpdateCheckR
             notes: update.body,
             message: None,
         }),
+        Ok(None) => Ok(UpdateCheckResult {
+            status: "up_to_date".to_string(),
+            current_version,
+            latest_version: None,
+            notes: None,
+            message: Some("Application is up to date".to_string()),
+        }),
+        Err(err) => Ok(UpdateCheckResult {
+            status: "error".to_string(),
+            current_version,
+            latest_version: None,
+            notes: None,
+            message: Some(err.to_string()),
+        }),
+    }
+}
+
+pub async fn install_update(app: &tauri::AppHandle) -> AppResult<UpdateCheckResult> {
+    let current_version = app.package_info().version.to_string();
+    if !is_updater_configured(app) || !UPDATER_REGISTERED.load(Ordering::Relaxed) {
+        return Ok(UpdateCheckResult::unconfigured(current_version));
+    }
+
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(err) => {
+            return Ok(UpdateCheckResult {
+                status: "error".to_string(),
+                current_version,
+                latest_version: None,
+                notes: None,
+                message: Some(err.to_string()),
+            });
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let latest_version = update.version.clone();
+            let notes = update.body.clone();
+            match update.download_and_install(|_, _| {}, || {}).await {
+                Ok(()) => Ok(UpdateCheckResult {
+                    status: "installed".to_string(),
+                    current_version,
+                    latest_version: Some(latest_version),
+                    notes,
+                    message: None,
+                }),
+                Err(err) => Ok(UpdateCheckResult {
+                    status: "error".to_string(),
+                    current_version,
+                    latest_version: Some(latest_version),
+                    notes,
+                    message: Some(err.to_string()),
+                }),
+            }
+        }
         Ok(None) => Ok(UpdateCheckResult {
             status: "up_to_date".to_string(),
             current_version,
@@ -189,5 +233,53 @@ mod tests {
         )
         .unwrap();
         assert!(has_updater_config(&valid));
+    }
+
+    fn rfc7396_merge(target: &mut serde_json::Value, patch: &serde_json::Value) {
+        if let serde_json::Value::Object(patch_map) = patch {
+            if !target.is_object() {
+                *target = serde_json::Value::Object(serde_json::Map::new());
+            }
+            let target_map = target.as_object_mut().unwrap();
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else {
+                    let entry = target_map
+                        .entry(k.clone())
+                        .or_insert(serde_json::Value::Null);
+                    rfc7396_merge(entry, v);
+                }
+            }
+        } else {
+            *target = patch.clone();
+        }
+    }
+
+    #[test]
+    fn merged_release_config_eliminates_duplicate_sidecar_resource_mapping() {
+        let mut base: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let release_patch: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.release.conf.json")).unwrap();
+        rfc7396_merge(&mut base, &release_patch);
+
+        let res_obj = base["bundle"]["resources"]
+            .as_object()
+            .expect("merged bundle.resources must be a map");
+        assert!(!res_obj.contains_key("sidecar"));
+        assert_eq!(
+            res_obj
+                .get("../../../sidecar/dist/ks-sidecar/")
+                .and_then(|v| v.as_str()),
+            Some("sidecar/")
+        );
+        assert_eq!(
+            res_obj.get("binaries/*").and_then(|v| v.as_str()),
+            Some("binaries/")
+        );
+
+        let _parsed_cfg: tauri::Config = serde_json::from_value(base)
+            .expect("merged release config must deserialize cleanly as tauri::Config");
     }
 }

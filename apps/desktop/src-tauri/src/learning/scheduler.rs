@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -27,17 +27,34 @@ pub struct PlanDailyTaskView {
     pub updated_at: i64,
 }
 
-fn utc_ymd_from_millis(ms: i64) -> String {
-    let dt = DateTime::<Utc>::from_timestamp_millis(ms).unwrap_or_else(Utc::now);
-    dt.format("%Y-%m-%d").to_string()
+const SCHEDULER_BATCH_SIZE: usize = 200;
+
+fn local_date_from_millis(ms: i64) -> NaiveDate {
+    DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.with_timezone(&Local).date_naive())
+        .unwrap_or_else(|| Local::now().date_naive())
 }
 
+#[cfg(test)]
+fn local_ymd_from_millis(ms: i64) -> String {
+    local_date_from_millis(ms).format("%Y-%m-%d").to_string()
+}
+
+#[cfg(test)]
 fn add_days_ymd(base_ms: i64, offset_days: i64) -> String {
-    let base = DateTime::<Utc>::from_timestamp_millis(base_ms)
-        .unwrap_or_else(Utc::now)
-        .date_naive();
+    let base = local_date_from_millis(base_ms);
     let target = base + Duration::days(offset_days);
     target.format("%Y-%m-%d").to_string()
+}
+
+fn local_end_of_day_millis(date: NaiveDate) -> i64 {
+    if let Some(next_day) = date.succ_opt()
+        && let Some(naive_midnight) = next_day.and_hms_opt(0, 0, 0)
+        && let Some(local_midnight) = Local.from_local_datetime(&naive_midnight).earliest()
+    {
+        return local_midnight.timestamp_millis() - 1;
+    }
+    now_millis()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -58,12 +75,23 @@ fn compute_kp_prereqs_and_depths(
     let kp_set: HashSet<String> = kp_ids.iter().cloned().collect();
     let mut prereqs: HashMap<String, Vec<String>> = HashMap::new();
 
-    let mut stmt = conn.prepare("SELECT kp_id, prereq_kp_id FROM knowledge_point_prereq")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    for row in rows {
-        let (kp, pre) = row?;
-        if kp != pre && kp_set.contains(&kp) && kp_set.contains(&pre) {
-            prereqs.entry(kp).or_default().push(pre);
+    for batch in kp_ids.chunks(SCHEDULER_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT kp_id, prereq_kp_id
+             FROM knowledge_point_prereq
+             WHERE kp_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kp, pre) = row?;
+            if kp != pre && kp_set.contains(&kp) && kp_set.contains(&pre) {
+                prereqs.entry(kp).or_default().push(pre);
+            }
         }
     }
 
@@ -112,49 +140,51 @@ fn query_kp_fsrs_due_info(
     if kp_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders_shifted = (0..kp_ids.len())
-        .map(|idx| format!("?{}", idx + 2))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT COALESCE(rc.kp_id, fc.kp_id) AS effective_kp_id,
-                MIN(rc.due_at),
-                SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END)
-         FROM review_card rc
-         JOIN course c ON c.id = rc.course_id
-         LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
-         LEFT JOIN knowledge_point kp_raw ON kp_raw.id = COALESCE(rc.kp_id, fc.kp_id)
-         LEFT JOIN material km ON km.id = kp_raw.material_id
-         WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({placeholders_shifted})
-           AND rc.deleted_at IS NULL
-           AND c.deleted_at IS NULL
-           AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
-           AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
-         GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
-    );
-    let mut bind = Vec::with_capacity(kp_ids.len() + 1);
-    bind.push(SqlValue::Integer(end_of_today_ms));
-    for id in kp_ids {
-        bind.push(SqlValue::Text(id.clone()));
-    }
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(bind), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-        ))
-    })?;
     let mut out = HashMap::new();
-    for row in rows {
-        let (kp_id, earliest_due_at, due_today_count) = row?;
-        out.insert(
-            kp_id,
-            FsrsDueInfo {
-                earliest_due_at,
-                due_today_count,
-            },
+    for batch in kp_ids.chunks(SCHEDULER_BATCH_SIZE) {
+        let placeholders_shifted = (0..batch.len())
+            .map(|idx| format!("?{}", idx + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT COALESCE(rc.kp_id, fc.kp_id) AS effective_kp_id,
+                    MIN(rc.due_at),
+                    SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END)
+             FROM review_card rc
+             JOIN course c ON c.id = rc.course_id
+             LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
+             LEFT JOIN knowledge_point kp_raw ON kp_raw.id = COALESCE(rc.kp_id, fc.kp_id)
+             LEFT JOIN material km ON km.id = kp_raw.material_id
+             WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({placeholders_shifted})
+               AND rc.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+               AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
+             GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
         );
+        let mut bind = Vec::with_capacity(batch.len() + 1);
+        bind.push(SqlValue::Integer(end_of_today_ms));
+        for id in batch {
+            bind.push(SqlValue::Text(id.clone()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            ))
+        })?;
+        for row in rows {
+            let (kp_id, earliest_due_at, due_today_count) = row?;
+            out.insert(
+                kp_id,
+                FsrsDueInfo {
+                    earliest_due_at,
+                    due_today_count,
+                },
+            );
+        }
     }
     Ok(out)
 }
@@ -500,13 +530,14 @@ pub fn plan_generate_schedule_with_locale(
         plan_row.ok_or_else(|| AppError::plan_not_found(trimmed))?;
 
     let now = now_millis();
-    let today_days = now.div_euclid(86_400_000);
-    let end_of_today_ms = (today_days + 1) * 86_400_000 - 1;
-    let end_days = deadline_ms
-        .map(|ms| ms.div_euclid(86_400_000))
-        .unwrap_or(today_days + 6);
+    let today_date = Local::now().date_naive();
+    let today_ymd = today_date.format("%Y-%m-%d").to_string();
+    let end_of_today_ms = local_end_of_day_millis(today_date);
+    let end_date = deadline_ms
+        .map(local_date_from_millis)
+        .unwrap_or_else(|| today_date + Duration::days(6));
     // If deadline is already past/today, compress into 1 day (today); otherwise up to 90 days.
-    let total_days = (end_days - today_days + 1).clamp(1, 90) as usize;
+    let total_days = ((end_date - today_date).num_days() + 1).clamp(1, 90) as usize;
     let last_day = total_days - 1;
 
     let kp_ids = collect_scoped_kp_ids(conn, plan_course_id.as_deref(), None, Some(trimmed))?;
@@ -521,13 +552,19 @@ pub fn plan_generate_schedule_with_locale(
         } = compute_kp_prereqs_and_depths(conn, &kp_ids)?;
         let fsrs_due_map = query_kp_fsrs_due_info(conn, &kp_ids, end_of_today_ms)?;
 
-        let mut kp_course_map: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT id, course_id FROM knowledge_point WHERE deleted_at IS NULL",
-            )?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
+        let mut kp_course_map: HashMap<String, String> = HashMap::with_capacity(kp_ids.len());
+        for batch in kp_ids.chunks(SCHEDULER_BATCH_SIZE) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+            let sql = format!(
+                "SELECT id, course_id
+                 FROM knowledge_point
+                 WHERE id IN ({placeholders}) AND deleted_at IS NULL"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for row in stmt.query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
                 let (kid, cid) = row?;
                 kp_course_map.insert(kid, cid);
             }
@@ -661,7 +698,9 @@ pub fn plan_generate_schedule_with_locale(
                                 // Overdue or due-today FSRS review cards are pinned immediately to Day 0.
                                 (0, true, Some(info.earliest_due_at))
                             } else {
-                                let due_days = info.earliest_due_at.div_euclid(86_400_000) - today_days;
+                                let due_days =
+                                    (local_date_from_millis(info.earliest_due_at) - today_date)
+                                        .num_days();
                                 if due_days >= 0 && (due_days as usize) < total_days {
                                     (due_days as usize, true, Some(info.earliest_due_at))
                                 } else if kp.tier == "mastered" {
@@ -771,7 +810,7 @@ pub fn plan_generate_schedule_with_locale(
     let mut completed_title_stages: HashSet<(String, String)> = HashSet::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT kp_id, stage, title
+            "SELECT kp_id, stage, title, scheduled_date
              FROM plan_daily_task
              WHERE plan_id = ?1 AND completed = 1 AND deleted_at IS NULL",
         )?;
@@ -780,10 +819,15 @@ pub fn plan_generate_schedule_with_locale(
                 r.get::<_, Option<String>>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (kp_id_opt, stage, title) = row?;
+            let (kp_id_opt, stage, title, sched_date) = row?;
+            let is_one_shot = matches!(stage.as_str(), "preview" | "learn");
+            if !is_one_shot && sched_date.as_str() < today_ymd.as_str() {
+                continue;
+            }
             if let Some(kid) = kp_id_opt {
                 completed_kp_stages.insert((kid, stage));
             } else {
@@ -836,7 +880,9 @@ pub fn plan_generate_schedule_with_locale(
         } else {
             day_items
         };
-        let scheduled_date = add_days_ymd(now, day_offset as i64);
+        let scheduled_date = (today_date + Duration::days(day_offset as i64))
+            .format("%Y-%m-%d")
+            .to_string();
         for (ord_idx, item) in ordered.into_iter().enumerate() {
             let task_id = Uuid::now_v7().to_string();
             tx.execute(
@@ -1011,7 +1057,7 @@ pub fn home_today_tasks(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| utc_ymd_from_millis(now_millis()));
+        .unwrap_or_else(|| Local::now().date_naive().format("%Y-%m-%d").to_string());
 
     let mut stmt = conn.prepare(
         "SELECT t.id, t.plan_id, sp.title, t.course_id, t.kp_id, kp.title,
@@ -1067,7 +1113,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut conn = open_db(&dir.path().join("sched_vis.db")).unwrap();
         let now = now_millis();
-        let today = utc_ymd_from_millis(now);
+        let today = local_ymd_from_millis(now);
 
         let c1 = course_create(&conn, "Course 1", None).unwrap();
         let c2 = course_create(&conn, "Course 2", None).unwrap();
@@ -1444,5 +1490,102 @@ mod tests {
             .find(|t| t.kp_id.as_deref() == Some("kp_c2_b") && t.stage == "learn")
             .unwrap();
         assert!(c2_first_learn.scheduled_date <= c2_second_learn.scheduled_date);
+    }
+
+    #[test]
+    fn schedule_regeneration_reschedules_recurring_stages_after_past_completion_while_deduping_one_shot() {
+        let dir = tempdir().unwrap();
+        let mut conn = open_db(&dir.path().join("sched_recurring.db")).unwrap();
+        let now = now_millis();
+        let day_ms = 86_400_000_i64;
+        let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let past_date = (Local::now().date_naive() - Duration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let course = course_create(&conn, "Recurring Schedule Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, created_at, updated_at)
+             VALUES ('kp_rec', ?1, 'Fourier Series', 'Periodic expansion', 3, 5, ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        // Open mistake + overdue FSRS review card on kp_rec
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('mis_rec', ?1, 'kp_rec', 'open', 'knowledge_gap', 'Missed convergence check', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO review_card (id, course_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
+             VALUES ('rc_rec_due', ?1, 'kp_rec', 'Dirichlet conditions?', 'Piecewise monotone', 'review', 2, 0, 5.0, 5.0, ?2, ?3, ?3)",
+            params![course.id, now - day_ms, now - 4 * day_ms],
+        )
+        .unwrap();
+
+        let plan = plan_upsert(
+            &mut conn,
+            StudyPlanInput {
+                id: None,
+                title: "Fourier Plan".to_string(),
+                goal: None,
+                deadline: Some(now + 4 * day_ms),
+                course_id: Some(course.id.clone()),
+                material_ids: vec![],
+            },
+        )
+        .unwrap();
+
+        // Seed past completed tasks across all 5 stages from 3 days ago
+        for (idx, stage) in ["preview", "learn", "practice", "mistakes", "review"]
+            .into_iter()
+            .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO plan_daily_task (id, plan_id, course_id, kp_id, stage, title, scheduled_date, ord, completed, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'kp_rec', ?4, ?5, ?6, ?7, 1, ?8, ?8)",
+                params![
+                    format!("past_{stage}"),
+                    plan.id,
+                    course.id,
+                    stage,
+                    format!("{stage}: Fourier Series"),
+                    past_date,
+                    idx as i64,
+                    now - 3 * day_ms,
+                ],
+            )
+            .unwrap();
+        }
+
+        let tasks =
+            plan_generate_schedule_with_locale(&mut conn, &plan.id, Some("en-US")).unwrap();
+        let future_or_today_uncompleted: Vec<&PlanDailyTaskView> =
+            tasks.iter().filter(|t| !t.completed).collect();
+
+        // One-shot preview & learn MUST remain permanently deduplicated
+        assert!(
+            !future_or_today_uncompleted
+                .iter()
+                .any(|t| t.stage == "preview" || t.stage == "learn"),
+            "one-shot stages must not be duplicated after past completion: {:?}",
+            future_or_today_uncompleted
+        );
+
+        // Recurring review (due FSRS card), practice, and mistakes (open mistake) MUST be rescheduled!
+        let new_review = future_or_today_uncompleted
+            .iter()
+            .find(|t| t.stage == "review")
+            .expect("due FSRS review must be rescheduled despite past completed review");
+        assert_eq!(new_review.scheduled_date, today);
+        assert!(
+            future_or_today_uncompleted.iter().any(|t| t.stage == "practice"),
+            "practice must be rescheduled after past completion"
+        );
+        assert!(
+            future_or_today_uncompleted.iter().any(|t| t.stage == "mistakes"),
+            "open mistakes stage must be rescheduled after past completion"
+        );
     }
 }

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
 import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
@@ -7,10 +8,23 @@ import { FLASHCARDS_SAMPLE, type FlashcardItem, type FlashcardsData } from "./sa
 type Rating = "again" | "good" | "mastered";
 
 function normalizeData(raw: FlashcardsData): FlashcardsData {
-  const cards = Array.isArray(raw.cards) && raw.cards.length > 0 ? raw.cards : FLASHCARDS_SAMPLE.cards;
+  if (!raw || !Array.isArray(raw.cards) || raw.cards.length === 0) {
+    return FLASHCARDS_SAMPLE;
+  }
+  const cards: FlashcardItem[] = raw.cards.map((c) => ({
+    id: typeof c.id === "string" && c.id.trim() ? c.id : undefined,
+    front: typeof c.front === "string" ? c.front : "",
+    back: typeof c.back === "string" ? c.back : "",
+    hint: typeof c.hint === "string" && c.hint.trim() ? c.hint : undefined,
+    category: typeof c.category === "string" && c.category.trim() ? c.category : undefined,
+    tags: Array.isArray(c.tags)
+      ? c.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+      : [],
+  }));
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : FLASHCARDS_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : FLASHCARDS_SAMPLE.subtitle,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
     cards,
   };
 }
@@ -41,6 +55,18 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
     [initialData],
   );
 
+  const lang = useMemo(
+    () =>
+      resolveTemplateLang(data, [
+        data.title,
+        data.subtitle,
+        ...data.cards.slice(0, 6).flatMap((c) => [c.front, c.back, c.category]),
+      ]),
+    [data],
+  );
+  const ui = getTemplateUi(lang).flashcards;
+  const displayTitle = data.title || ui.defaultTitle;
+
   const [order, setOrder] = useState<number[]>(() => data.cards.map((_, i) => i));
   const [cursor, setCursor] = useState(0);
   const [flipped, setFlipped] = useState(false);
@@ -54,6 +80,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
     setFlipped(false);
     setShowHint(false);
     setRatings({});
+    setFilterRating("all");
   }, [data]);
 
   const cardKey = useCallback(
@@ -63,18 +90,17 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
 
   const visibleOrder = useMemo(() => {
     if (filterRating === "all") return order;
-    const filtered = order.filter((idx) => {
+    return order.filter((idx) => {
       const card = data.cards[idx];
-      return card && ratings[cardKey(card, idx)] === filterRating;
+      return Boolean(card && ratings[cardKey(card, idx)] === filterRating);
     });
-    return filtered.length > 0 ? filtered : order;
   }, [order, filterRating, data.cards, ratings, cardKey]);
 
-  const safeCursor = Math.min(cursor, Math.max(0, visibleOrder.length - 1));
-  const activeIdx = visibleOrder[safeCursor] ?? 0;
-  const activeCard = data.cards[activeIdx];
-  const activeKey = activeCard ? cardKey(activeCard, activeIdx) : "";
-  const activeRating = ratings[activeKey];
+  const safeCursor = visibleOrder.length > 0 ? Math.min(cursor, visibleOrder.length - 1) : 0;
+  const activeIdx = visibleOrder[safeCursor];
+  const activeCard = activeIdx !== undefined ? data.cards[activeIdx] : undefined;
+  const activeKey = activeCard && activeIdx !== undefined ? cardKey(activeCard, activeIdx) : "";
+  const activeRating = activeKey ? ratings[activeKey] : undefined;
 
   const stats = useMemo(() => {
     let mastered = 0;
@@ -91,26 +117,35 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
   }, [data.cards, ratings, cardKey]);
 
   const goPrev = useCallback(() => {
-    setCursor((c) => (c > 0 ? c - 1 : visibleOrder.length - 1));
+    if (visibleOrder.length === 0) return;
+    setCursor(safeCursor > 0 ? safeCursor - 1 : visibleOrder.length - 1);
     setFlipped(false);
     setShowHint(false);
-  }, [visibleOrder.length]);
+  }, [safeCursor, visibleOrder.length]);
 
   const goNext = useCallback(() => {
-    setCursor((c) => (c + 1 < visibleOrder.length ? c + 1 : 0));
+    if (visibleOrder.length === 0) return;
+    setCursor(safeCursor + 1 < visibleOrder.length ? safeCursor + 1 : 0);
     setFlipped(false);
     setShowHint(false);
-  }, [visibleOrder.length]);
+  }, [safeCursor, visibleOrder.length]);
 
   const handleRate = useCallback(
     (rating: Rating) => {
-      if (!activeCard) return;
+      if (!activeCard || !activeKey) return;
+      const remainsVisible = filterRating === "all" || filterRating === rating;
       setRatings((prev) => ({ ...prev, [activeKey]: rating }));
       setFlipped(false);
       setShowHint(false);
-      setCursor((c) => (c + 1 < visibleOrder.length ? c + 1 : 0));
+      if (remainsVisible) {
+        const nextLen = visibleOrder.length;
+        setCursor(safeCursor + 1 < nextLen ? safeCursor + 1 : 0);
+      } else {
+        const nextLen = visibleOrder.length - 1;
+        setCursor(nextLen > 0 && safeCursor < nextLen ? safeCursor : 0);
+      }
     },
-    [activeCard, activeKey, visibleOrder.length],
+    [activeCard, activeKey, filterRating, safeCursor, visibleOrder.length],
   );
 
   const handleShuffle = () => {
@@ -165,16 +200,17 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`闪卡 · ${stats.total} 张`}
+      badge={ui.badge(stats.total)}
+      lang={lang}
       actions={
         <>
           <button type="button" className="ks-btn" onClick={handleShuffle} data-testid="fc-shuffle">
-            🔀 随机乱序
+            {ui.shuffle}
           </button>
           <button type="button" className="ks-btn" onClick={handleReset} data-testid="fc-reset">
-            ↺ 重置进度
+            {ui.reset}
           </button>
         </>
       }
@@ -191,8 +227,9 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
               setFilterRating("all");
               setCursor(0);
             }}
+            data-testid="fc-stat-all"
           >
-            全部 ({stats.total})
+            {ui.all(stats.total)}
           </button>
           <button
             type="button"
@@ -203,7 +240,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
             }}
             data-testid="fc-stat-mastered"
           >
-            已掌握: {stats.mastered}
+            {ui.masteredStat(stats.mastered)}
           </button>
           <button
             type="button"
@@ -212,8 +249,9 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
               setFilterRating("good");
               setCursor(0);
             }}
+            data-testid="fc-stat-good"
           >
-            一般: {stats.good}
+            {ui.goodStat(stats.good)}
           </button>
           <button
             type="button"
@@ -224,13 +262,13 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
             }}
             data-testid="fc-stat-again"
           >
-            需复习: {stats.again}
+            {ui.againStat(stats.again)}
           </button>
-          <span className="ks-subtle">未评: {stats.unrated}</span>
+          <span className="ks-subtle">{ui.unratedStat(stats.unrated)}</span>
         </div>
         <div style={{ minWidth: "170px", flex: "0 1 220px" }}>
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.78rem", marginBottom: "4px" }}>
-            <span className="ks-muted">掌握进度</span>
+            <span className="ks-muted">{ui.masteryProgress}</span>
             <strong>{pctMastered}%</strong>
           </div>
           <div style={{ height: "7px", borderRadius: "999px", background: "var(--ks-surface-muted)", overflow: "hidden" }}>
@@ -257,17 +295,17 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
                         : "ks-badge-danger"
                   }`}
                 >
-                  {activeRating === "mastered" ? "已掌握" : activeRating === "good" ? "一般" : "需复习"}
+                  {activeRating === "mastered" ? ui.masteredLabel : activeRating === "good" ? ui.goodLabel : ui.againLabel}
                 </span>
               ) : null}
             </div>
-            <span className="ks-badge">{flipped ? "背面 · 答案" : "正面 · 问题"}</span>
+            <span className="ks-badge">{flipped ? ui.backBadge : ui.frontBadge}</span>
           </div>
 
           <div
             role="button"
             tabIndex={0}
-            aria-label={flipped ? "闪卡背面，点击翻回正面" : "闪卡正面，点击查看答案"}
+            aria-label={flipped ? ui.backAria : ui.frontAria}
             data-testid="fc-card-face"
             onClick={() => setFlipped((f) => !f)}
             onKeyDown={(e) => {
@@ -310,7 +348,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
                 onClick={() => setShowHint((h) => !h)}
                 data-testid="fc-hint-toggle"
               >
-                {showHint ? "隐藏提示" : "💡 查看提示"}
+                {showHint ? ui.hideHint : ui.showHint}
               </button>
               {showHint ? (
                 <div
@@ -343,13 +381,13 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
           >
             <div style={{ display: "flex", gap: "8px" }}>
               <button type="button" className="ks-btn" onClick={goPrev} data-testid="fc-prev">
-                ← 上一张
+                {ui.prev}
               </button>
               <button type="button" className="ks-btn ks-btn-primary" onClick={() => setFlipped((f) => !f)} data-testid="fc-flip">
-                {flipped ? "翻回正面 (Space)" : "翻面看答案 (Space)"}
+                {flipped ? ui.flipToFront : ui.flipToBack}
               </button>
               <button type="button" className="ks-btn" onClick={goNext} data-testid="fc-next">
-                下一张 →
+                {ui.next}
               </button>
             </div>
 
@@ -360,7 +398,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
                 onClick={() => handleRate("again")}
                 data-testid="fc-rate-again"
               >
-                1 · 需复习
+                {ui.rateAgain}
               </button>
               <button
                 type="button"
@@ -368,7 +406,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
                 onClick={() => handleRate("good")}
                 data-testid="fc-rate-good"
               >
-                2 · 一般
+                {ui.rateGood}
               </button>
               <button
                 type="button"
@@ -376,7 +414,7 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
                 onClick={() => handleRate("mastered")}
                 data-testid="fc-rate-mastered"
               >
-                3 · 已掌握
+                {ui.rateMastered}
               </button>
             </div>
           </div>
@@ -391,10 +429,31 @@ export const FlashcardsApp: React.FC<FlashcardsAppProps> = ({ initialData }) => 
             </div>
           ) : null}
         </div>
-      ) : null}
+      ) : (
+        <div
+          className="ks-card"
+          data-testid="fc-empty-filter"
+          style={{ padding: "32px 24px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: "12px" }}
+        >
+          <p className="ks-muted" style={{ margin: 0 }}>
+            {ui.emptyFilter}
+          </p>
+          <button
+            type="button"
+            className="ks-btn ks-btn-primary"
+            onClick={() => {
+              setFilterRating("all");
+              setCursor(0);
+            }}
+            data-testid="fc-clear-filter"
+          >
+            {ui.showAllCards}
+          </button>
+        </div>
+      )}
 
       <p className="ks-subtle" style={{ marginTop: "12px", textAlign: "center" }}>
-        快捷键：Space / Enter 翻面 · ← / → 切换卡片 · 1 / 2 / 3 自评并跳转下一张
+        {ui.shortcuts}
       </p>
     </TemplateShell>
   );

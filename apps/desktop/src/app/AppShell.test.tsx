@@ -1,6 +1,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as routerMod from "@/app/router";
 import { DEFAULT_APPEARANCE } from "@/app/useAppearance";
 import type {
   AppearanceSettings,
@@ -305,5 +306,66 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTestId("wallpaper-workshop-preview").getAttribute("src")).toContain(
       "/workshop/we-scene-99/preview",
     );
+  });
+
+  it("preloads route chunks on sidebar NavLink hover/focus, recovers createLazyRoute after failure, and reconciles dark-only preset on system light theme", async () => {
+    let attempts = 0;
+    const transientRoute = routerMod.createLazyRoute(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("Chunk network failure");
+      }
+      return { DemoPage: () => null };
+    }, "DemoPage");
+
+    await expect(transientRoute.preload()).rejects.toThrow("Chunk network failure");
+    const recovered = await transientRoute.preload();
+    expect(typeof recovered.default).toBe("function");
+    expect(attempts).toBe(2);
+
+    const preloadSpy = vi.spyOn(routerMod, "preloadRouteForPathname").mockResolvedValue();
+
+    let appearance: AppearanceSettings = {
+      ...DEFAULT_APPEARANCE,
+      themePreset: "nebula-amethyst",
+      wallpaperKind: "builtin",
+      wallpaperId: "nebula-violet",
+    };
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") {
+        // system mode on light OS (matchMedia prefers-color-scheme: dark is false in jsdom)
+        return {
+          uiLang: "zh-CN",
+          outputLang: null,
+          theme: "system",
+          roles: {},
+          onboardingCompleted: true,
+        };
+      }
+      if (cmd === "appearance_get") return appearance;
+      if (cmd === "appearance_set") {
+        appearance = (args as { appearance: AppearanceSettings }).appearance;
+        return appearance;
+      }
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "providers_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<AppShell />, { route: "/", path: "/" });
+
+    // Dark-only nebula-amethyst auto-reconciles to ios26-frost + aurora-indigo under light system polarity
+    await waitFor(() => expect(appearance.themePreset).toBe("ios26-frost"));
+    expect(appearance.wallpaperId).toBe("aurora-indigo");
+
+    const coursesLink = screen.getByRole("link", { name: /课程/ });
+    fireEvent.mouseEnter(coursesLink);
+    expect(preloadSpy).toHaveBeenCalledWith("/courses");
+
+    const settingsLink = screen.getByRole("link", { name: /设置/ });
+    fireEvent.focus(settingsLink);
+    expect(preloadSpy).toHaveBeenCalledWith("/settings");
   });
 });

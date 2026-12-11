@@ -22,7 +22,7 @@ Target card count: {{ count | default(12) }}
 {% if masterySummary and masterySummary | length > 0 %}
 Knowledge points (prioritize weak/learning KPs):
 {% for kp in masterySummary %}
-- id={{ kp.id }} | title={{ kp.title }} | mastery={{ kp.masteryPct }}% | tier={{ kp.tier }} | summary={{ kp.summary }}
+- id={{ kp.kpId | default(kp.id) }} | title={{ kp.title }} | mastery={{ kp.masteryPct }}% | tier={{ kp.tier }} | summary={{ kp.summary }}
 {% endfor %}
 {% elif knowledgePoints and knowledgePoints | length > 0 %}
 Knowledge points:

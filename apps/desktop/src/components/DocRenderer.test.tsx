@@ -1,9 +1,10 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import { useErrorText } from "@/lib/errors";
 import type { ResolvedChunk } from "@/lib/ipc";
-import { DocRenderer } from "./DocRenderer";
+import { DocRenderer, isAllowedDocImageSrc } from "./DocRenderer";
 import {
   extractDocCitationIds,
   normalizeKnowStarMarkdown,
@@ -607,5 +608,123 @@ describe("DocRenderer", () => {
     );
     expect(repaired).toContain("```python\n\tlet x = 1\n\tand y = 2\n\tbad = \"\x0crac\"\n```");
     expect(repaired).toContain("~~~sh\n\tand z = 3\n~~~");
+  });
+
+  it("stabilizes useErrorText callback reference across re-renders and updates on language switch", async () => {
+    const { result, rerender } = renderHook(() => useErrorText());
+    const firstRef = result.current;
+    rerender();
+    expect(result.current).toBe(firstRef);
+    expect(result.current({ code: "unknown", message: "boom" })).toBe("未知错误：boom");
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    expect(result.current({ code: "unknown", message: "boom" })).toBe("Unknown error: boom");
+  });
+
+  it("opens http(s) links via opener, preserves #anchors, neutralizes javascript: links, and blocks external tracking images", async () => {
+    const openedUrls: string[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "plugin:opener|open_url") {
+        openedUrls.push(String((args as { url: string }).url));
+        return undefined;
+      }
+      return undefined;
+    });
+
+    expect(isAllowedDocImageSrc("data:image/png;base64,iVBORw0KGgo=")).toBe(true);
+    expect(isAllowedDocImageSrc("blob:http://localhost/abc")).toBe(true);
+    expect(isAllowedDocImageSrc("ks-media://localhost/local/wp1")).toBe(true);
+    expect(isAllowedDocImageSrc("asset://localhost/fig.png")).toBe(true);
+    expect(isAllowedDocImageSrc("http://asset.localhost/fig.png")).toBe(true);
+    expect(isAllowedDocImageSrc("https://asset.localhost/fig.png")).toBe(true);
+    expect(isAllowedDocImageSrc("https://tracker.evil.example/pixel.png")).toBe(false);
+    expect(isAllowedDocImageSrc("//tracker.evil.example/pixel.png")).toBe(false);
+
+    const md = [
+      "[Paper](https://arxiv.org/abs/1706.03762)",
+      "[Jump](#sec-target)",
+      "[XSS](javascript:alert(1))",
+      "![External Fig](https://tracker.evil.example/pixel.png)",
+      "![Inline Data](data:image/png;base64,iVBORw0KGgo=)",
+    ].join("\n\n");
+
+    const { container } = render(
+      <div>
+        <div id="sec-target">Target Heading</div>
+        <DocRenderer content={md} autoResolveCitations={false} />
+      </div>,
+    );
+
+    const extLink = screen.getByTestId("doc-external-link");
+    const clickEv = new MouseEvent("click", { bubbles: true, cancelable: true });
+    extLink.dispatchEvent(clickEv);
+    expect(clickEv.defaultPrevented).toBe(true);
+    await waitFor(() => expect(openedUrls).toEqual(["https://arxiv.org/abs/1706.03762"]));
+
+    const unsafe = screen.getByTestId("doc-unsafe-link");
+    expect(unsafe.tagName.toLowerCase()).toBe("span");
+    expect(unsafe).not.toHaveAttribute("href");
+
+    // External image degraded to safe link; only the data:image/ renders an <img>
+    const imgs = container.querySelectorAll("img");
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("src")).toContain("data:image/png");
+
+    const blockedImg = screen.getByTestId("doc-blocked-external-image");
+    fireEvent.click(blockedImg);
+    await waitFor(() =>
+      expect(openedUrls).toContain("https://tracker.evil.example/pixel.png"),
+    );
+  });
+
+  it("debounces streaming chunksResolve by 120ms with sorted deduplicated chunkIds, caps :::question recursion, and cleans orphan Mermaid DOM nodes", async () => {
+    const resolveCalls: string[][] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "chunks_resolve") {
+        resolveCalls.push((args as { chunkIds: string[] }).chunkIds);
+        return [CHUNK_MAP.ck_1];
+      }
+      return undefined;
+    });
+
+    const { rerender } = render(<DocRenderer content="Stream [[cite:ck_2|p.2]]" />);
+    rerender(<DocRenderer content="Stream [[cite:ck_2|p.2]] more text" />);
+    rerender(
+      <DocRenderer content="Stream [[cite:ck_2|p.2]] more [[cite:ck_1|p.4]] and [[cite:ck_2|p.2]]" />,
+    );
+
+    await waitFor(() => expect(resolveCalls).toHaveLength(1));
+    expect(resolveCalls[0]).toEqual(["ck_1", "ck_2"]);
+
+    // Deeply nested :::question inside :::question stops recursing at depth >= 2
+    const deepNestedQuestion = [
+      ":::question",
+      JSON.stringify({
+        stem: "Level 1\n\n:::question\n{\"stem\":\"Level 2\\n\\n:::question\\n{\\\"stem\\\":\\\"Level 3\\\"}\\n:::\"}\n:::",
+        options: ["A"],
+      }),
+      ":::",
+    ].join("\n");
+    render(<DocRenderer content={deepNestedQuestion} autoResolveCitations={false} />);
+    const cards = screen.getAllByTestId("question-preview-card");
+    expect(cards.length).toBeLessThanOrEqual(2);
+
+    // Mermaid error cleans up orphan temporary DOM nodes appended before rejection
+    mockMermaidRender.mockImplementationOnce(async (id: string) => {
+      const orphanWrapper = document.createElement("div");
+      orphanWrapper.id = `d${id}`;
+      const orphanSvg = document.createElement("svg");
+      orphanSvg.id = id;
+      document.body.appendChild(orphanWrapper);
+      document.body.appendChild(orphanSvg);
+      throw new Error("Broken mermaid syntax");
+    });
+
+    render(<DocRenderer content={"```mermaid\nINVALID\n```"} autoResolveCitations={false} />);
+    await screen.findByTestId("mermaid-error-fallback");
+    expect(document.querySelector('[id^="ks_mermaid_"]')).toBeNull();
+    expect(document.querySelector('[id^="dks_mermaid_"]')).toBeNull();
   });
 });

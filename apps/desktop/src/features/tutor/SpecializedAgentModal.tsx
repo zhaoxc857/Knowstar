@@ -22,6 +22,8 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useInRouterContext, useNavigate } from "react-router";
+import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { DocRenderer } from "@/components/DocRenderer";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -73,9 +75,11 @@ const DIAGNOSTICIAN_PHASES = [
 function AgentMessageBubble({
   message,
   agentId,
+  onNavigateCitation,
 }: {
   message: TutorMessage;
   agentId: LearningAgentId;
+  onNavigateCitation?: (resolved: ResolvedChunk) => void;
 }) {
   const { t } = useTranslation();
   const isUser = message.role === "user";
@@ -145,8 +149,9 @@ function AgentMessageBubble({
               content={normalizedContent}
               citations={citationMap}
               autoResolveCitations={false}
+              onNavigateCitation={onNavigateCitation}
             />
-            <CitationList citations={resolvedCitations} />
+            <CitationList citations={resolvedCitations} onNavigate={onNavigateCitation} />
           </>
         )}
       </div>
@@ -176,21 +181,23 @@ export function SpecializedAgentModal({
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
+  const inRouter = useInRouterContext();
 
   const [snapshot, setSnapshot] = useState<AgentSessionSnapshot | null>(null);
+  const [pendingUserMessage, setPendingUserMessage] = useState<TutorMessage | null>(null);
   const [input, setInput] = useState("");
   const [isStarting, setIsStarting] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
-  const [epistemicMode, setEpistemicMode] = useState<EpistemicMode>(
-    defaultEpistemicMode ?? (agentId === "socratic-coach" ? "exploration" : "grounded"),
-  );
+  const resolvedDefaultEpistemic: EpistemicMode =
+    defaultEpistemicMode ?? (agentId === "socratic-coach" ? "exploration" : "grounded");
+  const [epistemicMode, setEpistemicMode] = useState<EpistemicMode>(resolvedDefaultEpistemic);
   const [epistemicExplicit, setEpistemicExplicit] = useState<boolean>(
     Boolean(defaultEpistemicMode),
   );
   const epistemicRef = useRef<{ mode: EpistemicMode; explicit: boolean }>({
-    mode: defaultEpistemicMode ?? (agentId === "socratic-coach" ? "exploration" : "grounded"),
+    mode: resolvedDefaultEpistemic,
     explicit: Boolean(defaultEpistemicMode),
   });
   epistemicRef.current = { mode: epistemicMode, explicit: epistemicExplicit };
@@ -290,34 +297,59 @@ export function SpecializedAgentModal({
     selectedText,
   ]);
 
+  const defaultEpistemicRef = useRef<{ mode: EpistemicMode; explicit: boolean }>({
+    mode: resolvedDefaultEpistemic,
+    explicit: Boolean(defaultEpistemicMode),
+  });
+  defaultEpistemicRef.current = {
+    mode: resolvedDefaultEpistemic,
+    explicit: Boolean(defaultEpistemicMode),
+  };
+
   useEffect(() => {
+    const nextDefault = defaultEpistemicRef.current;
+    epistemicRef.current = nextDefault;
+    setEpistemicMode(nextDefault.mode);
+    setEpistemicExplicit(nextDefault.explicit);
+
     if (!isOpen) {
       reqSeqRef.current += 1;
+      notifiedCompletedSessionRef.current = null;
+      setSnapshot(null);
+      setPendingUserMessage(null);
       setInput("");
       setErrorMsg(null);
       setIsStarting(false);
       setIsSending(false);
+      setMemoryModalOpen(false);
       return;
     }
+    setPendingUserMessage(null);
+    setInput("");
+    setIsSending(false);
+    setMemoryModalOpen(false);
     void startSession();
   }, [isOpen, startSession]);
 
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !isSending && !memoryModalOpen) {
+      if (e.key === "Escape" && !memoryModalOpen) {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, isSending, memoryModalOpen, onClose]);
+  }, [isOpen, memoryModalOpen, onClose]);
 
   useEffect(() => {
-    if (snapshot?.messages.length && typeof messagesEndRef.current?.scrollIntoView === "function") {
+    if (
+      (snapshot?.messages.length || pendingUserMessage) &&
+      typeof messagesEndRef.current?.scrollIntoView === "function"
+    ) {
       messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
-  }, [snapshot?.messages.length]);
+  }, [pendingUserMessage, snapshot?.messages.length]);
 
   const sendMessage = useCallback(
     async (
@@ -329,8 +361,24 @@ export function SpecializedAgentModal({
       if (!trimmed) return;
 
       const seq = ++reqSeqRef.current;
+      const isComposerTurn = !opts?.requestReveal && !opts?.finishAudit;
       setIsSending(true);
       setErrorMsg(null);
+      if (isComposerTurn) {
+        setInput("");
+      }
+      setPendingUserMessage({
+        id: `pending-user-${seq}`,
+        sessionId: snapshot.session.id,
+        role: "user",
+        content: trimmed,
+        citations: [],
+        citationsJson: null,
+        contextSnippet: null,
+        tokenIn: 0,
+        tokenOut: 0,
+        createdAt: new Date().toISOString(),
+      });
       try {
         const next = await agentApi.sessionSend({
           sessionId: snapshot.session.id,
@@ -341,10 +389,14 @@ export function SpecializedAgentModal({
           outLang: langRef.current,
         });
         if (reqSeqRef.current !== seq) return;
-        setInput("");
+        setPendingUserMessage(null);
         await handleSnapshotUpdate(next);
       } catch (err) {
         if (reqSeqRef.current !== seq) return;
+        setPendingUserMessage(null);
+        if (isComposerTurn) {
+          setInput((prev) => prev || trimmed);
+        }
         setErrorMsg(errorTextRef.current(err));
       } finally {
         if (reqSeqRef.current === seq) {
@@ -356,7 +408,12 @@ export function SpecializedAgentModal({
   );
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !e.nativeEvent.isComposing &&
+      e.keyCode !== 229
+    ) {
       e.preventDefault();
       void sendMessage(input);
     }
@@ -364,9 +421,15 @@ export function SpecializedAgentModal({
 
   if (!isOpen) return null;
 
-  const visibleMessages = (snapshot?.messages ?? []).filter(
+  const baseVisibleMessages = (snapshot?.messages ?? []).filter(
     (m) => m.role === "user" || m.role === "assistant",
   );
+  const visibleMessages =
+    pendingUserMessage &&
+    snapshot &&
+    pendingUserMessage.sessionId === snapshot.session.id
+      ? [...baseVisibleMessages, pendingUserMessage]
+      : baseVisibleMessages;
   const displayTitle =
     title?.trim() ||
     snapshot?.session.title ||
@@ -391,7 +454,7 @@ export function SpecializedAgentModal({
       data-testid="specialized-agent-modal-backdrop"
       className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !isSending) {
+        if (e.target === e.currentTarget) {
           onClose();
         }
       }}
@@ -542,7 +605,6 @@ export function SpecializedAgentModal({
               size="icon"
               aria-label={t("agentsLearning.close")}
               data-testid="agent-modal-close"
-              disabled={isSending}
               onClick={onClose}
             >
               <X className="size-4" />
@@ -858,9 +920,12 @@ export function SpecializedAgentModal({
             </div>
           )}
 
-          {visibleMessages.map((msg) => (
-            <AgentMessageBubble key={msg.id} message={msg} agentId={agentId} />
-          ))}
+          <AgentMessagesList
+            messages={visibleMessages}
+            agentId={agentId}
+            inRouter={inRouter}
+            onClose={onClose}
+          />
 
           {isSending && (
             <div
@@ -983,5 +1048,64 @@ export function SpecializedAgentModal({
         />
       </div>
     </div>
+  );
+}
+
+function AgentMessagesWithRouter({
+  messages,
+  agentId,
+  onClose,
+}: {
+  messages: TutorMessage[];
+  agentId: LearningAgentId;
+  onClose: () => void;
+}) {
+  const navigate = useNavigate();
+  const handleNavigate = useCallback(
+    (resolved: ResolvedChunk) => {
+      onClose();
+      navigate(buildCitationReaderUrl(resolved));
+    },
+    [navigate, onClose],
+  );
+  return (
+    <>
+      {messages.map((msg) => (
+        <AgentMessageBubble
+          key={msg.id}
+          message={msg}
+          agentId={agentId}
+          onNavigateCitation={handleNavigate}
+        />
+      ))}
+    </>
+  );
+}
+
+function AgentMessagesList({
+  messages,
+  agentId,
+  inRouter,
+  onClose,
+}: {
+  messages: TutorMessage[];
+  agentId: LearningAgentId;
+  inRouter: boolean;
+  onClose: () => void;
+}) {
+  if (inRouter) {
+    return <AgentMessagesWithRouter messages={messages} agentId={agentId} onClose={onClose} />;
+  }
+  return (
+    <>
+      {messages.map((msg) => (
+        <AgentMessageBubble
+          key={msg.id}
+          message={msg}
+          agentId={agentId}
+          onNavigateCitation={() => onClose()}
+        />
+      ))}
+    </>
   );
 }

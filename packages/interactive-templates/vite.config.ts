@@ -10,6 +10,26 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
 const slug = process.env.TEMPLATE_SLUG || "flashcards";
 
+export function inlineKatexFontsCss(code: string, katexFontsDir: string): string {
+  const hasWoff2FontFace = /@font-face[\s\S]*?\.woff2/i.test(code);
+  let replacedCount = 0;
+  const transformed = code.replace(
+    /src:\s*url\(["']?(?:(?:\.\/)?fonts\/)?([^"')/]+\.woff2)["']?\)\s*format\(["']woff2["']\)(?:\s*,\s*url\([^)]+\.woff["']?\)\s*format\(["']woff["']\))?(?:\s*,\s*url\([^)]+\.ttf["']?\)\s*format\(["']truetype["']\))?/g,
+    (_match, woff2File: string) => {
+      const fontBytes = readFileSync(resolve(katexFontsDir, woff2File));
+      const b64 = fontBytes.toString("base64");
+      replacedCount += 1;
+      return `src:url("data:font/woff2;base64,${b64}") format("woff2")`;
+    },
+  );
+  if (hasWoff2FontFace && replacedCount === 0) {
+    throw new Error(
+      "knowstar-inline-katex-fonts: matched @font-face .woff2 reference in KaTeX CSS but replaced 0 rules",
+    );
+  }
+  return transformed;
+}
+
 function inlineKatexFontsPlugin(): Plugin {
   const katexCssPath = require.resolve("katex/dist/katex.min.css");
   const katexFontsDir = resolve(dirname(katexCssPath), "fonts");
@@ -17,17 +37,18 @@ function inlineKatexFontsPlugin(): Plugin {
   return {
     name: "knowstar-inline-katex-fonts",
     enforce: "pre",
+    load(id) {
+      const cleanId = id.split("?")[0].replace(/\\/g, "/");
+      if (cleanId.endsWith("katex/dist/katex.min.css")) {
+        const rawCss = readFileSync(katexCssPath, "utf8");
+        return inlineKatexFontsCss(rawCss, katexFontsDir);
+      }
+      return null;
+    },
     transform(code, id) {
-      if (id.replace(/\\/g, "/").endsWith("katex/dist/katex.min.css")) {
-        const transformed = code.replace(
-          /src:url\(fonts\/([^)]+\.woff2)\) format\("woff2"\),url\(fonts\/[^)]+\.woff\) format\("woff"\),url\(fonts\/[^)]+\.ttf\) format\("truetype"\)/g,
-          (_match, woff2File: string) => {
-            const fontBytes = readFileSync(resolve(katexFontsDir, woff2File));
-            const b64 = fontBytes.toString("base64");
-            return `src:url("data:font/woff2;base64,${b64}") format("woff2")`;
-          },
-        );
-        return { code: transformed, map: null };
+      const cleanId = id.split("?")[0].replace(/\\/g, "/");
+      if (cleanId.endsWith("katex/dist/katex.min.css") && !code.includes("data:font/woff2;base64,")) {
+        return { code: inlineKatexFontsCss(code, katexFontsDir), map: null };
       }
       return null;
     },

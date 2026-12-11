@@ -68,6 +68,10 @@ fn get_opt_string_vec(args: &Value, keys: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
+fn tool_access_denied(msg: impl Into<String>) -> AppError {
+    AppError::new("tool_access_denied", msg.into())
+}
+
 fn resolve_kp_id_arg(ctx: &ToolContext, args: &Value) -> Option<String> {
     if let Some(kp) = get_opt_str(args, &["kp_id", "kpId"]) {
         return Some(kp.to_string());
@@ -78,6 +82,147 @@ fn resolve_kp_id_arg(ctx: &ToolContext, args: &Value) -> Option<String> {
         return Some(scope_id.to_string());
     }
     None
+}
+
+fn resolve_allowed_study_courses_for_ctx(
+    conn: &Connection,
+    ctx: &ToolContext,
+) -> AppResult<Option<HashSet<String>>> {
+    let sk = ctx.scope_kind.trim().to_ascii_lowercase();
+    let sid = ctx.scope_id.trim();
+    if sid.is_empty() || sk.is_empty() || sk == "global" {
+        return Ok(None);
+    }
+    match sk.as_str() {
+        "research_project" | "project" | "researchproject" | "paper" => {
+            Err(tool_access_denied(format!(
+                "Cross-domain access denied: learning tool cannot execute inside '{}' scope",
+                ctx.scope_kind
+            )))
+        }
+        "course" => Ok(Some(HashSet::from([sid.to_string()]))),
+        "material" => {
+            let cid: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM material WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(Some(cid.into_iter().collect()))
+        }
+        "kp" | "knowledge_point" => {
+            let cid: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM knowledge_point WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(Some(cid.into_iter().collect()))
+        }
+        "mistake" => {
+            let cid: Option<String> = conn
+                .query_row(
+                    "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(Some(cid.into_iter().collect()))
+        }
+        "plan" | "study_plan" => {
+            let mut set = HashSet::new();
+            if let Some(Some(cid)) = conn
+                .query_row(
+                    "SELECT course_id FROM study_plan WHERE id = ?1 AND deleted_at IS NULL",
+                    [sid],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                && !cid.trim().is_empty()
+            {
+                set.insert(cid);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT m.course_id
+                 FROM plan_material pm
+                 JOIN material m ON m.id = pm.material_id
+                 WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL",
+            )?;
+            for row in stmt.query_map([sid], |r| r.get::<_, String>(0))? {
+                set.insert(row?);
+            }
+            Ok(Some(set))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn verify_args_and_entity_course_in_ctx(
+    conn: &Connection,
+    ctx: &ToolContext,
+    args: &Value,
+    entity_course_id: Option<&str>,
+    entity_desc: &str,
+) -> AppResult<()> {
+    let sk = ctx.scope_kind.trim().to_ascii_lowercase();
+    let sid = ctx.scope_id.trim();
+    if sk == "course"
+        && !sid.is_empty()
+        && let Some(arg_cid) = get_opt_str(args, &["course_id", "courseId"])
+        && arg_cid != sid
+    {
+        return Err(tool_access_denied(format!(
+            "Cross-course access denied: active scope is course '{sid}', cannot target course '{arg_cid}'"
+        )));
+    }
+    if sk == "material"
+        && !sid.is_empty()
+        && let Some(arg_mid) = get_opt_str(args, &["material_id", "materialId"])
+        && arg_mid != sid
+    {
+        return Err(tool_access_denied(format!(
+            "Cross-material access denied: active scope is material '{sid}', cannot target material '{arg_mid}'"
+        )));
+    }
+    if let Some(allowed) = resolve_allowed_study_courses_for_ctx(conn, ctx)? {
+        if let Some(arg_cid) = get_opt_str(args, &["course_id", "courseId"])
+            && !allowed.contains(arg_cid)
+        {
+            return Err(tool_access_denied(format!(
+                "Cross-course access denied: course '{arg_cid}' does not belong to active {} scope '{sid}'",
+                ctx.scope_kind
+            )));
+        }
+        if let Some(ecid) = entity_course_id
+            && !allowed.contains(ecid)
+        {
+            return Err(tool_access_denied(format!(
+                "Cross-scope access denied: {entity_desc} belongs to course '{ecid}', outside active {} scope '{sid}'",
+                ctx.scope_kind
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_active_kp_meta_scoped(
+    conn: &Connection,
+    ctx: &ToolContext,
+    args: &Value,
+    kp_id: &str,
+) -> AppResult<(String, String, String, Option<String>)> {
+    verify_args_and_entity_course_in_ctx(conn, ctx, args, None, "course")?;
+    let meta = load_active_kp_meta(conn, kp_id)?;
+    verify_args_and_entity_course_in_ctx(
+        conn,
+        ctx,
+        args,
+        Some(&meta.0),
+        &format!("knowledge point '{kp_id}'"),
+    )?;
+    Ok(meta)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
@@ -202,7 +347,8 @@ impl AgentTool for GetKpMasteryAndPrereqsTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let (course_id, title, summary, _) = load_active_kp_meta(&conn, &kp_id)?;
+            let (course_id, title, summary, _) =
+                load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
             let now_ms = now_millis();
 
             let mut prereq_stmt = conn.prepare(
@@ -359,7 +505,8 @@ impl AgentTool for GetKpGroundTruthChunksTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let (_, kp_title, kp_summary, _) = load_active_kp_meta(&conn, &kp_id)?;
+            let (_, kp_title, kp_summary, _) =
+                load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
 
             let mut stmt = conn.prepare(
                 "SELECT ch.id, ch.material_id, m.title, COALESCE(s.title, ''),
@@ -525,12 +672,33 @@ impl AgentTool for LogScaffoldingSessionTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
+            verify_args_and_entity_course_in_ctx(&conn, ctx, &args, None, "course")?;
+            if let Some(ref qid) = question_id
+                && let Some(q_cid) = conn
+                    .query_row(
+                        "SELECT course_id FROM question WHERE id = ?1 AND deleted_at IS NULL",
+                        [qid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                verify_args_and_entity_course_in_ctx(
+                    &conn,
+                    ctx,
+                    &args,
+                    Some(&q_cid),
+                    &format!("question '{qid}'"),
+                )?;
+            }
 
             let mut degraded_material_id: Option<String> = None;
             let mut degraded_course_id: Option<String> = None;
 
             let kp_id_resolved: Option<String> = match kp_id_opt {
-                Some(kid) => Some(kid),
+                Some(kid) => {
+                    let _ = load_active_kp_meta_scoped(&conn, ctx, &args, &kid)?;
+                    Some(kid)
+                }
                 None => {
                     if let Some(ref qid) = question_id {
                         let linked: Option<String> = conn
@@ -853,8 +1021,7 @@ impl AgentTool for QueueVariantDrillTool {
         let kp_id_arg = resolve_kp_id_arg(ctx, &args);
         let question_id_arg =
             get_opt_str(&args, &["question_id", "questionId"]).map(ToOwned::to_owned);
-        let mistake_id_arg =
-            get_opt_str(&args, &["mistake_id", "mistakeId"]).map(ToOwned::to_owned);
+        let mistake_id_arg = resolve_mistake_id_arg_scoped(ctx, &args)?;
         let flawed_rule = get_opt_str(&args, &["flawed_rule", "flawedRule"]).map(ToOwned::to_owned);
         let invariant_rule =
             get_opt_str(&args, &["invariant_rule", "invariantRule"]).map(ToOwned::to_owned);
@@ -865,6 +1032,44 @@ impl AgentTool for QueueVariantDrillTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
+            verify_args_and_entity_course_in_ctx(&conn, ctx, &args, None, "course")?;
+            if let Some(ref kid) = kp_id_arg {
+                let _ = load_active_kp_meta_scoped(&conn, ctx, &args, kid)?;
+            }
+            if let Some(ref qid) = question_id_arg
+                && let Some(q_cid) = conn
+                    .query_row(
+                        "SELECT course_id FROM question WHERE id = ?1 AND deleted_at IS NULL",
+                        [qid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                verify_args_and_entity_course_in_ctx(
+                    &conn,
+                    ctx,
+                    &args,
+                    Some(&q_cid),
+                    &format!("question '{qid}'"),
+                )?;
+            }
+            if let Some(ref mid) = mistake_id_arg
+                && let Some(m_cid) = conn
+                    .query_row(
+                        "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
+                        [mid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                verify_args_and_entity_course_in_ctx(
+                    &conn,
+                    ctx,
+                    &args,
+                    Some(&m_cid),
+                    &format!("mistake '{mid}'"),
+                )?;
+            }
             let now = now_millis();
             let note_entry = format!("[Variant Drill Queued] {focus_concept}");
 
@@ -1171,6 +1376,7 @@ impl AgentTool for RecordTeachbackEvidenceTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let _ = load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
             let source_kind = match explicit_source {
                 Some(kind) => kind,
                 None => {
@@ -1368,6 +1574,7 @@ impl AgentTool for CreateGapFlashcardsTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let _ = load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
             let already = count_session_created_gap_flashcards(&conn, ctx.session_id.as_deref())?;
             let remaining = MAX_GAP_FLASHCARDS_PER_SESSION.saturating_sub(already);
             if remaining == 0 {
@@ -1499,7 +1706,8 @@ impl AgentTool for CreateMistakeRecordTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let (raw_course_id, _, _, _) = load_active_kp_meta(&conn, &kp_id)?;
+            let (raw_course_id, _, _, _) =
+                load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
             let course_id = ensure_study_course_id(&conn, &raw_course_id)?;
             let mistake_id = Uuid::now_v7().to_string();
             let now = now_millis();
@@ -1548,16 +1756,21 @@ impl AgentTool for CreateMistakeRecordTool {
     }
 }
 
-fn resolve_mistake_id_arg(ctx: &ToolContext, args: &Value) -> Option<String> {
-    if let Some(mid) = get_opt_str(args, &["mistake_id", "mistakeId"]) {
-        return Some(mid.to_string());
-    }
+fn resolve_mistake_id_arg_scoped(ctx: &ToolContext, args: &Value) -> AppResult<Option<String>> {
     let scope_kind = ctx.scope_kind.trim().to_ascii_lowercase();
     let scope_id = ctx.scope_id.trim();
-    if scope_kind == "mistake" && !scope_id.is_empty() {
-        return Some(scope_id.to_string());
+    if let Some(mid) = get_opt_str(args, &["mistake_id", "mistakeId"]) {
+        if scope_kind == "mistake" && !scope_id.is_empty() && mid != scope_id {
+            return Err(tool_access_denied(format!(
+                "Cross-mistake access denied: active scope is mistake '{scope_id}', cannot target mistake '{mid}'"
+            )));
+        }
+        return Ok(Some(mid.to_string()));
     }
-    None
+    if scope_kind == "mistake" && !scope_id.is_empty() {
+        return Ok(Some(scope_id.to_string()));
+    }
+    Ok(None)
 }
 
 pub struct ListPastMistakesForKpTool;
@@ -1617,7 +1830,7 @@ impl AgentTool for ListPastMistakesForKpTool {
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let (_, kp_title, _, _) = load_active_kp_meta(&conn, &kp_id)?;
+            let (_, kp_title, _, _) = load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
 
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.status, m.error_type, m.error_reason, m.diagnosis,
@@ -1801,7 +2014,7 @@ impl AgentTool for UpdateMistakeRootCauseTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
-        let mistake_id = resolve_mistake_id_arg(ctx, &args).ok_or_else(|| {
+        let mistake_id = resolve_mistake_id_arg_scoped(ctx, &args)?.ok_or_else(|| {
             AppError::invalid_input("update_mistake_root_cause requires non-empty 'mistake_id'")
         })?;
         let raw_error_type = get_opt_str(&args, &["error_type", "errorType"]);
@@ -1847,6 +2060,13 @@ impl AgentTool for UpdateMistakeRootCauseTool {
             let course_id = existing.ok_or_else(|| {
                 AppError::invalid_input(format!("Mistake not found: {mistake_id}"))
             })?;
+            verify_args_and_entity_course_in_ctx(
+                &conn,
+                ctx,
+                &args,
+                Some(&course_id),
+                &format!("mistake '{mistake_id}'"),
+            )?;
             let _ = ensure_study_course_id(&conn, &course_id)?;
             let now = now_millis();
 
@@ -1941,7 +2161,7 @@ impl AgentTool for ResolveMistakeGuardedTool {
     }
 
     async fn execute(&self, ctx: &ToolContext, args: Value) -> AppResult<ToolOutput> {
-        let mistake_id = resolve_mistake_id_arg(ctx, &args).ok_or_else(|| {
+        let mistake_id = resolve_mistake_id_arg_scoped(ctx, &args)?.ok_or_else(|| {
             AppError::invalid_input("resolve_mistake_guarded requires non-empty 'mistake_id'")
         })?;
         let attempt_id_opt = get_opt_str(
@@ -1992,6 +2212,13 @@ impl AgentTool for ResolveMistakeGuardedTool {
             let course_id = existing.ok_or_else(|| {
                 AppError::invalid_input(format!("Mistake not found: {mistake_id}"))
             })?;
+            verify_args_and_entity_course_in_ctx(
+                &conn,
+                ctx,
+                &args,
+                Some(&course_id),
+                &format!("mistake '{mistake_id}'"),
+            )?;
             let _ = ensure_study_course_id(&conn, &course_id)?;
 
             let attempt_row: Option<(String, String, i64, f64, f64, Option<String>)> = conn
@@ -2478,6 +2705,66 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(denied.code, "tool_access_denied");
+
+        // 8. P0-12: Cross-course KP / mistake / courseId access is rejected with tool_access_denied
+        let other_course_kp = "kp_other_course".to_string();
+        let other_mistake_id = "mis_other_course".to_string();
+        {
+            let conn = state.db.lock().unwrap();
+            let other_course = course_create(&conn, "Organic Chemistry", None).unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, tags_json, created_at, updated_at)
+                 VALUES (?1, ?2, 'SN2 Reaction', 'Backside attack', 2, 3, '[]', ?3, ?3)",
+                params![&other_course_kp, &other_course.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mistake (id, course_id, kp_id, status, error_type, stem, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'open', 'concept_unclear', 'Other course mistake', ?4, ?4)",
+                params![&other_mistake_id, &other_course.id, &other_course_kp, now],
+            )
+            .unwrap();
+        }
+        let cross_kp_err = reg
+            .dispatch_allowed(
+                &["get_kp_mastery_and_prereqs".to_string()],
+                &ToolCall {
+                    id: "c9".into(),
+                    name: "get_kp_mastery_and_prereqs".into(),
+                    arguments_json: json!({ "kp_id": other_course_kp }).to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cross_kp_err.code, "tool_access_denied");
+
+        let mistake_scoped_ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "mistake".to_string(),
+            scope_id: mistake_id.clone(),
+            session_id: None,
+            task_id: None,
+            agent_id: "misconception-diagnostician".to_string(),
+        };
+        let cross_mistake_err = reg
+            .dispatch_allowed(
+                &["update_mistake_root_cause".to_string()],
+                &ToolCall {
+                    id: "c10".into(),
+                    name: "update_mistake_root_cause".into(),
+                    arguments_json: json!({
+                        "mistake_id": other_mistake_id,
+                        "flawed_rule": "Cross-mistake tamper"
+                    })
+                    .to_string(),
+                },
+                &mistake_scoped_ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cross_mistake_err.code, "tool_access_denied");
     }
 
     #[tokio::test]

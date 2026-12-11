@@ -517,17 +517,157 @@ fn push_repair_turn(
     });
 }
 
+fn has_closing_math_in_json_string(mut iter: std::iter::Peekable<std::str::Chars<'_>>, delim_len: usize) -> bool {
+    while let Some(ch) = iter.next() {
+        if ch == '"' {
+            return false;
+        }
+        if ch == '\\' {
+            let _ = iter.next();
+            continue;
+        }
+        if ch == '$' {
+            let mut run = 1usize;
+            while iter.peek() == Some(&'$') {
+                iter.next();
+                run += 1;
+            }
+            if run == delim_len {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unambiguous_latex_control_cmd(
+    esc_ch: char,
+    cmd_rest: &str,
+    after_cmd: Option<char>,
+) -> bool {
+    if cmd_rest.is_empty() {
+        return false;
+    }
+    match esc_ch {
+        'f' => matches!(cmd_rest, "rac" | "orall" | "lat" | "rown"),
+        'b' => {
+            matches!(
+                cmd_rest,
+                "eta"
+                    | "inom"
+                    | "oxed"
+                    | "mod"
+                    | "ackslash"
+                    | "ullet"
+                    | "ot"
+                    | "igcup"
+                    | "igcap"
+                    | "igoplus"
+                    | "igotimes"
+                    | "igsqcup"
+                    | "igvee"
+                    | "igwedge"
+                    | "igl"
+                    | "igr"
+                    | "iggl"
+                    | "iggr"
+            ) || (cmd_rest == "egin" && after_cmd == Some('{'))
+        }
+        'n' => matches!(
+            cmd_rest,
+            "eq"
+                | "abla"
+                | "u"
+                | "otin"
+                | "atural"
+                | "earrow"
+                | "warrow"
+                | "exists"
+                | "leq"
+                | "geq"
+                | "prec"
+                | "succ"
+                | "sim"
+                | "cong"
+                | "equiv"
+                | "subset"
+                | "supset"
+                | "subseteq"
+                | "supseteq"
+                | "parallel"
+                | "vdash"
+        ),
+        't' => matches!(
+            cmd_rest,
+            "heta"
+                | "au"
+                | "imes"
+                | "frac"
+                | "ilde"
+                | "riangle"
+                | "riangleq"
+                | "riangleleft"
+                | "riangleright"
+                | "herefore"
+                | "ext"
+                | "extbf"
+                | "extit"
+                | "extrm"
+                | "extsf"
+                | "exttt"
+        ),
+        'r' => {
+            matches!(
+                cmd_rest,
+                "ightarrow"
+                    | "ightleftarrows"
+                    | "ightleftharpoons"
+                    | "ightharpoonup"
+                    | "ightharpoondown"
+                    | "ightsquigarrow"
+                    | "ho"
+                    | "angle"
+                    | "ceil"
+                    | "floor"
+                    | "Vert"
+                    | "vert"
+            ) || (cmd_rest == "ight"
+                && after_cmd.is_some_and(|c| {
+                    matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '|' | '.' | '\\' | '/')
+                }))
+        }
+        _ => false,
+    }
+}
+
+fn is_math_scoped_latex_control_cmd(esc_ch: char, cmd_rest: &str) -> bool {
+    if cmd_rest.is_empty() {
+        return false;
+    }
+    match esc_ch {
+        'f' => matches!(cmd_rest, "box"),
+        'b' => matches!(cmd_rest, "ar" | "ig" | "igg" | "f" | "m" | "old" | "oldsymbol" | "ox" | "rev"),
+        'n' => matches!(cmd_rest, "ot" | "eg" | "orm" | "i" | "mid" | "less" | "gtr"),
+        't' => matches!(cmd_rest, "op" | "o" | "an" | "anh"),
+        'r' => matches!(cmd_rest, "ight" | "m"),
+        _ => false,
+    }
+}
+
 /// Repairs invalid single-backslash LaTeX escapes (e.g. `\log`, `\sum`, `\alpha`, `\left`, `\,`)
-/// inside JSON string literals when an LLM omits double-escaping.
+/// inside JSON string literals when an LLM omits double-escaping, while avoiding false positives
+/// on ordinary JSON control escapes followed by English words (such as `\nnote` or `\topen`).
 pub fn repair_unescaped_latex_in_json(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 32);
     let mut chars = raw.chars().peekable();
     let mut in_string = false;
+    let mut math_delim_len: Option<usize> = None;
 
     while let Some(ch) = chars.next() {
         if !in_string {
             if ch == '"' {
                 in_string = true;
+                math_delim_len = None;
             }
             out.push(ch);
             continue;
@@ -535,7 +675,43 @@ pub fn repair_unescaped_latex_in_json(raw: &str) -> String {
 
         if ch == '"' {
             in_string = false;
+            math_delim_len = None;
             out.push(ch);
+            continue;
+        }
+
+        if ch == '$' {
+            match math_delim_len {
+                Some(2) if chars.peek() == Some(&'$') => {
+                    chars.next();
+                    out.push_str("$$");
+                    math_delim_len = None;
+                    continue;
+                }
+                Some(1) if chars.peek() != Some(&'$') => {
+                    out.push('$');
+                    math_delim_len = None;
+                    continue;
+                }
+                None => {
+                    if chars.peek() == Some(&'$') {
+                        let mut after = chars.clone();
+                        after.next();
+                        if after.peek() != Some(&'$') && has_closing_math_in_json_string(after, 2) {
+                            chars.next();
+                            out.push_str("$$");
+                            math_delim_len = Some(2);
+                            continue;
+                        }
+                    } else if has_closing_math_in_json_string(chars.clone(), 1) {
+                        out.push('$');
+                        math_delim_len = Some(1);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            out.push('$');
             continue;
         }
 
@@ -548,56 +724,22 @@ pub fn repair_unescaped_latex_in_json(raw: &str) -> String {
                     }
                 }
                 Some('b' | 'f' | 'n' | 'r' | 't') => {
-                    // Check whether this is actually a LaTeX command like `\frac`, `\beta`, `\nu`, `\times`, `\right`
                     let mut clone = chars.clone();
                     let esc_ch = clone.next().unwrap();
-                    let next_word: String = clone.take(8).collect();
-                    let looks_like_latex = match esc_ch {
-                        'f' => next_word.starts_with("rac") || next_word.starts_with("orall"),
-                        'b' => {
-                            next_word.starts_with("eta")
-                                || next_word.starts_with("egin")
-                                || next_word.starts_with("oxed")
-                                || next_word.starts_with("ig")
-                                || next_word.starts_with("ar")
-                                || next_word.starts_with("inom")
-                                || next_word.starts_with("old")
-                                || next_word.starts_with("mod")
+                    let mut cmd_rest = String::new();
+                    let mut after_cmd = None;
+                    for c in clone {
+                        if c.is_ascii_alphabetic() {
+                            cmd_rest.push(c);
+                        } else {
+                            after_cmd = Some(c);
+                            break;
                         }
-                        'n' => {
-                            next_word.starts_with("abla")
-                                || next_word.starts_with("eq")
-                                || next_word.starts_with("ot")
-                                || next_word.starts_with("orm")
-                                || next_word.starts_with("atural")
-                                || next_word.starts_with("eg")
-                                || next_word.starts_with("earrow")
-                                || next_word.starts_with("warrow")
-                                || (next_word.starts_with("u")
-                                    && next_word
-                                        .chars()
-                                        .nth(1)
-                                        .is_none_or(|c| !c.is_ascii_alphabetic()))
-                        }
-                        't' => {
-                            next_word.starts_with("imes")
-                                || next_word.starts_with("ext")
-                                || next_word.starts_with("heta")
-                                || next_word.starts_with("au")
-                                || next_word.starts_with("ilde")
-                                || next_word.starts_with("riangle")
-                                || next_word.starts_with("frac")
-                                || next_word.starts_with("op")
-                        }
-                        'r' => {
-                            next_word.starts_with("ight")
-                                || next_word.starts_with("ho")
-                                || next_word.starts_with("angle")
-                                || next_word.starts_with("ceil")
-                                || next_word.starts_with("floor")
-                        }
-                        _ => false,
-                    };
+                    }
+                    let looks_like_latex =
+                        is_unambiguous_latex_control_cmd(esc_ch, &cmd_rest, after_cmd)
+                            || (math_delim_len.is_some()
+                                && is_math_scoped_latex_control_cmd(esc_ch, &cmd_rest));
                     if looks_like_latex {
                         out.push_str("\\\\");
                     } else {
@@ -651,6 +793,33 @@ pub async fn complete_json_with_repair<T, F>(
 where
     F: Fn(&str) -> Result<T, String> + Send + Sync,
 {
+    complete_json_with_repair_opts(
+        provider,
+        model,
+        messages,
+        json_mode,
+        Some(0.2),
+        None,
+        cancel,
+        validate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_json_with_repair_opts<T, F>(
+    provider: &dyn ChatProvider,
+    model: &str,
+    messages: &[ChatMessage],
+    json_mode: bool,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    cancel: &CancellationToken,
+    validate: F,
+) -> AppResult<(T, Usage)>
+where
+    F: Fn(&str) -> Result<T, String> + Send + Sync,
+{
     let mut conversation = messages.to_vec();
     let mut total_usage = Usage::default();
 
@@ -665,8 +834,8 @@ where
                     model: model.to_string(),
                     messages: conversation.clone(),
                     json_mode,
-                    temperature: Some(0.2),
-                    max_tokens: None,
+                    temperature,
+                    max_tokens,
                 },
                 cancel.clone(),
             )
@@ -1568,5 +1737,20 @@ Trailing {extra} note."#;
         assert!(!body_str.contains("BAD_ZERO_"));
         assert!(body_str.contains("BAD_ONE_"));
         assert!(body_str.contains("[truncated"));
+    }
+
+    #[test]
+    fn repair_unescaped_latex_preserves_prose_newlines_and_tabs_while_fixing_math() {
+        let raw = r#"{"prose": "line1\nnote: check\note\topen\nnormal\ttextbook\bargain col1\top", "math": "$A^\top \to B + \frac{\beta}{\tau} \times \binom{n}{k} \rightarrow \rho + \theta \text{ ok}$"}"#;
+        let repaired = repair_unescaped_latex_in_json(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(
+            parsed["prose"].as_str().unwrap(),
+            "line1\nnote: check\note\topen\nnormal\ttextbook\u{0008}argain col1\top"
+        );
+        assert_eq!(
+            parsed["math"].as_str().unwrap(),
+            r"$A^\top \to B + \frac{\beta}{\tau} \times \binom{n}{k} \rightarrow \rho + \theta \text{ ok}$"
+        );
     }
 }

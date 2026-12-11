@@ -119,17 +119,44 @@ Additional instructions:
 {{ custom_prompt }}
 {% endif %}`;
 
-function replaceYamlIdLine(yaml: string, newId: string): string {
+export function replaceYamlIdLine(yaml: string, newId: string): string {
+  const safeId = JSON.stringify(newId);
   const lines = yaml.split(/\r?\n/);
   let replaced = false;
   const next = lines.map((line) => {
     if (!replaced && /^id:\s*/.test(line)) {
       replaced = true;
-      return `id: ${newId}`;
+      return `id: ${safeId}`;
     }
     return line;
   });
   return next.join("\n");
+}
+
+function extractYamlDeclaredId(yaml: string): string | null {
+  for (const line of yaml.split(/\r?\n/)) {
+    const match = /^id:\s*(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    let raw = match[1];
+    if (raw.startsWith('"')) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === "string" && parsed.trim()) return parsed.trim();
+      } catch {
+        // Fall through to manual unquote
+      }
+    }
+    if (
+      (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) ||
+      (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
+    ) {
+      raw = raw.slice(1, -1);
+    } else {
+      raw = raw.replace(/\s+#.*$/, "");
+    }
+    return raw.trim() || null;
+  }
+  return null;
 }
 
 function replaceYamlNameBlock(yaml: string, nameZh: string, nameEn: string): string {
@@ -373,10 +400,7 @@ export function SkillEditorModal({
       const payload: SaveCustomSkillInput = advancedYaml
         ? {
             slug: mode === "edit" && initialSkill ? initialSkill.id : null,
-            definitionYaml:
-              mode === "duplicate" && initialSkill && id.trim() !== initialSuggestedId
-                ? replaceYamlIdLine(definitionYaml, id.trim())
-                : definitionYaml,
+            definitionYaml,
             promptTemplates,
             enabled: mode === "edit" && initialSkill ? initialSkill.enabled : true,
           }
@@ -458,32 +482,53 @@ export function SkillEditorModal({
                 onChange={(e) => {
                   const next = e.target.checked;
                   setAdvancedYaml(next);
-                  if (next && (!definitionYaml.trim() || visualDirty)) {
-                    const hasBilingual =
-                      "prompts/main.zh-CN.md.j2" in promptTemplates ||
-                      "prompts/main.en-US.md.j2" in promptTemplates;
-                    const promptRef = hasBilingual
-                      ? "prompts/main.{{ out_lang }}.md.j2"
-                      : "prompts/skill.md.j2" in promptTemplates
-                        ? "prompts/skill.md.j2"
-                        : (Object.keys(promptTemplates)[0] ??
-                          "prompts/main.{{ out_lang }}.md.j2");
-                    setDefinitionYaml(
-                      buildVisualSkillYaml({
-                        id,
-                        version,
-                        stage,
-                        scopes,
-                        nameZh,
-                        nameEn,
-                        descZh,
-                        descEn,
-                        detailEnabled,
-                        outputType,
-                        promptRef,
-                      }),
-                    );
-                    setVisualDirty(false);
+                  if (next) {
+                    if (initialSkill && !isSimpleTwoStepVisualSkill(initialSkill)) {
+                      if (visualDirty || !definitionYaml.trim()) {
+                        const baseYaml = definitionYaml.trim()
+                          ? definitionYaml
+                          : initialSkill.definitionYaml;
+                        setDefinitionYaml(
+                          replaceYamlNameBlock(
+                            replaceYamlIdLine(baseYaml, id.trim() || initialSuggestedId),
+                            nameZh.trim() || initialNameZh,
+                            nameEn.trim() || initialNameEn,
+                          ),
+                        );
+                        setVisualDirty(false);
+                      }
+                    } else if (!definitionYaml.trim() || visualDirty) {
+                      const hasBilingual =
+                        "prompts/main.zh-CN.md.j2" in promptTemplates ||
+                        "prompts/main.en-US.md.j2" in promptTemplates;
+                      const promptRef = hasBilingual
+                        ? "prompts/main.{{ out_lang }}.md.j2"
+                        : "prompts/skill.md.j2" in promptTemplates
+                          ? "prompts/skill.md.j2"
+                          : (Object.keys(promptTemplates)[0] ??
+                            "prompts/main.{{ out_lang }}.md.j2");
+                      setDefinitionYaml(
+                        buildVisualSkillYaml({
+                          id,
+                          version,
+                          stage,
+                          scopes,
+                          nameZh,
+                          nameEn,
+                          descZh,
+                          descEn,
+                          detailEnabled,
+                          outputType,
+                          promptRef,
+                        }),
+                      );
+                      setVisualDirty(false);
+                    }
+                  } else {
+                    const declaredId = extractYamlDeclaredId(definitionYaml);
+                    if (declaredId) {
+                      setId(declaredId);
+                    }
                   }
                 }}
               />

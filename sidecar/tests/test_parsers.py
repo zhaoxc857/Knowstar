@@ -853,3 +853,316 @@ def test_epub_nested_list_and_blockquote_no_duplication(tmp_path: Path) -> None:
     assert combined.count("UNIQUE_BLOCKQUOTE_GAMMA") == 1
     assert combined.count("UNIQUE_BLOCKQUOTE_DELTA") == 1
     assert combined.count("UNIQUE_TABLE_CELL_EPSILON") == 1
+
+
+def test_two_column_academic_pdf_reading_order(tmp_path: Path) -> None:
+    import pymupdf  # noqa: PLC0415
+    from ks_sidecar.parsers import clear_parse_cache  # noqa: PLC0415
+
+    clear_parse_cache()
+    pdf_path = tmp_path / "two_column_paper.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+
+    page.insert_textbox(
+        pymupdf.Rect(60, 38, 535, 78),
+        "TOP_FULL_TITLE: Dual-Column Academic Layout Reconstruction",
+        fontsize=15,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(60, 82, 535, 138),
+        "TOP_FULL_ABSTRACT: This abstract spans across both columns from the left margin to the right margin.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(60, 165, 275, 245),
+        "LEFT_COL_PARA_1: First left-column paragraph describing hybrid dense and lexical retrieval.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(60, 255, 275, 335),
+        "LEFT_COL_PARA_2: Second left-column paragraph that must appear before any right-column paragraph.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(320, 165, 535, 245),
+        "RIGHT_COL_PARA_1: First right-column paragraph aligned horizontally alongside left paragraph one.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(320, 255, 535, 335),
+        "RIGHT_COL_PARA_2: Second right-column paragraph concluding the two-column body region.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        pymupdf.Rect(60, 760, 535, 805),
+        "BOTTOM_FULL_FOOTER: Proceedings of KnowStar Research Track 2026 - Page 1",
+        fontsize=9,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doctree = parse_document(pdf_path, ocr="off")
+    _assert_doctree_schema(doctree, "pdf")
+    combined = "\n".join(
+        b.get("text") or ""
+        for b in _collect_blocks(doctree["sections"])
+        if b["type"] == "text"
+    )
+
+    markers = [
+        "TOP_FULL_TITLE",
+        "TOP_FULL_ABSTRACT",
+        "LEFT_COL_PARA_1",
+        "LEFT_COL_PARA_2",
+        "RIGHT_COL_PARA_1",
+        "RIGHT_COL_PARA_2",
+        "BOTTOM_FULL_FOOTER",
+    ]
+    positions = [combined.index(m) for m in markers]
+    assert positions == sorted(positions), f"Out-of-order two-column sequence: {positions}"
+
+
+def test_latex_booktabs_three_line_table_without_vertical_rules(tmp_path: Path) -> None:
+    import pymupdf  # noqa: PLC0415
+    from ks_sidecar.parsers import clear_parse_cache  # noqa: PLC0415
+
+    clear_parse_cache()
+    pdf_path = tmp_path / "booktabs_paper.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+
+    page.insert_text((70, 140), "Table 1: Ablation results on academic retrieval benchmark.", fontsize=11)
+    # Three horizontal booktabs rules (\toprule, \midrule, \bottomrule) and ZERO vertical lines
+    page.draw_line((70, 170), (500, 170), color=(0, 0, 0), width=1.2)
+    page.draw_line((70, 198), (500, 198), color=(0, 0, 0), width=0.8)
+    page.draw_line((70, 285), (500, 285), color=(0, 0, 0), width=1.2)
+
+    rows = [
+        (188, ("Method", "Params", "NDCG@10")),
+        (218, ("BM25", "0M", "68.4")),
+        (244, ("BGE-M3", "568M", "84.9")),
+        (270, ("KnowStar", "568M", "91.3")),
+    ]
+    xs = (82, 245, 395)
+    for y_pos, cols in rows:
+        for x_pos, val in zip(xs, cols, strict=True):
+            page.insert_text((x_pos, y_pos), val, fontsize=10.5)
+
+    page.insert_textbox(
+        pymupdf.Rect(70, 330, 520, 430),
+        "Normal prose paragraph below the booktabs table that should remain plain text and never be misclassified as a table block.",
+        fontsize=10.5,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    doctree = parse_document(pdf_path, ocr="off")
+    _assert_doctree_schema(doctree, "pdf")
+    table_blocks = [
+        b for b in _collect_blocks(doctree["sections"]) if b["type"] == "table"
+    ]
+    assert len(table_blocks) == 1
+    tbl_md = table_blocks[0]["text"] or ""
+    for expected_cell in ("Method", "NDCG@10", "BM25", "BGE-M3", "KnowStar", "91.3"):
+        assert expected_cell in tbl_md
+
+
+def test_soffice_user_installation_profile_isolation_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import unquote, urlparse  # noqa: PLC0415
+
+    observed_cmds: list[list[str]] = []
+    observed_dirs_existed_during_run: list[bool] = []
+    observed_profile_paths: list[Path] = []
+
+    class _DummyProc:
+        pid = 99999
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            _ = timeout
+            return ("converted", "")
+
+        def poll(self) -> int:
+            return 0
+
+    def fake_popen(cmd: list[str], **_kwargs: Any) -> _DummyProc:
+        observed_cmds.append(list(cmd))
+        env_arg = cmd[1]
+        assert env_arg.startswith("-env:UserInstallation=file:///")
+        uri = env_arg.split("=", 1)[1]
+        parsed = urlparse(uri)
+        raw_path = unquote(parsed.path)
+        if os.name == "nt" and raw_path.startswith("/") and len(raw_path) >= 3 and raw_path[2] == ":":
+            raw_path = raw_path[1:]
+        p_dir = Path(raw_path)
+        observed_profile_paths.append(p_dir)
+        observed_dirs_existed_during_run.append(p_dir.is_dir())
+        return _DummyProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    res1 = _run_soffice_subprocess(["soffice", "--headless", "--version"], isolate_profile=True)
+    res2 = _run_soffice_subprocess(["soffice", "--headless", "--version"], isolate_profile=True)
+    assert res1.returncode == 0 and res2.returncode == 0
+    assert len(observed_profile_paths) == 2
+    assert observed_profile_paths[0] != observed_profile_paths[1]
+    assert all(observed_dirs_existed_during_run)
+    assert all(not p.exists() for p in observed_profile_paths)
+
+
+def test_degraded_ocr_skipped_doctree_is_not_cached(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pymupdf  # noqa: PLC0415
+    from ks_sidecar.parsers import _PARSE_CACHE, clear_parse_cache  # noqa: PLC0415
+
+    clear_parse_cache()
+    scan_pdf = tmp_path / "scan_no_models.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=400, height=400)
+    doc.save(str(scan_pdf))
+    doc.close()
+
+    def missing_ocr(_img: Any) -> dict[str, Any]:
+        raise RpcException(-32012, "RapidOCR models not found", {"error_code": "ocr_failed"})
+
+    monkeypatch.setattr("ks_sidecar.ocr.ocr_image", missing_ocr)
+    degraded = parse_document(scan_pdf, ocr="auto")
+    assert any("ocr_skipped" in w for w in degraded["warnings"])
+    assert len(_PARSE_CACHE) == 0
+
+    def ready_ocr(_img: Any) -> dict[str, Any]:
+        return {
+            "text": "RECOVERED_OCR_CONTENT",
+            "blocks": [{"text": "RECOVERED_OCR_CONTENT", "bbox": [10, 10, 180, 40]}],
+        }
+
+    monkeypatch.setattr("ks_sidecar.ocr.ocr_image", ready_ocr)
+    recovered = parse_document(scan_pdf, ocr="auto")
+    assert not any("ocr_skipped" in w for w in recovered["warnings"])
+    combined = "\n".join(b.get("text") or "" for b in _collect_blocks(recovered["sections"]))
+    assert "RECOVERED_OCR_CONTENT" in combined
+    assert len(_PARSE_CACHE) == 1
+
+
+def test_pptx_temp_slides_cleanup_and_hidden_slide_soffice_alignment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile as tf  # noqa: PLC0415
+    import pymupdf  # noqa: PLC0415
+    from pptx import Presentation  # noqa: PLC0415
+    from ks_sidecar.parsers import clear_parse_cache  # noqa: PLC0415
+
+    clear_parse_cache()
+    temp_root = Path(tf.gettempdir())
+    before_temp_dirs = {p.name for p in temp_root.glob("ks_slides_*")}
+    no_dir_tree = parse_document(FIXTURES_DIR / "sample.pptx", render_slides=True, slides_out_dir=None)
+    after_temp_dirs = {p.name for p in temp_root.glob("ks_slides_*")}
+    assert after_temp_dirs - before_temp_dirs == set()
+    for blk in _collect_blocks(no_dir_tree["sections"]):
+        assert blk.get("slide_image_path") is None
+
+    # Create 3-slide PPTX with Slide 2 hidden (show="0")
+    hidden_pptx = tmp_path / "hidden_deck.pptx"
+    prs = Presentation()
+    layout = prs.slide_layouts[1]
+    for idx, heading in enumerate(("Visible One", "Hidden Two", "Visible Three"), start=1):
+        sld = prs.slides.add_slide(layout)
+        sld.shapes.title.text = heading
+        if idx == 2:
+            sld._element.set("show", "0")
+    prs.save(str(hidden_pptx))
+
+    monkeypatch.setattr("ks_sidecar.parsers.find_soffice", lambda: "fake_soffice")
+
+    def fake_soffice_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        out_idx = cmd.index("--outdir")
+        out_dir = Path(cmd[out_idx + 1])
+        pdf_out = out_dir / "hidden_deck.pdf"
+        pdf_doc = pymupdf.open()
+        for label in ("PDF Visible 1", "PDF Visible 3"):
+            pg = pdf_doc.new_page(width=640, height=360)
+            pg.insert_text((80, 180), label, fontsize=24)
+        pdf_doc.save(str(pdf_out))
+        pdf_doc.close()
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ks_sidecar.parsers._run_soffice_subprocess", fake_soffice_run)
+    slides_dir = tmp_path / "hidden_slides_out"
+    tree = parse_document(hidden_pptx, render_slides=True, slides_out_dir=slides_dir)
+    _assert_doctree_schema(tree, "pptx")
+    assert len(tree["sections"]) == 3
+    for idx in (1, 2, 3):
+        assert (slides_dir / f"slide_{idx}.png").is_file()
+
+
+def test_docx_embedded_image_extraction_and_safe_extension_whitelist(tmp_path: Path) -> None:
+    import io  # noqa: PLC0415
+    from docx import Document  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+    from ks_sidecar.parsers import SAFE_IMAGE_EXTENSIONS, _sanitize_extracted_image, clear_parse_cache  # noqa: PLC0415
+
+    clear_parse_cache()
+    fig_buf = io.BytesIO()
+    Image.new("RGB", (240, 180), color=(25, 110, 195)).save(fig_buf, format="PNG")
+    fig_buf.seek(0)
+
+    docx_path = tmp_path / "with_figure.docx"
+    doc = Document()
+    doc.add_heading("Experiment Results", level=1)
+    doc.add_paragraph("Figure 1 shows convergence behavior.")
+    doc.add_picture(fig_buf)
+    doc.save(str(docx_path))
+
+    images_dir = tmp_path / "docx_images"
+    doctree = parse_document(docx_path, images_out_dir=images_dir)
+    _assert_doctree_schema(doctree, "docx")
+    img_blocks = [b for b in _collect_blocks(doctree["sections"]) if b["type"] == "image"]
+    assert len(img_blocks) == 1
+    extracted_path = Path(img_blocks[0]["image_path"])
+    assert extracted_path.is_file()
+    assert extracted_path.suffix.lstrip(".").lower() in SAFE_IMAGE_EXTENSIONS
+
+    # Extension whitelist rejects SVG/script and executable payloads even with spoofed ext
+    assert _sanitize_extracted_image(b"<svg><script>alert(1)</script></svg>", "svg") is None
+    assert _sanitize_extracted_image(b"<svg><script>alert(1)</script></svg>", "png") is None
+    assert _sanitize_extracted_image(b"MZ\x90\x00\x03\x00\x00\x00", "../evil.exe") is None
+
+    # Valid non-whitelisted raster format (TIFF) is safely transcoded to whitelisted .png
+    tiff_buf = io.BytesIO()
+    Image.new("RGB", (64, 48), color=(90, 40, 120)).save(tiff_buf, format="TIFF")
+    transcoded = _sanitize_extracted_image(tiff_buf.getvalue(), "tiff")
+    assert transcoded is not None
+    assert transcoded[1] == "png"
+
+
+def test_prepare_vision_image_exif_transpose_reencodes_buffer_and_disk(tmp_path: Path) -> None:
+    import base64  # noqa: PLC0415
+    import io  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+    from ks_sidecar.parsers import clear_vision_cache, prepare_vision_image  # noqa: PLC0415
+
+    clear_vision_cache()
+    raw_img = Image.new("RGB", (120, 240), color=(220, 40, 40))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # Rotate 90 CW -> upright visual size is 240x120
+    rotated_path = tmp_path / "exif_rotated.jpg"
+    raw_img.save(rotated_path, format="JPEG", exif=exif.tobytes())
+
+    prepared = prepare_vision_image(rotated_path, max_dim=1280)
+    assert (prepared["width"], prepared["height"]) == (240, 120)
+
+    decoded_bytes = base64.b64decode(prepared["data_base64"])
+    with Image.open(io.BytesIO(decoded_bytes)) as mem_img:
+        assert mem_img.size == (240, 120)
+        assert mem_img.getexif().get(0x0112, 1) == 1
+
+    with Image.open(rotated_path) as disk_img:
+        assert disk_img.size == (240, 120)
+        assert disk_img.getexif().get(0x0112, 1) == 1

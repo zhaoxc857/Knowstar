@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -19,6 +19,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -147,6 +148,7 @@ export interface WorkbenchManuscriptPanelProps {
   epistemicMode?: EpistemicMode;
   onEpistemicReport?: (report: EpistemicValidationReport) => void;
   autoRunAuditorToken?: number;
+  onConsumeAutoRunAuditor?: () => void;
 }
 
 export function WorkbenchManuscriptPanel({
@@ -155,6 +157,7 @@ export function WorkbenchManuscriptPanel({
   epistemicMode,
   onEpistemicReport,
   autoRunAuditorToken = 0,
+  onConsumeAutoRunAuditor,
 }: WorkbenchManuscriptPanelProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
@@ -173,6 +176,11 @@ export function WorkbenchManuscriptPanel({
   const [status, setStatus] = useState<ManuscriptSectionStatus>("draft");
   const [draftMd, setDraftMd] = useState("");
   const [glossaryText, setGlossaryText] = useState("");
+  const [baselineSection, setBaselineSection] = useState<ManuscriptSection | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ManuscriptSection | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<
+    { kind: "select"; section: ManuscriptSection } | { kind: "new" } | null
+  >(null);
   const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Linter & Claim Auditor state
@@ -224,11 +232,45 @@ export function WorkbenchManuscriptPanel({
   }, [selectedSectionId]);
   const isLockedSection = activeSection?.status === "locked" || status === "locked";
 
+  const applySectionToForm = useCallback((sec: ManuscriptSection) => {
+    setBaselineSection(sec);
+    setTitle(sec.title);
+    setSlug(sec.slug);
+    setParentId(sec.parentId ?? "");
+    setOrd(sec.ord);
+    setStatus(sec.status);
+    setDraftMd(sec.draftMd);
+    setGlossaryText(glossaryToLines(sec.glossary ?? {}));
+  }, []);
+
+  const isDirty = useMemo(() => {
+    if (creatingNew) {
+      return Boolean(
+        title.trim() ||
+          slug.trim() ||
+          draftMd.trim() ||
+          glossaryText.trim() ||
+          parentId !== "",
+      );
+    }
+    if (!baselineSection) return false;
+    return (
+      title !== baselineSection.title ||
+      slug !== baselineSection.slug ||
+      (parentId || "") !== (baselineSection.parentId ?? "") ||
+      ord !== baselineSection.ord ||
+      status !== baselineSection.status ||
+      draftMd !== baselineSection.draftMd ||
+      glossaryText !== glossaryToLines(baselineSection.glossary ?? {})
+    );
+  }, [baselineSection, creatingNew, draftMd, glossaryText, ord, parentId, slug, status, title]);
+
   // Auto-select first section once loaded
   useEffect(() => {
     if (creatingNew) return;
     if (sections.length === 0) {
       setSelectedSectionId(null);
+      setBaselineSection(null);
       return;
     }
     if (!selectedSectionId || !sections.some((s) => s.id === selectedSectionId)) {
@@ -237,20 +279,35 @@ export function WorkbenchManuscriptPanel({
     }
   }, [creatingNew, orderedTree, sections, selectedSectionId]);
 
-  // Populate editor fields when activeSection changes
+  // Populate editor fields only when section ID switches or editor has no unsaved dirty edits
   useEffect(() => {
     if (!activeSection) return;
-    setTitle(activeSection.title);
-    setSlug(activeSection.slug);
-    setParentId(activeSection.parentId ?? "");
-    setOrd(activeSection.ord);
-    setStatus(activeSection.status);
-    setDraftMd(activeSection.draftMd);
-    setGlossaryText(glossaryToLines(activeSection.glossary ?? {}));
-  }, [activeSection]);
+    const idChanged = baselineSection?.id !== activeSection.id;
+    if (idChanged) {
+      applySectionToForm(activeSection);
+      return;
+    }
+    if (!isDirty && baselineSection) {
+      const serverChanged =
+        baselineSection.version !== activeSection.version ||
+        baselineSection.updatedAt !== activeSection.updatedAt ||
+        baselineSection.title !== activeSection.title ||
+        baselineSection.slug !== activeSection.slug ||
+        (baselineSection.parentId ?? "") !== (activeSection.parentId ?? "") ||
+        baselineSection.ord !== activeSection.ord ||
+        baselineSection.status !== activeSection.status ||
+        baselineSection.draftMd !== activeSection.draftMd ||
+        glossaryToLines(baselineSection.glossary ?? {}) !==
+          glossaryToLines(activeSection.glossary ?? {});
+      if (serverChanged) {
+        applySectionToForm(activeSection);
+      }
+    }
+  }, [activeSection, applySectionToForm, baselineSection, isDirty]);
 
-  const startNewSection = () => {
+  const performStartNewSection = () => {
     setCreatingNew(true);
+    setBaselineSection(null);
     selectedSectionIdRef.current = null;
     setSelectedSectionId(null);
     setTitle("");
@@ -267,14 +324,33 @@ export function WorkbenchManuscriptPanel({
     setNotice(null);
   };
 
-  const selectExistingSection = (sec: ManuscriptSection) => {
+  const startNewSection = () => {
+    if (creatingNew && !isDirty) return;
+    if (isDirty) {
+      setPendingSwitch({ kind: "new" });
+      return;
+    }
+    performStartNewSection();
+  };
+
+  const performSelectExistingSection = (sec: ManuscriptSection) => {
     setCreatingNew(false);
     selectedSectionIdRef.current = sec.id;
     setSelectedSectionId(sec.id);
+    applySectionToForm(sec);
     setLastDrafterRun(null);
     setLastPolishResult(null);
     setShowRejectedCandidate(false);
     setActionError(null);
+  };
+
+  const selectExistingSection = (sec: ManuscriptSection) => {
+    if (!creatingNew && selectedSectionId === sec.id) return;
+    if (isDirty) {
+      setPendingSwitch({ kind: "select", section: sec });
+      return;
+    }
+    performSelectExistingSection(sec);
   };
 
   const saveSectionMutation = useMutation({
@@ -298,8 +374,15 @@ export function WorkbenchManuscriptPanel({
       setNotice(null);
     },
     onSuccess: async (saved) => {
+      qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) => {
+        if (!old) return [saved];
+        const exists = old.some((s) => s.id === saved.id);
+        return exists ? old.map((s) => (s.id === saved.id ? saved : s)) : [...old, saved];
+      });
       setCreatingNew(false);
+      selectedSectionIdRef.current = saved.id;
       setSelectedSectionId(saved.id);
+      applySectionToForm(saved);
       setNotice(t("researchWorkbench.manuscript.sectionSaved", { version: saved.version }));
       await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
     },
@@ -310,14 +393,22 @@ export function WorkbenchManuscriptPanel({
     mutationFn: (sectionId: string) =>
       researchWorkbenchApi.manuscriptDelete(projectId, sectionId),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      setSelectedSectionId(null);
+    onSuccess: async (_res, deletedId) => {
+      setDeleteTarget(null);
+      if (selectedSectionIdRef.current === deletedId) {
+        selectedSectionIdRef.current = null;
+        setSelectedSectionId(null);
+        setBaselineSection(null);
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] }),
         qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] }),
       ]);
     },
-    onError: (err) => setActionError(errorText(err)),
+    onError: (err) => {
+      setDeleteTarget(null);
+      setActionError(errorText(err));
+    },
   });
 
   const runLintMutation = useMutation({
@@ -370,15 +461,16 @@ export function WorkbenchManuscriptPanel({
 
   const lastAuditorTokenRef = useRef(0);
   useEffect(() => {
-    if (
-      autoRunAuditorToken > 0 &&
-      autoRunAuditorToken !== lastAuditorTokenRef.current &&
-      !runAuditorMutation.isPending
-    ) {
+    if (autoRunAuditorToken === 0) {
+      lastAuditorTokenRef.current = 0;
+      return;
+    }
+    if (autoRunAuditorToken !== lastAuditorTokenRef.current && !runAuditorMutation.isPending) {
       lastAuditorTokenRef.current = autoRunAuditorToken;
+      onConsumeAutoRunAuditor?.();
       runAuditorMutation.mutate();
     }
-  }, [autoRunAuditorToken, runAuditorMutation]);
+  }, [autoRunAuditorToken, onConsumeAutoRunAuditor, runAuditorMutation]);
 
   const compileExportMutation = useMutation({
     mutationFn: () =>
@@ -398,12 +490,15 @@ export function WorkbenchManuscriptPanel({
   const flushDirtyDraftBeforeAction = async (
     sec: ManuscriptSection,
   ): Promise<ManuscriptSection> => {
-    const isDirty =
+    const sectionDirty =
       title !== sec.title ||
+      slug !== sec.slug ||
+      (parentId || "") !== (sec.parentId ?? "") ||
+      ord !== sec.ord ||
       status !== sec.status ||
       draftMd !== sec.draftMd ||
       glossaryText !== glossaryToLines(sec.glossary ?? {});
-    if (!isDirty) return sec;
+    if (!sectionDirty) return sec;
     const cleanTitle = title.trim() || sec.title;
     const cleanSlug = slug.trim() || sec.slug || slugifyTitle(cleanTitle);
     const saved = await researchWorkbenchApi.manuscriptUpsert({
@@ -417,6 +512,12 @@ export function WorkbenchManuscriptPanel({
       glossary: linesToGlossary(glossaryText),
       status,
     });
+    qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) =>
+      old ? old.map((s) => (s.id === saved.id ? saved : s)) : [saved],
+    );
+    if (selectedSectionIdRef.current === saved.id) {
+      applySectionToForm(saved);
+    }
     await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
     return saved;
   };
@@ -452,10 +553,11 @@ export function WorkbenchManuscriptPanel({
       if (res.outcome?.epistemicReport) {
         onEpistemicReport?.(res.outcome.epistemicReport);
       }
+      qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) =>
+        old ? old.map((s) => (s.id === res.section.id ? res.section : s)) : [res.section],
+      );
       if (selectedSectionIdRef.current === res.section.id) {
-        setDraftMd(res.section.draftMd);
-        setStatus(res.section.status);
-        setGlossaryText(glossaryToLines(res.section.glossary ?? {}));
+        applySectionToForm(res.section);
       }
       setLintReport(res.lintReport);
       setNotice(
@@ -497,9 +599,11 @@ export function WorkbenchManuscriptPanel({
     onSuccess: async (res) => {
       setLastPolishResult(res);
       if (res.applied) {
+        qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) =>
+          old ? old.map((s) => (s.id === res.section.id ? res.section : s)) : [res.section],
+        );
         if (selectedSectionIdRef.current === res.section.id) {
-          setDraftMd(res.section.draftMd);
-          setStatus(res.section.status);
+          applySectionToForm(res.section);
         }
         setNotice(
           t("p2Research.polish.passedNotice", {
@@ -706,7 +810,7 @@ export function WorkbenchManuscriptPanel({
                           variant="ghost"
                           className="h-6 w-6 p-0 text-muted-foreground hover:text-destructive"
                           data-testid={`delete-section-${section.id}`}
-                          onClick={() => deleteSectionMutation.mutate(section.id)}
+                          onClick={() => setDeleteTarget(section)}
                         >
                           <Trash2 className="size-3" />
                         </Button>
@@ -1230,6 +1334,50 @@ export function WorkbenchManuscriptPanel({
           )}
         </CardContent>
       </Card>
+
+      <ConfirmModal
+        isOpen={Boolean(deleteTarget)}
+        title={t("common.delete")}
+        description={t("researchWorkbench.manuscript.deleteConfirm", {
+          title: deleteTarget?.title ?? "",
+          defaultValue: i18n.language.startsWith("zh")
+            ? `确定删除手稿章节「${deleteTarget?.title ?? ""}」吗？该操作不可撤销。`
+            : `Delete manuscript section "${deleteTarget?.title ?? ""}"? This action cannot be undone.`,
+        })}
+        isPending={deleteSectionMutation.isPending}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (deleteTarget) {
+            deleteSectionMutation.mutate(deleteTarget.id);
+          }
+        }}
+      />
+
+      <ConfirmModal
+        isOpen={Boolean(pendingSwitch)}
+        variant="default"
+        title={t("researchWorkbench.manuscript.discardConfirmTitle", {
+          defaultValue: i18n.language.startsWith("zh")
+            ? "放弃未保存的手稿修改？"
+            : "Discard unsaved section changes?",
+        })}
+        description={t("researchWorkbench.manuscript.discardConfirmDesc", {
+          defaultValue: i18n.language.startsWith("zh")
+            ? "当前章节存在未保存的编辑内容，切换或新建章节将丢失这些修改。"
+            : "You have unsaved edits in the current section. Switching or creating a new section will discard them.",
+        })}
+        onCancel={() => setPendingSwitch(null)}
+        onConfirm={() => {
+          const next = pendingSwitch;
+          setPendingSwitch(null);
+          if (!next) return;
+          if (next.kind === "new") {
+            performStartNewSection();
+          } else {
+            performSelectExistingSection(next.section);
+          }
+        }}
+      />
     </div>
   );
 }

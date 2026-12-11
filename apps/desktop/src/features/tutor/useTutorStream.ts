@@ -14,7 +14,7 @@ import {
   type Usage,
 } from "@/lib/ipc";
 
-const DELTA_FLUSH_MS = 50;
+const DELTA_FLUSH_MS = 16;
 
 export interface PendingTutorTurn {
   sessionId: string;
@@ -33,6 +33,8 @@ export interface PendingTutorTurn {
 export function useTutorStream() {
   const qc = useQueryClient();
   const errorText = useErrorText();
+  const errorTextRef = useRef(errorText);
+  errorTextRef.current = errorText;
 
   const [streamId, setStreamId] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -59,6 +61,7 @@ export function useTutorStream() {
   const activeSessionIdRef = useRef<string | null>(null);
   const pendingDeltaRef = useRef("");
   const pendingReasoningRef = useRef("");
+  const hasFlushedFirstDeltaRef = useRef(false);
   const flushTimerRef = useRef<number | null>(null);
 
   const clearPendingDeltas = useCallback(() => {
@@ -68,6 +71,7 @@ export function useTutorStream() {
     }
     pendingDeltaRef.current = "";
     pendingReasoningRef.current = "";
+    hasFlushedFirstDeltaRef.current = false;
   }, []);
 
   const flushPendingDeltas = useCallback(() => {
@@ -164,7 +168,12 @@ export function useTutorStream() {
           pendingReasoningRef.current += payload.reasoningDelta;
         }
         if (payload.delta || payload.reasoningDelta) {
-          scheduleFlush();
+          if (!hasFlushedFirstDeltaRef.current) {
+            hasFlushedFirstDeltaRef.current = true;
+            flushPendingDeltas();
+          } else {
+            scheduleFlush();
+          }
         }
         return;
       }
@@ -178,7 +187,7 @@ export function useTutorStream() {
         bufferedEventsRef.current.set(payload.streamId, queue);
       }
     },
-    [scheduleFlush],
+    [flushPendingDeltas, scheduleFlush],
   );
 
   const processDone = useCallback(
@@ -332,12 +341,12 @@ export function useTutorStream() {
       activeStreamIdRef.current = null;
       setStreamId(null);
       setIsStreaming(false);
-      const msg = errorText({ code: payload.code, message: payload.message });
+      const msg = errorTextRef.current({ code: payload.code, message: payload.message });
       setStreamError(msg);
       setPendingTurn((prev) => (prev ? { ...prev, error: msg, done: true } : prev));
       void qc.invalidateQueries({ queryKey: ["tutorSession", payload.sessionId] });
     },
-    [errorText, flushPendingDeltas, qc],
+    [flushPendingDeltas, qc],
   );
 
   useEffect(() => {
@@ -505,14 +514,14 @@ export function useTutorStream() {
         bufferedEventsRef.current.clear();
         if (epoch !== streamEpochRef.current) return null;
         clearPendingDeltas();
-        const msg = errorText(err);
+        const msg = errorTextRef.current(err);
         setStreamError(msg);
         setIsStreaming(false);
         setPendingTurn((prev) => (prev ? { ...prev, error: msg, done: true } : prev));
         return null;
       }
     },
-    [clearPendingDeltas, errorText, processDelta, processDone, processError, qc],
+    [clearPendingDeltas, processDelta, processDone, processError, qc],
   );
 
   return {

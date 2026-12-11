@@ -1,18 +1,42 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
 import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
-import { COMPARISON_TABLE_SAMPLE, type ComparisonDimension, type ComparisonTableData } from "./sampleData";
+import {
+  COMPARISON_TABLE_SAMPLE,
+  type ComparisonDimension,
+  type ComparisonItem,
+  type ComparisonTableData,
+} from "./sampleData";
 
 function normalizeComparisonData(raw: ComparisonTableData): ComparisonTableData {
-  const items = Array.isArray(raw.items) && raw.items.length >= 2 ? raw.items : COMPARISON_TABLE_SAMPLE.items;
-  const dimensions =
-    Array.isArray(raw.dimensions) && raw.dimensions.length > 0
-      ? raw.dimensions
-      : COMPARISON_TABLE_SAMPLE.dimensions;
+  if (
+    !raw ||
+    !Array.isArray(raw.items) ||
+    raw.items.length < 2 ||
+    !Array.isArray(raw.dimensions) ||
+    raw.dimensions.length === 0
+  ) {
+    return COMPARISON_TABLE_SAMPLE;
+  }
+  const items: ComparisonItem[] = raw.items.map((it) => ({
+    id: String(it.id),
+    name: typeof it.name === "string" ? it.name : String(it.id),
+    subtitle: typeof it.subtitle === "string" && it.subtitle.trim() ? it.subtitle : undefined,
+    badge: typeof it.badge === "string" && it.badge.trim() ? it.badge : undefined,
+  }));
+  const dimensions: ComparisonDimension[] = raw.dimensions.map((d) => ({
+    id: typeof d.id === "string" && d.id.trim() ? d.id : undefined,
+    name: typeof d.name === "string" ? d.name : "",
+    category: typeof d.category === "string" && d.category.trim() ? d.category : undefined,
+    note: typeof d.note === "string" && d.note.trim() ? d.note : undefined,
+    values: d.values && typeof d.values === "object" ? d.values : {},
+  }));
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : COMPARISON_TABLE_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : COMPARISON_TABLE_SAMPLE.subtitle,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
     items,
     dimensions,
   };
@@ -44,6 +68,19 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
       ),
     [initialData],
   );
+
+  const lang = useMemo(
+    () =>
+      resolveTemplateLang(data, [
+        data.title,
+        data.subtitle,
+        ...data.items.map((it) => it.name),
+        ...data.dimensions.slice(0, 6).flatMap((d) => [d.name, d.category, ...Object.values(d.values)]),
+      ]),
+    [data],
+  );
+  const ui = getTemplateUi(lang).comparisonTable;
+  const displayTitle = data.title || ui.defaultTitle;
 
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
@@ -95,9 +132,10 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`对比矩阵 · ${data.items.length} 对象 × ${data.dimensions.length} 维度`}
+      badge={ui.badge(data.items.length, data.dimensions.length)}
+      lang={lang}
       actions={
         <>
           <button
@@ -106,7 +144,7 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
             onClick={() => setHighlightDiff((v) => !v)}
             data-testid="ct-highlight-diff"
           >
-            ✨ 差异高亮
+            {ui.highlightDiff}
           </button>
           <button
             type="button"
@@ -114,7 +152,7 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
             onClick={() => setDiffOnly((v) => !v)}
             data-testid="ct-diff-only"
           >
-            {diffOnly ? "显示全部维度" : "仅看存在差异"}
+            {diffOnly ? ui.showAllDims : ui.diffOnly}
           </button>
         </>
       }
@@ -125,7 +163,7 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
             type="search"
             className="ks-input"
             style={{ flex: "1 1 240px" }}
-            placeholder="搜索维度名称、类别或对比内容..."
+            placeholder={ui.searchPlaceholder}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             data-testid="ct-search"
@@ -137,7 +175,7 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
                 className={`ks-btn ${category === "all" ? "ks-btn-active" : ""}`}
                 onClick={() => setCategory("all")}
               >
-                全部类别
+                {ui.allCategories}
               </button>
               {categories.map((cat) => (
                 <button
@@ -154,7 +192,7 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
         </div>
 
         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
-          <span className="ks-subtle">显示列：</span>
+          <span className="ks-subtle">{ui.visibleColumns}</span>
           {data.items.map((item) => {
             const visible = !hiddenIds[item.id];
             return (
@@ -179,7 +217,7 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
         >
           <thead>
             <tr style={{ background: "var(--ks-surface-muted)", borderBottom: "2px solid var(--ks-border-strong)" }}>
-              <th style={{ padding: "12px 14px", width: "22%" }}>对比维度</th>
+              <th style={{ padding: "12px 14px", width: "22%" }}>{ui.dimensionHeader}</th>
               {visibleItems.map((item) => (
                 <th key={item.id} style={{ padding: "12px 14px" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
@@ -192,42 +230,55 @@ export const ComparisonTableApp: React.FC<ComparisonTableAppProps> = ({ initialD
             </tr>
           </thead>
           <tbody>
-            {filteredDimensions.map((dim, idx) => {
-              const isDiff = hasDimensionDiff(dim, visibleIds);
-              return (
-                <tr
-                  key={dim.id || idx}
-                  data-testid={`ct-row-${idx}`}
-                  data-diff={isDiff ? "true" : "false"}
-                  style={{
-                    borderBottom: "1px solid var(--ks-border)",
-                    background: highlightDiff && isDiff ? "var(--ks-accent-soft)" : undefined,
-                  }}
+            {filteredDimensions.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={visibleItems.length + 1}
+                  data-testid="ct-empty"
+                  className="ks-muted"
+                  style={{ padding: "24px 14px", textAlign: "center" }}
                 >
-                  <td style={{ padding: "12px 14px", verticalAlign: "top", fontWeight: 600 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
-                      <span>{dim.name}</span>
-                      {isDiff ? (
-                        <span className="ks-badge ks-badge-warning">差异</span>
-                      ) : (
-                        <span className="ks-badge">一致</span>
-                      )}
-                    </div>
-                    {dim.category ? <div className="ks-subtle">{dim.category}</div> : null}
-                    {dim.note ? (
-                      <div className="ks-subtle" style={{ marginTop: "4px", fontWeight: 400 }}>
-                        {dim.note}
+                  {ui.emptyFilter}
+                </td>
+              </tr>
+            ) : (
+              filteredDimensions.map((dim, idx) => {
+                const isDiff = hasDimensionDiff(dim, visibleIds);
+                return (
+                  <tr
+                    key={dim.id || idx}
+                    data-testid={`ct-row-${idx}`}
+                    data-diff={isDiff ? "true" : "false"}
+                    style={{
+                      borderBottom: "1px solid var(--ks-border)",
+                      background: highlightDiff && isDiff ? "var(--ks-accent-soft)" : undefined,
+                    }}
+                  >
+                    <td style={{ padding: "12px 14px", verticalAlign: "top", fontWeight: 600 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                        <span>{dim.name}</span>
+                        {isDiff ? (
+                          <span className="ks-badge ks-badge-warning">{ui.diffBadge}</span>
+                        ) : (
+                          <span className="ks-badge">{ui.sameBadge}</span>
+                        )}
                       </div>
-                    ) : null}
-                  </td>
-                  {visibleItems.map((item) => (
-                    <td key={item.id} style={{ padding: "12px 14px", verticalAlign: "top", fontSize: "0.93rem" }}>
-                      <MathText text={dim.values[item.id] ?? "—"} />
+                      {dim.category ? <div className="ks-subtle">{dim.category}</div> : null}
+                      {dim.note ? (
+                        <div className="ks-subtle" style={{ marginTop: "4px", fontWeight: 400 }}>
+                          <MathText text={dim.note} />
+                        </div>
+                      ) : null}
                     </td>
-                  ))}
-                </tr>
-              );
-            })}
+                    {visibleItems.map((item) => (
+                      <td key={item.id} style={{ padding: "12px 14px", verticalAlign: "top", fontSize: "0.93rem" }}>
+                        <MathText text={dim.values[item.id] ?? "—"} />
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
       </div>

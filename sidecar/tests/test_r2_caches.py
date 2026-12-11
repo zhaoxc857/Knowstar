@@ -544,3 +544,118 @@ def test_real_embed_and_ocr_cache_speedup_and_parity() -> None:
 
     assert uncached_ocr == cached_ocr
     assert cached_ocr_ms < uncached_ocr_ms
+
+
+def test_monotonic_epoch_cache_keys_and_shared_onnx_infer_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading  # noqa: PLC0415
+    from ks_sidecar import ONNX_INFER_LOCK  # noqa: PLC0415
+    from ks_sidecar.embed import _embed_cache, get_embed_model_epoch  # noqa: PLC0415
+    from ks_sidecar.ocr import _ocr_cache, get_ocr_engine_epoch  # noqa: PLC0415
+
+    clear_embed_cache()
+    clear_ocr_cache()
+
+    active_runners = 0
+    max_concurrent_runners = 0
+    counter_lock = threading.Lock()
+
+    class FakeEncoding:
+        ids = [1, 2, 3]
+        attention_mask = [1, 1, 1]
+
+    class FakeTokenizer:
+        def encode_batch(self, batch: list[str]) -> list[FakeEncoding]:
+            return [FakeEncoding() for _ in batch]
+
+    class FakeSession:
+        def __init__(self, bias: float) -> None:
+            self.bias = bias
+
+        def run(self, _output_names: list[str], feed_dict: dict[str, Any]) -> list[Any]:
+            nonlocal active_runners, max_concurrent_runners
+            assert ONNX_INFER_LOCK.locked()
+            with counter_lock:
+                active_runners += 1
+                max_concurrent_runners = max(max_concurrent_runners, active_runners)
+            time.sleep(0.03)
+            with counter_lock:
+                active_runners -= 1
+            bsz = feed_dict["input_ids"].shape[0]
+            vecs = np.zeros((bsz, 1024), dtype=np.float32)
+            vecs[:, 0] = 1.0
+            vecs[:, 1] = self.bias
+            return [vecs]
+
+    sess_a = FakeSession(0.25)
+    sess_b = FakeSession(3.0)
+    tok = FakeTokenizer()
+
+    monkeypatch.setattr(
+        "ks_sidecar.embed._get_model",
+        lambda: (sess_a, tok, ["input_ids", "attention_mask"], ["dense_vecs"]),
+    )
+    out_a = embed_texts(["same_query"])["embeddings"][0]
+    epoch_a = get_embed_model_epoch()
+
+    # Switch to a distinct session without clearing cache -> epoch must increment monotonically
+    monkeypatch.setattr(
+        "ks_sidecar.embed._get_model",
+        lambda: (sess_b, tok, ["input_ids", "attention_mask"], ["dense_vecs"]),
+    )
+    out_b = embed_texts(["same_query"])["embeddings"][0]
+    epoch_b = get_embed_model_epoch()
+    assert epoch_b == epoch_a + 1
+    assert out_a != out_b
+    assert all(isinstance(k[0], int) and k[0] in (epoch_a, epoch_b) for k in _embed_cache)
+
+    def make_fake_ocr_engine(tag: str) -> Any:
+        def _run(_arg: Any) -> tuple[list[Any], float]:
+            nonlocal active_runners, max_concurrent_runners
+            assert ONNX_INFER_LOCK.locked()
+            with counter_lock:
+                active_runners += 1
+                max_concurrent_runners = max(max_concurrent_runners, active_runners)
+            time.sleep(0.03)
+            with counter_lock:
+                active_runners -= 1
+            return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], tag, 0.99]], 0.01)
+
+        return _run
+
+    eng_1 = make_fake_ocr_engine("eng1")
+    eng_2 = make_fake_ocr_engine("eng2")
+    monkeypatch.setattr("ks_sidecar.ocr._get_engine", lambda: eng_1)
+    assert ocr_image(b"IMG-PAYLOAD")["text"] == "eng1"
+    ocr_ep1 = get_ocr_engine_epoch()
+
+    monkeypatch.setattr("ks_sidecar.ocr._get_engine", lambda: eng_2)
+    assert ocr_image(b"IMG-PAYLOAD")["text"] == "eng2"
+    ocr_ep2 = get_ocr_engine_epoch()
+    assert ocr_ep2 == ocr_ep1 + 1
+    assert all(isinstance(k[0], int) for k in _ocr_cache)
+
+    # Concurrent embed + OCR calls must serialize ONNX kernel execution via ONNX_INFER_LOCK
+    errors: list[BaseException] = []
+
+    def _embed_worker() -> None:
+        try:
+            embed_texts(["concurrent_text_1", "concurrent_text_2"], batch_size=1)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _ocr_worker() -> None:
+        try:
+            ocr_image(b"CONCURRENT-IMG-1")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_emb = threading.Thread(target=_embed_worker)
+    t_ocr = threading.Thread(target=_ocr_worker)
+    t_emb.start()
+    t_ocr.start()
+    t_emb.join(timeout=5.0)
+    t_ocr.join(timeout=5.0)
+    assert not errors
+    assert max_concurrent_runners == 1

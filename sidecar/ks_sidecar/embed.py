@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from ks_sidecar import ONNX_INFER_LOCK
 from ks_sidecar.paths import find_bge_m3_files, format_searched_paths, get_bge_m3_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
@@ -22,9 +23,16 @@ _cached_tokenizer: Any = None
 _cached_input_names: list[str] = []
 _cached_output_names: list[str] = []
 _cached_key: tuple[Path, Path] | None = None
+_model_epoch: int = 0
+_last_session_ref: Any = None
 
 _embed_cache_lock = threading.Lock()
 _embed_cache: OrderedDict[tuple[int, str], list[float]] = OrderedDict()
+
+
+def get_embed_model_epoch() -> int:
+    with _model_lock:
+        return _model_epoch
 
 
 def clear_embed_cache() -> None:
@@ -32,8 +40,17 @@ def clear_embed_cache() -> None:
         _embed_cache.clear()
 
 
+def _resolve_session_epoch(session: Any) -> int:
+    global _model_epoch, _last_session_ref
+    with _model_lock:
+        if session is not _last_session_ref:
+            _model_epoch += 1
+            _last_session_ref = session
+        return _model_epoch
+
+
 def _get_model() -> tuple[Any, Any, list[str], list[str]]:
-    global _cached_session, _cached_tokenizer, _cached_input_names, _cached_output_names, _cached_key
+    global _cached_session, _cached_tokenizer, _cached_input_names, _cached_output_names, _cached_key, _model_epoch, _last_session_ref
 
     files = find_bge_m3_files()
     if files is None:
@@ -84,6 +101,8 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
             _cached_input_names = input_names
             _cached_output_names = output_names
             _cached_key = files
+            _model_epoch += 1
+            _last_session_ref = session
             return session, tokenizer, input_names, output_names
         except RpcException:
             raise
@@ -108,7 +127,7 @@ def embed_texts(
         emit_progress("embed", 0, total)
 
     session, tokenizer, input_names, output_names = _get_model()
-    session_key = id(session)
+    session_key = _resolve_session_epoch(session)
 
     text_hashes = [
         hashlib.sha256(t.encode("utf-8", errors="surrogatepass")).hexdigest()
@@ -170,7 +189,8 @@ def embed_texts(
                 feed_dict[name] = np.zeros_like(input_ids, dtype=np.int64)
 
         try:
-            outputs = session.run(output_names, feed_dict)
+            with ONNX_INFER_LOCK:
+                outputs = session.run(output_names, feed_dict)
         except Exception as exc:  # noqa: BLE001
             raise RpcException(
                 -32013,
@@ -243,7 +263,11 @@ def handle_embed(
 ) -> dict[str, Any]:
     texts = params.get("texts")
     if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
-        raise RpcException(-32602, "Invalid params: 'texts' must be a list of strings")
+        raise RpcException(
+            -32602,
+            "Invalid params: 'texts' must be a list of strings",
+            {"error_code": "invalid_input"},
+        )
 
     batch_size_raw = params.get("batch_size", 16)
     if (
@@ -252,6 +276,10 @@ def handle_embed(
         or not isinstance(batch_size_raw, int)
         or batch_size_raw < 1
     ):
-        raise RpcException(-32602, "Invalid params: 'batch_size' must be a positive integer")
+        raise RpcException(
+            -32602,
+            "Invalid params: 'batch_size' must be a positive integer",
+            {"error_code": "invalid_input"},
+        )
 
     return embed_texts(texts, batch_size=batch_size_raw, emit_progress=emit_progress)

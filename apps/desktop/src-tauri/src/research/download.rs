@@ -23,6 +23,12 @@ use crate::state::AppState;
 
 pub const MAX_PDF_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
+const PDF_MAGIC_WINDOW: usize = 1024;
+
+fn has_pdf_magic_in_window(bytes: &[u8]) -> bool {
+    let window = &bytes[..bytes.len().min(PDF_MAGIC_WINDOW)];
+    window.windows(5).any(|w| w == b"%PDF-")
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadPolicy {
@@ -383,7 +389,8 @@ where
 
     let mut file = tokio::fs::File::create(&tmp_path).await?;
     let mut received: u64 = 0;
-    let mut header_buf = Vec::with_capacity(5);
+    let mut header_buf = Vec::with_capacity(PDF_MAGIC_WINDOW);
+    let mut magic_verified = false;
     let mut stream = resp.bytes_stream();
 
     let stream_res: AppResult<()> = async {
@@ -394,11 +401,15 @@ where
             if received > max_bytes {
                 return Err(AppError::download_too_large());
             }
-            if header_buf.len() < 5 {
-                let need = 5 - header_buf.len();
-                let take = need.min(chunk.len());
-                header_buf.extend_from_slice(&chunk[..take]);
-                if header_buf.len() == 5 && header_buf.as_slice() != b"%PDF-" {
+            if !magic_verified {
+                if header_buf.len() < PDF_MAGIC_WINDOW {
+                    let need = PDF_MAGIC_WINDOW - header_buf.len();
+                    let take = need.min(chunk.len());
+                    header_buf.extend_from_slice(&chunk[..take]);
+                }
+                if has_pdf_magic_in_window(&header_buf) {
+                    magic_verified = true;
+                } else if header_buf.len() >= PDF_MAGIC_WINDOW {
                     return Err(AppError::invalid_pdf());
                 }
             }
@@ -417,7 +428,7 @@ where
         return Err(err);
     }
 
-    if header_buf.as_slice() != b"%PDF-" {
+    if !magic_verified && !has_pdf_magic_in_window(&header_buf) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(AppError::invalid_pdf());
     }
@@ -429,19 +440,28 @@ where
 
     let final_path = dest_dir.join(format!("{sha256}.pdf"));
     if final_path.exists() {
-        let _ = std::fs::remove_file(&tmp_path);
-    } else {
-        std::fs::rename(&tmp_path, &final_path)?;
+        let _ = std::fs::remove_file(&final_path);
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        if final_path.is_file() && verify_pdf_magic_bytes(&final_path).is_ok() {
+            let _ = std::fs::remove_file(&tmp_path);
+        } else {
+            let _ = std::fs::remove_file(&final_path);
+            if let Err(retry_err) = std::fs::rename(&tmp_path, &final_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(retry_err.into());
+            }
+        }
     }
 
     Ok(final_path)
 }
 
 pub fn verify_pdf_magic_bytes(path: &Path) -> AppResult<()> {
-    let mut file = std::fs::File::open(path)?;
-    let mut buf = [0u8; 5];
-    let n = file.read(&mut buf)?;
-    if n < 5 || &buf != b"%PDF-" {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity(PDF_MAGIC_WINDOW);
+    file.take(PDF_MAGIC_WINDOW as u64).read_to_end(&mut buf)?;
+    if !has_pdf_magic_in_window(&buf) {
         return Err(AppError::invalid_pdf());
     }
     Ok(())
@@ -1261,5 +1281,50 @@ mod tests {
             listed.total, 0,
             "newly created paper must be rolled back when local PDF ingestion fails"
         );
+    }
+
+    #[tokio::test]
+    async fn pdf_magic_accepts_offset_within_1024_bytes_and_safe_replace_on_existing_target() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut offset_pdf = vec![b' '; 48];
+        offset_pdf.extend_from_slice(b"%PDF-1.5\n%Offset header PDF\n%%EOF\n");
+        let offset_path = dir.path().join("offset.pdf");
+        std::fs::write(&offset_path, &offset_pdf).unwrap();
+        verify_pdf_magic_bytes(&offset_path).unwrap();
+
+        let mut too_far_pdf = vec![b'X'; 1024];
+        too_far_pdf.extend_from_slice(b"%PDF-1.5\n%%EOF\n");
+        let far_path = dir.path().join("too_far.pdf");
+        std::fs::write(&far_path, &too_far_pdf).unwrap();
+        assert_eq!(
+            verify_pdf_magic_bytes(&far_path).unwrap_err().code,
+            "invalid_pdf"
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/offset.pdf"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(offset_pdf.clone()))
+            .mount(&server)
+            .await;
+
+        let dl_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let policy = DownloadPolicy::test_allow_http_loopback();
+        let url = format!("{}/offset.pdf", server.uri());
+
+        let first = download_pdf_with_policy(&url, &dl_dir, policy, |_, _| {})
+            .await
+            .unwrap();
+        // Corrupt existing target file, then re-download to verify safe remove+rename healing
+        std::fs::write(&first, b"corrupt stale target").unwrap();
+        let second = download_pdf_with_policy(&url, &dl_dir, policy, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read(&second).unwrap(), offset_pdf);
     }
 }

@@ -878,6 +878,7 @@ pub async fn build_tutor_context_with_addons(
     let history_budget = (((effective_cw as f64) * 0.35) as usize).clamp(1_000, 16_000);
     let research_notes_budget = (((effective_cw as f64) * 0.08) as usize).clamp(200, 1_000);
     let project_papers_budget = (((effective_cw as f64) * 0.10) as usize).clamp(300, 1_400);
+    let memories_char_budget = (((effective_cw as f64) * 0.06) as usize * 3).clamp(600, 2_400);
 
     // Phase 1: DB read for entity context, RAG scope resolution & prior messages
     let (
@@ -1198,6 +1199,45 @@ pub async fn build_tutor_context_with_addons(
                 "### Study Artifact Context\n- Title: {} (stage: {})\n\n{}",
                 art.summary.title, art.summary.stage, excerpt
             ));
+        }
+
+        let (mut mem_scope, mut mem_scope_id) =
+            crate::tutor::memory::resolve_memory_scope_for_context(
+                &conn,
+                &session.scope_type,
+                session.scope_id.as_deref().unwrap_or(""),
+            );
+        if mem_scope == crate::tutor::memory::AgentMemoryScope::Global
+            && session.scope_type == "global"
+        {
+            let focus_candidates = [
+                ("artifact", eff_artifact_id.as_deref()),
+                ("mistake", eff_mistake_id.as_deref()),
+                ("kp", resolved_kp_id.as_deref()),
+                ("material", rag_material_id.as_deref()),
+                ("plan", rag_plan_id.as_deref()),
+                ("course", rag_course_id.as_deref()),
+            ];
+            for (kind, maybe_id) in focus_candidates {
+                if let Some(fid) = maybe_id {
+                    let (cand_scope, cand_id) =
+                        crate::tutor::memory::resolve_memory_scope_for_context(&conn, kind, fid);
+                    if cand_scope != crate::tutor::memory::AgentMemoryScope::Global {
+                        mem_scope = cand_scope;
+                        mem_scope_id = cand_id;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mem_block) = crate::tutor::memory::format_memories_for_prompt(
+            &conn,
+            mem_scope.as_str(),
+            &mem_scope_id,
+            memories_char_budget,
+        ) && !mem_block.trim().is_empty()
+        {
+            entity_sections.push(format!("### [Cross-Session Memories]\n{}", mem_block.trim()));
         }
 
         let prior_messages = load_prior_messages(&conn, &session.id, exclude_msg_ids)?;
@@ -2063,6 +2103,91 @@ mod addon_tests {
         assert!(
             !tight_user.contains("VERBOSE_NOTE_24"),
             "tail note should be omitted under tight budget"
+        );
+
+        // 4. Cross-session agent_memories (global + paper->research_project) are recalled into general tutor context
+        {
+            let conn = state.db.lock().unwrap();
+            crate::tutor::memory::upsert_agent_memory(
+                &conn,
+                crate::tutor::memory::AgentMemoryUpsertInput {
+                    id: None,
+                    scope_kind: "global".to_string(),
+                    scope_id: None,
+                    category: Some("preference".to_string()),
+                    memory_key: Some("concise_derivations".to_string()),
+                    content: "GLOBAL_MEM_PREF_CONCISE_PROOFS".to_string(),
+                    source_agent_id: Some("socratic-coach".to_string()),
+                    confidence: Some(0.95),
+                    pinned: Some(true),
+                },
+            )
+            .unwrap();
+            crate::tutor::memory::upsert_agent_memory(
+                &conn,
+                crate::tutor::memory::AgentMemoryUpsertInput {
+                    id: None,
+                    scope_kind: "research_project".to_string(),
+                    scope_id: Some(proj.id.clone()),
+                    category: Some("hypothesis".to_string()),
+                    memory_key: Some("warp_hypothesis".to_string()),
+                    content: "PROJECT_MEM_WARP_HYPOTHESIS_ACTIVE".to_string(),
+                    source_agent_id: Some("research-design-advisor".to_string()),
+                    confidence: Some(0.9),
+                    pinned: Some(false),
+                },
+            )
+            .unwrap();
+            crate::tutor::memory::upsert_agent_memory(
+                &conn,
+                crate::tutor::memory::AgentMemoryUpsertInput {
+                    id: None,
+                    scope_kind: "course".to_string(),
+                    scope_id: Some("unrelated_course_id".to_string()),
+                    category: Some("weakness_profile".to_string()),
+                    memory_key: Some("unrelated_weakness".to_string()),
+                    content: "UNRELATED_COURSE_MEMORY_SHOULD_NOT_LEAK".to_string(),
+                    source_agent_id: None,
+                    confidence: Some(0.8),
+                    pinned: Some(true),
+                },
+            )
+            .unwrap();
+        }
+        let mem_prompt = build_tutor_context(
+            &state,
+            BuildTutorContextParams {
+                session: &s_paper,
+                user_query: "Summarize next experiment steps",
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 2,
+                context_window: Some(32_000),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+        )
+        .await
+        .unwrap();
+        let mem_user = &mem_prompt.messages.last().unwrap().content;
+        assert!(
+            mem_user.contains("### [Cross-Session Memories]"),
+            "mem_user={mem_user}"
+        );
+        assert!(
+            mem_user.contains("GLOBAL_MEM_PREF_CONCISE_PROOFS"),
+            "mem_user={mem_user}"
+        );
+        assert!(
+            mem_user.contains("PROJECT_MEM_WARP_HYPOTHESIS_ACTIVE"),
+            "paper session should resolve parent research_project memories: {mem_user}"
+        );
+        assert!(
+            !mem_user.contains("UNRELATED_COURSE_MEMORY_SHOULD_NOT_LEAK"),
+            "unrelated course memory leaked: {mem_user}"
         );
     }
 }

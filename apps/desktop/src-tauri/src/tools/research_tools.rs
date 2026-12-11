@@ -50,16 +50,303 @@ fn opt_str<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+fn tool_access_denied(msg: impl Into<String>) -> AppError {
+    AppError::new("tool_access_denied", msg.into())
+}
+
 fn resolve_project_id(ctx: &ToolContext, args: &serde_json::Value) -> AppResult<String> {
-    if let Some(pid) = opt_str(args, &["projectId", "project_id"]) {
-        return Ok(pid.to_string());
+    let sk = ctx.scope_kind.trim().to_ascii_lowercase();
+    let sid = ctx.scope_id.trim();
+    let arg_pid = opt_str(args, &["projectId", "project_id"]);
+
+    if matches!(sk.as_str(), "research_project" | "project" | "researchproject") && !sid.is_empty()
+    {
+        if let Some(pid) = arg_pid
+            && pid != sid
+        {
+            return Err(tool_access_denied(format!(
+                "Cross-project access denied: active scope is project '{sid}', cannot target project '{pid}'"
+            )));
+        }
+        return Ok(sid.to_string());
     }
-    if ctx.scope_kind.eq_ignore_ascii_case("research_project") && !ctx.scope_id.trim().is_empty() {
-        return Ok(ctx.scope_id.trim().to_string());
+
+    if !sid.is_empty()
+        && matches!(
+            sk.as_str(),
+            "course" | "material" | "kp" | "knowledge_point" | "mistake" | "plan" | "study_plan"
+        )
+    {
+        return Err(tool_access_denied(format!(
+            "Cross-domain access denied: research project tool cannot run in '{}' scope",
+            ctx.scope_kind
+        )));
+    }
+
+    if let Some(pid) = arg_pid {
+        return Ok(pid.to_string());
     }
     Err(AppError::invalid_input(
         "Missing projectId (and current tool context is not scoped to a research_project)",
     ))
+}
+
+fn ensure_paper_in_scope(
+    conn: &rusqlite::Connection,
+    ctx: &ToolContext,
+    paper_id: &str,
+) -> AppResult<()> {
+    let sk = ctx.scope_kind.trim().to_ascii_lowercase();
+    let sid = ctx.scope_id.trim();
+    if sid.is_empty() || sk.is_empty() || sk == "global" {
+        return Ok(());
+    }
+    match sk.as_str() {
+        "paper" => {
+            if paper_id != sid {
+                return Err(tool_access_denied(format!(
+                    "Cross-paper access denied: active scope is paper '{sid}', cannot access paper '{paper_id}'"
+                )));
+            }
+            Ok(())
+        }
+        "research_project" | "project" | "researchproject" => {
+            let linked: bool = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM research_project_paper
+                     WHERE project_id = ?1 AND paper_id = ?2
+                 ) OR EXISTS(
+                     SELECT 1 FROM research_screening
+                     WHERE project_id = ?1 AND paper_id = ?2
+                 )",
+                params![sid, paper_id],
+                |r| r.get(0),
+            )?;
+            if !linked {
+                return Err(tool_access_denied(format!(
+                    "Cross-project access denied: paper '{paper_id}' does not belong to research project '{sid}'"
+                )));
+            }
+            Ok(())
+        }
+        "course" | "material" | "kp" | "knowledge_point" | "mistake" | "plan" | "study_plan" => {
+            Err(tool_access_denied(format!(
+                "Cross-domain access denied: cannot access research paper '{paper_id}' in '{}' scope",
+                ctx.scope_kind
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn encode_identifier_for_url_path(raw: &str, allow_path_slashes: bool) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("URL identifier cannot be empty"));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(AppError::invalid_input(
+            "URL identifier contains forbidden control characters or backslashes",
+        ));
+    }
+
+    let decoded = percent_decode_bytes(trimmed);
+    if decoded
+        .iter()
+        .any(|&b| b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(AppError::invalid_input(
+            "URL identifier contains encoded control characters or backslashes",
+        ));
+    }
+    for dec_seg in decoded.split(|&b| b == b'/') {
+        if dec_seg == b"." || dec_seg == b".." {
+            return Err(AppError::invalid_input(
+                "URL identifier must not contain '.' or '..' path traversal segments",
+            ));
+        }
+    }
+    for raw_seg in trimmed.split('/') {
+        if raw_seg == "." || raw_seg == ".." {
+            return Err(AppError::invalid_input(
+                "URL identifier must not contain '.' or '..' path traversal segments",
+            ));
+        }
+        if allow_path_slashes && raw_seg.is_empty() {
+            return Err(AppError::invalid_input(
+                "URL identifier contains empty '/' path segment",
+            ));
+        }
+    }
+
+    if allow_path_slashes {
+        let encoded_segments: Vec<String> = trimmed
+            .split('/')
+            .map(percent_encode_path_segment)
+            .collect();
+        Ok(encoded_segments.join("/"))
+    } else {
+        Ok(percent_encode_path_segment(trimmed))
+    }
+}
+
+fn format_citation_neighbors_content(
+    header: &str,
+    references: &[serde_json::Value],
+    citations: &[serde_json::Value],
+    max_chars: usize,
+) -> String {
+    let mut out = String::with_capacity(max_chars.min(4_096));
+    out.push_str(header);
+
+    let sections = [
+        ("Backward References (cited by seed)", references),
+        ("Forward Citations (citing seed)", citations),
+    ];
+
+    for (section_title, items) in sections {
+        if items.is_empty() {
+            continue;
+        }
+        let section_hdr = format!("\n\n### {section_title} ({})\n", items.len());
+        if out.chars().count() + section_hdr.chars().count() >= max_chars {
+            break;
+        }
+        out.push_str(&section_hdr);
+
+        for (idx, item) in items.iter().enumerate() {
+            let ident = item
+                .get("externalId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    item.get("doi")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!("doi:{d}"))
+                })
+                .or_else(|| {
+                    item.get("arxivId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|a| format!("arxiv:{a}"))
+                })
+                .or_else(|| {
+                    item.get("paperId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "unassigned-id".to_string());
+
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled");
+            let year = item
+                .get("year")
+                .and_then(|v| v.as_i64())
+                .map(|y| y.to_string())
+                .unwrap_or_else(|| "n.d.".to_string());
+            let authors_list: Vec<&str> = item
+                .get("authors")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(4)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let authors_str = if authors_list.is_empty() {
+                "Unknown authors".to_string()
+            } else {
+                authors_list.join(", ")
+            };
+            let venue = item
+                .get("venue")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown venue");
+            let cite_cnt = item
+                .get("citationCount")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let abstract_line = item
+                .get("abstractSnippet")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("\n   Abstract: {}", truncate_chars(s, 180)))
+                .unwrap_or_default();
+
+            let entry_str = format!(
+                "{}. [{}] \"{}\" ({}, {}, citations={}) — {}{}\n",
+                idx + 1,
+                ident,
+                title,
+                year,
+                venue,
+                cite_cnt,
+                authors_str,
+                abstract_line
+            );
+            if out.chars().count() + entry_str.chars().count() + 80 > max_chars {
+                let remaining = items.len() - idx;
+                out.push_str(&format!(
+                    "... (+{remaining} more neighbor(s) truncated due to output budget)\n"
+                ));
+                break;
+            }
+            out.push_str(&entry_str);
+        }
+    }
+
+    out.trim_end().to_string()
 }
 
 fn parse_provider_id(raw: &str) -> Option<AcademicProviderId> {
@@ -385,27 +672,36 @@ async fn fetch_external_s2_neighbors(
     want_refs: bool,
     want_cites: bool,
     limit: usize,
-) -> (Vec<serde_json::Value>, Vec<serde_json::Value>, Option<String>) {
+) -> AppResult<(Vec<serde_json::Value>, Vec<serde_json::Value>, Option<String>)> {
     let trimmed = external_id.trim();
-    let s2_lookup_id = if let Some(doi) = normalize_doi(Some(trimmed))
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c == '\\')
+        || trimmed.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(AppError::invalid_input(
+            "Invalid externalId: contains empty, control, backslash, or '..' traversal characters",
+        ));
+    }
+    let (s2_lookup_id, allow_slashes) = if let Some(doi) = normalize_doi(Some(trimmed))
         && (trimmed.to_ascii_lowercase().starts_with("doi:")
             || trimmed.to_ascii_lowercase().contains("doi.org/")
             || trimmed.starts_with("10."))
     {
-        format!("DOI:{doi}")
+        (format!("DOI:{doi}"), true)
     } else if let Some(aid) = normalize_arxiv_id(Some(trimmed))
         && (trimmed.to_ascii_lowercase().starts_with("arxiv:")
             || trimmed.to_ascii_lowercase().contains("arxiv.org/"))
     {
-        format!("ARXIV:{aid}")
+        (format!("ARXIV:{aid}"), true)
     } else {
-        trimmed.to_string()
+        (trimmed.to_string(), false)
     };
+    let encoded_lookup_id = encode_identifier_for_url_path(&s2_lookup_id, allow_slashes)?;
 
     let base = endpoints.s2_base_url.trim_end_matches('/');
     let cache_key = S2NeighborsCacheKey {
         s2_base_url: base.to_string(),
-        s2_lookup_id: s2_lookup_id.clone(),
+        s2_lookup_id: encoded_lookup_id.clone(),
         want_refs,
         want_cites,
         limit,
@@ -414,7 +710,7 @@ async fn fetch_external_s2_neighbors(
     if let Ok(mut cache) = s2_neighbors_cache().lock()
         && let Some((refs, cites)) = cache.get(&cache_key)
     {
-        return (refs, cites, None);
+        return Ok((refs, cites, None));
     }
 
     let mut references = Vec::new();
@@ -481,7 +777,7 @@ async fn fetch_external_s2_neighbors(
             continue;
         }
         let url = format!(
-            "{base}/paper/{s2_lookup_id}/{path_seg}?fields=title,authors,year,venue,externalIds,citationCount,abstract&limit={limit}"
+            "{base}/paper/{encoded_lookup_id}/{path_seg}?fields=title,authors,year,venue,externalIds,citationCount,abstract&limit={limit}"
         );
         let mut req = http.get(&url);
         if let Some(key) = s2_api_key.map(str::trim).filter(|s| !s.is_empty()) {
@@ -513,7 +809,7 @@ async fn fetch_external_s2_neighbors(
         cache.insert(cache_key, (references.clone(), citations.clone()));
     }
 
-    (references, citations, error_note)
+    Ok((references, citations, error_note))
 }
 
 #[async_trait]
@@ -588,9 +884,19 @@ impl AgentTool for FetchCitationNeighborsTool {
             .or_else(|| args.get("force_refresh"))
             .and_then(|v| v.as_bool());
 
+        if args.get("projectId").is_some() || args.get("project_id").is_some() {
+            let _ = resolve_project_id(ctx, &args)?;
+        }
+
         // Resolve local paper_id if external_id matches a paper in SQLite (short-lived lock)
-        let local_paper_id = if explicit_paper_id.is_some() {
-            explicit_paper_id
+        let local_paper_id = if let Some(pid) = explicit_paper_id {
+            let conn = ctx
+                .state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            ensure_paper_in_scope(&conn, ctx, &pid)?;
+            Some(pid)
         } else if let Some(ref ext) = external_id {
             let doi = normalize_doi(Some(ext));
             let arxiv = normalize_arxiv_id(Some(ext));
@@ -600,6 +906,7 @@ impl AgentTool for FetchCitationNeighborsTool {
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
             find_existing_paper_id(&conn, doi.as_deref(), arxiv.as_deref(), None, None)?
+                .filter(|pid| ensure_paper_in_scope(&conn, ctx, pid).is_ok())
         } else {
             None
         };
@@ -655,13 +962,15 @@ impl AgentTool for FetchCitationNeighborsTool {
                 }
             }
 
-            let summary = format!(
+            let header = format!(
                 "Citation neighbors for local paper '{pid}': {} backward reference(s), {} forward citation(s).",
                 references.len(),
                 citations.len()
             );
+            let content =
+                format_citation_neighbors_content(&header, &references, &citations, 10_000);
             return Ok(ToolOutput::ok(
-                summary,
+                content,
                 Some(json!({
                     "seedPaperId": pid,
                     "references": references,
@@ -688,9 +997,9 @@ impl AgentTool for FetchCitationNeighborsTool {
             want_cites,
             limit,
         )
-        .await;
+        .await?;
 
-        let summary = format!(
+        let header = format!(
             "Citation neighbors for external seed '{ext}': {} backward reference(s), {} forward citation(s){}",
             references.len(),
             citations.len(),
@@ -699,8 +1008,9 @@ impl AgentTool for FetchCitationNeighborsTool {
                 .map(|e| format!(" (note: {e})"))
                 .unwrap_or_default()
         );
+        let content = format_citation_neighbors_content(&header, &references, &citations, 10_000);
         Ok(ToolOutput::ok(
-            summary,
+            content,
             Some(json!({
                 "seedExternalId": ext,
                 "references": references,
@@ -772,6 +1082,10 @@ impl AgentTool for ReadPaperSummaryTool {
             ));
         }
 
+        if args.get("projectId").is_some() || args.get("project_id").is_some() {
+            let _ = resolve_project_id(ctx, &args)?;
+        }
+
         let result_json = {
             let conn = ctx
                 .state
@@ -779,7 +1093,32 @@ impl AgentTool for ReadPaperSummaryTool {
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
 
+            if let Some(ref sid) = screening_id
+                && matches!(
+                    ctx.scope_kind.trim().to_ascii_lowercase().as_str(),
+                    "research_project" | "project" | "researchproject"
+                )
+                && !ctx.scope_id.trim().is_empty()
+            {
+                let owner_proj: Option<String> = conn
+                    .query_row(
+                        "SELECT project_id FROM research_screening WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(ref op) = owner_proj
+                    && op != ctx.scope_id.trim()
+                {
+                    return Err(tool_access_denied(format!(
+                        "Cross-project access denied: screening entry '{sid}' does not belong to active project '{}'",
+                        ctx.scope_id.trim()
+                    )));
+                }
+            }
+
             let resolved_paper_id = if let Some(pid) = paper_id {
+                ensure_paper_in_scope(&conn, ctx, &pid)?;
                 Some(pid)
             } else {
                 let doi = external_id.as_deref().and_then(|e| normalize_doi(Some(e)));
@@ -793,6 +1132,7 @@ impl AgentTool for ReadPaperSummaryTool {
                     title.as_deref(),
                     None,
                 )?
+                .filter(|pid| ensure_paper_in_scope(&conn, ctx, pid).is_ok())
             };
 
             if let Some(pid) = resolved_paper_id {
@@ -1304,7 +1644,10 @@ async fn check_crossref_retraction_hint(
         return hit;
     }
 
-    let url = format!("{base}/{doi}");
+    let Ok(encoded_doi) = encode_identifier_for_url_path(doi, true) else {
+        return (false, None);
+    };
+    let url = format!("{base}/{encoded_doi}");
     let Ok(resp) = http.get(&url).send().await else {
         return (false, None);
     };
@@ -1506,16 +1849,39 @@ impl AgentTool for VerifyDoiMetadataTool {
                 }
                 compare_metadata(&meta.title, meta.year, meta.venue.as_deref(), &mut mismatches);
 
+                let resolved_authors: Vec<String> =
+                    meta.authors.iter().take(8).cloned().collect();
+                let authors_str = if resolved_authors.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    resolved_authors.join(", ")
+                };
+                let year_str = meta
+                    .year
+                    .map(|y| y.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let venue_str = meta.venue.as_deref().unwrap_or("unknown");
+                let doi_str = meta.doi.as_deref().unwrap_or("none");
+                let arxiv_str = meta.arxiv_id.as_deref().unwrap_or("none");
+                let retraction_reason_str =
+                    retraction_reason.as_deref().unwrap_or("none");
+                let mismatches_str = if mismatches.is_empty() {
+                    "none".to_string()
+                } else {
+                    mismatches.join("; ")
+                };
+
                 let payload = json!({
                     "identifier": identifier,
                     "verified": true,
                     "offlineFallback": false,
+                    "isRetracted": retraction_hint,
                     "retractionHint": retraction_hint,
                     "retractionReason": retraction_reason,
                     "mismatches": mismatches,
                     "metadata": {
                         "title": meta.title,
-                        "authors": meta.authors.iter().take(8).cloned().collect::<Vec<_>>(),
+                        "authors": resolved_authors,
                         "year": meta.year,
                         "venue": meta.venue,
                         "doi": meta.doi,
@@ -1526,17 +1892,8 @@ impl AgentTool for VerifyDoiMetadataTool {
                     "localLibraryPaperId": local_match.as_ref().map(|p| p.id.clone()),
                 });
                 let text = format!(
-                    "Verified metadata for '{}': \"{}\" ({:?}, {:?}), retractionHint={}, mismatches={}.",
-                    identifier,
+                    "Verified metadata for '{identifier}': title=\"{}\", authors=[{authors_str}], year={year_str}, venue=\"{venue_str}\", doi={doi_str}, arxivId={arxiv_str}, isRetracted={retraction_hint}, retractionReason=\"{retraction_reason_str}\", mismatches=[{mismatches_str}].",
                     meta.title,
-                    meta.year,
-                    meta.venue,
-                    retraction_hint,
-                    if mismatches.is_empty() {
-                        "none".to_string()
-                    } else {
-                        mismatches.join("; ")
-                    }
                 );
                 Ok(ToolOutput::ok(text, Some(payload)))
             }
@@ -1553,10 +1910,30 @@ impl AgentTool for VerifyDoiMetadataTool {
                         local.venue.as_deref(),
                         &mut mismatches,
                     );
+                    let authors_str = if local.authors.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        local.authors.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+                    };
+                    let year_str = local
+                        .year
+                        .map(|y| y.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let venue_str = local.venue.as_deref().unwrap_or("unknown");
+                    let doi_str = local.doi.as_deref().unwrap_or("none");
+                    let arxiv_str = local.arxiv_id.as_deref().unwrap_or("none");
+                    let retraction_reason_str =
+                        retraction_reason.as_deref().unwrap_or("none");
+                    let mismatches_str = if mismatches.is_empty() {
+                        "none".to_string()
+                    } else {
+                        mismatches.join("; ")
+                    };
                     let payload = json!({
                         "identifier": identifier,
                         "verified": false,
                         "offlineFallback": true,
+                        "isRetracted": retraction_hint,
                         "retractionHint": retraction_hint,
                         "retractionReason": retraction_reason,
                         "mismatches": mismatches,
@@ -1572,8 +1949,8 @@ impl AgentTool for VerifyDoiMetadataTool {
                         }
                     });
                     let text = format!(
-                        "Remote verification failed for '{}' ({}); fell back to local library record '{}' ({:?}).",
-                        identifier, err.message, local.title, local.year
+                        "Remote verification failed for '{identifier}' ({}); offline local library fallback: title=\"{}\", authors=[{authors_str}], year={year_str}, venue=\"{venue_str}\", doi={doi_str}, arxivId={arxiv_str}, isRetracted={retraction_hint}, retractionReason=\"{retraction_reason_str}\", mismatches=[{mismatches_str}].",
+                        err.message, local.title
                     );
                     Ok(ToolOutput::ok(text, Some(payload)))
                 } else {
@@ -1581,7 +1958,9 @@ impl AgentTool for VerifyDoiMetadataTool {
                         "identifier": identifier,
                         "verified": false,
                         "offlineFallback": true,
+                        "isRetracted": false,
                         "retractionHint": false,
+                        "retractionReason": serde_json::Value::Null,
                         "mismatches": [],
                         "error": err.message,
                     });
@@ -1855,24 +2234,113 @@ pub fn extract_explicit_claims_from_markdown(draft_md: &str) -> Vec<(String, Str
                 }
             }
         } else {
-            let leading = trimmed[..markers[0].0].trim();
-            for (idx, (_start, end, code)) in markers.iter().enumerate() {
-                let next_start = markers.get(idx + 1).map_or(trimmed.len(), |m| m.0);
-                let seg = trimmed[*end..next_start].trim();
-                let clean = if idx == 0 && !leading.is_empty() {
-                    if seg.is_empty() {
-                        leading.to_string()
-                    } else {
-                        format!("{leading} {seg}")
-                    }
-                } else {
-                    seg.to_string()
+            fn strip_bullet_prefix(s: &str) -> &str {
+                let t = s.trim_start_matches(['>', '-', '*', '+']).trim_start();
+                if let Some(dot_idx) = t.find(['.', ')'])
+                    && dot_idx > 0
+                    && t[..dot_idx].chars().all(|c| c.is_ascii_digit())
+                {
+                    return t[dot_idx + 1..].trim_start();
+                }
+                t
+            }
+            fn split_postfix_gap(gap: &str) -> (&str, &str) {
+                let ts = gap.trim_start();
+                if ts.is_empty() {
+                    return ("", "");
+                }
+                let is_clause_punct = |c: char| {
+                    matches!(
+                        c,
+                        '.' | '。' | ';' | '；' | ',' | '，' | '!' | '！' | '?' | '？'
+                    )
                 };
-                if !clean.is_empty() {
-                    let hash = sha256_hex(clean.as_bytes());
-                    if seen_keys.insert((code.clone(), hash.clone())) {
-                        out.push((code.clone(), clean, hash));
+                if let Some(first) = ts.chars().next()
+                    && is_clause_punct(first)
+                {
+                    let rest = ts.trim_start_matches(is_clause_punct).trim();
+                    return ("", rest);
+                }
+
+                // Scan for the first top-level sentence/clause separator after any trailing citation
+                // such as `[[cite:chk1|p.1]]. Next statement...`
+                let mut depth: i32 = 0;
+                let char_indices: Vec<(usize, char)> = gap.char_indices().collect();
+                for (pos, &(byte_idx, ch)) in char_indices.iter().enumerate() {
+                    match ch {
+                        '[' | '{' | '(' => depth += 1,
+                        ']' | '}' | ')' => depth = (depth - 1).max(0),
+                        _ if depth == 0 && is_clause_punct(ch) => {
+                            let next_ch = char_indices.get(pos + 1).map(|&(_, c)| c);
+                            let is_decimal = ch == '.'
+                                && next_ch.is_some_and(|nc| nc.is_ascii_digit() || nc.is_ascii_alphabetic());
+                            if !is_decimal {
+                                let split_end = byte_idx + ch.len_utf8();
+                                let tail = gap[..split_end].trim();
+                                let head = gap[split_end..]
+                                    .trim_start_matches(is_clause_punct)
+                                    .trim();
+                                return (tail, head);
+                            }
+                        }
+                        _ => {}
                     }
+                }
+                ("", gap.trim())
+            }
+
+            let raw_leading = trimmed[..markers[0].0].trim();
+            let leading_prose = strip_bullet_prefix(raw_leading);
+            if leading_prose.is_empty() {
+                // Prefix style: `[claim:C1] Statement one. [claim:C2] Statement two.`
+                for (idx, (_start, end, code)) in markers.iter().enumerate() {
+                    let next_start = markers.get(idx + 1).map_or(trimmed.len(), |m| m.0);
+                    let clean = trimmed[*end..next_start].trim().to_string();
+                    if !clean.is_empty() {
+                        let hash = sha256_hex(clean.as_bytes());
+                        if seen_keys.insert((code.clone(), hash.clone())) {
+                            out.push((code.clone(), clean, hash));
+                        }
+                    }
+                }
+            } else {
+                // Postfix style: `Statement one [claim:C1]. Statement two [claim:C2].`
+                let mut current_head = raw_leading.to_string();
+                for (idx, (_start, end, code)) in markers.iter().enumerate() {
+                    let (tail_for_curr, next_head) =
+                        if let Some(next_marker) = markers.get(idx + 1) {
+                            let gap = &trimmed[*end..next_marker.0];
+                            let (t, h) = split_postfix_gap(gap);
+                            (t.to_string(), h.to_string())
+                        } else {
+                            let after_last = trimmed[*end..].trim();
+                            let only_punct = after_last.chars().all(|c| {
+                                matches!(
+                                    c,
+                                    '.' | '。' | ';' | '；' | ',' | '，' | '!' | '！' | '?' | '？'
+                                )
+                            });
+                            if after_last.is_empty() || only_punct {
+                                (String::new(), String::new())
+                            } else {
+                                (after_last.to_string(), String::new())
+                            }
+                        };
+
+                    let combined = match (current_head.trim().is_empty(), tail_for_curr.is_empty())
+                    {
+                        (false, false) => format!("{} {}", current_head.trim(), tail_for_curr),
+                        (false, true) => current_head.trim().to_string(),
+                        (true, false) => tail_for_curr,
+                        (true, true) => String::new(),
+                    };
+                    if !combined.is_empty() {
+                        let hash = sha256_hex(combined.as_bytes());
+                        if seen_keys.insert((code.clone(), hash.clone())) {
+                            out.push((code.clone(), combined, hash));
+                        }
+                    }
+                    current_head = next_head;
                 }
             }
         }
@@ -1957,12 +2425,13 @@ impl AgentTool for ProposeSectionDraftTool {
         let parsed_claims = extract_explicit_claims_from_markdown(&draft_md);
 
         let (updated_section, reset_claims) = {
-            let conn = ctx
+            let mut conn = ctx
                 .state
                 .db
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let sections = list_manuscript_sections(&conn, &project_id)?;
+            let tx = conn.transaction()?;
+            let sections = list_manuscript_sections(&tx, &project_id)?;
             let existing = sections
                 .into_iter()
                 .find(|s| s.id == section_ref || s.slug.eq_ignore_ascii_case(&section_ref))
@@ -1989,7 +2458,7 @@ impl AgentTool for ProposeSectionDraftTool {
             let new_version = existing.version + 1;
             let now = now_millis();
 
-            conn.execute(
+            tx.execute(
                 "UPDATE manuscript_section
                  SET draft_md = ?1, glossary_json = ?2, version = ?3, status = 'draft', updated_at = ?4
                  WHERE id = ?5 AND project_id = ?6",
@@ -2020,7 +2489,7 @@ impl AgentTool for ProposeSectionDraftTool {
 
             let mut reset_claims = Vec::with_capacity(parsed_claims.len());
             for (claim_code, claim_text, claim_hash) in &parsed_claims {
-                let existing_audit_id: Option<String> = conn
+                let existing_audit_id: Option<String> = tx
                     .query_row(
                         "SELECT id FROM claim_audit
                          WHERE project_id = ?1 AND section_id = ?2 AND claim_code = ?3
@@ -2030,7 +2499,7 @@ impl AgentTool for ProposeSectionDraftTool {
                     )
                     .optional()?
                     .or_else(|| {
-                        conn.query_row(
+                        tx.query_row(
                             "SELECT id FROM claim_audit
                              WHERE project_id = ?1 AND section_id = ?2 AND claim_hash = ?3
                              LIMIT 1",
@@ -2043,7 +2512,7 @@ impl AgentTool for ProposeSectionDraftTool {
                     });
 
                 let audit = upsert_claim_audit(
-                    &conn,
+                    &tx,
                     ClaimAuditUpsertInput {
                         id: existing_audit_id,
                         project_id: project_id.clone(),
@@ -2066,16 +2535,17 @@ impl AgentTool for ProposeSectionDraftTool {
                 .map(|(code, _, _)| code.as_str())
                 .collect();
             let existing_section_audits =
-                list_claim_audits(&conn, &project_id, Some(&updated_section.id))?;
+                list_claim_audits(&tx, &project_id, Some(&updated_section.id))?;
             for old in existing_section_audits {
                 if !active_codes.contains(old.claim_code.as_str()) {
-                    conn.execute(
+                    tx.execute(
                         "DELETE FROM claim_audit WHERE id = ?1 AND project_id = ?2",
                         params![&old.id, &project_id],
                     )?;
                 }
             }
 
+            tx.commit()?;
             (updated_section, reset_claims)
         };
 
@@ -2600,8 +3070,8 @@ impl AgentTool for UpsertDatasetSpecTool {
                 },
                 "status": {
                     "type": "string",
-                    "enum": ["draft", "validated", "frozen"],
-                    "description": "Validation lifecycle state (default 'validated' once schema and leakage checks are complete)."
+                    "enum": ["draft", "validated"],
+                    "description": "Validation lifecycle state ('draft' or 'validated'; freezing to 'frozen' requires explicit human confirmation in the UI)."
                 }
             },
             "required": ["name"]
@@ -2623,7 +3093,15 @@ impl AgentTool for UpsertDatasetSpecTool {
             None => None,
         };
         let status = match opt_str(&args, &["status"]) {
-            Some(s) => Some(DatasetSpecStatus::from_db(s)?),
+            Some(s) => {
+                let parsed = DatasetSpecStatus::from_db(s)?;
+                if parsed == DatasetSpecStatus::Frozen {
+                    return Err(tool_access_denied(
+                        "Agents cannot freeze a dataset spec directly (status='frozen' requires explicit human confirmation in the UI); use 'draft' or 'validated'",
+                    ));
+                }
+                Some(parsed)
+            }
             None => None,
         };
 
@@ -3090,9 +3568,18 @@ mod tests {
         let agents = AgentRegistry::builtin();
 
         for name in reg.registered_names() {
+            if name != "propose_section_draft" {
+                assert!(
+                    !is_prose_write_tool(&name),
+                    "Research tool registry must contain ZERO direct prose-write tools beyond gated propose_section_draft (found {name})"
+                );
+            }
+        }
+        let auditor = agents.get("claim-citation-auditor").unwrap();
+        for tool in &auditor.allowed_tools {
             assert!(
-                !is_prose_write_tool(&name),
-                "Research tool registry must contain ZERO prose-write tools (found {name})"
+                !is_prose_write_tool(tool),
+                "claim-citation-auditor must hold ZERO prose-write tools (found {tool})"
             );
         }
 
@@ -4400,5 +4887,184 @@ mod tests {
         let rt2 = ToolRegistry::with_research_tools();
         assert_eq!(rt1.len(), rt2.len());
         assert_eq!(rt1.registered_names(), rt2.registered_names());
+    }
+
+    #[tokio::test]
+    async fn p0_fixes_citation_neighbors_content_same_line_claims_url_encoding_dataset_freeze_and_project_idor() {
+        // 1. Same-line multiple postfix & prefix [claim:C#] markers preserve each sentence distinctly
+        let postfix_md = "Our router cuts latency by 34% {{fact:N001}} [claim:C1]. Peak memory stays under 2% {{fact:N002}} [claim:C2].";
+        let claims = extract_explicit_claims_from_markdown(postfix_md);
+        assert_eq!(claims.len(), 2);
+        assert_eq!(claims[0].0, "C1");
+        assert!(claims[0].1.contains("cuts latency by 34%") && !claims[0].1.contains("Peak memory"));
+        assert_eq!(claims[1].0, "C2");
+        assert!(claims[1].1.contains("Peak memory stays under 2%"));
+
+        let prefix_md = "[claim:C1] First prefix claim. [claim:C2] Second prefix claim.";
+        let p_claims = extract_explicit_claims_from_markdown(prefix_md);
+        assert_eq!(p_claims.len(), 2);
+        assert_eq!(p_claims[0].1, "First prefix claim.");
+        assert_eq!(p_claims[1].1, "Second prefix claim.");
+
+        // 2. URL identifier percent-encoding & path traversal / control char rejection
+        assert!(encode_identifier_for_url_path("10.1000/../admin", true).is_err());
+        assert!(encode_identifier_for_url_path("10.1000/%2e%2e/admin", true).is_err());
+        assert!(encode_identifier_for_url_path("s2_id\r\nX-Inject: 1", false).is_err());
+        let encoded_sici =
+            encode_identifier_for_url_path("DOI:10.1002/(SICI)1097<1>?a=1#b", true).unwrap();
+        assert_eq!(encoded_sici, "DOI:10.1002/%28SICI%291097%3C1%3E%3Fa%3D1%23b");
+
+        // 3. fetch_citation_neighbors & verify_doi_metadata populate full details into ToolOutput.content
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/s2/paper/DOI:10.1000/snowball.seed/references"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "citedPaper": {
+                        "paperId": "s2_nb_1",
+                        "externalIds": { "DOI": "10.1000/prior.work" },
+                        "title": "FlashAttention Snowball Neighbor",
+                        "authors": [{ "name": "Tri Dao" }],
+                        "year": 2023,
+                        "venue": "ICLR",
+                        "citationCount": 512,
+                        "abstract": "IO-aware exact attention algorithm."
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/crossref/10.1000/full.verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "message": {
+                    "DOI": "10.1000/full.verify",
+                    "title": ["Verified Bibliographic Paper"],
+                    "issued": { "date-parts": [[2024]] },
+                    "container-title": ["NeurIPS"],
+                    "author": [{ "given": "Alice", "family": "Smith" }],
+                    "update-to": [{ "type": "retraction", "label": "Retraction notice" }]
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let endpoints = ProviderEndpoints {
+            arxiv_base_url: format!("{}/arxiv", server.uri()),
+            openalex_base_url: format!("{}/openalex", server.uri()),
+            s2_base_url: format!("{}/s2", server.uri()),
+            crossref_base_url: format!("{}/crossref", server.uri()),
+            max_retry_wait_ms: 5,
+        };
+        let reg = ToolRegistry::with_research_tools_and_endpoints(endpoints);
+        let (state, _dir) = test_state();
+        let proj_a = seed_project(&state, "Project A");
+        let proj_b = seed_project(&state, "Project B");
+        let paper_b = {
+            let conn = state.db.lock().unwrap();
+            research_paper_create(
+                &conn,
+                PaperCreateInput {
+                    project_id: Some(proj_b.clone()),
+                    title: "Secret Project B Paper".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id
+        };
+
+        let ctx_a = project_ctx(&state, &proj_a, "literature-scout");
+        let nb_out = reg
+            .dispatch_allowed(
+                &["fetch_citation_neighbors".to_string()],
+                &ToolCall {
+                    id: "nb1".to_string(),
+                    name: "fetch_citation_neighbors".to_string(),
+                    arguments_json: json!({
+                        "externalId": "10.1000/snowball.seed",
+                        "direction": "references"
+                    })
+                    .to_string(),
+                },
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(nb_out.content.contains("doi:10.1000/prior.work"));
+        assert!(nb_out.content.contains("FlashAttention Snowball Neighbor"));
+        assert!(nb_out.content.contains("Tri Dao"));
+        assert!(nb_out.content.contains("ICLR"));
+        assert!(nb_out.content.contains("citations=512"));
+
+        let vd_out = reg
+            .dispatch_allowed(
+                &["verify_doi_metadata".to_string()],
+                &ToolCall {
+                    id: "vd_full".to_string(),
+                    name: "verify_doi_metadata".to_string(),
+                    arguments_json: json!({
+                        "identifier": "10.1000/full.verify",
+                        "expectedYear": 2021
+                    })
+                    .to_string(),
+                },
+                &ctx_a,
+            )
+            .await
+            .unwrap();
+        assert!(vd_out.content.contains("Alice Smith"));
+        assert!(vd_out.content.contains("NeurIPS"));
+        assert!(vd_out.content.contains("isRetracted=true"));
+        assert!(vd_out.content.contains("retractionReason="));
+        assert!(vd_out.content.contains("year_mismatch"));
+
+        // 4. Cross-project projectId & paperId IDOR rejected with tool_access_denied
+        let cross_proj_err = reg
+            .dispatch_allowed(
+                &["list_dataset_specs".to_string()],
+                &ToolCall {
+                    id: "idor1".to_string(),
+                    name: "list_dataset_specs".to_string(),
+                    arguments_json: json!({ "projectId": proj_b }).to_string(),
+                },
+                &ctx_a,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cross_proj_err.code, "tool_access_denied");
+
+        let cross_paper_err = reg
+            .dispatch_allowed(
+                &["read_paper_summary".to_string()],
+                &ToolCall {
+                    id: "idor2".to_string(),
+                    name: "read_paper_summary".to_string(),
+                    arguments_json: json!({ "paperId": paper_b }).to_string(),
+                },
+                &ctx_a,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cross_paper_err.code, "tool_access_denied");
+
+        // 5. Agent cannot set upsert_dataset_spec status='frozen' directly
+        let freeze_err = reg
+            .dispatch_allowed(
+                &["upsert_dataset_spec".to_string()],
+                &ToolCall {
+                    id: "frz1".to_string(),
+                    name: "upsert_dataset_spec".to_string(),
+                    arguments_json: json!({
+                        "name": "ImageNet-Clean",
+                        "status": "frozen"
+                    })
+                    .to_string(),
+                },
+                &ctx_a,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(freeze_err.code, "tool_access_denied");
     }
 }

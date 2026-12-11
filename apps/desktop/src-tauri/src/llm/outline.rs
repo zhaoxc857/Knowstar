@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -17,7 +17,24 @@ use crate::rag::chunker::{ChunkRow, SectionRow};
 use crate::secrets::SecretStore;
 use crate::settings::{self, ModelRole};
 use crate::sidecar::{DocBlock, DocSection, DocTree};
+use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
+
+static OUTLINE_REGEN_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn outline_regen_lock_for_material(material_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = OUTLINE_REGEN_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    Arc::clone(
+        map.entry(material_id.trim().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
 
 const MAX_DIGEST_CHARS: usize = 28_000;
 
@@ -98,29 +115,25 @@ fn resolve_outline_model(
         .clone()
         .unwrap_or_else(|| app_settings.ui_lang.clone());
 
-    for role in [ModelRole::Main, ModelRole::Reasoner] {
-        if let Some(model_ref) = app_settings.roles.get(&role)
-            && let Ok(config) =
-                providers::get_provider_config(conn, secrets, &model_ref.provider_id)
-        {
-            let model_caps =
-                providers::load_model_caps_map(conn, &model_ref.provider_id).unwrap_or_default();
-            let json_mode = model_caps
-                .get(&model_ref.model)
-                .map(|c| c.json)
-                .unwrap_or(false);
-            return Ok(ResolvedOutlineModel {
-                role,
-                config,
-                model_caps,
-                model: model_ref.model.clone(),
-                json_mode,
-                target_lang,
-            });
-        }
-    }
+    let resolved = resolve_role_target(conn, secrets, ModelRole::Fast)
+        .or_else(|_| resolve_role_target(conn, secrets, ModelRole::Main))
+        .or_else(|_| resolve_role_target(conn, secrets, ModelRole::Reasoner))
+        .map_err(|_| AppError::role_not_configured(ModelRole::Main.as_str()))?;
 
-    Err(AppError::role_not_configured(ModelRole::Main.as_str()))
+    let json_mode = resolved
+        .model_caps
+        .get(&resolved.model)
+        .map(|c| c.json)
+        .unwrap_or(false);
+
+    Ok(ResolvedOutlineModel {
+        role: resolved.role,
+        config: resolved.config,
+        model_caps: resolved.model_caps,
+        model: resolved.model,
+        json_mode,
+        target_lang,
+    })
 }
 
 fn clean_pua_and_control(raw: &str) -> String {
@@ -605,6 +618,9 @@ pub async fn regenerate_material_outline(
     state: &Arc<AppState>,
     material_id: String,
 ) -> AppResult<Vec<SectionNode>> {
+    let mat_lock = outline_regen_lock_for_material(&material_id);
+    let _mat_guard = mat_lock.lock().await;
+
     let (mat, page_texts) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let (mat, _) = get_material(&conn, &material_id)?;
@@ -1338,5 +1354,66 @@ mod tests {
             !digest.contains('\u{F070}'),
             "PUA Wingdings glyph should be normalized"
         );
+    }
+
+    #[test]
+    fn resolve_outline_model_prefers_fast_role_and_falls_back_to_main() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let prov = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "OpenAI".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key: Some("sk-fast".to_string()),
+            },
+        )
+        .unwrap();
+
+        let mut roles = HashMap::new();
+        roles.insert(
+            ModelRole::Main,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "gpt-4o".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles: roles.clone(),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        // Fallback to Main when Fast is unconfigured
+        let r_main = resolve_outline_model(&conn, &secrets).unwrap();
+        assert_eq!(r_main.role, ModelRole::Main);
+        assert_eq!(r_main.model, "gpt-4o");
+
+        // Prefers Fast when configured
+        roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: prov.id,
+                model: "gpt-4o-mini".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                roles,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let r_fast = resolve_outline_model(&conn, &secrets).unwrap();
+        assert_eq!(r_fast.role, ModelRole::Fast);
+        assert_eq!(r_fast.model, "gpt-4o-mini");
     }
 }

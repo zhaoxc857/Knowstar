@@ -112,4 +112,33 @@ describe("ModelQuotaCard", () => {
     expect(card).toHaveTextContent("2.0K");
     expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("—");
   });
+
+  it("does not query DeepSeek balance for openai_compatible proxy URLs containing 'deepseek'", async () => {
+    vi.spyOn(api, "providersList").mockResolvedValue([
+      {
+        id: "prov-proxy",
+        name: "OpenRouter Proxy",
+        kind: "openai_compatible",
+        baseUrl: "https://proxy.example.com/deepseek/v1",
+        hasKey: true,
+        models: [],
+      },
+    ]);
+    const balanceSpy = vi.spyOn(api, "providerBalance");
+    vi.spyOn(api, "usageSummary").mockResolvedValue({
+      totalRequests: 1,
+      totalPromptTokens: 500,
+      totalCompletionTokens: 500,
+      todayRequests: 1,
+      todayPromptTokens: 500,
+      todayCompletionTokens: 500,
+      todayCostCny: 0,
+      totalCostCny: 0,
+      byProvider: [],
+    });
+
+    renderWithProviders(<ModelQuotaCard />);
+    await screen.findByText("当前服务商不支持余额查询（仅 DeepSeek 支持）");
+    expect(balanceSpy).not.toHaveBeenCalled();
+  });
 });

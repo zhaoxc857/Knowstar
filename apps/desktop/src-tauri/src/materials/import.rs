@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -185,13 +185,13 @@ struct OldChunkSnapshot {
     page_end: i32,
 }
 
-fn snapshot_old_material_rows_tx(
-    tx: &rusqlite::Transaction<'_>,
+fn snapshot_old_material_rows(
+    conn: &Connection,
     material_id: &str,
 ) -> AppResult<(Vec<OldSectionSnapshot>, Vec<OldChunkSnapshot>)> {
     let mut old_sections = Vec::new();
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "SELECT id, title, page_start, page_end FROM section WHERE material_id = ?1 ORDER BY ord ASC",
         )?;
         let rows = stmt.query_map([material_id], |r| {
@@ -209,7 +209,7 @@ fn snapshot_old_material_rows_tx(
 
     let mut old_chunks = Vec::new();
     {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "SELECT id, section_id, ord, text, page_start, page_end FROM chunk WHERE material_id = ?1 ORDER BY ord ASC",
         )?;
         let rows = stmt.query_map([material_id], |r| {
@@ -368,44 +368,109 @@ fn rewrite_cite_tokens(raw: &str, chunk_id_map: &HashMap<String, String>) -> Opt
     if changed { Some(out) } else { None }
 }
 
-fn remap_material_dependents_tx(
-    tx: &rusqlite::Transaction<'_>,
+fn rewrite_json_value_chunk_refs(
+    val: &mut serde_json::Value,
+    chunk_id_map: &HashMap<String, String>,
+) -> bool {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(new_id) = chunk_id_map.get(trimmed)
+                && new_id != trimmed
+            {
+                *s = new_id.clone();
+                return true;
+            }
+            if let Some(rest) = trimmed.strip_prefix("chunk:") {
+                let (id_part, suffix) = match rest.split_once('|') {
+                    Some((id, suf)) => (id.trim(), Some(suf)),
+                    None => (rest.trim(), None),
+                };
+                if let Some(new_id) = chunk_id_map.get(id_part)
+                    && new_id != id_part
+                {
+                    *s = match suffix {
+                        Some(suf) => format!("chunk:{new_id}|{suf}"),
+                        None => format!("chunk:{new_id}"),
+                    };
+                    return true;
+                }
+            }
+            if let Some(rewritten) = rewrite_cite_tokens(s, chunk_id_map) {
+                *s = rewritten;
+                return true;
+            }
+            false
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= rewrite_json_value_chunk_refs(item, chunk_id_map);
+            }
+            changed
+        }
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                changed |= rewrite_json_value_chunk_refs(v, chunk_id_map);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_json_chunk_refs(
+    raw_json: &str,
+    chunk_id_map: &HashMap<String, String>,
+) -> Option<String> {
+    if raw_json.trim().is_empty() || chunk_id_map.is_empty() {
+        return None;
+    }
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw_json) {
+        if rewrite_json_value_chunk_refs(&mut parsed, chunk_id_map) {
+            return serde_json::to_string(&parsed).ok();
+        }
+        None
+    } else {
+        rewrite_cite_tokens(raw_json, chunk_id_map)
+    }
+}
+
+struct MaterialRemapPlan {
+    sec_pairs: Vec<(String, String)>,
+    chunk_pairs: Vec<(String, String)>,
+    chunk_id_map: HashMap<String, String>,
+}
+
+/// Computes `old_sections -> new_sections` and `old_chunks -> new_chunks` similarity mappings
+/// entirely in memory (outside SQLite write transactions), pre-pruning candidates by page
+/// neighborhood (`+-2` pages) and mapped section before falling back to full scan when needed.
+fn compute_material_remap_plan(
     old_sections: &[OldSectionSnapshot],
     old_chunks: &[OldChunkSnapshot],
     new_sections: &[SectionRow],
     new_chunks: &[ChunkRow],
-) -> AppResult<()> {
+) -> MaterialRemapPlan {
     let mut sec_map: HashMap<String, String> = HashMap::with_capacity(old_sections.len());
+    let mut sec_pairs: Vec<(String, String)> = Vec::with_capacity(old_sections.len());
     if !new_sections.is_empty() {
         for old_sec in old_sections {
             if let Some(target_sec) = best_new_section_for_old(old_sec, new_sections) {
                 sec_map.insert(old_sec.id.clone(), target_sec.id.clone());
-                tx.execute(
-                    "UPDATE knowledge_point SET section_id = ?1 WHERE section_id = ?2",
-                    params![&target_sec.id, &old_sec.id],
-                )?;
-                tx.execute(
-                    "UPDATE question SET section_id = ?1 WHERE section_id = ?2",
-                    params![&target_sec.id, &old_sec.id],
-                )?;
-                tx.execute(
-                    "INSERT INTO artifact_section (artifact_id, section_id, ord)
-                     SELECT artifact_id, ?1, ord FROM artifact_section WHERE section_id = ?2
-                     ON CONFLICT(artifact_id, section_id) DO UPDATE SET ord = MIN(artifact_section.ord, excluded.ord)",
-                    params![&target_sec.id, &old_sec.id],
-                )?;
+                sec_pairs.push((old_sec.id.clone(), target_sec.id.clone()));
             }
         }
     }
 
     if old_chunks.is_empty() || new_chunks.is_empty() {
-        return Ok(());
+        return MaterialRemapPlan {
+            sec_pairs,
+            chunk_pairs: Vec::new(),
+            chunk_id_map: HashMap::new(),
+        };
     }
 
-    let sec_title_by_id: HashMap<&str, &str> = new_sections
-        .iter()
-        .map(|s| (s.id.as_str(), s.title.as_str()))
-        .collect();
     let new_norms: Vec<String> = new_chunks
         .iter()
         .map(|c| normalize_match_text(&c.text))
@@ -415,76 +480,187 @@ fn remap_material_dependents_tx(
         .map(|n| sorted_char_bigrams(n))
         .collect();
 
-    let mut chunk_id_map: HashMap<String, String> = HashMap::with_capacity(old_chunks.len());
-    let mut new_chunk_by_id: HashMap<&str, &ChunkRow> = HashMap::with_capacity(new_chunks.len());
-    for nc in new_chunks {
-        new_chunk_by_id.insert(nc.id.as_str(), nc);
+    let mut by_page: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut by_sec: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, nc) in new_chunks.iter().enumerate() {
+        by_sec.entry(nc.section_id.as_str()).or_default().push(idx);
+        let ps = nc.page_start.max(1);
+        let pe = nc.page_end.max(ps).min(ps.saturating_add(64));
+        for p in ps..=pe {
+            by_page.entry(p).or_default().push(idx);
+        }
     }
 
-    for old_chk in old_chunks {
-        let old_norm = normalize_match_text(&old_chk.text);
-        let old_bg = sorted_char_bigrams(&old_norm);
+    type ChunkMatchRank = (i64, i64, i64, i64, i64, i64);
+    let score_pair = |old_chk: &OldChunkSnapshot,
+                      old_norm: &str,
+                      old_bg: &[(char, char)],
+                      idx: usize|
+     -> (ChunkMatchRank, i64) {
+        let nc = &new_chunks[idx];
         let old_ps = old_chk.page_start.max(1);
         let old_pe = old_chk.page_end.max(old_ps);
-
-        let best = new_chunks.iter().enumerate().max_by_key(|(idx, nc)| {
-            let new_ps = nc.page_start.max(1);
-            let new_pe = nc.page_end.max(new_ps);
-            let page_overlap = i64::from((old_pe.min(new_pe) - old_ps.max(new_ps) + 1).max(0));
-            let page_dist = if page_overlap > 0 {
-                0
-            } else {
-                i64::from((old_ps - new_pe).abs().min((new_ps - old_pe).abs()))
-            };
-            let exact = i64::from(!old_norm.is_empty() && old_norm == new_norms[*idx]);
-            let text_sim = if exact == 1 {
-                2000
-            } else if old_bg.is_empty() || new_bigrams[*idx].is_empty() {
-                0
-            } else {
-                let common = sorted_intersection_len(&old_bg, &new_bigrams[*idx]);
-                let min_len = old_bg.len().min(new_bigrams[*idx].len()).max(1);
-                let sum_len = (old_bg.len() + new_bigrams[*idx].len()).max(1);
-                let containment = (common * 1000) / min_len;
-                let dice = (common * 2000) / sum_len;
-                ((containment + dice) / 2) as i64
-            };
-            let sec_bonus = i64::from(sec_map.get(&old_chk.section_id) == Some(&nc.section_id));
-            let combined_score =
-                text_sim + if page_overlap > 0 { 150 } else { -page_dist * 40 } + sec_bonus * 50;
+        let new_ps = nc.page_start.max(1);
+        let new_pe = nc.page_end.max(new_ps);
+        let page_overlap = i64::from((old_pe.min(new_pe) - old_ps.max(new_ps) + 1).max(0));
+        let page_dist = if page_overlap > 0 {
+            0
+        } else {
+            i64::from((old_ps - new_pe).abs().min((new_ps - old_pe).abs()))
+        };
+        let exact = i64::from(!old_norm.is_empty() && old_norm == new_norms[idx]);
+        let text_sim = if exact == 1 {
+            2000
+        } else if old_bg.is_empty() || new_bigrams[idx].is_empty() {
+            0
+        } else {
+            let common = sorted_intersection_len(old_bg, &new_bigrams[idx]);
+            let min_len = old_bg.len().min(new_bigrams[idx].len()).max(1);
+            let sum_len = (old_bg.len() + new_bigrams[idx].len()).max(1);
+            let containment = (common * 1000) / min_len;
+            let dice = (common * 2000) / sum_len;
+            ((containment + dice) / 2) as i64
+        };
+        let sec_bonus = i64::from(sec_map.get(&old_chk.section_id) == Some(&nc.section_id));
+        let combined_score =
+            text_sim + if page_overlap > 0 { 150 } else { -page_dist * 40 } + sec_bonus * 50;
+        (
             (
                 exact,
                 combined_score,
                 page_overlap,
                 -page_dist,
                 -(old_chk.ord - nc.ord).abs(),
-                -(*idx as i64),
-            )
-        });
+                -(idx as i64),
+            ),
+            text_sim,
+        )
+    };
 
-        if let Some((_, target_chk)) = best {
-            chunk_id_map.insert(old_chk.id.clone(), target_chk.id.clone());
-            tx.execute(
-                "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
-                 SELECT kp_id, ?1, relevance FROM knowledge_point_chunk WHERE chunk_id = ?2
-                 ON CONFLICT(kp_id, chunk_id) DO UPDATE SET relevance = MAX(knowledge_point_chunk.relevance, excluded.relevance)",
-                params![&target_chk.id, &old_chk.id],
-            )?;
+    let mut chunk_pairs = Vec::with_capacity(old_chunks.len());
+    let mut chunk_id_map = HashMap::with_capacity(old_chunks.len());
+    let mut candidate_indices: Vec<usize> = Vec::new();
+    let mut seen_cand: HashSet<usize> = HashSet::new();
+
+    for old_chk in old_chunks {
+        let old_norm = normalize_match_text(&old_chk.text);
+        let old_bg = sorted_char_bigrams(&old_norm);
+        let old_ps = old_chk.page_start.max(1);
+        let old_pe = old_chk.page_end.max(old_ps).min(old_ps.saturating_add(64));
+
+        candidate_indices.clear();
+        seen_cand.clear();
+        for p in (old_ps - 2).max(1)..=old_pe.saturating_add(2) {
+            if let Some(list) = by_page.get(&p) {
+                for &idx in list {
+                    if seen_cand.insert(idx) {
+                        candidate_indices.push(idx);
+                    }
+                }
+            }
+        }
+        if let Some(mapped_sec) = sec_map.get(&old_chk.section_id)
+            && let Some(list) = by_sec.get(mapped_sec.as_str())
+        {
+            for &idx in list {
+                if seen_cand.insert(idx) {
+                    candidate_indices.push(idx);
+                }
+            }
+        }
+
+        let mut best_choice: Option<(usize, ChunkMatchRank, i64)> = None;
+        for &idx in &candidate_indices {
+            let (key, text_sim) = score_pair(old_chk, &old_norm, &old_bg, idx);
+            if best_choice.is_none_or(|(_, cur_k, _)| key > cur_k) {
+                best_choice = Some((idx, key, text_sim));
+            }
+        }
+
+        // Fall back to remaining chunks only when neighborhood/section pruning found no strong text match.
+        let needs_full_fallback = match best_choice {
+            None => true,
+            Some((_, key, text_sim)) => key.0 == 0 && text_sim < 200 && candidate_indices.len() < new_chunks.len(),
+        };
+        if needs_full_fallback {
+            for idx in 0..new_chunks.len() {
+                if seen_cand.contains(&idx) {
+                    continue;
+                }
+                let (key, text_sim) = score_pair(old_chk, &old_norm, &old_bg, idx);
+                if best_choice.is_none_or(|(_, cur_k, _)| key > cur_k) {
+                    best_choice = Some((idx, key, text_sim));
+                }
+            }
+        }
+
+        if let Some((best_idx, _, _)) = best_choice {
+            let target_id = new_chunks[best_idx].id.clone();
+            chunk_pairs.push((old_chk.id.clone(), target_id.clone()));
+            chunk_id_map.insert(old_chk.id.clone(), target_id);
         }
     }
 
-    if chunk_id_map.is_empty() {
+    MaterialRemapPlan {
+        sec_pairs,
+        chunk_pairs,
+        chunk_id_map,
+    }
+}
+
+fn apply_material_remap_plan_tx(
+    tx: &rusqlite::Transaction<'_>,
+    plan: &MaterialRemapPlan,
+    new_sections: &[SectionRow],
+    new_chunks: &[ChunkRow],
+) -> AppResult<()> {
+    for (old_sec_id, target_sec_id) in &plan.sec_pairs {
+        tx.execute(
+            "UPDATE knowledge_point SET section_id = ?1 WHERE section_id = ?2",
+            params![target_sec_id, old_sec_id],
+        )?;
+        tx.execute(
+            "UPDATE question SET section_id = ?1 WHERE section_id = ?2",
+            params![target_sec_id, old_sec_id],
+        )?;
+        tx.execute(
+            "INSERT INTO artifact_section (artifact_id, section_id, ord)
+             SELECT artifact_id, ?1, ord FROM artifact_section WHERE section_id = ?2
+             ON CONFLICT(artifact_id, section_id) DO UPDATE SET ord = MIN(artifact_section.ord, excluded.ord)",
+            params![target_sec_id, old_sec_id],
+        )?;
+    }
+
+    if plan.chunk_id_map.is_empty() {
         return Ok(());
     }
 
-    // Rewrite [[cite:<oldChunkId>]] tokens in artifact.content_md
+    for (old_chk_id, target_chk_id) in &plan.chunk_pairs {
+        tx.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+             SELECT kp_id, ?1, relevance FROM knowledge_point_chunk WHERE chunk_id = ?2
+             ON CONFLICT(kp_id, chunk_id) DO UPDATE SET relevance = MAX(knowledge_point_chunk.relevance, excluded.relevance)",
+            params![target_chk_id, old_chk_id],
+        )?;
+    }
+
+    let chunk_id_map = &plan.chunk_id_map;
+    let sec_title_by_id: HashMap<&str, &str> = new_sections
+        .iter()
+        .map(|s| (s.id.as_str(), s.title.as_str()))
+        .collect();
+    let new_chunk_by_id: HashMap<&str, &ChunkRow> =
+        new_chunks.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    // 1. artifact.content_md
     {
-        let mut stmt = tx.prepare("SELECT id, content_md FROM artifact WHERE content_md LIKE '%cite:%'")?;
+        let mut stmt =
+            tx.prepare("SELECT id, content_md FROM artifact WHERE content_md LIKE '%cite:%'")?;
         let rows: Vec<(String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (art_id, content_md) in rows {
-            if let Some(updated) = rewrite_cite_tokens(&content_md, &chunk_id_map) {
+            if let Some(updated) = rewrite_cite_tokens(&content_md, chunk_id_map) {
                 tx.execute(
                     "UPDATE artifact SET content_md = ?1 WHERE id = ?2",
                     params![updated, art_id],
@@ -493,7 +669,7 @@ fn remap_material_dependents_tx(
         }
     }
 
-    // Rewrite [[cite:<oldChunkId>]] tokens and citations_json in tutor_message
+    // 2. tutor_message.content & citations_json
     {
         let mut stmt = tx.prepare(
             "SELECT id, content, citations_json FROM tutor_message
@@ -503,7 +679,7 @@ fn remap_material_dependents_tx(
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (msg_id, content, citations_json) in rows {
-            let new_content = rewrite_cite_tokens(&content, &chunk_id_map);
+            let new_content = rewrite_cite_tokens(&content, chunk_id_map);
             let mut new_citations_json: Option<String> = None;
             if let Some(ref raw_json) = citations_json
                 && !raw_json.trim().is_empty()
@@ -512,14 +688,26 @@ fn remap_material_dependents_tx(
                 let mut json_changed = false;
                 for item in &mut items {
                     if let Some(obj) = item.as_object_mut()
-                        && let Some(old_cid) = obj.get("chunkId").and_then(|v| v.as_str()).map(ToOwned::to_owned)
+                        && let Some(old_cid) = obj
+                            .get("chunkId")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned)
                         && let Some(new_cid) = chunk_id_map.get(&old_cid)
                         && let Some(nc) = new_chunk_by_id.get(new_cid.as_str())
                     {
-                        obj.insert("chunkId".to_string(), serde_json::Value::String(nc.id.clone()));
-                        obj.insert("sectionId".to_string(), serde_json::Value::String(nc.section_id.clone()));
+                        obj.insert(
+                            "chunkId".to_string(),
+                            serde_json::Value::String(nc.id.clone()),
+                        );
+                        obj.insert(
+                            "sectionId".to_string(),
+                            serde_json::Value::String(nc.section_id.clone()),
+                        );
                         if let Some(sec_title) = sec_title_by_id.get(nc.section_id.as_str()) {
-                            obj.insert("sectionTitle".to_string(), serde_json::Value::String((*sec_title).to_string()));
+                            obj.insert(
+                                "sectionTitle".to_string(),
+                                serde_json::Value::String((*sec_title).to_string()),
+                            );
                         }
                         obj.insert("pageStart".to_string(), serde_json::json!(nc.page_start));
                         obj.insert("pageEnd".to_string(), serde_json::json!(nc.page_end));
@@ -554,7 +742,7 @@ fn remap_material_dependents_tx(
         }
     }
 
-    // Rewrite [[cite:<oldChunkId>]] tokens in flashcard front/back if present
+    // 3. flashcard.front / back
     {
         let mut stmt = tx.prepare(
             "SELECT id, front, back FROM flashcard WHERE front LIKE '%cite:%' OR back LIKE '%cite:%'",
@@ -563,8 +751,8 @@ fn remap_material_dependents_tx(
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (fc_id, front, back) in rows {
-            let new_front = rewrite_cite_tokens(&front, &chunk_id_map);
-            let new_back = rewrite_cite_tokens(&back, &chunk_id_map);
+            let new_front = rewrite_cite_tokens(&front, chunk_id_map);
+            let new_back = rewrite_cite_tokens(&back, chunk_id_map);
             if new_front.is_some() || new_back.is_some() {
                 tx.execute(
                     "UPDATE flashcard SET front = ?1, back = ?2 WHERE id = ?3",
@@ -574,7 +762,27 @@ fn remap_material_dependents_tx(
         }
     }
 
-    // Rewrite [[cite:<oldChunkId>]] tokens in question stem/explanation if present
+    // 4. review_card.front / back
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, front, back FROM review_card WHERE front LIKE '%cite:%' OR back LIKE '%cite:%'",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (rc_id, front, back) in rows {
+            let new_front = rewrite_cite_tokens(&front, chunk_id_map);
+            let new_back = rewrite_cite_tokens(&back, chunk_id_map);
+            if new_front.is_some() || new_back.is_some() {
+                tx.execute(
+                    "UPDATE review_card SET front = ?1, back = ?2 WHERE id = ?3",
+                    params![new_front.unwrap_or(front), new_back.unwrap_or(back), rc_id],
+                )?;
+            }
+        }
+    }
+
+    // 5. question.stem / explanation
     {
         let mut stmt = tx.prepare(
             "SELECT id, stem, explanation FROM question WHERE stem LIKE '%cite:%' OR explanation LIKE '%cite:%'",
@@ -583,14 +791,302 @@ fn remap_material_dependents_tx(
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         for (q_id, stem, explanation) in rows {
-            let new_stem = rewrite_cite_tokens(&stem, &chunk_id_map);
+            let new_stem = rewrite_cite_tokens(&stem, chunk_id_map);
             let new_expl = explanation
                 .as_deref()
-                .and_then(|e| rewrite_cite_tokens(e, &chunk_id_map));
+                .and_then(|e| rewrite_cite_tokens(e, chunk_id_map));
             if new_stem.is_some() || new_expl.is_some() {
                 tx.execute(
                     "UPDATE question SET stem = ?1, explanation = ?2 WHERE id = ?3",
                     params![new_stem.unwrap_or(stem), new_expl.or(explanation), q_id],
+                )?;
+            }
+        }
+    }
+
+    // 6. mistake (stem, error_reason, diagnosis, notes, flawed_rule, invariant_rule)
+    {
+        type MistakeRow = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut stmt = tx.prepare(
+            "SELECT id, stem, error_reason, diagnosis, notes, flawed_rule, invariant_rule
+             FROM mistake
+             WHERE stem LIKE '%cite:%'
+                OR error_reason LIKE '%cite:%'
+                OR diagnosis LIKE '%cite:%'
+                OR notes LIKE '%cite:%'
+                OR flawed_rule LIKE '%cite:%'
+                OR invariant_rule LIKE '%cite:%'",
+        )?;
+        let rows: Vec<MistakeRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (m_id, stem, reason, diag, notes, flawed, invariant) in rows {
+            let new_stem = rewrite_cite_tokens(&stem, chunk_id_map);
+            let new_reason = reason
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_diag = diag
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_notes = notes
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_flawed = flawed
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_invariant = invariant
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            if new_stem.is_some()
+                || new_reason.is_some()
+                || new_diag.is_some()
+                || new_notes.is_some()
+                || new_flawed.is_some()
+                || new_invariant.is_some()
+            {
+                tx.execute(
+                    "UPDATE mistake
+                     SET stem = ?1, error_reason = ?2, diagnosis = ?3,
+                         notes = ?4, flawed_rule = ?5, invariant_rule = ?6
+                     WHERE id = ?7",
+                    params![
+                        new_stem.unwrap_or(stem),
+                        new_reason.or(reason),
+                        new_diag.or(diag),
+                        new_notes.or(notes),
+                        new_flawed.or(flawed),
+                        new_invariant.or(invariant),
+                        m_id
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // 7. Research blackboard: manuscript_section (draft_md, outline_json)
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, draft_md, outline_json
+             FROM manuscript_section
+             WHERE draft_md LIKE '%cite:%' OR outline_json LIKE '%cite:%'",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (ms_id, draft_md, outline_json) in rows {
+            let new_draft = rewrite_cite_tokens(&draft_md, chunk_id_map);
+            let new_outline = rewrite_json_chunk_refs(&outline_json, chunk_id_map);
+            if new_draft.is_some() || new_outline.is_some() {
+                tx.execute(
+                    "UPDATE manuscript_section SET draft_md = ?1, outline_json = ?2 WHERE id = ?3",
+                    params![
+                        new_draft.unwrap_or(draft_md),
+                        new_outline.unwrap_or(outline_json),
+                        ms_id
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // 8. Research blackboard: paper_evidence
+    {
+        type EvidenceRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+        );
+        let mut stmt = tx.prepare(
+            "SELECT id, problem, method, assumptions, datasets, baselines,
+                    metrics_json, limitations, risk_of_bias
+             FROM paper_evidence
+             WHERE problem LIKE '%cite:%'
+                OR method LIKE '%cite:%'
+                OR assumptions LIKE '%cite:%'
+                OR datasets LIKE '%cite:%'
+                OR baselines LIKE '%cite:%'
+                OR metrics_json LIKE '%cite:%'
+                OR limitations LIKE '%cite:%'
+                OR risk_of_bias LIKE '%cite:%'",
+        )?;
+        let rows: Vec<EvidenceRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (pe_id, prob, meth, assump, ds, base, metrics_json, lim, bias) in rows {
+            let new_prob = prob
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_meth = meth
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_assump = assump
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_ds = ds
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_base = base
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_metrics = rewrite_json_chunk_refs(&metrics_json, chunk_id_map);
+            let new_lim = lim
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_bias = bias
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            if new_prob.is_some()
+                || new_meth.is_some()
+                || new_assump.is_some()
+                || new_ds.is_some()
+                || new_base.is_some()
+                || new_metrics.is_some()
+                || new_lim.is_some()
+                || new_bias.is_some()
+            {
+                tx.execute(
+                    "UPDATE paper_evidence
+                     SET problem = ?1, method = ?2, assumptions = ?3, datasets = ?4,
+                         baselines = ?5, metrics_json = ?6, limitations = ?7, risk_of_bias = ?8
+                     WHERE id = ?9",
+                    params![
+                        new_prob.or(prob),
+                        new_meth.or(meth),
+                        new_assump.or(assump),
+                        new_ds.or(ds),
+                        new_base.or(base),
+                        new_metrics.unwrap_or(metrics_json),
+                        new_lim.or(lim),
+                        new_bias.or(bias),
+                        pe_id
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // 9. Research blackboard: claim_audit (claim_text, evidence_links_json, auditor_note, review_items_json)
+    {
+        type AuditRow = (String, String, String, String, Option<String>, String);
+        let mut stmt = tx.prepare(
+            "SELECT id, claim_text, claim_hash, evidence_links_json, auditor_note, review_items_json
+             FROM claim_audit
+             WHERE claim_text LIKE '%cite:%'
+                OR auditor_note LIKE '%cite:%'
+                OR evidence_links_json != '[]'
+                OR review_items_json != '[]'",
+        )?;
+        let rows: Vec<AuditRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (ca_id, claim_text, claim_hash, links_json, auditor_note, review_json) in rows {
+            let new_claim = rewrite_cite_tokens(&claim_text, chunk_id_map);
+            let new_links = rewrite_json_chunk_refs(&links_json, chunk_id_map);
+            let new_note = auditor_note
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_review = rewrite_json_chunk_refs(&review_json, chunk_id_map);
+            if new_claim.is_some()
+                || new_links.is_some()
+                || new_note.is_some()
+                || new_review.is_some()
+            {
+                let next_claim_hash = if let Some(ref updated_claim) = new_claim {
+                    let old_sha = format!("{:x}", Sha256::digest(claim_text.as_bytes()));
+                    if claim_hash == old_sha {
+                        format!("{:x}", Sha256::digest(updated_claim.as_bytes()))
+                    } else {
+                        claim_hash
+                    }
+                } else {
+                    claim_hash
+                };
+                tx.execute(
+                    "UPDATE claim_audit
+                     SET claim_text = ?1, claim_hash = ?2, evidence_links_json = ?3,
+                         auditor_note = ?4, review_items_json = ?5
+                     WHERE id = ?6",
+                    params![
+                        new_claim.unwrap_or(claim_text),
+                        next_claim_hash,
+                        new_links.unwrap_or(links_json),
+                        new_note.or(auditor_note),
+                        new_review.unwrap_or(review_json),
+                        ca_id
+                    ],
+                )?;
+            }
+        }
+    }
+
+    // 10. Research Hub: paper_note (quote_text, content_md)
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, quote_text, content_md
+             FROM paper_note
+             WHERE content_md LIKE '%cite:%' OR quote_text LIKE '%cite:%'",
+        )?;
+        let rows: Vec<(String, Option<String>, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (pn_id, quote_text, content_md) in rows {
+            let new_quote = quote_text
+                .as_deref()
+                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
+            let new_content = rewrite_cite_tokens(&content_md, chunk_id_map);
+            if new_quote.is_some() || new_content.is_some() {
+                tx.execute(
+                    "UPDATE paper_note SET quote_text = ?1, content_md = ?2 WHERE id = ?3",
+                    params![
+                        new_quote.or(quote_text),
+                        new_content.unwrap_or(content_md),
+                        pn_id
+                    ],
                 )?;
             }
         }
@@ -857,17 +1353,18 @@ fn cleanup_failed_import(
     asset_dir: Option<&Path>,
 ) {
     let now = now_millis();
+    let mut keep_dest_file_for_reindex = false;
     if let Some(mid) = material_id {
         if created_implicit_course_id.is_some() {
             let _ = conn.execute(
                 "UPDATE material SET parse_status = 'failed', deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
                 params![mid, now],
             );
-        } else {
-            let _ = conn.execute(
-                "UPDATE material SET parse_status = 'failed', updated_at = ?2 WHERE id = ?1",
-                params![mid, now],
-            );
+        } else if let Ok(changed) = conn.execute(
+            "UPDATE material SET parse_status = 'failed', updated_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+            params![mid, now],
+        ) {
+            keep_dest_file_for_reindex = changed > 0;
         }
     }
     if let Some(cid) = created_implicit_course_id {
@@ -885,7 +1382,11 @@ fn cleanup_failed_import(
             );
         }
     }
-    remove_import_files(dest_file, asset_dir);
+    if keep_dest_file_for_reindex {
+        remove_import_files(None, asset_dir);
+    } else {
+        remove_import_files(dest_file, asset_dir);
+    }
 }
 
 struct CacheHydrationParams<'a> {
@@ -925,14 +1426,74 @@ fn hydrate_from_cache(
         }
     }
 
+    let target_material_id_preview = req
+        .existing_material
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| req.material_id.to_string());
+
     let mut sec_id_map: HashMap<String, String> = HashMap::with_capacity(cache.sections.len());
     for sec in &cache.sections {
         sec_id_map.insert(sec.id.clone(), Uuid::now_v7().to_string());
     }
 
+    let mut prepared_sections: Vec<SectionRow> = Vec::with_capacity(cache.sections.len());
+    for sec in &cache.sections {
+        let new_sec_id = sec_id_map
+            .get(&sec.id)
+            .cloned()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        let new_parent_id = sec
+            .parent_id
+            .as_ref()
+            .and_then(|pid| sec_id_map.get(pid).cloned());
+        prepared_sections.push(SectionRow {
+            id: new_sec_id,
+            material_id: target_material_id_preview.clone(),
+            parent_id: new_parent_id,
+            ord: sec.ord,
+            level: sec.level,
+            title: sec.title.clone(),
+            page_start: sec.page_start,
+            page_end: sec.page_end,
+        });
+    }
+
+    let mut prepared_chunks: Vec<ChunkRow> = Vec::with_capacity(cache.chunks.len());
+    for chunk in &cache.chunks {
+        let new_chunk_id = Uuid::now_v7().to_string();
+        let new_sec_id = sec_id_map
+            .get(&chunk.section_id)
+            .cloned()
+            .unwrap_or_else(|| chunk.section_id.clone());
+        prepared_chunks.push(ChunkRow {
+            id: new_chunk_id,
+            section_id: new_sec_id,
+            material_id: target_material_id_preview.clone(),
+            ord: chunk.ord,
+            text: chunk.text.clone(),
+            page_start: chunk.page_start,
+            page_end: chunk.page_end,
+            bbox_json: chunk.bbox_json.clone(),
+            token_count: chunk.token_count,
+        });
+    }
+
+    // Precompute old -> new section/chunk similarity mappings BEFORE starting the SQLite write transaction.
+    let precomputed_remap = if let Some(existing) = req.existing_material {
+        let (old_sections, old_chunks) = snapshot_old_material_rows(conn, &existing.id)?;
+        let plan = compute_material_remap_plan(
+            &old_sections,
+            &old_chunks,
+            &prepared_sections,
+            &prepared_chunks,
+        );
+        Some((old_sections, old_chunks, plan))
+    } else {
+        None
+    };
+
     let tx = conn.transaction()?;
 
-    let mut old_snapshot: Option<(Vec<OldSectionSnapshot>, Vec<OldChunkSnapshot>)> = None;
     let (target_material_id, target_course_id, old_files) = match req.existing_material {
         Some(existing) => {
             let active_state: Option<(Option<i64>, Option<i64>)> = tx
@@ -960,7 +1521,6 @@ fn hydrate_from_cache(
                     old_slide_paths.push(r?);
                 }
             }
-            old_snapshot = Some(snapshot_old_material_rows_tx(&tx, &existing.id)?);
             tx.execute("DELETE FROM chunk_vec WHERE material_id = ?1", [&existing.id])?;
             tx.execute(
                 "DELETE FROM material_slide WHERE material_id = ?1",
@@ -1031,23 +1591,14 @@ fn hydrate_from_cache(
         }
     };
 
-    let mut inserted_sections: Vec<SectionRow> = Vec::with_capacity(cache.sections.len());
-    for sec in &cache.sections {
-        let new_sec_id = sec_id_map
-            .get(&sec.id)
-            .cloned()
-            .unwrap_or_else(|| Uuid::now_v7().to_string());
-        let new_parent_id = sec
-            .parent_id
-            .as_ref()
-            .and_then(|pid| sec_id_map.get(pid).cloned());
+    for sec in &prepared_sections {
         tx.execute(
             "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                new_sec_id,
+                sec.id,
                 target_material_id,
-                new_parent_id,
+                sec.parent_id,
                 sec.ord,
                 sec.level,
                 sec.title,
@@ -1055,16 +1606,6 @@ fn hydrate_from_cache(
                 sec.page_end,
             ],
         )?;
-        inserted_sections.push(SectionRow {
-            id: new_sec_id,
-            material_id: target_material_id.clone(),
-            parent_id: new_parent_id,
-            ord: sec.ord,
-            level: sec.level,
-            title: sec.title.clone(),
-            page_start: sec.page_start,
-            page_end: sec.page_end,
-        });
     }
 
     for slide in &copied_slides {
@@ -1075,20 +1616,14 @@ fn hydrate_from_cache(
         )?;
     }
 
-    let mut inserted_chunks: Vec<ChunkRow> = Vec::with_capacity(cache.chunks.len());
     let stride = EMBEDDING_DIM * 4;
-    for (idx, chunk) in cache.chunks.iter().enumerate() {
-        let new_chunk_id = Uuid::now_v7().to_string();
-        let new_sec_id = sec_id_map
-            .get(&chunk.section_id)
-            .cloned()
-            .unwrap_or_else(|| chunk.section_id.clone());
+    for (idx, chunk) in prepared_chunks.iter().enumerate() {
         tx.execute(
             "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
-                new_chunk_id,
-                new_sec_id,
+                chunk.id,
+                chunk.section_id,
                 target_material_id,
                 chunk.ord,
                 chunk.text,
@@ -1104,29 +1639,12 @@ fn hydrate_from_cache(
         let emb_bytes = &cache.embeddings_blob[start..end];
         tx.execute(
             "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
-            params![new_chunk_id, target_material_id, emb_bytes],
+            params![chunk.id, target_material_id, emb_bytes],
         )?;
-        inserted_chunks.push(ChunkRow {
-            id: new_chunk_id,
-            section_id: new_sec_id,
-            material_id: target_material_id.clone(),
-            ord: chunk.ord,
-            text: chunk.text.clone(),
-            page_start: chunk.page_start,
-            page_end: chunk.page_end,
-            bbox_json: chunk.bbox_json.clone(),
-            token_count: chunk.token_count,
-        });
     }
 
-    if let Some((old_sections, old_chunks)) = old_snapshot {
-        remap_material_dependents_tx(
-            &tx,
-            &old_sections,
-            &old_chunks,
-            &inserted_sections,
-            &inserted_chunks,
-        )?;
+    if let Some((old_sections, old_chunks, remap_plan)) = precomputed_remap {
+        apply_material_remap_plan_tx(&tx, &remap_plan, &prepared_sections, &prepared_chunks)?;
         for old_chk in &old_chunks {
             tx.execute("DELETE FROM chunk WHERE id = ?1", [&old_chk.id])?;
         }
@@ -1209,6 +1727,25 @@ where
     res
 }
 
+fn import_scope_lock_prefix(conn: &Connection, cid: &str) -> AppResult<String> {
+    let raw_implicit: Option<i64> = conn
+        .query_row(
+            "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
+            [cid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw_implicit {
+        None => Err(AppError::course_not_found(cid)),
+        Some(2) => Ok("research_library".to_string()),
+        Some(_) if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID => {
+            Ok("research_library".to_string())
+        }
+        Some(1) => Ok("implicit".to_string()),
+        Some(_) => Ok(format!("course:{cid}")),
+    }
+}
+
 async fn import_material_inner<F>(
     state: &Arc<AppState>,
     path: String,
@@ -1230,12 +1767,7 @@ where
     let lock_key = if let Some(ref existing_id) = force_existing_id {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let (mat, _) = get_material(&conn, existing_id)?;
-        let course = get_course(&conn, &mat.course_id)?;
-        let scope_key = if course.is_implicit {
-            "implicit".to_string()
-        } else {
-            format!("course:{}", mat.course_id)
-        };
+        let scope_key = import_scope_lock_prefix(&conn, &mat.course_id)?;
         format!("{scope_key}:{}", mat.sha256)
     } else {
         let src_path_pre = PathBuf::from(path.trim());
@@ -1251,12 +1783,7 @@ where
 
         let scope_key = if let Some(ref cid) = requested_course_id {
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            let course = get_course(&conn, cid)?;
-            if course.is_implicit {
-                "implicit".to_string()
-            } else {
-                format!("course:{cid}")
-            }
+            import_scope_lock_prefix(&conn, cid)?
         } else {
             "implicit".to_string()
         };
@@ -1437,6 +1964,7 @@ where
         .as_ref()
         .map(|m| m.id.clone())
         .unwrap_or_else(|| run_id.clone());
+    let is_slides_kind = matches!(kind, MaterialKind::Pptx | MaterialKind::Ppt);
     let materials_dir = state.data_dir.join("materials");
     let asset_dir = materials_dir.join(&run_id);
     let slides_out_dir = asset_dir.join("slides");
@@ -1444,8 +1972,13 @@ where
     let dest_file = materials_dir.join(format!("{run_id}.{ext}"));
 
     let init_res: AppResult<(String, Option<String>)> = (|| {
-        std::fs::create_dir_all(&slides_out_dir)?;
-        std::fs::create_dir_all(&images_out_dir)?;
+        std::fs::create_dir_all(&materials_dir)?;
+        if is_slides_kind {
+            std::fs::create_dir_all(&slides_out_dir)?;
+        }
+        if want_vision {
+            std::fs::create_dir_all(&images_out_dir)?;
+        }
         std::fs::copy(&src_path, &dest_file)?;
 
         if let Some(ref existing) = upgrading_existing {
@@ -1540,8 +2073,12 @@ where
         path: dest_file.to_string_lossy().into_owned(),
         kind: Some(kind.as_str().to_string()),
         ocr: Some("auto".to_string()),
-        render_slides: Some(matches!(kind, MaterialKind::Pptx | MaterialKind::Ppt)),
-        slides_out_dir: Some(slides_out_dir.to_string_lossy().into_owned()),
+        render_slides: Some(is_slides_kind),
+        slides_out_dir: if is_slides_kind {
+            Some(slides_out_dir.to_string_lossy().into_owned())
+        } else {
+            None
+        },
         images_out_dir: if want_vision {
             Some(images_out_dir.to_string_lossy().into_owned())
         } else {
@@ -1593,6 +2130,18 @@ where
         },
     )
     .await;
+
+    // Immediately clean up temporary extracted figure images after Vision enrichment completes;
+    // keep `slides/` only for PPT/PPTX slide decks.
+    if images_out_dir.exists() {
+        let _ = std::fs::remove_dir_all(&images_out_dir);
+    }
+    if !is_slides_kind {
+        if slides_out_dir.exists() {
+            let _ = std::fs::remove_dir_all(&slides_out_dir);
+        }
+        let _ = std::fs::remove_dir(&asset_dir);
+    }
 
     let mut warnings = doctree.warnings.clone();
     for (code, message) in &vision_outcome.warnings {
@@ -1727,6 +2276,18 @@ where
         })
         .collect();
 
+    // Precompute old -> new section/chunk similarity mappings OUTSIDE state.db.lock() and BEFORE opening the SQLite write transaction.
+    let precomputed_remap = if upgrading_existing.is_some() {
+        let (old_sections, old_chunks) = {
+            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            snapshot_old_material_rows(&conn, &target_material_id)?
+        };
+        let plan = compute_material_remap_plan(&old_sections, &old_chunks, &sections, &chunks);
+        Some((old_sections, old_chunks, plan))
+    } else {
+        None
+    };
+
     let persist_res: AppResult<(Material, Option<SupersededFiles>)> = (|| {
         let warnings_json = serde_json::to_string(&warnings)?;
         let sections_json = serde_json::to_string(&sections)?;
@@ -1752,7 +2313,6 @@ where
             _ => return Err(AppError::material_not_found(&target_material_id)),
         }
 
-        let mut old_snapshot: Option<(Vec<OldSectionSnapshot>, Vec<OldChunkSnapshot>)> = None;
         let old_files = if let Some(ref existing) = upgrading_existing {
             let mut old_slide_paths = Vec::new();
             {
@@ -1764,7 +2324,6 @@ where
                     old_slide_paths.push(r?);
                 }
             }
-            old_snapshot = Some(snapshot_old_material_rows_tx(&tx, &target_material_id)?);
             tx.execute(
                 "DELETE FROM chunk_vec WHERE material_id = ?1",
                 [&target_material_id],
@@ -1829,14 +2388,8 @@ where
             )?;
         }
 
-        if let Some((old_sections, old_chunks)) = old_snapshot {
-            remap_material_dependents_tx(
-                &tx,
-                &old_sections,
-                &old_chunks,
-                &sections,
-                &chunks,
-            )?;
+        if let Some((old_sections, old_chunks, remap_plan)) = precomputed_remap {
+            apply_material_remap_plan_tx(&tx, &remap_plan, &sections, &chunks)?;
             for old_chk in &old_chunks {
                 tx.execute("DELETE FROM chunk WHERE id = ?1", [&old_chk.id])?;
             }
@@ -3420,5 +3973,284 @@ mod tests {
         let conn = state.db.lock().unwrap();
         let listed = material_list(&conn, Some(&course.id), false).unwrap();
         assert_eq!(listed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_explicit_course_import_preserves_dest_file_for_reindex_and_remaps_all_citations() {
+        use std::sync::atomic::AtomicBool;
+
+        struct RecoverableSidecar {
+            fail_parse: AtomicBool,
+        }
+
+        impl SidecarClient for RecoverableSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async {
+                    Ok(SidecarInfo {
+                        version: "0.1.0".to_string(),
+                        python: "3.12.0".to_string(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn parse(
+                &self,
+                params: ParseParams,
+                _progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                let fail = self.fail_parse.load(Ordering::SeqCst);
+                let images_dir = params.images_out_dir.clone();
+                let slides_dir = params.slides_out_dir.clone();
+                Box::pin(async move {
+                    // Non-PPTX PDF must NOT pass slides_out_dir
+                    assert!(slides_dir.is_none());
+                    if let Some(ref idir) = images_dir {
+                        let _ = std::fs::write(Path::new(idir).join("fig1.png"), b"\x89PNG\r\n\x1a\n");
+                    }
+                    if fail {
+                        return Err(AppError::parse_failed("temporary parse crash"));
+                    }
+                    Ok(DocTree {
+                        title: "Recoverable Paper".to_string(),
+                        kind: "pdf".to_string(),
+                        lang: Some("en".to_string()),
+                        page_count: 2,
+                        warnings: vec![],
+                        sections: vec![DocSection {
+                            title: "Methods".to_string(),
+                            level: 1,
+                            page_start: 1,
+                            page_end: 2,
+                            children: vec![],
+                            blocks: vec![DocBlock {
+                                block_type: "text".to_string(),
+                                text: Some("Spectral attention theorem and proof details.".to_string()),
+                                page: 1,
+                                bbox: None,
+                                source: Some("native".to_string()),
+                                image_path: None,
+                                slide_image_path: None,
+                            }],
+                        }],
+                    })
+                })
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                Box::pin(async { Ok(OcrResponse { results: vec![] }) })
+            }
+            fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                Box::pin(async move {
+                    let embeddings = params
+                        .texts
+                        .iter()
+                        .map(|_| {
+                            let mut v = vec![0.0_f32; EMBEDDING_DIM];
+                            v[0] = 1.0;
+                            v
+                        })
+                        .collect();
+                    Ok(EmbedResponse {
+                        embeddings,
+                        dim: EMBEDDING_DIM,
+                    })
+                })
+            }
+            fn export_anki(
+                &self,
+                _params: crate::sidecar::ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let src_pdf = dir.path().join("external_upload.pdf");
+        std::fs::write(&src_pdf, b"%PDF-1.4 recoverable explicit import").unwrap();
+
+        let sidecar = Arc::new(RecoverableSidecar {
+            fail_parse: AtomicBool::new(true),
+        });
+        let state = make_test_state(dir.path(), Arc::clone(&sidecar) as Arc<dyn SidecarClient>);
+        let course = {
+            let conn = state.db.lock().unwrap();
+            crate::research::ensure_research_library_course(&conn).unwrap();
+            assert_eq!(
+                import_scope_lock_prefix(&conn, crate::research::RESEARCH_LIBRARY_COURSE_ID).unwrap(),
+                "research_library"
+            );
+            course_create(&conn, "Explicit Course", None).unwrap()
+        };
+
+        // 1. Explicit course import fails -> failed DB row is kept AND dest_file stays on disk!
+        let err = import_material(
+            &state,
+            src_pdf.to_string_lossy().into_owned(),
+            Some(course.id.clone()),
+            Some(true),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "parse_failed");
+        // Even if the user deletes the original external upload, reindex must succeed from preserved dest_file!
+        std::fs::remove_file(&src_pdf).unwrap();
+
+        let failed_mat = {
+            let conn = state.db.lock().unwrap();
+            let mats = crate::materials::material_list(&conn, Some(&course.id), false).unwrap();
+            assert_eq!(mats.len(), 1);
+            assert_eq!(mats[0].parse_status, ParseStatus::Failed);
+            assert!(Path::new(&mats[0].file_path).is_file());
+            mats[0].clone()
+        };
+
+        // 2. Reindex recovers the failed material -> ready, and cleans up temp images/ directory!
+        sidecar.fail_parse.store(false, Ordering::SeqCst);
+        let recovered = reindex_material(&state, failed_mat.id.clone(), Some(true), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(recovered.id, failed_mat.id);
+        assert_eq!(recovered.parse_status, ParseStatus::Ready);
+
+        // Verify no leftover temp `images/` or empty `slides/` subdirectories exist under data_dir/materials
+        for entry in std::fs::read_dir(dir.path().join("materials")).unwrap() {
+            let p = entry.unwrap().path();
+            assert!(
+                !p.is_dir(),
+                "non-PPTX import must clean up temp asset dir (images/slides): {:?}",
+                p
+            );
+        }
+
+        // 3. Seed review_card, mistake, and research blackboard rows referencing old chunk ID, then reindex
+        let old_chk: String = {
+            let conn = state.db.lock().unwrap();
+            let cid: String = conn
+                .query_row(
+                    "SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1",
+                    [&recovered.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO review_card (id, course_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
+                 VALUES ('rc_cite', ?1, 'Front', ?2, 'new', 0, 0, 0.0, 0.0, ?3, ?3, ?3)",
+                params![course.id, format!("See [[cite:{cid}|p.1]]"), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mistake (id, course_id, status, error_type, stem, flawed_rule, invariant_rule, created_at, updated_at)
+                 VALUES ('mis_cite', ?1, 'open', 'knowledge_gap', ?2, ?3, ?4, ?5, ?5)",
+                params![
+                    course.id,
+                    format!("Stem [[cite:{cid}|p.1]]"),
+                    format!("Flaw [[cite:{cid}]]"),
+                    format!("Rule [[cite:{cid}]]"),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO research_project (id, title, created_at, updated_at) VALUES ('rp_1', 'Proj', ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper (id, material_id, title, created_at, updated_at) VALUES ('pp_1', ?1, 'Paper', ?2, ?2)",
+                params![recovered.id, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_note (id, paper_id, page_number, quote_text, content_md, created_at, updated_at)
+                 VALUES ('pn_1', 'pp_1', 1, ?1, ?2, ?3, ?3)",
+                params![format!("Quote [[cite:{cid}]]"), format!("Body [[cite:{cid}|p.1]]"), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO manuscript_section (id, project_id, ord, slug, title, draft_md, updated_at)
+                 VALUES ('ms_1', 'rp_1', 0, 'intro', 'Intro', ?1, ?2)",
+                params![format!("Draft [[cite:{cid}|p.1]]"), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_evidence (id, project_id, paper_id, method, metrics_json, updated_at)
+                 VALUES ('pe_1', 'rp_1', 'pp_1', ?1, ?2, ?3)",
+                params![
+                    format!("Method [[cite:{cid}]]"),
+                    serde_json::json!([{"metric": "acc", "source": format!("[[cite:{cid}]]")}]).to_string(),
+                    now
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO claim_audit (id, project_id, section_id, claim_code, claim_text, claim_hash, evidence_links_json, auditor_note, updated_at)
+                 VALUES ('ca_1', 'rp_1', 'ms_1', 'C01', ?1, 'h1', ?2, ?3, ?4)",
+                params![
+                    format!("Claim [[cite:{cid}]]"),
+                    serde_json::json!([format!("chunk:{cid}")]).to_string(),
+                    format!("Note [[cite:{cid}]]"),
+                    now
+                ],
+            )
+            .unwrap();
+            cid
+        };
+
+        let _ = reindex_material(&state, recovered.id.clone(), Some(false), |_| {})
+            .await
+            .unwrap();
+
+        let conn = state.db.lock().unwrap();
+        let new_chk: String = conn
+            .query_row(
+                "SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1",
+                [&recovered.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(new_chk, old_chk);
+
+        let rc_back: String = conn
+            .query_row("SELECT back FROM review_card WHERE id = 'rc_cite'", [], |r| r.get(0))
+            .unwrap();
+        assert!(rc_back.contains(&format!("[[cite:{new_chk}|p.1]]")));
+
+        let (m_stem, m_flaw, m_inv): (String, String, String) = conn
+            .query_row(
+                "SELECT stem, flawed_rule, invariant_rule FROM mistake WHERE id = 'mis_cite'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(m_stem.contains(&new_chk) && m_flaw.contains(&new_chk) && m_inv.contains(&new_chk));
+
+        let pn_body: String = conn
+            .query_row("SELECT content_md FROM paper_note WHERE id = 'pn_1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(pn_body.contains(&format!("[[cite:{new_chk}|p.1]]")));
+
+        let ms_draft: String = conn
+            .query_row("SELECT draft_md FROM manuscript_section WHERE id = 'ms_1'", [], |r| r.get(0))
+            .unwrap();
+        assert!(ms_draft.contains(&format!("[[cite:{new_chk}|p.1]]")));
+
+        let (pe_meth, pe_metrics): (String, String) = conn
+            .query_row("SELECT method, metrics_json FROM paper_evidence WHERE id = 'pe_1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert!(pe_meth.contains(&new_chk) && pe_metrics.contains(&new_chk));
+
+        let (ca_claim, ca_links, ca_note): (String, String, String) = conn
+            .query_row(
+                "SELECT claim_text, evidence_links_json, auditor_note FROM claim_audit WHERE id = 'ca_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(ca_claim.contains(&new_chk));
+        assert!(ca_links.contains(&format!("chunk:{new_chk}")));
+        assert!(ca_note.contains(&new_chk));
     }
 }

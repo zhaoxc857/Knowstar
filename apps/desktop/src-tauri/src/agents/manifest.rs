@@ -107,6 +107,12 @@ pub struct AgentManifest {
 /// Used to enforce adversarial isolation on read/verify-only agents such as `claim-citation-auditor`.
 pub fn is_prose_write_tool(tool_name: &str) -> bool {
     let lower = tool_name.trim().to_ascii_lowercase();
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "propose_section_draft",
+        "upsert_manuscript_section",
+        "update_manuscript_section",
+        "delete_manuscript_section",
+    ];
     const FORBIDDEN_PREFIXES: &[&str] = &[
         "write_",
         "edit_",
@@ -120,13 +126,42 @@ pub fn is_prose_write_tool(tool_name: &str) -> bool {
         "append_manuscript",
         "delete_manuscript",
     ];
-    FORBIDDEN_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    FORBIDDEN_EXACT.contains(&lower.as_str())
+        || FORBIDDEN_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
         || lower.contains("write_prose")
         || lower.contains("edit_prose")
         || lower.contains("manuscript_write")
         || lower.contains("manuscript_edit")
+}
+
+/// Returns true if a tool mutates agent memory or research/learning blackboard state
+/// beyond the isolated auditor's sole allowed structured audit sink (`record_claim_audit`).
+pub fn is_auditor_forbidden_tool(tool_name: &str) -> bool {
+    if is_prose_write_tool(tool_name) {
+        return true;
+    }
+    let lower = tool_name.trim().to_ascii_lowercase();
+    const FORBIDDEN_STATE_MUTATION_EXACT: &[&str] = &[
+        "propose_section_draft",
+        "save_agent_memory",
+        "upsert_agent_memory",
+        "update_agent_memory",
+        "delete_agent_memory",
+        "propose_charter_patch",
+        "upsert_dataset_spec",
+        "upsert_experiment_plan",
+        "record_screening_candidate",
+    ];
+    FORBIDDEN_STATE_MUTATION_EXACT.contains(&lower.as_str())
+        || lower.starts_with("propose_section")
+        || lower.contains("section_draft")
+        || lower.starts_with("save_memory")
+        || lower.starts_with("write_memory")
+        || lower.starts_with("upsert_memory")
+        || lower.starts_with("delete_memory")
+        || lower.contains("agent_memory_write")
 }
 
 impl AgentManifest {
@@ -212,12 +247,12 @@ impl AgentManifest {
             && let Some(forbidden) = self
                 .allowed_tools
                 .iter()
-                .find(|tool| is_prose_write_tool(tool))
+                .find(|tool| is_auditor_forbidden_tool(tool))
         {
             return Err(AppError::new(
                 "agent_manifest_invalid",
                 format!(
-                    "Isolated auditor agent '{id}' must not hold prose-write tool '{forbidden}'"
+                    "Isolated auditor agent '{id}' must not hold prose/memory-write tool '{forbidden}'"
                 ),
             ));
         }
@@ -349,5 +384,44 @@ impl AgentManifest {
 
     pub fn allows_tool(&self, tool_name: &str) -> bool {
         self.allowed_tools.iter().any(|t| t == tool_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::AgentRegistry;
+
+    #[test]
+    fn prose_and_memory_write_guards_reject_propose_section_draft_and_save_agent_memory_on_auditor() {
+        assert!(is_prose_write_tool("propose_section_draft"));
+        assert!(is_prose_write_tool("  PROPOSE_SECTION_DRAFT  "));
+        assert!(is_prose_write_tool("write_manuscript_section"));
+        assert!(!is_prose_write_tool("record_claim_audit"));
+        assert!(!is_prose_write_tool("verify_doi_metadata"));
+
+        assert!(is_auditor_forbidden_tool("propose_section_draft"));
+        assert!(is_auditor_forbidden_tool("  PROPOSE_SECTION_DRAFT  "));
+        assert!(is_auditor_forbidden_tool("save_agent_memory"));
+        assert!(is_auditor_forbidden_tool("propose_charter_patch"));
+        assert!(is_auditor_forbidden_tool("upsert_dataset_spec"));
+        assert!(!is_auditor_forbidden_tool("record_claim_audit"));
+
+        for forbidden in ["propose_section_draft", "save_agent_memory"] {
+            let mut auditor = AgentRegistry::builtin()
+                .get("claim-citation-auditor")
+                .expect("auditor manifest")
+                .clone();
+            auditor.allowed_tools.push(forbidden.to_string());
+            let err = auditor
+                .validate()
+                .expect_err("auditor must reject prose/memory mutation tool");
+            assert_eq!(err.code, "agent_manifest_invalid");
+            assert!(
+                err.message.contains(forbidden),
+                "expected error mentioning '{forbidden}', got: {}",
+                err.message
+            );
+        }
     }
 }

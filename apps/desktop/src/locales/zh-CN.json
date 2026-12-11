@@ -38,7 +38,13 @@
     "toggleTheme": "切换主题",
     "pages": "共 {{count}} 页",
     "untitled": "未命名",
-    "advancedOptions": "高级选项"
+    "advancedOptions": "高级选项",
+    "routeErrorTitle": "页面加载出现异常",
+    "routeErrorDesc": "当前页面渲染或资源加载时发生异常，您可以刷新重试或返回首页。",
+    "backToHome": "返回首页",
+    "reloadApp": "刷新页面",
+    "notFoundTitle": "页面不存在",
+    "notFoundDesc": "您访问的页面路径不存在或已被移动。"
   },
   "home": {
     "welcome": "欢迎使用 KnowStar",
@@ -617,7 +623,20 @@
     "updateUnconfigured": "当前构建未启用在线更新",
     "updateUpToDate": "当前已是最新版本（v{{version}}）",
     "updateAvailable": "发现新版本：v{{version}}",
+    "updateInstalled": "新版本 v{{version}} 已下载安装，重启应用即可生效。",
+    "installUpdate": "立即下载并安装",
+    "installingUpdate": "正在下载安装…",
     "updateError": "检查更新失败：{{message}}",
+    "modelsTitle": "本地离线 ONNX 模型（向量检索与 OCR）",
+    "modelsDesc": "一键下载或校验离线 bge-m3 稠密向量模型与 RapidOCR 扫描件识别模型（自动切换多源镜像并校验哈希）。",
+    "modelBgeM3": "bge-m3 INT8 语义向量模型",
+    "modelRapidOcr": "RapidOCR v4 扫描识别模型",
+    "modelReady": "已就绪",
+    "modelMissing": "未安装",
+    "downloadModels": "一键下载缺失模型",
+    "redownloadModels": "校验 / 重新下载",
+    "downloadingModels": "正在下载 ({{done}}/{{total}})…",
+    "modelsDownloadSuccess": "本地离线模型已就绪：{{path}}",
     "appearance": {
       "presetsTitle": "主题预设与液态玻璃风格",
       "presetsDesc": "选择 iOS 26 风格半透明毛玻璃预设，或在下方自由调节壁纸与视觉参数。",
@@ -765,7 +784,8 @@
       "answer": "参考答案",
       "explanation": "解析",
       "invalidNotice": "题目数据格式异常，已展示原始内容"
-    }
+    },
+    "externalImageBlocked": "已拦截外部图片以保护隐私：{{label}}"
   },
   "workspace": {
     "tabs": {
@@ -851,7 +871,8 @@
       "cancel": "取消任务",
       "resume": "继续恢复",
       "retryFailed": "重试失败步骤",
-      "openArtifact": "打开生成文档"
+      "openArtifact": "打开生成文档",
+      "openApproval": "前往课题审批"
     }
   },
   "kp": {
@@ -934,6 +955,8 @@
     "submit": "开始导出",
     "exporting": "正在导出…",
     "success": "已成功导出 {{count}} 份文档：",
+    "warningsTitle": "导出注意事项",
+    "missingCitationsWarning": "有 {{count}} 处引用来源缺失或已删除，已在导出文档中降级显示。",
     "toolsStatus": {
       "title": "导出工具链状态",
       "checking": "正在检测工具…",
@@ -1756,6 +1779,7 @@
       "colDatasets": "数据集",
       "colBaselines": "基线对比",
       "colLimitations": "局限性",
+      "colAssumptions": "前提假设",
       "colRiskOfBias": "偏倚风险"
     },
     "results": {
@@ -1802,6 +1826,9 @@
       "editorHint": "使用 {{fact:N###}} 绑定实测数据，[claim:C1] 标注显式论断，\\cite{key} 或 [[cite:chunkId|p.N]] 插入引用。",
       "saveSectionBtn": "保存章节",
       "sectionSaved": "章节已保存（版本 v{{version}}）。",
+      "deleteConfirm": "确定删除手稿章节「{{title}}」吗？该操作不可撤销。",
+      "discardConfirmTitle": "放弃未保存的手稿修改？",
+      "discardConfirmDesc": "当前章节存在未保存的编辑内容，切换或新建章节将丢失这些修改。",
       "createFirstSection": "创建第一个章节",
       "titleLabel": "章节标题",
       "slugLabel": "标识 (Slug)",

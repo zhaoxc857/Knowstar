@@ -59,17 +59,31 @@ fn exe_suffix() -> &'static str {
     if cfg!(windows) { ".exe" } else { "" }
 }
 
-fn bundled_candidates(tool_name: &str, resource_dir: Option<&Path>) -> Vec<PathBuf> {
-    let ext = exe_suffix();
-    let triple = current_target_triple();
+const MAX_FONT_SCAN_DEPTH: usize = 4;
+const WIN_X64_PANDOC_FALLBACK: &str = "pandoc-x86_64-pc-windows-msvc.exe";
+
+fn bundled_candidates_for_target(
+    tool_name: &str,
+    resource_dir: Option<&Path>,
+    triple: &str,
+    ext: &str,
+    is_windows_arm64: bool,
+) -> Vec<PathBuf> {
     let suffixed = format!("{tool_name}-{triple}{ext}");
     let plain = format!("{tool_name}{ext}");
+    let arm64_pandoc_fallback = is_windows_arm64 && tool_name == "pandoc";
 
     let mut out = Vec::new();
     if let Some(res_dir) = resource_dir {
         out.push(res_dir.join("binaries").join(&suffixed));
+        if arm64_pandoc_fallback {
+            out.push(res_dir.join("binaries").join(WIN_X64_PANDOC_FALLBACK));
+        }
         out.push(res_dir.join("binaries").join(&plain));
         out.push(res_dir.join(&suffixed));
+        if arm64_pandoc_fallback {
+            out.push(res_dir.join(WIN_X64_PANDOC_FALLBACK));
+        }
         out.push(res_dir.join(&plain));
     }
 
@@ -77,7 +91,14 @@ fn bundled_candidates(tool_name: &str, resource_dir: Option<&Path>) -> Vec<PathB
         && let Some(exe_dir) = exe_path.parent()
     {
         out.push(exe_dir.join("binaries").join(&suffixed));
+        if arm64_pandoc_fallback {
+            out.push(exe_dir.join("binaries").join(WIN_X64_PANDOC_FALLBACK));
+        }
+        out.push(exe_dir.join("binaries").join(&plain));
         out.push(exe_dir.join(&suffixed));
+        if arm64_pandoc_fallback {
+            out.push(exe_dir.join(WIN_X64_PANDOC_FALLBACK));
+        }
         out.push(exe_dir.join(&plain));
     }
 
@@ -85,13 +106,23 @@ fn bundled_candidates(tool_name: &str, resource_dir: Option<&Path>) -> Vec<PathB
     {
         let dev_bins = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
         out.push(dev_bins.join(&suffixed));
-        out.push(dev_bins.join(&plain));
-        if cfg!(all(target_os = "windows", target_arch = "aarch64")) && tool_name == "pandoc" {
-            out.push(dev_bins.join("pandoc-x86_64-pc-windows-msvc.exe"));
+        if arm64_pandoc_fallback {
+            out.push(dev_bins.join(WIN_X64_PANDOC_FALLBACK));
         }
+        out.push(dev_bins.join(&plain));
     }
 
     out
+}
+
+fn bundled_candidates(tool_name: &str, resource_dir: Option<&Path>) -> Vec<PathBuf> {
+    bundled_candidates_for_target(
+        tool_name,
+        resource_dir,
+        current_target_triple(),
+        exe_suffix(),
+        cfg!(all(target_os = "windows", target_arch = "aarch64")),
+    )
 }
 
 fn os_fallback_candidates(tool_name: &str) -> Vec<PathBuf> {
@@ -228,12 +259,23 @@ fn match_cjk_families(text: &str, found: &mut BTreeSet<String>) {
 }
 
 fn scan_font_dir_files(dir: &Path, found: &mut BTreeSet<String>) {
+    scan_font_dir_files_bounded(dir, 0, MAX_FONT_SCAN_DEPTH, found);
+}
+
+fn scan_font_dir_files_bounded(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    found: &mut BTreeSet<String>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let patterns: &[(&str, &str)] = &[
+    const PATTERNS: &[(&str, &str)] = &[
         ("notosanssc", "Noto Sans SC"),
         ("notoserifsc", "Noto Serif SC"),
+        ("notosanscjk", "Noto Sans SC"),
+        ("notoserifcjk", "Noto Serif SC"),
         ("noto sans cjk", "Noto Sans SC"),
         ("noto serif cjk", "Noto Serif SC"),
         ("sourcehansans", "Source Han Sans"),
@@ -247,6 +289,18 @@ fn scan_font_dir_files(dir: &Path, found: &mut BTreeSet<String>) {
         ("wqy", "WenQuanYi"),
     ];
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if depth < max_depth {
+                scan_font_dir_files_bounded(&entry.path(), depth + 1, max_depth, found);
+            }
+            continue;
+        }
+        if !(file_type.is_file() || (file_type.is_symlink() && entry.path().is_file())) {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if !(name.ends_with(".ttf")
             || name.ends_with(".otf")
@@ -255,7 +309,7 @@ fn scan_font_dir_files(dir: &Path, found: &mut BTreeSet<String>) {
         {
             continue;
         }
-        for &(pat, label) in patterns {
+        for &(pat, label) in PATTERNS {
             if name.contains(pat) {
                 found.insert(label.to_string());
             }
@@ -329,27 +383,33 @@ pub async fn check_tools(
     settings: &AppSettings,
     resource_dir: Option<&Path>,
 ) -> ExportToolsStatus {
-    let pandoc_res = match resolve_pandoc(settings, resource_dir) {
-        Ok(path) => {
-            let version = probe_version(&path).await;
-            Some(ToolResolution { path, version })
-        }
-        Err(_) => None,
-    };
+    let pandoc_path = resolve_pandoc(settings, resource_dir).ok();
+    let typst_path = resolve_typst(settings, resource_dir).ok();
 
-    let typst_res = match resolve_typst(settings, resource_dir) {
-        Ok(path) => {
-            let version = probe_version(&path).await;
-            Some(ToolResolution { path, version })
+    let pandoc_probe = async {
+        match pandoc_path {
+            Some(path) => {
+                let version = probe_version(&path).await;
+                Some(ToolResolution { path, version })
+            }
+            None => None,
         }
-        Err(_) => None,
     };
+    let typst_probe = async {
+        match typst_path.as_deref() {
+            Some(path) => {
+                let version = probe_version(path).await;
+                Some(ToolResolution {
+                    path: path.to_path_buf(),
+                    version,
+                })
+            }
+            None => None,
+        }
+    };
+    let fonts_probe = detect_cjk_fonts(typst_path.as_deref(), resource_dir);
 
-    let cjk_fonts = detect_cjk_fonts(
-        typst_res.as_ref().map(|t| t.path.as_path()),
-        resource_dir,
-    )
-    .await;
+    let (pandoc_res, typst_res, cjk_fonts) = tokio::join!(pandoc_probe, typst_probe, fonts_probe);
 
     ExportToolsStatus {
         pandoc_available: pandoc_res.is_some(),
@@ -395,5 +455,54 @@ mod tests {
             normalize_optional_path(Some("  /usr/bin/pandoc  ")),
             Some("/usr/bin/pandoc".to_string())
         );
+    }
+
+    #[test]
+    fn windows_arm64_bundled_candidates_include_x86_64_pandoc_fallback_and_recursive_fonts() {
+        let dir = tempfile::tempdir().unwrap();
+        let res_dir = dir.path().join("resources");
+        let cands = bundled_candidates_for_target(
+            "pandoc",
+            Some(&res_dir),
+            "aarch64-pc-windows-msvc",
+            ".exe",
+            true,
+        );
+        assert!(
+            cands.contains(&res_dir.join("binaries").join("pandoc-x86_64-pc-windows-msvc.exe")),
+            "expected resource_dir/binaries/pandoc-x86_64-pc-windows-msvc.exe in {cands:?}"
+        );
+        assert!(
+            cands.contains(&res_dir.join("pandoc-x86_64-pc-windows-msvc.exe")),
+            "expected resource_dir/pandoc-x86_64-pc-windows-msvc.exe in {cands:?}"
+        );
+
+        let typst_cands = bundled_candidates_for_target(
+            "typst",
+            Some(&res_dir),
+            "aarch64-pc-windows-msvc",
+            ".exe",
+            true,
+        );
+        assert!(
+            !typst_cands
+                .iter()
+                .any(|p| p.to_string_lossy().contains("pandoc-x86_64")),
+            "typst candidates must not include pandoc fallback"
+        );
+
+        // Bounded recursive font scan finds depth <= 4 subdirectories and stops beyond max_depth
+        let nested_ok = dir.path().join("fonts/truetype/noto");
+        std::fs::create_dir_all(&nested_ok).unwrap();
+        std::fs::write(nested_ok.join("NotoSansCJK-Regular.ttc"), b"dummy").unwrap();
+
+        let too_deep = dir.path().join("fonts/a/b/c/d/e/f");
+        std::fs::create_dir_all(&too_deep).unwrap();
+        std::fs::write(too_deep.join("wqy-zenhei.ttc"), b"dummy").unwrap();
+
+        let mut found = BTreeSet::new();
+        scan_font_dir_files(&dir.path().join("fonts"), &mut found);
+        assert!(found.contains("Noto Sans SC"));
+        assert!(!found.contains("WenQuanYi"));
     }
 }

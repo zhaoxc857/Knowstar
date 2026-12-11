@@ -76,9 +76,86 @@ pub struct TestResult {
     pub model_count: usize,
 }
 
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some(h) if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]"
+    )
+}
+
+fn validate_and_normalize_base_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| AppError::invalid_input(format!("Invalid Base URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::invalid_input(
+            "Base URL must start with http:// or https://",
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err(AppError::invalid_input(
+            "Base URL must include a valid host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::invalid_input(
+            "Base URL must not embed credentials",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn has_model_prefix_or_segment(lower_id: &str, needle: &str) -> bool {
+    for seg in lower_id.split('/') {
+        if seg == needle
+            || seg
+                .strip_prefix(needle)
+                .is_some_and(|rest| rest.starts_with(['-', '_', '.', ':']))
+        {
+            return true;
+        }
+        for (idx, _) in seg.match_indices(needle) {
+            let prev_ok = idx == 0
+                || seg[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, '-' | '_' | ':' | '.'));
+            let after_idx = idx + needle.len();
+            let next_ok = after_idx == seg.len()
+                || seg[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, '-' | '_' | ':' | '.'));
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_embed_or_rerank_tokens(tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .any(|t| t.starts_with("embed") || *t == "bge" || t.starts_with("rerank"))
+}
+
 /// Default context window fallback per known model family when `ModelCaps.context_window` is `None`.
 pub fn default_context_window_for_model(model_id: &str) -> Option<u32> {
-    let id = model_id.to_ascii_lowercase();
+    let id = model_id.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if is_embed_or_rerank_tokens(&tokens) {
+        return None;
+    }
     if id.contains("claude-") || id.contains("claude_") {
         Some(200_000)
     } else if id.contains("gemini-1.5")
@@ -87,16 +164,10 @@ pub fn default_context_window_for_model(model_id: &str) -> Option<u32> {
         || id.contains("gpt-4.1")
     {
         Some(1_000_000)
-    } else if id.contains("gpt-5")
-        || id.starts_with("o1")
-        || id.contains("/o1")
-        || id.starts_with("o3")
-        || id.contains("/o3")
-        || id.starts_with("o4")
-        || id.contains("/o4")
-        || id.contains("-o1")
-        || id.contains("-o3")
-        || id.contains("-o4")
+    } else if has_model_prefix_or_segment(&id, "gpt-5")
+        || tokens.contains(&"o1")
+        || tokens.contains(&"o3")
+        || tokens.contains(&"o4")
     {
         Some(200_000)
     } else if id.contains("gpt-4o") || id.contains("gpt-4-turbo") || id.contains("qwen") {
@@ -117,27 +188,55 @@ pub fn effective_context_window(caps: &ModelCaps, model_id: &str) -> u32 {
 }
 
 pub fn guess_model_caps(model_id: &str) -> ModelCaps {
-    let id = model_id.to_ascii_lowercase();
-    let vision = id.contains("vl")
-        || id.contains("vision")
-        || id.contains("4o")
-        || id.contains("4.1")
-        || id.contains("omni")
-        || id.contains("gemini")
-        || id.contains("claude");
-    let reasoning = id.contains("reasoner")
-        || id.contains("r1")
-        || id.contains("think")
-        || id.contains("qwq")
-        || id.contains("o1")
-        || id.contains("o3")
-        || id.contains("o4")
-        || id.contains("gemini-2.5")
-        || id.contains("claude-3-7")
-        || id.contains("claude-3.7")
-        || id.contains("claude-sonnet-4")
-        || id.contains("claude-opus-4")
-        || id.contains("claude-haiku-4");
+    let id = model_id.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = id
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if is_embed_or_rerank_tokens(&tokens) {
+        return ModelCaps {
+            vision: false,
+            json: false,
+            tools: false,
+            reasoning: false,
+            context_window: None,
+        };
+    }
+
+    let has_vl_token = tokens.iter().any(|t| {
+        *t == "vl"
+            || (t.starts_with("vl")
+                && t.len() <= 4
+                && t[2..].chars().all(|c| c.is_ascii_digit()))
+    });
+    let vision = has_vl_token
+        || tokens.contains(&"vision")
+        || tokens.contains(&"4o")
+        || tokens.contains(&"omni")
+        || tokens.contains(&"pixtral")
+        || tokens.contains(&"llava")
+        || has_model_prefix_or_segment(&id, "gpt-4.1")
+        || has_model_prefix_or_segment(&id, "gpt-5")
+        || tokens.contains(&"gemini")
+        || (tokens.contains(&"claude")
+            && !has_model_prefix_or_segment(&id, "claude-2")
+            && !has_model_prefix_or_segment(&id, "claude-instant"));
+
+    let reasoning = tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "reasoner" | "r1" | "think" | "thinking" | "qwq" | "o1" | "o3" | "o4"
+        )
+    }) || has_model_prefix_or_segment(&id, "gpt-5")
+        || has_model_prefix_or_segment(&id, "gemini-2.5")
+        || has_model_prefix_or_segment(&id, "gemini-3")
+        || has_model_prefix_or_segment(&id, "claude-3-7")
+        || has_model_prefix_or_segment(&id, "claude-3.7")
+        || has_model_prefix_or_segment(&id, "claude-sonnet-4")
+        || has_model_prefix_or_segment(&id, "claude-opus-4")
+        || has_model_prefix_or_segment(&id, "claude-haiku-4")
+        || has_model_prefix_or_segment(&id, "claude-4");
     let context_window = default_context_window_for_model(model_id);
 
     ModelCaps {
@@ -194,6 +293,17 @@ pub fn get_model_caps(
     }
 }
 
+fn read_has_key_graceful(secrets: &dyn SecretStore, id: &str) -> bool {
+    match secrets.get(id) {
+        Ok(Some(k)) => !k.trim().is_empty(),
+        Ok(None) => false,
+        Err(err) => {
+            log::warn!("Keyring read failed for provider '{id}', degrading has_key=false: {err}");
+            false
+        }
+    }
+}
+
 fn get_provider_view(
     conn: &Connection,
     secrets: &dyn SecretStore,
@@ -209,7 +319,7 @@ fn get_provider_view(
 
     let (name, kind_raw, base_url) = row.ok_or_else(|| AppError::provider_not_found(id))?;
     let kind = ProviderKind::from_db(&kind_raw)?;
-    let has_key = secrets.get(id)?.is_some();
+    let has_key = read_has_key_graceful(secrets, id);
     let models = load_models_for_provider(conn, id)?;
 
     Ok(ProviderView {
@@ -226,21 +336,45 @@ pub fn list_providers(conn: &Connection, secrets: &dyn SecretStore) -> AppResult
     let mut stmt = conn.prepare(
         "SELECT id, name, kind, base_url FROM provider ORDER BY created_at ASC, id ASC",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
+    let provider_rows: Vec<(String, String, String, String)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, name, kind_raw, base_url) = row?;
+    let mut models_by_provider: HashMap<String, Vec<ModelInfo>> = HashMap::new();
+    if !provider_rows.is_empty() {
+        let mut model_stmt = conn.prepare(
+            "SELECT provider_id, model_id, caps_json FROM provider_model ORDER BY rowid ASC",
+        )?;
+        let model_rows = model_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for m_row in model_rows {
+            let (pid, mid, caps_json) = m_row?;
+            let caps = serde_json::from_str::<ModelCaps>(&caps_json)
+                .unwrap_or_else(|_| guess_model_caps(&mid));
+            models_by_provider
+                .entry(pid)
+                .or_default()
+                .push(ModelInfo { id: mid, caps });
+        }
+    }
+
+    let mut out = Vec::with_capacity(provider_rows.len());
+    for (id, name, kind_raw, base_url) in provider_rows {
         let kind = ProviderKind::from_db(&kind_raw)?;
-        let has_key = secrets.get(&id)?.is_some();
-        let models = load_models_for_provider(conn, &id)?;
+        let has_key = read_has_key_graceful(secrets, &id);
+        let models = models_by_provider.remove(&id).unwrap_or_default();
         out.push(ProviderView {
             id,
             name,
@@ -263,12 +397,7 @@ pub fn upsert_provider(
         return Err(AppError::invalid_input("Provider name cannot be empty"));
     }
 
-    let base_url = input.base_url.trim().trim_end_matches('/').to_string();
-    if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-        return Err(AppError::invalid_input(
-            "Base URL must start with http:// or https://",
-        ));
-    }
+    let base_url = validate_and_normalize_base_url(&input.base_url)?;
 
     let now = now_millis();
     let existing_id = input
@@ -322,9 +451,27 @@ pub fn delete_provider(conn: &Connection, secrets: &dyn SecretStore, id: &str) -
         return Err(AppError::provider_not_found(id));
     }
 
-    secrets.delete(id)?;
-    clear_provider_roles(conn, id)?;
-    conn.execute("DELETE FROM provider WHERE id = ?1", [id])?;
+    conn.execute_batch("SAVEPOINT sp_delete_provider;")?;
+    let db_res = (|| -> AppResult<()> {
+        clear_provider_roles(conn, id)?;
+        conn.execute("DELETE FROM provider WHERE id = ?1", [id])?;
+        Ok(())
+    })();
+    match db_res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_delete_provider;")?;
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_delete_provider; RELEASE SAVEPOINT sp_delete_provider;",
+            );
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = secrets.delete(id) {
+        log::warn!("Failed to delete keyring secret for deleted provider '{id}': {err}");
+    }
     Ok(())
 }
 
@@ -342,10 +489,23 @@ pub fn get_provider_config(
         .optional()?;
     let (kind_raw, base_url) = row.ok_or_else(|| AppError::provider_not_found(id))?;
     let kind = ProviderKind::from_db(&kind_raw)?;
-    let api_key = secrets
-        .get(id)?
-        .filter(|k| !k.trim().is_empty())
-        .ok_or_else(|| AppError::no_api_key(id))?;
+    let allows_keyless_local =
+        kind == ProviderKind::OpenaiCompatible && is_loopback_base_url(&base_url);
+    let stored_key = match secrets.get(id) {
+        Ok(opt) => opt.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
+        Err(err) if allows_keyless_local => {
+            log::warn!(
+                "Keyring read failed for local loopback provider '{id}', continuing keyless: {err}"
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    let api_key = match stored_key {
+        Some(k) => k,
+        None if allows_keyless_local => String::new(),
+        None => return Err(AppError::no_api_key(id)),
+    };
     Ok(ProviderConfig {
         id: id.to_string(),
         kind,
@@ -402,8 +562,13 @@ pub fn save_fetched_models(
         [provider_id],
     )?;
 
+    let mut seen = std::collections::HashSet::with_capacity(model_ids.len());
     let mut out = Vec::with_capacity(model_ids.len());
-    for model_id in model_ids {
+    for raw_id in model_ids {
+        let model_id = raw_id.trim();
+        if model_id.is_empty() || !seen.insert(model_id.to_string()) {
+            continue;
+        }
         let (caps, caps_json, user_edited) = match existing.get(model_id) {
             Some((prev_json, 1)) => {
                 let parsed: ModelCaps = serde_json::from_str(prev_json)?;
@@ -422,7 +587,7 @@ pub fn save_fetched_models(
         )?;
 
         out.push(ModelInfo {
-            id: model_id.clone(),
+            id: model_id.to_string(),
             caps,
         });
     }
@@ -1122,5 +1287,123 @@ mod tests {
             ..empty_caps
         };
         assert_eq!(effective_context_window(&explicit_caps, "gpt-4o"), 16_384);
+    }
+
+    #[test]
+    fn local_keyless_url_validation_dedup_models_keyring_resilience_and_embed_caps_exclusion() {
+        struct FlakyKeyring;
+        impl SecretStore for FlakyKeyring {
+            fn get(&self, _key: &str) -> AppResult<Option<String>> {
+                Err(AppError::keyring("dbus secret service locked"))
+            }
+            fn set(&self, _key: &str, _value: &str) -> AppResult<()> {
+                Ok(())
+            }
+            fn delete(&self, _key: &str) -> AppResult<()> {
+                Ok(())
+            }
+        }
+
+        let mut conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+
+        // 1. Invalid URLs rejected via url::Url
+        for bad in ["ftp://localhost:11434", "http://", "https://bad host/v1", "http://u:p@localhost/v1"] {
+            let err = upsert_provider(
+                &conn,
+                &secrets,
+                ProviderInput {
+                    id: None,
+                    name: "Bad".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: bad.to_string(),
+                    api_key: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_input", "expected invalid_input for {bad}");
+        }
+
+        // 2. Local loopback OpenAI-compatible works keyless across localhost, 127.0.0.1, [::1]
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:8000/v1",
+        ] {
+            let p = upsert_provider(
+                &conn,
+                &secrets,
+                ProviderInput {
+                    id: None,
+                    name: "Local".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: url.to_string(),
+                    api_key: None,
+                },
+            )
+            .unwrap();
+            let cfg = get_provider_config(&conn, &secrets, &p.id).unwrap();
+            assert_eq!(cfg.api_key, "");
+        }
+
+        // Non-loopback OpenAI-compatible still requires API key
+        let remote = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Remote".to_string(),
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "https://api.openai.com/v1".to_string(),
+                api_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            get_provider_config(&conn, &secrets, &remote.id)
+                .unwrap_err()
+                .code,
+            "no_api_key"
+        );
+
+        // 3. save_fetched_models deduplicates in first-seen order without PK conflict
+        let deduped = save_fetched_models(
+            &mut conn,
+            &remote.id,
+            &[
+                "gpt-4o".to_string(),
+                "deepseek-r1".to_string(),
+                "gpt-4o".to_string(),
+                "  deepseek-r1  ".to_string(),
+            ],
+        )
+        .unwrap();
+        let ids: Vec<&str> = deduped.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-4o", "deepseek-r1"]);
+
+        // 4. list_providers batch-loads models and degrades cleanly when keyring fails
+        let listed = list_providers(&conn, &FlakyKeyring).unwrap();
+        assert_eq!(listed.len(), 4);
+        let remote_view = listed.iter().find(|p| p.id == remote.id).unwrap();
+        assert!(!remote_view.has_key);
+        assert_eq!(remote_view.models.len(), 2);
+
+        // 5. guess_model_caps uses token/prefix boundaries and excludes embed/bge/rerank
+        for non_chat in [
+            "text-embedding-3-large",
+            "nomic-embed-text",
+            "BAAI/bge-m3",
+            "BAAI/bge-reranker-v2-m3",
+            "gemini-embedding-001",
+        ] {
+            let caps = guess_model_caps(non_chat);
+            assert!(!caps.vision && !caps.json && !caps.tools && !caps.reasoning, "{non_chat}");
+        }
+        let devstral = guess_model_caps("devstral-small-2505");
+        assert!(!devstral.vision && !devstral.reasoning);
+        let v01 = guess_model_caps("llama-3-8b-v0.1");
+        assert!(!v01.reasoning);
+        let qwen_vl = guess_model_caps("qwen2.5-vl-72b-instruct");
+        assert!(qwen_vl.vision);
     }
 }

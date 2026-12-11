@@ -45,4 +45,24 @@ describe("safeExpr deterministic math evaluator", () => {
       "Disallowed function",
     );
   });
+
+  it("rejects decimal exponents and malformed scientific literals", () => {
+    for (const bad of ["1e2.5", "1.5e2.5", "1e", "1e+", "1e-", "1.2.3", "1e2e3"]) {
+      expect(() => evaluateExpression(bad, {})).toThrow();
+    }
+    expect(evaluateExpression("1.5e2 + 2e-1", {})).toBeCloseTo(150.2, 6);
+  });
+
+  it("enforces function arity at compile time and AST evaluation time", () => {
+    for (const badArity of ["sin()", "sin(1, 2)", "pow(2)", "pow(2, 3, 4)", "clamp(1, 2)", "min(1)", "min()"]) {
+      expect(() => evaluateExpression(badArity, {})).toThrow(/expects .* argument/);
+    }
+    expect(evaluateExpression("log(e)", {})).toBeCloseTo(1, 6);
+    expect(evaluateExpression("log(100, 10)", {})).toBeCloseTo(2, 6);
+    expect(evaluateExpression("min(4, 2, 9)", {})).toBe(2);
+    expect(evaluateExpression("max(4, 2, 9)", {})).toBe(9);
+    expect(() =>
+      evaluateAst({ kind: "call", fn: "sqrt", args: [] }, {}),
+    ).toThrow(/expects 1 argument/);
+  });
 });

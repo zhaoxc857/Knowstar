@@ -180,6 +180,7 @@ export interface WorkbenchDatasetPanelProps {
   epistemicMode?: EpistemicMode;
   onEpistemicReport?: (report: EpistemicValidationReport) => void;
   autoRunToken?: number;
+  onConsumeAutoRun?: () => void;
 }
 
 export function WorkbenchDatasetPanel({
@@ -187,6 +188,7 @@ export function WorkbenchDatasetPanel({
   epistemicMode = "exploration",
   onEpistemicReport,
   autoRunToken = 0,
+  onConsumeAutoRun,
 }: WorkbenchDatasetPanelProps) {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
@@ -197,6 +199,7 @@ export function WorkbenchDatasetPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [lastRun, setLastRun] = useState<DatasetArchitectRunResult | null>(null);
   const [draft, setDraft] = useState<DatasetSpecFormDraft | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ResearchDatasetSpec | null>(null);
 
   const specsQuery = useQuery({
@@ -243,15 +246,16 @@ export function WorkbenchDatasetPanel({
 
   const lastHandledTokenRef = useRef(0);
   useEffect(() => {
-    if (
-      autoRunToken > 0 &&
-      autoRunToken !== lastHandledTokenRef.current &&
-      !runArchitectMutation.isPending
-    ) {
+    if (autoRunToken === 0) {
+      lastHandledTokenRef.current = 0;
+      return;
+    }
+    if (autoRunToken !== lastHandledTokenRef.current && !runArchitectMutation.isPending) {
       lastHandledTokenRef.current = autoRunToken;
+      onConsumeAutoRun?.();
       runArchitectMutation.mutate();
     }
-  }, [autoRunToken, runArchitectMutation]);
+  }, [autoRunToken, onConsumeAutoRun, runArchitectMutation]);
 
   const upsertMutation = useMutation({
     mutationFn: async (formDraft: DatasetSpecFormDraft) => {
@@ -351,6 +355,7 @@ export function WorkbenchDatasetPanel({
   const openCreateDraft = () => {
     setActionError(null);
     setNotice(null);
+    setAdvancedOpen(false);
     setDraft({
       id: null,
       name: "",
@@ -370,6 +375,9 @@ export function WorkbenchDatasetPanel({
   const openEditDraft = (spec: ResearchDatasetSpec) => {
     setActionError(null);
     setNotice(null);
+    setAdvancedOpen(
+      Boolean(spec.qualityRubric || spec.biasNotes || spec.sampleSizeTarget || spec.license),
+    );
     setDraft({
       id: spec.id,
       name: spec.name,
@@ -675,13 +683,15 @@ export function WorkbenchDatasetPanel({
 
               {/* Progressive disclosure for Governance, Bias, Rubric & Licensing */}
               <details
-                open={Boolean(
-                  draft.qualityRubric || draft.biasNotes || draft.sampleSizeTarget || draft.license,
-                )}
+                open={advancedOpen}
                 className="ks-glass-surface rounded-xl border border-[var(--ks-glass-border)] p-3"
               >
                 <summary
                   data-testid="dataset-advanced-toggle"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    setAdvancedOpen((prev) => !prev);
+                  }}
                   className="flex cursor-pointer list-none items-center justify-between font-medium text-foreground"
                 >
                   <span>{t("common.advancedOptions")}</span>

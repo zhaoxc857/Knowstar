@@ -24,6 +24,7 @@ export interface ParamPreset {
 export interface ParamExplorerData {
   title: string;
   subtitle?: string;
+  lang?: string;
   xLabel?: string;
   yLabel?: string;
   notes?: string;

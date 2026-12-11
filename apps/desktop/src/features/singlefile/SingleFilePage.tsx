@@ -119,6 +119,7 @@ export function SingleFilePage() {
         qc.invalidateQueries({ queryKey: ["planSchedule"] }),
         qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
         qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
         qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
         qc.invalidateQueries({ queryKey: ["tutorSession"] }),
       ]);
@@ -133,8 +134,26 @@ export function SingleFilePage() {
       setActionError(null);
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["materials"] }),
+        qc.invalidateQueries({ queryKey: ["material"] }),
         qc.invalidateQueries({ queryKey: ["courses"] }),
+        qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
+        qc.invalidateQueries({ queryKey: ["artifacts"] }),
+        qc.invalidateQueries({ queryKey: ["artifact"] }),
+        qc.invalidateQueries({ queryKey: ["questions"] }),
+        qc.invalidateQueries({ queryKey: ["question"] }),
+        qc.invalidateQueries({ queryKey: ["attempts"] }),
+        qc.invalidateQueries({ queryKey: ["mistakes"] }),
+        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
+        qc.invalidateQueries({ queryKey: ["flashcards"] }),
+        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
+        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
         qc.invalidateQueries({ queryKey: ["plans"] }),
+        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
+        qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
+        qc.invalidateQueries({ queryKey: ["tutorSession"] }),
       ]);
     },
     onError: (err) => setActionError(errorText(err)),
@@ -367,7 +386,15 @@ export function SingleFilePage() {
 
       {activeTab !== "files" && (
         <div className="space-y-4">
-          {materials.length === 0 ? (
+          {materialsQuery.isLoading ? (
+            <div className="py-12 text-center text-sm text-muted-foreground">
+              {t("common.loading")}
+            </div>
+          ) : materialsQuery.error ? (
+            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+              {errorText(materialsQuery.error)}
+            </div>
+          ) : materials.length === 0 ? (
             <EmptyState
               icon={FileText}
               title={t("files.empty")}

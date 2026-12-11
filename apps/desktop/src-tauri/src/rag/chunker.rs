@@ -406,6 +406,136 @@ fn split_into_atomic_units(text: &str) -> Vec<(String, bool)> {
     units
 }
 
+fn pack_wrapped_lines(
+    body_lines: &[&str],
+    prefix: &str,
+    suffix: &str,
+    target_tokens: usize,
+) -> Option<Vec<String>> {
+    let wrapper_sample = match (prefix.is_empty(), suffix.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => prefix.to_string(),
+        (true, false) => suffix.to_string(),
+        (false, false) => format!("{prefix}\n{suffix}"),
+    };
+    let wrapper_counts = CharCounts::from_str(&wrapper_sample);
+    if target_tokens <= wrapper_counts.tokens() + 1 {
+        return None;
+    }
+    let inner_budget = target_tokens - wrapper_counts.tokens();
+
+    let mut pieces: Vec<String> = Vec::new();
+    for &raw_line in body_lines {
+        let line = raw_line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        if CharCounts::from_str(line).tokens() <= inner_budget {
+            pieces.push(line.to_string());
+        } else {
+            for sub in split_prose_to_fit(line.trim(), inner_budget) {
+                let st = sub.trim();
+                if !st.is_empty() {
+                    pieces.push(st.to_string());
+                }
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+
+    let wrap_chunk = |body: &str| -> String {
+        match (prefix.is_empty(), suffix.is_empty()) {
+            (true, true) => body.to_string(),
+            (false, true) => format!("{prefix}\n{body}"),
+            (true, false) => format!("{body}\n{suffix}"),
+            (false, false) => format!("{prefix}\n{body}\n{suffix}"),
+        }
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<String> = Vec::new();
+    let mut buf_counts = CharCounts::default();
+
+    for piece in pieces {
+        let p_counts = CharCounts::from_str(&piece);
+        let candidate_counts = if buf.is_empty() {
+            wrapper_counts.add(p_counts)
+        } else {
+            wrapper_counts.add(buf_counts).add(p_counts)
+        };
+        if !buf.is_empty() && candidate_counts.tokens() > target_tokens {
+            out.push(wrap_chunk(&buf.join("\n")));
+            buf.clear();
+            buf_counts = p_counts;
+            buf.push(piece);
+        } else {
+            buf_counts = buf_counts.add(p_counts);
+            buf.push(piece);
+        }
+    }
+    if !buf.is_empty() {
+        out.push(wrap_chunk(&buf.join("\n")));
+    }
+    Some(out)
+}
+
+fn split_oversized_atomic_block(text: &str, target_tokens: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    let lines: Vec<&str> = trimmed.lines().collect();
+
+    // 1. Fenced code block: ```lang ... ``` or ~~~lang ... ~~~
+    if let Some(&first_line) = lines.first()
+        && let Some((fence_ch, open_len)) = parse_fence_open(first_line)
+    {
+        let open_line = first_line.trim_end();
+        let has_close = lines.len() >= 2
+            && lines
+                .last()
+                .is_some_and(|last| is_fence_close(last, fence_ch, open_len));
+        let close_owned: String;
+        let (body_slice, close_line): (&[&str], &str) = if has_close {
+            (&lines[1..lines.len() - 1], lines[lines.len() - 1].trim())
+        } else {
+            close_owned = fence_ch.to_string().repeat(open_len);
+            (&lines[1..], close_owned.as_str())
+        };
+        if let Some(wrapped) = pack_wrapped_lines(body_slice, open_line, close_line, target_tokens)
+        {
+            return wrapped;
+        }
+    }
+
+    // 2. Display math block: $$ ... $$
+    if trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() > 4 {
+        let inner = trimmed[2..trimmed.len() - 2].trim();
+        if !inner.is_empty() && count_unescaped_double_dollars(inner) == 0 {
+            let inner_lines: Vec<&str> = inner.lines().collect();
+            if let Some(wrapped) = pack_wrapped_lines(&inner_lines, "$$", "$$", target_tokens) {
+                return wrapped;
+            }
+        }
+    }
+
+    // 3. Markdown table: header + separator + data rows
+    if lines.len() >= 3 && lines[0].contains('|') && is_markdown_table_separator(lines[1]) {
+        let table_header = format!("{}\n{}", lines[0].trim(), lines[1].trim());
+        let data_rows = &lines[2..];
+        if let Some(wrapped) = pack_wrapped_lines(data_rows, &table_header, "", target_tokens) {
+            return wrapped;
+        }
+    }
+
+    if let Some(line_parts) = split_by_separator(trimmed, "\n", false)
+        && line_parts.len() > 1
+    {
+        pack_or_recurse(line_parts, "\n", target_tokens)
+    } else {
+        split_prose_to_fit(trimmed, target_tokens)
+    }
+}
+
 fn split_segment_if_oversized(
     seg: TextSegment,
     target_tokens: usize,
@@ -419,13 +549,7 @@ fn split_segment_if_oversized(
 
     let segment_budget = target_tokens.saturating_sub(overlap_tokens).max(1);
     let pieces = if seg.is_atomic {
-        if let Some(lines) = split_by_separator(&seg.text, "\n", false)
-            && lines.len() > 1
-        {
-            pack_or_recurse(lines, "\n", segment_budget)
-        } else {
-            split_prose_to_fit(&seg.text, segment_budget)
-        }
+        split_oversized_atomic_block(&seg.text, segment_budget)
     } else {
         split_text_to_fit(&seg.text, segment_budget)
     };
@@ -491,13 +615,7 @@ fn split_text_to_fit(text: &str, target_tokens: usize) -> Vec<String> {
                     buf_counts = CharCounts::default();
                 }
                 if is_atomic {
-                    if let Some(lines) = split_by_separator(&unit_text, "\n", false)
-                        && lines.len() > 1
-                    {
-                        out.extend(pack_or_recurse(lines, "\n", target_tokens));
-                    } else {
-                        out.extend(split_prose_to_fit(&unit_text, target_tokens));
-                    }
+                    out.extend(split_oversized_atomic_block(&unit_text, target_tokens));
                 } else {
                     out.extend(split_prose_to_fit(&unit_text, target_tokens));
                 }
@@ -1313,6 +1431,91 @@ mod tests {
         assert!(chunks.len() >= 2);
         for c in &chunks {
             assert!(c.token_count > 0 && c.token_count <= 80, "tok={}", c.token_count);
+            assert!(
+                c.text.trim_start().starts_with("$$") && c.text.trim_end().ends_with("$$"),
+                "Expected balanced $$ delimiters on split math chunk: {:?}",
+                c.text
+            );
+            assert_eq!(count_unescaped_double_dollars(&c.text) % 2, 0);
+        }
+    }
+
+    #[test]
+    fn oversized_code_fence_and_markdown_table_preserve_fences_and_headers() {
+        let huge_code = format!(
+            "```python\n{}\n```",
+            (0..28)
+                .map(|i| format!("    result_{i} = compute_step({i}, alpha=0.5)"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let huge_table = format!(
+            "| Index | Variable | Formula |\n| --- | --- | --- |\n{}",
+            (0..24)
+                .map(|i| format!("| {i} | x_{i} | a_{i} + b_{i} = c_{i} |"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let doctree = DocTree {
+            title: "HugeCodeAndTable".to_string(),
+            kind: "md".to_string(),
+            lang: Some("en".to_string()),
+            page_count: 1,
+            warnings: vec![],
+            sections: vec![
+                DocSection {
+                    title: "CodeSec".to_string(),
+                    level: 1,
+                    page_start: 1,
+                    page_end: 1,
+                    children: vec![],
+                    blocks: vec![DocBlock {
+                        block_type: "text".to_string(),
+                        text: Some(huge_code),
+                        page: 1,
+                        bbox: None,
+                        source: None,
+                        image_path: None,
+                        slide_image_path: None,
+                    }],
+                },
+                DocSection {
+                    title: "TableSec".to_string(),
+                    level: 1,
+                    page_start: 1,
+                    page_end: 1,
+                    children: vec![],
+                    blocks: vec![DocBlock {
+                        block_type: "text".to_string(),
+                        text: Some(huge_table),
+                        page: 1,
+                        bbox: None,
+                        source: None,
+                        image_path: None,
+                        slide_image_path: None,
+                    }],
+                },
+            ],
+        };
+
+        let (secs, chunks) = chunk_doctree("m-huge-ct", &doctree, 90, 15);
+        let code_chunks: Vec<_> = chunks.iter().filter(|c| c.section_id == secs[0].id).collect();
+        let table_chunks: Vec<_> = chunks.iter().filter(|c| c.section_id == secs[1].id).collect();
+        assert!(code_chunks.len() >= 2);
+        assert!(table_chunks.len() >= 2);
+
+        for c in code_chunks {
+            assert!(c.token_count > 0 && c.token_count <= 90, "tok={}", c.token_count);
+            assert!(c.text.starts_with("```python\n"), "missing fence open: {:?}", c.text);
+            assert!(c.text.ends_with("\n```"), "missing fence close: {:?}", c.text);
+            assert!(c.text.contains("    result_"), "indentation lost: {:?}", c.text);
+        }
+        for c in table_chunks {
+            assert!(c.token_count > 0 && c.token_count <= 90, "tok={}", c.token_count);
+            let lines: Vec<&str> = c.text.lines().collect();
+            assert!(lines.len() >= 3, "table chunk too short: {:?}", c.text);
+            assert_eq!(lines[0], "| Index | Variable | Formula |");
+            assert_eq!(lines[1], "| --- | --- | --- |");
         }
     }
 

@@ -7,9 +7,12 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
+use crate::llm::gateway::LlmGateway;
 use crate::llm::{ChatMessage, ChatProvider, ChatRole, TextCompletionRequest};
 use crate::providers;
+use crate::secrets::SecretStore;
 use crate::settings::ModelRole;
+use crate::skills::executor::resolve_role_target;
 use crate::skills::{
     MAX_ADDON_SKILLS, normalize_addon_skill_ids, resolve_addon_skill_guidance,
 };
@@ -42,7 +45,20 @@ pub struct SmartSkillSelectRequest<'a> {
     pub provider_id: &'a str,
     pub provider: Arc<dyn ChatProvider>,
     pub model: &'a str,
+    pub role: ModelRole,
     pub cancel: CancellationToken,
+}
+
+pub fn resolve_smart_skill_router_target(
+    conn: &Connection,
+    secrets: &dyn SecretStore,
+    llm: &LlmGateway,
+) -> Option<(String, String, ModelRole, Arc<dyn ChatProvider>)> {
+    let target = resolve_role_target(conn, secrets, ModelRole::Fast)
+        .or_else(|_| resolve_role_target(conn, secrets, ModelRole::Main))
+        .ok()?;
+    let provider = llm.provider_for(&target.config, target.model_caps);
+    Some((target.config.id, target.model, target.role, provider))
 }
 
 #[derive(Debug, Deserialize)]
@@ -459,7 +475,7 @@ pub async fn select_smart_skills(req: SmartSkillSelectRequest<'_>) -> AppResult<
                     &conn,
                     req.provider_id,
                     req.model,
-                    ModelRole::Main,
+                    req.role,
                     u,
                 );
             }
@@ -567,22 +583,19 @@ pub fn persist_auto_selected_skills(
     if skill_ids.is_empty() {
         return Ok(());
     }
-    let has_col: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tutor_message') WHERE name = 'auto_selected_skills_json')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if !has_col {
-        return Ok(());
-    }
     let json = serde_json::to_string(skill_ids)?;
-    conn.execute(
+    match conn.execute(
         "UPDATE tutor_message SET auto_selected_skills_json = ?1 WHERE id = ?2",
         params![json, message_id],
-    )?;
-    Ok(())
+    ) {
+        Ok(_) => Ok(()),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such column: auto_selected_skills_json") =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]
@@ -855,6 +868,7 @@ mod tests {
             provider_id: &prov.id,
             provider: Arc::clone(&provider),
             model: "mock-router",
+            role: ModelRole::Fast,
             cancel: CancellationToken::new(),
         })
         .await
@@ -863,6 +877,13 @@ mod tests {
             selected,
             vec!["community.i-have-adhd", "community.brainstorming"]
         );
+        {
+            let db = state.db.lock().unwrap();
+            let logged_role: String = db
+                .query_row("SELECT role FROM llm_usage LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(logged_role, "fast");
+        }
 
         // 2. Manual count == 4 skips routing completely (zero HTTP calls)
         server.reset().await;
@@ -880,6 +901,7 @@ mod tests {
             provider_id: &prov.id,
             provider: Arc::clone(&provider),
             model: "mock-router",
+            role: ModelRole::Fast,
             cancel: CancellationToken::new(),
         })
         .await
@@ -906,10 +928,42 @@ mod tests {
             provider_id: &prov.id,
             provider: Arc::clone(&provider),
             model: "mock-router",
+            role: ModelRole::Main,
             cancel: CancellationToken::new(),
         })
         .await
         .unwrap();
         assert_eq!(fallback, vec!["community.brainstorming"]);
+
+        // 4. resolve_smart_skill_router_target prefers Fast and falls back to Main
+        {
+            let db = state.db.lock().unwrap();
+            let mut app_settings = crate::settings::AppSettings::default();
+            app_settings.roles.insert(
+                ModelRole::Main,
+                crate::settings::ModelRef {
+                    provider_id: prov.id.clone(),
+                    model: "main-model".to_string(),
+                },
+            );
+            crate::settings::set_settings(&db, &app_settings).unwrap();
+            let (_, m1, r1, _) =
+                resolve_smart_skill_router_target(&db, state.secrets.as_ref(), &state.llm).unwrap();
+            assert_eq!(r1, ModelRole::Main);
+            assert_eq!(m1, "main-model");
+
+            app_settings.roles.insert(
+                ModelRole::Fast,
+                crate::settings::ModelRef {
+                    provider_id: prov.id.clone(),
+                    model: "fast-model".to_string(),
+                },
+            );
+            crate::settings::set_settings(&db, &app_settings).unwrap();
+            let (_, m2, r2, _) =
+                resolve_smart_skill_router_target(&db, state.secrets.as_ref(), &state.llm).unwrap();
+            assert_eq!(r2, ModelRole::Fast);
+            assert_eq!(m2, "fast-model");
+        }
     }
 }

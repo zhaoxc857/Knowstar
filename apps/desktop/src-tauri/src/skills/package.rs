@@ -10,8 +10,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::error::{AppError, AppResult};
 use crate::skills::community::is_community_slug;
 use crate::skills::loader::{
-    SaveCustomSkillInput, SkillDetail, parse_and_validate_skill_yaml, skill_get, skill_import_md,
-    skill_save_custom, validate_skill_templates,
+    SaveCustomSkillInput, SkillDetail, SkillStepDef, StepKind, parse_and_validate_skill_yaml,
+    skill_get, skill_import_md, skill_save_custom, validate_skill_templates,
 };
 use crate::skills::registry::BUILTIN_SKILLS;
 use crate::skills::research_registry::is_research_slug;
@@ -22,6 +22,8 @@ pub const MAX_PACKAGE_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_UNCOMPRESSED_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_PACKAGE_ENTRIES: usize = 64;
 pub const DISABLED_SCRIPTS_WARNING: &str = "附带脚本已默认禁用";
+pub const VISION_STEP_SECURITY_WARNING: &str =
+    "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件";
 
 const EXECUTABLE_SCRIPT_EXTENSIONS: &[&str] = &[
     "py", "sh", "bash", "zsh", "ps1", "bat", "cmd", "js", "mjs", "cjs", "ts", "exe", "dll", "so",
@@ -719,12 +721,49 @@ fn write_ksskill_archive(
     })
 }
 
+fn skill_steps_contain_vision(steps: &[SkillStepDef]) -> bool {
+    steps
+        .iter()
+        .any(|s| s.step_use == StepKind::Vision || skill_steps_contain_vision(&s.steps))
+}
+
+fn skill_md_declares_vision(raw_md: &str) -> bool {
+    let Some((fm, _)) = split_skill_md_parts(raw_md) else {
+        return false;
+    };
+    let role_is_vision = fm
+        .get("role")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            fm.get("metadata")
+                .and_then(|m| m.get("role"))
+                .and_then(|v| v.as_str())
+        })
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("vision"));
+    let steps_have_vision = fm
+        .get("steps")
+        .and_then(|v| v.as_sequence())
+        .is_some_and(|seq| {
+            seq.iter().any(|item| {
+                item.get("use")
+                    .and_then(|u| u.as_str())
+                    .is_some_and(|u| u.trim().eq_ignore_ascii_case("vision"))
+            })
+        });
+    role_is_vision || steps_have_vision
+}
+
 fn persist_extracted_package(
     conn: &Connection,
-    extracted: ExtractedPackage,
+    mut extracted: ExtractedPackage,
 ) -> AppResult<SkillPackageImportResult> {
     let manifest_slug = extracted.manifest.slug.trim();
     ensure_no_protected_slug_collision(conn, manifest_slug)?;
+
+    let md_declares_vision = extracted
+        .skill_md
+        .as_deref()
+        .is_some_and(skill_md_declares_vision);
 
     let skill = if let Some(raw_yaml) = extracted.skill_yaml {
         let def = parse_and_validate_skill_yaml(&raw_yaml).map_err(|e| {
@@ -767,6 +806,17 @@ fn persist_extracted_package(
         let merged_md = synthesize_skill_md_with_manifest(raw_skill_md, &extracted.manifest)?;
         skill_import_md(conn, &merged_md, Some("SKILL.md"))?
     };
+
+    if (skill_steps_contain_vision(&skill.steps) || md_declares_vision)
+        && !extracted
+            .warnings
+            .iter()
+            .any(|w| w == VISION_STEP_SECURITY_WARNING)
+    {
+        extracted
+            .warnings
+            .push(VISION_STEP_SECURITY_WARNING.to_string());
+    }
 
     Ok(SkillPackageImportResult {
         skill,
@@ -1112,5 +1162,64 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn ksskill_import_emits_security_warning_when_vision_step_is_present() {
+        let conn = open_memory().unwrap();
+        let dir = tempdir().unwrap();
+
+        // 1) skill.yaml containing a vision step
+        let yaml_pkg = dir.path().join("vision-yaml.ksskill");
+        let slug = "custom.vision-check";
+        let manifest = valid_manifest_json(slug);
+        let vision_yaml = format!(
+            "id: {slug}\n\
+             version: 1.2.0\n\
+             name:\n  zh-CN: 图像技能\n  en-US: Vision Skill\n\
+             description:\n  zh-CN: 图像解析\n  en-US: Vision parse\n\
+             stage: learn\n\
+             scope:\n  - material\n\
+             steps:\n  - id: ocr_img\n    use: vision\n    with:\n      image_path: \"materials/sample.png\"\n\
+             output:\n  type: document\n  from: \"{{{{ ocr_img.output }}}}\"\n"
+        );
+        write_test_zip(
+            &yaml_pkg,
+            &[
+                ("manifest.json", &manifest, None),
+                ("skill.yaml", vision_yaml.as_bytes(), None),
+            ],
+        );
+        let res_yaml = import_ksskill_to_conn(&conn, &yaml_pkg).unwrap();
+        assert!(
+            res_yaml
+                .warnings
+                .iter()
+                .any(|w| w == VISION_STEP_SECURITY_WARNING),
+            "expected vision security warning for skill.yaml, got {:?}",
+            res_yaml.warnings
+        );
+
+        // 2) SKILL.md declaring vision role/step
+        let md_pkg = dir.path().join("vision-md.ksskill");
+        let md_slug = "custom.vision-md-check";
+        let md_manifest = valid_manifest_json(md_slug);
+        let vision_md = b"---\nname: Vision MD\nrole: vision\n---\n\nExtract equations from image.\n";
+        write_test_zip(
+            &md_pkg,
+            &[
+                ("manifest.json", &md_manifest, None),
+                ("SKILL.md", vision_md, None),
+            ],
+        );
+        let res_md = import_ksskill_to_conn(&conn, &md_pkg).unwrap();
+        assert!(
+            res_md
+                .warnings
+                .iter()
+                .any(|w| w == VISION_STEP_SECURITY_WARNING),
+            "expected vision security warning for SKILL.md, got {:?}",
+            res_md.warnings
+        );
     }
 }

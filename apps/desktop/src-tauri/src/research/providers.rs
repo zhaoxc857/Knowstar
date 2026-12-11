@@ -2369,6 +2369,99 @@ pub enum ParsedIdentifier {
     Arxiv(String),
 }
 
+fn percent_decode_bytes(raw: &str) -> Vec<u8> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for &b in seg.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn encode_url_path_identifier(
+    raw: &str,
+    allow_path_slashes: bool,
+) -> AppResult<String> {
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(AppError::invalid_input(
+            "URL identifier contains forbidden control characters or backslashes",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("URL identifier cannot be empty"));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::invalid_input(
+            "URL identifier contains forbidden whitespace characters",
+        ));
+    }
+
+    let decoded = percent_decode_bytes(trimmed);
+    if decoded
+        .iter()
+        .any(|&b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(AppError::invalid_input(
+            "URL identifier contains encoded whitespace, control characters, or backslashes",
+        ));
+    }
+    for dec_seg in decoded.split(|&b| b == b'/') {
+        if dec_seg == b"." || dec_seg == b".." {
+            return Err(AppError::invalid_input(
+                "URL identifier must not contain '.' or '..' path traversal segments",
+            ));
+        }
+    }
+    for raw_seg in trimmed.split('/') {
+        if raw_seg == "." || raw_seg == ".." {
+            return Err(AppError::invalid_input(
+                "URL identifier must not contain '.' or '..' path traversal segments",
+            ));
+        }
+        if allow_path_slashes && raw_seg.is_empty() {
+            return Err(AppError::invalid_input(
+                "URL identifier contains empty '/' path segment",
+            ));
+        }
+    }
+
+    if allow_path_slashes {
+        let encoded_segments: Vec<String> = trimmed
+            .split('/')
+            .map(percent_encode_path_segment)
+            .collect();
+        Ok(encoded_segments.join("/"))
+    } else {
+        Ok(percent_encode_path_segment(trimmed))
+    }
+}
+
 pub fn parse_paper_identifier(raw: &str) -> AppResult<ParsedIdentifier> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2461,20 +2554,21 @@ pub async fn lookup_by_identifier_with_endpoints(
 
     let (candidates, had_transient_error): (Vec<PaperSearchResult>, bool) = match parsed {
         ParsedIdentifier::Doi(doi) => {
+            let enc_doi = encode_url_path_identifier(&doi, true)?;
             let cr_url = format!(
                 "{}/{}",
                 endpoints.crossref_base_url.trim_end_matches('/'),
-                doi
+                enc_doi
             );
             let oa_url = format!(
                 "{}/https://doi.org/{}",
                 endpoints.openalex_base_url.trim_end_matches('/'),
-                doi
+                enc_doi
             );
             let s2_url = format!(
                 "{}/paper/DOI:{}?fields=title,authors,abstract,year,venue,externalIds,url,openAccessPdf,isOpenAccess,citationCount,referenceCount",
                 endpoints.s2_base_url.trim_end_matches('/'),
-                doi
+                enc_doi
             );
 
             let (cr_r, oa_r, s2_r) = tokio::join!(
@@ -2513,6 +2607,7 @@ pub async fn lookup_by_identifier_with_endpoints(
             (list, transient)
         }
         ParsedIdentifier::Arxiv(aid) => {
+            let enc_aid = encode_url_path_identifier(&aid, true)?;
             let mut ax_url = reqwest::Url::parse(&endpoints.arxiv_base_url)
                 .map_err(|e| AppError::invalid_input(format!("Invalid arXiv URL: {e}")))?;
             ax_url.query_pairs_mut().append_pair("id_list", &aid);
@@ -2520,7 +2615,7 @@ pub async fn lookup_by_identifier_with_endpoints(
             let s2_url = format!(
                 "{}/paper/ARXIV:{}?fields=title,authors,abstract,year,venue,externalIds,url,openAccessPdf,isOpenAccess,citationCount,referenceCount",
                 endpoints.s2_base_url.trim_end_matches('/'),
-                aid
+                enc_aid
             );
 
             let (ax_r, s2_r) = tokio::join!(
@@ -3609,6 +3704,24 @@ mod tests {
             ParsedIdentifier::Arxiv(id) => assert_eq!(id, "hep-th/9901001"),
             ParsedIdentifier::Doi(_) => panic!("expected arxiv"),
         }
+    }
+
+    #[test]
+    fn url_path_identifier_encoder_blocks_traversal_control_chars_and_encodes_query_hash_slashes() {
+        assert_eq!(
+            encode_url_path_identifier("10.1002/(SICI)1097<1>?a=1#frag", true).unwrap(),
+            "10.1002/%28SICI%291097%3C1%3E%3Fa%3D1%23frag"
+        );
+        assert_eq!(
+            encode_url_path_identifier("s2_id/extra?x=1#y", false).unwrap(),
+            "s2_id%2Fextra%3Fx%3D1%23y"
+        );
+        assert!(encode_url_path_identifier("10.1000/../admin", true).is_err());
+        assert!(encode_url_path_identifier("10.1000/%2e%2e/admin", true).is_err());
+        assert!(encode_url_path_identifier("10.1000//empty", true).is_err());
+        assert!(encode_url_path_identifier("s2_id\r\nX-Inject: 1", false).is_err());
+        assert!(encode_url_path_identifier("10.1000/with space", true).is_err());
+        assert!(encode_url_path_identifier("10.1000/%20space", true).is_err());
     }
 
     #[tokio::test]

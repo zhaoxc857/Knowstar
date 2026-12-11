@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use rusqlite::OptionalExtension;
 
 use crate::error::{AppError, AppResult};
@@ -5,7 +7,7 @@ use crate::interactive::types::SanitizedHtml;
 use crate::settings::{Theme, get_settings};
 use crate::state::AppState;
 
-pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
+pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' tauri: http://tauri.localhost https://tauri.localhost";
 
 const MAX_SRCDOC_DEPTH: usize = 8;
 
@@ -53,12 +55,43 @@ fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
 fn find_html_comment_end(html: &str, comment_start: usize) -> Option<usize> {
     let after = html.get(comment_start + 4..)?;
     if after.starts_with('>') {
-        Some(comment_start + 5)
-    } else if after.starts_with("->") {
-        Some(comment_start + 6)
-    } else {
-        after.find("-->").map(|rel| comment_start + 4 + rel + 3)
+        return Some(comment_start + 5);
     }
+    if after.starts_with("->") {
+        return Some(comment_start + 6);
+    }
+    let std_end = after.find("-->").map(|rel| (rel, 3usize));
+    let bang_end = after.find("--!>").map(|rel| (rel, 4usize));
+    let (rel, close_len) = match (std_end, bang_end) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some(comment_start + 4 + rel + close_len)
+}
+
+fn find_closing_tag(html: &str, tag_name: &str, from: usize) -> Option<(usize, usize)> {
+    let needle = format!("</{}", tag_name.to_ascii_lowercase());
+    let mut search_from = from;
+    while let Some(close_lt) = find_ascii_ci(html, &needle, search_from) {
+        let after_name = close_lt + needle.len();
+        let valid_boundary = html
+            .as_bytes()
+            .get(after_name)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>');
+        if valid_boundary && let Some(close_gt) = find_tag_end(html, close_lt) {
+            return Some((close_lt, close_gt));
+        }
+        search_from = close_lt + 2;
+    }
+    None
 }
 
 fn validate_ks_lib_url(raw: &str) -> AppResult<()> {
@@ -122,6 +155,45 @@ fn validate_ks_lib_in_css(css: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn validate_ks_lib_in_srcset(raw: &str) -> AppResult<()> {
+    let decoded = decode_html_entities(raw);
+    let bytes = decoded.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let url_start = i;
+        let is_data_uri =
+            decoded[i..].len() >= 5 && decoded[i..i + 5].eq_ignore_ascii_case("data:");
+        let mut saw_data_comma = false;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            if bytes[i] == b',' {
+                if is_data_uri && !saw_data_comma {
+                    saw_data_comma = true;
+                } else {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let url_part = decoded[url_start..i].trim();
+        if !url_part.is_empty() {
+            validate_ks_lib_url(url_part)?;
+        }
+        while i < bytes.len() && bytes[i] != b',' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_ks_lib_references(html: &str) -> AppResult<()> {
     let mut i = 0usize;
     while i < html.len() {
@@ -135,7 +207,8 @@ pub fn validate_ks_lib_references(html: &str) -> AppResult<()> {
             continue;
         }
         let Some(gt_pos) = find_tag_end(html, lt_pos) else {
-            break;
+            i = lt_pos + 1;
+            continue;
         };
         let tag_inner = &html[lt_pos + 1..gt_pos];
         if tag_inner.trim_start().starts_with('/') {
@@ -150,55 +223,90 @@ pub fn validate_ks_lib_references(html: &str) -> AppResult<()> {
             let name_lower = attr.name.to_ascii_lowercase();
             if matches!(
                 name_lower.as_str(),
-                "src" | "href" | "xlink:href" | "data"
+                "src" | "href" | "xlink:href" | "formaction" | "poster" | "data" | "action" | "background"
             ) {
                 validate_ks_lib_url(attr.raw_value)?;
+            } else if matches!(name_lower.as_str(), "srcset" | "imagesrcset") {
+                validate_ks_lib_in_srcset(attr.raw_value)?;
+            } else if name_lower == "ping" {
+                let decoded_ping = decode_html_entities(attr.raw_value);
+                for token in decoded_ping.split_ascii_whitespace() {
+                    validate_ks_lib_url(token)?;
+                }
             } else if name_lower == "style" {
                 let decoded_style = decode_html_entities(attr.raw_value);
                 validate_ks_lib_in_css(&decoded_style)?;
             }
         }
         let is_self_closing = tag_inner.trim_end().ends_with('/');
-        if !is_self_closing && tag_name.eq_ignore_ascii_case("script") {
-            if let Some(close_lt) = find_ascii_ci(html, "</script", gt_pos + 1)
-                && let Some(close_gt) = find_tag_end(html, close_lt)
+        if !is_self_closing {
+            if tag_name.eq_ignore_ascii_case("script")
+                && let Some((_, close_gt)) = find_closing_tag(html, "script", gt_pos + 1)
             {
                 i = close_gt + 1;
                 continue;
             }
-        } else if !is_self_closing
-            && tag_name.eq_ignore_ascii_case("style")
-            && let Some(close_lt) = find_ascii_ci(html, "</style", gt_pos + 1)
-            && let Some(close_gt) = find_tag_end(html, close_lt)
-        {
-            validate_ks_lib_in_css(&html[gt_pos + 1..close_lt])?;
-            i = close_gt + 1;
-            continue;
+            if tag_name.eq_ignore_ascii_case("style")
+                && let Some((close_lt, close_gt)) = find_closing_tag(html, "style", gt_pos + 1)
+            {
+                validate_ks_lib_in_css(&html[gt_pos + 1..close_lt])?;
+                i = close_gt + 1;
+                continue;
+            }
         }
         i = gt_pos + 1;
     }
     Ok(())
 }
 
-/// Finds the end index (exclusive of `>`) of an HTML opening tag starting at `tag_start` (pointing to `<`).
-/// Matches `parse_tag_attrs` quote rules so unquoted values containing `'` or `"` do not swallow later tags.
+/// Finds the end index (exclusive of `>`) of a valid HTML tag starting at `tag_start` (pointing to `<`).
+/// Rejects malformed tags where `<` is followed by whitespace or unexpected non-alpha bytes so
+/// parser differentials cannot smuggle tags inside bogus attribute quotes.
 fn find_tag_end(html: &str, tag_start: usize) -> Option<usize> {
     let bytes = html.as_bytes();
+    if bytes.get(tag_start) != Some(&b'<') {
+        return None;
+    }
     let mut i = tag_start + 1;
     if i >= bytes.len() {
         return None;
     }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+
+    if bytes[i] == b'!' {
+        if bytes.len() >= tag_start + 9
+            && bytes[tag_start..tag_start + 9].eq_ignore_ascii_case(b"<!doctype")
+            && bytes
+                .get(tag_start + 9)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            return html[tag_start + 9..].find('>').map(|rel| tag_start + 9 + rel);
+        }
+        return None;
+    }
+
+    if bytes[i] == b'/' {
+        i += 1;
+        if i >= bytes.len() || !bytes[i].is_ascii_alphabetic() {
+            return None;
+        }
+    } else if !bytes[i].is_ascii_alphabetic() {
+        return None;
+    }
+
+    i += 1;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b':' | b'_'))
+    {
         i += 1;
     }
-    if i < bytes.len() && bytes[i] == b'/' {
-        i += 1;
+    if i >= bytes.len() {
+        return None;
     }
-    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'>' {
+    if bytes[i] == b'>' {
         return Some(i);
+    }
+    if !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        return None;
     }
 
     while i < bytes.len() {
@@ -351,14 +459,6 @@ fn parse_tag_attrs(tag_inner: &str) -> (&str, Vec<ParsedAttr<'_>>) {
     (tag_name, attrs)
 }
 
-fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
-    let (_, attrs) = parse_tag_attrs(tag_inner);
-    attrs
-        .into_iter()
-        .find(|a| a.name.eq_ignore_ascii_case(attr_name))
-        .map(|a| a.raw_value.to_string())
-}
-
 pub fn decode_html_entities(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_string();
@@ -479,19 +579,22 @@ fn is_external_url(raw: &str) -> bool {
         || lower.starts_with("file://")
 }
 
+fn is_dangerous_url_scheme(raw: &str) -> bool {
+    let lower = normalize_url_for_check(raw).to_ascii_lowercase();
+    lower.starts_with("javascript:") || lower.starts_with("vbscript:")
+}
+
+fn is_disallowed_resource_url(raw: &str) -> bool {
+    is_external_url(raw) || is_dangerous_url_scheme(raw)
+}
+
 fn is_disallowed_external_script_src(raw: &str) -> bool {
     let norm = normalize_url_for_check(raw);
     if norm.is_empty() {
-        return false;
+        return true;
     }
     let lower = norm.to_ascii_lowercase();
-    if lower.starts_with("ks-lib://")
-        || lower.starts_with("data:text/javascript")
-        || lower.starts_with("data:application/javascript")
-    {
-        return false;
-    }
-    true
+    !lower.starts_with("ks-lib://")
 }
 
 fn skip_css_quoted_string(css: &str, start: usize) -> usize {
@@ -777,6 +880,7 @@ fn find_css_import_stmt_end(css: &str, start: usize) -> usize {
     let bytes = css.as_bytes();
     let mut i = start;
     let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
@@ -792,14 +896,18 @@ fn find_css_import_stmt_end(css: &str, start: usize) -> usize {
         } else if b == b')' {
             paren_depth = paren_depth.saturating_sub(1);
         } else if paren_depth == 0 {
-            if b == b';' {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                if brace_depth == 0 {
+                    return i;
+                }
+                brace_depth -= 1;
+                if brace_depth == 0 {
+                    return i + 1;
+                }
+            } else if b == b';' && brace_depth == 0 {
                 return i + 1;
-            }
-            if b == b'\n' {
-                return i + 1;
-            }
-            if b == b'}' {
-                return i;
             }
         }
         i += 1;
@@ -953,8 +1061,8 @@ fn sanitize_srcset_value(raw: &str, stripped: &mut Vec<String>) -> Option<String
         if url_part.is_empty() {
             continue;
         }
-        if is_external_url(url_part) {
-            stripped.push(url_part.to_string());
+        if is_disallowed_resource_url(url_part) {
+            stripped.push(normalize_url_for_check(url_part));
         } else if descriptor.is_empty() {
             kept.push(url_part.to_string());
         } else {
@@ -1024,13 +1132,13 @@ fn sanitize_generic_tag(
                     continue;
                 }
             }
-        } else if name_lower == "srcset" && attr.has_value {
+        } else if (name_lower == "srcset" || name_lower == "imagesrcset") && attr.has_value {
             let before_len = stripped.len();
             let cleaned = sanitize_srcset_value(val, stripped);
             if stripped.len() != before_len {
                 mutated = true;
                 if let Some(kept) = cleaned {
-                    rebuilt_attrs.push(format!("srcset=\"{}\"", escape_html_attr_value(&kept)));
+                    rebuilt_attrs.push(format!("{}=\"{}\"", attr.name, escape_html_attr_value(&kept)));
                 }
                 continue;
             }
@@ -1039,7 +1147,7 @@ fn sanitize_generic_tag(
             let mut kept_tokens = Vec::new();
             let mut ping_stripped = false;
             for token in decoded_ping.split_ascii_whitespace() {
-                if is_external_url(token) {
+                if is_disallowed_resource_url(token) {
                     stripped.push(normalize_url_for_check(token));
                     ping_stripped = true;
                 } else {
@@ -1056,16 +1164,14 @@ fn sanitize_generic_tag(
                 }
                 continue;
             }
-        } else if (name_lower == "src"
-            || name_lower == "poster"
-            || name_lower == "background"
-            || name_lower == "data"
-            || name_lower == "action"
-            || name_lower == "formaction"
-            || ((name_lower == "href" || name_lower == "xlink:href")
-                && (is_svg_ref_tag || !is_nav_link_tag)))
-            && attr.has_value
-            && is_external_url(val)
+        } else if attr.has_value
+            && (((name_lower == "href" || name_lower == "xlink:href")
+                && (is_dangerous_url_scheme(val)
+                    || ((is_svg_ref_tag || !is_nav_link_tag) && is_external_url(val))))
+                || (matches!(
+                    name_lower.as_str(),
+                    "src" | "poster" | "background" | "data" | "action" | "formaction"
+                ) && is_disallowed_resource_url(val)))
         {
             stripped.push(normalize_url_for_check(val));
             mutated = true;
@@ -1128,67 +1234,108 @@ fn validate_and_sanitize_html_with_depth(raw_html: &str, depth: usize) -> AppRes
         }
 
         let Some(gt_pos) = find_tag_end(raw_html, lt_pos) else {
-            out.push_str(&raw_html[lt_pos..]);
-            break;
+            out.push_str("&lt;");
+            i = lt_pos + 1;
+            continue;
         };
 
         let tag_inner = &raw_html[lt_pos + 1..gt_pos];
-        let is_closing = tag_inner.trim_start().starts_with('/');
-        if is_closing {
-            out.push_str(&raw_html[lt_pos..=gt_pos]);
+        let trimmed_inner = tag_inner.trim_start();
+        if let Some(after_slash) = trimmed_inner.strip_prefix('/') {
+            let close_name = extract_tag_name(after_slash);
+            if after_slash.trim_end() == close_name {
+                out.push_str(&raw_html[lt_pos..=gt_pos]);
+            } else {
+                out.push_str("</");
+                out.push_str(close_name);
+                out.push('>');
+            }
             i = gt_pos + 1;
             continue;
         }
 
-        let tag_name = extract_tag_name(tag_inner);
+        let (tag_name, attrs) = parse_tag_attrs(tag_inner);
         let is_self_closing = tag_inner.trim_end().ends_with('/');
 
         if tag_name.eq_ignore_ascii_case("script") {
-            let script_url = extract_attr(tag_inner, "src")
-                .or_else(|| extract_attr(tag_inner, "href"))
-                .or_else(|| extract_attr(tag_inner, "xlink:href"));
-            if let Some(ref raw_u) = script_url {
-                validate_ks_lib_url(raw_u)?;
+            let mut strip_script = false;
+            for attr in &attrs {
+                let name_lower = attr.name.to_ascii_lowercase();
+                if matches!(name_lower.as_str(), "src" | "href" | "xlink:href") {
+                    if attr.has_value {
+                        validate_ks_lib_url(attr.raw_value)?;
+                        if is_disallowed_external_script_src(attr.raw_value) {
+                            let norm = normalize_url_for_check(attr.raw_value);
+                            stripped_external_refs.push(if norm.is_empty() {
+                                "script-empty-src".to_string()
+                            } else {
+                                norm
+                            });
+                            strip_script = true;
+                        }
+                    } else {
+                        stripped_external_refs.push("script-empty-src".to_string());
+                        strip_script = true;
+                    }
+                } else if matches!(
+                    name_lower.as_str(),
+                    "formaction" | "poster" | "data" | "action" | "background"
+                ) && attr.has_value
+                {
+                    validate_ks_lib_url(attr.raw_value)?;
+                    if is_disallowed_resource_url(attr.raw_value) {
+                        stripped_external_refs.push(normalize_url_for_check(attr.raw_value));
+                        strip_script = true;
+                    }
+                } else if matches!(name_lower.as_str(), "srcset" | "imagesrcset") && attr.has_value
+                {
+                    validate_ks_lib_in_srcset(attr.raw_value)?;
+                    let before_len = stripped_external_refs.len();
+                    let _ = sanitize_srcset_value(attr.raw_value, &mut stripped_external_refs);
+                    if stripped_external_refs.len() != before_len {
+                        strip_script = true;
+                    }
+                }
             }
 
             let body_start = gt_pos + 1;
             let body_end_and_close = if is_self_closing {
                 None
             } else {
-                find_ascii_ci(raw_html, "</script", body_start).and_then(|close_lt| {
-                    find_tag_end(raw_html, close_lt).map(|close_gt| (close_lt, close_gt + 1))
-                })
+                find_closing_tag(raw_html, "script", body_start)
+                    .map(|(close_lt, close_gt)| (close_lt, close_gt + 1))
             };
 
-            if let Some(src_val) = script_url
-                && is_disallowed_external_script_src(&src_val)
-            {
-                stripped_external_refs.push(normalize_url_for_check(&src_val));
+            if strip_script {
                 i = body_end_and_close
                     .map(|(_, after_close)| after_close)
                     .unwrap_or(gt_pos + 1);
                 continue;
             }
 
+            let clean_open = sanitize_generic_tag(tag_inner, &mut stripped_external_refs, depth)?;
             if let Some((_, after_close)) = body_end_and_close {
-                out.push_str(&raw_html[lt_pos..after_close]);
+                out.push_str(&clean_open);
+                out.push_str(&raw_html[body_start..after_close]);
                 i = after_close;
             } else {
-                out.push_str(&raw_html[lt_pos..=gt_pos]);
+                out.push_str(&clean_open);
                 i = gt_pos + 1;
             }
             continue;
         }
 
         if tag_name.eq_ignore_ascii_case("style") {
-            out.push_str(&raw_html[lt_pos..=gt_pos]);
+            let clean_open = sanitize_generic_tag(tag_inner, &mut stripped_external_refs, depth)?;
+            out.push_str(&clean_open);
             if !is_self_closing {
                 let body_start = gt_pos + 1;
-                if let Some(close_lt) = find_ascii_ci(raw_html, "</style", body_start)
-                    && let Some(close_gt) = find_tag_end(raw_html, close_lt)
+                if let Some((close_lt, close_gt)) = find_closing_tag(raw_html, "style", body_start)
                 {
-                    let sanitized_css =
-                        sanitize_style_body(&raw_html[body_start..close_lt], &mut stripped_external_refs);
+                    let sanitized_css = sanitize_style_body(
+                        &raw_html[body_start..close_lt],
+                        &mut stripped_external_refs,
+                    );
                     out.push_str(&sanitized_css);
                     out.push_str(&raw_html[close_lt..=close_gt]);
                     i = close_gt + 1;
@@ -1200,24 +1347,33 @@ fn validate_and_sanitize_html_with_depth(raw_html: &str, depth: usize) -> AppRes
         }
 
         if tag_name.eq_ignore_ascii_case("link") {
-            let link_url = extract_attr(tag_inner, "href")
-                .or_else(|| extract_attr(tag_inner, "xlink:href"));
-            if let Some(ref raw_u) = link_url {
-                let decoded_u = normalize_url_for_check(raw_u);
-                validate_ks_lib_url(raw_u)?;
-                if is_external_url(raw_u) {
-                    stripped_external_refs.push(decoded_u);
-                    i = gt_pos + 1;
+            let mut strip_link = false;
+            for attr in &attrs {
+                if !attr.has_value {
                     continue;
+                }
+                let name_lower = attr.name.to_ascii_lowercase();
+                if matches!(
+                    name_lower.as_str(),
+                    "href" | "xlink:href" | "src" | "formaction" | "poster" | "data" | "action" | "background"
+                ) {
+                    validate_ks_lib_url(attr.raw_value)?;
+                    if is_disallowed_resource_url(attr.raw_value) {
+                        stripped_external_refs.push(normalize_url_for_check(attr.raw_value));
+                        strip_link = true;
+                    }
+                } else if matches!(name_lower.as_str(), "srcset" | "imagesrcset") {
+                    validate_ks_lib_in_srcset(attr.raw_value)?;
+                    let before_len = stripped_external_refs.len();
+                    let _ = sanitize_srcset_value(attr.raw_value, &mut stripped_external_refs);
+                    if stripped_external_refs.len() != before_len {
+                        strip_link = true;
+                    }
                 }
             }
-            if let Some(img_srcset) = extract_attr(tag_inner, "imagesrcset") {
-                let before_len = stripped_external_refs.len();
-                let _ = sanitize_srcset_value(&img_srcset, &mut stripped_external_refs);
-                if stripped_external_refs.len() != before_len {
-                    i = gt_pos + 1;
-                    continue;
-                }
+            if strip_link {
+                i = gt_pos + 1;
+                continue;
             }
         }
 
@@ -1228,22 +1384,35 @@ fn validate_and_sanitize_html_with_depth(raw_html: &str, depth: usize) -> AppRes
             || tag_name.eq_ignore_ascii_case("base")
             || tag_name.eq_ignore_ascii_case("portal")
         {
-            let ext_attr = extract_attr(tag_inner, "src")
-                .or_else(|| extract_attr(tag_inner, "data"))
-                .or_else(|| extract_attr(tag_inner, "href"))
-                .or_else(|| extract_attr(tag_inner, "xlink:href"));
-            let should_strip = tag_name.eq_ignore_ascii_case("base")
+            let mut should_strip = tag_name.eq_ignore_ascii_case("base")
                 || tag_name.eq_ignore_ascii_case("object")
-                || tag_name.eq_ignore_ascii_case("embed")
-                || ext_attr.as_deref().is_some_and(is_external_url);
-            if should_strip {
-                if let Some(ref u) = ext_attr {
-                    stripped_external_refs.push(normalize_url_for_check(u));
+                || tag_name.eq_ignore_ascii_case("embed");
+            for attr in &attrs {
+                if !attr.has_value {
+                    continue;
                 }
+                let name_lower = attr.name.to_ascii_lowercase();
+                if matches!(
+                    name_lower.as_str(),
+                    "src" | "data" | "href" | "xlink:href" | "formaction" | "poster" | "action" | "background"
+                ) {
+                    validate_ks_lib_url(attr.raw_value)?;
+                    if is_disallowed_resource_url(attr.raw_value) {
+                        stripped_external_refs.push(normalize_url_for_check(attr.raw_value));
+                        should_strip = true;
+                    }
+                } else if matches!(name_lower.as_str(), "srcset" | "imagesrcset") {
+                    validate_ks_lib_in_srcset(attr.raw_value)?;
+                    let before_len = stripped_external_refs.len();
+                    let _ = sanitize_srcset_value(attr.raw_value, &mut stripped_external_refs);
+                    if stripped_external_refs.len() != before_len {
+                        should_strip = true;
+                    }
+                }
+            }
+            if should_strip {
                 if !is_self_closing
-                    && let Some(close_lt) =
-                        find_ascii_ci(raw_html, &format!("</{}", tag_name.to_ascii_lowercase()), gt_pos + 1)
-                    && let Some(close_gt) = find_tag_end(raw_html, close_lt)
+                    && let Some((_, close_gt)) = find_closing_tag(raw_html, tag_name, gt_pos + 1)
                 {
                     i = close_gt + 1;
                     continue;
@@ -1253,16 +1422,20 @@ fn validate_and_sanitize_html_with_depth(raw_html: &str, depth: usize) -> AppRes
             }
         }
 
-        if tag_name.eq_ignore_ascii_case("meta")
-            && let Some(http_equiv) = extract_attr(tag_inner, "http-equiv")
-        {
-            let norm_equiv = normalize_url_for_check(&http_equiv);
-            if norm_equiv.eq_ignore_ascii_case("refresh") {
-                stripped_external_refs.push("meta-refresh".to_string());
-                i = gt_pos + 1;
-                continue;
+        if tag_name.eq_ignore_ascii_case("meta") {
+            let mut strip_meta = false;
+            for attr in &attrs {
+                if attr.has_value && attr.name.eq_ignore_ascii_case("http-equiv") {
+                    let norm_equiv = normalize_url_for_check(attr.raw_value);
+                    if norm_equiv.eq_ignore_ascii_case("refresh") {
+                        stripped_external_refs.push("meta-refresh".to_string());
+                        strip_meta = true;
+                    } else if norm_equiv.eq_ignore_ascii_case("content-security-policy") {
+                        strip_meta = true;
+                    }
+                }
             }
-            if norm_equiv.eq_ignore_ascii_case("content-security-policy") {
+            if strip_meta {
                 i = gt_pos + 1;
                 continue;
             }
@@ -1317,8 +1490,9 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
         }
 
         let Some(gt_pos) = find_tag_end(html, lt_pos) else {
-            out.push_str(&html[lt_pos..]);
-            break;
+            out.push('<');
+            i = lt_pos + 1;
+            continue;
         };
 
         let tag_inner = &html[lt_pos + 1..gt_pos];
@@ -1329,21 +1503,32 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
             continue;
         }
 
-        let tag_name = extract_tag_name(tag_inner);
+        let (tag_name, attrs) = parse_tag_attrs(tag_inner);
         let is_self_closing = tag_inner.trim_end().ends_with('/');
 
-        if tag_name.eq_ignore_ascii_case("link")
-            && let Some(href_val) = extract_attr(tag_inner, "href")
-            && let Some(lib_name) = parse_ks_lib_name(&href_val)
-        {
-            if lib_name == "katex" && !katex_css_injected {
-                out.push_str("<style data-ks-lib=\"katex\">");
-                out.push_str(SANDBOX_KATEX_CSS);
-                out.push_str("</style>");
-                katex_css_injected = true;
+        if tag_name.eq_ignore_ascii_case("link") {
+            let mut matched_lib: Option<&'static str> = None;
+            for attr in &attrs {
+                if attr.has_value
+                    && (attr.name.eq_ignore_ascii_case("href")
+                        || attr.name.eq_ignore_ascii_case("xlink:href"))
+                {
+                    validate_ks_lib_url(attr.raw_value)?;
+                    if matched_lib.is_none() {
+                        matched_lib = parse_ks_lib_name(attr.raw_value);
+                    }
+                }
             }
-            i = gt_pos + 1;
-            continue;
+            if let Some(lib_name) = matched_lib {
+                if lib_name == "katex" && !katex_css_injected {
+                    out.push_str("<style data-ks-lib=\"katex\">");
+                    out.push_str(SANDBOX_KATEX_CSS);
+                    out.push_str("</style>");
+                    katex_css_injected = true;
+                }
+                i = gt_pos + 1;
+                continue;
+            }
         }
 
         if tag_name.eq_ignore_ascii_case("script") {
@@ -1351,19 +1536,33 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
             let body_end_and_close = if is_self_closing {
                 None
             } else {
-                find_ascii_ci(html, "</script", body_start).and_then(|close_lt| {
-                    find_tag_end(html, close_lt).map(|close_gt| (close_lt, close_gt + 1))
-                })
+                find_closing_tag(html, "script", body_start)
+                    .map(|(close_lt, close_gt)| (close_lt, close_gt + 1))
             };
 
-            let script_url = extract_attr(tag_inner, "src")
-                .or_else(|| extract_attr(tag_inner, "href"))
-                .or_else(|| extract_attr(tag_inner, "xlink:href"));
-            if let Some(ref raw_u) = script_url {
-                validate_ks_lib_url(raw_u)?;
+            let mut matched_lib: Option<&'static str> = None;
+            let mut has_non_lib_src = false;
+            for attr in &attrs {
+                if matches!(
+                    attr.name.to_ascii_lowercase().as_str(),
+                    "src" | "href" | "xlink:href"
+                ) {
+                    if attr.has_value {
+                        validate_ks_lib_url(attr.raw_value)?;
+                        if let Some(lib) = parse_ks_lib_name(attr.raw_value) {
+                            if matched_lib.is_none() {
+                                matched_lib = Some(lib);
+                            }
+                        } else {
+                            has_non_lib_src = true;
+                        }
+                    } else {
+                        has_non_lib_src = true;
+                    }
+                }
             }
-            if let Some(src_val) = script_url
-                && let Some(lib_name) = parse_ks_lib_name(&src_val)
+            if !has_non_lib_src
+                && let Some(lib_name) = matched_lib
             {
                 match lib_name {
                     "katex" => {
@@ -1415,6 +1614,15 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
             continue;
         }
 
+        if tag_name.eq_ignore_ascii_case("style")
+            && !is_self_closing
+            && let Some((_, close_gt)) = find_closing_tag(html, "style", gt_pos + 1)
+        {
+            out.push_str(&html[lt_pos..=close_gt]);
+            i = close_gt + 1;
+            continue;
+        }
+
         out.push_str(&html[lt_pos..=gt_pos]);
         i = gt_pos + 1;
     }
@@ -1431,31 +1639,79 @@ pub fn inject_ks_data(template_html: &str, ks_data_json: &str) -> AppResult<Stri
         .map_err(|e| AppError::json_invalid(format!("Invalid ksDataJson: {e}")))?;
 
     let escaped = escape_json_for_script_tag(trimmed);
-    let replacement_tag = format!("<script type=\"application/json\" id=\"ks-data\">{escaped}</script>");
+    let replacement_tag =
+        format!("<script type=\"application/json\" id=\"ks-data\">{escaped}</script>");
 
-    let mut pos = 0usize;
-    while let Some(lt_pos) = find_ascii_ci(template_html, "<script", pos) {
-        if let Some(gt_pos) = find_tag_end(template_html, lt_pos) {
-            let tag_inner = &template_html[lt_pos + 1..gt_pos];
-            if extract_attr(tag_inner, "id").as_deref() == Some("ks-data") {
+    let mut i = 0usize;
+    let mut real_body_close: Option<usize> = None;
+    while i < template_html.len() {
+        let Some(lt_pos) = template_html[i..].find('<').map(|p| i + p) else {
+            break;
+        };
+        if template_html[lt_pos..].starts_with("<!--")
+            && let Some(end) = find_html_comment_end(template_html, lt_pos)
+        {
+            i = end;
+            continue;
+        }
+        let Some(gt_pos) = find_tag_end(template_html, lt_pos) else {
+            i = lt_pos + 1;
+            continue;
+        };
+        let tag_inner = &template_html[lt_pos + 1..gt_pos];
+        if let Some(after_slash) = tag_inner.trim_start().strip_prefix('/') {
+            if extract_tag_name(after_slash).eq_ignore_ascii_case("body")
+                && real_body_close.is_none()
+            {
+                real_body_close = Some(lt_pos);
+            }
+            i = gt_pos + 1;
+            continue;
+        }
+
+        let (tag_name, attrs) = parse_tag_attrs(tag_inner);
+        let is_self_closing = tag_inner.trim_end().ends_with('/');
+        if tag_name.eq_ignore_ascii_case("script") {
+            let is_ks_data = attrs.iter().any(|a| {
+                a.has_value
+                    && a.name.eq_ignore_ascii_case("id")
+                    && decode_html_entities(a.raw_value)
+                        .trim()
+                        .eq_ignore_ascii_case("ks-data")
+            });
+            if is_ks_data {
+                if is_self_closing {
+                    let mut out = String::with_capacity(template_html.len() + escaped.len());
+                    out.push_str(&template_html[..lt_pos]);
+                    out.push_str(&replacement_tag);
+                    out.push_str(&template_html[gt_pos + 1..]);
+                    return Ok(out);
+                }
                 let body_start = gt_pos + 1;
-                if let Some(close_lt) = find_ascii_ci(template_html, "</script", body_start)
-                    && let Some(close_gt) = find_tag_end(template_html, close_lt)
-                {
+                if let Some((_, close_gt)) = find_closing_tag(template_html, "script", body_start) {
                     let mut out = String::with_capacity(template_html.len() + escaped.len());
                     out.push_str(&template_html[..lt_pos]);
                     out.push_str(&replacement_tag);
                     out.push_str(&template_html[close_gt + 1..]);
                     return Ok(out);
                 }
+            } else if !is_self_closing
+                && let Some((_, close_gt)) = find_closing_tag(template_html, "script", gt_pos + 1)
+            {
+                i = close_gt + 1;
+                continue;
             }
-            pos = gt_pos + 1;
-        } else {
-            break;
+        } else if tag_name.eq_ignore_ascii_case("style")
+            && !is_self_closing
+            && let Some((_, close_gt)) = find_closing_tag(template_html, "style", gt_pos + 1)
+        {
+            i = close_gt + 1;
+            continue;
         }
+        i = gt_pos + 1;
     }
 
-    if let Some(body_close) = find_ascii_ci(template_html, "</body>", 0) {
+    if let Some(body_close) = real_body_close {
         let mut out = String::with_capacity(template_html.len() + replacement_tag.len() + 2);
         out.push_str(&template_html[..body_close]);
         out.push_str(&replacement_tag);
@@ -1468,62 +1724,37 @@ pub fn inject_ks_data(template_html: &str, ks_data_json: &str) -> AppResult<Stri
 }
 
 fn set_html_theme_attribute(html: &str, theme_str: &str) -> String {
-    let mut pos = 0usize;
-    while let Some(lt_pos) = find_ascii_ci(html, "<html", pos) {
-        let after = &html[lt_pos + 5..];
-        let is_html_tag = after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_whitespace() || c == '>' || c == '/');
-        if is_html_tag && let Some(gt_pos) = find_tag_end(html, lt_pos) {
-            let tag_inner = &html[lt_pos + 1..gt_pos];
-            let mut cleaned = String::from("<");
-            // Rebuild attributes while replacing any existing data-theme
-            if let Some(sep_idx) = tag_inner.find(|c: char| c.is_whitespace() || c == '/') {
-                cleaned.push_str(&tag_inner[..sep_idx]);
-                let attrs = &tag_inner[sep_idx..];
-                let mut rest = attrs;
-                let mut out_attrs = String::new();
-                while let Some(dt_idx) = find_ascii_ci(rest, "data-theme", 0) {
-                    out_attrs.push_str(&rest[..dt_idx]);
-                    let after_dt = &rest[dt_idx + "data-theme".len()..];
-                    let trimmed_eq = after_dt.trim_start();
-                    if let Some(after_eq) = trimmed_eq.strip_prefix('=') {
-                        let after_eq_ws = after_eq.trim_start();
-                        if after_eq_ws.starts_with('"') || after_eq_ws.starts_with('\'') {
-                            let q = after_eq_ws.chars().next().unwrap();
-                            let body = &after_eq_ws[1..];
-                            if let Some(end_q) = body.find(q) {
-                                rest = &body[end_q + 1..];
-                                continue;
-                            }
-                        } else {
-                            let end_val = after_eq_ws
-                                .find(char::is_whitespace)
-                                .unwrap_or(after_eq_ws.len());
-                            rest = &after_eq_ws[end_val..];
-                            continue;
-                        }
-                    }
-                    rest = after_dt;
-                }
-                out_attrs.push_str(rest);
-                cleaned.push_str(&out_attrs);
-            } else {
-                cleaned.push_str(tag_inner);
+    if let Some((lt_pos, gt_pos)) = find_html_tag_open(html, "html") {
+        let tag_inner = &html[lt_pos + 1..gt_pos];
+        let (tag_name, attrs) = parse_tag_attrs(tag_inner);
+        let is_self_closing = tag_inner.trim_end().ends_with('/');
+        let mut cleaned = String::with_capacity(tag_inner.len() + 28);
+        cleaned.push('<');
+        cleaned.push_str(tag_name);
+        for attr in attrs {
+            if attr.name.eq_ignore_ascii_case("data-theme") {
+                continue;
             }
-            cleaned.push_str(&format!(" data-theme=\"{theme_str}\">"));
-
-            let mut out = String::with_capacity(html.len() + 24);
-            out.push_str(&html[..lt_pos]);
-            out.push_str(&cleaned);
-            out.push_str(&html[gt_pos + 1..]);
-            return out;
+            cleaned.push(' ');
+            cleaned.push_str(&tag_inner[attr.full_start..attr.full_end]);
         }
-        pos = lt_pos + 5;
+        cleaned.push_str(&format!(" data-theme=\"{theme_str}\""));
+        if is_self_closing {
+            cleaned.push_str(" />");
+        } else {
+            cleaned.push('>');
+        }
+
+        let mut out = String::with_capacity(html.len() + 24);
+        out.push_str(&html[..lt_pos]);
+        out.push_str(&cleaned);
+        out.push_str(&html[gt_pos + 1..]);
+        return out;
     }
 
-    format!("<!doctype html><html data-theme=\"{theme_str}\"><head><meta charset=\"UTF-8\"></head><body>{html}</body></html>")
+    format!(
+        "<!doctype html><html data-theme=\"{theme_str}\"><head><meta charset=\"UTF-8\"></head><body>{html}</body></html>"
+    )
 }
 
 fn build_runtime_error_reporter(artifact_id: &str) -> String {
@@ -1569,7 +1800,10 @@ pub(crate) fn find_html_tag_open(html: &str, target_tag: &str) -> Option<(usize,
             i = end;
             continue;
         }
-        let gt_pos = find_tag_end(html, lt_pos)?;
+        let Some(gt_pos) = find_tag_end(html, lt_pos) else {
+            i = lt_pos + 1;
+            continue;
+        };
         let tag_inner = &html[lt_pos + 1..gt_pos];
         if !tag_inner.trim_start().starts_with('/') {
             let tag_name = extract_tag_name(tag_inner);
@@ -1580,12 +1814,7 @@ pub(crate) fn find_html_tag_open(html: &str, target_tag: &str) -> Option<(usize,
             if !is_self_closing
                 && (tag_name.eq_ignore_ascii_case("script")
                     || tag_name.eq_ignore_ascii_case("style"))
-                && let Some(close_lt) = find_ascii_ci(
-                    html,
-                    &format!("</{}", tag_name.to_ascii_lowercase()),
-                    gt_pos + 1,
-                )
-                && let Some(close_gt) = find_tag_end(html, close_lt)
+                && let Some((_, close_gt)) = find_closing_tag(html, tag_name, gt_pos + 1)
             {
                 i = close_gt + 1;
                 continue;
@@ -1613,48 +1842,56 @@ pub(crate) fn reescape_ks_data_scripts(html: &str) -> String {
             continue;
         }
         let Some(gt_pos) = find_tag_end(html, lt_pos) else {
-            out.push_str(&html[lt_pos..]);
-            break;
+            out.push('<');
+            i = lt_pos + 1;
+            continue;
         };
         let tag_inner = &html[lt_pos + 1..gt_pos];
-        let tag_name = extract_tag_name(tag_inner);
+        let (tag_name, attrs) = parse_tag_attrs(tag_inner);
         let is_self_closing = tag_inner.trim_end().ends_with('/');
-        if !tag_inner.trim_start().starts_with('/')
-            && tag_name.eq_ignore_ascii_case("script")
-            && !is_self_closing
-        {
-            let body_start = gt_pos + 1;
-            let is_ks_data = extract_attr(tag_inner, "id")
-                .is_some_and(|id| id.trim().eq_ignore_ascii_case("ks-data"));
-            if is_ks_data {
-                let mut search_from = body_start;
-                let mut first_close: Option<(usize, usize)> = None;
-                let mut json_close: Option<(usize, usize)> = None;
-                while let Some(close_lt) = find_ascii_ci(html, "</script", search_from) {
-                    let Some(close_gt) = find_tag_end(html, close_lt) else {
-                        break;
-                    };
-                    if first_close.is_none() {
-                        first_close = Some((close_lt, close_gt));
+        if !tag_inner.trim_start().starts_with('/') && !is_self_closing {
+            if tag_name.eq_ignore_ascii_case("script") {
+                let body_start = gt_pos + 1;
+                let is_ks_data = attrs.iter().any(|a| {
+                    a.has_value
+                        && a.name.eq_ignore_ascii_case("id")
+                        && decode_html_entities(a.raw_value)
+                            .trim()
+                            .eq_ignore_ascii_case("ks-data")
+                });
+                if is_ks_data {
+                    let mut search_from = body_start;
+                    let mut first_close: Option<(usize, usize)> = None;
+                    let mut json_close: Option<(usize, usize)> = None;
+                    while let Some((close_lt, close_gt)) =
+                        find_closing_tag(html, "script", search_from)
+                    {
+                        if first_close.is_none() {
+                            first_close = Some((close_lt, close_gt));
+                        }
+                        let candidate = html[body_start..close_lt].trim();
+                        if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
+                            json_close = Some((close_lt, close_gt));
+                            break;
+                        }
+                        search_from = close_gt + 1;
                     }
-                    let candidate = html[body_start..close_lt].trim();
-                    if serde_json::from_str::<serde_json::Value>(candidate).is_ok() {
-                        json_close = Some((close_lt, close_gt));
-                        break;
+                    if let Some((close_lt, close_gt)) = json_close.or(first_close) {
+                        let raw_payload = &html[body_start..close_lt];
+                        let escaped_payload = escape_json_for_script_tag(raw_payload);
+                        out.push_str(&html[lt_pos..=gt_pos]);
+                        out.push_str(&escaped_payload);
+                        out.push_str(&html[close_lt..=close_gt]);
+                        i = close_gt + 1;
+                        continue;
                     }
-                    search_from = close_gt + 1;
-                }
-                if let Some((close_lt, close_gt)) = json_close.or(first_close) {
-                    let raw_payload = &html[body_start..close_lt];
-                    let escaped_payload = escape_json_for_script_tag(raw_payload);
-                    out.push_str(&html[lt_pos..=gt_pos]);
-                    out.push_str(&escaped_payload);
-                    out.push_str(&html[close_lt..=close_gt]);
+                } else if let Some((_, close_gt)) = find_closing_tag(html, "script", body_start) {
+                    out.push_str(&html[lt_pos..=close_gt]);
                     i = close_gt + 1;
                     continue;
                 }
-            } else if let Some(close_lt) = find_ascii_ci(html, "</script", body_start)
-                && let Some(close_gt) = find_tag_end(html, close_lt)
+            } else if tag_name.eq_ignore_ascii_case("style")
+                && let Some((_, close_gt)) = find_closing_tag(html, "style", gt_pos + 1)
             {
                 out.push_str(&html[lt_pos..=close_gt]);
                 i = close_gt + 1;
@@ -1707,12 +1944,42 @@ fn inject_reporter_into_html(html: &str, reporter_script: &str) -> String {
 }
 
 pub fn prepare_sandbox_html(raw_html: &str, artifact_id: &str, is_dark: bool) -> AppResult<String> {
-    let sanitized = validate_and_sanitize_html(raw_html)?;
+    let reescaped = reescape_ks_data_scripts(raw_html);
+    let sanitized = validate_and_sanitize_html(&reescaped)?;
     let inlined = inline_sandbox_libs(&sanitized.html)?;
     let theme_str = if is_dark { "dark" } else { "light" };
     let themed = set_html_theme_attribute(&inlined, theme_str);
     let reporter = build_runtime_error_reporter(artifact_id);
     Ok(inject_reporter_into_html(&themed, &reporter))
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1)?;
+            let lo = *bytes.get(i + 2)?;
+            let hex_val = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            out.push((hex_val(hi)? << 4) | hex_val(lo)?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn parse_sandbox_artifact_uri(uri: &str) -> Option<(String, Option<bool>)> {
@@ -1735,7 +2002,25 @@ fn parse_sandbox_artifact_uri(uri: &str) -> Option<(String, Option<bool>)> {
 
     let raw_id = path.strip_prefix("/artifact/")?;
     let trimmed_id = raw_id.trim_end_matches('/').trim();
-    if trimmed_id.is_empty() || trimmed_id.contains('/') || trimmed_id.chars().any(char::is_whitespace) {
+    if trimmed_id.is_empty()
+        || trimmed_id.contains('/')
+        || trimmed_id.contains('\\')
+        || trimmed_id.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let decoded_id = percent_decode_path_segment(trimmed_id)?;
+    let clean_id = decoded_id.trim();
+    if clean_id.is_empty()
+        || clean_id == "."
+        || clean_id == ".."
+        || clean_id.contains('/')
+        || clean_id.contains('\\')
+        || clean_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
 
@@ -1754,7 +2039,7 @@ fn parse_sandbox_artifact_uri(uri: &str) -> Option<(String, Option<bool>)> {
         })
     });
 
-    Some((trimmed_id.to_string(), theme_override))
+    Some((clean_id.to_string(), theme_override))
 }
 
 fn build_sandbox_response(status: u16, body: Vec<u8>) -> tauri::http::Response<Vec<u8>> {
@@ -1766,6 +2051,63 @@ fn build_sandbox_response(status: u16, body: Vec<u8>) -> tauri::http::Response<V
         .header("Cache-Control", "no-store")
         .body(body)
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
+fn build_method_not_allowed_response() -> tauri::http::Response<Vec<u8>> {
+    tauri::http::Response::builder()
+        .status(405)
+        .header("Allow", "GET, HEAD")
+        .header("Content-Type", "text/html; charset=utf-8")
+        .header("Content-Security-Policy", SANDBOX_CSP)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Cache-Control", "no-store")
+        .body(b"<!doctype html><html><body>Method not allowed</body></html>".to_vec())
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
+pub trait SandboxRequest {
+    fn method_str(&self) -> &str;
+    fn uri_cow(&self) -> Cow<'_, str>;
+}
+
+impl SandboxRequest for str {
+    fn method_str(&self) -> &str {
+        "GET"
+    }
+
+    fn uri_cow(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl SandboxRequest for &str {
+    fn method_str(&self) -> &str {
+        "GET"
+    }
+
+    fn uri_cow(&self) -> Cow<'_, str> {
+        Cow::Borrowed(*self)
+    }
+}
+
+impl SandboxRequest for String {
+    fn method_str(&self) -> &str {
+        "GET"
+    }
+
+    fn uri_cow(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.as_str())
+    }
+}
+
+impl<T> SandboxRequest for tauri::http::Request<T> {
+    fn method_str(&self) -> &str {
+        self.method().as_str()
+    }
+
+    fn uri_cow(&self) -> Cow<'_, str> {
+        Cow::Owned(self.uri().to_string())
+    }
 }
 
 fn detect_system_dark_fallback() -> bool {
@@ -1797,11 +2139,29 @@ fn resolve_sandbox_is_dark(theme_override: Option<bool>, setting_theme: Theme) -
     }
 }
 
-pub fn handle_ks_sandbox_request(state: &AppState, uri: &str) -> tauri::http::Response<Vec<u8>> {
-    let Some((artifact_id, theme_override)) = parse_sandbox_artifact_uri(uri) else {
+pub fn handle_ks_sandbox_request<R: SandboxRequest + ?Sized>(
+    state: &AppState,
+    req: &R,
+) -> tauri::http::Response<Vec<u8>> {
+    let method = req.method_str();
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    if !method.eq_ignore_ascii_case("GET") && !is_head {
+        return build_method_not_allowed_response();
+    }
+
+    let uri = req.uri_cow();
+    let finalize_body = |body: &[u8]| -> Vec<u8> {
+        if is_head {
+            Vec::new()
+        } else {
+            body.to_vec()
+        }
+    };
+
+    let Some((artifact_id, theme_override)) = parse_sandbox_artifact_uri(&uri) else {
         return build_sandbox_response(
             400,
-            b"<!doctype html><html><body>Invalid sandbox artifact URI</body></html>".to_vec(),
+            finalize_body(b"<!doctype html><html><body>Invalid sandbox artifact URI</body></html>"),
         );
     };
 
@@ -1809,7 +2169,7 @@ pub fn handle_ks_sandbox_request(state: &AppState, uri: &str) -> tauri::http::Re
         let Ok(conn) = state.db.lock() else {
             return build_sandbox_response(
                 500,
-                b"<!doctype html><html><body>Database unavailable</body></html>".to_vec(),
+                finalize_body(b"<!doctype html><html><body>Database unavailable</body></html>"),
             );
         };
         let setting_theme = get_settings(&conn).map(|s| s.theme).unwrap_or(Theme::System);
@@ -1840,15 +2200,22 @@ pub fn handle_ks_sandbox_request(state: &AppState, uri: &str) -> tauri::http::Re
     let Some((raw_html, is_dark)) = loaded else {
         return build_sandbox_response(
             404,
-            b"<!doctype html><html><body>Interactive artifact not found</body></html>".to_vec(),
+            finalize_body(b"<!doctype html><html><body>Interactive artifact not found</body></html>"),
         );
     };
 
     match prepare_sandbox_html(&raw_html, &artifact_id, is_dark) {
-        Ok(prepared) => build_sandbox_response(200, prepared.into_bytes()),
+        Ok(prepared) => build_sandbox_response(
+            200,
+            if is_head {
+                Vec::new()
+            } else {
+                prepared.into_bytes()
+            },
+        ),
         Err(_) => build_sandbox_response(
             400,
-            b"<!doctype html><html><body>Sandbox HTML rejected</body></html>".to_vec(),
+            finalize_body(b"<!doctype html><html><body>Sandbox HTML rejected</body></html>"),
         ),
     }
 }
@@ -2143,5 +2510,148 @@ mod tests {
         assert!(!resolve_sandbox_is_dark(None, Theme::Light));
         // Theme::System returns fallback bool cleanly without panicking
         let _ = resolve_sandbox_is_dark(None, Theme::System);
+    }
+
+    #[test]
+    fn parser_differentials_malformed_tags_bang_comments_multiline_import_and_multi_url_attrs() {
+        let dirty = r##"<!doctype html>
+<html>
+<head>
+  <!-- sneaky --!><script src="https://evil.com/bang-comment.js"></script><!-- -->
+  <1 title="><script src='https://evil.com/non-alpha.js'></script>">
+  < div title="><script src='https://evil.com/ws-tag.js'></script>">
+  <?bogus a="><script src='https://evil.com/pi-tag.js'></script>">
+  <script src="data:text/javascript,alert(1)"></script>
+  <script src="data:application/javascript;base64,YWxlcnQoMSk="></script>
+  <script src="ks-lib://katex" href="https://evil.com/svg-dual.js"></script>
+  <link href="#local" xlink:href="https://evil.com/dual-link.css">
+  <style>
+    @import
+      "https://evil.com/multiline-import.css";
+    .box { @import url("https://evil.com/block-import.css") }
+    p { color: teal; }
+  </style>
+</head>
+<body>
+  <iframe src="about:blank" data="https://evil.com/dual-iframe"></iframe>
+  <a href="javascript:alert(1)">Bad JS Link</a>
+  <p>Clean output</p>
+</body>
+</html>"##;
+
+        let sanitized = validate_and_sanitize_html(dirty).unwrap();
+        assert!(
+            !sanitized.html.contains("evil.com"),
+            "leaked evil.com in:\n{}",
+            sanitized.html
+        );
+        assert!(!sanitized.html.contains("data:text/javascript"));
+        assert!(!sanitized.html.contains("data:application/javascript"));
+        assert!(!sanitized.html.contains("javascript:alert"));
+        assert!(sanitized.html.contains("p { color: teal; }"));
+        assert!(sanitized.html.contains("Clean output"));
+
+        // Unknown ks-lib in a secondary URL attribute must still fail with sandbox_invalid
+        let dual_bad_lib =
+            r#"<html><head><script src="ks-lib://katex" xlink:href="ks-lib://evil"></script></head></html>"#;
+        assert_eq!(
+            validate_and_sanitize_html(dual_bad_lib).unwrap_err().code,
+            "sandbox_invalid"
+        );
+    }
+
+    #[test]
+    fn protocol_defense_in_depth_frame_ancestors_methods_percent_decode_and_attr_boundaries() {
+        assert!(SANDBOX_CSP.contains(
+            "frame-ancestors 'self' tauri: http://tauri.localhost https://tauri.localhost"
+        ));
+
+        // 1. inject_ks_data skips comments, <style>, and non-ks-data <script> bodies
+        let tricky_tpl = r#"<!doctype html>
+<!-- <script id="ks-data">{"fake":true}</script> -->
+<html lang="en" data-theme-mode="auto" data-theme="light">
+<head>
+  <style>.x::after { content: "<script id=\"ks-data\"></script></body>"; }</style>
+  <script>var tpl = '<script id="ks-data">{}</script></body>';</script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="application/json" id="ks-data">{}</script>
+</body>
+</html>"#;
+        let injected = inject_ks_data(tricky_tpl, r#"{"title":"Real</script>"}"#).unwrap();
+        // The inline JS string literal must stay intact
+        assert!(injected.contains(r#"var tpl = '<script id="ks-data">{}</script></body>';"#));
+        assert!(injected.contains(r#"<script type="application/json" id="ks-data">{"title":"Real\u003c/script\u003e"}</script>"#));
+
+        // 2. prepare_sandbox_html re-escapes raw #ks-data first and preserves data-theme-mode
+        let unescaped_raw = r#"<!doctype html>
+<!-- <html data-theme="light"> -->
+<html data-theme-mode="auto" data-theme="light">
+<head></head>
+<body>
+  <script type="application/json" id="ks-data">{"danger":"</script><script>alert(1)</script>"}</script>
+  <div>Body</div>
+</body>
+</html>"#;
+        let prepared = prepare_sandbox_html(unescaped_raw, "art:1", true).unwrap();
+        assert!(prepared.contains("data-theme-mode=\"auto\""));
+        assert!(prepared.contains("data-theme=\"dark\""));
+        assert!(!prepared.contains("data-theme=\"light\"><body>"));
+        assert!(!prepared.contains("</script><script>alert(1)</script>"));
+        assert!(prepared.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+
+        // 3. Protocol handler: GET / HEAD / 405 POST + percent-decoded artifact_id + traversal block
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let course = course_create(&conn, "Proto Course", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO artifact (id, course_id, skill_id, stage, output_type, title, content_md, out_lang, metadata_json, created_at, updated_at)
+             VALUES ('art:colon_1', ?1, 'interactive.quiz', 'learn', 'interactive_html', 'Quiz',
+                     '<!doctype html><html><body><div>Decoded OK</div></body></html>',
+                     'en-US', '{}', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        let state = make_state(conn, dir.path());
+
+        let get_req = tauri::http::Request::builder()
+            .method("GET")
+            .uri("http://ks-sandbox.localhost/artifact/art%3Acolon%5F1")
+            .body(Vec::<u8>::new())
+            .unwrap();
+        let get_resp = handle_ks_sandbox_request(&state, &get_req);
+        assert_eq!(get_resp.status().as_u16(), 200);
+        let get_body = String::from_utf8(get_resp.body().clone()).unwrap();
+        assert!(get_body.contains("Decoded OK"));
+
+        let head_req = tauri::http::Request::builder()
+            .method("HEAD")
+            .uri("http://ks-sandbox.localhost/artifact/art%3Acolon%5F1")
+            .body(Vec::<u8>::new())
+            .unwrap();
+        let head_resp = handle_ks_sandbox_request(&state, &head_req);
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert!(head_resp.body().is_empty());
+        assert_eq!(
+            head_resp.headers().get("Content-Security-Policy").unwrap(),
+            SANDBOX_CSP
+        );
+
+        let post_req = tauri::http::Request::builder()
+            .method("POST")
+            .uri("http://ks-sandbox.localhost/artifact/art%3Acolon%5F1")
+            .body(Vec::<u8>::new())
+            .unwrap();
+        let post_resp = handle_ks_sandbox_request(&state, &post_req);
+        assert_eq!(post_resp.status().as_u16(), 405);
+        assert_eq!(post_resp.headers().get("Allow").unwrap(), "GET, HEAD");
+
+        let trav_resp = handle_ks_sandbox_request(
+            &state,
+            "http://ks-sandbox.localhost/artifact/..%2Fart_1",
+        );
+        assert_eq!(trav_resp.status().as_u16(), 400);
     }
 }

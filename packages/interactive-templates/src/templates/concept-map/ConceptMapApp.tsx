@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
+import { MathText } from "../../shared/MathText";
 import { TemplateShell } from "../../shared/TemplateShell";
 import { CONCEPT_MAP_SAMPLE, type ConceptEdge, type ConceptMapData, type ConceptNode } from "./sampleData";
 
 const SVG_WIDTH = 760;
 const SVG_HEIGHT = 460;
+
+function stripSvgMathDelimiters(text: string): string {
+  return text.replace(/\$\$([\s\S]+?)\$\$/g, "$1").replace(/\$([^$\n]+?)\$/g, "$1");
+}
 
 function computeInitialPositions(nodes: ConceptNode[]): Record<string, { x: number; y: number }> {
   const result: Record<string, { x: number; y: number }> = {};
@@ -29,11 +35,35 @@ function computeInitialPositions(nodes: ConceptNode[]): Record<string, { x: numb
 }
 
 function normalizeConceptMapData(raw: ConceptMapData): ConceptMapData {
-  const nodes = Array.isArray(raw.nodes) && raw.nodes.length > 0 ? raw.nodes : CONCEPT_MAP_SAMPLE.nodes;
-  const edges = Array.isArray(raw.edges) ? raw.edges : CONCEPT_MAP_SAMPLE.edges;
+  if (!raw || !Array.isArray(raw.nodes) || raw.nodes.length === 0) {
+    return CONCEPT_MAP_SAMPLE;
+  }
+  const nodes: ConceptNode[] = raw.nodes.map((n) => ({
+    id: String(n.id),
+    label: typeof n.label === "string" ? n.label : String(n.id),
+    category: typeof n.category === "string" && n.category.trim() ? n.category : undefined,
+    summary: typeof n.summary === "string" ? n.summary : "",
+    details: typeof n.details === "string" && n.details.trim() ? n.details : undefined,
+    examples: Array.isArray(n.examples)
+      ? n.examples.filter((ex): ex is string => typeof ex === "string" && ex.trim().length > 0)
+      : [],
+    x: typeof n.x === "number" && Number.isFinite(n.x) ? n.x : undefined,
+    y: typeof n.y === "number" && Number.isFinite(n.y) ? n.y : undefined,
+  }));
+  const edges: ConceptEdge[] = Array.isArray(raw.edges)
+    ? raw.edges.map((e) => ({
+        id: typeof e.id === "string" && e.id.trim() ? e.id : undefined,
+        source: String(e.source),
+        target: String(e.target),
+        label: typeof e.label === "string" ? e.label : "",
+        description:
+          typeof e.description === "string" && e.description.trim() ? e.description : undefined,
+      }))
+    : [];
   return {
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : CONCEPT_MAP_SAMPLE.title,
-    subtitle: typeof raw.subtitle === "string" ? raw.subtitle : CONCEPT_MAP_SAMPLE.subtitle,
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "",
+    subtitle: typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle : undefined,
+    lang: typeof raw.lang === "string" && raw.lang.trim() ? raw.lang : undefined,
     nodes,
     edges,
   };
@@ -56,6 +86,36 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
     [initialData],
   );
 
+  const lang = useMemo(
+    () =>
+      resolveTemplateLang(data, [
+        data.title,
+        data.subtitle,
+        ...data.nodes.slice(0, 6).flatMap((n) => [n.label, n.summary, n.details]),
+        ...data.edges.slice(0, 4).map((e) => e.label),
+      ]),
+    [data],
+  );
+  const ui = getTemplateUi(lang).conceptMap;
+  const displayTitle = data.title || ui.defaultTitle;
+
+  const edgeRoutingMeta = useMemo(() => {
+    const dirCounts = new Map<string, number>();
+    for (const e of data.edges) {
+      const key = `${e.source}->${e.target}`;
+      dirCounts.set(key, (dirCounts.get(key) ?? 0) + 1);
+    }
+    const dirSeen = new Map<string, number>();
+    return data.edges.map((e) => {
+      const key = `${e.source}->${e.target}`;
+      const revKey = `${e.target}->${e.source}`;
+      const rank = dirSeen.get(key) ?? 0;
+      dirSeen.set(key, rank + 1);
+      const sameTotal = dirCounts.get(key) ?? 1;
+      const hasReverse = e.source !== e.target && (dirCounts.get(revKey) ?? 0) > 0;
+      return { rank, sameTotal, hasReverse };
+    });
+  }, [data.edges]);
   const [positions, setPositions] = useState<Record<string, { x: number; y: number }>>(() =>
     computeInitialPositions(data.nodes),
   );
@@ -125,9 +185,10 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
 
   return (
     <TemplateShell
-      title={data.title}
+      title={displayTitle}
       subtitle={data.subtitle}
-      badge={`概念图谱 · ${data.nodes.length} 节点`}
+      badge={ui.badge(data.nodes.length)}
+      lang={lang}
       actions={
         <button
           type="button"
@@ -135,7 +196,7 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
           onClick={() => setPositions(computeInitialPositions(data.nodes))}
           data-testid="cmap-reset-layout"
         >
-          ↺ 重置布局
+          {ui.resetLayout}
         </button>
       }
     >
@@ -145,7 +206,7 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
             <input
               type="search"
               className="ks-input"
-              placeholder="搜索概念节点..."
+              placeholder={ui.searchPlaceholder}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               data-testid="cmap-search"
@@ -191,13 +252,33 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
               const dx = p2.x - p1.x;
               const dy = p2.y - p1.y;
               const dist = Math.hypot(dx, dy) || 1;
+              const nx = -dy / dist;
+              const ny = dx / dist;
               const pad = 48;
-              const x1 = p1.x + (dx / dist) * Math.min(pad, dist * 0.35);
-              const y1 = p1.y + (dy / dist) * Math.min(28, dist * 0.35);
-              const x2 = p2.x - (dx / dist) * Math.min(pad, dist * 0.35);
-              const y2 = p2.y - (dy / dist) * Math.min(28, dist * 0.35);
-              const mx = (x1 + x2) / 2;
-              const my = (y1 + y2) / 2;
+              const meta = edgeRoutingMeta[idx] ?? { rank: 0, sameTotal: 1, hasReverse: false };
+              const isCurved = meta.hasReverse || meta.sameTotal > 1;
+              const sideOffset = meta.hasReverse
+                ? 44 + meta.rank * 26
+                : meta.sameTotal > 1
+                  ? (meta.rank - (meta.sameTotal - 1) / 2) * 52
+                  : 0;
+              const anchorShift = isCurved ? Math.sign(sideOffset || 1) * 6 : 0;
+
+              const x1 = p1.x + (dx / dist) * Math.min(pad, dist * 0.35) + nx * anchorShift;
+              const y1 = p1.y + (dy / dist) * Math.min(28, dist * 0.35) + ny * anchorShift;
+              const x2 = p2.x - (dx / dist) * Math.min(pad, dist * 0.35) + nx * anchorShift;
+              const y2 = p2.y - (dy / dist) * Math.min(28, dist * 0.35) + ny * anchorShift;
+              const midX = (x1 + x2) / 2;
+              const midY = (y1 + y2) / 2;
+              const cx = midX + nx * sideOffset;
+              const cy = midY + ny * sideOffset;
+              const labelX = isCurved ? 0.25 * x1 + 0.5 * cx + 0.25 * x2 : midX;
+              const labelY = isCurved ? 0.25 * y1 + 0.5 * cy + 0.25 * y2 : midY;
+              const pathD = isCurved
+                ? `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`
+                : `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+              const cleanEdgeLabel = stripSvgMathDelimiters(edge.label);
+              const pillHalfW = Math.min(72, Math.max(24, cleanEdgeLabel.length * 5.5 + 10));
               const isEdgeSelected = selectedEdgeIdx === idx;
               return (
                 <g
@@ -207,33 +288,34 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
                     setSelectedEdgeIdx(idx);
                     setSelectedNodeId("");
                   }}
+                  data-testid={`cmap-edge-${idx}`}
+                  data-curved={isCurved ? "true" : "false"}
                 >
-                  <line
-                    x1={x1}
-                    y1={y1}
-                    x2={x2}
-                    y2={y2}
+                  <path
+                    d={pathD}
+                    fill="none"
                     stroke={isEdgeSelected ? "var(--ks-accent)" : "var(--ks-border-strong)"}
                     strokeWidth={isEdgeSelected ? 2.8 : 2}
                     markerEnd="url(#ks-arrow)"
+                    data-testid={`cmap-edge-path-${idx}`}
                   />
                   <rect
-                    x={mx - Math.min(68, edge.label.length * 6 + 10)}
-                    y={my - 11}
-                    width={Math.min(136, edge.label.length * 12 + 20)}
+                    x={labelX - pillHalfW}
+                    y={labelY - 11}
+                    width={pillHalfW * 2}
                     height={22}
                     rx={11}
                     fill="var(--ks-surface)"
                     stroke={isEdgeSelected ? "var(--ks-accent)" : "var(--ks-border)"}
                   />
                   <text
-                    x={mx}
-                    y={my + 4}
+                    x={labelX}
+                    y={labelY + 4}
                     textAnchor="middle"
                     fontSize="11"
                     fill="var(--ks-text-muted)"
                   >
-                    {edge.label}
+                    {cleanEdgeLabel}
                   </text>
                 </g>
               );
@@ -243,7 +325,7 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
               const pos = positions[node.id] ?? { x: SVG_WIDTH / 2, y: SVG_HEIGHT / 2 };
               const isSelected = selectedNodeId === node.id;
               const isMatch = query.length > 0 && (node.label.toLowerCase().includes(query) || node.summary.toLowerCase().includes(query));
-              const lines = node.label.split("\n");
+              const lines = stripSvgMathDelimiters(node.label).split("\n");
               return (
                 <g
                   key={node.id}
@@ -289,23 +371,27 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
           {selectedNode ? (
             <div>
               <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center", marginBottom: "8px" }}>
-                <h2 style={{ margin: 0, fontSize: "1.1rem" }}>{selectedNode.label.replace(/\n/g, " ")}</h2>
+                <h2 style={{ margin: 0, fontSize: "1.1rem" }}>
+                  <MathText text={selectedNode.label.replace(/\n/g, " ")} />
+                </h2>
                 {selectedNode.category ? <span className="ks-badge ks-badge-accent">{selectedNode.category}</span> : null}
               </div>
-              <p style={{ margin: "6px 0 10px", fontWeight: 500 }}>{selectedNode.summary}</p>
+              <p style={{ margin: "6px 0 10px", fontWeight: 500 }}>
+                <MathText text={selectedNode.summary} />
+              </p>
               {selectedNode.details ? (
                 <p className="ks-muted" style={{ margin: "0 0 12px", fontSize: "0.92rem" }}>
-                  {selectedNode.details}
+                  <MathText text={selectedNode.details} />
                 </p>
               ) : null}
 
               {selectedNode.examples && selectedNode.examples.length > 0 ? (
                 <div style={{ marginBottom: "12px" }}>
-                  <div style={{ fontWeight: 600, fontSize: "0.88rem", marginBottom: "6px" }}>典型例证</div>
+                  <div style={{ fontWeight: 600, fontSize: "0.88rem", marginBottom: "6px" }}>{ui.examplesHeading}</div>
                   <ul style={{ margin: 0, paddingLeft: "18px", fontSize: "0.9rem" }}>
                     {selectedNode.examples.map((ex, i) => (
                       <li key={i} style={{ marginBottom: "4px" }}>
-                        {ex}
+                        <MathText text={ex} />
                       </li>
                     ))}
                   </ul>
@@ -314,7 +400,7 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
 
               {connectedEdges.length > 0 ? (
                 <div>
-                  <div style={{ fontWeight: 600, fontSize: "0.88rem", marginBottom: "6px" }}>关联关系</div>
+                  <div style={{ fontWeight: 600, fontSize: "0.88rem", marginBottom: "6px" }}>{ui.connectionsHeading}</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                     {connectedEdges.map((edge, idx) => {
                       const src = data.nodes.find((n) => n.id === edge.source)?.label.replace(/\n/g, " ") ?? edge.source;
@@ -324,7 +410,17 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
                           key={edge.id || idx}
                           style={{ padding: "7px 10px", borderRadius: "8px", background: "var(--ks-surface-muted)", fontSize: "0.85rem" }}
                         >
-                          <strong>{src}</strong> → <span className="ks-badge">{edge.label}</span> → <strong>{tgt}</strong>
+                          <strong>
+                            <MathText text={src} />
+                          </strong>{" "}
+                          →{" "}
+                          <span className="ks-badge">
+                            <MathText text={edge.label} />
+                          </span>{" "}
+                          →{" "}
+                          <strong>
+                            <MathText text={tgt} />
+                          </strong>
                         </div>
                       );
                     })}
@@ -334,17 +430,23 @@ export const ConceptMapApp: React.FC<ConceptMapAppProps> = ({ initialData }) => 
             </div>
           ) : selectedEdge ? (
             <div>
-              <span className="ks-badge ks-badge-accent">关系连线</span>
-              <h2 style={{ margin: "8px 0", fontSize: "1.08rem" }}>{selectedEdge.label}</h2>
+              <span className="ks-badge ks-badge-accent">{ui.edgeBadge}</span>
+              <h2 style={{ margin: "8px 0", fontSize: "1.08rem" }}>
+                <MathText text={selectedEdge.label} />
+              </h2>
               <p className="ks-muted" style={{ margin: "0 0 8px" }}>
-                {data.nodes.find((n) => n.id === selectedEdge.source)?.label.replace(/\n/g, " ") ?? selectedEdge.source}
+                <MathText text={data.nodes.find((n) => n.id === selectedEdge.source)?.label.replace(/\n/g, " ") ?? selectedEdge.source} />
                 {" → "}
-                {data.nodes.find((n) => n.id === selectedEdge.target)?.label.replace(/\n/g, " ") ?? selectedEdge.target}
+                <MathText text={data.nodes.find((n) => n.id === selectedEdge.target)?.label.replace(/\n/g, " ") ?? selectedEdge.target} />
               </p>
-              {selectedEdge.description ? <p style={{ margin: 0 }}>{selectedEdge.description}</p> : null}
+              {selectedEdge.description ? (
+                <p style={{ margin: 0 }}>
+                  <MathText text={selectedEdge.description} />
+                </p>
+              ) : null}
             </div>
           ) : (
-            <p className="ks-muted">点击任意概念节点或关系连线查看详细说明与例证。</p>
+            <p className="ks-muted">{ui.emptySelection}</p>
           )}
         </aside>
       </div>

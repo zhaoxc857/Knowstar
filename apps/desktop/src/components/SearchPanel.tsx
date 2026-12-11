@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/card";
@@ -33,6 +33,14 @@ export function SearchPanel({
   const [sortBy, setSortBy] = useState<"page" | "relevance">("page");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    setHits(null);
+    setError(null);
+    setLoading(false);
+  }, [courseId, materialId, planId]);
 
   const sortedHits = useMemo(() => {
     if (!hits) return null;
@@ -54,6 +62,7 @@ export function SearchPanel({
     const trimmed = query.trim();
     if (!trimmed) return;
 
+    const reqSeq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -64,11 +73,15 @@ export function SearchPanel({
         planId,
         limit,
       });
+      if (reqSeq !== requestSeqRef.current) return;
       setHits(results);
     } catch (err) {
+      if (reqSeq !== requestSeqRef.current) return;
       setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 

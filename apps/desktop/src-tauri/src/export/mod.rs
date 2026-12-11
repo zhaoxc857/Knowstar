@@ -10,7 +10,8 @@ pub mod pdf;
 pub mod preprocess;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,84 @@ pub struct ExportToolsStatus {
     pub typst_version: Option<String>,
     pub fonts_available: bool,
     pub cjk_fonts: Vec<String>,
+}
+
+pub(crate) fn ensure_output_parent_dir(output_path: &Path) -> AppResult<&Path> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to create export directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+        Ok(parent)
+    } else {
+        Ok(Path::new("."))
+    }
+}
+
+pub(crate) fn atomic_write_file<F>(output_path: &Path, write_fn: F) -> AppResult<u64>
+where
+    F: FnOnce(&mut std::fs::File) -> AppResult<()>,
+{
+    let parent = ensure_output_parent_dir(output_path)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ks-export-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to create temporary export file in {}: {e}",
+                parent.display()
+            ))
+        })?;
+    write_fn(tmp.as_file_mut())?;
+    tmp.as_file_mut().flush().map_err(|e| {
+        AppError::export_failed(format!(
+            "Failed to flush temporary export file for {}: {e}",
+            output_path.display()
+        ))
+    })?;
+    let temp_path = tmp.into_temp_path();
+    temp_path.persist(output_path).map_err(|e| {
+        AppError::export_failed(format!(
+            "Failed to persist export output {}: {}",
+            output_path.display(),
+            e.error
+        ))
+    })?;
+    Ok(std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
+}
+
+pub(crate) fn atomic_write_bytes(output_path: &Path, bytes: &[u8]) -> AppResult<u64> {
+    atomic_write_file(output_path, |file| {
+        file.write_all(bytes).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to write export output {}: {e}",
+                output_path.display()
+            ))
+        })
+    })
+}
+
+pub(crate) fn atomic_copy_file(src_path: &Path, output_path: &Path) -> AppResult<u64> {
+    atomic_write_file(output_path, |dst_file| {
+        let mut src_file = std::fs::File::open(src_path).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to open staged export file {}: {e}",
+                src_path.display()
+            ))
+        })?;
+        std::io::copy(&mut src_file, dst_file).map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed to copy export output {}: {e}",
+                output_path.display()
+            ))
+        })?;
+        Ok(())
+    })
 }
 
 pub async fn export_check_tools(state: &AppState) -> AppResult<ExportToolsStatus> {
@@ -301,28 +380,44 @@ pub async fn export_artifact(
         for id in &req.artifact_ids {
             loaded.push(artifact_get(&conn, id)?);
         }
-        let bib = if matches!(req.format, ExportFormat::Pdf | ExportFormat::LatexZip) {
+        let has_interactive = loaded
+            .iter()
+            .any(|a| a.summary.output_type == "interactive_html");
+        if has_interactive {
+            if req.format != ExportFormat::Html {
+                return Err(AppError::invalid_input(
+                    "Interactive HTML artifacts can only be exported as HTML",
+                ));
+            }
+            if loaded.len() > 1 {
+                return Err(AppError::invalid_input(
+                    "Interactive HTML artifacts must be exported individually",
+                ));
+            }
+        }
+        let bib = if has_interactive {
+            None
+        } else {
             collect_linked_academic_bibliography(
                 &conn,
                 &loaded,
                 req.project_id.as_deref(),
                 req.include_citations,
             )?
-        } else {
-            None
         };
         (settings, loaded, bib)
     };
 
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            AppError::export_failed(format!(
-                "Failed to create export directory {}: {e}",
-                parent.display()
-            ))
-        })?;
+    // Validate required external tools BEFORE creating any directories or touching output_path.
+    match req.format {
+        ExportFormat::Docx => {
+            discovery::resolve_pandoc(&settings, state.resource_dir.as_deref())?;
+        }
+        ExportFormat::Pdf => {
+            discovery::resolve_pandoc(&settings, state.resource_dir.as_deref())?;
+            discovery::resolve_typst(&settings, state.resource_dir.as_deref())?;
+        }
+        _ => {}
     }
 
     let artifact_count = artifacts.len();
@@ -381,19 +476,21 @@ pub async fn export_artifact(
         .unwrap_or(&doc_title);
 
     match req.format {
-        ExportFormat::Markdown => markdown::export_markdown(
+        ExportFormat::Markdown => markdown::export_markdown_with_bibliography(
             &combined_md,
             &merged_citations,
+            academic_bib.as_ref(),
             req.include_citations,
             &out_lang,
             &output_path,
             artifact_count,
             Some(&state.data_dir),
         ),
-        ExportFormat::MarkdownZip => markdown::export_markdown_zip(
+        ExportFormat::MarkdownZip => markdown::export_markdown_zip_with_bibliography(
             doc_stem,
             &combined_md,
             &merged_citations,
+            academic_bib.as_ref(),
             req.include_citations,
             &out_lang,
             &output_path,
@@ -401,9 +498,10 @@ pub async fn export_artifact(
             Some(&state.data_dir),
         ),
         ExportFormat::Docx => {
-            docx::export_docx(
+            docx::export_docx_with_bibliography(
                 &combined_md,
                 &merged_citations,
+                academic_bib.as_ref(),
                 req.include_citations,
                 &out_lang,
                 &output_path,
@@ -446,19 +544,12 @@ pub async fn export_artifact(
         ExportFormat::Html => {
             if artifacts.len() == 1 && artifacts[0].summary.output_type == "interactive_html" {
                 html::export_interactive_html(&artifacts[0].content_md, &output_path, artifact_count)
-            } else if artifacts.len() > 1
-                && artifacts
-                    .iter()
-                    .any(|a| a.summary.output_type == "interactive_html")
-            {
-                Err(AppError::invalid_input(
-                    "Interactive HTML artifacts must be exported individually",
-                ))
             } else {
-                html::export_markdown_html(
+                html::export_markdown_html_with_bibliography(
                     &doc_title,
                     &combined_md,
                     &merged_citations,
+                    academic_bib.as_ref(),
                     req.include_citations,
                     &out_lang,
                     &output_path,
@@ -983,7 +1074,7 @@ mod tests {
                     include_citations: true,
                     title: None,
                     venue: Some(AcademicVenue::Ieee),
-                    project_id: Some(project_id),
+                    project_id: Some(project_id.clone()),
                 },
             )
             .await
@@ -993,5 +1084,112 @@ mod tests {
             let pdf_bytes = std::fs::read(&out_pdf).unwrap();
             assert!(pdf_bytes.starts_with(b"%PDF-"));
         }
+
+        // 3. Markdown & HTML academic bibliography appendix and @citekey anchor links
+        let out_md = dir.path().join("survey.md");
+        export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_res_1".to_string()],
+                format: ExportFormat::Markdown,
+                output_path: out_md.to_string_lossy().into_owned(),
+                include_citations: true,
+                title: None,
+                venue: None,
+                project_id: Some(project_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let md_out = std::fs::read_to_string(&out_md).unwrap();
+        assert!(md_out.contains("[@vaswani2017attention](#ref-vaswani2017attention)"));
+        assert!(md_out.contains("- **[vaswani2017attention]**"));
+        assert!(md_out.contains("*Attention Is All You Need*"));
+
+        let out_html = dir.path().join("survey.html");
+        export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_res_1".to_string()],
+                format: ExportFormat::Html,
+                output_path: out_html.to_string_lossy().into_owned(),
+                include_citations: true,
+                title: None,
+                venue: None,
+                project_id: Some(project_id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let html_out = std::fs::read_to_string(&out_html).unwrap();
+        assert!(html_out.contains("<a href=\"#ref-vaswani2017attention\">@vaswani2017attention</a>"));
+        assert!(html_out.contains("<li id=\"ref-vaswani2017attention\">"));
+
+        // 4. DOCX with Pandoc --citeproc (when pandoc is available)
+        if discovery::resolve_pandoc(&settings, None).is_ok() {
+            let out_docx = dir.path().join("survey.docx");
+            let res_docx = export_artifact(
+                &state,
+                ExportArtifactRequest {
+                    artifact_ids: vec!["art_res_1".to_string()],
+                    format: ExportFormat::Docx,
+                    output_path: out_docx.to_string_lossy().into_owned(),
+                    include_citations: true,
+                    title: None,
+                    venue: None,
+                    project_id: Some(project_id),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res_docx.format, ExportFormat::Docx);
+            let mut dza = ZipArchive::new(std::fs::File::open(&out_docx).unwrap()).unwrap();
+            let mut doc_xml = String::new();
+            dza.by_name("word/document.xml")
+                .unwrap()
+                .read_to_string(&mut doc_xml)
+                .unwrap();
+            assert!(doc_xml.contains("Attention Is All You Need"));
+            assert!(doc_xml.contains("Vaswani"));
+        }
+    }
+
+    #[tokio::test]
+    async fn export_artifact_rejects_interactive_html_as_markdown_before_creating_parent_dir() {
+        let dir = tempdir().unwrap();
+        let state = make_state(dir.path());
+        {
+            let conn = state.db.lock().unwrap();
+            let now = now_millis();
+            let course = course_create(&conn, "Interactive Guard", None).unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, skill_id, stage, output_type, title, out_lang, detail_tier, content_md, metadata_json, created_at, updated_at)
+                 VALUES ('art_ihtml', ?1, 'interactive.custom', 'learn', 'interactive_html', 'Sim', 'en-US', NULL, '<html><body>Sim</body></html>', '{}', ?2, ?2)",
+                params![course.id, now],
+            )
+            .unwrap();
+        }
+
+        let uncreated_parent = dir.path().join("should_not_exist_dir");
+        let bad_target = uncreated_parent.join("sim.md");
+        let err = export_artifact(
+            &state,
+            ExportArtifactRequest {
+                artifact_ids: vec!["art_ihtml".to_string()],
+                format: ExportFormat::Markdown,
+                output_path: bad_target.to_string_lossy().into_owned(),
+                include_citations: false,
+                title: None,
+                venue: None,
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(
+            !uncreated_parent.exists(),
+            "failed artifact-type validation must not create target parent directory"
+        );
     }
 }

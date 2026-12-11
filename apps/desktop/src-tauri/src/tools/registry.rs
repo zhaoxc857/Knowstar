@@ -548,5 +548,54 @@ mod tests {
             .unwrap();
         assert!(!proj_out.is_error);
         assert!(proj_out.content.contains("chunk-eigen-1"));
+
+        // 5. P0-12: Cross-scope read_artifact, fetch_chunks_by_id, and save_agent_memory mismatches are denied!
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO course (id, title, description, is_implicit, created_at, updated_at)
+                 VALUES ('course-2', 'Topology', 'MATH401', 0, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO artifact (id, course_id, skill_id, stage, output_type, title, content_md, out_lang, metadata_json, created_at, updated_at)
+                 VALUES ('art-other-course', 'course-2', 'ks.learn.lecture-notes', 'learn', 'document', 'Secret Notes', 'Other course body', 'en-US', '{}', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let cross_art_err = registry
+            .dispatch_allowed(
+                &allowed,
+                &ToolCall {
+                    id: "c5".to_string(),
+                    name: "read_artifact".to_string(),
+                    arguments_json: r#"{"artifactId":"art-other-course"}"#.to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .expect_err("cross-course read_artifact must be denied");
+        assert_eq!(cross_art_err.code, "tool_access_denied");
+
+        let mem_allowed = vec![
+            "save_agent_memory".to_string(),
+            "recall_agent_memories".to_string(),
+        ];
+        let mismatch_mem_err = registry
+            .dispatch_allowed(
+                &mem_allowed,
+                &ToolCall {
+                    id: "c6".to_string(),
+                    name: "save_agent_memory".to_string(),
+                    arguments_json: r#"{"category":"hypothesis","content":"Should not downgrade to global","scopeKind":"research_project"}"#
+                        .to_string(),
+                },
+                &ctx,
+            )
+            .await
+            .expect_err("mismatched scopeKind in save_agent_memory must fail instead of polluting global");
+        assert_eq!(mismatch_mem_err.code, "tool_access_denied");
     }
 }

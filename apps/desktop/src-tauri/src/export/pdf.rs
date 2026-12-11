@@ -11,8 +11,10 @@ use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 
 use super::discovery::{apply_no_window, bundled_font_dirs, resolve_pandoc, resolve_typst};
-use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc_with_bib};
-use super::{AcademicVenue, ExportFormat, ExportResult};
+use super::preprocess::{
+    PreprocessTarget, materialize_data_uri_images_for_pandoc, preprocess_knowstar_doc_with_bib,
+};
+use super::{AcademicVenue, ExportFormat, ExportResult, atomic_copy_file};
 
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
 const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
@@ -170,8 +172,11 @@ pub async fn export_pdf_with_bibliography(
     let temp_pdf = temp.path().join("output.pdf");
     let references_bib = temp.path().join("references.bib");
 
-    // Copy any bounded local assets into temp/assets so Pandoc and typst --root temp_dir can resolve them safely.
-    for asset in &preprocessed.assets {
+    let (staged_md, extra_data_assets, any_data_skipped) =
+        materialize_data_uri_images_for_pandoc(&preprocessed.markdown, preprocessed.assets.len());
+
+    // Copy any bounded local and materialized data-URI assets into temp/assets so Pandoc and typst --root temp_dir can resolve them safely.
+    for asset in preprocessed.assets.iter().chain(extra_data_assets.iter()) {
         let dest = temp.path().join(&asset.archive_rel_path);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -195,7 +200,7 @@ pub async fn export_pdf_with_bibliography(
         }
     }
 
-    std::fs::write(&input_md, preprocessed.markdown.as_bytes())
+    std::fs::write(&input_md, staged_md.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write staging Markdown: {e}")))?;
     std::fs::write(&lua_filter, KNOWSTAR_TYPST_LUA.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write Pandoc Lua filter: {e}")))?;
@@ -252,6 +257,9 @@ pub async fn export_pdf_with_bibliography(
     }
 
     let mut warnings = preprocessed.warnings;
+    if any_data_skipped && !warnings.iter().any(|w| w == "asset_skipped") {
+        warnings.push("asset_skipped".to_string());
+    }
     let pandoc_stderr = String::from_utf8_lossy(&pandoc_out.stderr);
     for line in pandoc_stderr.lines() {
         let trimmed = line.trim();
@@ -323,14 +331,7 @@ pub async fn export_pdf_with_bibliography(
         )));
     }
 
-    std::fs::copy(&temp_pdf, output_path).map_err(|e| {
-        AppError::export_failed(format!(
-            "Failed to write PDF output {}: {e}",
-            output_path.display()
-        ))
-    })?;
-
-    let bytes_written = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    let bytes_written = atomic_copy_file(&temp_pdf, output_path)?;
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().into_owned(),

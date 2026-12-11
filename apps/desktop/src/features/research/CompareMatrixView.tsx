@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowDownUp, CheckCircle2, Download, FileSpreadsheet } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -8,11 +8,18 @@ import { ExportModal } from "@/components/ExportModal";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
-import { api, type ArtifactSummary, type ResolvedChunk } from "@/lib/ipc";
+import {
+  api,
+  type AcademicVenue,
+  type ArtifactSummary,
+  type ResolvedChunk,
+} from "@/lib/ipc";
+import { normalizeAcademicVenue, researchWorkbenchApi } from "@/lib/researchWorkbenchIpc";
 
 interface ParsedMarkdownTable {
   headers: string[];
   rows: string[][];
+  remainingMd: string;
 }
 
 export function splitMarkdownTableRow(line: string): string[] {
@@ -79,18 +86,66 @@ function parseFirstMarkdownTable(md: string): ParsedMarkdownTable | null {
     if (headers.length < 2) continue;
 
     const rows: string[][] = [];
+    let endIdx = i + 2;
     for (let j = i + 2; j < lines.length; j += 1) {
       const rowLine = lines[j].trim();
       if (!rowLine || !rowLine.includes("|")) break;
       const cells = splitMarkdownTableRow(rowLine);
       while (cells.length < headers.length) cells.push("");
       rows.push(cells.slice(0, headers.length));
+      endIdx = j + 1;
     }
     if (rows.length > 0) {
-      return { headers, rows };
+      const remainingMd = [...lines.slice(0, i), ...lines.slice(endIdx)].join("\n").trim();
+      return { headers, rows, remainingMd };
     }
   }
   return null;
+}
+
+function stripMarkdownForSort(raw: string): string {
+  return raw
+    .replace(/\[\[cite:[^\]]*\]\]/g, "")
+    .replace(/\\cite\{[^}]*\}/g, "")
+    .replace(/[$*_`~]/g, "")
+    .trim();
+}
+
+export function extractComparableNumber(raw: string): number | null {
+  const cleaned = stripMarkdownForSort(raw)
+    .replace(/^[~≈±≥≤><+]+/, "")
+    .trim();
+  if (!cleaned || cleaned === "-" || cleaned === "—" || /^n\/?a$/i.test(cleaned)) {
+    return null;
+  }
+  const normalized = cleaned.replace(/(\d),(?=\d{3}(?:\D|$))/g, "$1");
+  const match = /^([+-]?\d+(?:\.\d+)?)\s*(?:([kKmMbBtT])(?![a-zA-Z])|(%))?/.exec(normalized);
+  if (!match) return null;
+  const base = Number.parseFloat(match[1]);
+  if (!Number.isFinite(base)) return null;
+  const mag = match[2]?.toUpperCase();
+  if (mag === "K") return base * 1e3;
+  if (mag === "M") return base * 1e6;
+  if (mag === "B") return base * 1e9;
+  if (mag === "T") return base * 1e12;
+  return base;
+}
+
+export function compareMatrixCells(rawA: string, rawB: string): number {
+  const cleanA = stripMarkdownForSort(rawA);
+  const cleanB = stripMarkdownForSort(rawB);
+  const emptyA = !cleanA || cleanA === "-" || cleanA === "—" || /^n\/?a$/i.test(cleanA);
+  const emptyB = !cleanB || cleanB === "-" || cleanB === "—" || /^n\/?a$/i.test(cleanB);
+  if (emptyA && emptyB) return 0;
+  if (emptyA) return 1;
+  if (emptyB) return -1;
+
+  const numA = extractComparableNumber(rawA);
+  const numB = extractComparableNumber(rawB);
+  if (numA !== null && numB !== null && numA !== numB) {
+    return numA - numB;
+  }
+  return cleanA.localeCompare(cleanB, undefined, { numeric: true, sensitivity: "base" });
 }
 
 export interface CompareMatrixViewProps {
@@ -98,6 +153,7 @@ export interface CompareMatrixViewProps {
   contentMd: string;
   citations?: Record<string, ResolvedChunk>;
   projectId?: string | null;
+  targetVenue?: AcademicVenue;
 }
 
 export function CompareMatrixView({
@@ -105,6 +161,7 @@ export function CompareMatrixView({
   contentMd,
   citations,
   projectId,
+  targetVenue,
 }: CompareMatrixViewProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -115,15 +172,24 @@ export function CompareMatrixView({
   const [csvPath, setCsvPath] = useState<string | null>(null);
   const [csvError, setCsvError] = useState<string | null>(null);
 
+  const charterQuery = useQuery({
+    queryKey: ["researchCharter", projectId],
+    queryFn: () => researchWorkbenchApi.charterGet(projectId!),
+    enabled: Boolean(projectId && !targetVenue),
+    retry: false,
+  });
+
+  const resolvedVenue: AcademicVenue =
+    targetVenue ?? normalizeAcademicVenue(charterQuery.data?.targetVenue ?? "neurips");
+
   const parsedTable = useMemo(() => parseFirstMarkdownTable(contentMd), [contentMd]);
 
   const sortedRows = useMemo(() => {
     if (!parsedTable) return [];
     if (sortCol === null) return parsedTable.rows;
     return [...parsedTable.rows].sort((a, b) => {
-      const av = (a[sortCol] ?? "").toLowerCase();
-      const bv = (b[sortCol] ?? "").toLowerCase();
-      return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+      const cmp = compareMatrixCells(a[sortCol] ?? "", b[sortCol] ?? "");
+      return sortAsc ? cmp : -cmp;
     });
   }, [parsedTable, sortAsc, sortCol]);
 
@@ -243,7 +309,13 @@ export function CompareMatrixView({
           </div>
         )}
 
-        <DocRenderer content={contentMd} citations={citations} autoResolveCitations />
+        {(!parsedTable || parsedTable.remainingMd.length > 0) && (
+          <DocRenderer
+            content={parsedTable ? parsedTable.remainingMd : contentMd}
+            citations={citations}
+            autoResolveCitations
+          />
+        )}
       </CardContent>
 
       <ExportModal
@@ -251,7 +323,7 @@ export function CompareMatrixView({
         onClose={() => setExportOpen(false)}
         artifacts={[artifact]}
         projectId={projectId}
-        defaultVenue="neurips"
+        defaultVenue={resolvedVenue}
         availableFormats={["markdown", "markdown_zip", "docx", "pdf", "html", "latex_zip"]}
       />
     </Card>

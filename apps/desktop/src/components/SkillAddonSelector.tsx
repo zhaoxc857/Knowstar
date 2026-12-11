@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, MessageSquare, Plus, Puzzle, Star, X } from "lucide-react";
 import { Link } from "react-router";
@@ -61,6 +61,18 @@ export function SkillAddonSelector({
   const [enablingId, setEnablingId] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
   const popoverContainerRef = useRef<HTMLDivElement | null>(null);
+  const latestSelectedIdsRef = useRef<string[]>(selectedIds);
+  const latestOnChangeRef = useRef(onChange);
+
+  useEffect(() => {
+    latestSelectedIdsRef.current = selectedIds;
+    latestOnChangeRef.current = onChange;
+  }, [onChange, selectedIds]);
+
+  const commitSelection = useCallback((next: string[]) => {
+    latestSelectedIdsRef.current = next;
+    latestOnChangeRef.current(next);
+  }, []);
 
   const skillsQuery = useQuery({
     queryKey: ["skills"],
@@ -89,9 +101,9 @@ export function SkillAddonSelector({
     const validEnabledIds = new Set(candidates.filter((s) => s.enabled).map((s) => s.id));
     const pruned = selectedIds.filter((id) => validEnabledIds.has(id));
     if (pruned.length !== selectedIds.length) {
-      onChange(pruned);
+      commitSelection(pruned);
     }
-  }, [candidates, onChange, selectedIds, skillsQuery.data]);
+  }, [candidates, commitSelection, selectedIds, skillsQuery.data]);
 
   useEffect(() => {
     if (!popoverOpen) return;
@@ -147,16 +159,17 @@ export function SkillAddonSelector({
 
   const toggleSkill = (id: string) => {
     setToggleError(null);
-    if (selectedSet.has(id)) {
-      onChange(selectedIds.filter((item) => item !== id));
+    const current = latestSelectedIdsRef.current;
+    if (current.includes(id)) {
+      commitSelection(current.filter((item) => item !== id));
       return;
     }
-    if (selectedIds.length >= MAX_ADDON_SKILLS) return;
-    onChange([...selectedIds, id]);
+    if (current.length >= MAX_ADDON_SKILLS) return;
+    commitSelection([...current, id]);
   };
 
   const handleEnableAndSelect = async (skill: SkillView) => {
-    if (enablingId || selectedIds.length >= MAX_ADDON_SKILLS) return;
+    if (enablingId || latestSelectedIdsRef.current.length >= MAX_ADDON_SKILLS) return;
     setToggleError(null);
     setEnablingId(skill.id);
     try {
@@ -168,8 +181,9 @@ export function SkillAddonSelector({
           item.id === skill.id ? (updated ?? { ...item, enabled: true }) : item,
         ),
       );
-      if (!selectedSet.has(skill.id) && selectedIds.length < MAX_ADDON_SKILLS) {
-        onChange([...selectedIds, skill.id]);
+      const currentAfterAwait = latestSelectedIdsRef.current;
+      if (!currentAfterAwait.includes(skill.id) && currentAfterAwait.length < MAX_ADDON_SKILLS) {
+        commitSelection([...currentAfterAwait, skill.id]);
       }
       await qc.invalidateQueries({ queryKey: ["skills"] });
     } catch (err) {
@@ -448,7 +462,7 @@ export function SkillAddonSelector({
         <button
           type="button"
           data-testid="skill-addon-clear"
-          onClick={() => onChange([])}
+          onClick={() => commitSelection([])}
           className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
         >
           {t("skills.addons.clear")}
@@ -520,7 +534,7 @@ export function SkillAddonSelector({
             <button
               type="button"
               data-testid="skill-addon-clear"
-              onClick={() => onChange([])}
+              onClick={() => commitSelection([])}
               className="text-xs text-muted-foreground hover:text-foreground hover:underline"
             >
               {t("skills.addons.clear")}

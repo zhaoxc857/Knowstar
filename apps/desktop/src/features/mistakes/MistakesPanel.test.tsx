@@ -655,4 +655,100 @@ describe("MistakesPanel", () => {
     expect(onOpenPractice).toHaveBeenCalledWith({ source: "variant", questionId: "vq_live_99" });
     expect(generateVariantCalls).toEqual([]);
   });
+
+  it("tracks pending state per mistakeId without locking sibling cards, clears saved noteDrafts, renders photo warnings, and catches open() errors", async () => {
+    const mis2: MistakeView = {
+      ...BASE_MISTAKE,
+      id: "mis2",
+      stem: "Second mistake stem",
+      notes: "Initial mis2 note",
+    };
+    let mistakes: MistakeView[] = [BASE_MISTAKE, mis2];
+    let resolveUpdateMis1!: (updated: MistakeView) => void;
+    let resolveVariantMis1!: (task: TaskView) => void;
+
+    vi.mocked(open).mockRejectedValueOnce(new Error("Dialog cancelled abruptly"));
+
+    mockIPC((cmd, args) => {
+      if (cmd === "mistakes_list") return [...mistakes];
+      if (cmd === "knowledge_points_list") return [];
+      if (cmd === "mistake_update_status") {
+        const { req } = args as { req: { mistakeId: string; notes?: string } };
+        if (req.mistakeId === "mis1") {
+          return new Promise<MistakeView>((res) => {
+            resolveUpdateMis1 = res;
+          });
+        }
+        return mistakes.find((m) => m.id === req.mistakeId);
+      }
+      if (cmd === "mistake_generate_variants") {
+        return new Promise<TaskView>((res) => {
+          resolveVariantMis1 = res;
+        });
+      }
+      if (cmd === "mistake_create_from_image") {
+        const created: MistakeView = {
+          ...BASE_MISTAKE,
+          id: "mis_warn",
+          stem: "Blurred OCR stem",
+          sourceImagePath: "C:\\tmp\\blur.png",
+        };
+        mistakes = [created, ...mistakes];
+        return {
+          mistake: created,
+          ocrText: "Blurred OCR stem",
+          visionUsed: false,
+          warnings: ["vision_skipped_ocr_only", "Handwriting partially blurred"],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <MistakesPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />,
+    );
+
+    await screen.findByTestId("mistake-card-mis1");
+    await screen.findByTestId("mistake-card-mis2");
+
+    // 1. open() error in handleBrowsePhoto is caught cleanly
+    fireEvent.click(screen.getByTestId("mistake-photo-browse-btn"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Dialog cancelled abruptly");
+
+    // 2. Photo creation displays all returned warnings
+    fireEvent.change(screen.getByTestId("mistake-photo-path-input"), {
+      target: { value: "C:\\tmp\\blur.png" },
+    });
+    fireEvent.click(screen.getByTestId("mistake-photo-submit-btn"));
+    const warnBox = await screen.findByTestId("mistake-photo-warnings");
+    expect(warnBox).toHaveTextContent("Handwriting partially blurred");
+
+    // 3. Saving notes & generating variant on mis1 only disables mis1 controls, NOT mis2 controls
+    fireEvent.change(screen.getByTestId("mistake-notes-input-mis1"), {
+      target: { value: "Draft note for mis1" },
+    });
+    fireEvent.click(screen.getByTestId("mistake-notes-save-mis1"));
+    fireEvent.click(screen.getByTestId("mistake-variant-mis1"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mistake-notes-save-mis1")).toBeDisabled();
+      expect(screen.getByTestId("mistake-variant-mis1")).toBeDisabled();
+    });
+    expect(screen.getByTestId("mistake-notes-save-mis2")).toBeEnabled();
+    expect(screen.getByTestId("mistake-variant-mis2")).toBeEnabled();
+    expect(screen.getByTestId("mistake-classify-mis2")).toBeEnabled();
+
+    // 4. After mis1 note save resolves and backend updates notes, noteDrafts["mis1"] is cleared so refetched notes display
+    mistakes = mistakes.map((m) =>
+      m.id === "mis1" ? { ...m, notes: "Canonical backend saved note" } : m,
+    );
+    resolveUpdateMis1(mistakes.find((m) => m.id === "mis1")!);
+    resolveVariantMis1(makeTask("task_var_1"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mistake-notes-input-mis1")).toHaveValue(
+        "Canonical backend saved note",
+      );
+    });
+  });
 });

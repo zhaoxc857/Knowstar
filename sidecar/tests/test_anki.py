@@ -5,6 +5,9 @@ import sqlite3
 import tempfile
 import zipfile
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from ks_sidecar.rpc import handle_line
 
@@ -352,6 +355,37 @@ def test_render_card_html_strips_list_continuation_citations_and_preserves_neste
     assert "[[cite:keep_ord|p.8]]" in rendered
     assert "[[cite:keep_nested|p.7]]" in rendered
     assert "[[cite:keep_top|p.6]]" in rendered
+
+
+def test_export_anki_atomic_write_preserves_existing_file_and_cleans_tmp_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import genanki  # noqa: PLC0415
+    import pytest  # noqa: PLC0415
+    from ks_sidecar.anki import handle_export_anki  # noqa: PLC0415
+
+    target_apkg = tmp_path / "atomic_deck.apkg"
+    target_apkg.write_bytes(b"ORIGINAL_INTACT_APKG")
+
+    def failing_write_to_file(self: Any, file_path: str) -> None:
+        _ = self
+        Path(file_path).write_bytes(b"PARTIAL_CORRUPT_WRITE")
+        raise OSError("simulated disk write interruption")
+
+    monkeypatch.setattr(genanki.Package, "write_to_file", failing_write_to_file)
+
+    with pytest.raises(OSError, match="simulated disk write interruption"):
+        handle_export_anki(
+            {
+                "title": "Atomic Test",
+                "output_path": str(target_apkg),
+                "cards": [{"front": "Q1", "back": "A1"}],
+            }
+        )
+
+    assert target_apkg.read_bytes() == b"ORIGINAL_INTACT_APKG"
+    assert list(tmp_path.glob("*.tmp")) == []
 
 
 

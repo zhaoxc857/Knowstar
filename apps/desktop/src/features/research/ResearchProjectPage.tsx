@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -55,6 +55,7 @@ import {
   type RunSkillCommandArgs,
 } from "@/lib/ipc";
 import {
+  normalizeAcademicVenue,
   researchWorkbenchApi,
   type EpistemicMode,
   type EpistemicValidationReport,
@@ -197,6 +198,12 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
   const [autoRunExperimentToken, setAutoRunExperimentToken] = useState(0);
   const [autoRunAuditorToken, setAutoRunAuditorToken] = useState(0);
 
+  const consumeAutoRunScout = useCallback(() => setAutoRunScoutToken(0), []);
+  const consumeAutoRunAdvisor = useCallback(() => setAutoRunAdvisorToken(0), []);
+  const consumeAutoRunDataset = useCallback(() => setAutoRunDatasetToken(0), []);
+  const consumeAutoRunExperiment = useCallback(() => setAutoRunExperimentToken(0), []);
+  const consumeAutoRunAuditor = useCallback(() => setAutoRunAuditorToken(0), []);
+
   const setActiveTab = (tab: ProjectTab) => {
     setSearchParams(
       (prev) => {
@@ -280,76 +287,44 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
     queryFn: async () => (await api.skillList()) ?? [],
   });
 
-  // Lightweight KPI & Charter Epistemic Mode summary queries (retry: false for resilient isolated tests)
+  // Lightweight KPI & Charter summary queries (do not swallow errors into shared caches)
   const charterSummaryQuery = useQuery({
     queryKey: ["researchCharter", projectId],
-    queryFn: async () => {
-      try {
-        return await researchWorkbenchApi.charterGet(projectId!);
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => researchWorkbenchApi.charterGet(projectId!),
     enabled: Boolean(projectId),
     retry: false,
   });
 
   const datasetSpecsSummaryQuery = useQuery({
     queryKey: ["researchDatasetSpecs", projectId],
-    queryFn: async () => {
-      try {
-        return (await researchWorkbenchApi.datasetSpecsList(projectId!)) ?? [];
-      } catch {
-        return [];
-      }
-    },
+    queryFn: async () => (await researchWorkbenchApi.datasetSpecsList(projectId!)) ?? [],
     enabled: Boolean(projectId),
     retry: false,
   });
 
   const resultFactsSummaryQuery = useQuery({
     queryKey: ["researchResultFacts", projectId],
-    queryFn: async () => {
-      try {
-        return (await researchWorkbenchApi.resultFactsList(projectId!)) ?? [];
-      } catch {
-        return [];
-      }
-    },
+    queryFn: async () => (await researchWorkbenchApi.resultFactsList(projectId!)) ?? [],
     enabled: Boolean(projectId),
     retry: false,
   });
 
   const experimentPlansSummaryQuery = useQuery({
     queryKey: ["researchExperimentPlans", projectId],
-    queryFn: async () => {
-      try {
-        return (await researchWorkbenchApi.experimentPlansList(projectId!)) ?? [];
-      } catch {
-        return [];
-      }
-    },
+    queryFn: async () => (await researchWorkbenchApi.experimentPlansList(projectId!)) ?? [],
     enabled: Boolean(projectId),
     retry: false,
   });
 
   const claimAuditsSummaryQuery = useQuery({
     queryKey: ["researchClaimAudits", projectId],
-    queryFn: async () => {
-      try {
-        return (await researchWorkbenchApi.claimAuditsList(projectId!)) ?? [];
-      } catch {
-        return [];
-      }
-    },
+    queryFn: async () => (await researchWorkbenchApi.claimAuditsList(projectId!)) ?? [],
     enabled: Boolean(projectId),
     retry: false,
   });
 
   const epistemicMode: EpistemicMode =
-    epistemicOverride ??
-    charterSummaryQuery.data?.epistemicMode ??
-    getDefaultEpistemicModeForStage(activeStage);
+    epistemicOverride ?? getDefaultEpistemicModeForStage(activeStage);
 
   const handleSwitchEpistemicMode = async (nextMode: EpistemicMode) => {
     setEpistemicOverride(nextMode);
@@ -611,6 +586,8 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
           void Promise.all([
             qc.invalidateQueries({ queryKey: ["researchArtifacts"] }),
             qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+            qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] }),
+            qc.invalidateQueries({ queryKey: ["researchProjects"] }),
           ]);
         }
       });
@@ -653,6 +630,9 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
   const activeArtifactDetail = artifactDetailQuery.data;
 
   const charterStatus = charterSummaryQuery.data?.status ?? "draft";
+  const charterTargetVenue = normalizeAcademicVenue(
+    charterSummaryQuery.data?.targetVenue ?? "neurips",
+  );
   const datasetSpecsSummary = datasetSpecsSummaryQuery.data ?? [];
   const validatedDatasetsCount = datasetSpecsSummary.filter(
     (d) => d.status === "validated" || d.status === "frozen",
@@ -1513,7 +1493,10 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={() => setExportModalArtifact(activeArtifactDetail.summary)}
+                      onClick={() => {
+                        setExportModalVenue(charterTargetVenue);
+                        setExportModalArtifact(activeArtifactDetail.summary);
+                      }}
                     >
                       <Download className="size-3.5" />
                       {t("export.action")}
@@ -1729,6 +1712,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                 contentMd={activeArtifactDetail.contentMd}
                 citations={activeArtifactDetail.citations}
                 projectId={project.id}
+                targetVenue={charterTargetVenue}
               />
             ) : (
               <Card data-testid="synthesis-review-viewer">
@@ -1738,7 +1722,10 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() => setExportModalArtifact(activeArtifactDetail.summary)}
+                    onClick={() => {
+                      setExportModalVenue(charterTargetVenue);
+                      setExportModalArtifact(activeArtifactDetail.summary);
+                    }}
                   >
                     <Download className="size-3.5" />
                     {t("export.action")}
@@ -1965,7 +1952,10 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
                           type="button"
                           size="sm"
                           variant="outline"
-                          onClick={() => setExportModalArtifact(activeArtifactDetail.summary)}
+                          onClick={() => {
+                            setExportModalVenue(charterTargetVenue);
+                            setExportModalArtifact(activeArtifactDetail.summary);
+                          }}
                         >
                           <Download className="size-3.5" />
                           {t("export.action")}
@@ -1997,7 +1987,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
       {/* TAB 5: CITATION GRAPH */}
       {activeTab === "graph" && (
         <div data-testid="project-graph-tab">
-          <CitationGraphView projectId={project.id} />
+          <CitationGraphView projectId={project.id} papers={projectPapers} />
         </div>
       )}
 
@@ -2010,7 +2000,9 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             epistemicMode={epistemicMode}
             onEpistemicReport={setLastEpistemicReport}
             autoRunScoutToken={autoRunScoutToken}
+            onConsumeAutoRunScout={consumeAutoRunScout}
             autoRunAdvisorToken={autoRunAdvisorToken}
+            onConsumeAutoRunAdvisor={consumeAutoRunAdvisor}
           />
         </div>
       )}
@@ -2023,6 +2015,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             epistemicMode={epistemicMode}
             onEpistemicReport={setLastEpistemicReport}
             autoRunToken={autoRunDatasetToken}
+            onConsumeAutoRun={consumeAutoRunDataset}
           />
         </div>
       )}
@@ -2042,6 +2035,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             epistemicMode={epistemicMode}
             onEpistemicReport={setLastEpistemicReport}
             autoRunToken={autoRunExperimentToken}
+            onConsumeAutoRun={consumeAutoRunExperiment}
           />
         </div>
       )}
@@ -2054,6 +2048,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
             epistemicMode={epistemicMode}
             onEpistemicReport={setLastEpistemicReport}
             autoRunAuditorToken={autoRunAuditorToken}
+            onConsumeAutoRunAuditor={consumeAutoRunAuditor}
             onExportCompiledArtifact={(artifact, venue) => {
               setExportModalVenue(venue);
               setExportModalArtifact(artifact);

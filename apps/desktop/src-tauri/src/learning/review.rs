@@ -593,37 +593,48 @@ fn resolve_course_id_for_flashcard(
     }
 
     if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let plan_row: Option<Option<String>> = conn
+        let plan_row: Option<(Option<String>, Option<i64>)> = conn
             .query_row(
-                "SELECT sp.course_id
+                "SELECT sp.course_id, c.is_implicit
                  FROM study_plan sp
                  LEFT JOIN course c ON c.id = sp.course_id
                  WHERE sp.id = ?1
                    AND sp.deleted_at IS NULL
                    AND (sp.course_id IS NULL OR c.deleted_at IS NULL)",
                 [pid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(direct_cid) = plan_row else {
+        let Some((direct_cid, direct_implicit)) = plan_row else {
             return Err(AppError::plan_not_found(pid));
         };
         if let Some(cid) = direct_cid {
+            if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID || direct_implicit == Some(2) {
+                return Err(AppError::invalid_input(
+                    "Cannot create flashcards in system Research Library container; select a study course",
+                ));
+            }
             return Ok(cid);
         }
-        let pm_cid: Option<String> = conn
+        let pm_row: Option<(String, i64)> = conn
             .query_row(
-                "SELECT m.course_id
+                "SELECT m.course_id, c.is_implicit
                  FROM plan_material pm
                  JOIN material m ON m.id = pm.material_id
                  JOIN course c ON c.id = m.course_id
                  WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+                 ORDER BY CASE WHEN c.is_implicit = 2 OR m.course_id = ?2 THEN 1 ELSE 0 END ASC, pm.ord ASC
                  LIMIT 1",
-                [pid],
-                |r| r.get(0),
+                params![pid, crate::research::RESEARCH_LIBRARY_COURSE_ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(cid) = pm_cid {
+        if let Some((cid, is_implicit)) = pm_row {
+            if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 {
+                return Err(AppError::invalid_input(
+                    "Cannot create flashcards in system Research Library container; select a study course",
+                ));
+            }
             return Ok(cid);
         }
         return Err(AppError::invalid_input(format!(
@@ -632,9 +643,9 @@ fn resolve_course_id_for_flashcard(
     }
 
     if let Some(kid) = kp_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let cid: Option<String> = conn
+        let kp_row: Option<(String, i64)> = conn
             .query_row(
-                "SELECT kp.course_id
+                "SELECT kp.course_id, c.is_implicit
                  FROM knowledge_point kp
                  JOIN course c ON c.id = kp.course_id
                  LEFT JOIN material m ON m.id = kp.material_id
@@ -643,12 +654,22 @@ fn resolve_course_id_for_flashcard(
                    AND c.deleted_at IS NULL
                    AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
                 [kid],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        return cid.ok_or_else(|| {
-            AppError::invalid_input(format!("Knowledge point not found: {kid}"))
-        });
+        return match kp_row {
+            None => Err(AppError::invalid_input(format!(
+                "Knowledge point not found: {kid}"
+            ))),
+            Some((cid, is_implicit))
+                if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 =>
+            {
+                Err(AppError::invalid_input(
+                    "Cannot create flashcards in system Research Library container; select a study course",
+                ))
+            }
+            Some((cid, _)) => Ok(cid),
+        };
     }
 
     Err(AppError::invalid_input(
@@ -1134,6 +1155,50 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_mat.code, "invalid_input");
+
+        // Also reject creating flashcards via kp_id or plan_id pointing into __research_library__
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('kp_res_illegal', ?1, 'mat_paper_fc', 'Illegal KP', 'S', ?2, ?2)",
+            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO study_plan (id, title, course_id, created_at, updated_at)
+             VALUES ('plan_res_illegal', 'Illegal Plan', ?1, ?2, ?2)",
+            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+        )
+        .unwrap();
+
+        let err_kp = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: None,
+                plan_id: None,
+                kp_id: Some("kp_res_illegal".to_string()),
+                front: "Q".to_string(),
+                back: "A".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_kp.code, "invalid_input");
+
+        let err_plan = create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: None,
+                material_id: None,
+                plan_id: Some("plan_res_illegal".to_string()),
+                kp_id: None,
+                front: "Q".to_string(),
+                back: "A".to_string(),
+                tags: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_plan.code, "invalid_input");
 
         let ok = create_flashcard(
             &mut conn,

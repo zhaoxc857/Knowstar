@@ -18,6 +18,7 @@ export interface TimelineEvent {
 export interface TimelineData {
   title: string;
   subtitle?: string;
+  lang?: string;
   stages?: TimelineStage[];
   events: TimelineEvent[];
 }

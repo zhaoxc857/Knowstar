@@ -561,18 +561,43 @@ mod tests {
 
     #[test]
     fn auditor_manifest_validation_rejects_prose_write_tool() {
-        let mut auditor = AgentRegistry::builtin()
-            .get("claim-citation-auditor")
-            .unwrap()
-            .clone();
-        auditor
-            .allowed_tools
-            .push("write_manuscript_section".to_string());
-        let err = auditor
-            .validate()
-            .expect_err("auditor with prose-write tool must be rejected");
-        assert_eq!(err.code, "agent_manifest_invalid");
-        assert!(err.message.contains("write_manuscript_section"));
+        assert!(is_prose_write_tool("propose_section_draft"));
+
+        for forbidden in [
+            "write_manuscript_section",
+            "propose_section_draft",
+            "save_agent_memory",
+        ] {
+            let mut auditor = AgentRegistry::builtin()
+                .get("claim-citation-auditor")
+                .unwrap()
+                .clone();
+            auditor.allowed_tools.push(forbidden.to_string());
+            let err = auditor
+                .validate()
+                .expect_err("auditor with prose/memory-write tool must be rejected");
+            assert_eq!(err.code, "agent_manifest_invalid");
+            assert!(err.message.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn feynman_examiner_renders_defense_mode_for_camel_and_snake_case_keys() {
+        let feynman = AgentRegistry::builtin().get("feynman-examiner").unwrap().clone();
+        for locale in ["zh-CN", "en-US"] {
+            let camel = feynman
+                .render_prompt(locale, &json!({ "state": { "defenseMode": true } }))
+                .unwrap();
+            let snake = feynman
+                .render_prompt(locale, &json!({ "state": { "defense_mode": true } }))
+                .unwrap();
+            let disabled = feynman
+                .render_prompt(locale, &json!({ "state": { "defenseMode": false } }))
+                .unwrap();
+            assert!(camel.contains("record_teachback_evidence") && camel.contains("defense_mode = true"));
+            assert_eq!(camel, snake);
+            assert!(!disabled.contains("defense_mode = true"));
+        }
     }
 
     #[test]

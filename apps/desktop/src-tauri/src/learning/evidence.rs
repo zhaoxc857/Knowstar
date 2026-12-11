@@ -147,7 +147,7 @@ fn map_evidence_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LearningEvidenc
         score: row.get(3)?,
         difficulty_weight: row.get(4)?,
         hints_used: row.get(5)?,
-        confidence: row.get(6)?,
+        confidence: row.get::<_, Option<i64>>(6)?.map(|c| c.clamp(1, 5)),
         metadata_json: row.get(7)?,
         created_at: row.get(8)?,
     })
@@ -191,6 +191,7 @@ pub fn record_learning_evidence(
     if hints_used < 0 {
         return Err(AppError::invalid_input("hintsUsed cannot be negative"));
     }
+    let confidence = input.confidence.map(|c| c.clamp(1, 5));
 
     let metadata_json = match input.metadata_json {
         Some(raw) if !raw.trim().is_empty() => {
@@ -218,7 +219,7 @@ pub fn record_learning_evidence(
             score,
             difficulty_weight,
             hints_used,
-            input.confidence,
+            confidence,
             &metadata_json,
             created_at
         ],
@@ -231,7 +232,7 @@ pub fn record_learning_evidence(
         score,
         difficulty_weight,
         hints_used,
-        confidence: input.confidence,
+        confidence,
         metadata_json,
         created_at,
     })
@@ -481,7 +482,7 @@ mod tests {
             record_learning_evidence(
                 &conn,
                 LearningEvidenceInput {
-                    kp_id,
+                    kp_id: kp_id.clone(),
                     source_kind: LearningEvidenceSource::Transfer,
                     score: 0.8,
                     difficulty_weight: Some(-1.0),
@@ -493,5 +494,39 @@ mod tests {
             )
             .is_err()
         );
+
+        let clamped_low = record_learning_evidence(
+            &conn,
+            LearningEvidenceInput {
+                kp_id: kp_id.clone(),
+                source_kind: LearningEvidenceSource::Transfer,
+                score: 1.5,
+                difficulty_weight: Some(1.0),
+                hints_used: Some(0),
+                confidence: Some(-4),
+                metadata_json: None,
+                created_at: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped_low.score, 1.0);
+        assert_eq!(clamped_low.confidence, Some(1));
+
+        let clamped_high = record_learning_evidence(
+            &conn,
+            LearningEvidenceInput {
+                kp_id,
+                source_kind: LearningEvidenceSource::Transfer,
+                score: -0.3,
+                difficulty_weight: Some(1.0),
+                hints_used: Some(0),
+                confidence: Some(99),
+                metadata_json: None,
+                created_at: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped_high.score, 0.0);
+        assert_eq!(clamped_high.confidence, Some(5));
     }
 }

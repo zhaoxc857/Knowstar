@@ -46,29 +46,29 @@ pub fn resolve_safe_bib_attachment(
         ));
     }
 
+    let base_raw = base_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!("Rejected attachment path '{trimmed}' without baseDir")
+        })?;
+    let canon_base = std::fs::canonicalize(base_raw)
+        .map_err(|e| format!("Invalid baseDir '{base_raw}': {e}"))?;
+
     let candidate = Path::new(trimmed);
-    let resolved = if candidate.is_absolute() {
-        std::fs::canonicalize(candidate)
-            .map_err(|e| format!("Attachment file not accessible ({trimmed}): {e}"))?
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
     } else {
-        let base_raw = base_dir
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                format!("Rejected relative attachment path '{trimmed}' without baseDir")
-            })?;
-        let canon_base = std::fs::canonicalize(base_raw)
-            .map_err(|e| format!("Invalid baseDir '{base_raw}': {e}"))?;
-        let joined = canon_base.join(candidate);
-        let canon_joined = std::fs::canonicalize(&joined)
-            .map_err(|e| format!("Attachment file not found ({}): {e}", joined.display()))?;
-        if !canon_joined.starts_with(&canon_base) {
-            return Err(format!(
-                "Blocked path traversal escaping baseDir: {trimmed}"
-            ));
-        }
-        canon_joined
+        canon_base.join(candidate)
     };
+    let canon_joined = std::fs::canonicalize(&joined)
+        .map_err(|e| format!("Attachment file not found ({}): {e}", joined.display()))?;
+    if !canon_joined.starts_with(&canon_base) {
+        return Err(format!(
+            "Blocked attachment path escaping baseDir: {trimmed}"
+        ));
+    }
+    let resolved = canon_joined;
 
     let is_pdf_ext = resolved
         .extension()
@@ -196,9 +196,14 @@ fn resolve_zotero_attachment_path(
     if trimmed.is_empty() {
         return Err("Empty Zotero attachment path".to_string());
     }
+    let canon_base = std::fs::canonicalize(zotero_dir)
+        .map_err(|e| format!("Invalid zoteroDir: {e}"))?;
     let resolved = if let Some(rest) = trimmed.strip_prefix("storage:") {
         let storage_root = canon_storage
             .ok_or_else(|| "Zotero storage/ directory does not exist".to_string())?;
+        if !storage_root.starts_with(&canon_base) {
+            return Err("Blocked Zotero storage symlink escaping zoteroDir".to_string());
+        }
         let candidate = if let Some((explicit_key, file_part)) = rest.split_once(':') {
             storage_root.join(explicit_key).join(file_part)
         } else {
@@ -206,7 +211,7 @@ fn resolve_zotero_attachment_path(
         };
         let canon = std::fs::canonicalize(&candidate)
             .map_err(|e| format!("Zotero attachment not accessible ({}): {e}", candidate.display()))?;
-        if !canon.starts_with(storage_root) {
+        if !canon.starts_with(storage_root) || !canon.starts_with(&canon_base) {
             return Err(format!("Blocked Zotero storage path traversal: {trimmed}"));
         }
         canon
@@ -215,20 +220,19 @@ fn resolve_zotero_attachment_path(
             return Err(format!("Blocked unsafe Zotero linked path: {trimmed}"));
         }
         let p = Path::new(trimmed);
-        if p.is_absolute() {
-            std::fs::canonicalize(p)
-                .map_err(|e| format!("Zotero linked file missing ({trimmed}): {e}"))?
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
         } else {
-            let canon_base = std::fs::canonicalize(zotero_dir)
-                .map_err(|e| format!("Invalid zoteroDir: {e}"))?;
-            let joined = canon_base.join(p);
-            let canon = std::fs::canonicalize(&joined)
-                .map_err(|e| format!("Zotero linked file missing ({}): {e}", joined.display()))?;
-            if !canon.starts_with(&canon_base) {
-                return Err(format!("Blocked Zotero relative path traversal: {trimmed}"));
-            }
-            canon
+            canon_base.join(p)
+        };
+        let canon = std::fs::canonicalize(&joined)
+            .map_err(|e| format!("Zotero linked file missing ({}): {e}", joined.display()))?;
+        if !canon.starts_with(&canon_base) {
+            return Err(format!(
+                "Blocked Zotero attachment path escaping zoteroDir: {trimmed}"
+            ));
         }
+        canon
     };
 
     let is_pdf = resolved
@@ -261,6 +265,65 @@ struct ZoteroExtractedItem {
     warnings: Vec<String>,
 }
 
+fn try_online_sqlite_backup(src_sqlite: &Path, dst_sqlite: &Path) -> Result<(), String> {
+    use std::time::Duration;
+
+    let src_conn = Connection::open_with_flags(
+        src_sqlite,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open source read-only failed: {e}"))?;
+    let _ = src_conn.busy_timeout(Duration::from_millis(250));
+    let dst_conn = Connection::open(dst_sqlite)
+        .map_err(|e| format!("open snapshot destination failed: {e}"))?;
+
+    let backup_res: Result<(), String> = unsafe {
+        let dst_db = dst_conn.handle();
+        let src_db = src_conn.handle();
+        let backup = rusqlite::ffi::sqlite3_backup_init(
+            dst_db,
+            c"main".as_ptr(),
+            src_db,
+            c"main".as_ptr(),
+        );
+        if backup.is_null() {
+            Err("sqlite3_backup_init returned null".to_string())
+        } else {
+            let mut step_err = None;
+            let mut busy_retries = 0u32;
+            loop {
+                let rc = rusqlite::ffi::sqlite3_backup_step(backup, 256);
+                if rc == rusqlite::ffi::SQLITE_DONE {
+                    break;
+                } else if rc == rusqlite::ffi::SQLITE_OK {
+                    continue;
+                } else if rc == rusqlite::ffi::SQLITE_BUSY || rc == rusqlite::ffi::SQLITE_LOCKED {
+                    busy_retries += 1;
+                    if busy_retries > 10 {
+                        step_err = Some(format!("sqlite3_backup_step busy/locked (rc={rc})"));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                } else {
+                    step_err = Some(format!("sqlite3_backup_step failed (rc={rc})"));
+                    break;
+                }
+            }
+            let finish_rc = rusqlite::ffi::sqlite3_backup_finish(backup);
+            if let Some(err) = step_err {
+                Err(err)
+            } else if finish_rc != rusqlite::ffi::SQLITE_OK {
+                Err(format!("sqlite3_backup_finish failed (rc={finish_rc})"))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    drop(dst_conn);
+    drop(src_conn);
+    backup_res
+}
+
 fn read_zotero_snapshot(
     zotero_dir: &Path,
     collection_name: Option<&str>,
@@ -278,13 +341,19 @@ fn read_zotero_snapshot(
         AppError::zotero_import_failed(format!("Failed creating snapshot temp dir: {e}"))
     })?;
     let dst_sqlite = tmp_dir.path().join("zotero.sqlite");
-    std::fs::copy(&src_sqlite, &dst_sqlite).map_err(|e| {
-        AppError::zotero_import_failed(format!("Failed copying zotero.sqlite snapshot: {e}"))
-    })?;
-    for side in ["zotero.sqlite-wal", "zotero.sqlite-shm"] {
-        let src_side = zotero_dir.join(side);
-        if src_side.is_file() {
-            let _ = std::fs::copy(&src_side, tmp_dir.path().join(side));
+    if try_online_sqlite_backup(&src_sqlite, &dst_sqlite).is_err() {
+        let _ = std::fs::remove_file(&dst_sqlite);
+        for suffix in ["zotero.sqlite-wal", "zotero.sqlite-shm", "zotero.sqlite-journal"] {
+            let _ = std::fs::remove_file(tmp_dir.path().join(suffix));
+        }
+        std::fs::copy(&src_sqlite, &dst_sqlite).map_err(|e| {
+            AppError::zotero_import_failed(format!("Failed copying zotero.sqlite snapshot: {e}"))
+        })?;
+        for side in ["zotero.sqlite-wal", "zotero.sqlite-shm"] {
+            let src_side = zotero_dir.join(side);
+            if src_side.is_file() {
+                let _ = std::fs::copy(&src_side, tmp_dir.path().join(side));
+            }
         }
     }
 
@@ -655,6 +724,37 @@ mod tests {
         );
         assert!(
             resolve_safe_bib_attachment("fake.pdf", Some(&dir.path().to_string_lossy())).is_err()
+        );
+        // Out-of-tree absolute path MUST be rejected even when baseDir is provided or omitted
+        assert!(
+            resolve_safe_bib_attachment(&outside_pdf.to_string_lossy(), None).is_err(),
+            "absolute attachment path without baseDir must be rejected"
+        );
+        assert!(
+            resolve_safe_bib_attachment(
+                &outside_pdf.to_string_lossy(),
+                Some(&dir.path().to_string_lossy())
+            )
+            .is_err(),
+            "absolute attachment path outside baseDir must be rejected"
+        );
+        // In-tree absolute path within baseDir is allowed
+        assert!(
+            resolve_safe_bib_attachment(
+                &good_pdf.to_string_lossy(),
+                Some(&dir.path().to_string_lossy())
+            )
+            .is_ok()
+        );
+        // Zotero linked absolute path outside zotero_dir must also be rejected
+        assert!(
+            resolve_zotero_attachment_path(
+                dir.path(),
+                None,
+                "ATT1",
+                &outside_pdf.to_string_lossy()
+            )
+            .is_err()
         );
         let ok = resolve_safe_bib_attachment("good.pdf", Some(&dir.path().to_string_lossy())).unwrap();
         assert!(ok.ends_with("good.pdf"));

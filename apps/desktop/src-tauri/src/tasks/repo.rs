@@ -350,15 +350,19 @@ pub fn reset_failed_steps_and_claim(conn: &mut Connection, task_id: &str) -> App
     get_task_view(conn, task_id)
 }
 
-pub fn mark_task_cancelled(conn: &mut Connection, task_id: &str) -> AppResult<TaskView> {
+pub fn mark_task_cancelled_with_flag(
+    conn: &mut Connection,
+    task_id: &str,
+) -> AppResult<(TaskView, bool)> {
     let current = get_task_view(conn, task_id)?;
     if current.status == TaskStatus::Completed {
-        return Ok(current);
+        return Ok((current, false));
     }
     let now = now_millis();
     let tx = conn.transaction()?;
+    let mut transitioned = false;
     if current.status != TaskStatus::Cancelled {
-        tx.execute(
+        let changed = tx.execute(
             "UPDATE task
              SET status = 'cancelled',
                  error_code = 'cancelled',
@@ -369,6 +373,7 @@ pub fn mark_task_cancelled(conn: &mut Connection, task_id: &str) -> AppResult<Ta
              WHERE id = ?1 AND deleted_at IS NULL AND status IN ('queued', 'running', 'paused', 'awaiting_approval', 'failed')",
             params![task_id, now],
         )?;
+        transitioned = changed > 0;
     }
     tx.execute(
         "UPDATE task_step
@@ -377,7 +382,11 @@ pub fn mark_task_cancelled(conn: &mut Connection, task_id: &str) -> AppResult<Ta
         params![task_id, now],
     )?;
     tx.commit()?;
-    get_task_view(conn, task_id)
+    Ok((get_task_view(conn, task_id)?, transitioned))
+}
+
+pub fn mark_task_cancelled(conn: &mut Connection, task_id: &str) -> AppResult<TaskView> {
+    Ok(mark_task_cancelled_with_flag(conn, task_id)?.0)
 }
 
 pub fn checkpoint_step_running(conn: &Connection, task_id: &str, step_id: &str) -> AppResult<()> {

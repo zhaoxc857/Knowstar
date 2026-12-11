@@ -282,4 +282,69 @@ describe("ModelSettings", () => {
       screen.getByText("Quick summaries, screening, and lightweight extraction (optional)"),
     ).toBeInTheDocument();
   });
+
+  it("renders fallback option for bound models missing from provider.models, prevents concurrent cap checkbox overwrites, and surfaces query errors", async () => {
+    const providers: ProviderView[] = [
+      {
+        id: "p-ds",
+        name: "DeepSeek",
+        kind: "deepseek",
+        baseUrl: DEEPSEEK_BASE_URL,
+        hasKey: true,
+        models: [
+          {
+            id: "deepseek-chat",
+            caps: { vision: false, json: true, tools: false, reasoning: false },
+          },
+        ],
+      },
+    ];
+    const currentSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      roles: {
+        main: { providerId: "p-ds", model: "deepseek-reasoner-custom" },
+      },
+    };
+
+    vi.spyOn(api, "providersList").mockResolvedValue(providers);
+    vi.spyOn(api, "settingsGet").mockResolvedValue(currentSettings);
+    const setCapsSpy = vi
+      .spyOn(api, "providerSetModelCaps")
+      .mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+    const { unmount } = renderWithProviders(<ModelSettings />);
+
+    // Role select echoes bound model even though deepseek-reasoner-custom is not in p-ds.models
+    const mainSelect = (await screen.findByLabelText("主模型")) as HTMLSelectElement;
+    expect(mainSelect.value).toBe("p-ds::deepseek-reasoner-custom");
+
+    // Back-to-back clicks on vision and tools checkboxes must preserve both changes
+    const visionBox = await screen.findByRole("checkbox", { name: "deepseek-chat vision" });
+    const toolsBox = screen.getByRole("checkbox", { name: "deepseek-chat tools" });
+    fireEvent.click(visionBox);
+    fireEvent.click(toolsBox);
+
+    await waitFor(() => expect(setCapsSpy).toHaveBeenCalledTimes(2));
+    expect(setCapsSpy).toHaveBeenNthCalledWith(2, "p-ds", "deepseek-chat", {
+      vision: true,
+      json: true,
+      tools: true,
+      reasoning: false,
+    });
+    unmount();
+
+    vi.restoreAllMocks();
+    vi.spyOn(api, "providersList").mockRejectedValue({
+      code: "db",
+      message: "providers table locked",
+    });
+    vi.spyOn(api, "settingsGet").mockResolvedValue(DEFAULT_SETTINGS);
+
+    renderWithProviders(<ModelSettings />);
+    expect(await screen.findByTestId("model-settings-error")).toHaveTextContent(
+      "providers table locked",
+    );
+  });
 });

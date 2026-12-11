@@ -7,6 +7,7 @@ binaries = []
 hiddenimports = [
     'ks_sidecar',
     'ks_sidecar.paths',
+    'ks_sidecar.model_downloader',
     'ks_sidecar.rpc',
     'ks_sidecar.parsers',
     'ks_sidecar.ocr',
@@ -16,8 +17,6 @@ hiddenimports = [
 
 for pkg in (
     'pymupdf',
-    'pymupdf4llm',
-    'pymupdf_layout',
     'rapidocr',
     'onnxruntime',
     'tokenizers',
@@ -38,13 +37,10 @@ for pkg in (
     'frozendict',
     'cached_property',
 ):
-    try:
-        p_datas, p_binaries, p_hidden = collect_all(pkg)
-        datas += p_datas
-        binaries += p_binaries
-        hiddenimports += p_hidden
-    except Exception:
-        pass
+    p_datas, p_binaries, p_hidden = collect_all(pkg)
+    datas += p_datas
+    binaries += p_binaries
+    hiddenimports += p_hidden
 
 a = Analysis(
     ['ks_sidecar/__main__.py'],
@@ -78,7 +74,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -91,7 +87,7 @@ coll = COLLECT(
     a.binaries,
     a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name='ks-sidecar',
 )

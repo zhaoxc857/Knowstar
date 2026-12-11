@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SkillsPage } from "@/features/skills/SkillsPage";
+import { replaceYamlIdLine } from "@/features/skills/SkillEditorModal";
 import type { SaveCustomSkillInput, SkillDetail, SkillView } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 
@@ -392,7 +393,7 @@ describe("SkillsPage", () => {
     fireEvent.click(await screen.findByTestId("skill-duplicate-btn"));
     const yamlBox = await screen.findByTestId("skill-editor-yaml-textarea");
     const yamlVal = (yamlBox as HTMLTextAreaElement).value;
-    expect(yamlVal).toContain("id: custom.learn.lecture-notes-custom");
+    expect(yamlVal).toContain('id: "custom.learn.lecture-notes-custom"');
     expect(yamlVal).toContain('zh-CN: "章节讲义（自定义）"');
     expect(yamlVal).toContain('en-US: "Chapter Lecture Notes (Custom)"');
 
@@ -758,5 +759,85 @@ describe("SkillsPage", () => {
     expect(savedInputs[0].stage).toBe("research");
     expect(savedInputs[0].scope).toContain("paper");
     expect(savedInputs[0].scope).toContain("research_project");
+  });
+
+  it("escapes YAML id via JSON.stringify, honors YAML-declared id in Advanced YAML mode, deduplicates import warnings, and resets file input value", async () => {
+    // 1. JSON.stringify escaping prevents newline/colon YAML injection
+    const injected = replaceYamlIdLine(
+      "id: custom.safe\nversion: '1.0.0'",
+      'custom.bad: id\nsteps: ["injected"]',
+    );
+    expect(injected.split("\n")).toHaveLength(2);
+    expect(injected.split("\n")[0]).toBe(
+      `id: ${JSON.stringify('custom.bad: id\nsteps: ["injected"]')}`,
+    );
+
+    const savedInputs: SaveCustomSkillInput[] = [];
+    vi.mocked(open).mockResolvedValue("C:\\tmp\\dupwarn.ksskill");
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") return Array.from(store.values()).map(toSummary);
+      if (cmd === "skill_get") return store.get(String(a.slug))!;
+      if (cmd === "skill_save_custom") {
+        const input = a.input as SaveCustomSkillInput;
+        savedInputs.push(input);
+        return {
+          ...BUILTIN_DETAIL,
+          id: "custom.yaml-authoritative",
+          source: "custom",
+          definitionYaml: input.definitionYaml ?? "",
+        };
+      }
+      if (cmd === "skill_import_ksskill") {
+        return {
+          skill: CUSTOM_DETAIL,
+          warnings: ["附带脚本已默认禁用", "附带脚本已默认禁用"],
+          skippedScripts: ["run.py", "run.py"],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    await screen.findByTestId("skill-card-ks.learn.lecture-notes");
+
+    // 2. Duplicate advanced-YAML skill, switch to visual to change slug, switch back to YAML and edit id inside YAML -> YAML id wins!
+    fireEvent.click(await screen.findByTestId("skill-duplicate-btn"));
+    const yamlToggle = await screen.findByTestId("skill-editor-yaml-toggle");
+    fireEvent.click(yamlToggle); // -> visual mode
+    fireEvent.change(screen.getByTestId("skill-editor-slug"), {
+      target: { value: "custom.visual-stale-id" },
+    });
+    fireEvent.click(yamlToggle); // -> back to advanced YAML
+    const yamlArea = screen.getByTestId("skill-editor-yaml-textarea") as HTMLTextAreaElement;
+    fireEvent.change(yamlArea, {
+      target: {
+        value: yamlArea.value.replace(
+          'id: "custom.visual-stale-id"',
+          'id: "custom.yaml-authoritative"',
+        ),
+      },
+    });
+    fireEvent.click(screen.getByTestId("skill-editor-save"));
+
+    await waitFor(() => expect(savedInputs).toHaveLength(1));
+    expect(savedInputs[0].definitionYaml).toContain('id: "custom.yaml-authoritative"');
+    expect(savedInputs[0].definitionYaml).not.toContain("custom.visual-stale-id");
+
+    // 3. SkillImportModal deduplicates warnings & resets file input value after selection
+    fireEvent.click(screen.getByTestId("skills-import-btn"));
+    const fileInput = (await screen.findByTestId("skill-import-file-input")) as HTMLInputElement;
+    const f = new File(["---\nname: Demo\n---\nBody"], "same.md", { type: "text/markdown" });
+    Object.defineProperty(fileInput, "value", {
+      writable: true,
+      value: "C:\\fakepath\\same.md",
+    });
+    fireEvent.change(fileInput, { target: { files: [f] } });
+    await waitFor(() => expect(fileInput.value).toBe(""));
+
+    fireEvent.click(screen.getByTestId("skill-import-ksskill-btn"));
+    const warnBanner = await screen.findByTestId("skill-import-warnings");
+    expect(warnBanner.textContent?.match(/附带脚本已默认禁用/g)?.length).toBe(1);
   });
 });

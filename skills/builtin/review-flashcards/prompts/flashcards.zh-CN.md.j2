@@ -22,7 +22,7 @@
 {% if masterySummary and masterySummary | length > 0 %}
 知识点列表（优先覆盖掌握度较低的知识点）：
 {% for kp in masterySummary %}
-- id={{ kp.id }} | title={{ kp.title }} | 掌握度={{ kp.masteryPct }}% | 等级={{ kp.tier }} | 摘要={{ kp.summary }}
+- id={{ kp.kpId | default(kp.id) }} | title={{ kp.title }} | 掌握度={{ kp.masteryPct }}% | 等级={{ kp.tier }} | 摘要={{ kp.summary }}
 {% endfor %}
 {% elif knowledgePoints and knowledgePoints | length > 0 %}
 知识点列表：

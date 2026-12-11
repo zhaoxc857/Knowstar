@@ -131,6 +131,8 @@ function PaperImportModalBody({
       qc.invalidateQueries({ queryKey: ["researchPapers"] }),
       qc.invalidateQueries({ queryKey: ["researchProjects"] }),
       qc.invalidateQueries({ queryKey: ["researchProject"] }),
+      qc.invalidateQueries({ queryKey: ["materials"] }),
+      qc.invalidateQueries({ queryKey: ["citationGraph"] }),
     ]);
   };
 

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
+import { DocRenderer } from "@/components/DocRenderer";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
@@ -75,6 +76,7 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
   const [kindFilter, setKindFilter] = useState<PaperNoteKind | "all">("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [editingNote, setEditingNote] = useState<PaperNoteView | null>(null);
   const [creatingNote, setCreatingNote] = useState(false);
   const [draftPage, setDraftPage] = useState<number>(currentPage);
@@ -88,13 +90,27 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
   const [tldrExpanded, setTldrExpanded] = useState(true);
 
   const notesQuery = useQuery({
-    queryKey: ["paperNotes", paper.id, kindFilter],
-    queryFn: async () =>
-      (await api.researchNoteList(paper.id, kindFilter === "all" ? null : kindFilter)) ?? [],
+    queryKey: ["paperNotes", paper.id],
+    queryFn: async () => (await api.researchNoteList(paper.id, null)) ?? [],
     retry: false,
   });
 
   const tldr = useMemo(() => parsePaperTldrJson(paper.tldrJson), [paper.tldrJson]);
+  const hasTldrContent = useMemo(
+    () =>
+      Boolean(
+        tldr &&
+          (tldr.researchQuestion ||
+            tldr.coreHypothesis ||
+            tldr.methodology ||
+            tldr.datasetsAndBaselines.length > 0 ||
+            tldr.keyFindings.length > 0 ||
+            tldr.novelty.length > 0 ||
+            tldr.limitations.length > 0 ||
+            tldr.codeAndDataLinks.length > 0),
+      ),
+    [tldr],
+  );
 
   const upsertMutation = useMutation({
     mutationFn: () =>
@@ -182,6 +198,8 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
           if (ev.type === "completed") {
             void qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] });
             void qc.invalidateQueries({ queryKey: ["researchPaper", paper.id] });
+            void qc.invalidateQueries({ queryKey: ["researchPapers"] });
+            void qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
           }
         },
       );
@@ -213,7 +231,20 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
     setPanelError(null);
   };
 
-  const notes = notesQuery.data ?? [];
+  const allNotes = useMemo(() => notesQuery.data ?? [], [notesQuery.data]);
+  const totalNotesCount = allNotes.length;
+  const notes = useMemo(() => {
+    const kw = searchQuery.trim().toLowerCase();
+    return allNotes.filter((n) => {
+      if (kindFilter !== "all" && n.noteKind !== kindFilter) return false;
+      if (!kw) return true;
+      return (
+        n.contentMd.toLowerCase().includes(kw) ||
+        (n.quoteText ?? "").toLowerCase().includes(kw) ||
+        String(n.pageNumber).includes(kw)
+      );
+    });
+  }, [allNotes, kindFilter, searchQuery]);
 
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto pr-0.5" data-testid="paper-notes-panel">
@@ -244,7 +275,7 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
 
         {tldrExpanded && (
           <div className="mt-2 space-y-1.5" data-testid="paper-notes-tldr-card">
-            {!tldr ? (
+            {!tldr || !hasTldrContent ? (
               <p className="text-[11px] text-muted-foreground">
                 {t("research.workspace.reading.tldrEmpty")}
               </p>
@@ -258,6 +289,14 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
                     <span className="text-muted-foreground">{tldr.researchQuestion}</span>
                   </div>
                 )}
+                {tldr.coreHypothesis && (
+                  <div>
+                    <span className="font-semibold text-foreground">
+                      {t("research.workspace.reading.tldrFields.coreHypothesis")}:{" "}
+                    </span>
+                    <span className="text-muted-foreground">{tldr.coreHypothesis}</span>
+                  </div>
+                )}
                 {tldr.methodology && (
                   <div>
                     <span className="font-semibold text-foreground">
@@ -266,18 +305,30 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
                     <span className="text-muted-foreground">{tldr.methodology}</span>
                   </div>
                 )}
-                {tldr.keyFindings.length > 0 && (
-                  <div>
-                    <div className="font-semibold text-foreground">
-                      {t("research.workspace.reading.tldrFields.keyFindings")}:
+                {(
+                  [
+                    "datasetsAndBaselines",
+                    "keyFindings",
+                    "novelty",
+                    "limitations",
+                    "codeAndDataLinks",
+                  ] as const
+                ).map((fieldKey) => {
+                  const list = tldr[fieldKey];
+                  if (!list || list.length === 0) return null;
+                  return (
+                    <div key={fieldKey}>
+                      <div className="font-semibold text-foreground">
+                        {t(`research.workspace.reading.tldrFields.${fieldKey}`)}:
+                      </div>
+                      <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
+                        {list.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
                     </div>
-                    <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
-                      {tldr.keyFindings.slice(0, 3).map((item, idx) => (
-                        <li key={idx}>{item}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -301,7 +352,7 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
           variant="outline"
           size="sm"
           data-testid="paper-notes-export-btn"
-          disabled={exportMutation.isPending || notes.length === 0}
+          disabled={exportMutation.isPending || totalNotesCount === 0}
           onClick={() => exportMutation.mutate()}
           className="h-7 px-2.5 text-xs"
         >
@@ -331,7 +382,15 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
         </div>
       )}
 
-      {/* Kind Filter Pills */}
+      {/* Search + Kind Filter Pills */}
+      <Input
+        data-testid="paper-notes-search-input"
+        value={searchQuery}
+        onChange={(e) => setSearchQuery(e.target.value)}
+        placeholder={t("common.search")}
+        className="h-7 text-xs"
+      />
+
       <div className="flex flex-wrap gap-1">
         <button
           type="button"
@@ -509,8 +568,11 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
                   {note.quoteText}
                 </blockquote>
               )}
-              <div className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
-                {note.contentMd}
+              <div
+                data-testid={`paper-note-body-${note.id}`}
+                className="text-xs leading-relaxed text-foreground"
+              >
+                <DocRenderer content={note.contentMd} autoResolveCitations={false} />
               </div>
             </div>
           ))}

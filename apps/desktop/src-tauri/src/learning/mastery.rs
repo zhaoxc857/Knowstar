@@ -64,6 +64,7 @@ const ATTEMPT_RECENCY_HALF_LIFE_DAYS: f64 = 14.0;
 const BASIC_ONLY_ATTEMPT_CAP: f64 = 0.75;
 const SCAFFOLDING_ONLY_EVIDENCE_CAP: f64 = 0.72;
 const PREREQ_GATED_MAX_SCORE: f64 = 0.75;
+const SQLITE_IN_BATCH_SIZE: usize = 200;
 
 pub fn tier_for_score(score: f64) -> &'static str {
     if score >= 0.78 {
@@ -105,12 +106,22 @@ struct EvidenceAccumulator {
     has_non_scaffolding: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CardAccumulator {
+    reviewed_count: i64,
+    avg_reps: f64,
+    avg_stability: f64,
+    due_count: i64,
+    adverse_reviewed_count: i64,
+}
+
 struct KpRawRow {
     id: String,
     title: String,
     summary: String,
     difficulty: i32,
     importance: i32,
+    created_at: i64,
 }
 
 fn compute_raw_kp_mastery_for_ids(
@@ -129,45 +140,53 @@ fn compute_raw_kp_mastery_for_ids(
         return Ok(HashMap::new());
     }
 
-    let placeholders = vec!["?"; unique_ids.len()].join(", ");
-    let bind: Vec<SqlValue> = unique_ids.iter().cloned().map(SqlValue::Text).collect();
-
-    let kp_sql = format!(
-        "SELECT kp.id, kp.title, kp.summary, kp.difficulty, kp.importance
-         FROM knowledge_point kp
-         JOIN course c ON c.id = kp.course_id
-         LEFT JOIN material km ON km.id = kp.material_id
-         WHERE kp.id IN ({placeholders})
-           AND kp.deleted_at IS NULL
-           AND c.deleted_at IS NULL
-           AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
-         ORDER BY kp.created_at ASC, kp.id ASC"
-    );
-    let mut kp_stmt = conn.prepare(&kp_sql)?;
-    let raw_kps: Vec<KpRawRow> = kp_stmt
-        .query_map(params_from_iter(bind.clone()), |r| {
+    let mut raw_kps: Vec<KpRawRow> = Vec::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let kp_sql = format!(
+            "SELECT kp.id, kp.title, kp.summary, kp.difficulty, kp.importance, kp.created_at
+             FROM knowledge_point kp
+             JOIN course c ON c.id = kp.course_id
+             LEFT JOIN material km ON km.id = kp.material_id
+             WHERE kp.id IN ({placeholders})
+               AND kp.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
+        );
+        let mut kp_stmt = conn.prepare(&kp_sql)?;
+        let rows = kp_stmt.query_map(params_from_iter(bind), |r| {
             Ok(KpRawRow {
                 id: r.get(0)?,
                 title: r.get(1)?,
                 summary: r.get(2)?,
                 difficulty: r.get(3)?,
                 importance: r.get(4)?,
+                created_at: r.get(5)?,
             })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
+        for r in rows {
+            raw_kps.push(r?);
+        }
+    }
 
     if raw_kps.is_empty() {
         return Ok(HashMap::new());
     }
+    raw_kps.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    let active_kp_ids: Vec<String> = raw_kps.iter().map(|k| k.id.clone()).collect();
 
     let mut attempt_stats: HashMap<String, AttemptAccumulator> = HashMap::new();
-    {
+    for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let sql = format!(
             "SELECT qk.kp_id,
                     q.difficulty,
                     a.score,
                     a.max_score,
-                    a.created_at
+                    a.created_at,
+                    qk.weight
              FROM question_kp qk
              JOIN question q ON q.id = qk.question_id
              JOIN course c ON c.id = q.course_id
@@ -180,17 +199,18 @@ fn compute_raw_kp_mastery_for_ids(
                AND a.deleted_at IS NULL"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, f64>(2)?,
                 r.get::<_, f64>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, Option<f64>>(5)?.unwrap_or(1.0),
             ))
         })?;
         for row in rows {
-            let (kp_id, difficulty, score, max_score, created_at) = row?;
+            let (kp_id, difficulty, score, max_score, created_at, qk_weight) = row?;
             let norm_score = if max_score > 0.0 {
                 (score / max_score).clamp(0.0, 1.0)
             } else {
@@ -198,7 +218,12 @@ fn compute_raw_kp_mastery_for_ids(
             };
             let diff_w = attempt_difficulty_weight(&difficulty);
             let recency_w = attempt_recency_weight(now_ms, created_at);
-            let w = recency_w * diff_w;
+            let kp_w = if qk_weight.is_finite() && qk_weight > 0.0 {
+                qk_weight.clamp(0.05, 5.0)
+            } else {
+                1.0
+            };
+            let w = recency_w * diff_w * kp_w;
 
             let entry = attempt_stats.entry(kp_id).or_default();
             entry.count += 1;
@@ -210,17 +235,19 @@ fn compute_raw_kp_mastery_for_ids(
         }
     }
 
-    let mut card_stats: HashMap<String, (i64, f64, i64)> = HashMap::new();
-    {
-        let placeholders_shifted = (0..unique_ids.len())
+    let mut card_stats: HashMap<String, CardAccumulator> = HashMap::new();
+    for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders_shifted = (0..batch.len())
             .map(|idx| format!("?{}", idx + 2))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
             "SELECT COALESCE(rc.kp_id, fc.kp_id) AS effective_kp_id,
                     SUM(CASE WHEN rc.reps > 0 THEN 1 ELSE 0 END),
+                    AVG(CASE WHEN rc.reps > 0 THEN CAST(rc.reps AS REAL) ELSE NULL END),
                     AVG(CASE WHEN rc.reps > 0 THEN rc.stability ELSE NULL END),
-                    SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END)
+                    SUM(CASE WHEN rc.due_at <= ?1 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN rc.reps > 0 AND (rc.due_at <= ?1 OR rc.state != 'review') THEN 1 ELSE 0 END)
              FROM review_card rc
              JOIN course c ON c.id = rc.course_id
              LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
@@ -233,30 +260,35 @@ fn compute_raw_kp_mastery_for_ids(
                AND (fc.id IS NULL OR fkp.id IS NULL OR fkp.material_id IS NULL OR fkm.deleted_at IS NULL)
              GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
         );
-        let mut all_bind = Vec::with_capacity(unique_ids.len() + 1);
+        let mut all_bind = Vec::with_capacity(batch.len() + 1);
         all_bind.push(SqlValue::Integer(now_ms));
-        all_bind.extend(bind.clone());
+        all_bind.extend(batch.iter().cloned().map(SqlValue::Text));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(all_bind), |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
-                r.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                CardAccumulator {
+                    reviewed_count: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    avg_reps: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                    avg_stability: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+                    due_count: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    adverse_reviewed_count: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                },
             ))
         })?;
         for row in rows {
-            let (kp_id, reviewed_cnt, avg_stability, due_cnt) = row?;
-            card_stats.insert(kp_id, (reviewed_cnt, avg_stability, due_cnt));
+            let (kp_id, acc) = row?;
+            card_stats.insert(kp_id, acc);
         }
     }
 
     let mut mistake_stats: HashMap<String, (i64, f64)> = HashMap::new();
-    {
-        let kp_placeholders = (1..=unique_ids.len())
+    for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let kp_placeholders = (1..=batch.len())
             .map(|idx| format!("?{idx}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let sql = format!(
             "SELECT DISTINCT kp_id, id, updated_at FROM (
                 SELECT m.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at
@@ -288,7 +320,7 @@ fn compute_raw_kp_mastery_for_ids(
             )"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(2)?))
         })?;
         for row in rows {
@@ -304,7 +336,9 @@ fn compute_raw_kp_mastery_for_ids(
     }
 
     let mut evidence_stats: HashMap<String, EvidenceAccumulator> = HashMap::new();
-    {
+    for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let sql = format!(
             "SELECT le.kp_id,
                     le.source_kind,
@@ -316,7 +350,7 @@ fn compute_raw_kp_mastery_for_ids(
              WHERE le.kp_id IN ({placeholders})"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind.clone()), |r| {
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -352,7 +386,9 @@ fn compute_raw_kp_mastery_for_ids(
     }
 
     let mut chunk_map: HashMap<String, Vec<String>> = HashMap::new();
-    {
+    for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let sql = format!(
             "SELECT kpc.kp_id, kpc.chunk_id
              FROM knowledge_point_chunk kpc
@@ -380,7 +416,7 @@ fn compute_raw_kp_mastery_for_ids(
         let (attempt_count, accuracy_opt, attempt_component) = match attempt_stats.get(&kp.id) {
             Some(acc) if acc.count > 0 && acc.weight_sum > 0.0 => {
                 let weighted_acc = (acc.weighted_score_sum / acc.weight_sum).clamp(0.0, 1.0);
-                // Scale by recency+difficulty evidence so 1 basic MCQ (weight 0.7) or stale-only
+                // Scale by recency+difficulty+kp_weight evidence so 1 basic MCQ (weight 0.7) or stale-only
                 // attempts cannot trivially yield mastered, and cap basic-only attempt evidence.
                 let evidence_factor = acc.weight_sum.clamp(0.0, 1.0);
                 let mut component = weighted_acc * evidence_factor;
@@ -391,13 +427,14 @@ fn compute_raw_kp_mastery_for_ids(
             }
             _ => (0, None, 0.0),
         };
-        let (reviewed_card_count, avg_stability, due_card_count) =
-            card_stats.get(&kp.id).copied().unwrap_or((0, 0.0, 0));
+        let card_acc = card_stats.get(&kp.id).copied().unwrap_or_default();
+        let reviewed_card_count = card_acc.reviewed_count;
+        let due_card_count = card_acc.due_count;
         let (open_mistake_count, max_recency) =
             mistake_stats.get(&kp.id).copied().unwrap_or((0, 0.0));
 
-        let stability_norm = if reviewed_card_count > 0 && avg_stability > 0.0 {
-            avg_stability / (avg_stability + 7.0)
+        let stability_norm = if reviewed_card_count > 0 && card_acc.avg_stability > 0.0 {
+            card_acc.avg_stability / (card_acc.avg_stability + 7.0)
         } else {
             0.0
         };
@@ -415,16 +452,44 @@ fn compute_raw_kp_mastery_for_ids(
             _ => (0, 0.0),
         };
 
-        let base_score = match (attempt_count > 0, reviewed_card_count > 0, evidence_count > 0) {
-            (true, true, false) => 0.55 * attempt_component + 0.45 * stability_norm,
-            (true, false, false) => attempt_component,
-            (false, true, false) => stability_norm,
-            (false, false, false) => 0.0,
-            (false, false, true) => evidence_component,
-            (true, false, true) => 0.60 * attempt_component + 0.40 * evidence_component,
-            (false, true, true) => 0.55 * evidence_component + 0.45 * stability_norm,
-            (true, true, true) => {
-                0.40 * attempt_component + 0.30 * stability_norm + 0.30 * evidence_component
+        let has_empirical = attempt_count > 0 || evidence_count > 0;
+        let empirical_score = match (attempt_count > 0, evidence_count > 0) {
+            (true, false) => attempt_component,
+            (false, true) => evidence_component,
+            (true, true) => 0.60 * attempt_component + 0.40 * evidence_component,
+            (false, false) => 0.0,
+        };
+
+        let base_score = if !has_empirical {
+            if reviewed_card_count > 0 {
+                stability_norm
+            } else {
+                0.0
+            }
+        } else if reviewed_card_count == 0 {
+            empirical_score
+        } else {
+            let reps_maturity = (card_acc.avg_reps / (card_acc.avg_reps + 3.0)).clamp(0.0, 1.0);
+            let stab_maturity =
+                (card_acc.avg_stability / (card_acc.avg_stability + 14.0)).clamp(0.0, 1.0);
+            let card_maturity = (0.5 * reps_maturity + 0.5 * stab_maturity).clamp(0.08, 1.0);
+            let max_card_w = if attempt_count > 0 && evidence_count > 0 {
+                0.30
+            } else {
+                0.45
+            };
+            let w_card = max_card_w * card_maturity;
+            let blended = (1.0 - w_card) * empirical_score + w_card * stability_norm;
+            if card_acc.adverse_reviewed_count == 0 {
+                if blended >= empirical_score {
+                    blended
+                } else {
+                    (empirical_score
+                        + 0.10 * w_card * stability_norm * (1.0 - empirical_score))
+                        .min(1.0)
+                }
+            } else {
+                blended
             }
         };
 
@@ -474,24 +539,24 @@ pub fn compute_kp_mastery_for_ids(
     // Prerequisite gating cap: query active direct prerequisites for all computed KPs.
     // If any direct prerequisite is weak (raw score < 0.45), cap dependent KP below mastered.
     let active_ids: Vec<String> = out.keys().cloned().collect();
-    let placeholders = vec!["?"; active_ids.len()].join(", ");
-    let bind: Vec<SqlValue> = active_ids.iter().cloned().map(SqlValue::Text).collect();
-    let prereq_sql = format!(
-        "SELECT kpp.kp_id, kpp.prereq_kp_id
-         FROM knowledge_point_prereq kpp
-         JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
-         JOIN course pc ON pc.id = pkp.course_id
-         LEFT JOIN material pm ON pm.id = pkp.material_id
-         WHERE kpp.kp_id IN ({placeholders})
-           AND kpp.prereq_kp_id != kpp.kp_id
-           AND pkp.deleted_at IS NULL
-           AND pc.deleted_at IS NULL
-           AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)"
-    );
     let mut prereq_map: HashMap<String, Vec<String>> = HashMap::new();
     let mut missing_prereq_ids: Vec<String> = Vec::new();
     let mut seen_missing: HashSet<String> = HashSet::new();
-    {
+    for batch in active_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let prereq_sql = format!(
+            "SELECT kpp.kp_id, kpp.prereq_kp_id
+             FROM knowledge_point_prereq kpp
+             JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
+             JOIN course pc ON pc.id = pkp.course_id
+             LEFT JOIN material pm ON pm.id = pkp.material_id
+             WHERE kpp.kp_id IN ({placeholders})
+               AND kpp.prereq_kp_id != kpp.kp_id
+               AND pkp.deleted_at IS NULL
+               AND pc.deleted_at IS NULL
+               AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)"
+        );
         let mut stmt = conn.prepare(&prereq_sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -631,37 +696,43 @@ pub fn knowledge_graph_get_scoped(
     }
     nodes.sort_by_key(|b| std::cmp::Reverse(b.importance));
 
-    let placeholders = (0..kp_ids.len())
-        .map(|idx| format!("?{}", idx + 1))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let bind: Vec<SqlValue> = kp_ids.iter().cloned().map(SqlValue::Text).collect();
-    let edge_sql = format!(
-        "SELECT kpp.prereq_kp_id, kpp.kp_id, kpp.strength
-         FROM knowledge_point_prereq kpp
-         WHERE kpp.kp_id IN ({placeholders})
-         ORDER BY kpp.strength DESC, kpp.prereq_kp_id ASC, kpp.kp_id ASC"
-    );
-    let mut edge_stmt = conn.prepare(&edge_sql)?;
-    let raw_edges = edge_stmt.query_map(params_from_iter(bind), |r| {
-        Ok(KnowledgeGraphEdge {
-            from_id: r.get(0)?,
-            to_id: r.get(1)?,
-            strength: r.get(2)?,
-        })
-    })?;
-
     let mut edges = Vec::new();
     let mut seen_edges: HashSet<(String, String)> = HashSet::new();
-    for edge in raw_edges {
-        let e = edge?;
-        if kp_set.contains(&e.from_id)
-            && kp_set.contains(&e.to_id)
-            && seen_edges.insert((e.from_id.clone(), e.to_id.clone()))
-        {
-            edges.push(e);
+    for batch in kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let placeholders = (0..batch.len())
+            .map(|idx| format!("?{}", idx + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let edge_sql = format!(
+            "SELECT kpp.prereq_kp_id, kpp.kp_id, kpp.strength
+             FROM knowledge_point_prereq kpp
+             WHERE kpp.kp_id IN ({placeholders})"
+        );
+        let mut edge_stmt = conn.prepare(&edge_sql)?;
+        let raw_edges = edge_stmt.query_map(params_from_iter(bind), |r| {
+            Ok(KnowledgeGraphEdge {
+                from_id: r.get(0)?,
+                to_id: r.get(1)?,
+                strength: r.get(2)?,
+            })
+        })?;
+        for edge in raw_edges {
+            let e = edge?;
+            if kp_set.contains(&e.from_id)
+                && kp_set.contains(&e.to_id)
+                && seen_edges.insert((e.from_id.clone(), e.to_id.clone()))
+            {
+                edges.push(e);
+            }
         }
     }
+    edges.sort_by(|a, b| {
+        b.strength
+            .total_cmp(&a.strength)
+            .then_with(|| a.from_id.cmp(&b.from_id))
+            .then_with(|| a.to_id.cmp(&b.to_id))
+    });
 
     Ok(KnowledgeGraph {
         course_id: resolved_course_id,
@@ -703,36 +774,6 @@ pub fn collect_scoped_kp_ids(
             let id = row?;
             if seen.insert(id.clone()) {
                 kp_ids.push(id);
-            }
-        }
-        if kp_ids.is_empty()
-            && let Some(cid) = conn
-                .query_row(
-                    "SELECT m.course_id
-                     FROM material m
-                     JOIN course c ON c.id = m.course_id
-                     WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
-                    [mid],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-        {
-            let mut cstmt = conn.prepare(
-                "SELECT kp.id
-                 FROM knowledge_point kp
-                 JOIN course c ON c.id = kp.course_id
-                 LEFT JOIN material km ON km.id = kp.material_id
-                 WHERE kp.course_id = ?1
-                   AND kp.deleted_at IS NULL
-                   AND c.deleted_at IS NULL
-                   AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
-                 ORDER BY kp.created_at ASC, kp.id ASC",
-            )?;
-            for row in cstmt.query_map([cid], |r| r.get::<_, String>(0))? {
-                let id = row?;
-                if seen.insert(id.clone()) {
-                    kp_ids.push(id);
-                }
             }
         }
         return Ok(kp_ids);
@@ -1709,5 +1750,99 @@ mod tests {
         let blend = metrics.get("kp_blend").unwrap();
         assert_eq!(blend.tier, "mastered");
         assert!((blend.mastery_score - (0.60 * 0.70 + 0.40 * 0.95)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn answering_new_flashcard_good_preserves_monotonic_mastery_and_empty_material_does_not_leak_course_kps() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("mastery_monotonic.db")).unwrap();
+        let now = now_millis();
+        let day_ms = 86_400_000_i64;
+        let course = course_create(&conn, "Monotonic Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m_with_kp', ?1, 'pdf', 'M1.pdf', 'm1.pdf', 'h1', 'ready', ?2, ?2),
+                    ('m_empty_kp', ?1, 'pdf', 'M2.pdf', 'm2.pdf', 'h2', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('kp_mono', ?1, 'm_with_kp', 'Eigenvalues', 'Core KP', ?2, ?2),
+                    ('kp_secondary', ?1, 'm_with_kp', 'Secondary KP', 'Weighted KP', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+
+        // 1. Material without KPs must return empty KP set instead of leaking course-wide KPs!
+        assert!(
+            collect_scoped_kp_ids(&conn, Some(&course.id), Some("m_empty_kp"), None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Mastered via intermediate question attempt (score = 1.0 -> mastery = 1.0).
+        //    Secondary KP linked with weight = 0.25 must reflect question_kp.weight (0.25 < mastered).
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q_mono', ?1, 'short_answer', 'intermediate', 'Solve Av=lv', '[]', 'det=0', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp (question_id, kp_id, weight)
+             VALUES ('q_mono', 'kp_mono', 1.0),
+                    ('q_mono', 'kp_secondary', 0.25)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO attempt (id, question_id, answer_json, is_correct, score, max_score, created_at, updated_at)
+             VALUES ('att_mono', 'q_mono', '\"det=0\"', 1, 1.0, 1.0, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+
+        let before = compute_kp_mastery_for_ids(
+            &conn,
+            &["kp_mono".to_string(), "kp_secondary".to_string()],
+            now,
+        )
+        .unwrap();
+        let score_before = before.get("kp_mono").unwrap().mastery_score;
+        assert!((score_before - 1.0).abs() < 1e-6);
+        assert_eq!(before.get("kp_mono").unwrap().tier, "mastered");
+        assert!(
+            (before.get("kp_secondary").unwrap().mastery_score - 0.25).abs() < 1e-6,
+            "question_kp.weight=0.25 should scale attempt evidence factor"
+        );
+
+        // 3. Learner answers a brand-new flashcard with FSRS Good (reps=1, stability≈2.3, state='review', due in 2d).
+        //    Mastery MUST NOT drop from 1.0 (mastered) down to 0.66 (learning)!
+        conn.execute(
+            "INSERT INTO review_card (id, course_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, last_review_at, created_at, updated_at)
+             VALUES ('rc_good_1', ?1, 'kp_mono', 'Q', 'A', 'review', 1, 0, 2.31, 5.2, ?2, ?3, ?3, ?3)",
+            params![course.id, now + 2 * day_ms, now],
+        )
+        .unwrap();
+        let after_good =
+            compute_kp_mastery_for_ids(&conn, &["kp_mono".to_string()], now).unwrap();
+        let m_after_good = after_good.get("kp_mono").unwrap();
+        assert!(
+            m_after_good.mastery_score >= score_before - 1e-9,
+            "positive FSRS Good review must not downgrade mastery: before={score_before}, after={}",
+            m_after_good.mastery_score
+        );
+        assert_eq!(m_after_good.tier, "mastered");
+
+        // 4. Batching > 200 KP IDs works without hitting SQLite variable limit.
+        let mut bulk_ids = vec!["kp_mono".to_string()];
+        for idx in 0..420 {
+            bulk_ids.push(format!("kp_missing_{idx}"));
+        }
+        let bulk_res = compute_kp_mastery_for_ids(&conn, &bulk_ids, now).unwrap();
+        assert_eq!(bulk_res.len(), 1);
+        assert!(bulk_res.contains_key("kp_mono"));
     }
 }

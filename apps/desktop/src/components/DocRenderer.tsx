@@ -15,10 +15,12 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
   HelpCircle,
   Info,
   Lightbulb,
@@ -30,6 +32,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { useTranslation } from "react-i18next";
+import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
 import { api, type ResolvedChunk } from "@/lib/ipc";
 import { useDocumentDark } from "@/lib/useDocumentDark";
 import { cn } from "@/lib/utils";
@@ -46,6 +49,44 @@ import {
 } from "./docPlugins";
 
 const RESEARCH_LIBRARY_COURSE_ID = "__research_library__";
+const MAX_DOC_RENDER_DEPTH = 2;
+const CHUNKS_RESOLVE_DEBOUNCE_MS = 120;
+
+const DocRenderDepthContext = createContext<number>(0);
+
+export function isAllowedDocImageSrc(rawSrc: string | null | undefined): boolean {
+  if (!rawSrc) return false;
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:image/")) return true;
+  if (lower.startsWith("blob:")) return true;
+  if (lower.startsWith("ks-media:")) return true;
+  if (lower.startsWith("asset:")) return true;
+  if (
+    lower === "http://asset.localhost" ||
+    lower.startsWith("http://asset.localhost/") ||
+    lower === "https://asset.localhost" ||
+    lower.startsWith("https://asset.localhost/") ||
+    lower === "http://ks-media.localhost" ||
+    lower.startsWith("http://ks-media.localhost/") ||
+    lower === "https://ks-media.localhost" ||
+    lower.startsWith("https://ks-media.localhost/") ||
+    lower.startsWith("tauri://localhost/") ||
+    lower.startsWith("http://tauri.localhost/") ||
+    lower.startsWith("https://tauri.localhost/")
+  ) {
+    return true;
+  }
+  if (
+    (trimmed.startsWith("/") && !trimmed.startsWith("//")) ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../")
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export interface DocSelectionContext {
   courseId?: string | null;
@@ -54,6 +95,7 @@ export interface DocSelectionContext {
   artifactId?: string | null;
   paperId?: string | null;
   researchProjectId?: string | null;
+  page?: number | null;
   label?: string | null;
 }
 
@@ -67,6 +109,7 @@ export interface DocRendererProps {
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
   enableSelectionMenu?: boolean;
   selectionContext?: DocSelectionContext;
+  depth?: number;
 }
 
 function buildSelectionPrompt(
@@ -105,6 +148,34 @@ const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
   [rehypeKatex, { strict: false, throwOnError: false }],
 ];
 
+function safeDocUrlTransform(url: string, key: string): string {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) return "";
+  if (key === "src" && isAllowedDocImageSrc(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("#")) {
+    return trimmed;
+  }
+  const colon = trimmed.indexOf(":");
+  const question = trimmed.indexOf("?");
+  const hash = trimmed.indexOf("#");
+  const slash = trimmed.indexOf("/");
+  if (
+    colon < 0 ||
+    (slash > -1 && colon > slash) ||
+    (question > -1 && colon > question) ||
+    (hash > -1 && colon > hash)
+  ) {
+    return trimmed;
+  }
+  const scheme = trimmed.slice(0, colon).toLowerCase();
+  if (scheme === "http" || scheme === "https" || scheme === "mailto") {
+    return trimmed;
+  }
+  return "";
+}
+
 const MemoizedMarkdown = memo(function MemoizedMarkdown({
   content,
   remarkPlugins,
@@ -116,6 +187,7 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({
 }) {
   return (
     <ReactMarkdown
+      urlTransform={safeDocUrlTransform}
       remarkPlugins={remarkPlugins}
       rehypePlugins={REHYPE_PLUGINS}
       components={components}
@@ -127,6 +199,16 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({
 
 let mermaidSeq = 0;
 let mermaidQueue: Promise<void> = Promise.resolve();
+
+function cleanupMermaidTempNodes(renderId: string) {
+  if (typeof document === "undefined") return;
+  for (const candidateId of [renderId, `d${renderId}`]) {
+    const orphan = document.getElementById(candidateId);
+    if (orphan) {
+      orphan.remove();
+    }
+  }
+}
 
 function enqueueMermaidRender<T>(fn: () => Promise<T>): Promise<T> {
   const next = mermaidQueue.then(fn, fn);
@@ -162,7 +244,16 @@ function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
           });
           mermaidSeq += 1;
           const renderId = `ks_mermaid_${baseId}_${mermaidSeq}`;
-          return mermaid.render(renderId, code);
+          try {
+            const rendered = await mermaid.render(renderId, code);
+            if (typeof document !== "undefined") {
+              document.getElementById(`d${renderId}`)?.remove();
+            }
+            return rendered;
+          } catch (renderErr) {
+            cleanupMermaidTempNodes(renderId);
+            throw renderErr;
+          }
         });
         if (!cancelled && result) {
           setSvg(result.svg);
@@ -562,11 +653,12 @@ function parseQuestionBlock(raw: string): ParsedQuestion | null {
   return parseSimpleYamlQuestion(trimmed);
 }
 
-function QuestionPreviewCard({ raw }: { raw: string }) {
+function QuestionPreviewCard({ raw, depth }: { raw: string; depth: number }) {
   const { t } = useTranslation();
   const [showAnswer, setShowAnswer] = useState(false);
 
   const parsed = useMemo(() => parseQuestionBlock(raw), [raw]);
+  const nextDepth = depth + 1;
 
   if (!parsed) {
     return (
@@ -623,7 +715,7 @@ function QuestionPreviewCard({ raw }: { raw: string }) {
       </div>
 
       <div className="my-0 text-sm font-medium text-foreground">
-        <DocRenderer content={parsed.stem} autoResolveCitations={false} inline />
+        <DocRenderer content={parsed.stem} autoResolveCitations={false} inline depth={nextDepth} />
       </div>
 
       {parsed.options.length > 0 && (
@@ -633,7 +725,13 @@ function QuestionPreviewCard({ raw }: { raw: string }) {
               key={idx}
               className="rounded border border-border/70 bg-muted/30 px-2.5 py-1.5 text-xs text-foreground"
             >
-              <DocRenderer content={opt} autoResolveCitations={false} inline className="text-xs" />
+              <DocRenderer
+                content={opt}
+                autoResolveCitations={false}
+                inline
+                depth={nextDepth}
+                className="text-xs"
+              />
             </li>
           ))}
         </ul>
@@ -651,6 +749,7 @@ function QuestionPreviewCard({ raw }: { raw: string }) {
                 content={parsed.answer}
                 autoResolveCitations={false}
                 inline
+                depth={nextDepth}
                 className="inline-block text-xs"
               />
             </div>
@@ -664,6 +763,7 @@ function QuestionPreviewCard({ raw }: { raw: string }) {
                 content={parsed.explanation}
                 autoResolveCitations={false}
                 inline
+                depth={nextDepth}
                 className="text-xs text-muted-foreground"
               />
             </div>
@@ -770,8 +870,13 @@ export function DocRenderer({
   onNavigateCitation,
   enableSelectionMenu = false,
   selectionContext,
+  depth,
 }: DocRendererProps) {
   const { t, i18n } = useTranslation();
+  const qc = useContext(QueryClientContext);
+  const inheritedDepth = useContext(DocRenderDepthContext);
+  const effectiveDepth = depth ?? inheritedDepth;
+  const allowQuestionDirectives = effectiveDepth < MAX_DOC_RENDER_DEPTH;
   const isDark = useDocumentDark(theme);
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -782,6 +887,23 @@ export function DocRenderer({
   const [fetchedMap, setFetchedMap] = useState<Record<string, ResolvedChunk | null>>({});
   const [resolving, setResolving] = useState(false);
   const extractedIdsRef = useRef<string[]>([]);
+  const inFlightCitationIdsRef = useRef<Set<string>>(new Set());
+  const pendingResolveBatchRef = useRef<{
+    key: string;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pendingResolveBatchRef.current) {
+        clearTimeout(pendingResolveBatchRef.current.timer);
+        pendingResolveBatchRef.current = null;
+      }
+    };
+  }, []);
 
   const handleExtractedCitations = useCallback((ids: string[]) => {
     extractedIdsRef.current = ids;
@@ -791,65 +913,107 @@ export function DocRenderer({
     () => [
       remarkGfm,
       remarkMath,
-      remarkQuestionDirectives,
+      ...(allowQuestionDirectives ? [remarkQuestionDirectives] : []),
       remarkGitHubCallouts,
       [remarkKnowStarCitations, { onExtractIds: handleExtractedCitations }],
     ],
-    [handleExtractedCitations],
+    [allowQuestionDirectives, handleExtractedCitations],
   );
 
   useEffect(() => {
     if (!autoResolveCitations) {
+      if (pendingResolveBatchRef.current) {
+        clearTimeout(pendingResolveBatchRef.current.timer);
+        pendingResolveBatchRef.current = null;
+      }
       setResolving(false);
       return;
     }
 
     const docCitationIds = extractedIdsRef.current;
-    const missingIds =
+    const uniqueMissingSorted =
       docCitationIds.length === 0
         ? []
-        : docCitationIds.filter(
-            (id) => citations?.[id] === undefined && !(id in fetchedMap),
-          );
+        : Array.from(
+            new Set(
+              docCitationIds.filter(
+                (id) =>
+                  citations?.[id] === undefined &&
+                  !(id in fetchedMap) &&
+                  !inFlightCitationIdsRef.current.has(id),
+              ),
+            ),
+          ).sort();
 
-    if (missingIds.length === 0) {
-      setResolving(false);
+    if (uniqueMissingSorted.length === 0) {
+      if (pendingResolveBatchRef.current) {
+        clearTimeout(pendingResolveBatchRef.current.timer);
+        pendingResolveBatchRef.current = null;
+      }
+      if (inFlightCitationIdsRef.current.size === 0) {
+        setResolving(false);
+      }
       return;
     }
 
-    let cancelled = false;
-    setResolving(true);
+    const batchKey = uniqueMissingSorted.join("\u0000");
+    if (pendingResolveBatchRef.current?.key === batchKey) {
+      return;
+    }
 
-    api
-      .chunksResolve(missingIds)
-      .then((resolvedList) => {
-        if (cancelled) return;
-        const list = resolvedList ?? [];
-        const byId = new Map(list.map((c) => [c.chunkId, c]));
-        setFetchedMap((prev) => {
-          const next = { ...prev };
-          for (const id of missingIds) {
-            next[id] = byId.get(id) ?? null;
-          }
-          return next;
-        });
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setFetchedMap((prev) => {
-          const next = { ...prev };
-          for (const id of missingIds) {
-            next[id] = null;
-          }
-          return next;
-        });
-      })
-      .finally(() => {
-        if (!cancelled) setResolving(false);
-      });
+    if (pendingResolveBatchRef.current) {
+      clearTimeout(pendingResolveBatchRef.current.timer);
+      pendingResolveBatchRef.current = null;
+    }
 
-    return () => {
-      cancelled = true;
+    const timer = setTimeout(() => {
+      pendingResolveBatchRef.current = null;
+      if (!mountedRef.current) return;
+      setResolving(true);
+      for (const id of uniqueMissingSorted) {
+        inFlightCitationIdsRef.current.add(id);
+      }
+
+      api
+        .chunksResolve(uniqueMissingSorted)
+        .then((resolvedList) => {
+          if (!mountedRef.current) return;
+          const list = resolvedList ?? [];
+          const byId = new Map(list.map((c) => [c.chunkId, c]));
+          setFetchedMap((prev) => {
+            const next = { ...prev };
+            for (const id of uniqueMissingSorted) {
+              next[id] = byId.get(id) ?? null;
+            }
+            return next;
+          });
+        })
+        .catch(() => {
+          if (!mountedRef.current) return;
+          setFetchedMap((prev) => {
+            const next = { ...prev };
+            for (const id of uniqueMissingSorted) {
+              next[id] = null;
+            }
+            return next;
+          });
+        })
+        .finally(() => {
+          for (const id of uniqueMissingSorted) {
+            inFlightCitationIdsRef.current.delete(id);
+          }
+          if (
+            mountedRef.current &&
+            inFlightCitationIdsRef.current.size === 0 &&
+            !pendingResolveBatchRef.current
+          ) {
+            setResolving(false);
+          }
+        });
+    }, CHUNKS_RESOLVE_DEBOUNCE_MS);
+    pendingResolveBatchRef.current = {
+      key: batchKey,
+      timer,
     };
   }, [autoResolveCitations, citations, fetchedMap, normalizedContent]);
 
@@ -868,6 +1032,107 @@ export function DocRenderer({
 
   const components = useMemo<Components>(() => {
     return {
+      a({ href, children, ...rest }: ComponentPropsWithoutRef<"a">) {
+        const trimmed = href?.trim() ?? "";
+        if (!trimmed) {
+          return (
+            <span data-testid="doc-unsafe-link" className={rest.className}>
+              {children}
+            </span>
+          );
+        }
+        if (trimmed.startsWith("#")) {
+          return (
+            <a
+              {...rest}
+              href={trimmed}
+              onClick={(e) => {
+                const rawTargetId = trimmed.slice(1);
+                if (!rawTargetId) {
+                  e.preventDefault();
+                  return;
+                }
+                let decodedId = rawTargetId;
+                try {
+                  decodedId = decodeURIComponent(rawTargetId);
+                } catch {
+                  // keep rawTargetId
+                }
+                const targetEl =
+                  typeof document !== "undefined" ? document.getElementById(decodedId) : null;
+                if (targetEl) {
+                  e.preventDefault();
+                  targetEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
+                } else if (
+                  typeof window !== "undefined" &&
+                  window.location.hash.startsWith("#/")
+                ) {
+                  e.preventDefault();
+                }
+              }}
+            >
+              {children}
+            </a>
+          );
+        }
+        if (isSafePaperUrl(trimmed)) {
+          return (
+            <a
+              {...rest}
+              href={trimmed}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="doc-external-link"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalPaperUrl(trimmed);
+              }}
+            >
+              {children}
+            </a>
+          );
+        }
+        return (
+          <span data-testid="doc-unsafe-link" className="text-muted-foreground">
+            {children}
+          </span>
+        );
+      },
+
+      img({ src, alt, ...rest }: ComponentPropsWithoutRef<"img">) {
+        const trimmed = typeof src === "string" ? src.trim() : "";
+        if (isAllowedDocImageSrc(trimmed)) {
+          return <img {...rest} src={trimmed} alt={alt ?? ""} loading="lazy" />;
+        }
+        const label = alt?.trim() || trimmed || t("common.untitled");
+        if (isSafePaperUrl(trimmed)) {
+          return (
+            <a
+              href={trimmed}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="doc-blocked-external-image"
+              onClick={(e) => {
+                e.preventDefault();
+                void openExternalPaperUrl(trimmed);
+              }}
+              className="ks-glass-surface my-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs text-primary no-underline hover:bg-accent/55 hover:underline"
+            >
+              <ExternalLink className="size-3.5 shrink-0" />
+              <span>{t("doc.externalImageBlocked", { label })}</span>
+            </a>
+          );
+        }
+        return (
+          <span
+            data-testid="doc-blocked-external-image"
+            className="ks-glass-surface my-1 inline-flex items-center rounded-lg border px-2.5 py-1 text-xs text-muted-foreground"
+          >
+            {t("doc.externalImageBlocked", { label })}
+          </span>
+        );
+      },
+
       blockquote(props: ComponentPropsWithoutRef<"blockquote"> & {
         "data-callout"?: string;
         "data-callout-title"?: string;
@@ -907,8 +1172,8 @@ export function DocRenderer({
           if (/\blanguage-mermaid\b/.test(codeClass)) {
             return <MermaidBlock code={rawCode} isDark={isDark} />;
           }
-          if (/\blanguage-ks-question\b/.test(codeClass)) {
-            return <QuestionPreviewCard raw={rawCode} />;
+          if (allowQuestionDirectives && /\blanguage-ks-question\b/.test(codeClass)) {
+            return <QuestionPreviewCard raw={rawCode} depth={effectiveDepth} />;
           }
         }
         return <pre {...props} />;
@@ -916,7 +1181,7 @@ export function DocRenderer({
 
       cite: DocCiteNode,
     };
-  }, [isDark, t]);
+  }, [allowQuestionDirectives, effectiveDepth, isDark, t]);
 
   const citationCtx = useMemo<DocCitationContextValue>(
     () => ({
@@ -927,33 +1192,94 @@ export function DocRenderer({
     [autoResolveCitations, effectiveCitations, onNavigateCitation, resolving],
   );
 
-  const selectionScope = useMemo<{ scopeKind: string; scopeId: string | null }>(() => {
+  const selectionScope = useMemo<{
+    type: string;
+    id: string | null;
+    scopeKind: string;
+    scopeId: string | null;
+  }>(() => {
     const ctx = selectionContext;
     const isResearchContext =
       ctx?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
       Boolean(ctx?.paperId || ctx?.researchProjectId);
     if (ctx?.paperId) {
-      return { scopeKind: "paper", scopeId: ctx.paperId };
+      return { type: "paper", id: ctx.paperId, scopeKind: "paper", scopeId: ctx.paperId };
     }
     if (ctx?.researchProjectId) {
-      return { scopeKind: "research_project", scopeId: ctx.researchProjectId };
+      return {
+        type: "research_project",
+        id: ctx.researchProjectId,
+        scopeKind: "research_project",
+        scopeId: ctx.researchProjectId,
+      };
     }
     if (ctx?.planId) {
-      return { scopeKind: "plan", scopeId: ctx.planId };
+      return { type: "plan", id: ctx.planId, scopeKind: "plan", scopeId: ctx.planId };
     }
     if (ctx?.materialId && !isResearchContext) {
-      return { scopeKind: "material", scopeId: ctx.materialId };
+      return {
+        type: "material",
+        id: ctx.materialId,
+        scopeKind: "material",
+        scopeId: ctx.materialId,
+      };
     }
     if (ctx?.courseId && ctx.courseId !== RESEARCH_LIBRARY_COURSE_ID) {
-      return { scopeKind: "course", scopeId: ctx.courseId };
+      return { type: "course", id: ctx.courseId, scopeKind: "course", scopeId: ctx.courseId };
     }
-    return { scopeKind: "global", scopeId: null };
+    return { type: "global", id: null, scopeKind: "global", scopeId: null };
   }, [selectionContext]);
 
   const handleSelectionAction = useCallback(
     (action: SelectionActionType, selectedText: string) => {
-      if (action === "addFlashcard" || action === "saveResearchNote") {
+      if (action === "addFlashcard") {
         setFlashcardSeed({ front: selectedText, back: "" });
+        return;
+      }
+      if (action === "saveResearchNote") {
+        if (selectionScope.type === "paper" && selectionScope.id) {
+          const paperId = selectionScope.id;
+          void api
+            .researchNoteUpsert({
+              paperId,
+              pageNumber: Math.max(1, selectionContext?.page ?? 1),
+              quoteText: selectedText,
+              contentMd: selectedText,
+              noteKind: "insight",
+            })
+            .then(async () => {
+              if (qc) {
+                await Promise.all([
+                  qc.invalidateQueries({ queryKey: ["researchNotes", paperId] }),
+                  qc.invalidateQueries({ queryKey: ["paperNotes", paperId] }),
+                  qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] }),
+                  qc.invalidateQueries({ queryKey: ["researchPapers"] }),
+                ]);
+              }
+            })
+            .catch(() => {
+              // Ignore transient note save failure when invoked inline
+            });
+          return;
+        }
+
+        const isZh = (i18n.language ?? "").toLowerCase().startsWith("zh");
+        openTutor(
+          {
+            scopeType:
+              selectionScope.type === "research_project" ? "research_project" : "global",
+            scopeId: selectionScope.id,
+            materialId: selectionContext?.materialId ?? null,
+            artifactId: selectionContext?.artifactId ?? null,
+            selectionText: selectedText,
+            label: selectionContext?.label ?? null,
+          },
+          {
+            draftPrompt: isZh
+              ? `请为以下科研文献/课题摘录整理一条结构化科研笔记（提炼核心论点、方法与启示）：\n\n"${selectedText}"`
+              : `Please synthesize a structured research note (claim, method, and takeaway) for the following excerpt:\n\n"${selectedText}"`,
+          },
+        );
         return;
       }
       const ctx = selectionContext;
@@ -989,51 +1315,56 @@ export function DocRenderer({
         { draftPrompt: buildSelectionPrompt(action, selectedText, i18n.language) },
       );
     },
-    [i18n.language, openTutor, selectionContext],
+    [i18n.language, openTutor, qc, selectionContext, selectionScope],
   );
 
   return (
-    <DocCitationContext.Provider value={citationCtx}>
-      <div
-        ref={containerRef}
-        className={cn("ks-prose", inline && "ks-prose-inline", className)}
-        data-testid="doc-renderer"
-      >
-        <MemoizedMarkdown
-          content={normalizedContent}
-          remarkPlugins={remarkPlugins}
-          components={components}
-        />
-        {enableSelectionMenu && !inline && (
-          <>
-            <SelectionActionMenu
-              containerRef={containerRef}
-              scopeKind={selectionScope.scopeKind}
-              scopeId={selectionScope.scopeId}
-              onAction={handleSelectionAction}
-            />
-            <FlashcardQuickModal
-              isOpen={Boolean(flashcardSeed)}
-              onClose={() => setFlashcardSeed(null)}
-              initialFront={flashcardSeed?.front ?? ""}
-              initialBack={flashcardSeed?.back ?? ""}
-              courseId={
-                selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-                Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
-                  ? null
-                  : (selectionContext?.courseId ?? null)
-              }
-              materialId={
-                selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-                Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
-                  ? null
-                  : (selectionContext?.materialId ?? null)
-              }
-              planId={selectionContext?.planId ?? null}
-            />
-          </>
-        )}
-      </div>
-    </DocCitationContext.Provider>
+    <DocRenderDepthContext.Provider value={effectiveDepth}>
+      <DocCitationContext.Provider value={citationCtx}>
+        <div
+          ref={containerRef}
+          className={cn("ks-prose", inline && "ks-prose-inline", className)}
+          data-testid="doc-renderer"
+        >
+          <MemoizedMarkdown
+            content={normalizedContent}
+            remarkPlugins={remarkPlugins}
+            components={components}
+          />
+          {enableSelectionMenu && !inline && (
+            <>
+              <SelectionActionMenu
+                containerRef={containerRef}
+                enableResearchActions={
+                  selectionScope.type === "paper" || selectionScope.type === "research_project"
+                }
+                scopeKind={selectionScope.scopeKind}
+                scopeId={selectionScope.scopeId}
+                onAction={handleSelectionAction}
+              />
+              <FlashcardQuickModal
+                isOpen={Boolean(flashcardSeed)}
+                onClose={() => setFlashcardSeed(null)}
+                initialFront={flashcardSeed?.front ?? ""}
+                initialBack={flashcardSeed?.back ?? ""}
+                courseId={
+                  selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+                  Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
+                    ? null
+                    : (selectionContext?.courseId ?? null)
+                }
+                materialId={
+                  selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+                  Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
+                    ? null
+                    : (selectionContext?.materialId ?? null)
+                }
+                planId={selectionContext?.planId ?? null}
+              />
+            </>
+          )}
+        </div>
+      </DocCitationContext.Provider>
+    </DocRenderDepthContext.Provider>
   );
 }

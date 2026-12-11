@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppResult;
@@ -231,13 +231,49 @@ fn dimension_label(dim: &str, is_zh: bool) -> &'static str {
     }
 }
 
+fn count_keyword_matches(lower: &str, kw: &str) -> usize {
+    if kw.is_empty() {
+        return 0;
+    }
+    let bytes = lower.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let check_left = kw_bytes[0].is_ascii_alphanumeric();
+    let check_right = kw.is_ascii() && kw_bytes[kw_bytes.len() - 1].is_ascii_alphanumeric();
+    if !check_left && !check_right {
+        return lower.matches(kw).count();
+    }
+
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(kw) {
+        let start = from + rel;
+        let end = start + kw.len();
+        let left_ok = !check_left || start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = if !check_right || end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+            true
+        } else if kw.len() >= 3 && bytes[end] == b's' {
+            end + 1 == bytes.len() || !bytes[end + 1].is_ascii_alphanumeric()
+        } else if kw.len() >= 3 && end + 1 < bytes.len() && &bytes[end..end + 2] == b"es" {
+            end + 2 == bytes.len() || !bytes[end + 2].is_ascii_alphanumeric()
+        } else {
+            false
+        };
+        if left_ok && right_ok {
+            count += 1;
+        }
+        let step = lower[start..].chars().next().map_or(1, char::len_utf8);
+        from = start + step;
+    }
+    count
+}
+
 /// Deterministic keyword-based discipline classifier over course/material/section/chunk text.
 pub fn infer_subject_profile_from_text(sample_text: &str) -> &'static str {
     let lower = sample_text.to_ascii_lowercase();
 
     let score_keywords = |kws: &[&str]| -> usize {
         kws.iter()
-            .map(|kw| lower.matches(kw).count().min(6))
+            .map(|kw| count_keyword_matches(&lower, kw).min(6))
             .sum()
     };
 
@@ -303,7 +339,62 @@ fn collect_scope_sample_text(
         return String::new();
     };
 
+    let has_section_filter =
+        section_ids.is_some_and(|ids| ids.iter().any(|s| !s.trim().is_empty()));
+
     let mut buf = String::new();
+    if has_section_filter {
+        let mut active_sec_ids: Vec<String> =
+            scope.sections.iter().map(|s| s.id.clone()).collect();
+        if active_sec_ids.is_empty()
+            && let Some(raw_ids) = section_ids
+        {
+            for raw in raw_ids {
+                let tr = raw.trim();
+                if !tr.is_empty() && !active_sec_ids.iter().any(|e| e == tr) {
+                    active_sec_ids.push(tr.to_string());
+                }
+            }
+        }
+        for sec in scope.sections.iter().take(24) {
+            buf.push_str(&sec.title);
+            buf.push('\n');
+        }
+        let mut sampled_chunks = 0usize;
+        for batch in active_sec_ids.chunks(200) {
+            if sampled_chunks >= 18 {
+                break;
+            }
+            let ph = vec!["?"; batch.len()].join(", ");
+            let rem = (18 - sampled_chunks) as i64;
+            let sql = format!(
+                "SELECT c.text
+                 FROM chunk c
+                 JOIN material m ON m.id = c.material_id
+                 WHERE c.section_id IN ({ph}) AND m.deleted_at IS NULL
+                 ORDER BY c.ord ASC
+                 LIMIT ?"
+            );
+            let mut bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+            bind.push(SqlValue::Integer(rem));
+            if let Ok(mut stmt) = conn.prepare(&sql)
+                && let Ok(rows) = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))
+            {
+                for r in rows.flatten() {
+                    let snippet: String = r.chars().take(400).collect();
+                    buf.push_str(&snippet);
+                    buf.push('\n');
+                    sampled_chunks += 1;
+                }
+            }
+        }
+        if buf.trim().is_empty() {
+            buf.push_str(&scope.default_title);
+            buf.push('\n');
+        }
+        return buf;
+    }
+
     buf.push_str(&scope.default_title);
     buf.push('\n');
     for (_, _, title, _, _) in &scope.materials {
@@ -558,5 +649,76 @@ mod tests {
         assert_eq!(alloc_hum.iter().map(|(_, c, _)| *c).sum::<u32>(), 10);
         assert!(!alloc_hum.iter().any(|(k, _, _)| k == "calculation" || k == "proof"));
         assert!(alloc_hum.iter().any(|(k, c, _)| k == "short_answer" && *c >= 4));
+    }
+
+    #[test]
+    fn english_keyword_word_boundaries_prevent_substring_false_positives_and_filter_sections() {
+        use rusqlite::params;
+        use crate::db::{now_millis, open_memory};
+        use crate::materials::course_create;
+
+        // "flaw" must NOT match "law" (humanities); "general"/"generate"/"excellent" must NOT match "gene"/"cell" (medicine_bio)
+        assert_eq!(
+            infer_subject_profile_from_text(
+                "Spot the flaw in this general generator architecture with excellent cancellation"
+            ),
+            "stem_engineering"
+        );
+        // Genuine word-bounded English keywords (including plurals) match accurately
+        assert_eq!(
+            infer_subject_profile_from_text("Constitutional laws, statutes, treaties, and ethics"),
+            "humanities"
+        );
+        assert_eq!(
+            infer_subject_profile_from_text("Cellular proteins, genes, clinical pathology, and immune metabolism"),
+            "medicine_bio"
+        );
+
+        // collect_scope_sample_text filters chunks and titles to requested section_ids
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Interdisciplinary Reader", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_inter', ?1, 'pdf', 'Anthology', 'anth.pdf', 'sha-inter', 20, 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_hist', 'm_inter', NULL, 0, 1, 'Dynasty History and Treaties', 1, 10),
+                    ('sec_math', 'm_inter', NULL, 1, 1, 'Eigenvalues and Fourier Calculus', 11, 20)",
+            [],
+        )
+        .unwrap();
+        for idx in 0..6 {
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+                 VALUES (?1, 'sec_hist', 'm_inter', ?2, 'Ancient history constitution statute philosophy literature treaty.', 1, 2, 10)",
+                params![format!("c_hist_{idx}"), idx as i64],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+             VALUES ('c_math_0', 'sec_math', 'm_inter', 6, 'Prove the eigenvalue theorem using matrix calculus, derivatives, and integrals.', 12, 12, 14)",
+            [],
+        )
+        .unwrap();
+
+        let sec_only = vec!["sec_math".to_string()];
+        let resolved = resolve_subject_matrix(
+            &conn,
+            "material",
+            "m_inter",
+            Some(&sec_only),
+            Some("auto"),
+            None,
+            &[],
+            6,
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.profile_id, "stem_math");
     }
 }

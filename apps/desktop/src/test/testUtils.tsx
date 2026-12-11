@@ -27,15 +27,17 @@ export function renderWithProviders(
   } = {},
 ) {
   const qc = createTestQueryClient();
-  return render(
-    <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={[route]}>
-        <Routes>
-          <Route path={path} element={ui} />
-          {extraRoutes}
-        </Routes>
-      </MemoryRouter>
-    </QueryClientProvider>,
-    options,
-  );
+  return render(ui, {
+    ...options,
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={[route]}>
+          <Routes>
+            <Route path={path} element={children} />
+            {extraRoutes}
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
+    ),
+  });
 }

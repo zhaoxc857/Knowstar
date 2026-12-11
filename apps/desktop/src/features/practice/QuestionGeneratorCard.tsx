@@ -294,17 +294,23 @@ export function QuestionGeneratorCard({
   };
 
   const handleBrowseExam = async () => {
-    const picked = await open({
-      multiple: false,
-      filters: [
-        {
-          name: t("import.fileFilterName"),
-          extensions: ["pdf", "docx", "md", "txt", "pptx"],
-        },
-      ],
-    });
-    if (typeof picked === "string" && picked.trim()) {
-      setFilePath(picked);
+    setImportError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [
+          {
+            name: t("import.fileFilterName"),
+            extensions: ["pdf", "docx", "md", "txt", "pptx"],
+          },
+        ],
+      });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked === "string" && picked.trim()) {
+        setFilePath(picked.trim());
+      }
+    } catch (err) {
+      setImportError(errorText(err));
     }
   };
 

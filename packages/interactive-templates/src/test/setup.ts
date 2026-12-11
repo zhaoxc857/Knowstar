@@ -27,6 +27,8 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 afterEach(() => {
   cleanup();
   delete document.documentElement.dataset.theme;
+  delete document.documentElement.dataset.ksThemeSource;
+  document.documentElement.lang = "";
   const el = document.getElementById("ks-data");
   if (el) {
     el.remove();

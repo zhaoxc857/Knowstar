@@ -1,6 +1,11 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import * as tauriWebview from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: vi.fn(),
+}));
 import { Route } from "react-router";
 import i18n from "@/i18n";
 import { api, type ImportEvent, type Material } from "@/lib/ipc";
@@ -194,5 +199,66 @@ describe("MaterialImportPanel", () => {
       { path: "C:\\docs\\Picked.pdf", courseId: "c1", enableVision: false },
       expect.any(Function),
     );
+  });
+
+  it("avoids nested <label> tags and sequentially imports multi-file Tauri drops using latest props", async () => {
+    type DropFn = (ev: { payload: { type: string; paths: string[] } }) => void;
+    const captured: { onDrop: DropFn | null } = { onDrop: null };
+
+    const hadTauriInternals = "__TAURI_INTERNALS__" in window;
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    vi.mocked(tauriWebview.getCurrentWebview).mockReturnValue({
+      onDragDropEvent: vi.fn(async (cb: DropFn) => {
+        captured.onDrop = cb;
+        return () => {};
+      }),
+    } as unknown as ReturnType<typeof tauriWebview.getCurrentWebview>);
+
+    const importedCalls: Array<{ path: string; courseId?: string | null; enableVision?: boolean }> =
+      [];
+    vi.spyOn(api, "materialImport").mockImplementation(async (params) => {
+      importedCalls.push(params);
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        ...SAMPLE_MAT,
+        id: `mat_${importedCalls.length}`,
+        filePath: params.path,
+      };
+    });
+
+    try {
+      const { container, rerender } = renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+        route: "/courses/c1",
+        path: "/courses/:courseId",
+      });
+
+      expect(container.querySelectorAll("label label")).toHaveLength(0);
+      await waitFor(() => expect(captured.onDrop).not.toBeNull());
+
+      // Update courseId and toggle enableVision BEFORE drop to verify zero stale closure
+      rerender(<MaterialImportPanel courseId="c2" />);
+      fireEvent.click(screen.getByRole("checkbox"));
+
+      act(() => {
+        captured.onDrop?.({
+          payload: {
+            type: "drop",
+            paths: ["C:\\drop\\first.pdf", "C:\\drop\\second.pdf", "C:\\drop\\third.md"],
+          },
+        });
+      });
+
+      await waitFor(() => expect(importedCalls).toHaveLength(3));
+      expect(importedCalls).toEqual([
+        { path: "C:\\drop\\first.pdf", courseId: "c2", enableVision: true },
+        { path: "C:\\drop\\second.pdf", courseId: "c2", enableVision: true },
+        { path: "C:\\drop\\third.md", courseId: "c2", enableVision: true },
+      ]);
+    } finally {
+      if (!hadTauriInternals) {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      }
+    }
   });
 });

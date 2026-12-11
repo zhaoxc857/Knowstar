@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{AgentBudgets, AgentRegistry, is_prose_write_tool};
+use crate::agents::{AgentBudgets, AgentDomain, AgentRegistry, is_auditor_forbidden_tool};
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::llm::{
@@ -341,15 +341,47 @@ pub fn compact_agent_history(messages: &mut Vec<ToolChatMessage>) -> bool {
         }
     }
 
-    let digest_msg = ToolChatMessage::user(format!(
+    let digest_text = format!(
         "[Compacted Prior Tool Turns ({} messages)]\n{}",
         tail_start - keep_head,
         digest_lines.join("\n")
-    ));
+    );
 
     let mut compacted = Vec::with_capacity(keep_head + 1 + (messages.len() - tail_start));
-    compacted.extend_from_slice(&messages[..keep_head]);
-    compacted.push(digest_msg);
+    if keep_head > 0 && messages[keep_head - 1].role == ChatRole::User {
+        compacted.extend_from_slice(&messages[..keep_head - 1]);
+        let mut merged_user = messages[keep_head - 1].clone();
+        const COMPACT_SECTION_MARKER: &str = "\n\n[Compacted Prior Tool Turns";
+        let (base_user, prior_lines) =
+            if let Some((base, rest)) = merged_user.content.split_once(COMPACT_SECTION_MARKER) {
+                let old_body = rest
+                    .split_once('\n')
+                    .map(|(_, body)| body.trim())
+                    .unwrap_or("");
+                (base.trim_end().to_string(), old_body.to_string())
+            } else {
+                (merged_user.content.trim_end().to_string(), String::new())
+            };
+        let combined_lines = if prior_lines.is_empty() {
+            digest_lines.join("\n")
+        } else {
+            truncate_chars(&format!("{prior_lines}\n{}", digest_lines.join("\n")), 4_000)
+        };
+        let merged_digest = format!(
+            "[Compacted Prior Tool Turns ({} messages)]\n{}",
+            tail_start - keep_head,
+            combined_lines
+        );
+        merged_user.content = if base_user.is_empty() {
+            merged_digest
+        } else {
+            format!("{base_user}\n\n{merged_digest}")
+        };
+        compacted.push(merged_user);
+    } else {
+        compacted.extend_from_slice(&messages[..keep_head]);
+        compacted.push(ToolChatMessage::user(digest_text));
+    }
     compacted.extend_from_slice(&messages[tail_start..]);
     *messages = compacted;
     true
@@ -545,12 +577,12 @@ pub async fn run_agent_loop(
         && let Some(forbidden) = manifest
             .allowed_tools
             .iter()
-            .find(|tool| is_prose_write_tool(tool))
+            .find(|tool| is_auditor_forbidden_tool(tool))
     {
         return Err(AppError::new(
             "tool_access_denied",
             format!(
-                "Isolated auditor '{}' cannot hold prose-write tool '{forbidden}'",
+                "Isolated auditor '{}' cannot hold prose/memory-write tool '{forbidden}'",
                 manifest.id
             ),
         ));
@@ -700,6 +732,14 @@ pub async fn run_agent_loop(
             break;
         }
 
+        if tool_budget_exhausted {
+            if !assistant_text.trim().is_empty() {
+                final_text = assistant_text;
+            }
+            stop_reason = "max_tool_calls".to_string();
+            break;
+        }
+
         messages.push(ToolChatMessage::assistant_tool_calls(
             assistant_text,
             resp.tool_calls.clone(),
@@ -846,6 +886,63 @@ pub async fn run_agent_loop(
         }
         if hit_tool_budget {
             stop_reason = "max_tool_calls".to_string();
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled("Task cancelled"));
+            }
+            if prompt_tokens.saturating_add(completion_tokens) < budgets.max_total_tokens {
+                if turns_used >= 4 {
+                    compact_agent_history(&mut messages);
+                }
+                let synth_resp = state
+                    .llm
+                    .complete_with_tools(
+                        provider.as_ref(),
+                        ToolCompletionRequest {
+                            model: target.model.clone(),
+                            messages: messages.clone(),
+                            tools: Vec::new(),
+                            tool_choice: ToolChoice::None,
+                            temperature: req.temperature.or(Some(0.2)),
+                            max_tokens: req.max_tokens_per_turn,
+                        },
+                        cancel.clone(),
+                    )
+                    .await?;
+                turns_used = turns_used.saturating_add(1);
+                let synth_usage = Usage {
+                    prompt_tokens: synth_resp.usage.prompt_tokens,
+                    completion_tokens: synth_resp.usage.completion_tokens,
+                };
+                prompt_tokens = prompt_tokens.saturating_add(synth_usage.prompt_tokens);
+                completion_tokens = completion_tokens.saturating_add(synth_usage.completion_tokens);
+                cost_cny += providers::estimate_usage_cost_cny(
+                    Some(target.config.kind.as_str()),
+                    &target.model,
+                    synth_usage.prompt_tokens,
+                    synth_usage.completion_tokens,
+                    now_millis(),
+                );
+                if synth_usage.prompt_tokens > 0 || synth_usage.completion_tokens > 0 {
+                    let conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let _ = providers::record_usage_for_task(
+                        &conn,
+                        &target.config.id,
+                        &target.model,
+                        target.role,
+                        &synth_usage,
+                        req.task_id.as_deref(),
+                        req.step_id.as_deref(),
+                    );
+                }
+                if let Some(summary) = synth_resp.content
+                    && !summary.trim().is_empty()
+                {
+                    final_text = summary;
+                }
+            }
             break;
         }
         if turn == budgets.max_turns {
@@ -1073,7 +1170,12 @@ pub async fn execute_agent_loop_step(
         epistemic_mode: None,
     };
 
-    let tool_registry = ToolRegistry::with_research_tools();
+    let tool_registry = match AgentRegistry::shared().get(req.agent_id.trim()) {
+        Some(manifest) if manifest.domain == AgentDomain::Learning => {
+            ToolRegistry::with_learning_tools()
+        }
+        _ => ToolRegistry::with_research_tools(),
+    };
     let outcome = run_agent_loop(state, req, &tool_registry, cancel).await?;
     let val = serde_json::to_value(&outcome)?;
     Ok((
@@ -1783,9 +1885,16 @@ mod tests {
         assert!(history.len() < 14);
         assert_eq!(history[0].role, ChatRole::System);
         assert_eq!(history[1].role, ChatRole::User);
-        assert!(history[2].content.contains("[Compacted Prior Tool Turns"));
-        // Tail slice must start cleanly at an Assistant message, never an orphaned Tool message!
-        assert_ne!(history[3].role, ChatRole::Tool);
+        assert!(history[1].content.contains("Project Alpha: Quantum Graph Routing"));
+        assert!(history[1].content.contains("[Compacted Prior Tool Turns"));
+        // Tail slice must start cleanly at an Assistant message, never an adjacent User or orphaned Tool!
+        assert_eq!(history[2].role, ChatRole::Assistant);
+        assert!(
+            history
+                .windows(2)
+                .all(|w| !(w[0].role == ChatRole::User && w[1].role == ChatRole::User)),
+            "must never emit consecutive ChatRole::User messages"
+        );
         assert_valid_tool_call_pairing(&history);
     }
 
@@ -1879,8 +1988,15 @@ mod tests {
         assert!(compact_agent_history(&mut with_system));
         assert_eq!(with_system[0].role, ChatRole::System);
         assert_eq!(with_system[1].role, ChatRole::User);
-        assert_eq!(with_system[2].role, ChatRole::User);
-        assert!(with_system[2].content.contains("[Compacted Prior Tool Turns"));
+        assert!(with_system[1].content.contains("Dynamic user prompt"));
+        assert!(with_system[1].content.contains("[Compacted Prior Tool Turns"));
+        assert_eq!(with_system[2].role, ChatRole::Assistant);
+        assert!(
+            with_system
+                .windows(2)
+                .all(|w| !(w[0].role == ChatRole::User && w[1].role == ChatRole::User)),
+            "must not construct adjacent User messages"
+        );
         assert_valid_tool_call_pairing(&with_system);
 
         // 2. Systemless `[User, (Assistant(tool_calls) + Tool)*]` history (regression for DEFECT-2:
@@ -1906,13 +2022,20 @@ mod tests {
         assert_eq!(systemless.len(), 17);
         assert!(compact_agent_history(&mut systemless));
         assert_eq!(systemless[0].role, ChatRole::User);
-        assert_eq!(
-            systemless[0].content,
-            "Initial user request without system prompt"
+        assert!(
+            systemless[0]
+                .content
+                .contains("Initial user request without system prompt")
         );
-        assert_eq!(systemless[1].role, ChatRole::User);
-        assert!(systemless[1].content.contains("[Compacted Prior Tool Turns"));
-        assert!(systemless[1].content.contains("lookup_result_facts"));
+        assert!(systemless[0].content.contains("[Compacted Prior Tool Turns"));
+        assert!(systemless[0].content.contains("lookup_result_facts"));
+        assert_eq!(systemless[1].role, ChatRole::Assistant);
+        assert!(
+            systemless
+                .windows(2)
+                .all(|w| !(w[0].role == ChatRole::User && w[1].role == ChatRole::User)),
+            "must not construct adjacent User messages in systemless history"
+        );
         assert_valid_tool_call_pairing(&systemless);
 
         // 3. Prefixless `[(Assistant(tool_calls) + Tool)*]` history starting directly at index 0
@@ -1938,5 +2061,117 @@ mod tests {
         assert_eq!(tool_first[0].role, ChatRole::User);
         assert!(tool_first[0].content.contains("[Compacted Prior Tool Turns"));
         assert_valid_tool_call_pairing(&tool_first);
+    }
+
+    #[tokio::test]
+    async fn hit_tool_budget_runs_final_tool_choice_none_synthesis_and_execute_step_supports_learning_agents() {
+        let server = MockServer::start().await;
+        let idx = Arc::new(AtomicUsize::new(0));
+        let turn1_two_tools = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "get_kp_mastery_and_prereqs", "arguments": "{\"kp_id\":\"kp_1\"}" }
+                        },
+                        {
+                            "id": "call_2",
+                            "type": "function",
+                            "function": { "name": "get_kp_mastery_and_prereqs", "arguments": "{\"kp_id\":\"kp_1\"}" }
+                        }
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 40, "completion_tokens": 20 }
+        });
+        let turn2_final_summary = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Final synthesized diagnosis after tool budget cap."
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 60, "completion_tokens": 25 }
+        });
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceJsonResponder {
+                idx: Arc::clone(&idx),
+                bodies: vec![turn1_two_tools, turn2_final_summary],
+            })
+            .mount(&server)
+            .await;
+
+        let (state, _dir, _project_id) = setup_state_with_llm(&server.uri());
+        let course_id = {
+            let conn = state.db.lock().unwrap();
+            let c = crate::materials::course_create(&conn, "Calculus 101", None).unwrap();
+            let now = crate::db::now_millis();
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, title, summary, difficulty, importance, tags_json, created_at, updated_at)
+                 VALUES ('kp_1', ?1, 'Chain Rule', 'Composite derivatives', 2, 4, '[]', ?2, ?2)",
+                rusqlite::params![&c.id, now],
+            )
+            .unwrap();
+            c.id
+        };
+
+        let step = SkillStepDef {
+            id: "coach_loop".to_string(),
+            step_use: crate::skills::loader::StepKind::AgentLoop,
+            role: None,
+            prompt: None,
+            when: None,
+            with: json!({
+                "agent": "socratic-coach",
+                "maxTurns": 3,
+                "maxToolCalls": 1
+            }),
+            output: None,
+            over: None,
+            steps: Vec::new(),
+        };
+        let scope = ScopeContext {
+            scope_kind: "course".to_string(),
+            course_id: Some(course_id.clone()),
+            material_id: None,
+            plan_id: None,
+            research_project_id: None,
+            paper_id: None,
+            paper_ids: Vec::new(),
+            default_title: "Calculus 101".to_string(),
+            materials: Vec::new(),
+            sections: Vec::new(),
+        };
+        let env = minijinja::Environment::new();
+        let (val, pt, ct, _cost) = execute_agent_loop_step(
+            &state,
+            "task-learn-1",
+            "step-learn-1",
+            &step,
+            &scope,
+            &env,
+            &json!({ "out_lang": "en-US", "scopeId": course_id }),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(val["stopReason"], "max_tool_calls");
+        assert_eq!(val["toolCallsUsed"], 1);
+        assert_eq!(val["deniedToolCalls"], 0);
+        assert_eq!(
+            val["finalText"],
+            "Final synthesized diagnosis after tool budget cap."
+        );
+        assert_eq!(pt, 100);
+        assert_eq!(ct, 45);
     }
 }

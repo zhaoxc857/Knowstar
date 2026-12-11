@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import {
   BookmarkPlus,
   Compass,
@@ -172,7 +173,7 @@ export function SelectionActionMenu({
     setWalkthroughText(selectedText);
   };
 
-  return (
+  const content = (
     <>
       {menu && (
         <div
@@ -298,4 +299,9 @@ export function SelectionActionMenu({
       )}
     </>
   );
+
+  if (typeof document !== "undefined" && document.body) {
+    return createPortal(content, document.body);
+  }
+  return content;
 }

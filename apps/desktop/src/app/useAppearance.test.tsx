@@ -122,4 +122,81 @@ describe("useAppearance", () => {
     expect(stored.accentColor).toBe("#0ea5e9");
     expect(document.documentElement.style.getPropertyValue("--primary")).toBe("#0ea5e9");
   });
+
+  it("respects OS prefers-reduced-transparency and discards stale out-of-order debounced IPC responses", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((q: string) => ({
+      matches: q.includes("prefers-reduced-transparency"),
+      media: q,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      applyAppearanceToDocument({
+        ...DEFAULT_APPEARANCE,
+        glassOpacity: 0.45,
+        reducedTransparency: false,
+      });
+      expect(document.documentElement.style.getPropertyValue("--ks-glass-chrome-alpha")).toBe(
+        "0.96",
+      );
+      expect(document.documentElement.style.getPropertyValue("--ks-glass-blur")).toBe("0px");
+      expect(document.documentElement.dataset.reducedTransparency).toBe("true");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+
+    const resolvers: Array<(saved: AppearanceSettings) => void> = [];
+    const sentOpacities: number[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "appearance_set") {
+        const payload = (args as { appearance: AppearanceSettings }).appearance;
+        sentOpacities.push(payload.glassOpacity);
+        return new Promise<AppearanceSettings>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return undefined;
+    });
+
+    const { result } = renderHook(() => useAppearance(), { wrapper });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    // Rapid debounced slider updates apply CSS immediately and coalesce into 1 IPC call
+    act(() => {
+      result.current.updateAppearance({ glassOpacity: 0.5 }, { debounceMs: 60 });
+      result.current.updateAppearance({ glassOpacity: 0.55 }, { debounceMs: 60 });
+      result.current.updateAppearance({ glassOpacity: 0.6 }, { debounceMs: 60 });
+    });
+    expect(document.documentElement.style.getPropertyValue("--ks-glass-chrome-alpha")).toBe(
+      "0.60",
+    );
+    expect(sentOpacities).toEqual([]);
+
+    await waitFor(() => expect(sentOpacities).toEqual([0.6]));
+
+    // Trigger an immediate newer write (0.85) BEFORE the older 0.60 IPC finishes
+    act(() => {
+      result.current.updateAppearance({ glassOpacity: 0.85 });
+    });
+    expect(sentOpacities).toEqual([0.6, 0.85]);
+
+    // Resolve newer (0.85) first, then stale (0.60) -> stale response MUST be discarded!
+    await act(async () => {
+      resolvers[1]({ ...DEFAULT_APPEARANCE, glassOpacity: 0.85 });
+      resolvers[0]({ ...DEFAULT_APPEARANCE, glassOpacity: 0.6 });
+    });
+
+    expect(result.current.appearance.glassOpacity).toBe(0.85);
+    expect(document.documentElement.style.getPropertyValue("--ks-glass-chrome-alpha")).toBe(
+      "0.85",
+    );
+  });
 });

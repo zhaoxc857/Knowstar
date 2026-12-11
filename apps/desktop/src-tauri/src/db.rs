@@ -6,6 +6,8 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
+pub const LATEST_SCHEMA_VERSION: i32 = 12;
+
 struct Migration {
     version: i32,
     sql: &'static str,
@@ -177,12 +179,16 @@ mod tests {
 
     #[test]
     fn migrations_are_idempotent_and_create_schema() {
+        assert_eq!(
+            MIGRATIONS.last().map(|m| m.version),
+            Some(LATEST_SCHEMA_VERSION)
+        );
         let mut conn = open_memory().expect("open_memory should succeed");
 
         let version: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 12);
+        assert_eq!(version, LATEST_SCHEMA_VERSION);
 
         let fk: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))

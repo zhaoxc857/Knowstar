@@ -50,8 +50,12 @@ def test_t1_m1_04_2_ocr_chinese_image(sidecar: SidecarClient, e2e_fixtures: Dict
     resp = sidecar.call("ocr", {"images": [{"path": str(e2e_fixtures["ocr_chinese_png"]), "page": 1}]}, timeout=90.0)
     assert "result" in resp, resp
     item = resp["result"]["results"][0]
-    assert item["text"].strip() != ""
-    assert any("\u4e00" <= ch <= "\u9fff" for ch in item["text"]) or "EIGENVALUE" in item["text"].upper()
+    text = item["text"]
+    assert text.strip() != ""
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in text)
+    if not has_cjk and ("FALLBACK" in text.upper() or "EIGENVALUE" in text.upper()):
+        pytest.skip("CJK font unavailable in environment; fixture used ASCII fallback")
+    assert has_cjk, f"Expected recognized Chinese CJK characters, got: {text!r}"
     assert len(item["blocks"]) >= 1
 
 

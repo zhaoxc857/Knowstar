@@ -691,9 +691,19 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn academic_citations_active(&self) -> bool {
-        self.target == PreprocessTarget::PandocTypst
-            && self.include_citations
+    fn pandoc_academic_citations_active(&self) -> bool {
+        matches!(
+            self.target,
+            PreprocessTarget::PandocTypst | PreprocessTarget::PandocDocx
+        ) && self.include_citations
+            && self.academic_bib.is_some()
+    }
+
+    fn markdown_academic_citations_active(&self) -> bool {
+        matches!(
+            self.target,
+            PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip
+        ) && self.include_citations
             && self.academic_bib.is_some()
     }
 
@@ -702,6 +712,84 @@ impl<'a> Scanner<'a> {
     }
 
     fn process(&mut self, input: &str) -> String {
+        let mut out_lines = self.process_body_lines(input);
+
+        if self.include_citations && !self.used_citations.is_empty() {
+            while out_lines.last().is_some_and(|l| l.is_empty()) {
+                out_lines.pop();
+            }
+            out_lines.push(String::new());
+            out_lines.extend(self.render_study_references_lines());
+        }
+
+        if self.markdown_academic_citations_active()
+            && let Some(bib) = self.academic_bib
+        {
+            let selected = select_academic_bib_entries(bib, &self.used_academic_order);
+            if !selected.is_empty() {
+                while out_lines.last().is_some_and(|l| l.is_empty()) {
+                    out_lines.pop();
+                }
+                out_lines.push(String::new());
+                let heading = match (self.used_citations.is_empty(), self.is_zh) {
+                    (true, true) => "## 参考文献",
+                    (true, false) => "## References",
+                    (false, true) => "## 学术参考文献",
+                    (false, false) => "## Academic References",
+                };
+                out_lines.push(heading.to_string());
+                out_lines.push(String::new());
+                for entry in selected {
+                    out_lines.push(format_academic_bib_markdown_item(entry));
+                }
+            }
+        }
+
+        let mut result = out_lines.join("\n");
+        if !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result
+    }
+
+    fn render_study_references_lines(&self) -> Vec<String> {
+        if self.used_citations.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = Vec::with_capacity(self.used_citations.len() + 4);
+        lines.push(if self.is_zh {
+            "## 参考来源".to_string()
+        } else {
+            "## References".to_string()
+        });
+        lines.push(String::new());
+        lines.push(if self.is_zh {
+            "| 序号 | 资料 | 章节 | 页码 | 摘录 |".to_string()
+        } else {
+            "| # | Material | Section | Pages | Excerpt |".to_string()
+        });
+        lines.push("| --- | --- | --- | --- | --- |".to_string());
+
+        for used in &self.used_citations {
+            let c = &used.chunk;
+            let pages = if c.page_start == c.page_end {
+                format!("p.{}", c.page_start)
+            } else {
+                format!("p.{}-{}", c.page_start, c.page_end)
+            };
+            lines.push(format!(
+                "| [{}] | {} | {} | {} | {} |",
+                used.index,
+                escape_md_cell(&c.material_title),
+                escape_md_cell(&c.section_title),
+                pages,
+                escape_md_cell(&c.snippet),
+            ));
+        }
+        lines
+    }
+
+    fn process_body_lines(&mut self, input: &str) -> Vec<String> {
         let normalized = normalize_knowstar_markdown(input);
         let lines: Vec<&str> = normalized.split('\n').collect();
         self.ref_defs = collect_markdown_ref_defs(&lines);
@@ -876,11 +964,16 @@ impl<'a> Scanner<'a> {
                     prev_blank = false;
                     continue;
                 }
-                out_lines.push(line.to_string());
+                let mut html_lines = vec![line];
                 let mut j = i + 1;
                 while j < lines.len() && !lines[j].trim().is_empty() {
-                    out_lines.push(lines[j].to_string());
+                    html_lines.push(lines[j]);
                     j += 1;
+                }
+                let joined_block = html_lines.join("\n");
+                let sanitized_block = self.rewrite_html_imgs_in_fragment(&joined_block);
+                for sl in sanitized_block.split('\n') {
+                    out_lines.push(sl.to_string());
                 }
                 i = j;
                 prev_blank = false;
@@ -906,53 +999,32 @@ impl<'a> Scanner<'a> {
                 continue;
             }
 
-            // 7. Regular line: process inline spans (citations + local images)
+            // 7. Regular line: process inline spans (citations + Markdown/HTML images)
+            if has_unclosed_html_img(line) {
+                let mut combined = line.to_string();
+                let mut end_idx = i;
+                while has_unclosed_html_img(&combined)
+                    && end_idx + 1 < lines.len()
+                    && !lines[end_idx + 1].trim().is_empty()
+                    && parse_fence_open(lines[end_idx + 1].trim_start()).is_none()
+                    && end_idx - i < 16
+                {
+                    end_idx += 1;
+                    combined.push(' ');
+                    combined.push_str(lines[end_idx].trim());
+                }
+                out_lines.push(self.process_inline(&combined));
+                prev_blank = false;
+                i = end_idx + 1;
+                continue;
+            }
+
             out_lines.push(self.process_inline(line));
             prev_blank = trimmed.is_empty();
             i += 1;
         }
 
-        if self.include_citations && !self.used_citations.is_empty() {
-            while out_lines.last().is_some_and(|l| l.is_empty()) {
-                out_lines.pop();
-            }
-            out_lines.push(String::new());
-            out_lines.push(if self.is_zh {
-                "## 参考来源".to_string()
-            } else {
-                "## References".to_string()
-            });
-            out_lines.push(String::new());
-            out_lines.push(if self.is_zh {
-                "| 序号 | 资料 | 章节 | 页码 | 摘录 |".to_string()
-            } else {
-                "| # | Material | Section | Pages | Excerpt |".to_string()
-            });
-            out_lines.push("| --- | --- | --- | --- | --- |".to_string());
-
-            for used in &self.used_citations {
-                let c = &used.chunk;
-                let pages = if c.page_start == c.page_end {
-                    format!("p.{}", c.page_start)
-                } else {
-                    format!("p.{}-{}", c.page_start, c.page_end)
-                };
-                out_lines.push(format!(
-                    "| [{}] | {} | {} | {} | {} |",
-                    used.index,
-                    escape_md_cell(&c.material_title),
-                    escape_md_cell(&c.section_title),
-                    pages,
-                    escape_md_cell(&c.snippet),
-                ));
-            }
-        }
-
-        let mut result = out_lines.join("\n");
-        if !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result
+        out_lines
     }
 
     fn emit_callout_block(
@@ -1170,7 +1242,17 @@ impl<'a> Scanner<'a> {
                 continue;
             }
 
-            // 3. Inline HTML tag/comment (<...>)
+            // 3. Inline HTML <img ...> interception (validated identically to Markdown images)
+            if bytes[idx] == b'<'
+                && let Some(img) = parse_html_img_tag(&line[idx..])
+            {
+                let rewritten = self.handle_html_img(&img);
+                out.push_str(&rewritten);
+                idx += img.consumed;
+                continue;
+            }
+
+            // 3.5. Other inline HTML tag/comment (<...>)
             if bytes[idx] == b'<'
                 && (line[idx..].starts_with("<!--")
                     || line[idx + 1..]
@@ -1231,19 +1313,33 @@ impl<'a> Scanner<'a> {
                 }
             }
 
-            // 6. Academic @citekey normalization & escaping of unknown @identifiers for Pandoc +citations
-            if bytes[idx] == b'@' && self.academic_citations_active() {
-                let prev_char = out.chars().last();
-                let can_start_citation = match prev_char {
+            // 5.5. Bracketed academic citations [@key, p. 3; @key2] for Markdown targets
+            if bytes[idx] == b'['
+                && self.markdown_academic_citations_active()
+                && let Some((rendered_cite, consumed)) =
+                    self.try_rewrite_markdown_bracket_cite(&line[idx..])
+            {
+                out.push_str(&rendered_cite);
+                idx += consumed;
+                continue;
+            }
+
+            // 6. Academic @citekey normalization & escaping of unknown @identifiers for Pandoc +citations / Markdown
+            if bytes[idx] == b'@' && self.pandoc_academic_citations_active() {
+                let prev_src = line[..idx].chars().next_back();
+                let can_start_citation = match prev_src {
                     None => true,
-                    Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '/') => {
+                    Some(c)
+                        if c.is_ascii_alphanumeric()
+                            || matches!(c, '_' | '.' | '+' | '/' | '%' | '=' | '@' | '\\') =>
+                    {
                         false
                     }
                     Some('-') => {
                         // Allow Pandoc author-suppressed citations like `[-@key]` or ` -@key`
-                        let mut rev = out.chars().rev();
+                        let mut rev = line[..idx].chars().rev();
                         let _ = rev.next(); // '-'
-                        matches!(rev.next(), None | Some(' ' | '\t' | '[' | ';'))
+                        matches!(rev.next(), None | Some(' ' | '\t' | '[' | ';' | '('))
                     }
                     _ => true,
                 };
@@ -1251,10 +1347,12 @@ impl<'a> Scanner<'a> {
                     && let Some(ident_len) = scan_pandoc_citekey(&line[idx + 1..])
                 {
                     let ident = &line[idx + 1..idx + 1 + ident_len];
-                    if let Some(canonical) = self
-                        .academic_bib
-                        .and_then(|b| b.resolve_key(ident))
-                        .map(ToOwned::to_owned)
+                    let followed_by_at = line[idx + 1 + ident_len..].starts_with('@');
+                    if !followed_by_at
+                        && let Some(canonical) = self
+                            .academic_bib
+                            .and_then(|b| b.resolve_key(ident))
+                            .map(ToOwned::to_owned)
                     {
                         self.record_academic_key(&canonical);
                         out.push('@');
@@ -1275,6 +1373,29 @@ impl<'a> Scanner<'a> {
                 }
             }
 
+            if bytes[idx] == b'@' && self.markdown_academic_citations_active() {
+                let prev_src = line[..idx].chars().next_back();
+                let boundary_ok = prev_src.is_none_or(|c| {
+                    !c.is_ascii_alphanumeric()
+                        && !matches!(c, '_' | '.' | '+' | '-' | '/' | '%' | '=' | '@' | '\\')
+                });
+                if boundary_ok && let Some(ident_len) = scan_pandoc_citekey(&line[idx + 1..]) {
+                    let ident = &line[idx + 1..idx + 1 + ident_len];
+                    let followed_by_at = line[idx + 1 + ident_len..].starts_with('@');
+                    if !followed_by_at
+                        && let Some(canonical) = self
+                            .academic_bib
+                            .and_then(|b| b.resolve_key(ident))
+                            .map(ToOwned::to_owned)
+                    {
+                        self.record_academic_key(&canonical);
+                        out.push_str(&format!("[@{canonical}](#ref-{canonical})"));
+                        idx += 1 + ident_len;
+                        continue;
+                    }
+                }
+            }
+
             let ch = line[idx..].chars().next().unwrap();
             out.push(ch);
             idx += ch.len_utf8();
@@ -1289,7 +1410,7 @@ impl<'a> Scanner<'a> {
         }
 
         if let Some(chunk) = self.citations.get(chunk_id) {
-            if self.academic_citations_active()
+            if self.pandoc_academic_citations_active()
                 && let Some(citekey) = self
                     .academic_bib
                     .and_then(|b| b.material_to_citekey.get(&chunk.material_id))
@@ -1308,6 +1429,15 @@ impl<'a> Scanner<'a> {
                 } else {
                     format!("[@{citekey}, {locator}]")
                 };
+            }
+
+            if self.markdown_academic_citations_active()
+                && let Some(citekey) = self
+                    .academic_bib
+                    .and_then(|b| b.material_to_citekey.get(&chunk.material_id))
+                    .cloned()
+            {
+                self.record_academic_key(&citekey);
             }
 
             let ref_idx = if let Some(&existing) = self.used_citation_map.get(chunk_id) {
@@ -1329,7 +1459,7 @@ impl<'a> Scanner<'a> {
             };
             format!("[{display}][{ref_idx}]")
         } else {
-            if self.academic_citations_active()
+            if self.pandoc_academic_citations_active()
                 && let Some(citekey) = self
                     .academic_bib
                     .and_then(|b| {
@@ -1349,6 +1479,26 @@ impl<'a> Scanner<'a> {
                 };
             }
 
+            if self.markdown_academic_citations_active()
+                && let Some(citekey) = self
+                    .academic_bib
+                    .and_then(|b| {
+                        b.paper_to_citekey
+                            .get(chunk_id)
+                            .map(String::as_str)
+                            .or_else(|| b.resolve_key(chunk_id))
+                    })
+                    .map(ToOwned::to_owned)
+            {
+                self.record_academic_key(&citekey);
+                let locator = sanitize_pandoc_locator(raw_label);
+                return if locator.is_empty() {
+                    format!("[@{citekey}](#ref-{citekey})")
+                } else {
+                    format!("[@{citekey}, {locator}](#ref-{citekey})")
+                };
+            }
+
             self.missing_citations += 1;
             self.add_warning("missing_citations_omitted");
             if !raw_label.is_empty() {
@@ -1357,6 +1507,156 @@ impl<'a> Scanner<'a> {
                 String::new()
             }
         }
+    }
+
+    fn try_rewrite_markdown_bracket_cite(&mut self, s: &str) -> Option<(String, usize)> {
+        if !s.starts_with('[') {
+            return None;
+        }
+        let close = s[1..].find(']')?;
+        let inner = s[1..1 + close].trim();
+        if inner.is_empty() || !inner.contains('@') {
+            return None;
+        }
+        let after = &s[1 + close + 1..];
+        if after.starts_with('(') || after.starts_with('[') {
+            return None;
+        }
+        let bib = self.academic_bib?;
+        let parts: Vec<&str> = inner.split(';').collect();
+        let mut rendered_items: Vec<(String, String)> = Vec::with_capacity(parts.len());
+
+        for part in &parts {
+            let p = part.trim();
+            let p_no_minus = p.strip_prefix('-').unwrap_or(p).trim_start();
+            let after_at = p_no_minus.strip_prefix('@')?;
+            let ident_len = scan_pandoc_citekey(after_at)?;
+            let ident = &after_at[..ident_len];
+            let tail = &after_at[ident_len..];
+            if !tail.is_empty()
+                && !tail.starts_with(',')
+                && !tail.starts_with(char::is_whitespace)
+            {
+                return None;
+            }
+            if tail.contains('@') {
+                return None;
+            }
+            let canonical = bib.resolve_key(ident)?.to_string();
+            let loc = sanitize_pandoc_locator(tail.trim().strip_prefix(',').unwrap_or(tail));
+            let link = if loc.is_empty() {
+                format!("[@{canonical}](#ref-{canonical})")
+            } else {
+                format!("[@{canonical}, {loc}](#ref-{canonical})")
+            };
+            rendered_items.push((canonical, link));
+        }
+        if rendered_items.is_empty() {
+            return None;
+        }
+        for (key, _) in &rendered_items {
+            self.record_academic_key(key);
+        }
+        let out = if rendered_items.len() == 1 {
+            rendered_items.into_iter().next().unwrap().1
+        } else {
+            let links: Vec<String> = rendered_items.into_iter().map(|(_, l)| l).collect();
+            format!("({})", links.join("; "))
+        };
+        Some((out, 1 + close + 1))
+    }
+
+    fn rewrite_html_imgs_in_fragment(&mut self, fragment: &str) -> String {
+        if !fragment.to_ascii_lowercase().contains("<img") {
+            return fragment.to_string();
+        }
+        let mut out = String::with_capacity(fragment.len() + 32);
+        let bytes = fragment.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if fragment[idx..].starts_with("<!--")
+                && let Some(end_rel) = fragment[idx + 4..].find("-->")
+            {
+                let end = idx + 4 + end_rel + 3;
+                out.push_str(&fragment[idx..end]);
+                idx = end;
+                continue;
+            }
+            if bytes[idx] == b'<'
+                && let Some(img) = parse_html_img_tag(&fragment[idx..])
+            {
+                let rewritten = self.handle_html_img(&img);
+                if !rewritten.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(&rewritten);
+                    out.push_str("\n\n");
+                }
+                idx += img.consumed;
+                continue;
+            }
+            let ch = fragment[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+        out
+    }
+
+    fn handle_html_img(&mut self, img: &ParsedHtmlImg) -> String {
+        let clean_alt: String = img
+            .alt
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        let Some(raw_src) = img.src.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(&clean_alt);
+        };
+        let lower = raw_src.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("//")
+            || lower.starts_with("ftp://")
+            || lower.starts_with("javascript:")
+            || lower.starts_with("vbscript:")
+            || raw_src.starts_with('#')
+        {
+            self.add_warning("asset_skipped");
+            return fallback_image_text(&clean_alt);
+        }
+        let title_owned = img
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| format!("\"{}\"", t.replace('"', "\\\"").replace(['\r', '\n'], " ")));
+        if lower.starts_with("data:") {
+            let Ok(normalized_uri) = super::image_util::process_typst_data_uri(raw_src) else {
+                self.add_warning("asset_skipped");
+                return fallback_image_text(&clean_alt);
+            };
+            let dest_with_title = match title_owned {
+                Some(ref t) => format!("{normalized_uri} {t}"),
+                None => normalized_uri,
+            };
+            return self.handle_image(&clean_alt, &dest_with_title);
+        }
+        let dest_with_title = match title_owned {
+            Some(ref t) => {
+                if raw_src.chars().any(char::is_whitespace) {
+                    format!("<{raw_src}> {t}")
+                } else {
+                    format!("{raw_src} {t}")
+                }
+            }
+            None => {
+                if raw_src.chars().any(char::is_whitespace) {
+                    format!("<{raw_src}>")
+                } else {
+                    raw_src.to_string()
+                }
+            }
+        };
+        self.handle_image(&clean_alt, &dest_with_title)
     }
 
     fn handle_image(&mut self, alt: &str, raw_dest: &str) -> String {
@@ -1387,7 +1687,14 @@ impl<'a> Scanner<'a> {
         if lower.starts_with("data:") {
             return match self.target {
                 PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
-                    format!("![{alt}]({dest_trimmed})")
+                    if lower.starts_with("data:image/svg")
+                        && super::image_util::process_typst_data_uri(path_token).is_err()
+                    {
+                        self.add_warning("asset_skipped");
+                        fallback_image_text(alt)
+                    } else {
+                        format!("![{alt}]({dest_trimmed})")
+                    }
                 }
                 PreprocessTarget::PandocDocx => {
                     match super::image_util::process_typst_data_uri(path_token) {
@@ -1482,7 +1789,7 @@ impl<'a> Scanner<'a> {
         let rel_path = if let Some(existing) = self.assets_by_canonical.get(&canonical_src) {
             existing.clone()
         } else {
-            let Ok(raw_bytes) = std::fs::read(&canonical_src) else {
+            let Ok(raw_bytes) = super::image_util::read_bounded_local_image(&canonical_src) else {
                 self.add_warning("asset_skipped");
                 return fallback_image_text(alt);
             };
@@ -1594,6 +1901,492 @@ pub fn preprocess_knowstar_doc_with_bib(
         assets: scanner.assets,
         used_academic_citekeys: scanner.used_academic_order,
     }
+}
+
+pub(crate) fn preprocess_anki_card_pair(
+    front_raw: &str,
+    back_raw: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    out_lang: &str,
+) -> (String, String, String) {
+    let mut scanner = Scanner::new(
+        citations,
+        None,
+        true,
+        out_lang,
+        PreprocessTarget::Markdown,
+        None,
+    );
+    let front_lines = scanner.process_body_lines(front_raw);
+    let back_lines = scanner.process_body_lines(back_raw);
+    let ref_lines = scanner.render_study_references_lines();
+    (
+        front_lines.join("\n"),
+        back_lines.join("\n"),
+        ref_lines.join("\n"),
+    )
+}
+
+pub(crate) fn materialize_data_uri_images_for_pandoc(
+    markdown: &str,
+    start_asset_idx: usize,
+) -> (String, Vec<CollectedAsset>, bool) {
+    if !markdown.to_ascii_lowercase().contains("data:") {
+        return (markdown.to_string(), Vec::new(), false);
+    }
+    let lines: Vec<&str> = markdown.split('\n').collect();
+    let mut out_lines = Vec::with_capacity(lines.len());
+    let mut extra_assets = Vec::new();
+    let mut next_idx = start_asset_idx;
+    let mut any_skipped = false;
+    let mut i = 0usize;
+    let mut prev_blank = true;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed_start = line.trim_start();
+        if let Some((fence_ch, fence_len, _)) = parse_fence_open(trimmed_start) {
+            out_lines.push(line.to_string());
+            i += 1;
+            while i < lines.len() {
+                out_lines.push(lines[i].to_string());
+                if is_fence_close(lines[i].trim_start(), fence_ch, fence_len) {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_blank = false;
+            continue;
+        }
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+            out_lines.push(line.to_string());
+            i += 1;
+            while i < lines.len()
+                && (lines[i].trim().is_empty()
+                    || lines[i].starts_with("    ")
+                    || lines[i].starts_with('\t'))
+            {
+                out_lines.push(lines[i].to_string());
+                i += 1;
+            }
+            prev_blank = false;
+            continue;
+        }
+
+        let bytes = line.as_bytes();
+        let mut idx = 0usize;
+        let mut out = String::with_capacity(line.len());
+        while idx < bytes.len() {
+            if bytes[idx] == b'`' {
+                let ticks = count_repeating(bytes, idx, b'`');
+                if let Some(close_pos) = find_closing_ticks(bytes, idx + ticks, ticks) {
+                    out.push_str(&line[idx..close_pos + ticks]);
+                    idx = close_pos + ticks;
+                    continue;
+                }
+                out.push_str(&line[idx..idx + ticks]);
+                idx += ticks;
+                continue;
+            }
+            if bytes[idx] == b'$' {
+                let dlen = count_repeating(bytes, idx, b'$');
+                if dlen <= 2
+                    && let Some(close_pos) = find_closing_math(line, idx + dlen, dlen)
+                {
+                    out.push_str(&line[idx..close_pos + dlen]);
+                    idx = close_pos + dlen;
+                    continue;
+                }
+                out.push_str(&line[idx..idx + dlen]);
+                idx += dlen;
+                continue;
+            }
+            if line[idx..].starts_with("![")
+                && let Some((alt, raw_dest, consumed)) = parse_md_image(&line[idx..])
+            {
+                let (path_token, title_suffix) = split_image_dest_and_title(raw_dest.trim());
+                if path_token.len() >= 5 && path_token[..5].eq_ignore_ascii_case("data:") {
+                    if let Ok(normalized_uri) = super::image_util::process_typst_data_uri(path_token)
+                        && let Some((mime, b64)) = normalized_uri
+                            .strip_prefix("data:")
+                            .and_then(|s| s.split_once(";base64,"))
+                        && let Ok(decoded) = STANDARD.decode(b64)
+                    {
+                        let ext = match mime {
+                            "image/png" => "png",
+                            "image/jpeg" | "image/jpg" => "jpg",
+                            "image/gif" => "gif",
+                            "image/webp" => "webp",
+                            "image/svg+xml" => "svg",
+                            _ => "png",
+                        };
+                        next_idx += 1;
+                        let rel = format!("assets/{next_idx}_inline.{ext}");
+                        extra_assets.push(CollectedAsset {
+                            original_ref: "data:image".to_string(),
+                            source_path: PathBuf::from(&rel),
+                            archive_rel_path: rel.clone(),
+                            transcoded_bytes: Some(decoded),
+                        });
+                        if let Some(t) = title_suffix {
+                            out.push_str(&format!("![{alt}]({rel} {t})"));
+                        } else {
+                            out.push_str(&format!("![{alt}]({rel})"));
+                        }
+                    } else {
+                        any_skipped = true;
+                        out.push_str(&fallback_image_text(&alt));
+                    }
+                    idx += consumed;
+                    continue;
+                }
+            }
+            let ch = line[idx..].chars().next().unwrap();
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+        out_lines.push(out);
+        prev_blank = line.trim().is_empty();
+        i += 1;
+    }
+
+    (out_lines.join("\n"), extra_assets, any_skipped)
+}
+
+pub(crate) fn strip_knowstar_cite_tokens_plain(input: &str) -> String {
+    let rescued = rescue_standalone_math_citations(input);
+    if !rescued.contains("[[cite:") {
+        return rescued;
+    }
+    let mut out = String::with_capacity(rescued.len());
+    let bytes = rescued.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            let ticks = count_repeating(bytes, idx, b'`');
+            if let Some(close_pos) = find_closing_ticks(bytes, idx + ticks, ticks) {
+                out.push_str(&rescued[idx..close_pos + ticks]);
+                idx = close_pos + ticks;
+                continue;
+            }
+            out.push_str(&rescued[idx..idx + ticks]);
+            idx += ticks;
+            continue;
+        }
+        if rescued[idx..].starts_with("[[cite:")
+            && let Some(rel_end) = rescued[idx + 7..].find("]]")
+            && !rescued[idx + 7..idx + 7 + rel_end].contains('\n')
+        {
+            let after = &rescued[idx + 7 + rel_end + 2..];
+            if out.ends_with(' ')
+                && after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c == ' ' || c == '\n' || c == '\r' || is_closing_or_punct(c))
+            {
+                out.pop();
+            }
+            idx = idx + 7 + rel_end + 2;
+            continue;
+        }
+        let ch = rescued[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+fn select_academic_bib_entries<'a>(
+    bib: &'a AcademicBibliography,
+    used_order: &[String],
+) -> Vec<&'a crate::research::bibtex::BibEntryRecord> {
+    if used_order.is_empty() {
+        return bib.entries.iter().collect();
+    }
+    let mut out = Vec::with_capacity(used_order.len());
+    for key in used_order {
+        if let Some(entry) = bib.entries.iter().find(|e| &e.citekey == key) {
+            out.push(entry);
+        }
+    }
+    if out.is_empty() {
+        bib.entries.iter().collect()
+    } else {
+        out
+    }
+}
+
+fn extract_simple_bib_field(bibtex_entry: &str, field_name: &str) -> Option<String> {
+    for line in bibtex_entry.lines() {
+        let trimmed = line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !lhs.trim().eq_ignore_ascii_case(field_name) {
+            continue;
+        }
+        let mut val = rhs.trim().trim_end_matches(',').trim();
+        while (val.starts_with('{') && val.ends_with('}'))
+            || (val.starts_with('"') && val.ends_with('"'))
+        {
+            if val.len() < 2 {
+                break;
+            }
+            val = &val[1..val.len() - 1];
+        }
+        let cleaned = val
+            .replace("\\textbackslash{}", "\\")
+            .replace("\\{", "{")
+            .replace("\\}", "}")
+            .replace("\\%", "%")
+            .replace("\\&", "&")
+            .replace("\\#", "#")
+            .replace("\\_", "_");
+        let compact = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact.is_empty() {
+            return Some(compact);
+        }
+    }
+    None
+}
+
+fn format_academic_bib_markdown_item(entry: &crate::research::bibtex::BibEntryRecord) -> String {
+    let title = extract_simple_bib_field(&entry.bibtex_entry, "title")
+        .unwrap_or_else(|| entry.citekey.clone());
+    let authors = extract_simple_bib_field(&entry.bibtex_entry, "author")
+        .map(|a| a.replace(" and ", ", "));
+    let year = extract_simple_bib_field(&entry.bibtex_entry, "year")
+        .unwrap_or_else(|| "n.d.".to_string());
+    let venue = extract_simple_bib_field(&entry.bibtex_entry, "booktitle")
+        .or_else(|| extract_simple_bib_field(&entry.bibtex_entry, "journal"))
+        .or_else(|| extract_simple_bib_field(&entry.bibtex_entry, "howpublished"));
+    let doi = extract_simple_bib_field(&entry.bibtex_entry, "doi");
+    let url = extract_simple_bib_field(&entry.bibtex_entry, "url");
+
+    let mut line = format!("- **[{}]** ", entry.citekey);
+    if let Some(a) = authors {
+        line.push_str(&format!("{a} ({year}). "));
+    } else {
+        line.push_str(&format!("({year}). "));
+    }
+    let clean_title = title.trim_end_matches('.');
+    line.push_str(&format!("*{clean_title}*."));
+    if let Some(v) = venue {
+        line.push_str(&format!(" {}.", v.trim_end_matches('.')));
+    }
+    if let Some(d) = doi {
+        let d_clean = d
+            .trim_start_matches("https://doi.org/")
+            .trim_start_matches("http://doi.org/");
+        line.push_str(&format!(" https://doi.org/{d_clean}"));
+    } else if let Some(u) = url {
+        let lower = u.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            line.push_str(&format!(" {u}"));
+        }
+    }
+    line
+}
+
+pub(crate) struct ParsedHtmlImg {
+    pub src: Option<String>,
+    pub alt: String,
+    pub title: Option<String>,
+    pub consumed: usize,
+}
+
+fn unescape_html_attr_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = raw[i + 1..].find(';')
+            && semi_rel <= 32
+        {
+            let entity = &raw[i + 1..i + 1 + semi_rel];
+            let decoded = match entity {
+                "amp" | "AMP" => Some('&'),
+                "lt" | "LT" => Some('<'),
+                "gt" | "GT" => Some('>'),
+                "quot" | "QUOT" => Some('"'),
+                "apos" | "APOS" => Some('\''),
+                "nbsp" | "NBSP" => Some(' '),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    let hex = entity[2..].trim_start_matches('0');
+                    let hex = if hex.is_empty() { "0" } else { hex };
+                    u32::from_str_radix(hex, 16)
+                        .ok()
+                        .filter(|&cp| cp != 0)
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    let dec = entity[1..].trim_start_matches('0');
+                    let dec = if dec.is_empty() { "0" } else { dec };
+                    dec.parse::<u32>()
+                        .ok()
+                        .filter(|&cp| cp != 0)
+                        .and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += 1 + semi_rel + 1;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn has_unclosed_html_img(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            let ticks = count_repeating(bytes, idx, b'`');
+            if let Some(close_pos) = find_closing_ticks(bytes, idx + ticks, ticks) {
+                idx = close_pos + ticks;
+                continue;
+            }
+            idx += ticks;
+            continue;
+        }
+        if bytes[idx] == b'<'
+            && s.get(idx + 1..idx + 4)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+            && s[idx + 4..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_ascii_whitespace() || c == '/')
+        {
+            if let Some(img) = parse_html_img_tag(&s[idx..]) {
+                idx += img.consumed;
+                continue;
+            }
+            return true;
+        }
+        idx += s[idx..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+pub(crate) fn parse_html_img_tag(slice: &str) -> Option<ParsedHtmlImg> {
+    if slice.len() < 5 || slice.as_bytes()[0] != b'<' {
+        return None;
+    }
+    if !slice.get(1..4)?.eq_ignore_ascii_case("img") {
+        return None;
+    }
+    let next_ch = slice[4..].chars().next()?;
+    if !(next_ch.is_ascii_whitespace() || next_ch == '/' || next_ch == '>') {
+        return None;
+    }
+
+    let bytes = slice.as_bytes();
+    let mut k = 4usize;
+    let mut quote: Option<u8> = None;
+    let mut close_gt: Option<usize> = None;
+    while k < bytes.len() {
+        let b = bytes[k];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            close_gt = Some(k);
+            break;
+        }
+        k += slice[k..].chars().next().map_or(1, char::len_utf8);
+    }
+    let gt = close_gt?;
+    let attr_str = &slice[4..gt];
+    let attr_bytes = attr_str.as_bytes();
+    let mut p = 0usize;
+    let mut src: Option<String> = None;
+    let mut alt: Option<String> = None;
+    let mut title: Option<String> = None;
+
+    while p < attr_bytes.len() {
+        while p < attr_bytes.len() && (attr_bytes[p].is_ascii_whitespace() || attr_bytes[p] == b'/')
+        {
+            p += 1;
+        }
+        if p >= attr_bytes.len() {
+            break;
+        }
+        let name_start = p;
+        while p < attr_bytes.len()
+            && !attr_bytes[p].is_ascii_whitespace()
+            && !matches!(attr_bytes[p], b'=' | b'/' | b'"' | b'\'')
+        {
+            p += attr_str[p..].chars().next().map_or(1, char::len_utf8);
+        }
+        if p == name_start {
+            p += attr_str[p..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        let name = &attr_str[name_start..p];
+        while p < attr_bytes.len() && attr_bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let val = if p < attr_bytes.len() && attr_bytes[p] == b'=' {
+            p += 1;
+            while p < attr_bytes.len() && attr_bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < attr_bytes.len() && (attr_bytes[p] == b'"' || attr_bytes[p] == b'\'') {
+                let q = attr_bytes[p];
+                p += 1;
+                let v_start = p;
+                while p < attr_bytes.len() && attr_bytes[p] != q {
+                    p += attr_str[p..].chars().next().map_or(1, char::len_utf8);
+                }
+                let raw_v = &attr_str[v_start..p];
+                if p < attr_bytes.len() {
+                    p += 1;
+                }
+                unescape_html_attr_entities(raw_v)
+            } else {
+                let v_start = p;
+                while p < attr_bytes.len() && !attr_bytes[p].is_ascii_whitespace() {
+                    p += attr_str[p..].chars().next().map_or(1, char::len_utf8);
+                }
+                let mut raw_v = &attr_str[v_start..p];
+                if p == attr_bytes.len() && raw_v.ends_with('/') {
+                    raw_v = &raw_v[..raw_v.len() - 1];
+                }
+                unescape_html_attr_entities(raw_v)
+            }
+        } else {
+            String::new()
+        };
+
+        if name.eq_ignore_ascii_case("src") && src.is_none() {
+            src = Some(val);
+        } else if name.eq_ignore_ascii_case("alt") && alt.is_none() {
+            alt = Some(val);
+        } else if name.eq_ignore_ascii_case("title") && title.is_none() {
+            title = Some(val);
+        }
+    }
+
+    Some(ParsedHtmlImg {
+        src,
+        alt: alt.unwrap_or_default(),
+        title,
+        consumed: gt + 1,
+    })
 }
 
 fn scan_pandoc_citekey(rest: &str) -> Option<usize> {
@@ -1744,11 +2537,19 @@ fn find_closing_ticks(bytes: &[u8], mut pos: usize, tick_len: usize) -> Option<u
     None
 }
 
+fn next_escaped_advance(s: &str, backslash_pos: usize) -> usize {
+    1 + s[backslash_pos + 1..]
+        .chars()
+        .next()
+        .map(char::len_utf8)
+        .unwrap_or(0)
+}
+
 fn find_closing_math(line: &str, mut pos: usize, dollar_len: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     while pos < bytes.len() {
         if bytes[pos] == b'\\' {
-            pos += 2;
+            pos += next_escaped_advance(line, pos);
             continue;
         }
         if bytes[pos] == b'$' {
@@ -1758,7 +2559,7 @@ fn find_closing_math(line: &str, mut pos: usize, dollar_len: usize) -> Option<us
             }
             pos += run;
         } else {
-            pos += 1;
+            pos += line[pos..].chars().next().map(char::len_utf8).unwrap_or(1);
         }
     }
     None
@@ -1780,7 +2581,7 @@ fn parse_md_image(slice: &str) -> Option<(String, String, usize)> {
     let mut depth = 1usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            i += next_escaped_advance(slice, i);
             continue;
         }
         if bytes[i] == b'[' {
@@ -1791,7 +2592,7 @@ fn parse_md_image(slice: &str) -> Option<(String, String, usize)> {
                 break;
             }
         }
-        i += 1;
+        i += slice[i..].chars().next().map(char::len_utf8).unwrap_or(1);
     }
     if depth != 0 || i + 1 >= bytes.len() || bytes[i + 1] != b'(' {
         return None;
@@ -1801,7 +2602,7 @@ fn parse_md_image(slice: &str) -> Option<(String, String, usize)> {
     let mut paren_depth = 1usize;
     while j < bytes.len() {
         if bytes[j] == b'\\' && j + 1 < bytes.len() {
-            j += 2;
+            j += next_escaped_advance(slice, j);
             continue;
         }
         if bytes[j] == b'(' {
@@ -1813,7 +2614,7 @@ fn parse_md_image(slice: &str) -> Option<(String, String, usize)> {
                 return Some((alt, dest, j + 1));
             }
         }
-        j += 1;
+        j += slice[j..].chars().next().map(char::len_utf8).unwrap_or(1);
     }
     None
 }
@@ -1842,7 +2643,7 @@ fn parse_ref_def_line(line: &str) -> Option<(String, String)> {
     let mut i = 1usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            i += next_escaped_advance(trimmed, i);
             continue;
         }
         if bytes[i] == b'[' {
@@ -1851,7 +2652,7 @@ fn parse_ref_def_line(line: &str) -> Option<(String, String)> {
         if bytes[i] == b']' {
             break;
         }
-        i += 1;
+        i += trimmed[i..].chars().next().map(char::len_utf8).unwrap_or(1);
     }
     if i >= bytes.len() || bytes[i] != b']' || bytes.get(i + 1) != Some(&b':') {
         return None;
@@ -1941,7 +2742,7 @@ fn parse_md_ref_image(
     let mut depth = 1usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            i += next_escaped_advance(slice, i);
             continue;
         }
         if bytes[i] == b'[' {
@@ -1952,7 +2753,7 @@ fn parse_md_ref_image(
                 break;
             }
         }
-        i += 1;
+        i += slice[i..].chars().next().map(char::len_utf8).unwrap_or(1);
     }
     if depth != 0 || i >= bytes.len() {
         return None;
@@ -1964,7 +2765,7 @@ fn parse_md_ref_image(
             let mut k = i + 2;
             while k < bytes.len() {
                 if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                    k += 2;
+                    k += next_escaped_advance(slice, k);
                     continue;
                 }
                 if bytes[k] == b'[' {
@@ -1973,7 +2774,7 @@ fn parse_md_ref_image(
                 if bytes[k] == b']' {
                     break;
                 }
-                k += 1;
+                k += slice[k..].chars().next().map(char::len_utf8).unwrap_or(1);
             }
             if k >= bytes.len() || bytes[k] != b']' {
                 return None;
@@ -2843,6 +3644,73 @@ mod tests {
             assert!(!out.markdown.contains("corrupt.png"));
             assert_eq!(out.assets.len(), 1, "only valid.png should be collected for {target:?}");
             assert_eq!(out.assets[0].archive_rel_path, "assets/1_valid.png");
+        }
+    }
+
+    #[test]
+    fn preprocess_intercepts_inline_and_block_html_img_tags_across_all_targets() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let ok_img = root.path().join("ok.png");
+        let secret_img = outside.path().join("secret.png");
+        let db_file = root.path().join("ks.db");
+        std::fs::write(&ok_img, VALID_1X1_PNG).unwrap();
+        std::fs::write(&secret_img, VALID_1X1_PNG).unwrap();
+        std::fs::write(&db_file, b"SQLite format 3\x00SECRET").unwrap();
+
+        let evil_svg = STANDARD.encode(br#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><iframe src="http://127.0.0.1"/></foreignObject></svg>"#);
+
+        let md = format!(
+            concat!(
+                "Inline remote: <img src=\"&#x68;ttps://evil.example/track.png\" alt=\"Track > 1\" />\n\n",
+                "<div>\n  <img\n    src=\"{}\"\n    alt=\"OutsideBlock\" />\n</div>\n\n",
+                "<figure><img src=\"{}\" alt=\"DbBlock\"/></figure>\n\n",
+                "Evil SVG: <img src=\"data:image/svg+xml;base64,{}\" alt=\"EvilSvgHtml\">\n\n",
+                "Allowed: <img src=\"{}\" alt=\"OkHtml\" />\n",
+            ),
+            secret_img.display(),
+            db_file.display(),
+            evil_svg,
+            ok_img.display(),
+        );
+
+        for target in [
+            PreprocessTarget::Markdown,
+            PreprocessTarget::MarkdownZip,
+            PreprocessTarget::PandocDocx,
+            PreprocessTarget::PandocTypst,
+        ] {
+            let out = preprocess_knowstar_doc(
+                &md,
+                &HashMap::new(),
+                false,
+                "en-US",
+                target,
+                Some(root.path()),
+            );
+            assert!(out.warnings.contains(&"asset_skipped".to_string()));
+            assert!(!out.markdown.to_ascii_lowercase().contains("<img"));
+            assert!(!out.markdown.contains("evil.example"));
+            assert!(!out.markdown.contains("secret.png"));
+            assert!(!out.markdown.contains("ks.db"));
+            assert!(!out.markdown.contains(&evil_svg));
+            assert!(out.markdown.contains("[Track > 1]"));
+            assert!(out.markdown.contains("[OutsideBlock]"));
+            assert!(out.markdown.contains("[DbBlock]"));
+            assert!(out.markdown.contains("[EvilSvgHtml]"));
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(out.assets[0].archive_rel_path, "assets/1_ok.png");
         }
     }
 }
