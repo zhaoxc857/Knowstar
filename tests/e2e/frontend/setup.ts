@@ -1393,6 +1393,10 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       ch?.onmessage?.({ type: "ready", material: mat });
       return structuredClone(mat);
     }
+    case "material_scan_paths": {
+      const paths = Array.isArray(args.paths) ? args.paths.map(String) : [];
+      return paths;
+    }
     case "material_list": {
       const implicitIds = new Set(mockState.courses.filter((c) => c.isImplicit).map((c) => c.id));
       return structuredClone(
@@ -3484,6 +3488,8 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     case "app_check_update":
     case "app_install_update":
       return structuredClone(mockState.updateCheckResult);
+    case "app_restart":
+      return undefined;
 
     // Liquid Glass Appearance & Wallpaper Engine
     case "appearance_get":

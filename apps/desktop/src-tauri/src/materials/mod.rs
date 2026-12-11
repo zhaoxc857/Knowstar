@@ -1578,6 +1578,159 @@ pub fn plan_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     Ok(())
 }
 
+const MAX_SCAN_DEPTH: usize = 4;
+const MAX_SCAN_FILES: usize = 200;
+
+fn natural_sort_key(s: &str) -> Vec<(bool, u64, String)> {
+    let mut parts = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            let mut num = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    num.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let parsed = num.parse::<u64>().unwrap_or(u64::MAX);
+            parts.push((true, parsed, num));
+        } else {
+            let mut txt = String::new();
+            while let Some(&ch) = chars.peek() {
+                if !ch.is_ascii_digit() {
+                    txt.extend(ch.to_lowercase());
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            parts.push((false, 0, txt));
+        }
+    }
+    parts
+}
+
+fn is_supported_material_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') || name.starts_with("~$") {
+        return false;
+    }
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    MaterialKind::from_extension(ext).is_ok()
+}
+
+fn collect_materials_from_dir(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<std::path::PathBuf>,
+) -> AppResult<()> {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| AppError::unknown(format!("Failed to read directory '{}': {e}", dir.display())))?;
+
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if meta.is_dir() {
+            subdirs.push(p);
+        } else if meta.is_file() && is_supported_material_file(&p) {
+            files.push(p);
+        }
+    }
+
+    files.sort_by(|a, b| {
+        let ka = natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
+        let kb = natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
+        ka.cmp(&kb)
+    });
+    for f in files {
+        if out.len() >= MAX_SCAN_FILES {
+            return Ok(());
+        }
+        out.push(f);
+    }
+
+    subdirs.sort_by(|a, b| {
+        let ka = natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
+        let kb = natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
+        ka.cmp(&kb)
+    });
+    for sub in subdirs {
+        if out.len() >= MAX_SCAN_FILES {
+            return Ok(());
+        }
+        collect_materials_from_dir(&sub, depth + 1, out)?;
+    }
+
+    Ok(())
+}
+
+/// Expands a mixed list of file paths and directories into naturally-sorted,
+/// deduplicated supported learning material paths (up to depth 4 and 200 files).
+pub fn material_scan_paths(paths: &[String]) -> AppResult<Vec<String>> {
+    let mut results: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in paths {
+        if results.len() >= MAX_SCAN_FILES {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let Ok(meta) = std::fs::metadata(p) else {
+            // Preserve non-existent file paths so material_import can surface file_not_found cleanly
+            if seen.insert(trimmed.to_string()) {
+                results.push(trimmed.to_string());
+            }
+            continue;
+        };
+        if meta.is_dir() {
+            let mut found = Vec::new();
+            collect_materials_from_dir(p, 0, &mut found)?;
+            for item in found {
+                if results.len() >= MAX_SCAN_FILES {
+                    break;
+                }
+                let s = item.to_string_lossy().to_string();
+                if seen.insert(s.clone()) {
+                    results.push(s);
+                }
+            }
+        } else if meta.is_file() && seen.insert(trimmed.to_string()) {
+            results.push(trimmed.to_string());
+        }
+    }
+
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2585,5 +2738,38 @@ mod tests {
         }
         assert!(!pdf_file.exists(), "managed material file copy must be removed on material_delete");
         assert!(!slide_file.exists(), "unreferenced slide image must be removed on material_delete");
+    }
+
+    #[test]
+    fn material_scan_paths_expands_directories_in_natural_order_and_skips_lock_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Lecture 10.pptx"), b"p10").unwrap();
+        std::fs::write(root.join("Lecture 2.pptx"), b"p2").unwrap();
+        std::fs::write(root.join("Lecture 1.pdf"), b"p1").unwrap();
+        std::fs::write(root.join("~$Lecture 2.pptx"), b"lock").unwrap();
+        std::fs::write(root.join("ignore.zip"), b"zip").unwrap();
+        let sub = root.join("Week2");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("notes.md"), b"# notes").unwrap();
+        let hidden = root.join(".hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("secret.pdf"), b"hidden").unwrap();
+
+        let scanned = material_scan_paths(&[root.to_string_lossy().to_string()]).unwrap();
+        let names: Vec<String> = scanned
+            .iter()
+            .map(|p| {
+                Path::new(p)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Lecture 1.pdf", "Lecture 2.pptx", "Lecture 10.pptx", "notes.md"]
+        );
     }
 }

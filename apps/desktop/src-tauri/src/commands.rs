@@ -521,6 +521,11 @@ pub async fn material_import(
 }
 
 #[tauri::command]
+pub fn material_scan_paths(paths: Vec<String>) -> AppResult<Vec<String>> {
+    materials::material_scan_paths(&paths)
+}
+
+#[tauri::command]
 pub fn material_list(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
@@ -1511,9 +1516,19 @@ pub async fn app_check_update(
 #[tauri::command]
 pub async fn app_install_update(
     app: tauri::AppHandle,
-    _state: State<'_, Arc<AppState>>,
+    state: State<'_, Arc<AppState>>,
+    on_event: Channel<updater::UpdateProgressEvent>,
 ) -> AppResult<UpdateCheckResult> {
-    updater::install_update(&app).await
+    let updates_dir = state.data_dir.join("updates");
+    updater::install_update(&app, &updates_dir, move |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn app_restart(app: tauri::AppHandle) -> AppResult<()> {
+    app.restart();
 }
 
 // R1-R5: Research Hub Commands

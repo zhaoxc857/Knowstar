@@ -2,7 +2,15 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertCircle, BookOpenCheck, CheckCircle2, FileUp, FolderOpen, Info } from "lucide-react";
+import {
+  AlertCircle,
+  BookOpenCheck,
+  CheckCircle2,
+  FileUp,
+  FolderInput,
+  FolderOpen,
+  Info,
+} from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner } from "@/components/MaterialWarnings";
@@ -15,6 +23,11 @@ import { cn } from "@/lib/utils";
 interface MaterialImportPanelProps {
   courseId?: string | null;
   compact?: boolean;
+  prominentActions?: boolean;
+  onBeforeBatchImport?: (
+    paths: string[],
+    sourceDir?: string | null,
+  ) => Promise<string | null | undefined> | string | null | undefined;
   onImported?: (material: Material) => void;
   onBatchComplete?: (materials: Material[]) => void;
   onGenerateReviewDoc?: (materials: Material[]) => void;
@@ -29,6 +42,8 @@ function basenameFromPath(rawPath: string): string {
 export function MaterialImportPanel({
   courseId = null,
   compact = false,
+  prominentActions = false,
+  onBeforeBatchImport,
   onImported,
   onBatchComplete,
   onGenerateReviewDoc,
@@ -65,6 +80,7 @@ export function MaterialImportPanel({
   const latestContextRef = useRef({
     courseId,
     enableVision,
+    onBeforeBatchImport,
     onImported,
     onBatchComplete,
     errorText,
@@ -75,12 +91,13 @@ export function MaterialImportPanel({
     latestContextRef.current = {
       courseId,
       enableVision,
+      onBeforeBatchImport,
       onImported,
       onBatchComplete,
       errorText,
       qc,
     };
-  }, [courseId, enableVision, errorText, onBatchComplete, onImported, qc]);
+  }, [courseId, enableVision, errorText, onBatchComplete, onBeforeBatchImport, onImported, qc]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -90,118 +107,163 @@ export function MaterialImportPanel({
     };
   }, []);
 
-  const enqueueImports = useCallback(async (rawPaths: string[]) => {
-    const normalizedPaths = rawPaths.map((p) => p.trim()).filter(Boolean);
-    if (normalizedPaths.length === 0) return;
+  const enqueueImports = useCallback(
+    async (
+      rawPaths: string[],
+      options?: { expandDirectories?: boolean; sourceDir?: string | null },
+    ) => {
+      const normalizedPaths = rawPaths.map((p) => p.trim()).filter(Boolean);
+      if (normalizedPaths.length === 0) return;
 
-    importQueueRef.current.push(...normalizedPaths);
-    if (processingQueueRef.current) {
-      batchTotalRef.current += normalizedPaths.length;
-      if (mountedRef.current) {
-        setBatchProgress((prev) =>
-          prev ? { ...prev, total: batchTotalRef.current } : prev,
-        );
-      }
-      return;
-    }
-
-    processingQueueRef.current = true;
-    batchTotalRef.current = normalizedPaths.length;
-    batchDoneRef.current = 0;
-    batchMaterialsRef.current = [];
-    if (mountedRef.current) {
-      setImporting(true);
-      setImportedBatch([]);
-    }
-
-    try {
-      while (importQueueRef.current.length > 0 && mountedRef.current) {
-        const nextPath = importQueueRef.current.shift()!;
-        batchDoneRef.current += 1;
-        const {
-          courseId: activeCourseId,
-          enableVision: activeVision,
-          onImported: activeOnImported,
-          errorText: activeErrorText,
-          qc: activeQc,
-        } = latestContextRef.current;
-
-        setFilePath(nextPath);
-        setProgress(null);
-        setBatchProgress(
-          batchTotalRef.current > 1
-            ? {
-                current: batchDoneRef.current,
-                total: batchTotalRef.current,
-                fileName: basenameFromPath(nextPath),
-              }
-            : null,
-        );
-        setWarnings([]);
-        setDedupId(null);
-        setReadyMaterial(null);
-        setErrorMsg(null);
-        setLegacyErrorDetail(null);
-
+      let resolvedPaths = normalizedPaths;
+      if (options?.expandDirectories) {
         try {
-          const mat = await api.materialImport(
-            { path: nextPath, courseId: activeCourseId, enableVision: activeVision },
-            (ev: ImportEvent) => {
-              if (!mountedRef.current) return;
-              if (ev.type === "progress") {
-                setProgress({ stage: ev.stage, done: ev.done, total: ev.total });
-              } else if (ev.type === "deduplicated") {
-                setDedupId(ev.materialId);
-              } else if (ev.type === "warning") {
-                setWarnings((prev) => [...prev, { code: ev.code, message: ev.message }]);
-              } else if (ev.type === "ready") {
-                setReadyMaterial(ev.material);
-              } else if (ev.type === "error") {
-                if (ev.code === LEGACY_FORMAT_ERROR_CODE) {
-                  setLegacyErrorDetail(ev.message);
-                } else {
-                  setErrorMsg(
-                    latestContextRef.current.errorText({ code: ev.code, message: ev.message }),
-                  );
-                }
-              }
-            },
-          );
-          if (mat.parseStatus === "ready" && !batchMaterialsRef.current.some((item) => item.id === mat.id)) {
-            batchMaterialsRef.current = [...batchMaterialsRef.current, mat];
+          const scanned = await api.materialScanPaths(normalizedPaths);
+          if (Array.isArray(scanned)) {
+            resolvedPaths = scanned;
           }
-          if (mountedRef.current) {
-            setReadyMaterial((prev) => prev ?? mat);
-            setImportedBatch([...batchMaterialsRef.current]);
-            setFilePath("");
-          }
-          await Promise.all([
-            activeQc.invalidateQueries({ queryKey: ["materials"] }),
-            activeQc.invalidateQueries({ queryKey: ["courses"] }),
-            activeQc.invalidateQueries({ queryKey: ["usageSummary"] }),
-            activeQc.invalidateQueries({ queryKey: ["providerBalance"] }),
-          ]);
-          activeOnImported?.(mat);
-        } catch (err) {
-          if (!mountedRef.current) break;
-          if (isLegacyFormatError(err)) {
-            setLegacyErrorDetail((err as { message: string }).message || "");
-          } else {
-            setErrorMsg(activeErrorText(err));
-          }
+        } catch {
+          // Fallback to raw paths when scan IPC is unavailable (e.g. unit tests)
         }
       }
-      if (mountedRef.current && batchMaterialsRef.current.length > 0) {
-        latestContextRef.current.onBatchComplete?.([...batchMaterialsRef.current]);
+
+      if (resolvedPaths.length === 0) {
+        if (mountedRef.current) {
+          setErrorMsg(t("import.folderEmpty"));
+        }
+        return;
       }
-    } finally {
-      processingQueueRef.current = false;
+
+      let overrideCourseId: string | null | undefined;
+      if (!processingQueueRef.current && latestContextRef.current.onBeforeBatchImport) {
+        try {
+          overrideCourseId = await latestContextRef.current.onBeforeBatchImport(
+            resolvedPaths,
+            options?.sourceDir ?? null,
+          );
+        } catch (err) {
+          if (mountedRef.current) {
+            setErrorMsg(latestContextRef.current.errorText(err));
+          }
+          return;
+        }
+      }
+
+      importQueueRef.current.push(...resolvedPaths);
+      if (processingQueueRef.current) {
+        batchTotalRef.current += resolvedPaths.length;
+        if (mountedRef.current) {
+          setBatchProgress((prev) =>
+            prev ? { ...prev, total: batchTotalRef.current } : prev,
+          );
+        }
+        return;
+      }
+
+      processingQueueRef.current = true;
+      batchTotalRef.current = resolvedPaths.length;
+      batchDoneRef.current = 0;
+      batchMaterialsRef.current = [];
       if (mountedRef.current) {
-        setImporting(false);
-        setBatchProgress(null);
+        setImporting(true);
+        setImportedBatch([]);
       }
-    }
-  }, []);
+
+      try {
+        while (importQueueRef.current.length > 0 && mountedRef.current) {
+          const nextPath = importQueueRef.current.shift()!;
+          batchDoneRef.current += 1;
+          const {
+            courseId: ctxCourseId,
+            enableVision: activeVision,
+            onImported: activeOnImported,
+            errorText: activeErrorText,
+            qc: activeQc,
+          } = latestContextRef.current;
+          const activeCourseId =
+            overrideCourseId !== undefined ? overrideCourseId : ctxCourseId;
+
+          setFilePath(nextPath);
+          setProgress(null);
+          setBatchProgress(
+            batchTotalRef.current > 1
+              ? {
+                  current: batchDoneRef.current,
+                  total: batchTotalRef.current,
+                  fileName: basenameFromPath(nextPath),
+                }
+              : null,
+          );
+          setWarnings([]);
+          setDedupId(null);
+          setReadyMaterial(null);
+          setErrorMsg(null);
+          setLegacyErrorDetail(null);
+
+          try {
+            const mat = await api.materialImport(
+              { path: nextPath, courseId: activeCourseId, enableVision: activeVision },
+              (ev: ImportEvent) => {
+                if (!mountedRef.current) return;
+                if (ev.type === "progress") {
+                  setProgress({ stage: ev.stage, done: ev.done, total: ev.total });
+                } else if (ev.type === "deduplicated") {
+                  setDedupId(ev.materialId);
+                } else if (ev.type === "warning") {
+                  setWarnings((prev) => [...prev, { code: ev.code, message: ev.message }]);
+                } else if (ev.type === "ready") {
+                  setReadyMaterial(ev.material);
+                } else if (ev.type === "error") {
+                  if (ev.code === LEGACY_FORMAT_ERROR_CODE) {
+                    setLegacyErrorDetail(ev.message);
+                  } else {
+                    setErrorMsg(
+                      latestContextRef.current.errorText({ code: ev.code, message: ev.message }),
+                    );
+                  }
+                }
+              },
+            );
+            if (
+              mat.parseStatus === "ready" &&
+              !batchMaterialsRef.current.some((item) => item.id === mat.id)
+            ) {
+              batchMaterialsRef.current = [...batchMaterialsRef.current, mat];
+            }
+            if (mountedRef.current) {
+              setReadyMaterial((prev) => prev ?? mat);
+              setImportedBatch([...batchMaterialsRef.current]);
+              setFilePath("");
+            }
+            await Promise.all([
+              activeQc.invalidateQueries({ queryKey: ["materials"] }),
+              activeQc.invalidateQueries({ queryKey: ["courses"] }),
+              activeQc.invalidateQueries({ queryKey: ["usageSummary"] }),
+              activeQc.invalidateQueries({ queryKey: ["providerBalance"] }),
+            ]);
+            activeOnImported?.(mat);
+          } catch (err) {
+            if (!mountedRef.current) break;
+            if (isLegacyFormatError(err)) {
+              setLegacyErrorDetail((err as { message: string }).message || "");
+            } else {
+              setErrorMsg(activeErrorText(err));
+            }
+          }
+        }
+        if (mountedRef.current && batchMaterialsRef.current.length > 0) {
+          latestContextRef.current.onBatchComplete?.([...batchMaterialsRef.current]);
+        }
+      } finally {
+        processingQueueRef.current = false;
+        if (mountedRef.current) {
+          setImporting(false);
+          setBatchProgress(null);
+        }
+      }
+    },
+    [t],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
@@ -222,7 +284,10 @@ export function MaterialImportPanel({
           } else if (payload.type === "drop") {
             setDragging(false);
             if (payload.paths.length > 0) {
-              void enqueueImports(payload.paths);
+              void enqueueImports(payload.paths, {
+                expandDirectories: true,
+                sourceDir: payload.paths.length === 1 ? payload.paths[0] : null,
+              });
             }
           }
         })
@@ -246,11 +311,12 @@ export function MaterialImportPanel({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (importing) return;
-    void enqueueImports([filePath]);
+    void enqueueImports([filePath], { expandDirectories: true });
   };
 
   const handleBrowse = async () => {
     if (importing) return;
+    setErrorMsg(null);
     try {
       const selected = (await open({
         multiple: true,
@@ -269,6 +335,30 @@ export function MaterialImportPanel({
       if (pickedList.length > 0) {
         setFilePath(pickedList[0]);
         void enqueueImports(pickedList);
+      }
+    } catch (err) {
+      setErrorMsg(errorText(err));
+    }
+  };
+
+  const handleBrowseFolder = async () => {
+    if (importing) return;
+    setErrorMsg(null);
+    try {
+      const selected = (await open({
+        directory: true,
+        multiple: false,
+      })) as string | string[] | null;
+      const pickedDir = Array.isArray(selected)
+        ? selected.find((item): item is string => typeof item === "string" && Boolean(item.trim()))
+        : typeof selected === "string" && selected.trim()
+          ? selected.trim()
+          : null;
+      if (pickedDir) {
+        void enqueueImports([pickedDir], {
+          expandDirectories: true,
+          sourceDir: pickedDir,
+        });
       }
     } catch (err) {
       setErrorMsg(errorText(err));
@@ -295,24 +385,40 @@ export function MaterialImportPanel({
           <span>{dragging ? t("import.dropping") : t("import.dropHint")}</span>
         </div>
 
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={importing}
-            onClick={() => void handleBrowse()}
-            className="shrink-0"
-          >
-            <FolderOpen className="size-4" />
-            {t("import.browse")}
-          </Button>
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <Button
+              type="button"
+              variant={prominentActions ? "default" : "outline"}
+              size="sm"
+              data-testid="import-browse-files-btn"
+              disabled={importing}
+              onClick={() => void handleBrowse()}
+              className="shrink-0"
+            >
+              <FolderOpen className="size-4" />
+              {t("import.browse")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="import-browse-folder-btn"
+              disabled={importing}
+              onClick={() => void handleBrowseFolder()}
+              className="shrink-0"
+            >
+              <FolderInput className="size-4" />
+              {t("import.browseFolder")}
+            </Button>
+          </div>
           <Input
             value={filePath}
             onChange={(e) => setFilePath(e.target.value)}
             placeholder={t("import.pathPlaceholder")}
             aria-label={t("import.pathLabel")}
             disabled={importing}
+            className="min-w-0 flex-1"
           />
           <Button type="submit" size="sm" disabled={importing || !filePath.trim()} className="shrink-0">
             {importing ? t("import.importing") : t("import.start")}

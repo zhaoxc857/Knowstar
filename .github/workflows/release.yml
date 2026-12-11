@@ -153,7 +153,7 @@ jobs:
         with:
           node-version: "24"
           cache: "pnpm"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -221,7 +221,7 @@ jobs:
         with:
           node-version: "24"
           cache: "pnpm"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "apps/desktop/src-tauri -> target"
@@ -377,7 +377,8 @@ jobs:
         with:
           projectPath: apps/desktop
           args: ${{ steps.updater_config.outputs.args }}
-          includeUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.TAURI_SIGNING_PUBLIC_KEY != '' || vars.TAURI_UPDATER_PUBKEY != '') }}
+          uploadUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.TAURI_SIGNING_PUBLIC_KEY != '' || vars.TAURI_UPDATER_PUBKEY != '') }}
+          updaterJsonPreferNsis: true
           tagName: ${{ needs.prepare.outputs.tag_name }}
           releaseName: "智星 KnowStar ${{ needs.prepare.outputs.tag_name }}"
           releaseBody: "See the assets below to download and install KnowStar."
@@ -407,8 +408,8 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, release]
-    if: needs.prepare.outputs.should_release == 'true'
+    needs: [prepare, verify, release]
+    if: always() && needs.prepare.outputs.should_release == 'true' && needs.verify.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

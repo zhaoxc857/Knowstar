@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowUpCircle,
   BookOpen,
+  BookOpenCheck,
   CalendarCheck,
   FileText,
   FlaskConical,
@@ -15,6 +17,7 @@ import {
   Puzzle,
   Settings,
   Sun,
+  X,
 } from "lucide-react";
 import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -23,6 +26,7 @@ import { AppearanceProvider } from "@/app/AppearanceProvider";
 import { preloadRouteForPathname } from "@/app/router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
+import { AppUpdateModal } from "@/components/AppUpdateSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { QuickAppearancePopover } from "@/components/QuickAppearancePopover";
@@ -51,6 +55,7 @@ const NAV = [
   { to: "/", key: "home", icon: Home, end: true },
   { to: "/courses", key: "courses", icon: BookOpen },
   { to: "/files", key: "files", icon: FileText },
+  { to: "/review-studio", key: "reviewStudio", icon: BookOpenCheck },
   { to: "/plans", key: "plans", icon: CalendarCheck },
   { to: "/research", key: "research", icon: GraduationCap },
   { to: "/skills", key: "skills", icon: Puzzle },
@@ -68,10 +73,20 @@ export function AppShell() {
   const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
   const [autoOnboardingActive, setAutoOnboardingActive] = useState(false);
   const [dismissedAutoOnboarding, setDismissedAutoOnboarding] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
 
   const providersQuery = useQuery({
     queryKey: ["providers"],
     queryFn: async () => (await api.providersList()) ?? [],
+  });
+
+  const updateQuery = useQuery({
+    queryKey: ["appUpdateCheck"],
+    queryFn: async () => (await api.appCheckUpdate()) ?? null,
+    staleTime: 60 * 60 * 1000,
+    retry: false,
+    refetchOnWindowFocus: false,
   });
 
   useEffect(() => {
@@ -132,6 +147,9 @@ export function AppShell() {
     if (p.startsWith("/courses")) return { key: "courses" as const, icon: BookOpen };
     if (p.startsWith("/files") || p.startsWith("/reader") || p.startsWith("/artifacts")) {
       return { key: "files" as const, icon: FileText };
+    }
+    if (p.startsWith("/review-studio")) {
+      return { key: "reviewStudio" as const, icon: BookOpenCheck };
     }
     if (p.startsWith("/plans")) return { key: "plans" as const, icon: CalendarCheck };
     if (p.startsWith("/research")) return { key: "research" as const, icon: GraduationCap };
@@ -238,6 +256,53 @@ export function AppShell() {
           </button>
         </div>
 
+        {updateQuery.data?.status === "available" &&
+          updateQuery.data.latestVersion &&
+          dismissedUpdateVersion !== updateQuery.data.latestVersion && (
+            <div className="mb-2 shrink-0">
+              <div
+                className={cn(
+                  "flex items-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 text-xs text-emerald-800 dark:text-emerald-200",
+                  collapsed ? "justify-center p-1" : "justify-between gap-1 px-2 py-1.5",
+                )}
+              >
+                <button
+                  type="button"
+                  data-testid="sidebar-update-pill"
+                  title={t("settings.sidebarUpdatePill", {
+                    version: updateQuery.data.latestVersion,
+                  })}
+                  onClick={() => setUpdateModalOpen(true)}
+                  className={cn(
+                    "relative flex min-w-0 flex-1 items-center text-left font-medium transition-opacity hover:opacity-85",
+                    collapsed ? "justify-center p-1" : "gap-1.5",
+                  )}
+                >
+                  <ArrowUpCircle className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span className={collapsed ? "sr-only" : "truncate"}>
+                    {t("settings.sidebarUpdatePill", {
+                      version: updateQuery.data.latestVersion,
+                    })}
+                  </span>
+                  {collapsed && (
+                    <span className="absolute top-0.5 right-0.5 size-2 rounded-full bg-emerald-500" />
+                  )}
+                </button>
+                {!collapsed && (
+                  <button
+                    type="button"
+                    data-testid="sidebar-update-dismiss"
+                    aria-label={t("common.close")}
+                    onClick={() => setDismissedUpdateVersion(updateQuery.data?.latestVersion ?? null)}
+                    className="rounded p-0.5 text-emerald-700/75 hover:bg-emerald-500/20 hover:text-emerald-900 dark:text-emerald-300/75 dark:hover:text-emerald-100"
+                  >
+                    <X className="size-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
         <ModelQuotaCard compact={collapsed} />
 
         <div
@@ -338,6 +403,11 @@ export function AppShell() {
           setAutoOnboardingActive(false);
           setDismissedAutoOnboarding(true);
         }}
+      />
+      <AppUpdateModal
+        isOpen={updateModalOpen}
+        onClose={() => setUpdateModalOpen(false)}
+        updateResult={updateQuery.data ?? null}
       />
     </div>
   );

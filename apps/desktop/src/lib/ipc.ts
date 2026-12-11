@@ -277,6 +277,8 @@ export const api = {
       onEvent: channel,
     });
   },
+  materialScanPaths: (paths: string[]) =>
+    invoke<string[]>("material_scan_paths", { paths }),
   materialList: (params?: { courseId?: string | null; onlyImplicit?: boolean }) =>
     invoke<Material[]>("material_list", {
       courseId: params?.courseId ?? null,
@@ -612,7 +614,14 @@ export const api = {
   diagnosticsExportBundle: (outputPath: string) =>
     invoke<DiagnosticsExportResult>("diagnostics_export_bundle", { outputPath }),
   appCheckUpdate: () => invoke<UpdateCheckResult>("app_check_update"),
-  appInstallUpdate: () => invoke<UpdateCheckResult>("app_install_update"),
+  appInstallUpdate: (onProgress?: (ev: UpdateProgressEvent) => void) => {
+    const channel = new Channel<UpdateProgressEvent>();
+    if (onProgress) {
+      channel.onmessage = onProgress;
+    }
+    return invoke<UpdateCheckResult>("app_install_update", { onEvent: channel });
+  },
+  appRestart: () => invoke<void>("app_restart"),
 
   // R1-R5: Research Hub
   researchProjectList: () => invoke<ResearchProjectView[]>("research_project_list"),
@@ -1802,11 +1811,30 @@ export interface DiagnosticsExportResult {
 }
 
 export interface UpdateCheckResult {
-  status: "unconfigured" | "up_to_date" | "available" | "error" | string;
+  status:
+    | "unconfigured"
+    | "up_to_date"
+    | "available"
+    | "installed"
+    | "installer_launched"
+    | "error"
+    | string;
   currentVersion: string;
   latestVersion: string | null;
   notes: string | null;
   message: string | null;
+  releaseUrl?: string | null;
+  assetName?: string | null;
+  assetSize?: number | null;
+  installerPath?: string | null;
+  updateMode?: "tauri_updater" | "github_release" | string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "checking" | "downloading" | "verifying" | "launching" | "installed" | string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
 }
 
 // R1-R5: Research Hub DTOs

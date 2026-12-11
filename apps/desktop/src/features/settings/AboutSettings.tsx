@@ -1,6 +1,7 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { CheckCircle2, Cpu, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { AppUpdateCard } from "@/components/AppUpdateSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -21,6 +22,11 @@ export function AboutSettings() {
       <CardContent className="grid gap-4 pt-5 text-sm sm:grid-cols-[200px_1fr] sm:items-center">
         <span className="text-muted-foreground">{t("settings.about.version")}</span>
         <span>{info.data?.version ?? "—"}</span>
+
+        <span className="text-muted-foreground">{t("settings.updaterTitle")}</span>
+        <div>
+          <AppUpdateCard testIdPrefix="about" variant="inline" />
+        </div>
 
         <span className="text-muted-foreground">{t("settings.about.dataDir")}</span>
         <code className="break-all rounded bg-muted px-2 py-1 text-xs">{info.data?.dataDir ?? "—"}</code>

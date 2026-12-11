@@ -13,6 +13,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { AppUpdateCard } from "@/components/AppUpdateSection";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -27,7 +28,7 @@ import { useSettings } from "@/app/useSettings";
 import { dispatchOpenOnboarding } from "@/features/onboarding/OnboardingModal";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
 import { useErrorText } from "@/lib/errors";
-import { api, type SidecarProgress, type Theme, type UpdateCheckResult } from "@/lib/ipc";
+import { api, type SidecarProgress, type Theme } from "@/lib/ipc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
@@ -42,10 +43,6 @@ export function GeneralSettings() {
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [diagnosticsSuccess, setDiagnosticsSuccess] = useState<string | null>(null);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
-  const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
-  const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
   const [downloadingModels, setDownloadingModels] = useState(false);
   const [modelProgress, setModelProgress] = useState<SidecarProgress | null>(null);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
@@ -131,35 +128,6 @@ export function GeneralSettings() {
       setDiagnosticsError(errorText(err));
     } finally {
       setExportingDiagnostics(false);
-    }
-  };
-
-  const handleCheckUpdates = async () => {
-    if (checkingUpdates) return;
-    setCheckingUpdates(true);
-    setUpdateResult(null);
-    setUpdateErrorMsg(null);
-    try {
-      const res = await api.appCheckUpdate();
-      setUpdateResult(res);
-    } catch (err) {
-      setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
-    } finally {
-      setCheckingUpdates(false);
-    }
-  };
-
-  const handleInstallUpdate = async () => {
-    if (installingUpdate) return;
-    setInstallingUpdate(true);
-    setUpdateErrorMsg(null);
-    try {
-      const res = await api.appInstallUpdate();
-      setUpdateResult(res);
-    } catch (err) {
-      setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
-    } finally {
-      setInstallingUpdate(false);
     }
   };
 
@@ -556,74 +524,7 @@ export function GeneralSettings() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <CardTitle className="text-base">{t("settings.updaterTitle")}</CardTitle>
-            <CardDescription>{t("settings.updaterDesc")}</CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {updateResult?.status === "available" && (
-              <Button
-                type="button"
-                size="sm"
-                data-testid="settings-install-update"
-                disabled={installingUpdate}
-                onClick={() => void handleInstallUpdate()}
-              >
-                {installingUpdate ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Download className="size-3.5" />
-                )}
-                {installingUpdate ? t("settings.installingUpdate") : t("settings.installUpdate")}
-              </Button>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="settings-check-updates"
-              disabled={checkingUpdates || installingUpdate}
-              onClick={() => void handleCheckUpdates()}
-            >
-              {checkingUpdates ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="size-3.5" />
-              )}
-              {checkingUpdates ? t("settings.checkingUpdates") : t("settings.checkUpdates")}
-            </Button>
-          </div>
-        </CardHeader>
-        {(updateResult || updateErrorMsg) && (
-          <CardContent>
-            <div
-              role={updateResult?.status === "error" || updateErrorMsg ? "alert" : "status"}
-              data-testid="settings-update-status"
-              className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-foreground"
-            >
-              {updateErrorMsg
-                ? updateErrorMsg
-                : updateResult?.status === "unconfigured"
-                  ? t("settings.updateUnconfigured")
-                  : updateResult?.status === "up_to_date"
-                    ? t("settings.updateUpToDate", { version: updateResult.currentVersion })
-                    : updateResult?.status === "installed"
-                      ? t("settings.updateInstalled", {
-                          version: updateResult.latestVersion ?? updateResult.currentVersion,
-                        })
-                      : updateResult?.status === "available"
-                        ? t("settings.updateAvailable", {
-                            version: updateResult.latestVersion ?? updateResult.currentVersion,
-                          })
-                        : t("settings.updateError", {
-                            message: updateResult?.message ?? t("errors.unknown"),
-                          })}
-            </div>
-          </CardContent>
-        )}
-      </Card>
+      <AppUpdateCard />
     </div>
   );
 }

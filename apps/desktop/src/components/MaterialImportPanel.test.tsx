@@ -304,4 +304,46 @@ describe("MaterialImportPanel", () => {
       "mat_2",
     ]);
   });
+
+  it("supports one-click folder import via materialScanPaths and reports empty folders clearly", async () => {
+    vi.mocked(open).mockResolvedValueOnce("C:\\course\\AllSlides");
+    const scanSpy = vi
+      .spyOn(api, "materialScanPaths")
+      .mockResolvedValueOnce([
+        "C:\\course\\AllSlides\\Ch1.pptx",
+        "C:\\course\\AllSlides\\Ch2.pdf",
+      ]);
+
+    const importedPaths: string[] = [];
+    vi.spyOn(api, "materialImport").mockImplementation(async (params) => {
+      importedPaths.push(params.path);
+      return {
+        ...SAMPLE_MAT,
+        id: `mat_folder_${importedPaths.length}`,
+        filePath: params.path,
+        title: `File ${importedPaths.length}`,
+      };
+    });
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    fireEvent.click(screen.getByTestId("import-browse-folder-btn"));
+
+    await waitFor(() => expect(importedPaths).toHaveLength(2));
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ directory: true }));
+    expect(scanSpy).toHaveBeenCalledWith(["C:\\course\\AllSlides"]);
+    expect(importedPaths).toEqual([
+      "C:\\course\\AllSlides\\Ch1.pptx",
+      "C:\\course\\AllSlides\\Ch2.pdf",
+    ]);
+
+    // Empty folder shows helpful error notice
+    vi.mocked(open).mockResolvedValueOnce("C:\\course\\EmptyDir");
+    scanSpy.mockResolvedValueOnce([]);
+    fireEvent.click(screen.getByTestId("import-browse-folder-btn"));
+    expect(await screen.findByTestId("import-error")).toHaveTextContent("未找到支持的课本或课件");
+  });
 });
