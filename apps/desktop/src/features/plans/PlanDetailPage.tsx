@@ -1,11 +1,13 @@
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, CalendarCheck, ExternalLink, FileText, Sparkles } from "lucide-react";
+import { ArrowLeft, BookOpenCheck, CalendarCheck, ExternalLink, FileText, Sparkles } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
 import { GenerationPanel } from "@/components/GenerationPanel";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
+import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SearchPanel } from "@/components/SearchPanel";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
 import { PlanSchedulePanel } from "@/features/plans/PlanSchedulePanel";
@@ -39,6 +41,7 @@ export function PlanDetailPage() {
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
 
   const rawTab = searchParams.get("tab") ?? "";
   const activeTab: PlanTab = (PLAN_TABS as readonly string[]).includes(rawTab)
@@ -89,6 +92,7 @@ export function PlanDetailPage() {
   const linkedMaterials = plan.materialIds
     .map((id) => materialMap.get(id))
     .filter((m): m is NonNullable<typeof m> => Boolean(m));
+  const readyLinkedMaterials = linkedMaterials.filter((m) => m.parseStatus === "ready");
   const linkedCourse = plan.courseId
     ? coursesQuery.data?.find((c) => c.id === plan.courseId)
     : undefined;
@@ -107,23 +111,35 @@ export function PlanDetailPage() {
         title={plan.title}
         description={plan.goal ?? undefined}
         actions={
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="plan-ask-tutor-btn"
-            onClick={() =>
-              openTutor({
-                scopeType: "plan",
-                scopeId: plan.id,
-                materialId: null,
-                label: plan.title,
-              })
-            }
-          >
-            <Sparkles className="size-3.5 text-primary" />
-            {t("tutor.askAction")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="plan-generate-review-doc-btn"
+              disabled={readyLinkedMaterials.length === 0}
+              onClick={() => setReviewModalOpen(true)}
+            >
+              <BookOpenCheck className="size-3.5" />
+              {t("review.studyGuide.ctaButton")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="plan-ask-tutor-btn"
+              onClick={() =>
+                openTutor({
+                  scopeType: "plan",
+                  scopeId: plan.id,
+                  materialId: null,
+                  label: plan.title,
+                })
+              }
+            >
+              <Sparkles className="size-3.5 text-primary" />
+              {t("tutor.askAction")}
+            </Button>
+          </div>
         }
       />
 
@@ -285,6 +301,15 @@ export function PlanDetailPage() {
       )}
 
       {activeTab === "schedule" && <PlanSchedulePanel plan={plan} />}
+
+      <ReviewDocGeneratorModal
+        isOpen={reviewModalOpen}
+        onClose={() => setReviewModalOpen(false)}
+        scopeKind="plan"
+        scopeId={plan.id}
+        scopeLabel={plan.title}
+        materials={linkedMaterials}
+      />
     </div>
   );
 }

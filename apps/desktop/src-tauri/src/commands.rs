@@ -753,6 +753,15 @@ pub struct RunSkillCommandInput {
 }
 
 #[tauri::command]
+pub fn skill_recommend_for_review(
+    state: State<'_, Arc<AppState>>,
+    req: skills::ReviewSkillRecommendRequest,
+) -> AppResult<skills::ReviewSkillRecommendation> {
+    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    skills::recommend_review_skills(&conn, &req)
+}
+
+#[tauri::command]
 pub fn skill_estimate_cost(
     state: State<'_, Arc<AppState>>,
     req: RunSkillCommandInput,

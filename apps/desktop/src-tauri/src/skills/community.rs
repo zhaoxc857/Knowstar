@@ -187,7 +187,7 @@ pub const COMMUNITY_SKILLS: &[CommunitySkillAsset] = &[
     CommunitySkillAsset {
         slug: "community.markdown-mermaid-writing",
         version: "1.3",
-        stage: "learn",
+        stage: "any",
         scope: DEFAULT_SCOPE,
         name_zh: "Mermaid 结构化图表写作",
         name_en: "Markdown & Mermaid Writing",

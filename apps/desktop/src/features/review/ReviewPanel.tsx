@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
   BookOpen,
+  BookOpenCheck,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -16,6 +17,7 @@ import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { DocRenderer } from "@/components/DocRenderer";
 import { ExportModal } from "@/components/ExportModal";
+import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -90,6 +92,11 @@ export function ReviewPanel({
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedCramId, setSelectedCramId] = useState<string>("");
   const [cramExportOpen, setCramExportOpen] = useState(false);
+  const [studyGuideModalOpen, setStudyGuideModalOpen] = useState(false);
+  const readyMaterials = useMemo(
+    () => materials.filter((m) => m.parseStatus === "ready"),
+    [materials],
+  );
 
   const dueCardsQuery = useQuery({
     queryKey: [
@@ -552,18 +559,31 @@ export function ReviewPanel({
               <p className="text-xs text-muted-foreground">{t("review.cram.desc")}</p>
             </div>
 
-            <Button
-              type="button"
-              size="sm"
-              data-testid="review-generate-cram-btn"
-              disabled={generateCramMutation.isPending}
-              onClick={() => generateCramMutation.mutate()}
-            >
-              <Sparkles className="size-4" />
-              {generateCramMutation.isPending
-                ? t("review.cram.generating")
-                : t("review.cram.generate")}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                data-testid="review-generate-study-guide-btn"
+                disabled={readyMaterials.length === 0}
+                onClick={() => setStudyGuideModalOpen(true)}
+              >
+                <BookOpenCheck className="size-4" />
+                {t("review.studyGuide.generateAction")}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="review-generate-cram-btn"
+                disabled={generateCramMutation.isPending}
+                onClick={() => generateCramMutation.mutate()}
+              >
+                <Sparkles className="size-4" />
+                {generateCramMutation.isPending
+                  ? t("review.cram.generating")
+                  : t("review.cram.generate")}
+              </Button>
+            </div>
           </div>
 
           {cramArtifactsQuery.isLoading ? (
@@ -580,18 +600,25 @@ export function ReviewPanel({
             <Card>
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Select
-                    aria-label={t("review.cram.selectArtifact")}
-                    value={activeCramId}
-                    onChange={(e) => setSelectedCramId(e.target.value)}
-                    className="h-8 max-w-sm text-xs"
-                  >
-                    {cramArtifacts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.title}
-                      </option>
-                    ))}
-                  </Select>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <Select
+                      aria-label={t("review.cram.selectArtifact")}
+                      value={activeCramId}
+                      onChange={(e) => setSelectedCramId(e.target.value)}
+                      className="h-8 max-w-sm text-xs"
+                    >
+                      {cramArtifacts.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.title}
+                        </option>
+                      ))}
+                    </Select>
+                    {cramDetailQuery.data?.summary.skillId && (
+                      <Badge className="bg-muted text-[10px]">
+                        {cramDetailQuery.data.summary.skillId}
+                      </Badge>
+                    )}
+                  </div>
 
                   {activeCramId && (
                     <div className="flex items-center gap-2">
@@ -644,6 +671,14 @@ export function ReviewPanel({
               artifacts={[cramDetailQuery.data.summary]}
             />
           )}
+
+          <ReviewDocGeneratorModal
+            isOpen={studyGuideModalOpen}
+            onClose={() => setStudyGuideModalOpen(false)}
+            scopeKind={scopeKind}
+            scopeId={scopeId}
+            materials={materials}
+          />
         </div>
       )}
     </div>

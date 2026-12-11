@@ -2,6 +2,7 @@ pub mod community;
 pub mod executor;
 pub mod loader;
 pub mod package;
+pub mod recommend;
 pub mod registry;
 pub mod research_registry;
 pub mod template;
@@ -18,4 +19,8 @@ pub use loader::{
 pub use package::{
     SkillPackageExportResult, SkillPackageImportResult, SkillPackageManifest, export_ksskill,
     export_ksskill_from_conn, import_ksskill, import_ksskill_to_conn,
+};
+pub use recommend::{
+    RecommendedSkillItem, ReviewScopeStats, ReviewSkillRecommendRequest,
+    ReviewSkillRecommendation, recommend_review_skills,
 };

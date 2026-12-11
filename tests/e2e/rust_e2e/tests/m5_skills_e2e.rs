@@ -171,12 +171,16 @@ fn t1_m5_01_1_migration_0006_seeds_12_builtins_and_skill_get() {
 
     let skills = skill_list(&conn).unwrap();
     let builtins: Vec<_> = skills.iter().filter(|s| s.source == "builtin").collect();
-    assert_eq!(builtins.len(), 13, "Expected 13 seeded built-in skills");
+    assert_eq!(builtins.len(), 14, "Expected 14 seeded built-in skills");
     assert!(
         builtins
             .iter()
             .any(|s| s.id == "ks.practice.transfer-challenge"),
         "Expected ks.practice.transfer-challenge in seeded built-in skills"
+    );
+    assert!(
+        builtins.iter().any(|s| s.id == "ks.review.study-guide"),
+        "Expected ks.review.study-guide in seeded built-in skills"
     );
 
     let det = skill_get(&conn, "ks.learn.lecture-notes").unwrap();

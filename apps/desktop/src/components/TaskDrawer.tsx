@@ -105,6 +105,7 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
     case "ks.learn.lecture-notes":
     case "ks.preview.guide":
     case "ks.review.cram-sheet":
+    case "ks.review.study-guide":
       invalidate("artifacts");
       return;
     case "ks.preview.prereq-check":

@@ -1260,16 +1260,14 @@ fn scheduler_edge_cases_and_completed_preservation() {
     let (course_id, mat_id, _, kp1_id, kp2_id) = seed_course_with_kps_and_chunks(&conn);
 
     let now = now_millis();
-    let today_ymd = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)
+    let today_date = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)
         .unwrap()
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let today_ymd = today_date.format("%Y-%m-%d").to_string();
+    let yesterday_ymd = (today_date - chrono::Duration::days(1))
         .format("%Y-%m-%d")
         .to_string();
-    let yesterday_ymd = (chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now)
-        .unwrap()
-        .date_naive()
-        - chrono::Duration::days(1))
-    .format("%Y-%m-%d")
-    .to_string();
 
     // 1. Past deadline compresses all tasks into 1 day (today)
     let past_plan = plan_upsert(

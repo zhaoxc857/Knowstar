@@ -1374,8 +1374,10 @@ describe("R1–R5 Research Hub Frontend E2E", () => {
       fireEvent.change(screen.getByTestId("library-search-input"), {
         target: { value: "Paged Paper 01" },
       });
-      expect(await screen.findByTestId("library-paper-p-1")).toBeInTheDocument();
-      expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByTestId("library-paper-p-1")).toBeInTheDocument();
+        expect(screen.queryByTestId("library-pagination")).not.toBeInTheDocument();
+      });
       expect(mockInvoke).not.toHaveBeenCalledWith(
         "research_paper_list",
         expect.objectContaining({

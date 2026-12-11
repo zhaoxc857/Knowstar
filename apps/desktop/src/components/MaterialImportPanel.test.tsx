@@ -261,4 +261,47 @@ describe("MaterialImportPanel", () => {
       }
     }
   });
+
+  it("supports multi-select courseware dialog and exposes direct review doc CTA after import", async () => {
+    vi.mocked(open).mockResolvedValueOnce([
+      "C:\\course\\Lecture01.pptx",
+      "C:\\course\\Lecture02.pptx",
+    ]);
+
+    const importedPaths: string[] = [];
+    vi.spyOn(api, "materialImport").mockImplementation(async (params) => {
+      importedPaths.push(params.path);
+      return {
+        ...SAMPLE_MAT,
+        id: `mat_${importedPaths.length}`,
+        kind: "pptx",
+        title: `Lecture0${importedPaths.length}.pptx`,
+        filePath: params.path,
+      };
+    });
+
+    const onGenerateReviewDoc = vi.fn();
+    renderWithProviders(
+      <MaterialImportPanel courseId="c1" onGenerateReviewDoc={onGenerateReviewDoc} />,
+      {
+        route: "/courses/c1",
+        path: "/courses/:courseId",
+      },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
+
+    await waitFor(() => expect(importedPaths).toHaveLength(2));
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ multiple: true }));
+
+    const cta = await screen.findByTestId("import-review-doc-cta");
+    expect(cta).toHaveTextContent("2");
+
+    fireEvent.click(screen.getByTestId("import-generate-review-doc-btn"));
+    expect(onGenerateReviewDoc).toHaveBeenCalledTimes(1);
+    expect(onGenerateReviewDoc.mock.calls[0][0].map((m: Material) => m.id)).toEqual([
+      "mat_1",
+      "mat_2",
+    ]);
+  });
 });

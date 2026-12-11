@@ -1759,6 +1759,76 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       delete mockState.skillDetails[slug];
       return undefined;
     }
+    case "skill_recommend_for_review": {
+      const req = (args.req ?? args) as {
+        scopeKind?: string;
+        scopeId?: string;
+        outLang?: string | null;
+        goalHint?: string | null;
+      };
+      const goal = String(req.goalHint ?? "").toLowerCase();
+      const wantsCram = goal.includes("cram") || goal.includes("速记") || goal.includes("冲刺");
+      const primarySkillId = wantsCram ? "ks.review.cram-sheet" : "ks.review.study-guide";
+      return {
+        primarySkillId,
+        primaryReason: wantsCram
+          ? "High-density cram sheet recommendation"
+          : "Full textbook/courseware study guide recommendation",
+        recommendedDetail: "standard",
+        primaryCandidates: [
+          {
+            skillId: "ks.review.study-guide",
+            name: "全套资料系统复习文档",
+            source: "builtin",
+            enabled: true,
+            autoSelected: !wantsCram,
+            reason: "Unit Map-Reduce review study guide with concept map and active recall",
+            score: wantsCram ? 80 : 106,
+          },
+          {
+            skillId: "ks.review.cram-sheet",
+            name: "考前速记一页纸",
+            source: "builtin",
+            enabled: true,
+            autoSelected: wantsCram,
+            reason: "High-yield one-page cram sheet",
+            score: wantsCram ? 120 : 74,
+          },
+        ],
+        addonCandidates: [
+          {
+            skillId: "community.markdown-mermaid-writing",
+            name: "Mermaid 结构化图表写作",
+            source: "community",
+            enabled: false,
+            autoSelected: true,
+            reason: "Visual concept maps and flowcharts",
+            score: 94,
+          },
+          {
+            skillId: "community.i-have-adhd",
+            name: "ADHD 友好结构化输出",
+            source: "community",
+            enabled: false,
+            autoSelected: true,
+            reason: "Digestible chunking and time estimates",
+            score: 90,
+          },
+        ],
+        scopeStats: {
+          materialCount: mockState.materials.length,
+          totalPages: mockState.materials.reduce((sum, m) => sum + (m.pageCount || 0), 0),
+          sectionCount: Object.values(mockState.details).reduce(
+            (sum, d) => sum + (d.sections?.length ?? 0),
+            0,
+          ),
+          kinds: Array.from(new Set(mockState.materials.map((m) => m.kind))),
+          hasFormulas: true,
+          weakKpCount: 0,
+          openMistakeCount: 0,
+        },
+      };
+    }
     case "skill_estimate_cost": {
       if (mockState.taskErrorCode) {
         throw { code: mockState.taskErrorCode, message: `Mocked task error: ${mockState.taskErrorCode}` };

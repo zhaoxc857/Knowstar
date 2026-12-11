@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, BookOpen, ExternalLink, FileText, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, BookOpen, BookOpenCheck, ExternalLink, FileText, Sparkles, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
@@ -9,6 +9,7 @@ import { ConfirmModal } from "@/components/ConfirmModal";
 import { GenerationPanel } from "@/components/GenerationPanel";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
+import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SearchPanel } from "@/components/SearchPanel";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
 import { PracticePanel } from "@/features/practice/PracticePanel";
@@ -51,6 +52,16 @@ export function CourseDetailPage() {
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<Material | null>(null);
+  const [reviewModalOpen, setReviewModalOpen] = useState(false);
+
+  const openReviewDocParam = searchParams.get("openReviewDoc") === "1";
+  useEffect(() => {
+    if (!openReviewDocParam) return;
+    setReviewModalOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("openReviewDoc");
+    setSearchParams(next, { replace: true });
+  }, [openReviewDocParam, searchParams, setSearchParams]);
 
   const coursesQuery = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
@@ -131,6 +142,7 @@ export function CourseDetailPage() {
   const course = coursesQuery.data?.find((c) => c.id === courseId);
   const otherCourses = (coursesQuery.data ?? []).filter((c) => c.id !== courseId);
   const materials = materialsQuery.data ?? [];
+  const readyMaterials = materials.filter((m) => m.parseStatus === "ready");
 
   if (coursesQuery.isLoading || materialsQuery.isLoading) {
     return <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>;
@@ -169,22 +181,34 @@ export function CourseDetailPage() {
         title={course.title}
         description={course.description ?? undefined}
         actions={
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="course-ask-tutor-btn"
-            onClick={() =>
-              openTutor({
-                scopeType: "course",
-                scopeId: course.id,
-                label: course.title,
-              })
-            }
-          >
-            <Sparkles className="size-3.5 text-primary" />
-            {t("tutor.askAction")}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="course-generate-review-doc-btn"
+              disabled={readyMaterials.length === 0}
+              onClick={() => setReviewModalOpen(true)}
+            >
+              <BookOpenCheck className="size-3.5" />
+              {t("review.studyGuide.ctaButton")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="course-ask-tutor-btn"
+              onClick={() =>
+                openTutor({
+                  scopeType: "course",
+                  scopeId: course.id,
+                  label: course.title,
+                })
+              }
+            >
+              <Sparkles className="size-3.5 text-primary" />
+              {t("tutor.askAction")}
+            </Button>
+          </div>
         }
       />
 
@@ -212,7 +236,39 @@ export function CourseDetailPage() {
 
       {activeTab === "materials" && (
         <>
-          <MaterialImportPanel courseId={course.id} />
+          <MaterialImportPanel
+            courseId={course.id}
+            onGenerateReviewDoc={() => setReviewModalOpen(true)}
+          />
+
+          {readyMaterials.length > 0 && (
+            <div
+              data-testid="course-review-doc-banner"
+              className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/25 px-4 py-3"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  <BookOpenCheck className="size-4 shrink-0 text-primary" />
+                  <span>
+                    {t("review.studyGuide.courseBannerTitle", { count: readyMaterials.length })}
+                  </span>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {t("review.studyGuide.courseBannerDesc")}
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                data-testid="course-banner-generate-review-btn"
+                onClick={() => setReviewModalOpen(true)}
+                className="shrink-0"
+              >
+                <Sparkles className="size-3.5" />
+                {t("review.studyGuide.ctaButton")}
+              </Button>
+            </div>
+          )}
 
           {actionError && (
             <div
@@ -398,6 +454,15 @@ export function CourseDetailPage() {
           }}
         />
       )}
+
+      <ReviewDocGeneratorModal
+        isOpen={reviewModalOpen}
+        onClose={() => setReviewModalOpen(false)}
+        scopeKind="course"
+        scopeId={course.id}
+        scopeLabel={course.title}
+        materials={materials}
+      />
 
       <ConfirmModal
         isOpen={Boolean(confirmDeleteMaterial)}

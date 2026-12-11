@@ -4089,3 +4089,186 @@ output:
     let art = artifact_get(&conn, &aid).unwrap();
     assert!(art.content_md.contains("Verified Accuracy = 95.1% (N001)."));
 }
+
+#[tokio::test]
+async fn review_study_guide_multi_courseware_map_reduce_with_addons_and_empty_guard() {
+    let data_dir = tempdir().unwrap();
+    let conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    crate::skills::seed_community_skills(&conn).unwrap();
+    crate::skills::skill_toggle(&conn, "community.markdown-mermaid-writing", true).unwrap();
+    crate::skills::skill_toggle(&conn, "community.i-have-adhd", true).unwrap();
+
+    let empty_course = course_create(&conn, "Empty Course", None).unwrap();
+    let course = course_create(&conn, "Algorithms Full Courseware", None).unwrap();
+    let now = now_millis();
+
+    for (idx, (mid, title, text)) in [
+        (
+            "mat_slide_1",
+            "Lecture 1 Sorting.pptx",
+            "Merge sort runs in O(n log n) worst-case time via divide and conquer.",
+        ),
+        (
+            "mat_slide_2",
+            "Lecture 2 Dynamic Programming.pptx",
+            "Optimal substructure and overlapping subproblems define dynamic programming.",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pptx', ?3, ?4, ?5, 16, 'ready', ?6, ?6)",
+            params![mid, course.id, title, format!("/tmp/{mid}.pptx"), format!("sha_{mid}"), now + idx as i64],
+        )
+        .unwrap();
+        let sid = format!("sec_{mid}");
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES (?1, ?2, NULL, 0, 1, ?3, 1, 16)",
+            params![sid, mid, title],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+             VALUES (?1, ?2, ?3, 0, 3, 4, ?4, 48)",
+            params![format!("chk_{mid}"), mid, sid, text],
+        )
+        .unwrap();
+    }
+
+    let captured_prompts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_ref = Arc::clone(&captured_prompts);
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let msgs = body
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n---\n")
+                })
+                .unwrap_or_default();
+            captured_ref.lock().unwrap().push(msgs.clone());
+
+            let reply = if msgs.contains("全局复习总览") || msgs.contains("Executive Review Overview") {
+                "# Algorithms — Comprehensive Review Guide\n\n```mermaid\nflowchart TD\nA[\"Sorting\"] --> B[\"Dynamic Programming\"]\n```\n\n- Master index [[cite:chk_mat_slide_1|p.3]] & [[cite:chk_mat_slide_2|p.3]]"
+            } else if msgs.contains("Lecture 1 Sorting") {
+                "## Lecture 1 Sorting\n\nMerge sort complexity $O(n \\log n)$ [[cite:chk_mat_slide_1|p.3]]."
+            } else {
+                "## Lecture 2 Dynamic Programming\n\nOptimal substructure [[cite:chk_mat_slide_2|p.3]]."
+            };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": { "content": reply }
+                }],
+                "usage": { "prompt_tokens": 90, "completion_tokens": 45 }
+            }))
+        })
+        .mount(&server)
+        .await;
+
+    let state = build_state(conn, data_dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+
+    // 1. Empty course must be rejected cleanly by ks.review.study-guide
+    let empty_err = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.review.study-guide".to_string(),
+            scope_kind: "course".to_string(),
+            scope_id: empty_course.id,
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(empty_err.code, "invalid_input");
+
+    // 2. Cost estimate with add-ons succeeds and reflects multi-step Map + Reduce + Render DAG
+    {
+        let conn = state.db.lock().unwrap();
+        let est = crate::tasks::estimator::estimate_skill_cost_with_addons(
+            &conn,
+            state.secrets.as_ref(),
+            &RunSkillRequest {
+                skill_id: "ks.review.study-guide".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course.id.clone(),
+                section_ids: None,
+                detail: Some("standard".to_string()),
+                out_lang: Some("en-US".to_string()),
+                custom_prompt: None,
+                title: None,
+            },
+            Some(&[
+                "community.markdown-mermaid-writing".to_string(),
+                "community.i-have-adhd".to_string(),
+            ]),
+        )
+        .unwrap();
+        // 2 batches * (ctx + draft) + overview + merge_units + assemble = 7 active steps in standard mode
+        assert_eq!(est.step_count, 7);
+        assert!(est.prompt_tokens > 0);
+    }
+
+    // 3. Run full multi-courseware study guide with add-on skills
+    let completed = crate::tasks::runner::run_skill_task_to_completion_with_params(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.review.study-guide".to_string(),
+            scope_kind: "course".to_string(),
+            scope_id: course.id,
+            section_ids: None,
+            detail: Some("standard".to_string()),
+            out_lang: Some("en-US".to_string()),
+            custom_prompt: Some("Focus on recurrence relations".to_string()),
+            title: Some("Algorithms Final Study Guide".to_string()),
+        },
+        serde_json::json!({
+            "addonSkillIds": [
+                "community.markdown-mermaid-writing",
+                "community.i-have-adhd"
+            ]
+        }),
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(completed.status, TaskStatus::Completed);
+    let aid = completed.artifact_id.expect("expected study-guide artifact");
+    let conn = state.db.lock().unwrap();
+    let art = artifact_get(&conn, &aid).unwrap();
+    assert_eq!(art.summary.skill_id, "ks.review.study-guide");
+    assert_eq!(art.summary.stage, "review");
+    assert!(art.content_md.contains("Comprehensive Review Guide"));
+    assert!(art.content_md.contains("Lecture 1 Sorting"));
+    assert!(art.content_md.contains("Lecture 2 Dynamic Programming"));
+    assert!(art.citations.contains_key("chk_mat_slide_1"));
+    assert!(art.citations.contains_key("chk_mat_slide_2"));
+
+    // Verify add-on skill guidance was injected into LLM prompts
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 3, "expected 2 unit drafts + 1 global overview call");
+    assert!(
+        prompts.iter().all(|p| p.contains("community.markdown-mermaid-writing")),
+        "Mermaid add-on guidance must be injected into unit and overview calls"
+    );
+    assert!(
+        prompts.iter().all(|p| p.contains("community.i-have-adhd")),
+        "ADHD add-on guidance must be injected into unit and overview calls"
+    );
+}

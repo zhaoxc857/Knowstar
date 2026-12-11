@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowRightLeft, ExternalLink, FileText, FolderUp, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowRightLeft, BookOpenCheck, ExternalLink, FileText, FolderUp, Sparkles, Trash2 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
@@ -9,6 +9,7 @@ import { ConfirmModal } from "@/components/ConfirmModal";
 import { GenerationPanel } from "@/components/GenerationPanel";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
+import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
 import { PracticePanel } from "@/features/practice/PracticePanel";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
@@ -63,6 +64,9 @@ export function SingleFilePage() {
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<Material | null>(null);
+  const [reviewMaterial, setReviewMaterial] = useState<Material | null>(null);
+  const [bundleMaterials, setBundleMaterials] = useState<Material[] | null>(null);
+  const [bundleTitle, setBundleTitle] = useState("");
 
   const materialsQuery = useQuery({
     queryKey: ["materials", { onlyImplicit: true }],
@@ -159,6 +163,31 @@ export function SingleFilePage() {
     onError: (err) => setActionError(errorText(err)),
   });
 
+  const bundleCourseMutation = useMutation({
+    onMutate: () => setActionError(null),
+    mutationFn: async () => {
+      if (!bundleMaterials || bundleMaterials.length === 0) {
+        throw new Error("No materials selected to bundle");
+      }
+      const course = await api.courseCreate(bundleTitle.trim(), null);
+      for (const m of bundleMaterials) {
+        await api.materialMoveToCourse(m.id, course.id);
+      }
+      return course;
+    },
+    onSuccess: async (course) => {
+      setBundleMaterials(null);
+      setBundleTitle("");
+      setActionError(null);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["materials"] }),
+        qc.invalidateQueries({ queryKey: ["courses"] }),
+      ]);
+      navigate(`/courses/${course.id}?openReviewDoc=1`);
+    },
+    onError: (err) => setActionError(errorText(err)),
+  });
+
   const openPromote = (m: Material) => {
     setPromoting(m);
     setPromoteTitle(m.title);
@@ -212,7 +241,73 @@ export function SingleFilePage() {
 
       {activeTab === "files" && (
         <>
-          <MaterialImportPanel courseId={null} />
+          <MaterialImportPanel
+            courseId={null}
+            onGenerateReviewDoc={(batch) => {
+              if (batch.length === 1) {
+                setReviewMaterial(batch[0]);
+              } else if (batch.length > 1) {
+                setBundleMaterials(batch);
+                setBundleTitle(batch[0].title.replace(/\.[^.]+$/, ""));
+                setActionError(null);
+              }
+            }}
+          />
+
+          {bundleMaterials && bundleMaterials.length > 1 && (
+            <Card data-testid="bundle-course-review-form">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <BookOpenCheck className="size-4 text-primary" />
+                  {t("review.studyGuide.bundleModalTitle", { count: bundleMaterials.length })}
+                </CardTitle>
+                <CardDescription>{t("review.studyGuide.courseBannerDesc")}</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!bundleTitle.trim() || bundleCourseMutation.isPending) return;
+                    bundleCourseMutation.mutate();
+                  }}
+                  className="space-y-3"
+                >
+                  <div className="space-y-1.5">
+                    <Label htmlFor="bundle-course-title">{t("courses.courseTitle")}</Label>
+                    <Input
+                      id="bundle-course-title"
+                      value={bundleTitle}
+                      onChange={(e) => setBundleTitle(e.target.value)}
+                      placeholder={t("review.studyGuide.bundleCourseNamePlaceholder")}
+                      required
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="submit"
+                      size="sm"
+                      data-testid="bundle-course-review-confirm"
+                      disabled={bundleCourseMutation.isPending || !bundleTitle.trim()}
+                    >
+                      <Sparkles className="size-3.5" />
+                      {bundleCourseMutation.isPending
+                        ? t("review.studyGuide.bundling")
+                        : t("review.studyGuide.bundleConfirm")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={bundleCourseMutation.isPending}
+                      onClick={() => setBundleMaterials(null)}
+                    >
+                      {t("common.cancel")}
+                    </Button>
+                  </div>
+                </form>
+              </CardContent>
+            </Card>
+          )}
 
           {actionError && (
             <div
@@ -306,6 +401,17 @@ export function SingleFilePage() {
                             <ExternalLink className="size-3.5" />
                             {t("files.openReader")}
                           </Link>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            data-testid={`standalone-review-doc-${m.id}`}
+                            disabled={m.parseStatus !== "ready"}
+                            onClick={() => setReviewMaterial(m)}
+                          >
+                            <BookOpenCheck className="size-3.5 text-primary" />
+                            {t("review.studyGuide.openGenerator")}
+                          </Button>
                           <Button
                             type="button"
                             variant="outline"
@@ -508,6 +614,15 @@ export function SingleFilePage() {
           )}
         </div>
       )}
+
+      <ReviewDocGeneratorModal
+        isOpen={Boolean(reviewMaterial)}
+        onClose={() => setReviewMaterial(null)}
+        scopeKind="material"
+        scopeId={reviewMaterial?.id ?? ""}
+        scopeLabel={reviewMaterial?.title ?? ""}
+        materials={reviewMaterial ? [reviewMaterial] : []}
+      />
 
       <ConfirmModal
         isOpen={Boolean(confirmDeleteMaterial)}

@@ -371,6 +371,57 @@ pub const BUILTIN_SKILLS: &[BuiltinSkillAsset] = &[
         ],
     },
     BuiltinSkillAsset {
+        slug: "ks.review.study-guide",
+        yaml: include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../skills/builtin/review-study-guide/skill.yaml"
+        )),
+        templates: &[
+            (
+                "prompts/unit.zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/review-study-guide/prompts/unit.zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/unit.en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/review-study-guide/prompts/unit.en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/fact-check.zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/review-study-guide/prompts/fact-check.zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/fact-check.en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/review-study-guide/prompts/fact-check.en-US.md.j2"
+                )),
+            ),
+            (
+                "prompts/overview.zh-CN.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/review-study-guide/prompts/overview.zh-CN.md.j2"
+                )),
+            ),
+            (
+                "prompts/overview.en-US.md.j2",
+                include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../../skills/builtin/review-study-guide/prompts/overview.en-US.md.j2"
+                )),
+            ),
+        ],
+    },
+    BuiltinSkillAsset {
         slug: "ks.review.flashcards",
         yaml: include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -500,5 +551,89 @@ mod tests {
         assert_eq!(bundle.definition.id, "ks.practice.transfer-challenge");
         assert!(bundle.templates.contains_key("prompts/generate.zh-CN.md.j2"));
         assert!(bundle.templates.contains_key("prompts/generate.en-US.md.j2"));
+    }
+
+    #[test]
+    fn review_study_guide_skill_manifest_and_bilingual_prompts_load_and_render() {
+        let asset = BUILTIN_SKILLS
+            .iter()
+            .find(|s| s.slug == "ks.review.study-guide")
+            .expect("ks.review.study-guide must be registered");
+
+        let def = parse_and_validate_skill_yaml(asset.yaml)
+            .expect("review-study-guide skill.yaml must validate");
+        assert_eq!(def.id, "ks.review.study-guide");
+        assert_eq!(def.stage, "review");
+        assert_eq!(def.scope, vec!["course", "material", "plan", "section"]);
+        assert_eq!(def.output.output_type, "document");
+        assert_eq!(def.steps.len(), 4);
+
+        let templates = builtin_templates_map("ks.review.study-guide");
+        validate_skill_templates(&def, &templates).expect("templates must validate");
+
+        let env = build_jinja_env(&templates).expect("jinja env must build");
+        let unit_ctx = json!({
+            "detail_instructions": "Standard depth",
+            "item": {
+                "materialTitle": "Lecture 1 - Limits.pptx",
+                "title": "Epsilon-Delta Definition",
+                "pageStart": 1,
+                "pageEnd": 18
+            },
+            "ctx": {
+                "output": {
+                    "formattedContext": "[chunk:ck_lim|p.3] For every epsilon > 0 there exists delta > 0."
+                }
+            },
+            "draft": {
+                "output": "## Lecture 1\nKey limit definition [[cite:ck_lim|p.3]]."
+            },
+            "custom_prompt": "Highlight exam pitfalls"
+        });
+        let overview_ctx = json!({
+            "detail_instructions": "Standard depth",
+            "mapped_count": 3,
+            "mapped_text": "### [P1] Ch1\nLimits [[cite:ck_lim|p.3]]",
+            "masterySummary": [
+                {
+                    "title": "Limits",
+                    "masteryPct": 42,
+                    "tier": "weak",
+                    "openMistakeCount": 1,
+                    "summary": "Epsilon-delta proof"
+                }
+            ],
+            "openMistakes": [
+                {
+                    "errorType": "concept_unclear",
+                    "stem": "Swap order of quantifiers?",
+                    "errorReason": "Quantifier inversion"
+                }
+            ],
+            "custom_prompt": "3-day final review"
+        });
+
+        for lang in ["zh-CN", "en-US"] {
+            for (prefix, ctx) in [
+                ("unit", &unit_ctx),
+                ("fact-check", &unit_ctx),
+                ("overview", &overview_ctx),
+            ] {
+                let tmpl_name = format!("prompts/{prefix}.{lang}.md.j2");
+                let rendered = render_named_template(&env, &tmpl_name, ctx)
+                    .expect("review-study-guide prompt must render");
+                let msgs = split_system_user_messages(&rendered);
+                assert_eq!(msgs.len(), 2, "expected system+user messages for {tmpl_name}");
+                assert!(!msgs[0].content.is_empty());
+                assert!(!msgs[1].content.is_empty());
+            }
+        }
+
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        let bundle = get_skill_bundle(&conn, "ks.review.study-guide").unwrap();
+        assert_eq!(bundle.source, "builtin");
+        assert_eq!(bundle.definition.id, "ks.review.study-guide");
+        assert_eq!(bundle.templates.len(), 6);
     }
 }

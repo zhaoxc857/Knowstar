@@ -95,7 +95,8 @@ pub fn estimate_skill_cost_with_addons_and_papers(
     let detail = crate::tasks::runner::resolve_detail_param(&skill.definition, req)?;
 
     let allow_empty_materials =
-        matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research");
+        matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research")
+            && skill.definition.id != "ks.review.study-guide";
     let scope = resolve_scope_context_with_options_and_papers(
         conn,
         &req.scope_kind,

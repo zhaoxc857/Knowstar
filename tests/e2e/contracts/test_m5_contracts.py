@@ -65,6 +65,7 @@ EXPECTED_BUILTIN_SLUGS = {
     "ks.mistakes.classify",
     "ks.mistakes.variant",
     "ks.review.cram-sheet",
+    "ks.review.study-guide",
     "ks.review.flashcards",
 }
 
@@ -74,7 +75,7 @@ EXPECTED_BUILTIN_SLUGS = {
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_t1_m5_01_1_migration_0006_schema_and_builtin_skills() -> None:
-    """T1-M5-01-1: Verify 0006_m5_skills.sql columns/index, db.rs v6 registration, and 13 builtin skills."""
+    """T1-M5-01-1: Verify 0006_m5_skills.sql columns/index, db.rs v6 registration, and 14 builtin skills."""
     mig_path = SRC_TAURI / "migrations" / "0006_m5_skills.sql"
     assert mig_path.is_file(), f"Missing M5 migration: {mig_path}"
     sql = mig_path.read_text(encoding="utf-8")
@@ -189,3 +190,44 @@ def test_t1_m5_02_1_skills_ipc_dtos_docs_and_locale_parity() -> None:
     assert "Skills Manager" in readme_en and "SKILL.md" in readme_en, (
         "README.en.md must document Skills Manager and SKILL.md"
     )
+
+
+@pytest.mark.m5
+@pytest.mark.rust
+@pytest.mark.frontend
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_review_study_guide_and_skill_recommendation_contract() -> None:
+    """Verify ks.review.study-guide bilingual templates and skill_recommend_for_review DTO/IPC parity."""
+    skills = _find_builtin_skills()
+    assert "ks.review.study-guide" in skills, "Missing built-in ks.review.study-guide skill"
+    prompts_dir = skills["ks.review.study-guide"] / "prompts"
+    for fname in (
+        "unit.zh-CN.md.j2",
+        "unit.en-US.md.j2",
+        "fact-check.zh-CN.md.j2",
+        "fact-check.en-US.md.j2",
+        "overview.zh-CN.md.j2",
+        "overview.en-US.md.j2",
+    ):
+        assert (prompts_dir / fname).is_file(), f"Missing ks.review.study-guide template: {fname}"
+
+    ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
+    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    recommend_rs = (SRC_TAURI / "src" / "skills" / "recommend.rs").read_text(encoding="utf-8")
+
+    assert "skill_recommend_for_review" in _extract_ts_invoked_commands(ipc_ts)
+    assert "skill_recommend_for_review" in _extract_rust_registered_commands(lib_rs)
+    assert "skill_recommend_for_review" in _extract_rust_tauri_commands(SRC_TAURI / "src" / "commands.rs")
+
+    for struct_name in (
+        "ReviewSkillRecommendRequest",
+        "RecommendedSkillItem",
+        "ReviewScopeStats",
+        "ReviewSkillRecommendation",
+    ):
+        ts_fields = _extract_ts_interface_fields(ipc_ts, struct_name)
+        rs_fields = _extract_rust_struct_fields(recommend_rs, struct_name)
+        assert ts_fields == rs_fields, (
+            f"Review recommend DTO mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
+        )

@@ -2315,8 +2315,16 @@ mod tests {
         assert_eq!(resp_escape.status().as_u16(), 403);
     }
 
+    fn workshop_scan_test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
     #[test]
     fn wallpaper_engine_scanner_parses_vdf_classifies_items_and_blocks_traversal() {
+        let _guard = workshop_scan_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let steam_root = dir.path().join("SteamMain");
         let secondary_lib = dir.path().join("SteamLibD");
@@ -2488,6 +2496,9 @@ mod tests {
 
     #[test]
     fn workshop_rescan_atomically_replaces_asset_cache_and_evicts_uninstalled_items() {
+        let _guard = workshop_scan_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let custom_root = dir.path().join("custom_workshop");
         let item_a = custom_root.join("2001");

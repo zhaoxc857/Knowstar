@@ -663,7 +663,8 @@ fn create_and_prepare_task(
 
         let paper_ids_param = extract_paper_ids_from_extra_params(&extra_params);
         let allow_empty_materials =
-            matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research");
+            matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research")
+                && skill.definition.id != "ks.review.study-guide";
         let scope = resolve_scope_context_with_options_and_papers(
             &conn,
             &req.scope_kind,
@@ -1332,7 +1333,7 @@ async fn execute_task_loop(
             let allow_empty_materials = matches!(
                 skill_bundle.definition.stage.as_str(),
                 "mistakes" | "review" | "research"
-            );
+            ) && skill_bundle.definition.id != "ks.review.study-guide";
             let scope = resolve_scope_context_with_options_and_papers(
                 &conn,
                 &persisted.request.scope_kind,

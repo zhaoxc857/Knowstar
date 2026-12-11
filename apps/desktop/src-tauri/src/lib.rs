@@ -166,6 +166,7 @@ pub fn run() {
             commands::skill_save_custom,
             commands::skill_import_md,
             commands::skill_delete_custom,
+            commands::skill_recommend_for_review,
             commands::skill_estimate_cost,
             commands::task_start_skill,
             commands::task_list,

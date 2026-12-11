@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertCircle, CheckCircle2, FileUp, FolderOpen, Info } from "lucide-react";
+import { AlertCircle, BookOpenCheck, CheckCircle2, FileUp, FolderOpen, Info } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner } from "@/components/MaterialWarnings";
@@ -16,9 +16,24 @@ interface MaterialImportPanelProps {
   courseId?: string | null;
   compact?: boolean;
   onImported?: (material: Material) => void;
+  onBatchComplete?: (materials: Material[]) => void;
+  onGenerateReviewDoc?: (materials: Material[]) => void;
+  generateReviewLabel?: string;
 }
 
-export function MaterialImportPanel({ courseId = null, compact = false, onImported }: MaterialImportPanelProps) {
+function basenameFromPath(rawPath: string): string {
+  const parts = rawPath.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] ?? rawPath;
+}
+
+export function MaterialImportPanel({
+  courseId = null,
+  compact = false,
+  onImported,
+  onBatchComplete,
+  onGenerateReviewDoc,
+  generateReviewLabel,
+}: MaterialImportPanelProps) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
@@ -29,6 +44,12 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
   const [dragging, setDragging] = useState(false);
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState<{ stage: string; done: number; total: number } | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+    fileName: string;
+  } | null>(null);
+  const [importedBatch, setImportedBatch] = useState<Material[]>([]);
   const [warnings, setWarnings] = useState<{ code: string; message: string }[]>([]);
   const [dedupId, setDedupId] = useState<string | null>(null);
   const [readyMaterial, setReadyMaterial] = useState<Material | null>(null);
@@ -37,11 +58,15 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
 
   const importQueueRef = useRef<string[]>([]);
   const processingQueueRef = useRef(false);
+  const batchTotalRef = useRef(0);
+  const batchDoneRef = useRef(0);
+  const batchMaterialsRef = useRef<Material[]>([]);
   const mountedRef = useRef(true);
   const latestContextRef = useRef({
     courseId,
     enableVision,
     onImported,
+    onBatchComplete,
     errorText,
     qc,
   });
@@ -51,10 +76,11 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
       courseId,
       enableVision,
       onImported,
+      onBatchComplete,
       errorText,
       qc,
     };
-  }, [courseId, enableVision, errorText, onImported, qc]);
+  }, [courseId, enableVision, errorText, onBatchComplete, onImported, qc]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -70,17 +96,28 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
 
     importQueueRef.current.push(...normalizedPaths);
     if (processingQueueRef.current) {
+      batchTotalRef.current += normalizedPaths.length;
+      if (mountedRef.current) {
+        setBatchProgress((prev) =>
+          prev ? { ...prev, total: batchTotalRef.current } : prev,
+        );
+      }
       return;
     }
 
     processingQueueRef.current = true;
+    batchTotalRef.current = normalizedPaths.length;
+    batchDoneRef.current = 0;
+    batchMaterialsRef.current = [];
     if (mountedRef.current) {
       setImporting(true);
+      setImportedBatch([]);
     }
 
     try {
       while (importQueueRef.current.length > 0 && mountedRef.current) {
         const nextPath = importQueueRef.current.shift()!;
+        batchDoneRef.current += 1;
         const {
           courseId: activeCourseId,
           enableVision: activeVision,
@@ -91,6 +128,15 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
 
         setFilePath(nextPath);
         setProgress(null);
+        setBatchProgress(
+          batchTotalRef.current > 1
+            ? {
+                current: batchDoneRef.current,
+                total: batchTotalRef.current,
+                fileName: basenameFromPath(nextPath),
+              }
+            : null,
+        );
         setWarnings([]);
         setDedupId(null);
         setReadyMaterial(null);
@@ -121,8 +167,12 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
               }
             },
           );
+          if (mat.parseStatus === "ready" && !batchMaterialsRef.current.some((item) => item.id === mat.id)) {
+            batchMaterialsRef.current = [...batchMaterialsRef.current, mat];
+          }
           if (mountedRef.current) {
             setReadyMaterial((prev) => prev ?? mat);
+            setImportedBatch([...batchMaterialsRef.current]);
             setFilePath("");
           }
           await Promise.all([
@@ -141,10 +191,14 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
           }
         }
       }
+      if (mountedRef.current && batchMaterialsRef.current.length > 0) {
+        latestContextRef.current.onBatchComplete?.([...batchMaterialsRef.current]);
+      }
     } finally {
       processingQueueRef.current = false;
       if (mountedRef.current) {
         setImporting(false);
+        setBatchProgress(null);
       }
     }
   }, []);
@@ -198,15 +252,15 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
   const handleBrowse = async () => {
     if (importing) return;
     try {
-      const selected = await open({
-        multiple: false,
+      const selected = (await open({
+        multiple: true,
         filters: [
           {
             name: t("import.fileFilterName"),
             extensions: ["pdf", "pptx", "docx", "epub", "md", "txt", "ppt", "doc"],
           },
         ],
-      });
+      })) as string | string[] | null;
       const pickedList = Array.isArray(selected)
         ? selected.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
         : typeof selected === "string" && selected.trim()
@@ -283,6 +337,19 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
         </div>
       </form>
 
+      {importing && batchProgress && (
+        <div
+          data-testid="import-batch-progress"
+          className="mt-3 text-xs font-medium text-primary"
+        >
+          {t("import.batchProgress", {
+            current: batchProgress.current,
+            total: batchProgress.total,
+            fileName: batchProgress.fileName,
+          })}
+        </div>
+      )}
+
       {importing && progress && (
         <div className="mt-3 space-y-1.5" data-testid="import-progress">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
@@ -344,6 +411,27 @@ export function MaterialImportPanel({ courseId = null, compact = false, onImport
           >
             {t("import.openMaterial")}
           </Link>
+        </div>
+      )}
+
+      {!importing && importedBatch.length > 0 && onGenerateReviewDoc && (
+        <div
+          data-testid="import-review-doc-cta"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/10 px-3 py-2.5 text-xs"
+        >
+          <span className="flex items-center gap-2 text-foreground">
+            <BookOpenCheck className="size-4 shrink-0 text-primary" />
+            <span>{t("import.batchReadySummary", { count: importedBatch.length })}</span>
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            data-testid="import-generate-review-doc-btn"
+            onClick={() => onGenerateReviewDoc(importedBatch)}
+          >
+            <BookOpenCheck className="size-3.5" />
+            {generateReviewLabel ?? t("import.generateReviewDoc")}
+          </Button>
         </div>
       )}
 

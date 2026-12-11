@@ -1,0 +1,76 @@
+id: ks.review.study-guide
+version: "1.0.0"
+name:
+  zh-CN: 全套资料系统复习文档
+  en-US: Comprehensive Review Study Guide
+description:
+  zh-CN: 面向导入的整本课本或全部课件，通过分单元提炼与全局综合生成带知识脉络图、公式对比表、易错避坑与主动回忆自测的系统复习文档。
+  en-US: Synthesize an imported textbook or complete slide deck collection via unit-level Map-Reduce into a structured review study guide with concept maps, formula tables, pitfall alerts, active-recall checks, and source citations.
+stage: review
+scope:
+  - course
+  - material
+  - plan
+  - section
+params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
+  out_lang:
+    type: lang
+    default: "@ui"
+  custom_prompt:
+    type: text
+    optional: true
+steps:
+  - id: units
+    use: map
+    over: batches
+    with:
+      max_batch_tokens: 9000
+    steps:
+      - id: ctx
+        use: retrieve
+        with:
+          scope: batch
+          top_k: 40
+          include_neighbors: true
+      - id: draft
+        use: llm
+        role: main
+        prompt: "prompts/unit.{{ out_lang }}.md.j2"
+        output:
+          format: ks-markdown
+      - id: check
+        use: llm
+        role: reasoner
+        prompt: "prompts/fact-check.{{ out_lang }}.md.j2"
+        when: "{{ detail == 'deep' }}"
+        output:
+          format: ks-markdown
+  - id: overview
+    use: reduce
+    role: main
+    prompt: "prompts/overview.{{ out_lang }}.md.j2"
+    with:
+      from: units
+      mode: llm_synthesize
+    output:
+      format: ks-markdown
+  - id: merge_units
+    use: reduce
+    with:
+      from: units
+      mode: concat
+      separator: "\n\n---\n\n"
+  - id: assemble
+    use: render
+    with:
+      template: "{{ overview.output }}\n\n---\n\n{{ merge_units.output }}"
+output:
+  type: document
+  from: "{{ assemble.output }}"

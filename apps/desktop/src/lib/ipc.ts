@@ -339,6 +339,8 @@ export const api = {
     }),
   skillDeleteCustom: (slug: string) =>
     invoke<void>("skill_delete_custom", { slug }),
+  skillRecommendForReview: (req: ReviewSkillRecommendRequest) =>
+    invoke<ReviewSkillRecommendation>("skill_recommend_for_review", { req }),
   skillEstimateCost: (req: RunSkillCommandArgs) =>
     invoke<CostEstimate>("skill_estimate_cost", { req }),
   taskStartSkill: (req: RunSkillCommandArgs, onEvent: (e: TaskEvent) => void) => {
@@ -1004,6 +1006,42 @@ export interface SkillStepDef {
 export interface SkillOutputDef {
   type: string;
   from: string;
+}
+
+export interface ReviewSkillRecommendRequest {
+  scopeKind: "course" | "plan" | "material" | "section";
+  scopeId: string;
+  outLang?: string | null;
+  goalHint?: string | null;
+}
+
+export interface RecommendedSkillItem {
+  skillId: string;
+  name: string;
+  source: string;
+  enabled: boolean;
+  autoSelected: boolean;
+  reason: string;
+  score: number;
+}
+
+export interface ReviewScopeStats {
+  materialCount: number;
+  totalPages: number;
+  sectionCount: number;
+  kinds: string[];
+  hasFormulas: boolean;
+  weakKpCount: number;
+  openMistakeCount: number;
+}
+
+export interface ReviewSkillRecommendation {
+  primarySkillId: string;
+  primaryReason: string;
+  recommendedDetail: string;
+  primaryCandidates: RecommendedSkillItem[];
+  addonCandidates: RecommendedSkillItem[];
+  scopeStats: ReviewScopeStats;
 }
 
 export interface SkillDetail extends SkillView {
