@@ -328,19 +328,55 @@ jobs:
           [IO.File]::WriteAllText($signConf, ($cfg | ConvertTo-Json -Depth 6))
           "config_path=$signConf" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Configure conditional Tauri updater artifacts
+      - name: Configure conditional Tauri updater & signing env
         id: updater_config
         shell: bash
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          RAW_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          RAW_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY || vars.TAURI_UPDATER_PUBKEY }}
+          RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           WIN_SIGN_CONF: ${{ steps.windows_sign_config.outputs.config_path }}
         run: |
+          # Only export optional signing/notarization env vars when non-empty.
+          # Passing empty strings (e.g. APPLE_SIGNING_IDENTITY="") causes tauri-bundler
+          # to run `codesign --sign ""` on macOS and fail with keychain item not found.
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const mappings = [
+              ["RAW_TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY"],
+              ["RAW_TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"],
+              ["RAW_APPLE_SIGNING_IDENTITY", "APPLE_SIGNING_IDENTITY"],
+              ["RAW_APPLE_ID", "APPLE_ID"],
+              ["RAW_APPLE_PASSWORD", "APPLE_PASSWORD"],
+              ["RAW_APPLE_TEAM_ID", "APPLE_TEAM_ID"],
+            ];
+            const envPath = process.env.GITHUB_ENV;
+            const exported = [];
+            for (const [src, dst] of mappings) {
+              const val = process.env[src];
+              if (typeof val === "string" && val.trim().length > 0) {
+                const delim = `KNOWSTAR_EOF_${crypto.randomBytes(12).toString("hex")}`;
+                fs.appendFileSync(envPath, `${dst}<<${delim}\n${val}\n${delim}\n`);
+                exported.push(dst);
+              }
+            }
+            console.log(
+              exported.length
+                ? `Exported optional signing env vars: ${exported.join(", ")}`
+                : "No optional signing secrets configured; leaving signing env vars unset."
+            );
+          '
+
           BASE_ARGS="--config src-tauri/tauri.release.conf.json"
           if [ -n "${WIN_SIGN_CONF:-}" ]; then
             BASE_ARGS="$BASE_ARGS --config $WIN_SIGN_CONF"
           fi
-          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+          if [ -n "${RAW_TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
             UPDATER_CONF="$RUNNER_TEMP/tauri.updater.conf.json"
             node -e '
               const fs = require("fs");
@@ -368,12 +404,6 @@ jobs:
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/desktop
           args: ${{ steps.updater_config.outputs.args }}
