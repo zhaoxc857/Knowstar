@@ -273,7 +273,9 @@ describe("DocRenderer", () => {
       ),
     );
     expect(trigger).toHaveAttribute("aria-disabled", "true");
-    deferred.resolve?.([]);
+    await act(async () => {
+      deferred.resolve?.([]);
+    });
   });
 
   it("ignores HTML blocks and 4-space indented code, handles currency $, empty pipe [[cite:ck_2|]], and bold callout titles", () => {
@@ -726,5 +728,31 @@ describe("DocRenderer", () => {
     await screen.findByTestId("mermaid-error-fallback");
     expect(document.querySelector('[id^="ks_mermaid_"]')).toBeNull();
     expect(document.querySelector('[id^="dks_mermaid_"]')).toBeNull();
+  });
+
+  it("auto-closes dangling $$ before headings and escapes obvious currency $ without breaking real KaTeX math", () => {
+    const brokenMd = [
+      "$$",
+      "a^2 + b^2 = c^2",
+      "## 第二章 价格与公式",
+      "",
+      "预算从 $100美元 或 $50 美元 降到 $0.14/百万 token（$0.14 /百万 token，约 $20 USD），且核心定理 $E = mc^2$ 仍正常渲染。",
+    ].join("\n");
+
+    const normalized = normalizeKnowStarMarkdown(brokenMd);
+    expect(normalized).toContain("a^2 + b^2 = c^2\n$$\n## 第二章 价格与公式");
+    expect(normalized).toContain("\\$100美元");
+    expect(normalized).toContain("\\$50 美元");
+    expect(normalized).toContain("\\$0.14/百万");
+    expect(normalized).toContain("\\$0.14 /百万");
+    expect(normalized).toContain("\\$20 USD");
+    expect(normalized).toContain("$E = mc^2$");
+
+    const { container } = render(<DocRenderer content={brokenMd} autoResolveCitations={false} />);
+    const heading = container.querySelector("h2");
+    expect(heading).not.toBeNull();
+    expect(heading?.textContent).toContain("第二章 价格与公式");
+    expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(2);
   });
 });

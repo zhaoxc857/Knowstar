@@ -899,7 +899,7 @@ async fn t2_m1_05_1_missing_api_key_falls_back_gracefully() {
             ProviderInput {
                 id: None,
                 name: "NoKeyMock".to_string(),
-                kind: ProviderKind::OpenaiCompatible,
+                kind: ProviderKind::Deepseek,
                 base_url: server.uri(),
                 api_key: None,
             },
@@ -956,6 +956,7 @@ async fn t2_m1_05_1_missing_api_key_falls_back_gracefully() {
     .await;
     assert!(!res.vision_used);
     assert_eq!(res.vision_skipped_reason.as_deref(), Some("missing_api_key"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 0);
 }
 
 #[tokio::test]

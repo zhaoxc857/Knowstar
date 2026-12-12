@@ -2,7 +2,7 @@ import { useRef } from "react";
 import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Route, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -151,6 +151,7 @@ function makeInteractiveArtifact(repairRounds = 0, id = "art-int-1"): ArtifactDe
 
 describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tutor Save-to-Note", () => {
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.restoreAllMocks();
     mockPdfGetTextContent.mockClear();

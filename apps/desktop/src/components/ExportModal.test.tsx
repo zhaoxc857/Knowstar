@@ -1,6 +1,6 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type {
@@ -40,6 +40,7 @@ const ALL_TOOLS_READY: ExportToolsStatus = {
 
 describe("ExportModal", () => {
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.clearAllMocks();
     await i18n.changeLanguage("zh-CN");

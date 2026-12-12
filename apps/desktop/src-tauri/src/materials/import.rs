@@ -21,7 +21,7 @@ use crate::rag::chunker::{self, ChunkRow, SectionRow};
 use crate::sidecar::{DocSection, DocTree, EmbedParams, ParseParams, SidecarProgress};
 use crate::state::AppState;
 
-const EMBED_BATCH_SIZE: usize = 32;
+const EMBED_BATCH_SIZE: usize = 12;
 pub const EMBEDDING_DIM: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

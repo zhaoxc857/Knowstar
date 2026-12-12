@@ -13,7 +13,7 @@ use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::llm::repair::{complete_json_with_repair, extract_json_str};
 use crate::llm::{
-    ChatMessage, ChatRole, ImageUrlDetail, ModelCaps, MultimodalCompletionRequest,
+    ChatMessage, ChatProvider, ChatRole, ImageUrlDetail, ModelCaps, MultimodalCompletionRequest,
     MultimodalContent, MultimodalMessage, TextCompletionRequest, Usage, VisionContentPart,
 };
 use crate::providers::{self, ProviderConfig};
@@ -1753,8 +1753,12 @@ pub async fn execute_retrieve_step(
     let mut kept_chunks: Vec<RetrievedChunk> = Vec::with_capacity(chunks.len());
     let mut acc_tokens = 0usize;
 
-    for chunk in chunks {
-        let line = format!("[chunk:{}|p.{}] {}", chunk.id, chunk.page_start, chunk.text.trim());
+    for mut chunk in chunks {
+        chunk.text = sanitize_source_chunk_for_prompt(&chunk.text);
+        if chunk.text.is_empty() {
+            continue;
+        }
+        let line = format!("[chunk:{}|p.{}] {}", chunk.id, chunk.page_start, chunk.text);
         let line_tokens = estimate_tokens(&line);
         if let Some(budget) = token_budget
             && !kept_chunks.is_empty()
@@ -1775,7 +1779,7 @@ pub async fn execute_retrieve_step(
 
     let formatted_context = kept_chunks
         .iter()
-        .map(|chunk| format!("[chunk:{}|p.{}] {}", chunk.id, chunk.page_start, chunk.text.trim()))
+        .map(|chunk| format!("[chunk:{}|p.{}] {}", chunk.id, chunk.page_start, chunk.text))
         .collect::<Vec<_>>()
         .join("\n\n");
     let chunks = kept_chunks;
@@ -2412,6 +2416,584 @@ pub(crate) fn inject_addon_guidance_into_messages(
     }
 }
 
+fn is_illegal_text_control_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (cp < 0x20 && !matches!(ch, '\n' | '\r' | '\t' | '\x08' | '\x0c'))
+        || (0x7F..=0x9F).contains(&cp)
+}
+
+fn is_zero_width_or_bidi_noise(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(cp, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF)
+}
+
+fn is_private_use_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xE000..=0xF8FF).contains(&cp)
+}
+
+fn is_extended_latin_mojibake_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x00A1..=0x00FF).contains(&cp)
+}
+
+fn count_ext_latin_clusters(s: &str) -> (usize, usize) {
+    let mut clusters = 0usize;
+    let mut total = 0usize;
+    let mut run = 0usize;
+    for ch in s.chars() {
+        if is_extended_latin_mojibake_char(ch) {
+            total += 1;
+            run += 1;
+        } else {
+            if run >= 2 {
+                clusters += 1;
+            }
+            run = 0;
+        }
+    }
+    if run >= 2 {
+        clusters += 1;
+    }
+    (clusters, total)
+}
+
+fn is_meaningful_study_char(ch: char) -> bool {
+    if ch.is_ascii_alphanumeric() {
+        return true;
+    }
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x30FF
+            | 0x0370..=0x03FF
+            | 0x2200..=0x22FF
+    )
+}
+
+/// Sanitizes source RAG chunks before injecting them into LLM prompts so corrupted PDF CMap
+/// bytes, PUA glyphs, or severe mojibake lines cannot trigger LLM token degeneration.
+pub fn sanitize_source_chunk_for_prompt(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| {
+            ch != '\u{FFFD}'
+                && !is_private_use_char(ch)
+                && !is_zero_width_or_bidi_noise(ch)
+                && !(ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        })
+        .collect();
+
+    let mut kept_lines: Vec<&str> = Vec::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            kept_lines.push("");
+            continue;
+        }
+        let non_ws: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let n = non_ws.len();
+        if n >= 24 {
+            let (clusters, ext_total) = count_ext_latin_clusters(trimmed);
+            if clusters >= 3 && ext_total * 5 >= n {
+                continue;
+            }
+            let is_md_border = trimmed
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | '=' | '*' | '_' | ' ' | '\t'));
+            if n >= 40 && !is_md_border {
+                let meaningful = non_ws.iter().copied().filter(|&c| is_meaningful_study_char(c)).count();
+                if meaningful * 4 < n {
+                    continue;
+                }
+            }
+        }
+        kept_lines.push(line);
+    }
+
+    kept_lines.join("\n").trim().to_string()
+}
+
+fn classify_unrelated_script(ch: char) -> Option<u8> {
+    let cp = ch as u32;
+    match cp {
+        0x0400..=0x04FF => Some(1),  // Cyrillic
+        0x0600..=0x06FF => Some(2),  // Arabic
+        0x0900..=0x097F => Some(3),  // Devanagari
+        0x0980..=0x09FF => Some(4),  // Bengali
+        0x0A00..=0x0DFF => Some(5),  // Indic (Gurmukhi..Malayalam)
+        0x0E00..=0x0E7F => Some(6),  // Thai
+        0x0F00..=0x0FFF => Some(7),  // Tibetan
+        0x1000..=0x109F => Some(8),  // Myanmar
+        0x10A0..=0x10FF => Some(9),  // Georgian
+        0x1200..=0x137F => Some(10), // Ethiopic
+        0x1780..=0x17FF => Some(11), // Khmer
+        0xAC00..=0xD7AF => Some(12), // Hangul
+        _ => None,
+    }
+}
+
+fn is_markdown_fence_delimiter(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == first).count();
+    if len < 3 {
+        return None;
+    }
+    if first == '`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+fn is_markdown_fence_close(trimmed: &str, ch: char, open_len: usize) -> bool {
+    let len = trimmed.chars().take_while(|&c| c == ch).count();
+    len >= open_len && trimmed[len..].trim().is_empty()
+}
+
+fn find_inline_substring_repeat_loop(line: &str, min_repeats: usize) -> Option<(usize, usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    if n < 32 {
+        return None;
+    }
+    let max_pat = (n / min_repeats).min(80);
+    if max_pat < 4 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + 4 * min_repeats <= n {
+        let mut matched_span: Option<(usize, usize)> = None;
+        for pat_len in 4..=max_pat {
+            if i + pat_len * min_repeats > n {
+                break;
+            }
+            let pat = &chars[i..i + pat_len];
+            // Skip pure Markdown table/rule spacing patterns
+            if pat.iter().all(|c| matches!(c, ' ' | '-' | '|' | '=' | '*' | '_' | '.')) {
+                continue;
+            }
+            let mut reps = 1usize;
+            while i + (reps + 1) * pat_len <= n
+                && chars[i + reps * pat_len..i + (reps + 1) * pat_len] == *pat
+            {
+                reps += 1;
+            }
+            if reps >= min_repeats {
+                matched_span = Some((pat_len, reps));
+                break;
+            }
+        }
+        if let Some((pat_len, reps)) = matched_span {
+            return Some((i, pat_len, reps));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Detects severe garbled output, UTF-8/GBK mojibake, runaway repetition loops, or sudden
+/// unrelated-script gibberish collapse in generated LLM documents.
+pub fn detect_garbled_llm_output(text: &str, out_lang: Option<&str>) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Replacement chars / PUA / illegal control chars
+    let mut non_ws = 0usize;
+    let mut bad_chars = 0usize;
+    for ch in trimmed.chars() {
+        if !ch.is_whitespace() {
+            non_ws += 1;
+        }
+        if ch == '\u{FFFD}' || is_private_use_char(ch) || is_illegal_text_control_char(ch) {
+            bad_chars += 1;
+        }
+    }
+    if bad_chars >= 6 || (non_ws >= 40 && bad_chars.saturating_mul(50) >= non_ws) {
+        return Some("replacement_or_control_chars");
+    }
+
+    // 2. Classic UTF-8/GBK double-encoding mojibake bursts
+    if trimmed.matches("锟斤拷").count() >= 2 || trimmed.matches("烫烫烫").count() >= 2 {
+        return Some("mojibake_sequence");
+    }
+    const UTF8_AS_LATIN1_TOKENS: &[&str] = &[
+        "Ã¤", "Ã¥", "Ã¦", "Ã§", "Ã¨", "Ã©", "Ãª", "Ã«", "Ã¬", "Ã\u{AD}", "Ã®", "Ã¯", "çš„", "åœ¨",
+        "ä¸º", "ä»¥", "æ˜¯", "äº†", "å’Œ",
+    ];
+    let mojibake_hits: usize = UTF8_AS_LATIN1_TOKENS
+        .iter()
+        .map(|tok| trimmed.matches(tok).count())
+        .sum();
+    if mojibake_hits >= 6 {
+        return Some("mojibake_sequence");
+    }
+
+    let check_unrelated_script = out_lang.is_some_and(|l| {
+        let lower = l.trim().to_ascii_lowercase();
+        lower.starts_with("zh") || lower.starts_with("en")
+    });
+
+    // 3. Line/paragraph scan outside fenced code blocks
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut prev_line_norm = String::new();
+    let mut same_line_run = 0usize;
+    let mut ext_clusters_total = 0usize;
+    let mut ext_chars_total = 0usize;
+    let mut para_buf = String::new();
+
+    let flush_para = |para: &mut String| -> Option<&'static str> {
+        if !check_unrelated_script || para.is_empty() {
+            para.clear();
+            return None;
+        }
+        let mut p_non_ws = 0usize;
+        let mut unrelated_count = 0usize;
+        let mut script_mask: u16 = 0;
+        for ch in para.chars() {
+            if !ch.is_whitespace() {
+                p_non_ws += 1;
+            }
+            if let Some(script_id) = classify_unrelated_script(ch) {
+                unrelated_count += 1;
+                script_mask |= 1u16 << script_id;
+            }
+        }
+        para.clear();
+        let distinct_scripts = script_mask.count_ones();
+        if unrelated_count >= 24
+            && unrelated_count.saturating_mul(100) >= p_non_ws.saturating_mul(15)
+            && (distinct_scripts >= 2 || unrelated_count >= 32)
+        {
+            return Some("unexpected_script_gibberish");
+        }
+        None
+    };
+
+    for line in trimmed.lines() {
+        let line_trim = line.trim();
+        if let Some((fch, flen)) = open_fence {
+            if is_markdown_fence_close(line_trim, fch, flen) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = is_markdown_fence_delimiter(line_trim) {
+            if let Some(reason) = flush_para(&mut para_buf) {
+                return Some(reason);
+            }
+            open_fence = Some(fence);
+            same_line_run = 0;
+            prev_line_norm.clear();
+            continue;
+        }
+
+        if line_trim.is_empty() {
+            if let Some(reason) = flush_para(&mut para_buf) {
+                return Some(reason);
+            }
+            continue;
+        }
+
+        para_buf.push_str(line_trim);
+        para_buf.push(' ');
+
+        let (c, t) = count_ext_latin_clusters(line_trim);
+        ext_clusters_total += c;
+        ext_chars_total += t;
+
+        // Single non-decorative character repeated >= 45 times consecutively
+        let mut last_ch: Option<char> = None;
+        let mut ch_run = 0usize;
+        for ch in line_trim.chars() {
+            if Some(ch) == last_ch {
+                ch_run += 1;
+                if ch_run >= 45
+                    && !matches!(
+                        ch,
+                        '-' | '=' | '*' | '_' | '#' | ' ' | '~' | '`' | '.' | '|' | '+' | '0'
+                    )
+                {
+                    return Some("runaway_repetition");
+                }
+            } else {
+                last_ch = Some(ch);
+                ch_run = 1;
+            }
+        }
+
+        // Consecutive duplicate non-empty lines (>= 8 in a row)
+        let is_border = line_trim
+            .chars()
+            .all(|ch| matches!(ch, '|' | '-' | ':' | '=' | '*' | '_' | ' '));
+        if !is_border && line_trim.chars().count() >= 8 {
+            if line_trim == prev_line_norm {
+                same_line_run += 1;
+                if same_line_run >= 8 {
+                    return Some("runaway_repetition");
+                }
+            } else {
+                prev_line_norm.clear();
+                prev_line_norm.push_str(line_trim);
+                same_line_run = 1;
+            }
+        } else {
+            same_line_run = 0;
+            prev_line_norm.clear();
+        }
+
+        // Inline consecutive phrase repeat loop (>= 8 consecutive repeats)
+        if line_trim.chars().count() >= 48
+            && find_inline_substring_repeat_loop(line_trim, 8).is_some()
+        {
+            return Some("runaway_repetition");
+        }
+    }
+
+    if let Some(reason) = flush_para(&mut para_buf) {
+        return Some(reason);
+    }
+
+    if ext_clusters_total >= 4 && ext_chars_total >= 12 {
+        return Some("mojibake_sequence");
+    }
+
+    None
+}
+
+fn collapse_inline_repeat_loops(line: &str) -> String {
+    if line.chars().count() < 36 {
+        return line.to_string();
+    }
+    let mut current = line.to_string();
+    for _ in 0..4 {
+        let Some((char_start, pat_len, reps)) = find_inline_substring_repeat_loop(&current, 6)
+        else {
+            break;
+        };
+        let chars: Vec<char> = current.chars().collect();
+        let keep_end = char_start + pat_len;
+        let skip_end = char_start + pat_len * reps;
+        let mut rebuilt = String::with_capacity(current.len());
+        for &ch in &chars[..keep_end] {
+            rebuilt.push(ch);
+        }
+        for &ch in &chars[skip_end..] {
+            rebuilt.push(ch);
+        }
+        current = rebuilt;
+    }
+    current
+}
+
+/// Cleans stray replacement/PUA/illegal control characters, collapses runaway repetition loops,
+/// and auto-closes any unclosed fenced code blocks or `$$` display math blocks so a truncated or
+/// noisy step output cannot corrupt downstream sections when concatenated.
+pub fn sanitize_generated_markdown(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| {
+            ch != '\u{FFFD}'
+                && !is_private_use_char(ch)
+                && !is_zero_width_or_bidi_noise(ch)
+                && !is_illegal_text_control_char(ch)
+        })
+        .collect();
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut in_display_math = false;
+    let mut prev_line = String::new();
+    let mut dup_run = 0usize;
+
+    for line in cleaned.split('\n') {
+        let line_no_cr = line.trim_end_matches('\r');
+        let trimmed = line_no_cr.trim();
+
+        if let Some((fch, flen)) = open_fence {
+            out_lines.push(line_no_cr.to_string());
+            if is_markdown_fence_close(trimmed, fch, flen) {
+                open_fence = None;
+            }
+            continue;
+        }
+
+        if let Some(fence) = is_markdown_fence_delimiter(trimmed) {
+            if in_display_math {
+                out_lines.push("$$".to_string());
+                in_display_math = false;
+            }
+            open_fence = Some(fence);
+            dup_run = 0;
+            prev_line.clear();
+            out_lines.push(line_no_cr.to_string());
+            continue;
+        }
+
+        if trimmed == "$$" {
+            in_display_math = !in_display_math;
+            dup_run = 0;
+            prev_line.clear();
+            out_lines.push(line_no_cr.to_string());
+            continue;
+        }
+
+        if in_display_math {
+            let is_heading = trimmed.starts_with('#')
+                && trimmed
+                    .bytes()
+                    .find(|&b| b != b'#')
+                    .is_some_and(|b| b == b' ' || b == b'\t');
+            let is_hr = trimmed.len() >= 3
+                && (trimmed.bytes().all(|b| b == b'-' || b == b' ')
+                    || trimmed.bytes().all(|b| b == b'*' || b == b' '))
+                && trimmed.bytes().filter(|b| !b.is_ascii_whitespace()).count() >= 3;
+            if is_heading || is_hr {
+                out_lines.push("$$".to_string());
+                in_display_math = false;
+            }
+        }
+
+        let collapsed = if in_display_math {
+            line_no_cr.to_string()
+        } else {
+            collapse_inline_repeat_loops(line_no_cr)
+        };
+        let collapsed_trim = collapsed.trim();
+
+        let is_border = collapsed_trim
+            .chars()
+            .all(|ch| matches!(ch, '|' | '-' | ':' | '=' | '*' | '_' | ' '));
+        if !in_display_math && !is_border && collapsed_trim.chars().count() >= 8 {
+            if collapsed_trim == prev_line {
+                dup_run += 1;
+                if dup_run >= 6 {
+                    continue;
+                }
+            } else {
+                prev_line.clear();
+                prev_line.push_str(collapsed_trim);
+                dup_run = 1;
+            }
+        } else {
+            dup_run = 0;
+            prev_line.clear();
+        }
+
+        out_lines.push(collapsed);
+    }
+
+    if in_display_math {
+        out_lines.push("$$".to_string());
+    }
+    if let Some((fch, flen)) = open_fence {
+        out_lines.push(std::iter::repeat_n(fch, flen).collect());
+    }
+
+    out_lines.join("\n")
+}
+
+async fn complete_text_with_garble_guard(
+    provider: &dyn ChatProvider,
+    model: &str,
+    messages: Vec<ChatMessage>,
+    out_lang: Option<&str>,
+    step_id: &str,
+    cancel: &CancellationToken,
+) -> AppResult<(String, Usage)> {
+    let first = provider
+        .complete_text(
+            TextCompletionRequest {
+                model: model.to_string(),
+                messages: messages.clone(),
+                json_mode: false,
+                temperature: Some(0.3),
+                max_tokens: None,
+            },
+            cancel.clone(),
+        )
+        .await?;
+    let mut total_usage = first.usage.unwrap_or_default();
+
+    let Some(first_reason) = detect_garbled_llm_output(&first.content, out_lang) else {
+        return Ok((sanitize_generated_markdown(&first.content), total_usage));
+    };
+
+    log::warn!(
+        "Detected garbled/degenerated LLM output ({first_reason}) on step '{step_id}' (model='{model}'); retrying once with stricter decoding"
+    );
+
+    if cancel.is_cancelled() {
+        return Ok((sanitize_generated_markdown(&first.content), total_usage));
+    }
+
+    let mut retry_messages = messages;
+    let lang_label = out_lang.unwrap_or("the requested language");
+    let guard_note = format!(
+        "CRITICAL QUALITY GUARD: Your previous draft failed integrity checks ({first_reason}). \
+         Regenerate the complete document cleanly in valid UTF-8 Markdown strictly in `{lang_label}`. \
+         Never repeat phrases/lines, never emit corrupted symbols or unrelated scripts, keep all \
+         `$ ... $`, `$$ ... $$`, and code fences strictly balanced, and summarize concisely if source text contains OCR noise."
+    );
+    if let Some(sys_msg) = retry_messages
+        .iter_mut()
+        .find(|m| m.role == ChatRole::System)
+    {
+        if !sys_msg.content.is_empty() {
+            sys_msg.content.push_str("\n\n");
+        }
+        sys_msg.content.push_str(&guard_note);
+    } else {
+        retry_messages.insert(0, ChatMessage::system(guard_note));
+    }
+
+    match provider
+        .complete_text(
+            TextCompletionRequest {
+                model: model.to_string(),
+                messages: retry_messages,
+                json_mode: false,
+                temperature: Some(0.1),
+                max_tokens: None,
+            },
+            cancel.clone(),
+        )
+        .await
+    {
+        Ok(second) => {
+            if let Some(u2) = second.usage {
+                total_usage.prompt_tokens = total_usage.prompt_tokens.saturating_add(u2.prompt_tokens);
+                total_usage.completion_tokens =
+                    total_usage.completion_tokens.saturating_add(u2.completion_tokens);
+            }
+            let second_clean = detect_garbled_llm_output(&second.content, out_lang).is_none();
+            let chosen = if second_clean || !second.content.trim().is_empty() {
+                &second.content
+            } else {
+                &first.content
+            };
+            Ok((sanitize_generated_markdown(chosen), total_usage))
+        }
+        Err(err) => {
+            if err.code == "cancelled" {
+                return Err(err);
+            }
+            log::warn!(
+                "Retry after garbled LLM output failed on step '{step_id}' ({}); returning sanitized first draft",
+                err.message
+            );
+            Ok((sanitize_generated_markdown(&first.content), total_usage))
+        }
+    }
+}
+
 pub async fn execute_llm_step(
     state: &Arc<AppState>,
     task_id: &str,
@@ -2485,20 +3067,17 @@ pub async fn execute_llm_step(
         .await?;
         (parsed_val, u)
     } else {
-        let resp = provider
-            .complete_text(
-                TextCompletionRequest {
-                    model: target.model.clone(),
-                    messages,
-                    json_mode: false,
-                    temperature: Some(0.3),
-                    max_tokens: None,
-                },
-                cancel.clone(),
-            )
-            .await?;
-        let u = resp.usage.unwrap_or_default();
-        (serde_json::json!({ "text": resp.content }), u)
+        let out_lang = ctx_val.get("out_lang").and_then(|v| v.as_str());
+        let (clean_text, u) = complete_text_with_garble_guard(
+            provider.as_ref(),
+            &target.model,
+            messages,
+            out_lang,
+            step.id.as_str(),
+            cancel,
+        )
+        .await?;
+        (serde_json::json!({ "text": clean_text }), u)
     };
 
     let now = now_millis();
@@ -3087,20 +3666,17 @@ pub async fn execute_reduce_step(
             )
             .await?
         } else {
-            let resp = provider
-                .complete_text(
-                    TextCompletionRequest {
-                        model: target.model.clone(),
-                        messages,
-                        json_mode: false,
-                        temperature: Some(0.3),
-                        max_tokens: None,
-                    },
-                    cancel.clone(),
-                )
-                .await?;
-            let u = resp.usage.unwrap_or_default();
-            (serde_json::json!({ "text": resp.content }), u)
+            let out_lang = reduce_ctx.get("out_lang").and_then(|v| v.as_str());
+            let (clean_text, u) = complete_text_with_garble_guard(
+                provider.as_ref(),
+                &target.model,
+                messages,
+                out_lang,
+                step.id.as_str(),
+                cancel,
+            )
+            .await?;
+            (serde_json::json!({ "text": clean_text }), u)
         };
 
         let now = now_millis();
@@ -5400,5 +5976,168 @@ mod tests {
             !chunk_ids.contains(&"chk_s2_0"),
             "out-of-section chunk chk_s2_0 must be excluded by scope.sections: {chunk_ids:?}"
         );
+    }
+
+    #[test]
+    fn sanitize_source_chunk_strips_pua_replacement_and_mojibake_lines() {
+        let dirty = concat!(
+            "正常中文教材段落：特征值满足 $Av = \\lambda v$。\n",
+            "ÐÅÏ¢ÂÛÃû³Æ ÄÚÈÝ¸ÅÊö ÏµÍ³¸´Ï°Ö¸ÄÏ ¡¢£¤¥¦\n",
+            "残留噪声\u{FFFD}\u{E001}\u{200B}与有效文本保留。"
+        );
+        let clean = sanitize_source_chunk_for_prompt(dirty);
+        assert!(clean.contains("正常中文教材段落"));
+        assert!(!clean.contains("ÐÅÏ¢ÂÛ"));
+        assert!(!clean.contains('\u{FFFD}'));
+        assert!(!clean.contains('\u{E001}'));
+        assert!(clean.contains("残留噪声与有效文本保留。"));
+    }
+
+    #[test]
+    fn detect_garbled_llm_output_catches_corruption_without_false_positives() {
+        let valid_doc = concat!(
+            "# 线性代数核心复习\n\n",
+            "设矩阵 $A$ 的特征值为 $\\lambda, \\alpha, \\beta, \\Sigma, \\Delta$。\n\n",
+            "```python\n",
+            "def eigen(a):\n    return a\n",
+            "```\n\n",
+            "| 概念 | 说明 |\n| --- | --- |\n| 正交矩阵 | $Q^T Q = I$ |\n"
+        );
+        assert_eq!(detect_garbled_llm_output(valid_doc, Some("zh-CN")), None);
+
+        let mojibake = "正文开始：锟斤拷锟斤拷锟斤拷出现大段编码错误。";
+        assert_eq!(
+            detect_garbled_llm_output(mojibake, Some("zh-CN")),
+            Some("mojibake_sequence")
+        );
+
+        let repeat_phrase = "核心结论：".to_string() + &"特征值分解重要结论".repeat(10);
+        assert_eq!(
+            detect_garbled_llm_output(&repeat_phrase, Some("zh-CN")),
+            Some("runaway_repetition")
+        );
+
+        let foreign_collapse = "本节总结：\n\nهذا نص عربي عشوائي طويل جداً مع พยัญชนะไทยมั่วๆ และ кириллица текст";
+        assert_eq!(
+            detect_garbled_llm_output(foreign_collapse, Some("zh-CN")),
+            Some("unexpected_script_gibberish")
+        );
+    }
+
+    #[test]
+    fn sanitize_generated_markdown_collapses_repetition_and_closes_dangling_blocks() {
+        let broken = concat!(
+            "## 第一章 推导\n\n",
+            "$$\n",
+            "E = mc^2\n",
+            "## 第二章 正常正文\n\n",
+            "重复的复习总结句。\n",
+            "重复的复习总结句。\n",
+            "重复的复习总结句。\n",
+            "重复的复习总结句。\n",
+            "重复的复习总结句。\n",
+            "重复的复习总结句。\n",
+            "重复的复习总结句。\n",
+            "```mermaid\n",
+            "flowchart TD\n  A --> B"
+        );
+        let fixed = sanitize_generated_markdown(broken);
+        assert!(fixed.contains("E = mc^2\n$$\n## 第二章 正常正文"));
+        assert!(fixed.matches("重复的复习总结句。").count() < 6);
+        assert!(fixed.ends_with("```"));
+    }
+
+    #[tokio::test]
+    async fn complete_text_with_garble_guard_retries_once_and_accumulates_usage() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyGarbleProvider {
+            calls: AtomicUsize,
+            temps: std::sync::Mutex<Vec<Option<f32>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ChatProvider for FlakyGarbleProvider {
+            fn id(&self) -> &str {
+                "flaky"
+            }
+            fn kind(&self) -> crate::providers::ProviderKind {
+                crate::providers::ProviderKind::Deepseek
+            }
+            fn capabilities(&self, _model: &str) -> ModelCaps {
+                ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: false,
+                    reasoning: false,
+                    context_window: Some(64_000),
+                }
+            }
+            async fn list_models(&self) -> AppResult<Vec<crate::llm::ModelInfo>> {
+                Ok(Vec::new())
+            }
+            async fn chat_stream(
+                &self,
+                _req: crate::llm::ChatStreamRequest,
+                _cancel: CancellationToken,
+                _tx: tokio::sync::mpsc::UnboundedSender<crate::llm::ChatEvent>,
+            ) -> AppResult<Option<Usage>> {
+                Ok(None)
+            }
+            async fn complete_text(
+                &self,
+                req: TextCompletionRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<crate::llm::CompletionResponse> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.temps.lock().unwrap().push(req.temperature);
+                if n == 0 {
+                    Ok(crate::llm::CompletionResponse {
+                        content: "复习重点：".to_string() + &"崩溃乱码重复循环".repeat(12),
+                        usage: Some(Usage {
+                            prompt_tokens: 100,
+                            completion_tokens: 80,
+                        }),
+                    })
+                } else {
+                    Ok(crate::llm::CompletionResponse {
+                        content: "## 干净的复习笔记\n\n公式：$a^2 + b^2 = c^2$。".to_string(),
+                        usage: Some(Usage {
+                            prompt_tokens: 120,
+                            completion_tokens: 40,
+                        }),
+                    })
+                }
+            }
+            async fn complete_multimodal(
+                &self,
+                _req: MultimodalCompletionRequest,
+                _cancel: CancellationToken,
+            ) -> AppResult<crate::llm::CompletionResponse> {
+                unreachable!()
+            }
+        }
+
+        let provider = FlakyGarbleProvider {
+            calls: AtomicUsize::new(0),
+            temps: std::sync::Mutex::new(Vec::new()),
+        };
+        let cancel = CancellationToken::new();
+        let (text, usage) = complete_text_with_garble_guard(
+            &provider,
+            "deepseek-chat",
+            vec![ChatMessage::system("sys"), ChatMessage::user("user")],
+            Some("zh-CN"),
+            "draft",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*provider.temps.lock().unwrap(), vec![Some(0.3), Some(0.1)]);
+        assert!(text.contains("## 干净的复习笔记"));
+        assert_eq!(usage.prompt_tokens, 220);
+        assert_eq!(usage.completion_tokens, 120);
     }
 }

@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as routerMod from "@/app/router";
 import { DEFAULT_APPEARANCE } from "@/app/useAppearance";
@@ -39,6 +39,7 @@ function makeTask(id: string, status: TaskView["status"]): TaskView {
 
 describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
   afterEach(() => {
+    cleanup();
     clearMocks();
     vi.restoreAllMocks();
     window.localStorage?.removeItem("knowstar.sidebarCollapsed");

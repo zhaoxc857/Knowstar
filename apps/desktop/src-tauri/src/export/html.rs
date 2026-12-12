@@ -293,8 +293,9 @@ fn resolve_html_image_src(
     if let Some(data_uri) = asset_data_uris.get(path_token) {
         return Some((data_uri.clone(), title_opt));
     }
-    if path_token.len() >= 5
-        && path_token[..5].eq_ignore_ascii_case("data:")
+    if path_token
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
         && let Ok(validated) = process_typst_data_uri(path_token)
     {
         return Some((validated, title_opt));
@@ -920,7 +921,16 @@ fn markdown_to_html_body_with_assets(
             }
             let mut j = i + 1;
             let mut trailing_suffix = String::new();
+            let mut found_close = false;
             while j < lines.len() {
+                let candidate_trimmed_start = lines[j].trim_start();
+                let candidate_trimmed = lines[j].trim();
+                if parse_fence_open(candidate_trimmed_start).is_some()
+                    || parse_atx_heading(candidate_trimmed).is_some()
+                    || is_horizontal_rule(candidate_trimmed)
+                {
+                    break;
+                }
                 if let Some(close_pos) = find_closing_dollars(lines[j], 2) {
                     let before = lines[j][..close_pos].trim_end();
                     if !before.is_empty() {
@@ -928,22 +938,33 @@ fn markdown_to_html_body_with_assets(
                     }
                     trailing_suffix = lines[j][close_pos + 2..].trim().to_string();
                     j += 1;
+                    found_close = true;
                     break;
                 }
                 math_lines.push(lines[j]);
                 j += 1;
             }
-            out.push_str(&format!(
-                "<div class=\"math-block\">$$\n{}\n$$</div>\n",
-                escape_html(&math_lines.join("\n"))
-            ));
-            if !trailing_suffix.is_empty() {
+            if found_close {
                 out.push_str(&format!(
-                    "<p>{}</p>\n",
-                    render_inline_markdown_ctx(&trailing_suffix, asset_data_uris, warnings, true)
+                    "<div class=\"math-block\">$$\n{}\n$$</div>\n",
+                    escape_html(&math_lines.join("\n"))
                 ));
+                if !trailing_suffix.is_empty() {
+                    out.push_str(&format!(
+                        "<p>{}</p>\n",
+                        render_inline_markdown_ctx(&trailing_suffix, asset_data_uris, warnings, true)
+                    ));
+                }
+                i = j;
+                continue;
             }
-            i = j;
+            // Unclosed `$$`: render the opening line as literal text instead of swallowing
+            // trailing prose or fenced code blocks into a `<div class="math-block">` at EOF.
+            out.push_str(&format!(
+                "<p>{}</p>\n",
+                render_inline_markdown_ctx(trimmed, asset_data_uris, warnings, true)
+            ));
+            i += 1;
             continue;
         }
 
@@ -1618,5 +1639,73 @@ mod tests {
         assert!(html.contains("<a href=\"#ref-vaswani2017attention\">@vaswani2017attention</a>"));
         assert!(html.contains("<li id=\"ref-vaswani2017attention\">"));
         assert!(html.contains("Attention Is All You Need"));
+    }
+
+    #[test]
+    fn resolve_html_image_src_handles_multibyte_utf8_without_panicking() {
+        let assets = HashMap::new();
+        let mut warnings = Vec::new();
+        assert!(resolve_html_image_src("图表.png", &assets, &mut warnings).is_none());
+        assert!(resolve_html_image_src("属性", &assets, &mut warnings).is_none());
+        assert!(resolve_html_image_src("a图表", &assets, &mut warnings).is_none());
+        assert!(warnings.contains(&"asset_skipped".to_string()));
+
+        let rendered = render_inline_markdown_ctx(
+            "图 ![图解](图表.png) 与 ![属](属性)",
+            &assets,
+            &mut warnings,
+            true,
+        );
+        assert!(rendered.contains("[图解]"));
+        assert!(rendered.contains("[属]"));
+    }
+
+    #[test]
+    fn export_markdown_html_neutralizes_unclosed_display_math_without_swallowing_trailing_blocks() {
+        let dir = tempdir().unwrap();
+        let out_html = dir.path().join("unclosed_math.html");
+        let md = concat!(
+            "# Title\n\n",
+            "$$ unclosed_expr\n\n",
+            "```rust\n",
+            "fn ok() {}\n",
+            "```\n\n",
+            "Trailing paragraph.\n",
+        );
+
+        export_markdown_html(
+            "Unclosed Math",
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_html,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+
+        let html = std::fs::read_to_string(&out_html).unwrap();
+        assert!(!html.contains("<div class=\"math-block\">"));
+        assert!(html.contains("<p>$$ unclosed_expr</p>"));
+        assert!(html.contains("<pre><code class=\"language-rust\">fn ok() {}</code></pre>"));
+        assert!(html.contains("<p>Trailing paragraph.</p>"));
+
+        // Orphan standalone `$$` at EOF must also not become a `<div class="math-block">`
+        let out_eof = dir.path().join("unclosed_eof.html");
+        export_markdown_html(
+            "Unclosed EOF",
+            "$$\nx^2 + 1\n\nTrailing text without close.\n",
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_eof,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+        let html_eof = std::fs::read_to_string(&out_eof).unwrap();
+        assert!(!html_eof.contains("<div class=\"math-block\">"));
+        assert!(html_eof.contains("<p>Trailing text without close.</p>"));
     }
 }

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import copy
 import functools
+import gc
 import hashlib
 import io
 import logging
@@ -16,30 +17,61 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from ks_sidecar.memory import touch_activity, trim_process_memory
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 logger = logging.getLogger(__name__)
 
 PARSE_CACHE_MAX_ENTRIES = 64
+PARSE_CACHE_MAX_BYTES = 16 * 1024 * 1024
 VISION_CACHE_MAX_ENTRIES = 128
+VISION_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 _parse_cache_lock = threading.Lock()
 _PARSE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_PARSE_CACHE_SIZES: dict[tuple[Any, ...], int] = {}
+_PARSE_CACHE_TOTAL_BYTES = 0
 
 _vision_cache_lock = threading.Lock()
 _VISION_IMAGE_CACHE: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
+_VISION_CACHE_SIZES: dict[tuple[str, int], int] = {}
+_VISION_CACHE_TOTAL_BYTES = 0
+
+
+def _estimate_doctree_bytes(doctree: dict[str, Any]) -> int:
+    total = len(str(doctree.get("title") or ""))
+
+    def _walk(sections: list[dict[str, Any]]) -> int:
+        acc = 0
+        for sec in sections:
+            acc += len(str(sec.get("title") or "")) + 64
+            for blk in sec.get("blocks", ()):
+                txt = blk.get("text")
+                if isinstance(txt, str):
+                    acc += len(txt) * 2
+                acc += 64
+            acc += _walk(sec.get("children", ()))
+        return acc
+
+    return total + _walk(doctree.get("sections", ()))
 
 
 def clear_parse_cache() -> None:
     """Clear the LRU SHA-256 content-hash document parse cache."""
+    global _PARSE_CACHE_TOTAL_BYTES
     with _parse_cache_lock:
         _PARSE_CACHE.clear()
+        _PARSE_CACHE_SIZES.clear()
+        _PARSE_CACHE_TOTAL_BYTES = 0
 
 
 def clear_vision_cache() -> None:
     """Clear the LRU SHA-256 content-hash vision image preparation cache."""
+    global _VISION_CACHE_TOTAL_BYTES
     with _vision_cache_lock:
         _VISION_IMAGE_CACHE.clear()
+        _VISION_CACHE_SIZES.clear()
+        _VISION_CACHE_TOTAL_BYTES = 0
 
 
 def _sha256_file(path: Path) -> str:
@@ -369,7 +401,14 @@ _PDF_PUA_BULLETS = str.maketrans({
     "\uf0d8": "•",
     "\uf0fc": "•",
 })
-_PDF_PUA_STRIP_RE = re.compile(r"[\ue000-\uf8ff\x00]")
+_PDF_PUA_STRIP_RE = re.compile(
+    r"[\ue000-\uf8ff\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u206f]"
+)
+_TEXT_CONTROL_STRIP_RE = re.compile(
+    r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f]"
+)
+_EXT_LATIN_MOJIBAKE_CLUSTER_RE = re.compile(r"[\u00a1-\u00ff]{2,}")
+_GARBLED_TEXT_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3400-\u4dbf]")
 
 _PdfTextBlockMeta = tuple[float, float, float, float, list[tuple[float, str]]]
 
@@ -380,6 +419,47 @@ def _clean_pdf_span_text(raw: str) -> str:
     cleaned = raw.translate(_PDF_PUA_BULLETS)
     cleaned = _PDF_PUA_STRIP_RE.sub("", cleaned)
     return cleaned.strip()
+
+
+def _is_garbled_pdf_text(raw_text: str, cleaned_text: str) -> bool:
+    """Detect broken ToUnicode CMap / CID-encoded / mojibake PDF text layers that require OCR."""
+    raw_non_ws = re.sub(r"\s+", "", raw_text)
+    if len(raw_non_ws) < 12:
+        return False
+
+    cleaned_non_ws = re.sub(r"\s+", "", cleaned_text)
+    corrupt_chars = sum(
+        1
+        for ch in raw_non_ws
+        if ch == "\ufffd"
+        or ("\ue000" <= ch <= "\uf8ff" and ch not in "\uf070\uf06c\uf0a7\uf0b7\uf0d8\uf0fc")
+        or ord(ch) < 0x20
+        or (0x7F <= ord(ch) <= 0x9F)
+    )
+    if corrupt_chars >= 8 and (corrupt_chars / len(raw_non_ws)) >= 0.18:
+        return True
+    if len(raw_non_ws) >= 24 and (len(cleaned_non_ws) / len(raw_non_ws)) < 0.55:
+        return True
+
+    if len(cleaned_non_ws) < 16:
+        return False
+
+    # Classic GBK / UTF-8 decoded as Latin-1 in broken Chinese PDF fonts (e.g., "ÐÅÏ¢ÂÛ", "Ãû³Æ").
+    # Real European languages have single accented letters surrounded by ASCII, not multi-char Latin-1 runs.
+    ext_latin = sum(1 for ch in cleaned_non_ws if 0x00A1 <= ord(ch) <= 0x00FF)
+    ext_clusters = _EXT_LATIN_MOJIBAKE_CLUSTER_RE.findall(cleaned_non_ws)
+    cjk_count = sum(1 for ch in cleaned_non_ws if "\u4e00" <= ch <= "\u9fff")
+    if ext_latin >= 8 and (ext_latin / len(cleaned_non_ws)) >= 0.15:
+        if len(ext_clusters) >= 3 or (cjk_count == 0 and sum(len(c) for c in ext_clusters) >= 6):
+            return True
+
+    # CID / custom symbol font remapping where almost every glyph becomes raw punctuation/symbols.
+    if len(cleaned_non_ws) >= 30:
+        meaningful = len(_GARBLED_TEXT_MEANINGFUL_RE.findall(cleaned_non_ws))
+        if (meaningful / len(cleaned_non_ws)) < 0.35:
+            return True
+
+    return False
 
 
 def _pdf_dict_flags(pymupdf_mod: Any) -> int:
@@ -1206,25 +1286,43 @@ def _parse_pdf(
 
         dict_flags = _pdf_dict_flags(pymupdf)
         ocr_warned_missing = False
+        garbled_warned = False
         for i in range(page_count):
             page_num = i + 1
             page = doc[i]
             blocks: list[dict[str, Any]] = []
 
             text_dict: dict[str, Any] | None = None
+            raw_native_text = ""
             native_md = ""
             native_plain = ""
             try:
                 text_dict = page.get_text("dict", flags=dict_flags)
+                raw_parts: list[str] = []
+                for blk in text_dict.get("blocks", ()):
+                    if blk.get("type") != 0:
+                        continue
+                    for ln in blk.get("lines", ()):
+                        for sp in ln.get("spans", ()):
+                            st = sp.get("text")
+                            if st:
+                                raw_parts.append(str(st))
+                raw_native_text = "".join(raw_parts)
                 native_md, native_plain = _extract_pdf_page_markdown_from_dict(text_dict)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Single-pass PDF dict extraction failed on page %d: %s", page_num, exc)
 
             if not native_md:
-                native_plain = page.get_text("text").strip()
+                raw_fallback = page.get_text("text")
+                if not raw_native_text:
+                    raw_native_text = raw_fallback
+                native_plain = _clean_pdf_span_text(raw_fallback)
                 native_md = native_plain
 
+            native_garbled = _is_garbled_pdf_text(raw_native_text, native_plain)
+            native_block_idx: int | None = None
             if native_md:
+                native_block_idx = len(blocks)
                 blocks.append(_make_block("text", page_num, text=native_md, source="native"))
 
             table_blocks = _extract_pdf_page_tables(page, page_num)
@@ -1279,7 +1377,12 @@ def _parse_pdf(
             if ocr_mode == "force":
                 should_ocr = True
             elif ocr_mode == "auto":
-                if len(native_plain) < 30:
+                if native_garbled:
+                    should_ocr = True
+                    if not garbled_warned:
+                        warnings.append("garbled_pdf_text_ocr_fallback")
+                        garbled_warned = True
+                elif len(native_plain) < 30:
                     should_ocr = True
                 else:
                     meaningful_chars = len(re.sub(r"\s+", "", native_plain))
@@ -1339,6 +1442,14 @@ def _parse_pdf(
                     scale_x = float(page.rect.width) / max(1, pix.width)
                     scale_y = float(page.rect.height) / max(1, pix.height)
                     ocr_blocks = ocr_res.get("blocks", [])
+                    has_ocr_content = bool(ocr_blocks) or bool(ocr_res.get("text"))
+                    # When native text layer was garbled (broken PDF CMap) or near-empty,
+                    # replace it with clean OCR text instead of keeping garbage alongside OCR.
+                    if has_ocr_content and native_block_idx is not None and (
+                        native_garbled or len(native_plain) < 30
+                    ):
+                        blocks.pop(native_block_idx)
+                        native_block_idx = None
                     if ocr_blocks:
                         for ob in ocr_blocks:
                             bx = ob.get("bbox")
@@ -1378,11 +1489,19 @@ def _parse_pdf(
                     if not ocr_warned_missing:
                         warnings.append(f"ocr_skipped: {exc.message}")
                         ocr_warned_missing = True
+                finally:
+                    del rgb, arr, pix
 
             page_blocks[page_num] = blocks
             page_headings[page_num] = _infer_pdf_heading_on_page(
-                page, f"Page {page_num}", ocr_text=page_ocr_text, text_dict=text_dict
+                page,
+                f"Page {page_num}",
+                ocr_text=page_ocr_text,
+                text_dict=None if native_garbled else text_dict,
             )
+            del text_dict
+            if page_num % 25 == 0:
+                gc.collect()
             if emit_progress is not None:
                 emit_progress("parse", page_num, max(1, page_count))
 
@@ -1409,6 +1528,8 @@ def _parse_pdf(
                 sections = [_make_section(doc_title, 1, 1, 1, blocks=[])]
 
     full_text = _gather_text_from_sections(sections)
+    if page_count >= 20:
+        trim_process_memory()
     return {
         "title": doc_title,
         "kind": "pdf",
@@ -2055,12 +2176,17 @@ def _parse_epub(
 
 def _read_text_with_fallback(path: Path) -> str:
     raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return _TEXT_CONTROL_STRIP_RE.sub("", raw.decode("utf-16"))
+        except UnicodeDecodeError:
+            pass
     for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
         try:
-            return raw.decode(enc)
+            return _TEXT_CONTROL_STRIP_RE.sub("", raw.decode(enc))
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
+    return _TEXT_CONTROL_STRIP_RE.sub("", raw.decode("utf-8", errors="replace"))
 
 
 @functools.lru_cache(maxsize=1)
@@ -2419,9 +2545,14 @@ def parse_document(
                 _PARSE_CACHE.move_to_end(cache_key)
                 cached_hit = copy.deepcopy(maybe_cached)
             else:
+                global _PARSE_CACHE_TOTAL_BYTES
                 del _PARSE_CACHE[cache_key]
+                _PARSE_CACHE_TOTAL_BYTES = max(
+                    0, _PARSE_CACHE_TOTAL_BYTES - _PARSE_CACHE_SIZES.pop(cache_key, 0)
+                )
 
     if cached_hit is not None:
+        touch_activity("caches")
         if emit_progress is not None:
             page_total = max(1, int(cached_hit.get("page_count", 1)))
             emit_progress("parse", 0, page_total)
@@ -2429,13 +2560,29 @@ def parse_document(
         return cached_hit
 
     def _store_and_return(result_doctree: dict[str, Any]) -> dict[str, Any]:
+        global _PARSE_CACHE_TOTAL_BYTES
         if _has_degraded_ocr_warning(result_doctree):
             return result_doctree
-        with _parse_cache_lock:
-            _PARSE_CACHE[cache_key] = copy.deepcopy(result_doctree)
-            _PARSE_CACHE.move_to_end(cache_key)
-            while len(_PARSE_CACHE) > PARSE_CACHE_MAX_ENTRIES:
-                _PARSE_CACHE.popitem(last=False)
+        entry_bytes = _estimate_doctree_bytes(result_doctree)
+        if entry_bytes <= PARSE_CACHE_MAX_BYTES:
+            with _parse_cache_lock:
+                if cache_key in _PARSE_CACHE:
+                    _PARSE_CACHE_TOTAL_BYTES = max(
+                        0, _PARSE_CACHE_TOTAL_BYTES - _PARSE_CACHE_SIZES.pop(cache_key, 0)
+                    )
+                _PARSE_CACHE[cache_key] = copy.deepcopy(result_doctree)
+                _PARSE_CACHE_SIZES[cache_key] = entry_bytes
+                _PARSE_CACHE_TOTAL_BYTES += entry_bytes
+                _PARSE_CACHE.move_to_end(cache_key)
+                while _PARSE_CACHE and (
+                    len(_PARSE_CACHE) > PARSE_CACHE_MAX_ENTRIES
+                    or _PARSE_CACHE_TOTAL_BYTES > PARSE_CACHE_MAX_BYTES
+                ):
+                    evicted_key, _ = _PARSE_CACHE.popitem(last=False)
+                    _PARSE_CACHE_TOTAL_BYTES = max(
+                        0, _PARSE_CACHE_TOTAL_BYTES - _PARSE_CACHE_SIZES.pop(evicted_key, 0)
+                    )
+            touch_activity("caches")
         return result_doctree
 
     if resolved_kind in ("ppt", "doc"):
@@ -2601,14 +2748,31 @@ def prepare_vision_image(path: str | Path, max_dim: int = 1280) -> dict[str, Any
         cached_vision = _VISION_IMAGE_CACHE.get(vision_key)
         if cached_vision is not None:
             _VISION_IMAGE_CACHE.move_to_end(vision_key)
+            touch_activity("caches")
             return copy.deepcopy(cached_vision)
 
     def _cache_vision(payload: dict[str, Any]) -> dict[str, Any]:
-        with _vision_cache_lock:
-            _VISION_IMAGE_CACHE[vision_key] = copy.deepcopy(payload)
-            _VISION_IMAGE_CACHE.move_to_end(vision_key)
-            while len(_VISION_IMAGE_CACHE) > VISION_CACHE_MAX_ENTRIES:
-                _VISION_IMAGE_CACHE.popitem(last=False)
+        global _VISION_CACHE_TOTAL_BYTES
+        entry_bytes = len(str(payload.get("data_base64") or "")) + 256
+        if entry_bytes <= VISION_CACHE_MAX_BYTES:
+            with _vision_cache_lock:
+                if vision_key in _VISION_IMAGE_CACHE:
+                    _VISION_CACHE_TOTAL_BYTES = max(
+                        0, _VISION_CACHE_TOTAL_BYTES - _VISION_CACHE_SIZES.pop(vision_key, 0)
+                    )
+                _VISION_IMAGE_CACHE[vision_key] = copy.deepcopy(payload)
+                _VISION_CACHE_SIZES[vision_key] = entry_bytes
+                _VISION_CACHE_TOTAL_BYTES += entry_bytes
+                _VISION_IMAGE_CACHE.move_to_end(vision_key)
+                while _VISION_IMAGE_CACHE and (
+                    len(_VISION_IMAGE_CACHE) > VISION_CACHE_MAX_ENTRIES
+                    or _VISION_CACHE_TOTAL_BYTES > VISION_CACHE_MAX_BYTES
+                ):
+                    evicted_key, _ = _VISION_IMAGE_CACHE.popitem(last=False)
+                    _VISION_CACHE_TOTAL_BYTES = max(
+                        0, _VISION_CACHE_TOTAL_BYTES - _VISION_CACHE_SIZES.pop(evicted_key, 0)
+                    )
+            touch_activity("caches")
         return payload
 
     ext = img_path.suffix.lstrip(".").lower() or "png"

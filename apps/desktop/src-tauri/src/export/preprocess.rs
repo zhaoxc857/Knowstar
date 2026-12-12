@@ -242,8 +242,98 @@ fn replace_delimited_math(segment: &str, open: &str, close: &str, replacement_de
     out
 }
 
+fn escape_obvious_currency_dollars(segment: &str) -> String {
+    if !segment.contains('$') {
+        return segment.to_string();
+    }
+    const CURRENCY_SUFFIXES: &[&str] = &[
+        "美元", "美金", "元", "万", "亿", "块", "/月", "/年", "/天", "/小时", "/次", "/百万", "/千",
+        "USD", "CAD", "AUD", "HKD", "SGD", "CNY", "RMB",
+    ];
+    let bytes = segment.as_bytes();
+    let mut out = String::with_capacity(segment.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let escaped = i > 0 && bytes[i - 1] == b'\\';
+            let prev_is_dollar = i > 0 && bytes[i - 1] == b'$';
+            let next_is_dollar = i + 1 < bytes.len() && bytes[i + 1] == b'$';
+            if !escaped && !prev_is_dollar && !next_is_dollar {
+                let mut d = i + 1;
+                let mut saw_digit = false;
+                while d < bytes.len() && (bytes[d].is_ascii_digit() || bytes[d] == b',' || bytes[d] == b'.') {
+                    if bytes[d].is_ascii_digit() {
+                        saw_digit = true;
+                    }
+                    d += 1;
+                }
+                if saw_digit && d > i + 1 {
+                    let after_digits = &segment[d..];
+                    let trimmed_space = after_digits
+                        .strip_prefix(' ')
+                        .or_else(|| after_digits.strip_prefix('\t'))
+                        .unwrap_or(after_digits);
+                    let is_currency = CURRENCY_SUFFIXES.iter().any(|suf| {
+                        let Some(rest) = trimmed_space.strip_prefix(suf) else {
+                            return false;
+                        };
+                        if suf.is_ascii() {
+                            !rest
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                        } else {
+                            true
+                        }
+                    });
+                    if is_currency {
+                        out.push_str("\\$");
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = segment[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_structural_markdown_boundary(after_prefix: &str) -> bool {
+    let trimmed = after_prefix.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('#') {
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && trimmed
+                .as_bytes()
+                .get(hashes)
+                .is_some_and(|&b| b == b' ' || b == b'\t')
+        {
+            return true;
+        }
+    }
+    if trimmed.len() >= 3
+        && (trimmed.bytes().all(|b| b == b'-' || b == b' ')
+            || trimmed.bytes().all(|b| b == b'*' || b == b' ')
+            || trimmed.bytes().all(|b| b == b'_' || b == b' '))
+        && trimmed.bytes().filter(|b| !b.is_ascii_whitespace()).count() >= 3
+    {
+        return true;
+    }
+    false
+}
+
 fn normalize_inline_math_line(line: &str) -> String {
-    if !line.contains("\\(") && !line.contains("\\[") && !line.contains("[[cite:") {
+    if !line.contains("\\(")
+        && !line.contains("\\[")
+        && !line.contains("[[cite:")
+        && !line.contains('$')
+    {
         return line.to_string();
     }
     let mut out = String::with_capacity(line.len());
@@ -258,7 +348,8 @@ fn normalize_inline_math_line(line: &str) -> String {
         let step1 = rescue_standalone_math_citations(seg);
         let step2 = replace_delimited_math(&step1, "\\[", "\\]", "$$");
         let step3 = replace_delimited_math(&step2, "\\(", "\\)", "$");
-        dst.push_str(&step3);
+        let step4 = escape_obvious_currency_dollars(&step3);
+        dst.push_str(&step4);
     };
 
     while i < bytes.len() {
@@ -517,6 +608,7 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
         && !normalized.contains("\\]")
         && !normalized.contains("[[cite:")
         && !normalized.contains("```")
+        && !normalized.contains('$')
     {
         return normalized;
     }
@@ -525,6 +617,7 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut prev_blank = true;
+    let mut open_display_math_prefix: Option<String> = None;
 
     while i < lines.len() {
         let line = lines[i];
@@ -532,6 +625,9 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
 
         // 1. Fenced code blocks
         if let Some((fence_ch, fence_len, info)) = parse_fence_open(trimmed_start) {
+            if let Some(math_prefix) = open_display_math_prefix.take() {
+                out.push(format!("{math_prefix}$$"));
+            }
             let mut body = Vec::new();
             let mut j = i + 1;
             let mut closed = false;
@@ -568,7 +664,10 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
         }
 
         // 2. Indented code blocks
-        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+        if open_display_math_prefix.is_none()
+            && prev_blank
+            && (line.starts_with("    ") || line.starts_with('\t'))
+        {
             out.push(line.to_string());
             let mut j = i + 1;
             while j < lines.len() {
@@ -585,8 +684,33 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
             continue;
         }
 
-        // 3. Multi-line `\[ ... \]` display math (including blockquote `> ` and list prefixes)
+        // 3. Standalone `$$` display math block tracking (prevents unclosed `$$` from swallowing later headings/sections)
         let (open_prefix, cont_prefix, after_prefix) = split_math_line_prefix(line);
+        if after_prefix.trim() == "$$" {
+            if open_display_math_prefix.is_some() {
+                open_display_math_prefix = None;
+            } else {
+                open_display_math_prefix = Some(cont_prefix.clone());
+            }
+            out.push(line.to_string());
+            prev_blank = false;
+            i += 1;
+            continue;
+        }
+        if open_display_math_prefix.is_some() {
+            if is_structural_markdown_boundary(after_prefix) {
+                if let Some(math_prefix) = open_display_math_prefix.take() {
+                    out.push(format!("{math_prefix}$$"));
+                }
+            } else {
+                out.push(line.to_string());
+                prev_blank = line.trim().is_empty();
+                i += 1;
+                continue;
+            }
+        }
+
+        // 4. Multi-line `\[ ... \]` display math (including blockquote `> ` and list prefixes)
         if let Some(after_open) = after_prefix.strip_prefix("\\[") {
             if let Some(close_pos) = after_open.find("\\]") {
                 let inner = after_open[..close_pos].trim();
@@ -897,32 +1021,45 @@ impl<'a> Scanner<'a> {
                     prev_blank = false;
                     continue;
                 }
-                out_lines.push(line.to_string());
+                let mut found_close: Option<(usize, usize)> = None;
                 let mut j = i + 1;
                 while j < lines.len() {
-                    if let Some(close_pos) = find_closing_math(lines[j], 0, 2) {
-                        let split_at = close_pos + 2;
-                        let prefix = &lines[j][..split_at];
-                        let suffix = &lines[j][split_at..];
-                        if suffix.is_empty() {
-                            out_lines.push(lines[j].to_string());
-                        } else {
-                            let processed_suffix = self.process_inline(suffix);
-                            if processed_suffix.trim().is_empty() && suffix != processed_suffix {
-                                out_lines.push(prefix.to_string());
-                            } else {
-                                out_lines.push(format!("{prefix}{processed_suffix}"));
-                            }
-                        }
-                        j += 1;
+                    let cand_ts = lines[j].trim_start();
+                    if parse_fence_open(cand_ts).is_some()
+                        || is_structural_markdown_boundary(cand_ts)
+                    {
                         break;
                     }
-                    out_lines.push(lines[j].to_string());
+                    if let Some(close_pos) = find_closing_math(lines[j], 0, 2) {
+                        found_close = Some((j, close_pos));
+                        break;
+                    }
                     j += 1;
                 }
-                i = j;
-                prev_blank = false;
-                continue;
+                if let Some((close_idx, close_pos)) = found_close {
+                    out_lines.push(line.to_string());
+                    for mid in &lines[i + 1..close_idx] {
+                        out_lines.push((*mid).to_string());
+                    }
+                    let split_at = close_pos + 2;
+                    let prefix = &lines[close_idx][..split_at];
+                    let suffix = &lines[close_idx][split_at..];
+                    if suffix.is_empty() {
+                        out_lines.push(lines[close_idx].to_string());
+                    } else {
+                        let processed_suffix = self.process_inline(suffix);
+                        if processed_suffix.trim().is_empty() && suffix != processed_suffix {
+                            out_lines.push(prefix.to_string());
+                        } else {
+                            out_lines.push(format!("{prefix}{processed_suffix}"));
+                        }
+                    }
+                    i = close_idx + 1;
+                    prev_blank = false;
+                    continue;
+                }
+                // Unclosed `$$`: fall through to regular inline processing so trailing
+                // citations/images remain validated and are never swallowed.
             }
 
             // 4. Indented code block (4 spaces or tab after blank line)
@@ -1747,7 +1884,11 @@ impl<'a> Scanner<'a> {
             };
         }
 
-        let candidate_path = parse_local_path_token(path_token);
+        let candidate_path = resolve_local_image_candidate(
+            path_token,
+            self.has_asset_root,
+            self.allowed_asset_root.as_deref(),
+        );
         let Some(src_path) = candidate_path else {
             self.add_warning("asset_skipped");
             return fallback_image_text(alt);
@@ -2006,7 +2147,10 @@ pub(crate) fn materialize_data_uri_images_for_pandoc(
                 && let Some((alt, raw_dest, consumed)) = parse_md_image(&line[idx..])
             {
                 let (path_token, title_suffix) = split_image_dest_and_title(raw_dest.trim());
-                if path_token.len() >= 5 && path_token[..5].eq_ignore_ascii_case("data:") {
+                if path_token
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                {
                     if let Ok(normalized_uri) = super::image_util::process_typst_data_uri(path_token)
                         && let Some((mime, b64)) = normalized_uri
                             .strip_prefix("data:")
@@ -2824,8 +2968,34 @@ fn fallback_image_text(alt: &str) -> String {
     }
 }
 
-fn parse_local_path_token(token: &str) -> Option<PathBuf> {
-    if let Some(rest) = token.strip_prefix("file://") {
+fn is_strictly_relative_path(path: &Path) -> bool {
+    if path.is_absolute() || path.has_root() {
+        return false;
+    }
+    matches!(
+        path.components().next(),
+        Some(
+            std::path::Component::Normal(_)
+                | std::path::Component::CurDir
+                | std::path::Component::ParentDir
+        )
+    )
+}
+
+pub(crate) fn resolve_local_image_candidate(
+    token: &str,
+    has_asset_root: bool,
+    allowed_asset_root: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = token.trim().trim_matches(|c| c == '<' || c == '>');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &trimmed[7..];
         let cleaned = if let Some(win) = rest.strip_prefix('/')
             && win.as_bytes().get(1) == Some(&b':')
         {
@@ -2833,10 +3003,37 @@ fn parse_local_path_token(token: &str) -> Option<PathBuf> {
         } else {
             rest
         };
-        return Some(PathBuf::from(cleaned));
+        let p = PathBuf::from(cleaned);
+        if p.is_absolute() {
+            return Some(p);
+        }
+        if has_asset_root {
+            if !is_strictly_relative_path(&p) {
+                return None;
+            }
+            return allowed_asset_root.map(|root| root.join(&p));
+        }
+        return Some(p);
     }
-    let p = PathBuf::from(token);
-    if p.is_absolute() || p.exists() {
+    if trimmed.contains("://") {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        return Some(p);
+    }
+    if has_asset_root {
+        if !is_strictly_relative_path(&p) {
+            return None;
+        }
+        let root = allowed_asset_root?;
+        let joined = root.join(&p);
+        if joined.exists() {
+            return Some(joined);
+        }
+        return None;
+    }
+    if p.exists() {
         Some(p)
     } else {
         None
@@ -3712,5 +3909,82 @@ mod tests {
             assert_eq!(out.assets.len(), 1);
             assert_eq!(out.assets[0].archive_rel_path, "assets/1_ok.png");
         }
+    }
+
+    #[test]
+    fn normalize_knowstar_markdown_closes_unclosed_display_math_and_escapes_currency() {
+        let md = concat!(
+            "$$\n",
+            "x^2 + y^2 = z^2\n",
+            "## 第二章 成本分析\n\n",
+            "API 成本从 $10美元 或 $50 美元 降至 $0.14/百万 token（$0.14 /百万 token，约 $20 USD），同时保持 $E = mc^2$ 正确渲染。\n"
+        );
+        let norm = normalize_knowstar_markdown(md);
+        assert!(norm.contains("x^2 + y^2 = z^2\n$$\n## 第二章 成本分析"));
+        assert!(norm.contains("\\$10美元"));
+        assert!(norm.contains("\\$50 美元"));
+        assert!(norm.contains("\\$0.14/百万"));
+        assert!(norm.contains("\\$0.14 /百万"));
+        assert!(norm.contains("\\$20 USD"));
+        assert!(norm.contains("$E = mc^2$"));
+    }
+
+    #[test]
+    fn preprocess_resolves_relative_image_paths_against_allowed_asset_root_and_blocks_traversal() {
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let outer = tempdir().unwrap();
+        let data_dir = outer.path().join("knowstar_data");
+        let mat_dir = data_dir.join("materials");
+        std::fs::create_dir_all(&mat_dir).unwrap();
+        std::fs::write(mat_dir.join("sample_diagram.png"), VALID_1X1_PNG).unwrap();
+        std::fs::write(outer.path().join("outside_secret.png"), VALID_1X1_PNG).unwrap();
+
+        let md = concat!(
+            "![Inside](materials/sample_diagram.png)\n\n",
+            "![Escape](../outside_secret.png)\n\n",
+            "$$ unclosed_formula\n",
+            "![AfterUnclosed](../outside_secret.png)\n",
+        );
+
+        let out = preprocess_knowstar_doc(
+            md,
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            PreprocessTarget::MarkdownZip,
+            Some(&data_dir),
+        );
+
+        assert_eq!(out.assets.len(), 1);
+        assert_eq!(out.assets[0].archive_rel_path, "assets/1_sample_diagram.png");
+        assert!(out.markdown.contains("![Inside](assets/1_sample_diagram.png)"));
+        assert!(out.markdown.contains("[Escape]"));
+        assert!(out.markdown.contains("[AfterUnclosed]"));
+        assert!(!out.markdown.contains("outside_secret.png"));
+        assert!(out.warnings.contains(&"asset_skipped".to_string()));
+    }
+
+    #[test]
+    fn preprocess_handles_multibyte_utf8_image_targets_without_panicking() {
+        let md = "![图解](图表.png)\n\n![属](属性)\n\n![边界](a图表)\n";
+        let out = preprocess_knowstar_doc(
+            md,
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            PreprocessTarget::Markdown,
+            None,
+        );
+        assert!(out.warnings.contains(&"asset_skipped".to_string()));
+        assert!(out.markdown.contains("[图解]"));
+        assert!(out.markdown.contains("[属]"));
+        assert!(out.markdown.contains("[边界]"));
     }
 }

@@ -10,12 +10,18 @@ from typing import Any
 import numpy as np
 
 from ks_sidecar import ONNX_INFER_LOCK
+from ks_sidecar.memory import touch_activity, trim_process_memory
 from ks_sidecar.paths import find_bge_m3_files, format_searched_paths, get_bge_m3_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 EMBEDDING_DIM = 1024
-MAX_TOKEN_LENGTH = 1024
-EMBED_CACHE_MAX_ENTRIES = 2048
+# Chunks target ~500 tokens; capping at 512 cuts O(L^2) self-attention memory by 4x
+# with negligible semantic loss for RAG retrieval.
+MAX_TOKEN_LENGTH = 512
+# Keep ONNX Runtime per-call peak activations bounded (<150 MB) even when callers pass batch_size=32.
+MAX_EFFECTIVE_BATCH_SIZE = 8
+MAX_BATCH_TOKEN_BUDGET = 1536
+EMBED_CACHE_MAX_ENTRIES = 512
 
 _model_lock = threading.Lock()
 _cached_session: Any = None
@@ -27,7 +33,7 @@ _model_epoch: int = 0
 _last_session_ref: Any = None
 
 _embed_cache_lock = threading.Lock()
-_embed_cache: OrderedDict[tuple[int, str], list[float]] = OrderedDict()
+_embed_cache: OrderedDict[tuple[int, str], np.ndarray] = OrderedDict()
 
 
 def get_embed_model_epoch() -> int:
@@ -38,6 +44,22 @@ def get_embed_model_epoch() -> int:
 def clear_embed_cache() -> None:
     with _embed_cache_lock:
         _embed_cache.clear()
+
+
+def unload_embed_model() -> bool:
+    """Release the cached bge-m3 ONNX session & tokenizer to reclaim ~0.6-1.5 GB RAM."""
+    global _cached_session, _cached_tokenizer, _cached_input_names, _cached_output_names, _cached_key, _last_session_ref
+    with _model_lock:
+        if _cached_session is None and _cached_tokenizer is None and _last_session_ref is None:
+            return False
+        with ONNX_INFER_LOCK:
+            _cached_session = None
+            _cached_tokenizer = None
+            _cached_input_names = []
+            _cached_output_names = []
+            _cached_key = None
+            _last_session_ref = None
+        return True
 
 
 def _resolve_session_epoch(session: Any) -> int:
@@ -82,11 +104,24 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
 
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
-            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            # Disable CPU memory arena & static memory pattern so ONNX Runtime releases
+            # intermediate transformer activation buffers immediately after each inference
+            # instead of retaining multi-GB arenas for the lifetime of ks-sidecar.
+            sess_opts.enable_cpu_mem_arena = False
+            sess_opts.enable_mem_pattern = False
+            sess_opts.enable_mem_reuse = True
+            # ORT_ENABLE_BASIC keeps core fusions without duplicating 570MB+ INT8 weights via pre-packing.
+            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
             cpu_count = os.cpu_count() or 4
-            sess_opts.intra_op_num_threads = max(1, min(8, cpu_count // 2 if cpu_count >= 8 else cpu_count))
+            sess_opts.intra_op_num_threads = max(
+                1, min(4, cpu_count // 2 if cpu_count >= 4 else cpu_count)
+            )
             sess_opts.inter_op_num_threads = 1
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            try:
+                sess_opts.add_session_config_entry("session.set_denormal_as_zero", "1")
+            except Exception:  # noqa: BLE001
+                pass
 
             session = ort.InferenceSession(
                 str(onnx_path),
@@ -127,6 +162,7 @@ def embed_texts(
         emit_progress("embed", 0, total)
 
     session, tokenizer, input_names, output_names = _get_model()
+    touch_activity("embed")
     session_key = _resolve_session_epoch(session)
 
     text_hashes = [
@@ -143,7 +179,7 @@ def embed_texts(
             cached = _embed_cache.get(cache_key)
             if cached is not None:
                 _embed_cache.move_to_end(cache_key)
-                ordered_results[idx] = list(cached)
+                ordered_results[idx] = cached.tolist()
                 cache_hits += 1
             else:
                 entry = missing_by_hash.get(text_hash)
@@ -169,11 +205,30 @@ def embed_texts(
         key=lambda kv: (len(kv[1][0]), kv[1][1][0]),
     )
     unique_total = len(missing_items)
-    bs = max(1, batch_size)
+    bs = max(1, min(batch_size, MAX_EFFECTIVE_BATCH_SIZE))
     completed_count = cache_hits
 
-    for start in range(0, unique_total, bs):
-        chunk = missing_items[start : start + bs]
+    # Build memory-bounded micro-batches: cap both item count (<= bs) and padded token count
+    # (max_est_tokens * count <= MAX_BATCH_TOKEN_BUDGET) so peak O(L^2) attention stays tiny.
+    def _estimate_item_tokens(text: str) -> int:
+        return min(MAX_TOKEN_LENGTH, max(1, len(text)))
+
+    micro_batches: list[list[tuple[str, tuple[str, list[int]]]]] = []
+    cur_batch: list[tuple[str, tuple[str, list[int]]]] = []
+    for item in missing_items:
+        est_len = _estimate_item_tokens(item[1][0])
+        # Since missing_items is sorted ascending by len, est_len >= previous items' len.
+        if cur_batch and (
+            len(cur_batch) >= bs or est_len * (len(cur_batch) + 1) > MAX_BATCH_TOKEN_BUDGET
+        ):
+            micro_batches.append(cur_batch)
+            cur_batch = [item]
+        else:
+            cur_batch.append(item)
+    if cur_batch:
+        micro_batches.append(cur_batch)
+
+    for chunk in micro_batches:
         batch = [item[1][0] for item in chunk]
         encodings = tokenizer.encode_batch(batch)
         input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
@@ -226,22 +281,29 @@ def embed_texts(
 
         norms = np.linalg.norm(vecs, axis=-1, keepdims=True)
         norms = np.maximum(norms, np.float32(1e-12))
-        normalized = vecs / norms
-        batch_vecs = normalized.tolist()
+        normalized = np.ascontiguousarray(vecs / norms, dtype=np.float32)
 
         with _embed_cache_lock:
-            for (text_hash, (_text, orig_indices)), vec in zip(chunk, batch_vecs, strict=True):
+            for row_idx, (text_hash, (_text, orig_indices)) in enumerate(chunk):
+                vec_arr = normalized[row_idx].copy()
+                vec_list = vec_arr.tolist()
                 cache_key = (session_key, text_hash)
-                _embed_cache[cache_key] = list(vec)
+                _embed_cache[cache_key] = vec_arr
                 _embed_cache.move_to_end(cache_key)
                 while len(_embed_cache) > EMBED_CACHE_MAX_ENTRIES:
                     _embed_cache.popitem(last=False)
                 for orig_idx in orig_indices:
-                    ordered_results[orig_idx] = list(vec)
+                    ordered_results[orig_idx] = list(vec_list)
                     completed_count += 1
+
+        del outputs, output_map, vecs, normalized, feed_dict, input_ids, attention_mask, encodings
 
         if emit_progress is not None:
             emit_progress("embed", min(completed_count, total), total)
+
+    touch_activity("embed")
+    if unique_total >= 8:
+        trim_process_memory()
 
     all_embeddings = [vec for vec in ordered_results if vec is not None]
     if len(all_embeddings) != total:

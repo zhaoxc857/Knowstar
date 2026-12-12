@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import {
@@ -21,6 +21,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 describe("ModelSettings", () => {
   afterEach(async () => {
+    cleanup();
     vi.restoreAllMocks();
     await i18n.changeLanguage("zh-CN");
   });
@@ -276,7 +277,9 @@ describe("ModelSettings", () => {
     );
     await waitFor(() => expect(fastSelect.value).toBe("p-gem::gemini-2.5-flash"));
 
-    await i18n.changeLanguage("en-US");
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
     expect(await screen.findByLabelText("Fast model")).toBe(fastSelect);
     expect(
       screen.getByText("Quick summaries, screening, and lightweight extraction (optional)"),

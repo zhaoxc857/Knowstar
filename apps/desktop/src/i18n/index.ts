@@ -23,7 +23,9 @@ export function detectLang(): Lang {
 
 export async function initI18n(lang: Lang) {
   if (i18n.isInitialized) {
-    await i18n.changeLanguage(lang);
+    if (i18n.language !== lang) {
+      await i18n.changeLanguage(lang);
+    }
     return i18n;
   }
   await i18n.use(initReactI18next).init({

@@ -757,7 +757,15 @@ impl SidecarManager {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .kill_on_drop(true);
+
+        // Prevent OpenBLAS from pre-committing ~750 MB of unused thread-local buffers
+        // when numpy loads on high-core Windows hosts; ONNX Runtime uses its own pool.
+        if std::env::var_os("OPENBLAS_NUM_THREADS").is_none() {
+            cmd.env("OPENBLAS_NUM_THREADS", "1");
+        }
 
         #[cfg(windows)]
         {

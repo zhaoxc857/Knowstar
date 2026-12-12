@@ -155,9 +155,20 @@ def handle_download_models(
         ) from exc
 
 
+def _handle_release_memory(
+    _params: dict[str, Any],
+    _emit_progress: ProgressFn | None = None,
+) -> dict[str, Any]:
+    from ks_sidecar.memory import release_idle_resources  # noqa: PLC0415
+
+    res = release_idle_resources(force=True)
+    return {"ok": True, **res}
+
+
 METHODS: dict[str, RpcHandler] = {
     "ping": _handle_ping,
     "shutdown": _handle_shutdown,
+    "release_memory": _handle_release_memory,
     "parse": _handle_parse,
     "ocr": _handle_ocr,
     "embed": _handle_embed,

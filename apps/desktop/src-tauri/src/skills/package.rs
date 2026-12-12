@@ -451,7 +451,7 @@ fn parse_ksskill_archive(archive_path: &Path) -> AppResult<ExtractedPackage> {
 
     let mut prompt_templates = HashMap::new();
     for (path, bytes) in &files {
-        if path.starts_with("prompts/") && path.ends_with(".md.j2") {
+        if path.ends_with(".md.j2") {
             let text = String::from_utf8(bytes.clone()).map_err(|e| {
                 package_invalid(format!("Prompt template '{path}' is not valid UTF-8: {e}"))
             })?;
@@ -1220,6 +1220,63 @@ mod tests {
                 .any(|w| w == VISION_STEP_SECURITY_WARNING),
             "expected vision security warning for SKILL.md, got {:?}",
             res_md.warnings
+        );
+    }
+
+    #[test]
+    fn ksskill_roundtrip_preserves_root_level_prompt_templates() {
+        let conn = crate::db::open_memory().unwrap();
+        let slug = "custom.root-prompt-roundtrip";
+        let yaml = format!(
+            "id: {slug}\n\
+             version: 1.0.0\n\
+             name:\n  zh-CN: 根模板测试\n  en-US: Root Prompt Test\n\
+             description:\n  zh-CN: 测试根路径模板导出导入\n  en-US: Roundtrip root template\n\
+             stage: learn\n\
+             scope:\n  - course\n\
+             steps:\n  - id: draft\n    use: llm\n    role: main\n    prompt: draft.md.j2\n\
+             output:\n  type: document\n  from: draft\n"
+        );
+        skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: Some(slug.to_string()),
+                id: None,
+                version: Some("1.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["course".to_string()]),
+                name: Some(HashMap::from([
+                    ("zh-CN".to_string(), "根模板测试".to_string()),
+                    ("en-US".to_string(), "Root Prompt Test".to_string()),
+                ])),
+                description: Some(HashMap::from([
+                    ("zh-CN".to_string(), "测试根路径模板导出导入".to_string()),
+                    ("en-US".to_string(), "Roundtrip root template".to_string()),
+                ])),
+                detail_enabled: None,
+                output_type: Some("document".to_string()),
+                definition_yaml: Some(yaml),
+                prompt_templates: HashMap::from([(
+                    "draft.md.j2".to_string(),
+                    "Summarize {{ scope_title }}.".to_string(),
+                )]),
+                enabled: Some(true),
+                skill_md: Some("# Root Prompt Test\n".to_string()),
+            },
+        )
+        .unwrap();
+
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("root-prompt.ksskill");
+        export_ksskill_from_conn(&conn, slug, &pkg).unwrap();
+        crate::skills::loader::skill_delete_custom(&conn, slug).unwrap();
+
+        let imported = import_ksskill_to_conn(&conn, &pkg).unwrap();
+        assert_eq!(imported.skill.id, slug);
+        assert!(imported.warnings.is_empty());
+        assert_eq!(
+            imported.skill.prompt_templates.get("draft.md.j2").map(String::as_str),
+            Some("Summarize {{ scope_title }}.")
         );
     }
 }

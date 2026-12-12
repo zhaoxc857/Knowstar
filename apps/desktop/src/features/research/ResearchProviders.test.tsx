@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type { PaperSearchInput, PaperSearchResponse, PaperView } from "@/lib/ipc";
@@ -122,6 +122,7 @@ describe("Research Academic Providers Selector (P2)", () => {
   });
 
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.clearAllMocks();
     await i18n.changeLanguage("en-US");

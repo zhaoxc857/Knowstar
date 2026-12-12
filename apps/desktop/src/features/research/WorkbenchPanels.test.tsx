@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type {
@@ -86,6 +86,7 @@ const AWAITING_SCOUT_TASK: WorkbenchTaskView = {
 
 describe("Research Workbench Panels", () => {
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.clearAllMocks();
     await i18n.changeLanguage("en-US");

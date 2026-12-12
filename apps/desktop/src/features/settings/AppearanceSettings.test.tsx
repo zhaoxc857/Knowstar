@@ -1,6 +1,6 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_APPEARANCE, THEME_PRESETS } from "@/app/useAppearance";
 import type {
@@ -238,8 +238,10 @@ describe("AppearanceSettings", () => {
     expect(slider.value).toBe("0.85");
 
     // Stale 0.50 response resolving late must be ignored and NOT jump slider back to 0.50
-    resolveFirstSave({ ...DEFAULT_APPEARANCE, themePreset: "custom", glassOpacity: 0.5 });
-    await new Promise((r) => setTimeout(r, 30));
+    await act(async () => {
+      resolveFirstSave({ ...DEFAULT_APPEARANCE, themePreset: "custom", glassOpacity: 0.5 });
+      await new Promise((r) => setTimeout(r, 30));
+    });
     expect(slider.value).toBe("0.85");
     expect(
       document.documentElement.style.getPropertyValue("--ks-glass-chrome-alpha"),
@@ -248,7 +250,9 @@ describe("AppearanceSettings", () => {
     // Clicking Scan Workshop fires wallpaper_engine_scan strictly once (no double scan)
     fireEvent.click(screen.getByTestId("appearance-workshop-scan-btn"));
     await waitFor(() => expect(scanCount).toBe(1));
-    await new Promise((r) => setTimeout(r, 30));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
     expect(scanCount).toBe(1);
   });
 });

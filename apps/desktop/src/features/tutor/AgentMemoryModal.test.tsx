@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type {
@@ -15,6 +15,7 @@ import { SpecializedAgentModal } from "./SpecializedAgentModal";
 
 describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration", () => {
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.restoreAllMocks();
     await i18n.changeLanguage("en-US");

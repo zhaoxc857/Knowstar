@@ -389,27 +389,44 @@ impl<'a> LatexConverter<'a> {
                     i += 1;
                     continue;
                 }
-                out.push_str(line);
-                out.push('\n');
                 let mut j = i + 1;
+                let mut found_close: Option<(usize, usize)> = None;
                 while j < lines.len() {
-                    if let Some(close_pos) = find_closing_dollars(lines[j], 2) {
-                        let prefix = &lines[j][..close_pos + 2];
-                        let suffix = &lines[j][close_pos + 2..];
-                        out.push_str(prefix);
-                        if !suffix.trim().is_empty() {
-                            out.push(' ');
-                            out.push_str(&self.render_inline(suffix.trim()));
-                        }
-                        out.push_str("\n\n");
-                        j += 1;
+                    let cand_ts = lines[j].trim_start();
+                    let cand_t = lines[j].trim();
+                    if parse_fence_open(cand_ts).is_some()
+                        || parse_atx_heading(cand_t).is_some()
+                        || is_horizontal_rule(cand_t)
+                    {
                         break;
                     }
-                    out.push_str(lines[j]);
-                    out.push('\n');
+                    if let Some(close_pos) = find_closing_dollars(lines[j], 2) {
+                        found_close = Some((j, close_pos));
+                        break;
+                    }
                     j += 1;
                 }
-                i = j;
+                if let Some((close_idx, close_pos)) = found_close {
+                    out.push_str(line);
+                    out.push('\n');
+                    for mid in &lines[i + 1..close_idx] {
+                        out.push_str(mid);
+                        out.push('\n');
+                    }
+                    let prefix = &lines[close_idx][..close_pos + 2];
+                    let suffix = &lines[close_idx][close_pos + 2..];
+                    out.push_str(prefix);
+                    if !suffix.trim().is_empty() {
+                        out.push(' ');
+                        out.push_str(&self.render_inline(suffix.trim()));
+                    }
+                    out.push_str("\n\n");
+                    i = close_idx + 1;
+                    continue;
+                }
+                out.push_str(&self.render_inline(trimmed));
+                out.push_str("\n\n");
+                i += 1;
                 continue;
             }
 
@@ -565,7 +582,7 @@ impl<'a> LatexConverter<'a> {
                 i += 1;
                 continue;
             }
-            if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("<img") {
+            if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("<img")) {
                 let mut joined = trimmed.to_string();
                 let mut end_line = i;
                 while super::preprocess::has_unclosed_html_img(&joined)
@@ -1274,7 +1291,11 @@ impl<'a> LatexConverter<'a> {
             return render_latex_image(&rel, alt, as_figure_block);
         }
 
-        let Some(src_path) = parse_local_path_token(path_token) else {
+        let Some(src_path) = super::preprocess::resolve_local_image_candidate(
+            path_token,
+            self.has_asset_root,
+            self.allowed_asset_root.as_deref(),
+        ) else {
             self.add_warning("asset_skipped");
             return fallback_image_latex(alt);
         };
@@ -2198,27 +2219,6 @@ fn split_image_dest_and_title(raw: &str) -> (&str, Option<&str>) {
     (trimmed, None)
 }
 
-fn parse_local_path_token(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim().trim_matches(|c| c == '<' || c == '>');
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("file:///")
-        .or_else(|| trimmed.strip_prefix("FILE:///"))
-    {
-        #[cfg(windows)]
-        {
-            return Some(PathBuf::from(rest.replace('/', "\\")));
-        }
-        #[cfg(not(windows))]
-        {
-            return Some(PathBuf::from(format!("/{rest}")));
-        }
-    }
-    Some(PathBuf::from(trimmed))
-}
-
 fn sanitize_figure_filename(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -2693,5 +2693,73 @@ mod tests {
         assert!(res.main_tex.contains("[HtmlEvilSvg]"));
         assert!(!res.main_tex.contains("127.0.0.1"));
         assert!(!res.main_tex.contains("leak.png"));
+    }
+
+    #[test]
+    fn handles_cjk_starting_paragraphs_and_zh_cn_mistake_lines_without_panicking() {
+        let citations = HashMap::new();
+        let mut converter = LatexConverter::new(
+            &citations,
+            None,
+            false,
+            AcademicVenue::Generic,
+            "zh-CN",
+            None,
+        );
+        let md = concat!(
+            "对于任意实对称矩阵 $A$，其特征值均为实数。\n\n",
+            "图表.png 说明了收敛过程。\n\n",
+            "**个人笔记**: 测试内容\n\n",
+            "原文依据: 引用\n\n",
+            "a图表\n",
+        );
+        let (_abstract, body) = converter.convert_markdown(md);
+        assert!(body.contains("对于任意实对称矩阵 $A$，其特征值均为实数。"));
+        assert!(body.contains("图表.png 说明了收敛过程。"));
+        assert!(body.contains(r"\textbf{个人笔记}: 测试内容"));
+        assert!(body.contains("原文依据: 引用"));
+        assert!(body.contains("a图表"));
+    }
+
+    #[test]
+    fn latex_resolves_relative_images_inside_asset_root_and_neutralizes_unclosed_display_math() {
+        const VALID_1X1_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+            0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let outer = tempdir().unwrap();
+        let data_dir = outer.path().join("knowstar_data");
+        let mat_dir = data_dir.join("materials");
+        std::fs::create_dir_all(&mat_dir).unwrap();
+        std::fs::write(mat_dir.join("chart.png"), VALID_1X1_PNG).unwrap();
+        std::fs::write(outer.path().join("escape.png"), VALID_1X1_PNG).unwrap();
+
+        let md = concat!(
+            "![RelChart](materials/chart.png)\n\n",
+            "![Escape](../escape.png)\n\n",
+            "$$ unclosed_latex\n\n",
+            "Trailing line after unclosed math.\n",
+        );
+        let res = convert_markdown_to_latex(
+            "Rel & Unclosed",
+            md,
+            &HashMap::new(),
+            None,
+            false,
+            AcademicVenue::Generic,
+            "en-US",
+            Some(&data_dir),
+        );
+        assert_eq!(res.figures.len(), 1);
+        assert_eq!(res.figures[0].archive_rel_path, "figures/1_chart.png");
+        assert!(res.main_tex.contains(r"\includegraphics[width=0.85\linewidth]{figures/1_chart.png}"));
+        assert!(res.main_tex.contains("[Escape]"));
+        assert!(res.main_tex.contains(r"\$\$ unclosed\_latex"));
+        assert!(res.main_tex.contains("Trailing line after unclosed math."));
+        assert!(res.warnings.contains(&"asset_skipped".to_string()));
     }
 }

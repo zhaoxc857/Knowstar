@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from ks_sidecar import ONNX_INFER_LOCK
+from ks_sidecar.memory import touch_activity
 from ks_sidecar.paths import find_rapidocr_files, format_searched_paths, get_rapidocr_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
 
@@ -36,6 +37,19 @@ def get_ocr_engine_epoch() -> int:
 def clear_ocr_cache() -> None:
     with _ocr_cache_lock:
         _ocr_cache.clear()
+
+
+def unload_ocr_engine() -> bool:
+    """Release cached RapidOCR ONNX sessions (det/cls/rec) to reclaim ~300-600 MB RAM."""
+    global _engine, _engine_key, _last_engine_ref
+    with _engine_lock:
+        if _engine is None and _last_engine_ref is None:
+            return False
+        with _ocr_infer_lock:
+            _engine = None
+            _engine_key = None
+            _last_engine_ref = None
+        return True
 
 
 def _resolve_engine_epoch(engine: Any) -> int:
@@ -64,7 +78,7 @@ def _copy_ocr_result(res: dict[str, Any]) -> dict[str, Any]:
 def _ensure_rapidocr_stderr_logging() -> None:
     rapidocr_logger = logging.getLogger("RapidOCR")
     for handler in rapidocr_logger.handlers:
-        if isinstance(handler, logging.StreamHandler):
+        if type(handler) is logging.StreamHandler:
             handler.setStream(sys.stderr)
 
 
@@ -91,7 +105,7 @@ def _get_engine() -> Any:
 
             _ensure_rapidocr_stderr_logging()
             cpu_count = os.cpu_count() or 4
-            intra_threads = max(1, min(8, cpu_count // 2 if cpu_count >= 8 else cpu_count))
+            intra_threads = max(1, min(4, cpu_count // 2 if cpu_count >= 4 else cpu_count))
             params: dict[str, Any] = {
                 "Global.use_det": True,
                 "Global.use_rec": True,
@@ -99,6 +113,8 @@ def _get_engine() -> Any:
                 "Global.log_level": "warning",
                 "EngineConfig.onnxruntime.intra_op_num_threads": intra_threads,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,
+                "EngineConfig.onnxruntime.enable_mem_pattern": False,
                 "Det.model_path": str(model_files["det"]),
                 "Rec.model_path": str(model_files["rec"]),
             }
@@ -107,7 +123,13 @@ def _get_engine() -> Any:
             if "dict" in model_files:
                 params["Rec.rec_keys_path"] = str(model_files["dict"])
 
-            _engine = RapidOCR(params=params)
+            try:
+                _engine = RapidOCR(params=params)
+            except Exception:  # noqa: BLE001
+                # Fallback if installed RapidOCR version rejects arena config keys.
+                params.pop("EngineConfig.onnxruntime.enable_cpu_mem_arena", None)
+                params.pop("EngineConfig.onnxruntime.enable_mem_pattern", None)
+                _engine = RapidOCR(params=params)
             _engine_key = key
             _engine_epoch += 1
             _last_engine_ref = _engine
@@ -140,6 +162,7 @@ def ocr_image(
     color_format: str = "rgb",
 ) -> dict[str, Any]:
     engine = _get_engine()
+    touch_activity("ocr")
     engine_key = _resolve_engine_epoch(engine)
     cache_digest: str | None = None
 
@@ -189,6 +212,8 @@ def ocr_image(
             f"RapidOCR inference failed: {exc}",
             {"error_code": "ocr_failed"},
         ) from exc
+    finally:
+        touch_activity("ocr")
 
     blocks: list[dict[str, Any]] = []
     texts: list[str] = []

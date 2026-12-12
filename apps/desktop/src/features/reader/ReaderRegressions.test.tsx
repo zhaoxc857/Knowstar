@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type { PaperNoteView, PaperView, SectionNode, SlideImage } from "@/lib/ipc";
@@ -18,6 +18,7 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
   const originalIntersectionObserver = globalThis.IntersectionObserver;
 
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.clearAllMocks();
     globalThis.IntersectionObserver = originalIntersectionObserver;

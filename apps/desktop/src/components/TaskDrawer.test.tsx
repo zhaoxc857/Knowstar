@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import i18n from "@/i18n";
@@ -94,6 +94,7 @@ const TASKS: TaskView[] = [
 
 describe("TaskDrawer", () => {
   afterEach(async () => {
+    cleanup();
     clearMocks();
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     await i18n.changeLanguage("zh-CN");

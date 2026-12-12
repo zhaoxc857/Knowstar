@@ -124,7 +124,7 @@ pub fn prepare_typst_local_image(
 pub fn process_typst_data_uri(uri: &str) -> Result<String, String> {
     let rest = uri
         .get(5..)
-        .filter(|_| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
+        .filter(|_| uri.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")))
         .ok_or_else(|| "not a data URI".to_string())?;
     let (meta, raw_payload) = rest
         .split_once(',')
@@ -2527,8 +2527,8 @@ fn validate_svg_element_attrs(
         let raw_key: &str = attr.key.as_ref();
         let key_q = attr.key.local_name();
         let key_local: &str = key_q.as_ref();
-        if (key_local.len() >= 2 && key_local[..2].eq_ignore_ascii_case("on"))
-            || (raw_key.len() >= 2 && raw_key[..2].eq_ignore_ascii_case("on"))
+        if key_local.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on"))
+            || raw_key.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on"))
         {
             return Err(format!("disallowed SVG event handler attribute: {raw_key}"));
         }
@@ -2588,7 +2588,7 @@ fn validate_svg_image_href(raw: &str, allow_fragment: bool) -> Result<(), String
         }
         return Err("invalid SVG <feImage> fragment reference".to_string());
     }
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+    if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
         let rest = &trimmed[5..];
         let meta = rest.split(',').next().unwrap_or("");
         let mime = meta
@@ -4198,5 +4198,26 @@ mod tests {
         let ok_p = dir.path().join("ok.png");
         std::fs::write(&ok_p, VALID_1X1_PNG).unwrap();
         assert_eq!(read_bounded_local_image(&ok_p).unwrap(), VALID_1X1_PNG);
+    }
+
+    #[test]
+    fn multibyte_utf8_in_data_uri_and_svg_checks_does_not_panic() {
+        assert!(process_typst_data_uri("图表.png").is_err());
+        assert!(process_typst_data_uri("属性").is_err());
+        assert!(process_typst_data_uri("a图表").is_err());
+
+        assert!(validate_svg_image_href("图表.png", false).is_err());
+        assert!(validate_svg_image_href("属性", false).is_err());
+        assert!(validate_svg_image_href("a图表", false).is_err());
+
+        let svg_utf8_attr =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect 属性="1" a属="2" width="5" height="5"/></svg>"#
+                .as_bytes();
+        assert!(prepare_typst_local_image(svg_utf8_attr, Some("svg")).is_ok());
+
+        let svg_utf8_image_href =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="图表.png"/></svg>"#
+                .as_bytes();
+        assert!(prepare_typst_local_image(svg_utf8_image_href, Some("svg")).is_err());
     }
 }

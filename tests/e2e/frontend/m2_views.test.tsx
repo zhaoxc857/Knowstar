@@ -378,6 +378,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__;
@@ -1183,6 +1184,7 @@ describe("M2-C Citation Jump & Reader Highlighting (M2-10)", () => {
 
     const banner = await screen.findByTestId("active-citation-banner");
     expect(banner).toHaveTextContent(/Characteristic polynomial det\(A - lambda I\) = 0/i);
+    await waitFor(() => expect(mockPdfGetPage).toHaveBeenCalled());
   });
 
   it("T2-M2-10-1: MaterialReaderPage handles unknown/missing chunkId without crashing", async () => {

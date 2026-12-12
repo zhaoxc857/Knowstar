@@ -620,8 +620,32 @@ function rescueStandaloneMathCitations(segment: string): string {
   return out;
 }
 
+const OBVIOUS_CURRENCY_DOLLAR_RE =
+  /(^|[^\\$])\$(\d[\d,]*(?:\.\d+)?)(?=[ \t]?(?:美元|美金|元|万|亿|块|\/月|\/年|\/天|\/小时|\/次|\/百万|\/千|(?:USD|CAD|AUD|HKD|SGD|CNY|RMB)\b))/g;
+
+function escapeObviousCurrencyDollars(segment: string): string {
+  if (!segment.includes("$")) return segment;
+  return segment.replace(
+    OBVIOUS_CURRENCY_DOLLAR_RE,
+    (_match, lead: string, digits: string) => `${lead}\\$${digits}`,
+  );
+}
+
+function isStructuralMarkdownBoundary(afterPrefix: string): boolean {
+  const trimmed = afterPrefix.trim();
+  if (!trimmed) return false;
+  if (/^#{1,6}[ \t]+/.test(trimmed)) return true;
+  if (/^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(trimmed)) return true;
+  return false;
+}
+
 function normalizeInlineMathLine(line: string): string {
-  if (!line.includes("\\(") && !line.includes("\\[") && !line.includes("[[cite:")) {
+  if (
+    !line.includes("\\(") &&
+    !line.includes("\\[") &&
+    !line.includes("[[cite:") &&
+    !line.includes("$")
+  ) {
     return line;
   }
   return splitInlineCodeSegments(line)
@@ -632,6 +656,7 @@ function normalizeInlineMathLine(line: string): string {
       s = s.replace(/\\\[([^\r\n]+?)\\\]/g, (_m, inner: string) => `$$${inner.trim()}$$`);
       // Convert inline `\( ... \)` into `$...$`
       s = s.replace(/\\\(([^\r\n]+?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
+      s = escapeObviousCurrencyDollars(s);
       return s;
     })
     .join("");
@@ -693,7 +718,8 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     !normalized.includes("\\[") &&
     !normalized.includes("\\]") &&
     !normalized.includes("[[cite:") &&
-    !normalized.includes("```")
+    !normalized.includes("```") &&
+    !normalized.includes("$")
   ) {
     return normalized;
   }
@@ -702,6 +728,7 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
   const out: string[] = [];
   let i = 0;
   let prevBlank = true;
+  let openDisplayMathPrefix: string | null = null;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -710,6 +737,10 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     // 1. Fenced code block (``` or ~~~)
     const fence = parseFenceOpen(trimmedStart);
     if (fence) {
+      if (openDisplayMathPrefix !== null) {
+        out.push(`${openDisplayMathPrefix}$$`);
+        openDisplayMathPrefix = null;
+      }
       const bodyLines: string[] = [];
       let j = i + 1;
       let closed = false;
@@ -741,7 +772,11 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     }
 
     // 2. 4-space / tab indented code block after blank line
-    if (prevBlank && (line.startsWith("    ") || line.startsWith("\t"))) {
+    if (
+      openDisplayMathPrefix === null &&
+      prevBlank &&
+      (line.startsWith("    ") || line.startsWith("\t"))
+    ) {
       out.push(line);
       let j = i + 1;
       while (j < lines.length) {
@@ -758,8 +793,28 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       continue;
     }
 
-    // 3. Multi-line `\[ ... \]` display math block (supporting blockquote `> ` and list prefixes)
+    // 3. Track standalone `$$` display math blocks so an unclosed `$$` never swallows headings/sections
     const { openPrefix, contPrefix, rest: afterPrefix } = splitMathLinePrefix(line);
+    if (afterPrefix.trim() === "$$") {
+      openDisplayMathPrefix = openDisplayMathPrefix !== null ? null : contPrefix;
+      out.push(line);
+      prevBlank = false;
+      i += 1;
+      continue;
+    }
+    if (openDisplayMathPrefix !== null) {
+      if (isStructuralMarkdownBoundary(afterPrefix)) {
+        out.push(`${openDisplayMathPrefix}$$`);
+        openDisplayMathPrefix = null;
+      } else {
+        out.push(line);
+        prevBlank = line.trim().length === 0;
+        i += 1;
+        continue;
+      }
+    }
+
+    // 4. Multi-line `\[ ... \]` display math block (supporting blockquote `> ` and list prefixes)
     if (afterPrefix.startsWith("\\[")) {
       const afterOpen = afterPrefix.slice(2);
       const sameLineClose = afterOpen.indexOf("\\]");

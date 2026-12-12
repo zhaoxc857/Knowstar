@@ -980,8 +980,10 @@ fn t1_m2_05_3_execute_validate_step_with_knowledge_points_v1_schema() {
 
 #[tokio::test]
 async fn t1_m2_05_4_execute_render_and_vision_steps_with_multimodal_wiremock() {
-    let (dir, state) = setup_m2b_state();
-    let img_path = dir.path().join("formula.png");
+    let (_dir, state) = setup_m2b_state();
+    let materials_dir = state.data_dir.join("materials");
+    std::fs::create_dir_all(&materials_dir).unwrap();
+    let img_path = materials_dir.join("formula.png");
     std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nMOCKPNG").unwrap();
 
     let server = MockServer::start().await;

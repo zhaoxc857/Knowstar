@@ -8,6 +8,10 @@ import sys
 import threading
 from typing import Any
 
+# Ensure OpenBLAS thread cap is set prior to any numpy import even if invoked directly.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+from ks_sidecar.memory import IdleMemoryReaper
 from ks_sidecar.rpc import (
     execute_parsed_request,
     handle_download_models as download_models,
@@ -49,8 +53,16 @@ def main() -> int:
     emit_lock = threading.Lock()
     futures_lock = threading.Lock()
     active_futures: set[Future[None]] = set()
-    executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ks-rpc")
+    # Cap worker concurrency to 2 so heavy PDF/OCR jobs never multiply peak RAM 4x.
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ks-rpc")
     explicit_shutdown = False
+
+    def _has_active_jobs() -> bool:
+        with futures_lock:
+            return bool(active_futures)
+
+    reaper = IdleMemoryReaper(is_busy=_has_active_jobs)
+    reaper.start()
 
     def emit(payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=False) + "\n"
@@ -104,6 +116,7 @@ def main() -> int:
 
             future.add_done_callback(_cleanup)
     finally:
+        reaper.stop()
         with futures_lock:
             remaining = set(active_futures)
         if remaining:

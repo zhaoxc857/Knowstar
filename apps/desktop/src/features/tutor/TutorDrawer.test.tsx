@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
@@ -34,9 +34,11 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 function emitTauriEvent(name: string, payload: unknown) {
-  for (const cb of eventHandlers.get(name) ?? []) {
-    cb({ payload });
-  }
+  act(() => {
+    for (const cb of eventHandlers.get(name) ?? []) {
+      cb({ payload });
+    }
+  });
 }
 
 const SETTINGS_WITH_MAIN: AppSettings = {
@@ -67,6 +69,7 @@ function LocationProbe() {
 
 describe("TutorDrawer", () => {
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
     eventHandlers.clear();
     useTutorDrawerStore.setState({

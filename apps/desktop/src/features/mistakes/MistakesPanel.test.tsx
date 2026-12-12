@@ -1,6 +1,6 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
@@ -73,6 +73,7 @@ function makeTask(id = "task_m3b"): TaskView {
 
 describe("MistakesPanel", () => {
   afterEach(async () => {
+    cleanup();
     clearMocks();
     vi.restoreAllMocks();
     await i18n.changeLanguage("zh-CN");
