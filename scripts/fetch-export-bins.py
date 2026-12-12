@@ -154,15 +154,40 @@ def _resolve_safe_member_dest(extract_root: Path, member_name: str) -> Path:
 
 def _safe_extract_zip(archive: Path, extract_dir: Path) -> None:
     extract_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = extract_dir.resolve()
     with zipfile.ZipFile(archive) as zf:
         planned: list[tuple[zipfile.ZipInfo, Path]] = []
         for info in zf.infolist():
             if not info.filename or info.filename.strip("/") == "":
                 continue
+            dest = _resolve_safe_member_dest(extract_dir, info.filename)
             unix_mode = (info.external_attr >> 16) & 0o170000
             if unix_mode == stat.S_IFLNK:
-                raise RuntimeError(f"Unsafe symlink entry in ZIP archive blocked: {info.filename!r}")
-            dest = _resolve_safe_member_dest(extract_dir, info.filename)
+                # Official macOS Pandoc ZIPs include auxiliary intra-archive symlinks
+                # (e.g. `bin/pandoc-lua -> pandoc`). Reject escaping/rooted targets
+                # and skip safe internal symlinks since only the target binary is installed.
+                link_raw = zf.read(info).decode("utf-8", errors="replace").strip()
+                link_norm = link_raw.replace("\\", "/")
+                if (
+                    not link_norm
+                    or link_norm.startswith("/")
+                    or (len(link_norm) >= 2 and link_norm[1] == ":")
+                ):
+                    raise RuntimeError(
+                        f"Unsafe symlink entry in ZIP archive blocked: {info.filename!r} -> {link_raw!r}"
+                    )
+                link_target = (dest.parent / PurePosixPath(link_norm)).resolve()
+                try:
+                    common = os.path.commonpath([str(root_resolved), str(link_target)])
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"Unsafe symlink entry in ZIP archive blocked: {info.filename!r} -> {link_raw!r}"
+                    ) from exc
+                if common != str(root_resolved):
+                    raise RuntimeError(
+                        f"Unsafe symlink entry in ZIP archive blocked: {info.filename!r} -> {link_raw!r}"
+                    )
+                continue
             planned.append((info, dest))
 
         for info, dest in planned:
