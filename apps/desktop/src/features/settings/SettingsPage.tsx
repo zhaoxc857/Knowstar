@@ -5,9 +5,10 @@ import { cn } from "@/lib/utils";
 import { GeneralSettings } from "./GeneralSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { ModelSettings } from "./ModelSettings";
+import { BackupSyncSettings } from "./BackupSyncSettings";
 import { AboutSettings } from "./AboutSettings";
 
-const TABS = ["general", "appearance", "models", "about"] as const;
+const TABS = ["general", "appearance", "models", "backupSync", "about"] as const;
 type Tab = (typeof TABS)[number];
 
 export function SettingsPage() {
@@ -40,6 +41,7 @@ export function SettingsPage() {
       {tab === "general" && <GeneralSettings />}
       {tab === "appearance" && <AppearanceSettings />}
       {tab === "models" && <ModelSettings />}
+      {tab === "backupSync" && <BackupSyncSettings />}
       {tab === "about" && <AboutSettings />}
     </>
   );

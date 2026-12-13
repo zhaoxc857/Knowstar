@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod appearance;
+pub mod backup;
 pub mod commands;
 pub mod db;
 pub mod db_pool;
@@ -326,6 +327,15 @@ pub fn run() {
             materials::annotations::material_annotation_create,
             materials::annotations::material_annotation_update,
             materials::annotations::material_annotation_delete,
+            // === P1-4 Backup & Remote Sync ===
+            backup::backup_export_snapshot,
+            backup::backup_inspect_snapshot,
+            backup::backup_restore_snapshot,
+            backup::sync_config_get,
+            backup::sync_config_set,
+            backup::sync_test_connection,
+            backup::sync_push_snapshot,
+            backup::sync_pull_snapshot,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

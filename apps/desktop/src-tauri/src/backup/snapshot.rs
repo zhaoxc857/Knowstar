@@ -1,0 +1,1272 @@
+//! Safe live SQLite Online Backup, deterministic workspace ZIP archiving,
+//! manifest checksum validation, zip-slip/symlink defense, and atomic restore
+//! with pre-restore safety snapshots and automatic rollback.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use chrono::Utc;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::{NamedTempFile, tempdir};
+use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, DateTime as ZipDateTime, ZipArchive, ZipWriter};
+
+use crate::db::{LATEST_SCHEMA_VERSION, ensure_sqlite_vec, now_millis, run_migrations};
+use crate::error::{AppError, AppResult};
+use crate::settings::AppSettings;
+
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const KV_DEVICE_ID_KEY: &str = "backup_device_id";
+pub const MAX_ARCHIVE_FILES: usize = 50_000;
+pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+const MAX_SAFETY_BACKUPS_KEPT: usize = 5;
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFileEntry {
+    pub rel_path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupManifest {
+    pub format_version: u32,
+    pub app_version: String,
+    pub schema_version: i32,
+    pub created_at: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub include_wallpapers: bool,
+    #[serde(default)]
+    pub total_bytes: u64,
+    pub files: Vec<BackupFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportResult {
+    pub output_path: String,
+    pub bytes_written: u64,
+    pub file_count: usize,
+    pub manifest: BackupManifest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreResult {
+    pub restored_files: usize,
+    pub safety_backup_path: String,
+    pub restored_at: String,
+    pub manifest: BackupManifest,
+}
+
+pub fn backup_corrupt(message: impl Into<String>) -> AppError {
+    AppError::new("backup_corrupt", message)
+}
+
+pub fn backup_schema_incompatible(message: impl Into<String>) -> AppError {
+    AppError::new("backup_schema_incompatible", message)
+}
+
+fn fixed_zip_mtime() -> ZipDateTime {
+    ZipDateTime::from_date_and_time(2025, 1, 1, 0, 0, 0).expect("valid constant zip timestamp")
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn get_or_create_device_id(conn: &Connection) -> AppResult<String> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = ?1",
+            [KV_DEVICE_ID_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(id) = existing.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        return Ok(id);
+    }
+
+    let id = format!("ks-{}", Uuid::now_v7());
+    let now = now_millis();
+    conn.execute(
+        "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![KV_DEVICE_ID_KEY, id, now],
+    )?;
+    Ok(id)
+}
+
+/// Safely creates a consistent point-in-time SQLite database file from an active
+/// (possibly WAL-mode) connection using SQLite's Online Backup API.
+/// Never raw-copies a live WAL database file.
+pub fn backup_sqlite_to_file(src_conn: &Connection, dst_path: &Path) -> AppResult<()> {
+    ensure_sqlite_vec();
+    if let Some(parent) = dst_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            dst_path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}{}", dst_path.display(), suffix))
+        };
+        if candidate.exists() {
+            let _ = fs::remove_file(&candidate);
+        }
+    }
+
+    let mut dst_conn = Connection::open(dst_path)?;
+    {
+        let backup = rusqlite::backup::Backup::new(src_conn, &mut dst_conn)?;
+        backup.run_to_completion(100, Duration::from_millis(25), None)?;
+    }
+
+    // Consolidate snapshot into a standalone single-file SQLite DB with no WAL sidecars.
+    dst_conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;")?;
+    let integrity: String =
+        dst_conn.query_row("PRAGMA integrity_check;", [], |row| row.get(0))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(AppError::db(format!(
+            "SQLite online backup integrity check failed: {integrity}"
+        )));
+    }
+    dst_conn
+        .close()
+        .map_err(|(_, err)| AppError::db(format!("Failed closing backup SQLite handle: {err}")))?;
+
+    Ok(())
+}
+
+/// Safely restores a verified snapshot SQLite file into an active connection using
+/// SQLite's Online Backup API, re-applying KnowStar WAL PRAGMAs and forward migrations.
+pub fn restore_sqlite_from_file(src_path: &Path, dst_conn: &mut Connection) -> AppResult<()> {
+    ensure_sqlite_vec();
+    let src_conn = Connection::open_with_flags(src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)?;
+        backup.run_to_completion(100, Duration::from_millis(25), None)?;
+    }
+    src_conn
+        .close()
+        .map_err(|(_, err)| AppError::db(format!("Failed closing staged SQLite handle: {err}")))?;
+
+    run_migrations(dst_conn)?;
+    refresh_settings_cache_if_present(dst_conn);
+    Ok(())
+}
+
+fn refresh_settings_cache_if_present(conn: &Connection) {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+
+    if let Some(json) = raw
+        && let Ok(parsed) = serde_json::from_str::<AppSettings>(&json)
+    {
+        let _ = crate::settings::set_settings(conn, &parsed);
+    }
+}
+
+/// Validates a relative path inside a `.ksbackup` ZIP archive against zip-slip,
+/// absolute paths, drive letters, backslashes, control characters, and unexpected top-level dirs.
+pub fn validate_archive_rel_path(raw: &str) -> AppResult<String> {
+    if raw.is_empty() {
+        return Err(backup_corrupt("Archive entry has an empty path"));
+    }
+    if raw.contains(['\0', '\r', '\n', '\\']) {
+        return Err(backup_corrupt(format!(
+            "Archive entry contains forbidden path characters: {raw:?}"
+        )));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(backup_corrupt(format!(
+            "Archive entry must be a relative file path without leading/trailing slash: {raw}"
+        )));
+    }
+
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(backup_corrupt(format!(
+            "Archive entry cannot contain a Windows drive prefix: {raw}"
+        )));
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(backup_corrupt(format!(
+                "Archive entry contains invalid or traversal path segment: {raw}"
+            )));
+        }
+        let stem = seg.split('.').next().unwrap_or(seg).to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(backup_corrupt(format!(
+                "Archive entry uses reserved Windows device name: {raw}"
+            )));
+        }
+        segments.push(seg);
+    }
+
+    for comp in Path::new(raw).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(backup_corrupt(format!(
+                "Archive entry contains non-normal path component: {raw}"
+            )));
+        }
+    }
+
+    let allowed = matches!(
+        segments.as_slice(),
+        ["manifest.json"]
+            | ["knowstar.db"]
+            | ["materials" | "mistakes" | "wallpapers", _, ..]
+    );
+
+    if !allowed {
+        return Err(backup_corrupt(format!(
+            "Archive entry is outside allowed workspace roots: {raw}"
+        )));
+    }
+
+    Ok(raw.to_string())
+}
+
+fn validate_archive_dir_path(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains(['\0', '\r', '\n', '\\'])
+        || trimmed.starts_with('/')
+    {
+        return Err(backup_corrupt(format!(
+            "Invalid directory entry in archive: {raw:?}"
+        )));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(backup_corrupt(format!(
+            "Traversal directory entry in archive: {raw}"
+        )));
+    }
+    if !matches!(
+        segments.first().copied(),
+        Some("materials" | "mistakes" | "wallpapers")
+    ) {
+        return Err(backup_corrupt(format!(
+            "Directory entry outside allowed workspace roots: {raw}"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_regular_files_recursively(
+    root_dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> AppResult<()> {
+    if !root_dir.exists() {
+        return Ok(());
+    }
+    let root_meta = fs::symlink_metadata(root_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(());
+    }
+
+    let mut stack: Vec<(PathBuf, String)> = vec![(root_dir.to_path_buf(), rel_prefix.to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            children.push(entry.path());
+        }
+        children.sort();
+
+        for path in children {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                // Never follow or package symlinks to avoid escaping data_dir.
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let rel_path = format!("{prefix}/{file_name}");
+            if meta.is_dir() {
+                stack.push((path, rel_path));
+            } else if meta.is_file() {
+                let validated = validate_archive_rel_path(&rel_path)?;
+                out.push((validated, path));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Creates a deterministic plaintext ZIP snapshot of the live SQLite database and
+/// workspace asset directories (`materials/`, `mistakes/`, optional `wallpapers/`),
+/// plus `manifest.json` with SHA-256 checksums for every file.
+pub fn build_workspace_snapshot_zip(
+    conn: &Connection,
+    data_dir: &Path,
+    app_version: &str,
+    include_wallpapers: bool,
+) -> AppResult<(Vec<u8>, BackupManifest)> {
+    let device_id = get_or_create_device_id(conn)?;
+    let schema_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+
+    let tmp = tempdir()?;
+    let tmp_db_path = tmp.path().join("knowstar.db");
+    backup_sqlite_to_file(conn, &tmp_db_path)?;
+
+    let mut sources: Vec<(String, PathBuf)> = vec![("knowstar.db".to_string(), tmp_db_path)];
+    collect_regular_files_recursively(&data_dir.join("materials"), "materials", &mut sources)?;
+    collect_regular_files_recursively(&data_dir.join("mistakes"), "mistakes", &mut sources)?;
+    if include_wallpapers {
+        collect_regular_files_recursively(
+            &data_dir.join("wallpapers"),
+            "wallpapers",
+            &mut sources,
+        )?;
+    }
+
+    sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut cursor = Cursor::new(Vec::new());
+    let mut manifest_files: Vec<BackupFileEntry> = Vec::with_capacity(sources.len());
+    let mut total_bytes: u64 = 0;
+
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(fixed_zip_mtime());
+
+        let mut buf = [0u8; 64 * 1024];
+        for (rel_path, disk_path) in &sources {
+            zip.start_file(rel_path, options)
+                .map_err(|e| AppError::export_failed(format!("ZIP start_file failed: {e}")))?;
+
+            let mut file = File::open(disk_path)?;
+            let mut hasher = Sha256::new();
+            let mut file_bytes: u64 = 0;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                zip.write_all(&buf[..n])
+                    .map_err(|e| AppError::export_failed(format!("ZIP write failed: {e}")))?;
+                file_bytes = file_bytes.saturating_add(n as u64);
+            }
+
+            let sha256 = hex_encode(&hasher.finalize());
+            total_bytes = total_bytes.saturating_add(file_bytes);
+            manifest_files.push(BackupFileEntry {
+                rel_path: rel_path.clone(),
+                sha256,
+                bytes: file_bytes,
+            });
+        }
+
+        let manifest = BackupManifest {
+            format_version: SNAPSHOT_FORMAT_VERSION,
+            app_version: app_version.to_string(),
+            schema_version,
+            created_at: Utc::now().to_rfc3339(),
+            device_id,
+            include_wallpapers,
+            total_bytes,
+            files: manifest_files,
+        };
+
+        let manifest_json = serde_json::to_vec_pretty(&manifest)?;
+        zip.start_file("manifest.json", options)
+            .map_err(|e| AppError::export_failed(format!("ZIP start_file failed: {e}")))?;
+        zip.write_all(&manifest_json)
+            .map_err(|e| AppError::export_failed(format!("ZIP write failed: {e}")))?;
+        zip.finish()
+            .map_err(|e| AppError::export_failed(format!("ZIP finish failed: {e}")))?;
+
+        Ok((cursor.into_inner(), manifest))
+    }
+}
+
+fn is_forbidden_unix_mode(mode: u32) -> bool {
+    let file_type = mode & 0o170000;
+    // Reject symlinks (0o120000), FIFOs (0o010000), char/block devices (0o020000, 0o060000), sockets (0o140000).
+    matches!(
+        file_type,
+        0o120000 | 0o010000 | 0o020000 | 0o060000 | 0o140000
+    )
+}
+
+fn validate_and_inspect_zip_internal(
+    zip_bytes: &[u8],
+    extract_root: Option<&Path>,
+) -> AppResult<BackupManifest> {
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| backup_corrupt(format!("Backup payload is not a valid ZIP archive: {e}")))?;
+
+    if archive.len() > MAX_ARCHIVE_FILES {
+        return Err(backup_corrupt(format!(
+            "Backup archive exceeds maximum file count ({MAX_ARCHIVE_FILES})"
+        )));
+    }
+
+    let mut seen_entries: HashSet<String> = HashSet::new();
+    let mut seen_entries_lower: HashSet<String> = HashSet::new();
+    let mut computed_files: HashMap<String, (u64, String)> = HashMap::new();
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut db_header_prefix: Option<Vec<u8>> = None;
+    let mut total_uncompressed: u64 = 0;
+
+    let mut buf = [0u8; 64 * 1024];
+
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| backup_corrupt(format!("Failed reading ZIP entry #{idx}: {e}")))?;
+
+        let raw_name = entry
+            .name()
+            .map_err(|e| backup_corrupt(format!("Invalid ZIP entry name at #{idx}: {e}")))?
+            .into_owned();
+        if entry.is_symlink() || entry.unix_mode().is_some_and(is_forbidden_unix_mode) {
+            return Err(backup_corrupt(format!(
+                "Archive contains forbidden symlink or special file entry: {raw_name}"
+            )));
+        }
+
+        if entry.is_dir() {
+            validate_archive_dir_path(&raw_name)?;
+            continue;
+        }
+
+        let rel_path = validate_archive_rel_path(&raw_name)?;
+        if !seen_entries.insert(rel_path.clone())
+            || !seen_entries_lower.insert(rel_path.to_ascii_lowercase())
+        {
+            return Err(backup_corrupt(format!(
+                "Duplicate or case-colliding file entry in backup archive: {rel_path}"
+            )));
+        }
+
+        if rel_path == "manifest.json" {
+            let mut raw = Vec::new();
+            let mut limited = (&mut entry).take(MAX_MANIFEST_BYTES + 1);
+            limited.read_to_end(&mut raw)?;
+            if raw.len() as u64 > MAX_MANIFEST_BYTES {
+                return Err(backup_corrupt("manifest.json exceeds maximum allowed size"));
+            }
+            total_uncompressed = total_uncompressed.saturating_add(raw.len() as u64);
+            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+                return Err(backup_corrupt("Backup archive exceeds uncompressed size limit"));
+            }
+            manifest_bytes = Some(raw);
+            continue;
+        }
+
+        let mut out_file = if let Some(root) = extract_root {
+            let dest = safe_join_under(root, &rel_path)?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+                ensure_no_symlink_components(root, parent)?;
+            }
+            Some(File::create(&dest)?)
+        } else {
+            None
+        };
+
+        let mut hasher = Sha256::new();
+        let mut file_bytes: u64 = 0;
+        let mut prefix_capture = if rel_path == "knowstar.db" {
+            Some(Vec::with_capacity(100))
+        } else {
+            None
+        };
+
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file_bytes = file_bytes.saturating_add(n as u64);
+            total_uncompressed = total_uncompressed.saturating_add(n as u64);
+            if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+                return Err(backup_corrupt("Backup archive exceeds uncompressed size limit"));
+            }
+            hasher.update(&buf[..n]);
+            if let Some(ref mut prefix) = prefix_capture
+                && prefix.len() < 100
+            {
+                let need = (100 - prefix.len()).min(n);
+                prefix.extend_from_slice(&buf[..need]);
+            }
+            if let Some(ref mut f) = out_file {
+                f.write_all(&buf[..n])?;
+            }
+        }
+
+        if let Some(ref mut f) = out_file {
+            f.sync_all()?;
+        }
+        if let Some(prefix) = prefix_capture {
+            db_header_prefix = Some(prefix);
+        }
+
+        computed_files.insert(rel_path, (file_bytes, hex_encode(&hasher.finalize())));
+    }
+
+    let manifest_raw = manifest_bytes
+        .ok_or_else(|| backup_corrupt("Backup archive is missing manifest.json"))?;
+    let manifest: BackupManifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|e| backup_corrupt(format!("Invalid manifest.json in backup archive: {e}")))?;
+
+    if manifest.format_version != SNAPSHOT_FORMAT_VERSION {
+        return Err(backup_corrupt(format!(
+            "Unsupported snapshot manifest formatVersion: {}",
+            manifest.format_version
+        )));
+    }
+
+    if manifest.schema_version < 1 {
+        return Err(backup_corrupt(format!(
+            "Invalid SQLite schemaVersion in manifest: {}",
+            manifest.schema_version
+        )));
+    }
+    if manifest.schema_version > LATEST_SCHEMA_VERSION {
+        return Err(backup_schema_incompatible(format!(
+            "Backup schema version ({}) is newer than this KnowStar build (max supported: {}). Please update KnowStar first.",
+            manifest.schema_version, LATEST_SCHEMA_VERSION
+        )));
+    }
+
+    let db_prefix = db_header_prefix
+        .ok_or_else(|| backup_corrupt("Backup archive is missing knowstar.db"))?;
+    if db_prefix.len() < 64 || &db_prefix[..16] != SQLITE_HEADER_MAGIC {
+        return Err(backup_corrupt(
+            "knowstar.db inside archive is not a valid SQLite 3 database",
+        ));
+    }
+    let db_user_version = i32::from_be_bytes([
+        db_prefix[60],
+        db_prefix[61],
+        db_prefix[62],
+        db_prefix[63],
+    ]);
+    if db_user_version != manifest.schema_version {
+        return Err(backup_corrupt(format!(
+            "Schema version mismatch between manifest ({}) and knowstar.db ({db_user_version})",
+            manifest.schema_version
+        )));
+    }
+
+    let mut manifested_paths: HashSet<String> = HashSet::with_capacity(manifest.files.len());
+    for entry in &manifest.files {
+        let rel = validate_archive_rel_path(&entry.rel_path)?;
+        if rel == "manifest.json" {
+            return Err(backup_corrupt(
+                "manifest.json must not list itself in files[]",
+            ));
+        }
+        if !manifested_paths.insert(rel.clone()) {
+            return Err(backup_corrupt(format!(
+                "Duplicate entry in manifest.json: {rel}"
+            )));
+        }
+        let Some((actual_bytes, actual_sha)) = computed_files.get(&rel) else {
+            return Err(backup_corrupt(format!(
+                "Manifest file missing from archive: {rel}"
+            )));
+        };
+        if *actual_bytes != entry.bytes {
+            return Err(backup_corrupt(format!(
+                "Byte size mismatch for {rel}: manifest={}, actual={actual_bytes}",
+                entry.bytes
+            )));
+        }
+        if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+            return Err(backup_corrupt(format!(
+                "SHA-256 checksum mismatch for {rel}"
+            )));
+        }
+    }
+
+    if !manifested_paths.contains("knowstar.db") {
+        return Err(backup_corrupt(
+            "manifest.json must include knowstar.db checksum entry",
+        ));
+    }
+
+    for actual_path in computed_files.keys() {
+        if !manifested_paths.contains(actual_path) {
+            return Err(backup_corrupt(format!(
+                "Archive contains unmanifested file: {actual_path}"
+            )));
+        }
+    }
+
+    Ok(manifest)
+}
+
+/// Validates and inspects a plaintext `.ksbackup` ZIP archive without mutating the workspace.
+pub fn inspect_snapshot_zip_bytes(zip_bytes: &[u8]) -> AppResult<BackupManifest> {
+    validate_and_inspect_zip_internal(zip_bytes, None)
+}
+
+fn safe_join_under(root: &Path, rel_path: &str) -> AppResult<PathBuf> {
+    let validated = validate_archive_rel_path(rel_path)?;
+    let mut joined = root.to_path_buf();
+    for seg in validated.split('/') {
+        joined.push(seg);
+    }
+    Ok(joined)
+}
+
+fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> AppResult<()> {
+    let rel = target_dir
+        .strip_prefix(root)
+        .map_err(|_| backup_corrupt("Extracted path escaped staging root"))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if cur.exists() {
+            let meta = fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() {
+                return Err(backup_corrupt(format!(
+                    "Refusing to traverse symlink during restore: {}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct DirCleanupGuard {
+    path: PathBuf,
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    let src_meta = fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Ok(());
+    }
+
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if meta.is_file() {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_dir_from(target: &Path, staged_source: &Path) -> AppResult<()> {
+    if target.exists() {
+        fs::remove_dir_all(target)?;
+    }
+    if staged_source.exists() && fs::rename(staged_source, target).is_err() {
+        copy_dir_recursive(staged_source, target)?;
+    }
+    Ok(())
+}
+
+fn restore_dir_from_safety(target: &Path, safety_source: &Path, existed_before: bool) -> AppResult<()> {
+    if target.exists() {
+        fs::remove_dir_all(target)?;
+    }
+    if existed_before && safety_source.exists() {
+        copy_dir_recursive(safety_source, target)?;
+    }
+    Ok(())
+}
+
+fn prune_old_safety_backups(safety_root: &Path, keep_name: &str) {
+    let Ok(read_dir) = fs::read_dir(safety_root) else {
+        return;
+    };
+    let mut dirs: Vec<(String, PathBuf)> = read_dir
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                Some((e.file_name().to_string_lossy().into_owned(), p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    while dirs.len() > MAX_SAFETY_BACKUPS_KEPT {
+        if let Some(pos) = dirs.iter().position(|(name, _)| name != keep_name) {
+            let (_, oldest) = dirs.remove(pos);
+            let _ = fs::remove_dir_all(oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn verify_staged_sqlite_db(staged_db: &Path, expected_schema_version: i32) -> AppResult<()> {
+    ensure_sqlite_vec();
+    let conn = Connection::open_with_flags(staged_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| backup_corrupt(format!("Failed opening staged knowstar.db: {e}")))?;
+
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+        .map_err(|e| backup_corrupt(format!("Failed SQLite integrity_check: {e}")))?;
+    if !integrity.eq_ignore_ascii_case("ok") {
+        return Err(backup_corrupt(format!(
+            "Staged knowstar.db failed integrity_check: {integrity}"
+        )));
+    }
+
+    let user_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if user_version != expected_schema_version {
+        return Err(backup_corrupt(format!(
+            "Staged knowstar.db schema mismatch: expected {expected_schema_version}, found {user_version}"
+        )));
+    }
+    if user_version > LATEST_SCHEMA_VERSION {
+        return Err(backup_schema_incompatible(format!(
+            "Backup schema version ({user_version}) exceeds supported version ({LATEST_SCHEMA_VERSION})"
+        )));
+    }
+
+    let has_kv: i32 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'kv'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_kv != 1 {
+        return Err(backup_corrupt(
+            "Staged knowstar.db is missing core KnowStar schema table 'kv'",
+        ));
+    }
+
+    Ok(())
+}
+
+/// Restores a verified snapshot ZIP into the live workspace (`writer_conn` + `data_dir`).
+///
+/// Guarantees:
+/// 1. Full archive checksum, path confinement, symlink, and SQLite integrity verification BEFORE any mutation.
+/// 2. Pre-restore local safety copy created under `data_dir/.restore-safety/`.
+/// 3. Automatic rollback of BOTH SQLite and filesystem directories on any apply error.
+pub fn restore_workspace_from_zip_bytes(
+    writer_conn: &mut Connection,
+    data_dir: &Path,
+    zip_bytes: &[u8],
+    preserve_kv_keys: &[&str],
+) -> AppResult<BackupRestoreResult> {
+    restore_workspace_from_zip_bytes_with_hook(
+        writer_conn,
+        data_dir,
+        zip_bytes,
+        preserve_kv_keys,
+        None,
+    )
+}
+
+type PostDirSwapHook<'a> = Option<&'a dyn Fn() -> AppResult<()>>;
+
+fn restore_workspace_from_zip_bytes_with_hook(
+    writer_conn: &mut Connection,
+    data_dir: &Path,
+    zip_bytes: &[u8],
+    preserve_kv_keys: &[&str],
+    post_dir_swap_hook: PostDirSwapHook<'_>,
+) -> AppResult<BackupRestoreResult> {
+    fs::create_dir_all(data_dir)?;
+
+    let staging_dir = data_dir.join(format!(".restore-staging-{}", Uuid::now_v7()));
+    fs::create_dir_all(&staging_dir)?;
+    let _staging_guard = DirCleanupGuard {
+        path: staging_dir.clone(),
+    };
+
+    // 1. Validate checksums, zip-slip, symlinks, schema version, and extract into staging dir.
+    let manifest = validate_and_inspect_zip_internal(zip_bytes, Some(&staging_dir))?;
+
+    // 2. Verify staged SQLite DB integrity & schema before touching live data.
+    let staged_db = staging_dir.join("knowstar.db");
+    verify_staged_sqlite_db(&staged_db, manifest.schema_version)?;
+
+    // 3. Preserve caller-requested local kv entries (e.g. local deviceId & sync config on remote pull).
+    let mut preserved_kv: Vec<(String, String)> = Vec::new();
+    for key in preserve_kv_keys {
+        let val: Option<String> = writer_conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |row| row.get(0))
+            .optional()?;
+        if let Some(v) = val {
+            preserved_kv.push(((*key).to_string(), v));
+        }
+    }
+
+    // 4. Create pre-restore safety copy in data_dir/.restore-safety/
+    let safety_root = data_dir.join(".restore-safety");
+    fs::create_dir_all(&safety_root)?;
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let short_id = Uuid::now_v7().simple().to_string();
+    let safety_name = format!("pre-restore-{stamp}-{}", &short_id[..8]);
+    let safety_dir = safety_root.join(&safety_name);
+    fs::create_dir_all(&safety_dir)?;
+
+    let safety_db = safety_dir.join("knowstar.db");
+    backup_sqlite_to_file(writer_conn, &safety_db)?;
+
+    let live_materials = data_dir.join("materials");
+    let live_mistakes = data_dir.join("mistakes");
+    let live_wallpapers = data_dir.join("wallpapers");
+    let had_materials = live_materials.exists();
+    let had_mistakes = live_mistakes.exists();
+    let had_wallpapers = live_wallpapers.exists();
+
+    let safety_materials = safety_dir.join("materials");
+    let safety_mistakes = safety_dir.join("mistakes");
+    let safety_wallpapers = safety_dir.join("wallpapers");
+
+    if had_materials {
+        copy_dir_recursive(&live_materials, &safety_materials)?;
+    }
+    if had_mistakes {
+        copy_dir_recursive(&live_mistakes, &safety_mistakes)?;
+    }
+    let staged_wallpapers = staging_dir.join("wallpapers");
+    let restore_wallpapers = manifest.include_wallpapers || staged_wallpapers.exists();
+    if restore_wallpapers && had_wallpapers {
+        copy_dir_recursive(&live_wallpapers, &safety_wallpapers)?;
+    }
+
+    // 5. Apply filesystem + SQLite restore atomically with automatic rollback on any error.
+    let apply_result: AppResult<()> = (|| {
+        replace_dir_from(&live_materials, &staging_dir.join("materials"))?;
+        replace_dir_from(&live_mistakes, &staging_dir.join("mistakes"))?;
+        if restore_wallpapers {
+            replace_dir_from(&live_wallpapers, &staged_wallpapers)?;
+        }
+
+        if let Some(hook) = post_dir_swap_hook {
+            hook()?;
+        }
+
+        restore_sqlite_from_file(&staged_db, writer_conn)?;
+
+        let now = now_millis();
+        for (key, value) in &preserved_kv {
+            writer_conn.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now],
+            )?;
+        }
+        Ok(())
+    })();
+
+    if let Err(apply_err) = apply_result {
+        log::error!(
+            "Workspace restore failed ({apply_err}); rolling back from safety copy {}",
+            safety_dir.display()
+        );
+        let _ = restore_dir_from_safety(&live_materials, &safety_materials, had_materials);
+        let _ = restore_dir_from_safety(&live_mistakes, &safety_mistakes, had_mistakes);
+        if restore_wallpapers {
+            let _ = restore_dir_from_safety(&live_wallpapers, &safety_wallpapers, had_wallpapers);
+        }
+        if let Err(rb_err) = restore_sqlite_from_file(&safety_db, writer_conn) {
+            log::error!("SQLite rollback from safety copy failed: {rb_err}");
+        }
+        return Err(apply_err);
+    }
+
+    prune_old_safety_backups(&safety_root, &safety_name);
+
+    Ok(BackupRestoreResult {
+        restored_files: manifest.files.len(),
+        safety_backup_path: safety_dir.to_string_lossy().into_owned(),
+        restored_at: Utc::now().to_rfc3339(),
+        manifest,
+    })
+}
+
+/// Atomically writes bytes to `output_path` via a temp file in the destination parent directory.
+pub fn write_atomic_file(output_path: &Path, data: &[u8]) -> AppResult<u64> {
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let parent_dir = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = NamedTempFile::new_in(parent_dir)?;
+    temp.write_all(data)?;
+    temp.as_file().sync_all()?;
+    temp.persist(output_path)
+        .map_err(|e| AppError::export_failed(format!("Failed to persist backup file: {e}")))?;
+    Ok(data.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_db;
+
+    fn make_malicious_zip(entries: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            for &(name, data, unix_mode) in entries {
+                let mut opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated);
+                if let Some(mode) = unix_mode {
+                    opts = opts.unix_permissions(mode);
+                }
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn live_wal_online_backup_and_restore_roundtrip_preserves_rows_fts_and_assets() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path();
+        let db_path = data_dir.join("knowstar.db");
+        let mut conn = open_db(&db_path).unwrap();
+
+        // Verify database is actively in WAL mode and has uncheckpointed writes.
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c_wal', 'Linear Algebra WAL', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_wal', 'c_wal', 'pdf', 'Notes', 'materials/m_wal.pdf', 'deadbeef', 3, 'ready', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s_wal', 'm_wal', NULL, 0, 1, 'Ch 1', 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('ch_wal', 's_wal', 'm_wal', 0, '正交矩阵与奇异值分解定理', 1, 1, NULL, 12)",
+            [],
+        )
+        .unwrap();
+
+        // Populate materials, mistakes, and wallpapers directories
+        fs::create_dir_all(data_dir.join("materials").join("sub")).unwrap();
+        fs::create_dir_all(data_dir.join("mistakes")).unwrap();
+        fs::create_dir_all(data_dir.join("wallpapers")).unwrap();
+        fs::write(data_dir.join("materials").join("sub").join("m_wal.pdf"), b"%PDF-1.7-original").unwrap();
+        fs::write(data_dir.join("mistakes").join("err1.png"), b"PNG-ORIGINAL").unwrap();
+        fs::write(data_dir.join("wallpapers").join("wp1.jpg"), b"JPG-ORIGINAL").unwrap();
+
+        let (zip_bytes, manifest) =
+            build_workspace_snapshot_zip(&conn, data_dir, "0.3.0", true).unwrap();
+        assert_eq!(manifest.format_version, SNAPSHOT_FORMAT_VERSION);
+        assert_eq!(manifest.schema_version, LATEST_SCHEMA_VERSION);
+        assert!(manifest.include_wallpapers);
+        assert_eq!(manifest.files.len(), 4);
+
+        // Inspect must succeed without mutating anything
+        let inspected = inspect_snapshot_zip_bytes(&zip_bytes).unwrap();
+        assert_eq!(inspected, manifest);
+
+        // Now mutate live DB and files heavily (respecting FK order)
+        conn.execute("DELETE FROM chunk WHERE id = 'ch_wal'", [])
+            .unwrap();
+        conn.execute("DELETE FROM section WHERE id = 's_wal'", [])
+            .unwrap();
+        conn.execute("DELETE FROM material WHERE id = 'm_wal'", [])
+            .unwrap();
+        conn.execute("DELETE FROM course WHERE id = 'c_wal'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c_new', 'Temporary Course', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        fs::write(data_dir.join("materials").join("sub").join("m_wal.pdf"), b"CORRUPTED").unwrap();
+        fs::write(data_dir.join("materials").join("extra.txt"), b"should-be-removed").unwrap();
+        fs::remove_file(data_dir.join("mistakes").join("err1.png")).unwrap();
+        fs::write(data_dir.join("wallpapers").join("wp1.jpg"), b"MODIFIED").unwrap();
+
+        // Restore snapshot
+        let res = restore_workspace_from_zip_bytes(&mut conn, data_dir, &zip_bytes, &[]).unwrap();
+        assert_eq!(res.restored_files, 4);
+        assert!(Path::new(&res.safety_backup_path).join("knowstar.db").is_file());
+
+        // Verify SQLite rows + FTS5 restored accurately
+        let title: String = conn
+            .query_row("SELECT title FROM course WHERE id = 'c_wal'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Linear Algebra WAL");
+        let tmp_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM course WHERE id = 'c_new'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tmp_count, 0);
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATCH '\"奇异值\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1);
+
+        // Verify filesystem assets restored and stale extra file removed
+        assert_eq!(
+            fs::read(data_dir.join("materials").join("sub").join("m_wal.pdf")).unwrap(),
+            b"%PDF-1.7-original"
+        );
+        assert!(!data_dir.join("materials").join("extra.txt").exists());
+        assert_eq!(
+            fs::read(data_dir.join("mistakes").join("err1.png")).unwrap(),
+            b"PNG-ORIGINAL"
+        );
+        assert_eq!(
+            fs::read(data_dir.join("wallpapers").join("wp1.jpg")).unwrap(),
+            b"JPG-ORIGINAL"
+        );
+    }
+
+    #[test]
+    fn restore_rejects_zip_slip_symlinks_checksum_tampering_and_newer_schema() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path();
+        let db_path = data_dir.join("knowstar.db");
+        let mut conn = open_db(&db_path).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c_keep', 'Untouched Course', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        fs::create_dir_all(data_dir.join("materials")).unwrap();
+        fs::write(data_dir.join("materials").join("keep.txt"), b"keep-me").unwrap();
+
+        // 1. Zip-slip traversal
+        let slip_zip = make_malicious_zip(&[("../evil.txt", b"pwn", None)]);
+        let err = restore_workspace_from_zip_bytes(&mut conn, data_dir, &slip_zip, &[]).unwrap_err();
+        assert_eq!(err.code, "backup_corrupt");
+        assert!(!data_dir.parent().unwrap().join("evil.txt").exists());
+
+        // 2. Backslash traversal on Windows
+        let backslash_zip = make_malicious_zip(&[("materials\\..\\evil.txt", b"pwn", None)]);
+        let err = inspect_snapshot_zip_bytes(&backslash_zip).unwrap_err();
+        assert_eq!(err.code, "backup_corrupt");
+
+        // 3. Unix symlink entry
+        let symlink_zip = make_malicious_zip(&[("materials/link.pdf", b"/etc/passwd", Some(0o120777))]);
+        let err = inspect_snapshot_zip_bytes(&symlink_zip).unwrap_err();
+        assert_eq!(err.code, "backup_corrupt");
+
+        // 4. Checksum mismatch inside valid archive structure
+        let (valid_zip, mut manifest) =
+            build_workspace_snapshot_zip(&conn, data_dir, "0.3.0", false).unwrap();
+        manifest.files[0].sha256 = "0".repeat(64);
+        let mut tampered_cursor = Cursor::new(Vec::new());
+        {
+            let mut src_archive = ZipArchive::new(Cursor::new(&valid_zip)).unwrap();
+            let mut dst = ZipWriter::new(&mut tampered_cursor);
+            let opts = SimpleFileOptions::default();
+            for i in 0..src_archive.len() {
+                let mut e = src_archive.by_index(i).unwrap();
+                let name = e.name().unwrap().into_owned();
+                dst.start_file(&name, opts).unwrap();
+                if name == "manifest.json" {
+                    dst.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+                } else {
+                    let mut bytes = Vec::new();
+                    e.read_to_end(&mut bytes).unwrap();
+                    dst.write_all(&bytes).unwrap();
+                }
+            }
+            dst.finish().unwrap();
+        }
+        let err = restore_workspace_from_zip_bytes(
+            &mut conn,
+            data_dir,
+            &tampered_cursor.into_inner(),
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "backup_corrupt");
+
+        // 5. Newer schema version (> LATEST_SCHEMA_VERSION) rejected with backup_schema_incompatible
+        let (_, mut future_manifest) =
+            build_workspace_snapshot_zip(&conn, data_dir, "9.9.9", false).unwrap();
+        future_manifest.schema_version = LATEST_SCHEMA_VERSION + 1;
+        let mut future_cursor = Cursor::new(Vec::new());
+        {
+            let mut src_archive = ZipArchive::new(Cursor::new(&valid_zip)).unwrap();
+            let mut dst = ZipWriter::new(&mut future_cursor);
+            let opts = SimpleFileOptions::default();
+            for i in 0..src_archive.len() {
+                let mut e = src_archive.by_index(i).unwrap();
+                let name = e.name().unwrap().into_owned();
+                dst.start_file(&name, opts).unwrap();
+                if name == "manifest.json" {
+                    dst.write_all(&serde_json::to_vec(&future_manifest).unwrap()).unwrap();
+                } else {
+                    let mut bytes = Vec::new();
+                    e.read_to_end(&mut bytes).unwrap();
+                    dst.write_all(&bytes).unwrap();
+                }
+            }
+            dst.finish().unwrap();
+        }
+        let err = inspect_snapshot_zip_bytes(&future_cursor.into_inner()).unwrap_err();
+        assert_eq!(err.code, "backup_schema_incompatible");
+
+        // Verify original workspace stayed 100% untouched after all rejected attempts
+        let title: String = conn
+            .query_row("SELECT title FROM course WHERE id = 'c_keep'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Untouched Course");
+        assert_eq!(fs::read(data_dir.join("materials").join("keep.txt")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn restore_automatically_rolls_back_db_and_files_when_apply_fails_midway() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path();
+        let db_path = data_dir.join("knowstar.db");
+        let mut conn = open_db(&db_path).unwrap();
+        let now = now_millis();
+
+        // Snapshot state A
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c_snap', 'Snapshot State A', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        fs::create_dir_all(data_dir.join("materials")).unwrap();
+        fs::write(data_dir.join("materials").join("doc.txt"), b"state-A").unwrap();
+        let (snap_a_zip, _) = build_workspace_snapshot_zip(&conn, data_dir, "0.3.0", false).unwrap();
+
+        // Advance workspace to state B
+        conn.execute("UPDATE course SET title = 'Live State B' WHERE id = 'c_snap'", [])
+            .unwrap();
+        fs::write(data_dir.join("materials").join("doc.txt"), b"state-B").unwrap();
+        fs::write(data_dir.join("materials").join("new_b.txt"), b"only-in-B").unwrap();
+
+        // Inject failure right after directory swap (before SQLite overwrite)
+        let fail_hook = || Err(AppError::unknown("simulated mid-restore disk failure"));
+        let err = restore_workspace_from_zip_bytes_with_hook(
+            &mut conn,
+            data_dir,
+            &snap_a_zip,
+            &[],
+            Some(&fail_hook),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("simulated mid-restore disk failure"));
+
+        // Verify BOTH live DB and materials directory rolled back cleanly to State B!
+        let title: String = conn
+            .query_row("SELECT title FROM course WHERE id = 'c_snap'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Live State B");
+        assert_eq!(fs::read(data_dir.join("materials").join("doc.txt")).unwrap(), b"state-B");
+        assert_eq!(fs::read(data_dir.join("materials").join("new_b.txt")).unwrap(), b"only-in-B");
+    }
+}

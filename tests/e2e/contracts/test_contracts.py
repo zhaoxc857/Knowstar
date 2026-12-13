@@ -1255,3 +1255,58 @@ def test_p0_3_home_dashboard_summary_ipc_parity() -> None:
         assert ts_fields == rs_fields, (
             f"Field mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
         )
+
+
+@pytest.mark.baseline
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_p1_4_backup_and_remote_sync_ipc_parity() -> None:
+    """Verify P1-4 encrypted backup & remote sync commands, struct field parity, and locale keys."""
+    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    rust_registered = _extract_rust_registered_commands(lib_rs)
+
+    backup_ts_path = DESKTOP_DIR / "src" / "lib" / "backupSyncIpc.ts"
+    backup_rs_dir = SRC_TAURI / "src" / "backup"
+    assert backup_ts_path.is_file(), f"Missing {backup_ts_path}"
+    assert backup_rs_dir.is_dir(), f"Missing {backup_rs_dir}"
+
+    backup_ts = _strip_ts_comments(backup_ts_path.read_text(encoding="utf-8"))
+    backup_ts_cmds = _extract_ts_invoked_commands(backup_ts)
+    backup_rs_cmds = _extract_rust_tauri_commands(backup_rs_dir)
+
+    expected_backup_cmds = {
+        "backup_export_snapshot",
+        "backup_inspect_snapshot",
+        "backup_restore_snapshot",
+        "sync_config_get",
+        "sync_config_set",
+        "sync_test_connection",
+        "sync_push_snapshot",
+        "sync_pull_snapshot",
+    }
+    assert backup_ts_cmds == expected_backup_cmds
+    assert backup_rs_cmds == expected_backup_cmds
+    assert backup_rs_cmds <= rust_registered
+
+    for struct_name in (
+        "BackupFileEntry",
+        "BackupManifest",
+        "BackupExportResult",
+        "BackupRestoreResult",
+        "RemoteSyncConfigView",
+        "RemoteSyncConfigInput",
+        "RemoteSyncTestResult",
+        "RemoteSyncTransferResult",
+    ):
+        ts_fields = _extract_ts_interface_fields(backup_ts, struct_name)
+        rs_fields = _extract_rust_struct_fields(backup_rs_dir, struct_name)
+        assert ts_fields == rs_fields, (
+            f"Field mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
+        )
+
+    en = json.loads((DESKTOP_DIR / "src" / "locales" / "en-US.json").read_text(encoding="utf-8"))
+    zh = json.loads((DESKTOP_DIR / "src" / "locales" / "zh-CN.json").read_text(encoding="utf-8"))
+    assert "backupSync" in en["settings"]["tabs"]
+    assert "backupSync" in zh["settings"]["tabs"]
+    assert "backupSync" in en["settings"]
+    assert "backupSync" in zh["settings"]
