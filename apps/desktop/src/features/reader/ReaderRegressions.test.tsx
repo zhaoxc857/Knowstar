@@ -636,4 +636,62 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
       (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = originalTauri;
     }
   });
+
+  it("PdfViewer scrolls target page wrapper into view once async PDF finishes loading on deep-link page > 1", async () => {
+    await i18n.changeLanguage("en-US");
+    const scrolledTargets: Element[] = [];
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn(function (this: Element) {
+      scrolledTargets.push(this);
+    });
+
+    try {
+      let resolveDoc!: (doc: unknown) => void;
+      const deferredDoc = new Promise((resolve) => {
+        resolveDoc = resolve;
+      });
+
+      vi.mocked(loadPdfDocument).mockImplementation(
+        () =>
+          ({
+            promise: deferredDoc,
+            destroy: vi.fn(async () => {}),
+          }) as unknown as ReturnType<typeof loadPdfDocument>,
+      );
+
+      mockIPC((cmd) => {
+        if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+        return undefined;
+      });
+
+      renderWithProviders(
+        <PdfViewer materialId="m_deeplink_15" page={15} totalPages={20} onPageChange={vi.fn()} />,
+      );
+
+      // While document is still loading, page 15 has not yet been scrolled into view
+      expect(scrolledTargets).toHaveLength(0);
+
+      // Resolve PDF document asynchronously
+      await act(async () => {
+        resolveDoc({
+          numPages: 20,
+          getPage: vi.fn(async (num: number) => ({
+            pageNumber: num,
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: 600 * scale,
+              height: 800 * scale,
+            }),
+            render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+          })),
+          cleanup: vi.fn(async () => {}),
+        });
+      });
+
+      await screen.findByTestId("pdf-canvas");
+      const page15Wrapper = screen.getByTestId("pdf-page-15");
+      await waitFor(() => expect(scrolledTargets).toContain(page15Wrapper));
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
 });

@@ -826,9 +826,9 @@ export function PdfViewer({
     };
   }, [effectiveTotal, isLoading, loadError, pdfDoc, renderError, viewMode]);
 
-  // Programmatic scroll to target page in continuous mode
+  // Programmatic scroll to target page in continuous mode (including deep-link initial load)
   useEffect(() => {
-    if (viewMode !== "continuous") return;
+    if (viewMode !== "continuous" || isLoading || loadError || renderError || !pdfDoc) return;
     if (scrollTriggeredPageRef.current === safePage) {
       scrollTriggeredPageRef.current = null;
       return;
@@ -842,7 +842,7 @@ export function PdfViewer({
         // jsdom / detached edge safety
       }
     }
-  }, [safePage, viewMode]);
+  }, [isLoading, loadError, pdfDoc, renderError, safePage, viewMode]);
 
   const handleContainerScroll = useCallback(() => {
     if (viewMode !== "continuous") return;
@@ -1396,7 +1396,13 @@ export function PdfViewer({
                 : t("reader.pdfControls.singlePageMode")
             }
             onClick={() =>
-              setViewMode((m) => (m === "continuous" ? "single" : "continuous"))
+              setViewMode((m) => {
+                const next = m === "continuous" ? "single" : "continuous";
+                if (next === "single") {
+                  setObservedVisiblePages([]);
+                }
+                return next;
+              })
             }
           >
             {viewMode === "continuous" ? (

@@ -682,25 +682,31 @@ fn resolve_confined_material_path(
         return Err((403, "Material path is not a regular file"));
     }
 
-    let Ok(canonical_data_dir) = std::fs::canonicalize(data_dir) else {
-        return Err((404, "Data directory unavailable"));
+    let materials_dir = data_dir.join("materials");
+    if let Ok(mat_dir_meta) = std::fs::symlink_metadata(&materials_dir)
+        && mat_dir_meta.file_type().is_symlink()
+    {
+        return Err((403, "Symlink materials directory is forbidden"));
+    }
+    let Ok(canonical_materials_dir) = std::fs::canonicalize(&materials_dir) else {
+        return Err((403, "Materials directory unavailable"));
     };
     let Ok(canonical_target) = std::fs::canonicalize(raw_path) else {
         return Err((404, "Material file missing"));
     };
-    if !canonical_target.starts_with(&canonical_data_dir) {
-        return Err((403, "Material path escapes data_dir"));
+    if !canonical_target.starts_with(&canonical_materials_dir) {
+        return Err((403, "Material path escapes materials directory"));
     }
 
-    // Also ensure no intermediate component inside data_dir is a symlink.
-    if let Ok(rel) = raw_path.strip_prefix(data_dir) {
-        let mut cursor = data_dir.to_path_buf();
+    // Also ensure no intermediate component inside materials directory is a symlink.
+    if let Ok(rel) = raw_path.strip_prefix(&materials_dir) {
+        let mut cursor = materials_dir.clone();
         for comp in rel.components() {
             cursor.push(comp);
             if let Ok(comp_meta) = std::fs::symlink_metadata(&cursor)
                 && comp_meta.file_type().is_symlink()
             {
-                return Err((403, "Symlink path component inside data_dir is forbidden"));
+                return Err((403, "Symlink path component inside materials directory is forbidden"));
             }
         }
     }
@@ -1201,6 +1207,9 @@ mod tests {
         let outside_pdf = outside_dir.path().join("secret.pdf");
         std::fs::write(&outside_pdf, b"%PDF-1.7 SECRET").unwrap();
 
+        let data_root_db = dir.path().join("knowstar.db");
+        std::fs::write(&data_root_db, b"SQLite format 3\0secret").unwrap();
+
         let subdir = materials_dir.join("folder_not_file");
         std::fs::create_dir_all(&subdir).unwrap();
 
@@ -1208,6 +1217,7 @@ mod tests {
         seed_material(&conn, "m_ok", &inside_pdf, None);
         seed_material(&conn, "m_deleted", &inside_pdf, Some(now_millis()));
         seed_material(&conn, "m_escape", &outside_pdf, None);
+        seed_material(&conn, "m_data_root_db", &data_root_db, None);
         seed_material(&conn, "m_dir", &subdir, None);
 
         // Also seed symlink test if OS allows creating symlinks
@@ -1336,7 +1346,7 @@ mod tests {
             .unwrap();
         assert_eq!(handle_ks_material_request(&state, &req_deleted).status().as_u16(), 404);
 
-        // 8. Path escaping data_dir -> 403
+        // 8. Path escaping materials directory (outside data_dir OR directly under data_dir like knowstar.db) -> 403
         let req_escape = tauri::http::Request::builder()
             .method("GET")
             .uri("http://ks-material.localhost/file/m_escape")
@@ -1344,6 +1354,19 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(handle_ks_material_request(&state, &req_escape).status().as_u16(), 403);
+
+        let req_data_root_db = tauri::http::Request::builder()
+            .method("GET")
+            .uri("http://ks-material.localhost/file/m_data_root_db")
+            .header("Origin", "http://tauri.localhost")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_ks_material_request(&state, &req_data_root_db)
+                .status()
+                .as_u16(),
+            403
+        );
 
         // 9. Directory instead of regular file -> 403
         let req_dir = tauri::http::Request::builder()
