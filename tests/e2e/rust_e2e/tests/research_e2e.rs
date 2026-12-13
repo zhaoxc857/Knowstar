@@ -150,6 +150,7 @@ fn configure_mock_main_llm(state: &Arc<AppState>, base_url: &str) {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: true,
+            ..AppSettings::default()
         },
     )
     .unwrap();
@@ -1053,6 +1054,7 @@ ER  -
             paper_ids: all_ids.clone(),
             format: CitationExportFormat::Bibtex,
             output_path: None,
+            include_notes: None,
         },
     )
     .unwrap();
@@ -1065,6 +1067,7 @@ ER  -
             paper_ids: all_ids.clone(),
             format: CitationExportFormat::Ris,
             output_path: None,
+            include_notes: None,
         },
     )
     .unwrap();
@@ -1077,6 +1080,7 @@ ER  -
             paper_ids: all_ids.clone(),
             format: CitationExportFormat::Apa,
             output_path: None,
+            include_notes: None,
         },
     )
     .unwrap();
@@ -1089,6 +1093,7 @@ ER  -
             paper_ids: all_ids,
             format: CitationExportFormat::Gbt7714,
             output_path: None,
+            include_notes: None,
         },
     )
     .unwrap();
@@ -1192,6 +1197,7 @@ async fn t1_rh_02_2_zotero_mode_a_bib_and_mode_b_sqlite_snapshot_under_lock() {
             project_id: None,
             import_pdfs: Some(true),
             collection_name: Some("AI Systems".to_string()),
+            ..Default::default()
         },
     )
     .await
@@ -2564,6 +2570,7 @@ ER  -
                 paper_ids: vec![bib_paper_id.clone()],
                 format: CitationExportFormat::Bibtex,
                 output_path: None,
+                include_notes: None,
             },
         )
         .unwrap();
@@ -2576,6 +2583,7 @@ ER  -
                 paper_ids: vec![bib_paper_id],
                 format: CitationExportFormat::Apa,
                 output_path: None,
+                include_notes: None,
             },
         )
         .unwrap();

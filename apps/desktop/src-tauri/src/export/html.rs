@@ -665,6 +665,16 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
 }
 
+fn is_byte_escaped(bytes: &[u8], idx: usize) -> bool {
+    let mut slashes = 0usize;
+    let mut k = idx;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        slashes += 1;
+        k -= 1;
+    }
+    slashes % 2 == 1
+}
+
 fn split_pipe_table_row(line: &str) -> Vec<String> {
     let mut s = line.trim();
     if let Some(stripped) = s.strip_prefix('|') {
@@ -681,10 +691,36 @@ fn split_pipe_table_row(line: &str) -> Vec<String> {
     let mut current = String::new();
     let bytes = s.as_bytes();
     let mut i = 0usize;
-    let mut in_code = false;
-    let mut in_math = false;
+    let mut in_code: Option<usize> = None;
+    let mut in_math: Option<usize> = None;
 
     while i < bytes.len() {
+        if let Some(open_ticks) = in_code {
+            if bytes[i] == b'`' {
+                let run = count_repeating(bytes, i, b'`');
+                current.push_str(&s[i..i + run]);
+                if run == open_ticks {
+                    in_code = None;
+                }
+                i += run;
+                continue;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            current.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if bytes[i] == b'`' && !is_byte_escaped(bytes, i) {
+            let run = count_repeating(bytes, i, b'`');
+            if find_closing_ticks(bytes, i + run, run).is_some() {
+                in_code = Some(run);
+            }
+            current.push_str(&s[i..i + run]);
+            i += run;
+            continue;
+        }
+
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             if bytes[i + 1] == b'|' {
                 current.push('|');
@@ -697,24 +733,30 @@ fn split_pipe_table_row(line: &str) -> Vec<String> {
             i += 1 + ch.len_utf8();
             continue;
         }
-        if bytes[i] == b'`' {
-            in_code = !in_code;
-            current.push('`');
-            i += 1;
+
+        if bytes[i] == b'$' && !is_byte_escaped(bytes, i) {
+            let dlen = count_repeating(bytes, i, b'$');
+            match in_math {
+                Some(open_dlen) if dlen == open_dlen => {
+                    in_math = None;
+                }
+                None if dlen <= 2 && find_closing_dollars(&s[i + dlen..], dlen).is_some() => {
+                    in_math = Some(dlen);
+                }
+                _ => {}
+            }
+            current.push_str(&s[i..i + dlen]);
+            i += dlen;
             continue;
         }
-        if !in_code && bytes[i] == b'$' {
-            in_math = !in_math;
-            current.push('$');
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'|' && !in_code && !in_math {
+
+        if bytes[i] == b'|' && in_math.is_none() {
             cells.push(current.trim().to_string());
             current.clear();
             i += 1;
             continue;
         }
+
         let ch = s[i..].chars().next().unwrap();
         current.push(ch);
         i += ch.len_utf8();
@@ -1691,7 +1733,35 @@ mod tests {
         assert!(html.contains("<pre><code class=\"language-rust\">fn ok() {}</code></pre>"));
         assert!(html.contains("<p>Trailing paragraph.</p>"));
 
-        // Orphan standalone `$$` at EOF must also not become a `<div class="math-block">`
+        // Direct HTML renderer guard on raw unclosed `$$` must never emit `<div class="math-block">`
+        let mut raw_warnings = Vec::new();
+        let raw_eof_html = markdown_to_html_body_with_assets(
+            "$$\nx^2 + 1\n\nTrailing text without close.\n",
+            false,
+            &HashMap::new(),
+            &mut raw_warnings,
+        );
+        assert!(!raw_eof_html.contains("<div class=\"math-block\">"));
+        assert!(raw_eof_html.contains("<p>Trailing text without close.</p>"));
+
+        // Orphan standalone `$$` with zero formula lines escapes cleanly without math-block
+        let out_orphan = dir.path().join("unclosed_orphan.html");
+        export_markdown_html(
+            "Unclosed Orphan",
+            "$$\n\nTrailing text without close.\n",
+            &HashMap::new(),
+            false,
+            "en-US",
+            &out_orphan,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+        let html_orphan = std::fs::read_to_string(&out_orphan).unwrap();
+        assert!(!html_orphan.contains("<div class=\"math-block\">"));
+        assert!(html_orphan.contains("<p>Trailing text without close.</p>"));
+
+        // Unclosed single-paragraph `$$\nx^2 + 1` before blank line is bounded to that paragraph (R8-02)
         let out_eof = dir.path().join("unclosed_eof.html");
         export_markdown_html(
             "Unclosed EOF",
@@ -1705,7 +1775,39 @@ mod tests {
         )
         .unwrap();
         let html_eof = std::fs::read_to_string(&out_eof).unwrap();
-        assert!(!html_eof.contains("<div class=\"math-block\">"));
+        assert!(html_eof.contains("<div class=\"math-block\">$$\nx^2 + 1\n$$</div>"));
         assert!(html_eof.contains("<p>Trailing text without close.</p>"));
+    }
+
+    #[test]
+    fn split_pipe_table_row_preserves_columns_with_escaped_currency_and_double_dollar_math() {
+        let cells = split_pipe_table_row("| 成本 \\$100 | $E=mc^2$ |");
+        assert_eq!(cells, vec!["成本 \\$100", "$E=mc^2$"]);
+
+        let cells_double = split_pipe_table_row("| 行列式 | $$|A| = 0$$ |");
+        assert_eq!(cells_double, vec!["行列式", "$$|A| = 0$$"]);
+
+        let dir = tempdir().unwrap();
+        let out_html = dir.path().join("currency_table.html");
+        let md = concat!(
+            "| 项目 | 公式 |\n",
+            "| --- | --- |\n",
+            "| 成本 $100美元 | $E=mc^2$ |\n",
+            "| 预算 \\$100 | $$|X - \\mu| < \\varepsilon$$ |\n",
+        );
+        export_markdown_html(
+            "Currency Table",
+            md,
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            &out_html,
+            1,
+            Some(dir.path()),
+        )
+        .unwrap();
+        let html = std::fs::read_to_string(&out_html).unwrap();
+        assert!(html.contains("<td>成本 $100美元</td><td><span class=\"math-inline\">$E=mc^2$</span></td>"));
+        assert!(html.contains("<td>预算 $100</td><td><span class=\"math-inline math-display\">$$|X - \\mu| &lt; \\varepsilon$$</span></td>"));
     }
 }

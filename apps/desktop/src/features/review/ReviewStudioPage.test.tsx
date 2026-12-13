@@ -270,4 +270,107 @@ describe("ReviewStudioPage", () => {
     expect(preview).toHaveTextContent("TCP 三次握手与拥塞控制要点总结");
     expect(screen.getByTestId("review-studio-export-btn")).toBeInTheDocument();
   });
+
+  it("auto-collapses Step 1 Smart Import Capsule when opening with pre-existing ready courseware and supports manual toggle & dragover auto-expand", async () => {
+    const existingCourse: Course = {
+      id: "c_os",
+      title: "操作系统期末复习",
+      description: null,
+      isImplicit: false,
+      materialCount: 2,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const existingMaterials: Material[] = [
+      {
+        id: "m_os_1",
+        courseId: "c_os",
+        kind: "pdf",
+        title: "OS_Ch1.pdf",
+        filePath: "C:\\os\\OS_Ch1.pdf",
+        sha256: "os1",
+        pageCount: 40,
+        parseStatus: "ready",
+        lang: "zh",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "m_os_2",
+        courseId: "c_os",
+        kind: "pptx",
+        title: "OS_Ch2.pptx",
+        filePath: "C:\\os\\OS_Ch2.pptx",
+        sha256: "os2",
+        pageCount: 35,
+        parseStatus: "ready",
+        lang: "zh",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1001,
+        updatedAt: 1001,
+      },
+    ];
+
+    vi.spyOn(api, "courseList").mockResolvedValue([existingCourse]);
+    vi.spyOn(api, "materialList").mockResolvedValue(existingMaterials);
+    vi.spyOn(api, "skillList").mockResolvedValue(SKILLS);
+    vi.spyOn(api, "skillRecommendForReview").mockResolvedValue({
+      ...RECOMMENDATION,
+      scopeStats: {
+        ...RECOMMENDATION.scopeStats,
+        materialCount: 2,
+        totalPages: 75,
+      },
+    });
+    vi.spyOn(api, "skillEstimateCost").mockResolvedValue({
+      promptTokens: 2000,
+      completionTokens: 1500,
+      estimatedCostCny: 0.012,
+      currency: "CNY",
+      stepCount: 3,
+      roleUsed: "generation",
+      modelUsed: "deepseek-chat",
+      isDeepseekPricing: true,
+    });
+    vi.spyOn(api, "artifactsList").mockResolvedValue([]);
+
+    renderWithProviders(<ReviewStudioPage />, {
+      route: "/review-studio",
+      path: "/review-studio",
+    });
+
+    // Step 2 inline skill generator renders immediately for pre-existing ready materials
+    expect(await screen.findByTestId("review-doc-scope-summary")).toHaveTextContent("75");
+
+    // Header wrapped in glass plinth for p2 bright-wallpaper legibility
+    const heading = screen.getByRole("heading", { level: 1 });
+    expect(heading.closest(".ks-glass-header-plinth")).not.toBeNull();
+
+    // Step 1 Smart Import Capsule starts collapsed while keeping MaterialImportPanel mounted
+    const capsule = screen.getByTestId("review-studio-import-capsule");
+    const toggle = screen.getByTestId("review-studio-import-toggle");
+    expect(capsule).toHaveAttribute("data-collapsed", "true");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(capsule).toHaveTextContent("75");
+    expect(screen.getByTestId("material-import-panel")).toBeInTheDocument();
+
+    // Manual toggle expand -> collapse
+    fireEvent.click(toggle);
+    expect(capsule).toHaveAttribute("data-collapsed", "false");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(toggle);
+    expect(capsule).toHaveAttribute("data-collapsed", "true");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    // DragEnter auto-expands
+    fireEvent.dragEnter(capsule);
+    expect(capsule).toHaveAttribute("data-collapsed", "false");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+  });
 });

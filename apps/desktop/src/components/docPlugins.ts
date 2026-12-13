@@ -631,12 +631,203 @@ function escapeObviousCurrencyDollars(segment: string): string {
   );
 }
 
-function isStructuralMarkdownBoundary(afterPrefix: string): boolean {
-  const trimmed = afterPrefix.trim();
-  if (!trimmed) return false;
-  if (/^#{1,6}[ \t]+/.test(trimmed)) return true;
-  if (/^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(trimmed)) return true;
+function repairAsymmetricInlineMathDollars(segment: string): string {
+  if (!segment.includes("$$")) return segment;
+
+  const mathRuns: Array<{ index: number; len: 1 | 2 }> = [];
+  let i = 0;
+  while (i < segment.length) {
+    if (segment[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (segment[i] === "$") {
+      let run = 0;
+      while (i + run < segment.length && segment[i + run] === "$") {
+        run += 1;
+      }
+      if (run === 1 || run === 2) {
+        mathRuns.push({ index: i, len: run });
+      }
+      i += run;
+      continue;
+    }
+    i += 1;
+  }
+
+  let ones = 0;
+  let twos = 0;
+  for (const r of mathRuns) {
+    if (r.len === 1) ones += 1;
+    else twos += 1;
+  }
+  if (ones === 0 || twos === 0) return segment;
+
+  const collapseIndices: number[] = [];
+  let onesSeen = 0;
+  let p = 0;
+  while (p < mathRuns.length) {
+    if (mathRuns[p].len === 1) {
+      onesSeen += 1;
+      p += 1;
+      continue;
+    }
+    let q = p;
+    while (q < mathRuns.length && mathRuns[q].len === 2) {
+      q += 1;
+    }
+    const groupLen = q - p;
+    if (groupLen % 2 === 1) {
+      const openParity = (onesSeen + collapseIndices.length) % 2;
+      const pick = openParity === 1 ? mathRuns[p] : mathRuns[q - 1];
+      collapseIndices.push(pick.index);
+    }
+    p = q;
+  }
+
+  if (collapseIndices.length === 0 || (ones + collapseIndices.length) % 2 !== 0) {
+    return segment;
+  }
+
+  let out = "";
+  let cursor = 0;
+  for (const idx of collapseIndices) {
+    out += segment.slice(cursor, idx) + "$";
+    cursor = idx + 2;
+  }
+  out += segment.slice(cursor);
+  return out;
+}
+
+function findFirstUnescapedDollarRunOutsideCode(
+  line: string,
+): { index: number; len: number } | null {
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < line.length && line[i + ticks] === "`") {
+        ticks += 1;
+      }
+      const closer = "`".repeat(ticks);
+      const closeIdx = line.indexOf(closer, i + ticks);
+      if (closeIdx !== -1) {
+        i = closeIdx + ticks;
+        continue;
+      }
+      i += ticks;
+      continue;
+    }
+    if (line[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (line[i] === "$") {
+      let run = 0;
+      while (i + run < line.length && line[i + run] === "$") {
+        run += 1;
+      }
+      return { index: i, len: run };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function countBlockquoteDepth(prefix: string): number {
+  let count = 0;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (prefix[i] === ">") count += 1;
+  }
+  return count;
+}
+
+function stripLeadingBlockquoteDepth(line: string, depth: number): string | null {
+  let rest = line;
+  for (let d = 0; d < depth; d += 1) {
+    const m = /^[ \t]*>[ \t]?/.exec(rest);
+    if (!m) return null;
+    rest = rest.slice(m[0].length);
+  }
+  return rest;
+}
+
+function isGfmTableDelimiterLine(unquotedLine: string): boolean {
+  const trimmed = unquotedLine.trim();
+  if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
+  const hasLeadingPipe = trimmed.startsWith("|");
+  const hasTrailingPipe = trimmed.endsWith("|") && !trimmed.endsWith("\\|");
+  let core = hasLeadingPipe ? trimmed.slice(1) : trimmed;
+  if (hasTrailingPipe && core.endsWith("|")) {
+    core = core.slice(0, -1);
+  }
+  const cells = core.split("|").map((c) => c.trim());
+  if (cells.length === 0 || cells.some((c) => !/^:?-+:?$/.test(c))) {
+    return false;
+  }
+  if (cells.length === 1) {
+    return hasLeadingPipe && hasTrailingPipe && /^:?-{3,}:?$/.test(cells[0]);
+  }
+  return true;
+}
+
+function isDisplayMathHardBoundary(
+  lines: string[],
+  j: number,
+  contPrefix: string,
+  bqDepth: number,
+): boolean {
+  const raw = lines[j];
+  if (/^(?:[ \t]*>)+[ \t]*\[![A-Za-z]{2,}\]/.test(raw)) {
+    return true;
+  }
+  const unquoted = stripLeadingBlockquoteDepth(raw, bqDepth);
+  if (unquoted === null) {
+    return true;
+  }
+  if (unquoted.trim().length === 0) {
+    return true;
+  }
+  if (parseFenceOpen(unquoted.trimStart()) !== null) {
+    return true;
+  }
+  const afterCont = raw.startsWith(contPrefix) ? raw.slice(contPrefix.length) : unquoted;
+  if (/^[ \t]{0,3}#{1,6}(?:[ \t]|$)/.test(afterCont)) {
+    return true;
+  }
+  if (
+    /^[ \t]{0,3}(?:-[ \t]*){3,}$|^[ \t]{0,3}(?:\*[ \t]*){3,}$|^[ \t]{0,3}(?:_[ \t]*){3,}$/.test(
+      afterCont,
+    )
+  ) {
+    return true;
+  }
+  if (/^[ \t]{0,3}:::/.test(afterCont)) {
+    return true;
+  }
+  if (unquoted.includes("![") || /<img(?=[\s/>]|$)/i.test(unquoted)) {
+    return true;
+  }
+  if (unquoted.includes("|") && j + 1 < lines.length) {
+    const nextUnquoted = stripLeadingBlockquoteDepth(lines[j + 1], bqDepth);
+    if (nextUnquoted !== null && isGfmTableDelimiterLine(nextUnquoted)) {
+      return true;
+    }
+  }
   return false;
+}
+
+function formatDisplayMathContinuationLine(
+  rawMid: string,
+  contPrefix: string,
+  bqDepth: number,
+): string {
+  if (contPrefix.length === 0 || rawMid.startsWith(contPrefix)) {
+    return rawMid;
+  }
+  const unquoted = stripLeadingBlockquoteDepth(rawMid, bqDepth) ?? rawMid;
+  const trimmed = unquoted.trimStart();
+  return trimmed.length > 0 ? `${contPrefix}${trimmed}` : contPrefix.trimEnd();
 }
 
 function normalizeInlineMathLine(line: string): string {
@@ -657,6 +848,7 @@ function normalizeInlineMathLine(line: string): string {
       // Convert inline `\( ... \)` into `$...$`
       s = s.replace(/\\\(([^\r\n]+?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
       s = escapeObviousCurrencyDollars(s);
+      s = repairAsymmetricInlineMathDollars(s);
       return s;
     })
     .join("");
@@ -705,7 +897,9 @@ function splitMathLinePrefix(line: string): {
 /**
  * Deterministically normalizes LLM-generated KnowStar Doc Markdown before remark parsing:
  * - Repairs single-escaped JSON LaTeX control chars (`\x0c`, `\x08`, `\r`, `\t`)
+ * - Normalizes non-standalone `$$` display math blocks and bounds unclosed `$$`
  * - Converts LaTeX `\(...\)` and `\[...\]` (including inside blockquotes and lists) to `$...$` / `$$...$$`
+ * - Repairs asymmetric single-line inline math (`$ ... $$` / `$$ ... $`)
  * - Rescues standalone `$\left[[cite:id|label]\right]$` and `$[[cite:id|label]]$` wrappers back to `[[cite:id|label]]`
  * - Tags unlabeled Mermaid fences as ```` ```mermaid ````
  * Preserves fenced code blocks, 4-space indented code blocks, and inline code spans verbatim.
@@ -728,7 +922,6 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
   const out: string[] = [];
   let i = 0;
   let prevBlank = true;
-  let openDisplayMathPrefix: string | null = null;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -737,10 +930,6 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     // 1. Fenced code block (``` or ~~~)
     const fence = parseFenceOpen(trimmedStart);
     if (fence) {
-      if (openDisplayMathPrefix !== null) {
-        out.push(`${openDisplayMathPrefix}$$`);
-        openDisplayMathPrefix = null;
-      }
       const bodyLines: string[] = [];
       let j = i + 1;
       let closed = false;
@@ -772,11 +961,7 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     }
 
     // 2. 4-space / tab indented code block after blank line
-    if (
-      openDisplayMathPrefix === null &&
-      prevBlank &&
-      (line.startsWith("    ") || line.startsWith("\t"))
-    ) {
+    if (prevBlank && (line.startsWith("    ") || line.startsWith("\t"))) {
       out.push(line);
       let j = i + 1;
       while (j < lines.length) {
@@ -793,25 +978,102 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       continue;
     }
 
-    // 3. Track standalone `$$` display math blocks so an unclosed `$$` never swallows headings/sections
+    // 3. Bounded-lookahead `$$` display math normalizer (R8-01 & R8-02)
     const { openPrefix, contPrefix, rest: afterPrefix } = splitMathLinePrefix(line);
-    if (afterPrefix.trim() === "$$") {
-      openDisplayMathPrefix = openDisplayMathPrefix !== null ? null : contPrefix;
-      out.push(line);
-      prevBlank = false;
-      i += 1;
-      continue;
-    }
-    if (openDisplayMathPrefix !== null) {
-      if (isStructuralMarkdownBoundary(afterPrefix)) {
-        out.push(`${openDisplayMathPrefix}$$`);
-        openDisplayMathPrefix = null;
-      } else {
-        out.push(line);
-        prevBlank = line.trim().length === 0;
+    if (afterPrefix.startsWith("$$") && afterPrefix[2] !== "$") {
+      const afterOpen = afterPrefix.slice(2);
+      const firstRun = findFirstUnescapedDollarRunOutsideCode(afterOpen);
+
+      if (firstRun !== null && firstRun.len === 2) {
+        // Case A: Same-line `$$ <inner> $$ [<trailing>]`
+        const inner = afterOpen.slice(0, firstRun.index);
+        const trailing = afterOpen.slice(firstRun.index + 2);
+        if (trailing.trim().length === 0) {
+          out.push(`${openPrefix}$$${inner}$$`);
+        } else if (inner.trim().length > 0) {
+          out.push(`${openPrefix}$$`);
+          out.push(`${contPrefix}${inner.trim()}`);
+          out.push(`${contPrefix}$$`);
+          out.push(`${contPrefix}${normalizeInlineMathLine(trailing.trim())}`);
+        } else {
+          out.push(normalizeInlineMathLine(line));
+        }
         i += 1;
+        prevBlank = false;
         continue;
       }
+
+      if (firstRun === null) {
+        // Case B: Multi-line `$$` or `$$ <firstLineFormula>` (no `$` on opening line)
+        const bqDepth = countBlockquoteDepth(contPrefix);
+        let j = i + 1;
+        let closed = false;
+
+        while (j < lines.length) {
+          if (isDisplayMathHardBoundary(lines, j, contPrefix, bqDepth)) {
+            break;
+          }
+          const hasFullCont = contPrefix.length > 0 && lines[j].startsWith(contPrefix);
+          const lineBody = hasFullCont
+            ? lines[j].slice(contPrefix.length)
+            : (stripLeadingBlockquoteDepth(lines[j], bqDepth) ?? lines[j]).trimStart();
+          const candRun = findFirstUnescapedDollarRunOutsideCode(lineBody);
+          if (candRun !== null && candRun.len === 2) {
+            const beforeClose = hasFullCont
+              ? lineBody.slice(0, candRun.index).trimEnd()
+              : lineBody.slice(0, candRun.index).trim();
+            const afterClose = lineBody.slice(candRun.index + 2).trim();
+
+            out.push(`${openPrefix}$$`);
+            if (afterOpen.trim().length > 0) {
+              out.push(`${contPrefix}${afterOpen.trim()}`);
+            }
+            for (let k = i + 1; k < j; k += 1) {
+              out.push(formatDisplayMathContinuationLine(lines[k], contPrefix, bqDepth));
+            }
+            if (beforeClose.trim().length > 0) {
+              out.push(`${contPrefix}${beforeClose}`);
+            }
+            out.push(`${contPrefix}$$`);
+            if (afterClose.length > 0) {
+              out.push(`${contPrefix}${normalizeInlineMathLine(afterClose)}`);
+            }
+            i = j + 1;
+            prevBlank = false;
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+
+        if (closed) {
+          continue;
+        }
+
+        if (afterOpen.trim().length > 0) {
+          out.push(`${openPrefix}\\$\\$${normalizeInlineMathLine(afterOpen)}`);
+          i += 1;
+          prevBlank = false;
+          continue;
+        }
+
+        if (j === i + 1) {
+          out.push(`${openPrefix}\\$\\$`);
+          i += 1;
+          prevBlank = false;
+          continue;
+        }
+
+        out.push(`${openPrefix}$$`);
+        for (let k = i + 1; k < j; k += 1) {
+          out.push(formatDisplayMathContinuationLine(lines[k], contPrefix, bqDepth));
+        }
+        out.push(`${contPrefix}$$`);
+        i = j;
+        prevBlank = false;
+        continue;
+      }
+      // Case C: `afterOpen` has a single `$` (e.g. `$$x = 1$`) -> fall through to `normalizeInlineMathLine`
     }
 
     // 4. Multi-line `\[ ... \]` display math block (supporting blockquote `> ` and list prefixes)
@@ -821,13 +1083,21 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       if (sameLineClose !== -1) {
         const inner = afterOpen.slice(0, sameLineClose).trim();
         const rest = afterOpen.slice(sameLineClose + 2);
-        out.push(`${openPrefix}$$${inner}$$${normalizeInlineMathLine(rest)}`);
+        if (rest.trim().length === 0) {
+          out.push(`${openPrefix}$$${inner}$$${rest}`);
+        } else {
+          out.push(`${openPrefix}$$`);
+          out.push(`${contPrefix}${inner}`);
+          out.push(`${contPrefix}$$`);
+          out.push(`${contPrefix}${normalizeInlineMathLine(rest.trim())}`);
+        }
         i += 1;
         prevBlank = false;
         continue;
       }
 
       // Scan ahead for matching `\]`, stopping at fenced code block boundaries
+      const bqDepth = countBlockquoteDepth(contPrefix);
       let closeIdx = -1;
       let closePos = -1;
       for (let j = i + 1; j < lines.length; j += 1) {
@@ -849,26 +1119,19 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
           out.push(`${contPrefix}${afterOpen.trim()}`);
         }
         for (let k = i + 1; k < closeIdx; k += 1) {
-          const mid = lines[k];
-          if (contPrefix.length > 0 && !mid.startsWith(contPrefix)) {
-            const strippedMid = contPrefix.includes(">")
-              ? mid.replace(/^[ \t]*(?:>[ \t]?)+/, "")
-              : mid;
-            if (strippedMid.trim().length > 0) {
-              out.push(`${contPrefix}${strippedMid}`);
-              continue;
-            }
-          }
-          out.push(mid);
+          out.push(formatDisplayMathContinuationLine(lines[k], contPrefix, bqDepth));
         }
         const closeLine = lines[closeIdx];
         const beforeClose = closeLine.slice(0, closePos);
-        const afterClose = closeLine.slice(closePos + 2);
+        const afterClose = closeLine.slice(closePos + 2).trim();
         const strippedBefore = beforeClose.replace(/^[ \t]*(?:>[ \t]?)*/, "").trim();
         if (strippedBefore.length > 0) {
           out.push(`${contPrefix}${strippedBefore}`);
         }
-        out.push(`${contPrefix}$$${normalizeInlineMathLine(afterClose)}`);
+        out.push(`${contPrefix}$$`);
+        if (afterClose.length > 0) {
+          out.push(`${contPrefix}${normalizeInlineMathLine(afterClose)}`);
+        }
         i = closeIdx + 1;
         prevBlank = false;
         continue;

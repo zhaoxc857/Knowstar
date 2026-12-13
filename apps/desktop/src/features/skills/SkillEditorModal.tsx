@@ -224,14 +224,17 @@ function replaceYamlNameBlock(yaml: string, nameZh: string, nameEn: string): str
 
 function isSimpleTwoStepVisualSkill(detail: SkillDetail): boolean {
   const keys = Object.keys(detail.promptTemplates);
-  return (
-    keys.length === 2 &&
-    keys.includes("prompts/main.zh-CN.md.j2") &&
-    keys.includes("prompts/main.en-US.md.j2") &&
+  const isTwoStep =
     detail.steps.length === 2 &&
     detail.steps[0]?.use === "retrieve" &&
-    detail.steps[1]?.use === "llm"
-  );
+    detail.steps[1]?.use === "llm";
+  if (!isTwoStep) return false;
+  const isBilingual =
+    keys.length === 2 &&
+    keys.includes("prompts/main.zh-CN.md.j2") &&
+    keys.includes("prompts/main.en-US.md.j2");
+  const isUnifiedSkillMd = keys.length === 1 && keys[0] === "prompts/skill.md.j2";
+  return isBilingual || isUnifiedSkillMd;
 }
 
 function buildVisualSkillYaml(opts: {
@@ -718,7 +721,9 @@ export function SkillEditorModal({
                   ? t("skills.editor.promptZhLabel")
                   : key === "prompts/main.en-US.md.j2"
                     ? t("skills.editor.promptEnLabel")
-                    : key;
+                    : key === "prompts/skill.md.j2"
+                      ? t("skills.editor.promptUnifiedLabel")
+                      : key;
               return (
                 <div key={key} className="space-y-1">
                   <Label className="text-xs text-muted-foreground">{labelText}</Label>

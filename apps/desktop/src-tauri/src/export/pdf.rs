@@ -22,6 +22,347 @@ const PANDOC_FROM_FORMAT_NO_CITATIONS: &str =
     "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 const PANDOC_FROM_FORMAT_WITH_CITATIONS: &str =
     "markdown+citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
+const MAX_TYPST_MATH_RECOVERY_PASSES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TypstMathSpan {
+    start: usize,
+    end: usize,
+    is_block: bool,
+}
+
+fn skip_typst_block_comment(src: &str, start_after_open: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = start_after_open;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if src[i..].starts_with("/*") {
+            depth += 1;
+            i += 2;
+        } else if src[i..].starts_with("*/") {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+    }
+    i
+}
+
+fn skip_typst_string_literal(src: &str, start_after_quote: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = start_after_quote;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_len = src[i + 1..].chars().next().map(char::len_utf8).unwrap_or(1);
+            i += 1 + next_len;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    bytes.len()
+}
+
+fn scan_typst_math_spans(src: &str) -> Vec<TypstMathSpan> {
+    let bytes = src.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if src[i..].starts_with("//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if src[i..].starts_with("/*") {
+            i = skip_typst_block_comment(src, i + 2);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            if ticks == 2 {
+                // Empty inline raw literal `` in Typst
+                i += 2;
+                continue;
+            }
+            let mut k = i + ticks;
+            let mut closed_at = None;
+            while k < bytes.len() {
+                if bytes[k] == b'`' {
+                    let mut run = 0usize;
+                    while k + run < bytes.len() && bytes[k + run] == b'`' {
+                        run += 1;
+                    }
+                    if run == ticks {
+                        closed_at = Some(k + run);
+                        break;
+                    }
+                    k += run;
+                } else {
+                    k += 1;
+                }
+            }
+            i = closed_at.unwrap_or(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = skip_typst_string_literal(src, i + 1);
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_len = src[i + 1..].chars().next().map(char::len_utf8).unwrap_or(1);
+            i += 1 + next_len;
+            continue;
+        }
+        if bytes[i] == b'$' {
+            let start = i;
+            i += 1;
+            let mut closed_end = None;
+            while i < bytes.len() {
+                if src[i..].starts_with("//") {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if src[i..].starts_with("/*") {
+                    i = skip_typst_block_comment(src, i + 2);
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i = skip_typst_string_literal(src, i + 1);
+                    continue;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_alphanumeric()
+                {
+                    let next_len = src[i + 1..].chars().next().map(char::len_utf8).unwrap_or(1);
+                    i += 1 + next_len;
+                    continue;
+                }
+                if bytes[i] == b'$' {
+                    closed_end = Some(i + 1);
+                    i += 1;
+                    break;
+                }
+                i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            }
+            if let Some(end) = closed_end {
+                let inner = &src[start + 1..end - 1];
+                let is_block = inner.len() >= 2
+                    && inner.starts_with(char::is_whitespace)
+                    && inner.ends_with(char::is_whitespace);
+                spans.push(TypstMathSpan {
+                    start,
+                    end,
+                    is_block,
+                });
+            }
+            continue;
+        }
+        i += src[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+
+    spans
+}
+
+fn sanitize_single_typst_math_inner(inner: &str) -> String {
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len() + 8);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if inner[i..].starts_with("//") {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&inner[start..i]);
+            continue;
+        }
+        if inner[i..].starts_with("/*") {
+            let end = skip_typst_block_comment(inner, i + 2);
+            out.push_str(&inner[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let end = skip_typst_string_literal(inner, i + 1);
+            out.push_str(&inner[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_alphanumeric() {
+            let next_len = inner[i + 1..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            out.push_str(&inner[i..i + 1 + next_len]);
+            i += 1 + next_len;
+            continue;
+        }
+        if (bytes[i] == b'^' || bytes[i] == b'_')
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_alphabetic()
+            && bytes[i + 2].is_ascii_digit()
+        {
+            out.push(bytes[i] as char);
+            out.push('(');
+            out.push(bytes[i + 1] as char);
+            out.push_str(") ");
+            i += 2;
+            continue;
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Post-Pandoc `.typ` math token separator pass (`R9-02`):
+/// separates residual `^<letter><digit>` / `_<letter><digit>` inside Typst `$...$` math spans
+/// while ignoring comments, raw blocks, and `"..."` string literals.
+pub(crate) fn sanitize_typst_math_body(typst_src: &str) -> String {
+    let spans = scan_typst_math_spans(typst_src);
+    if spans.is_empty() {
+        return typst_src.to_string();
+    }
+    let mut out = String::with_capacity(typst_src.len() + 16);
+    let mut cursor = 0usize;
+    for span in spans {
+        out.push_str(&typst_src[cursor..span.start + 1]);
+        let inner = &typst_src[span.start + 1..span.end - 1];
+        out.push_str(&sanitize_single_typst_math_inner(inner));
+        out.push('$');
+        cursor = span.end;
+    }
+    out.push_str(&typst_src[cursor..]);
+    out
+}
+
+fn escape_typst_raw_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => {}
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn parse_typst_diagnostic_locations(stderr: &str, target_filenames: &[&str]) -> Vec<(usize, usize)> {
+    let mut locs = Vec::new();
+    for line in stderr.lines() {
+        for fname in target_filenames {
+            let needle = format!("{fname}:");
+            let Some(pos) = line.rfind(&needle) else {
+                continue;
+            };
+            if pos > 0 {
+                let prev_ch = line[..pos].chars().next_back();
+                if !matches!(prev_ch, Some('/' | '\\' | ' ' | '\t' | '─')) {
+                    continue;
+                }
+            }
+            let after = &line[pos + needle.len()..];
+            let line_digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if line_digits == 0 || after.as_bytes().get(line_digits) != Some(&b':') {
+                continue;
+            }
+            let after_colon = &after[line_digits + 1..];
+            let col_digits = after_colon
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if col_digits == 0 {
+                continue;
+            }
+            if let (Ok(line_no), Ok(col_no)) = (
+                after[..line_digits].parse::<usize>(),
+                after_colon[..col_digits].parse::<usize>(),
+            ) && line_no >= 1
+                && col_no >= 1
+            {
+                locs.push((line_no, col_no));
+            }
+        }
+    }
+    locs
+}
+
+fn line_col_to_byte_offset(src: &str, line_1based: usize, col_1based: usize) -> Option<usize> {
+    if line_1based == 0 || col_1based == 0 {
+        return None;
+    }
+    let mut line_start = 0usize;
+    for (idx, raw_line) in src.split('\n').enumerate() {
+        if idx + 1 == line_1based {
+            let clean_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let rel_byte = clean_line
+                .char_indices()
+                .nth(col_1based - 1)
+                .map(|(b, _)| b)
+                .unwrap_or(clean_line.len());
+            return Some(line_start + rel_byte);
+        }
+        line_start += raw_line.len() + 1;
+    }
+    None
+}
+
+pub(crate) fn degrade_broken_typst_math_once(
+    typst_src: &str,
+    stderr: &str,
+    target_filenames: &[&str],
+) -> Option<String> {
+    let locs = parse_typst_diagnostic_locations(stderr, target_filenames);
+    if locs.is_empty() {
+        return None;
+    }
+    let spans = scan_typst_math_spans(typst_src);
+    if spans.is_empty() {
+        return None;
+    }
+
+    for (line_no, col_no) in locs {
+        let Some(byte_offset) = line_col_to_byte_offset(typst_src, line_no, col_no) else {
+            continue;
+        };
+        if let Some(span) = spans
+            .iter()
+            .find(|s| s.start <= byte_offset && byte_offset <= s.end)
+        {
+            let raw_span = &typst_src[span.start..span.end];
+            let inner = &typst_src[span.start + 1..span.end - 1];
+            let display_str = if span.is_block { inner.trim() } else { raw_span };
+            let replacement = format!(
+                "#raw(block: {}, \"{}\");",
+                if span.is_block { "true" } else { "false" },
+                escape_typst_raw_literal(display_str)
+            );
+            let mut out = String::with_capacity(typst_src.len() + replacement.len());
+            out.push_str(&typst_src[..span.start]);
+            out.push_str(&replacement);
+            out.push_str(&typst_src[span.end..]);
+            return Some(out);
+        }
+    }
+
+    None
+}
 
 fn escape_typst_string(raw: &str) -> String {
     raw.replace('\\', "\\\\")
@@ -278,11 +619,14 @@ pub async fn export_pdf_with_bibliography(
     let raw_body_content = std::fs::read_to_string(&body_typ)
         .map_err(|e| AppError::export_failed(format!("Failed to read generated Typst body: {e}")))?;
 
-    let body_content = if use_academic_bib {
+    let body_with_cites = if use_academic_bib {
         protect_typst_bare_citations(&raw_body_content, &preprocessed.used_academic_citekeys)
     } else {
         raw_body_content
     };
+    let body_content = sanitize_typst_math_body(&body_with_cites);
+    std::fs::write(&body_typ, body_content.as_bytes())
+        .map_err(|e| AppError::export_failed(format!("Failed to write sanitized body.typ: {e}")))?;
 
     let bib_footer = if use_academic_bib {
         let style = venue.unwrap_or_default().typst_bib_style(out_lang);
@@ -291,7 +635,7 @@ pub async fn export_pdf_with_bibliography(
         String::new()
     };
 
-    let main_content = format!(
+    let mut main_content = format!(
         "#import \"knowstar.typ\": knowstar_doc, ks_callout\n\n#show: knowstar_doc.with(\n  title: \"{}\",\n  lang: \"{}\",\n)\n\n{}\n{}",
         escape_typst_string(doc_title),
         escape_typst_string(out_lang),
@@ -301,29 +645,48 @@ pub async fn export_pdf_with_bibliography(
     std::fs::write(&main_typ, main_content.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write main.typ: {e}")))?;
 
-    // Step 2: Typst compile -> PDF
-    let mut typst_cmd = Command::new(&typst_bin);
-    typst_cmd
-        .arg("compile")
-        .arg("--root")
-        .arg(temp.path())
-        .arg(&main_typ)
-        .arg(&temp_pdf);
+    // Step 2: Typst compile -> PDF (with bounded per-formula graceful degradation, R9-03)
+    for pass in 0..=MAX_TYPST_MATH_RECOVERY_PASSES {
+        let mut typst_cmd = Command::new(&typst_bin);
+        typst_cmd
+            .arg("compile")
+            .arg("--root")
+            .arg(temp.path())
+            .arg(&main_typ)
+            .arg(&temp_pdf);
 
-    for font_dir in bundled_font_dirs(resource_dir) {
-        typst_cmd.arg("--font-path").arg(font_dir);
-    }
+        for font_dir in bundled_font_dirs(resource_dir) {
+            typst_cmd.arg("--font-path").arg(font_dir);
+        }
 
-    apply_no_window(&mut typst_cmd);
-    typst_cmd.kill_on_drop(true);
+        apply_no_window(&mut typst_cmd);
+        typst_cmd.kill_on_drop(true);
 
-    let typst_out = tokio::time::timeout(Duration::from_secs(120), typst_cmd.output())
-        .await
-        .map_err(|_| AppError::export_failed("Typst PDF compilation timed out after 120s"))?
-        .map_err(|e| AppError::export_failed(format!("Failed to execute typst: {e}")))?;
+        let typst_out = tokio::time::timeout(Duration::from_secs(120), typst_cmd.output())
+            .await
+            .map_err(|_| AppError::export_failed("Typst PDF compilation timed out after 120s"))?
+            .map_err(|e| AppError::export_failed(format!("Failed to execute typst: {e}")))?;
 
-    if !typst_out.status.success() {
+        if typst_out.status.success() {
+            break;
+        }
+
         let stderr = String::from_utf8_lossy(&typst_out.stderr);
+        if pass < MAX_TYPST_MATH_RECOVERY_PASSES
+            && let Some(degraded_main) =
+                degrade_broken_typst_math_once(&main_content, &stderr, &["main.typ", "body.typ"])
+            && degraded_main != main_content
+        {
+            main_content = degraded_main;
+            std::fs::write(&main_typ, main_content.as_bytes()).map_err(|e| {
+                AppError::export_failed(format!("Failed to rewrite main.typ during math recovery: {e}"))
+            })?;
+            if !warnings.iter().any(|w| w == "typst_math_degraded") {
+                warnings.push("typst_math_degraded".to_string());
+            }
+            continue;
+        }
+
         return Err(AppError::export_failed(format!(
             "Typst PDF compilation failed (exit {:?}): {}",
             typst_out.status.code(),
@@ -1158,6 +1521,124 @@ mod tests {
         assert_eq!(res.format, ExportFormat::Pdf);
         assert_eq!(res.missing_citations, 0);
         assert!(res.bytes_written > 2000);
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(
+            String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]).contains("%%EOF")
+        );
+    }
+
+    #[test]
+    fn sanitize_typst_math_body_separates_script_letter_digit_tokens_outside_raw_and_strings() {
+        let src = concat!(
+            "正文 $x_k = frac(\\(- 1\\)^k2^k, k) + a_i0 + \"a^k2\"$，",
+            "行内代码 `$x^k2$` 与转义 \\$x^k2\\$，\n",
+            "// $x^k2$\n",
+            "```typst\n$x^k2$\n```\n",
+        );
+        let sanitized = sanitize_typst_math_body(src);
+        assert!(sanitized.contains("$x_k = frac(\\(- 1\\)^(k) 2^k, k) + a_(i) 0 + \"a^k2\"$"));
+        assert!(sanitized.contains("`$x^k2$`"));
+        assert!(sanitized.contains("\\$x^k2\\$"));
+        assert!(sanitized.contains("// $x^k2$\n"));
+        assert!(sanitized.contains("```typst\n$x^k2$\n```"));
+    }
+
+    #[tokio::test]
+    async fn export_pdf_compiles_grouped_script_concatenations_bm_mathbbm_and_chebyshev_cleanly() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("r9_math_clean.pdf");
+        let md = concat!(
+            "# 概率论与级数推导\n\n",
+            "级数项：$x_k = \\frac{(-1)^k 2^k}{k},\\quad p_k = 1 / 2^k$。\n\n",
+            "复合幂次：$(-1)^{k} 2^k + (-1)^n n^2 + (-1)^k \\alpha_k + f(x)_i y_i + (-1)^2 2^k$。\n\n",
+            "粗体与指示函数：$\\bm{w}^T \\mathbbm{1}$。\n\n",
+            "$$\n",
+            "P\\{|X-\\mu|<\\varepsilon\\}\\ge 1-\\frac{\\sigma^2}{\\varepsilon^2} $$ 证明思路是利用切比雪夫不等式的变形 $P\\{|X-\\mu|\\ge\\varepsilon\\}\\le\\frac{\\sigma^2}{\\varepsilon^2}$。\n",
+        );
+
+        let res = export_pdf(
+            "概率论讲义",
+            md,
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf must compile grouped-base scripts, bm/mathbbm, and Chebyshev math without errors");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert!(
+            res.warnings.is_empty(),
+            "expected zero warnings for valid normalized formulas, got: {:?}",
+            res.warnings
+        );
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        assert!(
+            String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]).contains("%%EOF")
+        );
+    }
+
+    #[tokio::test]
+    async fn export_pdf_gracefully_degrades_broken_math_formula_to_raw_with_warning() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("r9_math_degraded.pdf");
+        let md = concat!(
+            "# 容错导出测试\n\n",
+            "前置有效公式：$E = mc^2$ 与 $x_k = \\frac{(-1)^k 2^k}{k}$。\n\n",
+            "包含残缺分母的损坏公式：$\\frac{1}{}$(注记)[1] 以及块级损坏公式：\n\n",
+            "$$\n\\sqrt[]{x}\n$$\n\n",
+            "## 后续章节依然完整导出\n\n",
+            "后续有效公式：$\\sum_{i=1}^n i = \\frac{n(n+1)}{2}$。\n",
+        );
+
+        let res = export_pdf(
+            "容错导出讲义",
+            md,
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+        )
+        .await
+        .expect("export_pdf must degrade individual malformed math formulas instead of failing export");
+
+        assert_eq!(res.format, ExportFormat::Pdf);
+        assert_eq!(
+            res.warnings
+                .iter()
+                .filter(|w| w.as_str() == "typst_math_degraded")
+                .count(),
+            1,
+            "expected typst_math_degraded warning once, got: {:?}",
+            res.warnings
+        );
         let bytes = std::fs::read(&out_pdf).unwrap();
         assert!(bytes.starts_with(b"%PDF-"));
         assert!(

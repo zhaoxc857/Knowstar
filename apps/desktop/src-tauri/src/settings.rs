@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -84,6 +85,12 @@ pub struct AppSettings {
     pub typst_path: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub obsidian_vault_path: Option<String>,
+    #[serde(default)]
+    pub obsidian_assets_dir: Option<String>,
+    #[serde(default)]
+    pub zotero_data_dir: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -96,6 +103,9 @@ impl Default for AppSettings {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            obsidian_vault_path: None,
+            obsidian_assets_dir: None,
+            zotero_data_dir: None,
         }
     }
 }
@@ -115,6 +125,51 @@ pub fn normalize_optional_path(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn validate_optional_path_field(field_name: &str, raw: Option<&str>) -> AppResult<Option<String>> {
+    if let Some(s) = raw
+        && s.contains(['\0', '\r', '\n'])
+    {
+        return Err(AppError::invalid_input(format!(
+            "{field_name} cannot contain control characters (NUL, CR, or LF)"
+        )));
+    }
+    Ok(normalize_optional_path(raw))
+}
+
+fn validate_obsidian_assets_dir(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(cleaned) = validate_optional_path_field("obsidianAssetsDir", raw)? else {
+        return Ok(None);
+    };
+    let bytes = cleaned.as_bytes();
+    if cleaned.starts_with('/')
+        || cleaned.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || Path::new(&cleaned).is_absolute()
+    {
+        return Err(AppError::invalid_input(
+            "obsidianAssetsDir must be a relative path inside the Obsidian vault",
+        ));
+    }
+    for seg in cleaned.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(AppError::invalid_input(
+                "obsidianAssetsDir cannot contain '..' parent directory traversal",
+            ));
+        }
+    }
+    for comp in Path::new(&cleaned).components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(AppError::invalid_input(
+                "obsidianAssetsDir must be a safe relative path inside the Obsidian vault",
+            ));
+        }
+    }
+    Ok(Some(cleaned))
 }
 
 pub fn get_settings(conn: &Connection) -> AppResult<AppSettings> {
@@ -163,14 +218,29 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
         )));
     }
 
+    let pandoc_path =
+        validate_optional_path_field("pandocPath", settings.pandoc_path.as_deref())?;
+    let typst_path = validate_optional_path_field("typstPath", settings.typst_path.as_deref())?;
+    let obsidian_vault_path = validate_optional_path_field(
+        "obsidianVaultPath",
+        settings.obsidian_vault_path.as_deref(),
+    )?;
+    let obsidian_assets_dir =
+        validate_obsidian_assets_dir(settings.obsidian_assets_dir.as_deref())?;
+    let zotero_data_dir =
+        validate_optional_path_field("zoteroDataDir", settings.zotero_data_dir.as_deref())?;
+
     let normalized = AppSettings {
         ui_lang: settings.ui_lang.clone(),
         output_lang: settings.output_lang.clone(),
         theme: settings.theme,
         roles: settings.roles.clone(),
-        pandoc_path: normalize_optional_path(settings.pandoc_path.as_deref()),
-        typst_path: normalize_optional_path(settings.typst_path.as_deref()),
+        pandoc_path,
+        typst_path,
         onboarding_completed: settings.onboarding_completed,
+        obsidian_vault_path,
+        obsidian_assets_dir,
+        zotero_data_dir,
     };
 
     let json = serde_json::to_string(&normalized)?;
@@ -244,6 +314,9 @@ mod tests {
             pandoc_path: Some("  /custom/pandoc  ".to_string()),
             typst_path: Some("   ".to_string()),
             onboarding_completed: true,
+            obsidian_vault_path: Some("  /vault/notes  ".to_string()),
+            obsidian_assets_dir: Some("  attachments ".to_string()),
+            zotero_data_dir: Some("  /home/user/Zotero ".to_string()),
         };
         set_settings(&conn, &updated).unwrap();
 
@@ -255,6 +328,9 @@ mod tests {
         assert_eq!(reloaded.pandoc_path, Some("/custom/pandoc".to_string()));
         assert_eq!(reloaded.typst_path, None);
         assert!(reloaded.onboarding_completed);
+        assert_eq!(reloaded.obsidian_vault_path.as_deref(), Some("/vault/notes"));
+        assert_eq!(reloaded.obsidian_assets_dir.as_deref(), Some("attachments"));
+        assert_eq!(reloaded.zotero_data_dir.as_deref(), Some("/home/user/Zotero"));
     }
 
     #[test]
@@ -350,5 +426,75 @@ mod tests {
         };
         set_settings(&conn, &next).unwrap();
         assert_eq!(get_settings(&conn).unwrap().theme, Theme::Dark);
+    }
+
+    #[test]
+    fn r5_02_rejects_control_chars_in_optional_paths_and_traversal_or_absolute_obsidian_assets_dir() {
+        let conn = open_memory().unwrap();
+
+        for bad_ctrl in ["/bin/tool\0evil", "/bin/tool\nevil", "/bin/tool\revil"] {
+            for candidate in [
+                AppSettings {
+                    pandoc_path: Some(bad_ctrl.to_string()),
+                    ..AppSettings::default()
+                },
+                AppSettings {
+                    typst_path: Some(bad_ctrl.to_string()),
+                    ..AppSettings::default()
+                },
+                AppSettings {
+                    obsidian_vault_path: Some(bad_ctrl.to_string()),
+                    ..AppSettings::default()
+                },
+                AppSettings {
+                    obsidian_assets_dir: Some(bad_ctrl.to_string()),
+                    ..AppSettings::default()
+                },
+                AppSettings {
+                    zotero_data_dir: Some(bad_ctrl.to_string()),
+                    ..AppSettings::default()
+                },
+            ] {
+                let err = set_settings(&conn, &candidate).unwrap_err();
+                assert_eq!(err.code, "invalid_input");
+            }
+        }
+
+        for bad_assets in [
+            "../outside",
+            "..\\outside",
+            "assets/../outside",
+            "/etc/obsidian",
+            "\\server\\share",
+            "C:\\Vault\\assets",
+            "D:assets",
+        ] {
+            let err = set_settings(
+                &conn,
+                &AppSettings {
+                    obsidian_assets_dir: Some(bad_assets.to_string()),
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code, "invalid_input",
+                "expected invalid_input for obsidian_assets_dir={bad_assets}"
+            );
+        }
+
+        // Nested relative directory inside vault remains valid
+        set_settings(
+            &conn,
+            &AppSettings {
+                obsidian_assets_dir: Some("assets/knowstar".to_string()),
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            get_settings(&conn).unwrap().obsidian_assets_dir.as_deref(),
+            Some("assets/knowstar")
+        );
     }
 }

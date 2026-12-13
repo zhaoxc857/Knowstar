@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import type {
@@ -95,6 +95,7 @@ describe("PlansPage & PlanDetailPage", () => {
   afterEach(() => {
     clearMocks();
     vi.restoreAllMocks();
+    window.localStorage.removeItem("knowstar.uiStyle.v1");
   });
 
   it("creates, edits, and deletes study plans with cross-course M:N materials", async () => {
@@ -718,5 +719,157 @@ describe("PlansPage & PlanDetailPage", () => {
       }),
     );
     coursePreview.unmount();
+  });
+
+  it("prefills plan form from quick template pills (+7d / +14d) on EmptyState and saves plan", async () => {
+    let plans: StudyPlan[] = [];
+    let lastSavedInput: StudyPlanInput | null = null;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "plan_list") return [...plans];
+      if (cmd === "course_list") return SAMPLE_COURSES;
+      if (cmd === "material_list") return SAMPLE_MATERIALS;
+      if (cmd === "plan_upsert") {
+        const { input } = args as { input: StudyPlanInput };
+        lastSavedInput = input;
+        const created: StudyPlan = {
+          id: "p_tpl",
+          title: input.title,
+          goal: input.goal ?? null,
+          deadline: input.deadline ?? null,
+          courseId: input.courseId ?? null,
+          materialIds: input.materialIds,
+          createdAt: 1000,
+          updatedAt: 1000,
+        };
+        plans = [created];
+        return created;
+      }
+      return undefined;
+    });
+
+    const expectedOffsetYmd = (days: number) => {
+      const now = new Date();
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days);
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      return `${yyyy}-${mm}-${dd}`;
+    };
+
+    renderWithProviders(<PlansPage />, { route: "/plans", path: "/plans" });
+    await screen.findByText("还没有学习计划");
+
+    fireEvent.click(screen.getByTestId("plan-template-sprint7d"));
+    expect(screen.getByTestId("plan-form-card")).toBeInTheDocument();
+    expect((screen.getByLabelText("计划名称") as HTMLInputElement).value).toBe(
+      "7天考前高频考点冲刺计划",
+    );
+    expect((screen.getByLabelText("截止日期（可选）") as HTMLInputElement).value).toBe(
+      expectedOffsetYmd(7),
+    );
+    expect((screen.getByLabelText("学习目标（可选）") as HTMLTextAreaElement).value).toContain("7");
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByTestId("plan-template-chapter14d"));
+    expect((screen.getByLabelText("计划名称") as HTMLInputElement).value).toBe(
+      "14天章节循序精学计划",
+    );
+    expect((screen.getByLabelText("截止日期（可选）") as HTMLInputElement).value).toBe(
+      expectedOffsetYmd(14),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    fireEvent.click(screen.getByTestId("plan-template-literature14d"));
+    expect((screen.getByLabelText("计划名称") as HTMLInputElement).value).toBe(
+      "14天文献与专题深度精读计划",
+    );
+    expect((screen.getByLabelText("截止日期（可选）") as HTMLInputElement).value).toBe(
+      expectedOffsetYmd(14),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByText("14天文献与专题深度精读计划");
+    expect(lastSavedInput).not.toBeNull();
+    expect(lastSavedInput!.deadline).toBe(Date.parse(`${expectedOffsetYmd(14)}T00:00:00Z`));
+  });
+
+  it("renders Bento KPI strip (reactive to widgetStyle) and filters plans by all, upcoming, and withCourse", async () => {
+    const futureDeadline = Date.now() + 10 * 86_400_000;
+    const pastDeadline = Date.parse("2020-01-01T00:00:00Z");
+    const seededPlans: StudyPlan[] = [
+      {
+        id: "p_upcoming_course",
+        title: "Upcoming Course Plan",
+        goal: "Master Calculus",
+        deadline: futureDeadline,
+        courseId: "c1",
+        materialIds: ["m1", "m2"],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "p_past_standalone",
+        title: "Archived Past Plan",
+        goal: null,
+        deadline: pastDeadline,
+        courseId: null,
+        materialIds: ["m2", "m3"],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "p_open_standalone",
+        title: "Ongoing Open Plan",
+        goal: null,
+        deadline: null,
+        courseId: null,
+        materialIds: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "plan_list") return seededPlans;
+      if (cmd === "course_list") return SAMPLE_COURSES;
+      if (cmd === "material_list") return SAMPLE_MATERIALS;
+      return undefined;
+    });
+
+    renderWithProviders(<PlansPage />, { route: "/plans", path: "/plans" });
+    await screen.findByText("Upcoming Course Plan");
+    await screen.findByText("所属课程：Calculus");
+
+    expect(screen.getByTestId("plans-bento-kpis")).toBeInTheDocument();
+    expect(screen.getByTestId("plans-kpi-total")).toHaveTextContent("3");
+    expect(screen.getByTestId("plans-kpi-materials")).toHaveTextContent("3");
+    expect(screen.getByTestId("plans-kpi-deadlines")).toHaveTextContent("2");
+
+    // Filter: upcoming hides past-deadline plan
+    fireEvent.click(screen.getByTestId("plans-filter-upcoming"));
+    expect(screen.getByTestId("plan-card-p_upcoming_course")).toBeInTheDocument();
+    expect(screen.getByTestId("plan-card-p_open_standalone")).toBeInTheDocument();
+    expect(screen.queryByTestId("plan-card-p_past_standalone")).not.toBeInTheDocument();
+
+    // Filter: withCourse shows only course-linked plan
+    fireEvent.click(screen.getByTestId("plans-filter-withCourse"));
+    expect(screen.getByTestId("plan-card-p_upcoming_course")).toBeInTheDocument();
+    expect(screen.queryByTestId("plan-card-p_open_standalone")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("plan-card-p_past_standalone")).not.toBeInTheDocument();
+
+    // Filter: all restores all 3 plans
+    fireEvent.click(screen.getByTestId("plans-filter-all"));
+    expect(screen.getByTestId("plan-card-p_past_standalone")).toBeInTheDocument();
+
+    // Switching widgetStyle to classic hides Bento KPI strip live
+    act(() => {
+      window.localStorage.setItem(
+        "knowstar.uiStyle.v1",
+        JSON.stringify({ version: 1, widgetStyle: "classic" }),
+      );
+      window.dispatchEvent(new CustomEvent("knowstar:ui-style-change"));
+    });
+    expect(screen.queryByTestId("plans-bento-kpis")).not.toBeInTheDocument();
   });
 });

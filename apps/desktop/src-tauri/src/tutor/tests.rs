@@ -173,6 +173,7 @@ fn configure_mock_main(state: &Arc<AppState>, base_url: &str) {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            ..AppSettings::default()
         },
     )
     .unwrap();
@@ -929,11 +930,12 @@ fn citation_parity_malformed_loose_list_and_multiline_math_trailing_prose() {
     );
     assert_eq!(extract_citation_ids(&loose_norm), vec!["c1", "c2", "c3"]);
 
-    // 2c. Multi-line $$ block with trailing prose on closing line remains display math
+    // 2c. Multi-line $$ block with trailing prose on closing line closes display math and normalizes trailing prose (R8 parity)
     let trailing_math = "$$\nx + [cite:c1]\n$$ See [cite:c2|p.2].";
     let trailing_norm = normalize_tutor_citations(trailing_math);
-    assert_eq!(trailing_norm, trailing_math);
-    assert!(extract_citation_ids(&trailing_norm).is_empty());
+    assert_eq!(trailing_norm, "$$\nx + [cite:c1]\n$$\nSee [[cite:c2|p.2]].");
+    assert_eq!(extract_citation_ids(trailing_math), vec!["c2"]);
+    assert_eq!(extract_citation_ids(&trailing_norm), vec!["c2"]);
 }
 
 #[tokio::test]

@@ -91,6 +91,7 @@ fn t1_m6b_01_diagnostics_redaction_rotation_zip_and_updater_fallback() {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: true,
+            ..AppSettings::default()
         },
     )
     .unwrap();

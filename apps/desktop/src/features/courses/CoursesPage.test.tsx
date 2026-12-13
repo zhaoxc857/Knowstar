@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import type { Course, Material, SearchHit } from "@/lib/ipc";
@@ -12,6 +12,7 @@ describe("CoursesPage & CourseDetailPage", () => {
   afterEach(() => {
     clearMocks();
     vi.restoreAllMocks();
+    window.localStorage.removeItem("knowstar.uiStyle.v1");
   });
 
   it("lists explicit courses, creates, renames, and deletes a course", async () => {
@@ -472,5 +473,79 @@ describe("CoursesPage & CourseDetailPage", () => {
         expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [key] });
       }
     });
+  });
+
+  it("renders Bento KPI strip and filters courses by segmented pills and instant search while preserving singleton create button", async () => {
+    const seededCourses: Course[] = [
+      {
+        id: "c_algo",
+        title: "Algorithms",
+        description: "Graph & DP lectures",
+        isImplicit: false,
+        materialCount: 4,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "c_empty",
+        title: "Empty Seminar",
+        description: "Draft syllabus notes",
+        isImplicit: false,
+        materialCount: 0,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "course_list") return seededCourses;
+      return undefined;
+    });
+
+    renderWithProviders(<CoursesPage />, {
+      route: "/courses",
+      path: "/courses",
+    });
+
+    await screen.findByText("Algorithms");
+    expect(screen.getByTestId("courses-bento-kpis")).toBeInTheDocument();
+    expect(screen.getByTestId("courses-kpi-total")).toHaveTextContent("2");
+    expect(screen.getByTestId("courses-kpi-materials")).toHaveTextContent("4");
+
+    // Segmented pills: withMaterials vs emptyOnly
+    fireEvent.click(screen.getByTestId("courses-filter-withMaterials"));
+    expect(screen.getByTestId("course-card-c_algo")).toBeInTheDocument();
+    expect(screen.queryByTestId("course-card-c_empty")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("courses-filter-emptyOnly"));
+    expect(screen.getByTestId("course-card-c_empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("course-card-c_algo")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("courses-filter-all"));
+    expect(screen.getByTestId("course-card-c_algo")).toBeInTheDocument();
+    expect(screen.getByTestId("course-card-c_empty")).toBeInTheDocument();
+
+    // Instant search matches title & description and preserves singleton create button on zero matches
+    fireEvent.change(screen.getByTestId("courses-search-input"), {
+      target: { value: "syllabus" },
+    });
+    expect(screen.getByTestId("course-card-c_empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("course-card-c_algo")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId("courses-search-input"), {
+      target: { value: "no-such-course-xyz" },
+    });
+    expect(screen.queryByTestId("course-card-c_empty")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /创建课程/ })).toHaveLength(1);
+
+    // Classic widgetStyle hides Bento KPIs
+    act(() => {
+      window.localStorage.setItem(
+        "knowstar.uiStyle.v1",
+        JSON.stringify({ version: 1, widgetStyle: "classic" }),
+      );
+      window.dispatchEvent(new CustomEvent("knowstar:ui-style-change"));
+    });
+    expect(screen.queryByTestId("courses-bento-kpis")).not.toBeInTheDocument();
   });
 });

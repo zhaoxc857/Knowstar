@@ -11,6 +11,11 @@ import type {
   WallpaperRecord,
 } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import {
+  setChromeLayout,
+  startPausePomodoro,
+  UI_STYLE_STORAGE_KEY,
+} from "@/stores/uiStyleStore";
 import { renderWithProviders } from "@/test/testUtils";
 import { AppShell } from "./AppShell";
 
@@ -43,8 +48,12 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     clearMocks();
     vi.restoreAllMocks();
     window.localStorage?.removeItem("knowstar.sidebarCollapsed");
+    window.localStorage?.removeItem(UI_STYLE_STORAGE_KEY);
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     delete document.documentElement.dataset.wallpaperPaused;
+    delete document.documentElement.dataset.widgetStyle;
+    delete document.documentElement.dataset.chromeLayout;
+    delete document.documentElement.dataset.zenPeek;
     Object.defineProperty(document, "hidden", {
       configurable: true,
       value: false,
@@ -368,5 +377,76 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     const settingsLink = screen.getByRole("link", { name: /设置/ });
     fireEvent.focus(settingsLink);
     expect(preloadSpy).toHaveBeenCalledWith("/settings");
+  });
+
+  it("stabilizes main scroll gutter (R1), renders atmospheric scrim & Floating Island chrome keeping w-56/w-16 (R2), handles Zen Peek Esc guard, shows running Pomodoro pill (R4), and opens Spotlight (R6)", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "settings_get") {
+        return {
+          uiLang: "zh-CN",
+          outputLang: null,
+          theme: "dark",
+          roles: {},
+          onboardingCompleted: true,
+        };
+      }
+      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "providers_list") return [];
+      if (cmd === "course_list") return [];
+      if (cmd === "material_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<AppShell />, { route: "/", path: "/" });
+
+    // R1: app-main reserves scrollbar gutter via ks-scroll-stable + min-w-0
+    const main = screen.getByTestId("app-main");
+    expect(main.className).toContain("ks-scroll-stable");
+    expect(main.className).toContain("min-w-0");
+
+    // R2: Atmospheric radial/vignette contrast scrim renders over active wallpaper
+    expect(await screen.findByTestId("appearance-atmospheric-scrim")).toBeInTheDocument();
+
+    // R2: Floating Island chrome keeps w-56 when expanded and w-16 when collapsed
+    act(() => {
+      setChromeLayout("floating");
+    });
+    const sidebar = screen.getByTestId("app-sidebar");
+    expect(sidebar).toHaveAttribute("data-chrome-layout", "floating");
+    expect(sidebar.className).toContain("rounded-2xl");
+    expect(sidebar.className).toContain("w-56");
+    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
+    expect(sidebar.className).toContain("w-16");
+
+    // R2 + R6: Zen Peek fades main content; pressing Escape while Spotlight is open closes Spotlight first without exiting Zen Peek
+    fireEvent.click(screen.getByTestId("topbar-zen-peek-btn"));
+    expect(main.className).toContain("opacity-0");
+    expect(screen.getByTestId("zen-peek-exit-pill")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("topbar-spotlight-trigger"));
+    const spotlightDialog = await screen.findByTestId("spotlight-dialog");
+    fireEvent.keyDown(spotlightDialog, { key: "Escape" });
+    expect(screen.queryByTestId("spotlight-dialog")).not.toBeInTheDocument();
+    // Zen Peek remains active after closing Spotlight
+    expect(screen.getByTestId("zen-peek-exit-pill")).toBeInTheDocument();
+
+    // Pressing Escape now (with no dialog/drawer open) exits Zen Peek
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("zen-peek-exit-pill")).not.toBeInTheDocument();
+    expect(main.className).not.toContain("opacity-0");
+
+    // R4: Running Pomodoro renders live countdown pill in topbar
+    expect(screen.queryByTestId("topbar-pomodoro-pill")).not.toBeInTheDocument();
+    act(() => {
+      startPausePomodoro();
+    });
+    const pomoPill = await screen.findByTestId("topbar-pomodoro-pill");
+    expect(pomoPill).toHaveTextContent(/\d{2}:\d{2}/);
+
+    // Singleton title invariant check
+    expect(screen.getByTitle("切换语言")).toBeInTheDocument();
+    expect(screen.getByTitle("切换主题")).toBeInTheDocument();
   });
 });

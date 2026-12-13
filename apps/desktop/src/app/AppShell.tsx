@@ -4,6 +4,8 @@ import {
   BookOpen,
   BookOpenCheck,
   CalendarCheck,
+  Eye,
+  EyeOff,
   FileText,
   FlaskConical,
   GraduationCap,
@@ -15,11 +17,13 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Puzzle,
+  Search,
   Settings,
   Sun,
+  Timer,
   X,
 } from "lucide-react";
-import { NavLink, Outlet, useLocation, useMatch } from "react-router";
+import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { AppearanceProvider } from "@/app/AppearanceProvider";
@@ -30,6 +34,7 @@ import { AppUpdateModal } from "@/components/AppUpdateSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { QuickAppearancePopover } from "@/components/QuickAppearancePopover";
+import { SpotlightCommandPalette } from "@/components/SpotlightCommandPalette";
 import { TaskDrawer } from "@/components/TaskDrawer";
 import { OnboardingModal, OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { TutorDrawer } from "@/features/tutor/TutorDrawer";
@@ -37,6 +42,13 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import {
+  setZenPeek,
+  toggleZenPeek,
+  usePomodoroCountdown,
+  useUiStyleStore,
+} from "@/stores/uiStyleStore";
 
 const SIDEBAR_COLLAPSED_KEY = "knowstar.sidebarCollapsed";
 
@@ -65,11 +77,17 @@ const NAV = [
 export function AppShell() {
   const { t } = useTranslation();
   const location = useLocation();
+  const navigate = useNavigate();
   const { settings, update, resolvedTheme } = useSettings();
   const { appearance, updateAppearance } = useAppearance();
+  const uiStyle = useUiStyleStore();
+  const pomodoroCountdown = usePomodoroCountdown();
   const isReader = Boolean(useMatch("/reader/*"));
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
+  const taskDrawerOpen = useTaskDrawerStore((s) => s.isOpen);
+  const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
   const [collapsed, setCollapsed] = useState<boolean>(loadSidebarCollapsed);
+  const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
   const [autoOnboardingActive, setAutoOnboardingActive] = useState(false);
   const [dismissedAutoOnboarding, setDismissedAutoOnboarding] = useState(false);
@@ -107,6 +125,41 @@ export function AppShell() {
   }, [dismissedAutoOnboarding, shouldAutoOpenOnboarding]);
 
   const onboardingOpen = manualOnboardingOpen || autoOnboardingActive;
+  const isFloatingChrome = uiStyle.chromeLayout === "floating";
+  const zenPeek = uiStyle.zenPeek;
+
+  useEffect(() => {
+    if (!zenPeek) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (
+        spotlightOpen ||
+        taskDrawerOpen ||
+        tutorDrawerOpen ||
+        onboardingOpen ||
+        updateModalOpen
+      ) {
+        return;
+      }
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[role="dialog"], [aria-modal="true"]') !== null
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setZenPeek(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    onboardingOpen,
+    spotlightOpen,
+    taskDrawerOpen,
+    tutorDrawerOpen,
+    updateModalOpen,
+    zenPeek,
+  ]);
 
   const tasksQuery = useQuery({
     queryKey: ["tasks"],
@@ -170,13 +223,22 @@ export function AppShell() {
     );
 
   return (
-    <div className="relative flex h-full overflow-hidden">
+    <div
+      className={cn(
+        "relative flex h-full w-full overflow-hidden",
+        isFloatingChrome && "gap-2.5 p-2.5",
+      )}
+    >
       <AppearanceProvider />
       <aside
         data-testid="app-sidebar"
         data-collapsed={collapsed ? "true" : "false"}
+        data-chrome-layout={uiStyle.chromeLayout}
         className={cn(
-          "ks-glass-sidebar relative z-20 flex shrink-0 flex-col border-r transition-[width] duration-200",
+          "relative z-20 flex shrink-0 flex-col transition-[width] duration-200",
+          isFloatingChrome
+            ? "ks-glass-chrome rounded-2xl border"
+            : "ks-glass-sidebar border-r",
           collapsed ? "w-16 p-2" : "w-56 p-3",
         )}
       >
@@ -206,7 +268,7 @@ export function AppShell() {
           </Button>
         </div>
 
-        <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto pr-0.5">
+        <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto pr-0.5">
           {NAV.map(({ to, key, icon: Icon, ...rest }) => (
             <NavLink
               key={key}
@@ -347,11 +409,20 @@ export function AppShell() {
         </div>
       </aside>
 
-      <div className="relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        className={cn(
+          "relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden",
+          isFloatingChrome && "gap-2",
+        )}
+      >
         <header
           data-testid="app-topbar"
+          data-chrome-layout={uiStyle.chromeLayout}
           className={cn(
-            "ks-glass-topbar relative z-30 flex shrink-0 items-center justify-between gap-3",
+            "relative z-30 flex shrink-0 items-center justify-between gap-3",
+            isFloatingChrome
+              ? "ks-glass-chrome rounded-2xl border"
+              : "ks-glass-topbar",
             isReader ? "h-10 px-4" : "h-12 px-6",
           )}
         >
@@ -363,6 +434,34 @@ export function AppShell() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-testid="topbar-spotlight-trigger"
+              onClick={() => setSpotlightOpen(true)}
+              className="ks-glass-surface inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/65 hover:text-foreground"
+            >
+              <Search className="size-3.5 text-primary" />
+              <span className="hidden sm:inline">{t("spotlight.triggerLabel")}</span>
+              <kbd className="rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                Ctrl+K
+              </kbd>
+            </button>
+
+            {pomodoroCountdown.isRunning && (
+              <button
+                type="button"
+                data-testid="topbar-pomodoro-pill"
+                title={t("home.bento.pomodoroTitle")}
+                onClick={() => navigate("/")}
+                className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-semibold text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+              >
+                <Timer className="size-3.5 text-amber-500" />
+                <span className="font-mono tabular-nums">
+                  {pomodoroCountdown.formattedClock}
+                </span>
+              </button>
+            )}
+
             {activeTaskCount > 0 && (
               <button
                 type="button"
@@ -377,23 +476,71 @@ export function AppShell() {
                 </span>
               </button>
             )}
+
+            <button
+              type="button"
+              data-testid="topbar-zen-peek-btn"
+              aria-pressed={zenPeek}
+              aria-label={t("quickAppearance.zenPeekBtn")}
+              title={
+                zenPeek
+                  ? t("quickAppearance.zenPeekExit")
+                  : t("quickAppearance.zenPeekBtn")
+              }
+              onClick={() => toggleZenPeek()}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
+                zenPeek
+                  ? "ks-glass-pill border-primary text-primary"
+                  : "ks-glass-surface text-foreground hover:bg-accent/65",
+              )}
+            >
+              <Eye className="size-3.5 text-primary" />
+              <span className="hidden md:inline">{t("quickAppearance.zenPeekBtn")}</span>
+            </button>
+
             <QuickAppearancePopover />
           </div>
         </header>
 
-        <main className={cn("relative flex-1", isReader ? "overflow-hidden" : "overflow-y-auto")}>
+        <main
+          data-testid="app-main"
+          className={cn(
+            "relative min-w-0 flex-1 transition-opacity duration-300",
+            isReader ? "overflow-hidden" : "ks-scroll-stable overflow-y-auto",
+            zenPeek && "pointer-events-none select-none opacity-0",
+          )}
+        >
           {isReader ? (
             <div className="h-full overflow-hidden">
               <Outlet />
             </div>
           ) : (
-            <div className="mx-auto max-w-6xl px-6 py-6">
+            <div className="mx-auto w-full min-w-0 max-w-6xl px-6 py-6">
               <Outlet />
             </div>
           )}
         </main>
       </div>
 
+      {zenPeek && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center px-4">
+          <button
+            type="button"
+            data-testid="zen-peek-exit-pill"
+            onClick={() => setZenPeek(false)}
+            className="ks-glass-dense pointer-events-auto inline-flex items-center gap-2 rounded-full border px-4 py-2 text-xs font-medium text-foreground transition-transform hover:scale-[1.02]"
+          >
+            <EyeOff className="size-3.5 text-primary" />
+            <span>{t("quickAppearance.zenPeekExit")}</span>
+          </button>
+        </div>
+      )}
+
+      <SpotlightCommandPalette
+        isOpen={spotlightOpen}
+        onOpenChange={setSpotlightOpen}
+      />
       <TaskDrawer />
       <TutorDrawer />
       <OnboardingModal

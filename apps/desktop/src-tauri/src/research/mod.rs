@@ -74,4 +74,7 @@ pub use workbench::{
 pub use workbench_commands::{
     CompileManuscriptInput, compile_manuscript_to_artifact, delete_manuscript_section,
 };
-pub use zotero::{research_paper_import_bib, research_zotero_scan_import};
+pub use zotero::{
+    detect_default_zotero_dir, research_paper_import_bib, research_zotero_inspect,
+    research_zotero_push_papers, research_zotero_scan_import,
+};

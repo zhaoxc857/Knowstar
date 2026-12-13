@@ -1,16 +1,37 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarCheck, CalendarClock, ExternalLink, ListTodo, Plus } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
+import { SETTINGS_KEY } from "@/app/useSettings";
+import { ObsidianVaultSyncModal } from "@/components/ObsidianVaultSyncModal";
+import { QuickClipModal, type ClipMode } from "@/components/QuickClipModal";
 import { buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { HomeBentoWidgets } from "@/features/home/HomeBentoWidgets";
+import {
+  HomeCommandHero,
+  type OpenQuickClipOptions,
+} from "@/features/home/HomeCommandHero";
 import { useErrorText } from "@/lib/errors";
-import { api, type LearningStage } from "@/lib/ipc";
+import { api, type DeepSeekBalanceInfo, type LearningStage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
 function stageToTab(stage: LearningStage): string {
   return stage === "learn" ? "generate" : stage;
+}
+
+function startOfTodayLocalMs(): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+}
+
+function pickPrimaryDeepSeekBalance(
+  infos: DeepSeekBalanceInfo[] | undefined,
+): DeepSeekBalanceInfo | null {
+  if (!infos || infos.length === 0) return null;
+  return infos.find((b) => b.currency === "CNY") ?? infos[0];
 }
 
 export function formatLocalDateYmd(d = new Date()): string {
@@ -20,11 +41,42 @@ export function formatLocalDateYmd(d = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
+interface QuickClipDialogState {
+  open: boolean;
+  mode: ClipMode;
+  url: string;
+  courseId: string | null;
+}
+
 export function HomePage() {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
+  const openTaskDrawer = useTaskDrawerStore((s) => s.openDrawer);
+
   const [taskError, setTaskError] = useState<string | null>(null);
+  const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false);
+  const [quickClipState, setQuickClipState] = useState<QuickClipDialogState>({
+    open: false,
+    mode: "markdown",
+    url: "",
+    courseId: null,
+  });
+
+  const handleOpenQuickClip = useCallback((options?: OpenQuickClipOptions) => {
+    const nextUrl = options?.url?.trim() ?? "";
+    const nextMode: ClipMode = options?.mode ?? (nextUrl ? "url" : "markdown");
+    setQuickClipState({
+      open: true,
+      mode: nextMode,
+      url: nextUrl,
+      courseId: options?.courseId ?? null,
+    });
+  }, []);
+
+  const handleCloseQuickClip = useCallback(() => {
+    setQuickClipState((prev) => ({ ...prev, open: false }));
+  }, []);
 
   const plansQuery = useQuery({
     queryKey: ["plans"],
@@ -34,6 +86,56 @@ export function HomePage() {
   const coursesQuery = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
     queryFn: async () => (await api.courseList(false)) ?? [],
+  });
+
+  const materialsQuery = useQuery({
+    queryKey: ["materials", "all"],
+    queryFn: async () => (await api.materialList()) ?? [],
+  });
+
+  const artifactsQuery = useQuery({
+    queryKey: ["artifacts", "all"],
+    queryFn: async () => (await api.artifactsList()) ?? [],
+  });
+
+  const tasksQuery = useQuery({
+    queryKey: ["tasks"],
+    queryFn: async () => (await api.taskList()) ?? [],
+  });
+
+  const settingsQuery = useQuery({
+    queryKey: SETTINGS_KEY,
+    queryFn: async () => (await api.settingsGet()) ?? null,
+  });
+
+  const providersQuery = useQuery({
+    queryKey: ["providers"],
+    queryFn: async () => (await api.providersList()) ?? [],
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const deepseekProvider = useMemo(
+    () =>
+      (providersQuery.data ?? []).find(
+        (p) => p.kind === "deepseek" && p.hasKey,
+      ),
+    [providersQuery.data],
+  );
+
+  const balanceQuery = useQuery({
+    queryKey: ["providerBalance", deepseekProvider?.id],
+    queryFn: async () => (await api.providerBalance(deepseekProvider!.id)) ?? null,
+    enabled: Boolean(deepseekProvider?.id),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const usageQuery = useQuery({
+    queryKey: ["usageSummary"],
+    queryFn: async () => (await api.usageSummary(startOfTodayLocalMs())) ?? null,
+    staleTime: 15_000,
+    retry: false,
   });
 
   const todayStr = formatLocalDateYmd();
@@ -56,22 +158,95 @@ export function HomePage() {
     onError: (err) => setTaskError(errorText(err)),
   });
 
-  const plans = plansQuery.data ?? [];
+  const plans = useMemo(() => plansQuery.data ?? [], [plansQuery.data]);
   const courses = useMemo(() => coursesQuery.data ?? [], [coursesQuery.data]);
+  const materials = useMemo(() => materialsQuery.data ?? [], [materialsQuery.data]);
+  const artifacts = useMemo(() => artifactsQuery.data ?? [], [artifactsQuery.data]);
   const courseMap = useMemo(() => new Map(courses.map((c) => [c.id, c])), [courses]);
   const todayTasks = todayTasksQuery.data ?? [];
   const completedCount = todayTasks.filter((item) => item.completed).length;
   const progressPct =
     todayTasks.length > 0 ? Math.round((completedCount / todayTasks.length) * 100) : 0;
+
+  const activeMainModel = settingsQuery.data?.roles?.main?.model?.trim() || null;
+
+  const activeTaskCount = useMemo(
+    () =>
+      (tasksQuery.data ?? []).filter(
+        (task) =>
+          task.status === "running" ||
+          task.status === "paused" ||
+          task.status === "queued" ||
+          task.status === "awaiting_approval",
+      ).length,
+    [tasksQuery.data],
+  );
+
+  const usage = usageQuery.data;
+  const todayTokens = usage
+    ? (usage.todayPromptTokens ?? 0) + (usage.todayCompletionTokens ?? 0)
+    : 0;
+  const totalRequests = usage?.totalRequests ?? 0;
+
+  const providerSummaryLabel = useMemo(() => {
+    const primaryBal = pickPrimaryDeepSeekBalance(balanceQuery.data?.balanceInfos);
+    if (deepseekProvider && primaryBal) {
+      const sym =
+        primaryBal.currency === "CNY"
+          ? "¥"
+          : primaryBal.currency === "USD"
+            ? "$"
+            : `${primaryBal.currency} `;
+      return `${deepseekProvider.name} · ${sym}${primaryBal.totalBalance}`;
+    }
+    if (activeMainModel) {
+      return activeMainModel;
+    }
+    const keyedProvider = (providersQuery.data ?? []).find((p) => p.hasKey);
+    if (keyedProvider) {
+      return keyedProvider.name;
+    }
+    return t("common.none");
+  }, [activeMainModel, balanceQuery.data?.balanceInfos, deepseekProvider, providersQuery.data, t]);
+
   const dateFmt = useMemo(
     () => new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeZone: "UTC" }),
     [i18n.language],
   );
 
   return (
-    <div className="flex flex-col gap-5">
+    <div className="flex min-w-0 flex-col gap-5">
+      {/* R3: p4 Centered Atmospheric Command-Stage Hero */}
+      <HomeCommandHero
+        courses={courses}
+        materials={materials}
+        plans={plans}
+        artifacts={artifacts}
+        completedTodayCount={completedCount}
+        totalTodayCount={todayTasks.length}
+        activeMainModel={activeMainModel}
+        onOpenQuickClip={handleOpenQuickClip}
+      />
+
+      {/* R4: p5 Optional Bento Small-Widget System */}
+      <HomeBentoWidgets
+        completedTodayCount={completedCount}
+        totalTodayCount={todayTasks.length}
+        coursesCount={courses.length}
+        materialsCount={materials.length}
+        plansCount={plans.length}
+        artifactsCount={artifacts.length}
+        todayTokens={todayTokens}
+        totalRequests={totalRequests}
+        providerSummaryLabel={providerSummaryLabel}
+        activeTaskCount={activeTaskCount}
+        onOpenQuickClip={() => handleOpenQuickClip({ mode: "markdown" })}
+        onOpenObsidianSync={() => setObsidianSyncOpen(true)}
+        onOpenTaskDrawer={() => openTaskDrawer()}
+      />
+
       {/* Today's Study Plan Schedule Checklist */}
-      <Card data-testid="home-today-tasks-card">
+      <Card data-testid="home-today-tasks-card" className="min-w-0">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -182,7 +357,7 @@ export function HomePage() {
       </Card>
 
       {/* Study Plans List */}
-      <Card data-testid="home-study-plans-card">
+      <Card data-testid="home-study-plans-card" className="min-w-0">
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -224,7 +399,7 @@ export function HomePage() {
                   <div
                     key={plan.id}
                     data-testid={`home-plan-card-${plan.id}`}
-                    className="ks-glass-surface flex flex-col justify-between gap-3 rounded-xl border p-4 transition-colors hover:border-primary/40"
+                    className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-xl border p-4 transition-colors hover:border-primary/40"
                   >
                     <div className="space-y-1.5">
                       <div className="flex items-start justify-between gap-2">
@@ -282,6 +457,20 @@ export function HomePage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Modals for Web Quick Clip & Obsidian Vault Sync */}
+      <QuickClipModal
+        isOpen={quickClipState.open}
+        onClose={handleCloseQuickClip}
+        courseId={quickClipState.courseId}
+        initialMode={quickClipState.mode}
+        initialUrl={quickClipState.url}
+      />
+
+      <ObsidianVaultSyncModal
+        isOpen={obsidianSyncOpen}
+        onClose={() => setObsidianSyncOpen(false)}
+      />
     </div>
   );
 }

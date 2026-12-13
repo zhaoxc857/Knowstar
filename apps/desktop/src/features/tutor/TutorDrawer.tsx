@@ -303,7 +303,7 @@ export function TutorDrawer() {
 
   return (
     <div
-      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end overflow-hidden"
       data-testid="tutor-drawer-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget && !confirmDeleteSession) {
@@ -316,7 +316,7 @@ export function TutorDrawer() {
         aria-modal="true"
         aria-label={t("tutor.drawerTitle")}
         data-testid="tutor-drawer"
-        className="ks-glass-dense flex h-full w-full max-w-2xl flex-col border-l border-border"
+        className="ks-glass-dense flex h-full w-full max-w-2xl min-w-0 flex-col overflow-hidden border-l border-border"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-3.5">
           <div className="min-w-0 space-y-1.5">

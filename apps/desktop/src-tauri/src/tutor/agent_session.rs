@@ -3053,6 +3053,7 @@ mod tests {
                 pandoc_path: None,
                 typst_path: None,
                 onboarding_completed: true,
+                ..AppSettings::default()
             },
         )
         .unwrap();

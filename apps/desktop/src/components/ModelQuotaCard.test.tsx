@@ -53,6 +53,9 @@ describe("ModelQuotaCard", () => {
     expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("≈ ¥0.62");
     expect(card).toHaveTextContent("112.7K");
     expect(card).toHaveTextContent("84 次");
+    expect(screen.getByTestId("quota-token-split-bar")).toBeInTheDocument();
+    expect(screen.getByTestId("quota-prompt-segment")).toHaveStyle({ width: "35%" });
+    expect(screen.getByTestId("quota-completion-segment")).toHaveStyle({ width: "65%" });
 
     fireEvent.click(screen.getByRole("button", { name: "刷新额度" }));
     await waitFor(() => expect(balanceSpy).toHaveBeenCalledTimes(2));
@@ -75,6 +78,7 @@ describe("ModelQuotaCard", () => {
 
     renderWithProviders(<ModelQuotaCard />);
     expect(await screen.findByRole("link", { name: "配置 DeepSeek 查看余额" })).toBeInTheDocument();
+    expect(screen.queryByTestId("quota-token-split-bar")).not.toBeInTheDocument();
   });
 
   it("shows non-DeepSeek balance notice when only Anthropic or Gemini provider has a key", async () => {
@@ -140,5 +144,39 @@ describe("ModelQuotaCard", () => {
     renderWithProviders(<ModelQuotaCard />);
     await screen.findByText("当前服务商不支持余额查询（仅 DeepSeek 支持）");
     expect(balanceSpy).not.toHaveBeenCalled();
+  });
+
+  it("renders compact sidebar mode with today's estimated cost pill", async () => {
+    vi.spyOn(api, "providersList").mockResolvedValue([
+      {
+        id: "prov-ds",
+        name: "DeepSeek",
+        kind: "deepseek",
+        baseUrl: "https://api.deepseek.com",
+        hasKey: true,
+        models: [],
+      },
+    ]);
+    vi.spyOn(api, "providerBalance").mockResolvedValue({
+      isAvailable: true,
+      balanceInfos: [],
+    });
+    vi.spyOn(api, "usageSummary").mockResolvedValue({
+      totalRequests: 5,
+      totalPromptTokens: 2_000,
+      totalCompletionTokens: 3_000,
+      todayRequests: 5,
+      todayPromptTokens: 2_000,
+      todayCompletionTokens: 3_000,
+      todayCostCny: 0.18,
+      totalCostCny: 0.18,
+      byProvider: [],
+    });
+
+    renderWithProviders(<ModelQuotaCard compact />);
+    expect(await screen.findByTestId("model-quota-card")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("≈ ¥0.18"),
+    );
   });
 });

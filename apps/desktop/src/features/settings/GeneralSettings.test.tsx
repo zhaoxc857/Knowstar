@@ -180,4 +180,59 @@ describe("GeneralSettings", () => {
       "Online updates are not enabled in this build",
     );
   });
+
+  it("persists Obsidian Vault, assets folder, and Zotero data directory overrides", async () => {
+    let settings: AppSettings = {
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "system",
+      roles: {},
+      pandocPath: null,
+      typstPath: null,
+      obsidianVaultPath: null,
+      obsidianAssetsDir: null,
+      zoteroDataDir: null,
+    };
+
+    vi.mocked(open).mockResolvedValue("C:\\Users\\alice\\Zotero");
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "settings_set") {
+        settings = (args as { settings: AppSettings }).settings;
+        return undefined;
+      }
+      if (cmd === "export_check_tools") {
+        return {
+          pandocAvailable: true,
+          pandocPath: "pandoc",
+          pandocVersion: "3.1",
+          typstAvailable: true,
+          typstPath: "typst",
+          typstVersion: "0.11",
+          fontsAvailable: true,
+          cjkFonts: ["Noto Sans SC"],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<GeneralSettings />);
+
+    const vaultInput = await screen.findByTestId("settings-obsidian-vault-path");
+    fireEvent.change(vaultInput, { target: { value: "D:\\Vaults\\Study" } });
+    fireEvent.blur(vaultInput);
+    await waitFor(() => expect(settings.obsidianVaultPath).toBe("D:\\Vaults\\Study"));
+
+    const assetsInput = screen.getByTestId("settings-obsidian-assets-dir");
+    fireEvent.change(assetsInput, { target: { value: "attachments/knowstar" } });
+    fireEvent.blur(assetsInput);
+    await waitFor(() => expect(settings.obsidianAssetsDir).toBe("attachments/knowstar"));
+
+    fireEvent.click(screen.getByTestId("settings-zotero-dir-browse"));
+    await waitFor(() => expect(settings.zoteroDataDir).toBe("C:\\Users\\alice\\Zotero"));
+
+    fireEvent.click(await screen.findByTestId("settings-obsidian-vault-clear"));
+    await waitFor(() => expect(settings.obsidianVaultPath).toBeNull());
+  });
 });

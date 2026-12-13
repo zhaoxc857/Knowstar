@@ -222,7 +222,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   };
 
   return (
-    <div className="space-y-5" data-testid="artifact-detail-page">
+    <div className="min-w-0 space-y-5" data-testid="artifact-detail-page">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Button type="button" variant="ghost" size="sm" onClick={() => handleBack(fallbackRoute)}>
           <ArrowLeft className="size-4" />
@@ -387,8 +387,8 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
         </div>
       )}
 
-      <div className="space-y-2">
-        <h1 className="text-2xl font-semibold tracking-tight">{summary.title}</h1>
+      <div className="ks-glass-header-plinth ks-glass-chrome min-w-0 space-y-2 rounded-2xl border px-5 py-4">
+        <h1 className="text-2xl font-semibold tracking-tight break-words text-foreground">{summary.title}</h1>
         <div className="flex flex-wrap items-center gap-2">
           <Badge className="bg-muted">{summary.skillId}</Badge>
           {isInteractive && (
@@ -410,15 +410,15 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
           <Badge className="bg-muted">
             {t("artifacts.citationCount", { count: citationCount })}
           </Badge>
-          <span className="text-xs text-muted-foreground">
+          <span className="text-xs text-foreground/75">
             {dateFmt.format(new Date(summary.createdAt))}
           </span>
         </div>
       </div>
 
-      <Card>
+      <Card className="min-w-0 overflow-hidden">
         {isInteractive ? (
-          <CardContent className="h-[72vh] min-h-[480px] p-3">
+          <CardContent className="h-[72vh] min-h-[480px] min-w-0 p-3">
             <SandboxFrame
               key={`${summary.id}-${sandboxReloadNonce}`}
               artifactId={summary.id}
@@ -427,7 +427,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             />
           </CardContent>
         ) : (
-          <CardContent className="p-6">
+          <CardContent className="min-w-0 p-6">
             <DocRenderer
               content={contentMd}
               citations={citations}

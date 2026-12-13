@@ -14,6 +14,7 @@ use crate::diagnostics::{self, DiagnosticsExportResult};
 use crate::error::{AppError, AppResult};
 use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
 use crate::export::mindmap::{ExportMindmapRequest, ExportMindmapResult};
+use crate::export::obsidian::{ObsidianPushRequest, ObsidianPushResult};
 use crate::interactive::{
     self, CreateInteractiveArtifactInput, InteractiveRepairResult, InteractiveTemplateDetail,
     InteractiveTemplateView, SandboxRuntimeError, SaveInteractiveTemplateInput,
@@ -28,7 +29,11 @@ use crate::learning::{
 use crate::llm::openai_compat::{self, DeepSeekBalance};
 use crate::llm::outline;
 use crate::llm::{ChatEvent, ChatMessage, ChatStreamRequest, ModelCaps, ModelInfo};
+use crate::materials::clipper::QuickClipInput;
 use crate::materials::import::{import_material, reindex_material};
+use crate::materials::obsidian_sync::{
+    ObsidianVaultNoteEntry, ObsidianVaultSyncRequest, ObsidianVaultSyncResult,
+};
 use crate::materials::{
     self, Course, ImportEvent, Material, MaterialDetail, SectionNode, StudyPlan, StudyPlanInput,
 };
@@ -39,13 +44,13 @@ use crate::research::{
     CitationGraphFetchInput, CitationGraphViewData, PaperCreateInput, PaperIngestEvent,
     PaperListFilter, PaperListResponse, PaperNoteUpsertInput, PaperNoteView, PaperSearchInput,
     PaperSearchResponse, PaperUpdateInput, PaperView, ResearchProjectInput, ResearchProjectView,
-    S2ApiKeyStatus, ZoteroScanInput,
+    S2ApiKeyStatus, ZoteroInspectResult, ZoteroPushInput, ZoteroPushResult, ZoteroScanInput,
 };
 use crate::settings::{self, AppSettings, ModelRole};
 use crate::sidecar::{ModelDownloadResult, SidecarInfo, SidecarProgress};
 use crate::skills::{
-    self, SaveCustomSkillInput, SkillDetail, SkillPackageExportResult, SkillPackageImportResult,
-    SkillView,
+    self, SaveCustomSkillInput, SkillBatchBackupResult, SkillDetail, SkillImportMdOptions,
+    SkillPackageExportResult, SkillPackageImportResult, SkillView,
 };
 use crate::state::AppState;
 use crate::tasks::{
@@ -731,9 +736,10 @@ pub fn skill_import_md(
     state: State<'_, Arc<AppState>>,
     markdown: String,
     filename: Option<String>,
+    options: Option<SkillImportMdOptions>,
 ) -> AppResult<SkillDetail> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    skills::skill_import_md(&conn, &markdown, filename.as_deref())
+    skills::skill_import_md_with_options(&conn, &markdown, filename.as_deref(), options)
 }
 
 #[tauri::command]
@@ -959,6 +965,39 @@ pub async fn export_check_tools(
     state: State<'_, Arc<AppState>>,
 ) -> AppResult<crate::export::ExportToolsStatus> {
     crate::export::export_check_tools(state.inner()).await
+}
+
+#[tauri::command]
+pub fn obsidian_push_artifacts(
+    state: State<'_, Arc<AppState>>,
+    req: ObsidianPushRequest,
+) -> AppResult<ObsidianPushResult> {
+    crate::export::obsidian::obsidian_push_artifacts(state.inner(), req)
+}
+
+#[tauri::command]
+pub fn obsidian_vault_list_notes(
+    state: State<'_, Arc<AppState>>,
+    vault_path: Option<String>,
+    course_id: Option<String>,
+) -> AppResult<Vec<ObsidianVaultNoteEntry>> {
+    crate::materials::obsidian_sync::obsidian_vault_list_notes(state.inner(), vault_path, course_id)
+}
+
+#[tauri::command]
+pub async fn obsidian_vault_sync_notes(
+    state: State<'_, Arc<AppState>>,
+    req: ObsidianVaultSyncRequest,
+) -> AppResult<ObsidianVaultSyncResult> {
+    crate::materials::obsidian_sync::obsidian_vault_sync_notes(state.inner(), req).await
+}
+
+#[tauri::command]
+pub async fn material_quick_clip(
+    state: State<'_, Arc<AppState>>,
+    input: QuickClipInput,
+) -> AppResult<Material> {
+    crate::materials::clipper::material_quick_clip(state.inner(), input).await
 }
 
 #[tauri::command]
@@ -1490,8 +1529,35 @@ pub fn skill_export_ksskill(
 pub fn skill_import_ksskill(
     state: State<'_, Arc<AppState>>,
     archive_path: String,
+    overwrite: Option<bool>,
 ) -> AppResult<SkillPackageImportResult> {
-    skills::import_ksskill(state.inner(), &archive_path)
+    skills::import_ksskill_with_options(state.inner(), &archive_path, overwrite.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn skill_import_folder(
+    state: State<'_, Arc<AppState>>,
+    folder_path: String,
+    overwrite: Option<bool>,
+) -> AppResult<SkillPackageImportResult> {
+    skills::import_skill_folder(state.inner(), &folder_path, overwrite.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn skill_import_from_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    options: Option<SkillImportMdOptions>,
+) -> AppResult<SkillPackageImportResult> {
+    skills::import_skill_from_url(state.inner(), &url, options).await
+}
+
+#[tauri::command]
+pub fn skill_export_custom_bundle(
+    state: State<'_, Arc<AppState>>,
+    output_path: String,
+) -> AppResult<SkillBatchBackupResult> {
+    skills::export_custom_skills_bundle(state.inner(), &output_path)
 }
 
 // M6-B: Diagnostics & Updater
@@ -1712,11 +1778,27 @@ pub async fn research_paper_import_bib(
 }
 
 #[tauri::command]
+pub async fn research_zotero_inspect(
+    state: State<'_, Arc<AppState>>,
+    zotero_dir: Option<String>,
+) -> AppResult<ZoteroInspectResult> {
+    research::research_zotero_inspect(state.inner(), zotero_dir).await
+}
+
+#[tauri::command]
 pub async fn research_zotero_scan_import(
     state: State<'_, Arc<AppState>>,
     input: ZoteroScanInput,
 ) -> AppResult<BatchPaperImportResult> {
     research::research_zotero_scan_import(state.inner(), input).await
+}
+
+#[tauri::command]
+pub async fn research_zotero_push_papers(
+    state: State<'_, Arc<AppState>>,
+    input: ZoteroPushInput,
+) -> AppResult<ZoteroPushResult> {
+    research::research_zotero_push_papers(state.inner(), input).await
 }
 
 #[tauri::command]

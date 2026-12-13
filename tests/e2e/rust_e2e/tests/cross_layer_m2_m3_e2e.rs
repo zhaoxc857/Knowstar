@@ -117,6 +117,7 @@ fn configure_mock_llm(state: &Arc<AppState>, base_url: &str) {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            ..AppSettings::default()
         },
     )
     .unwrap();

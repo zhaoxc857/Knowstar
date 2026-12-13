@@ -1,18 +1,20 @@
 import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   FolderOpen,
   RefreshCw,
+  Send,
   X,
   XCircle,
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
+import { SETTINGS_KEY } from "@/app/useSettings";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/form";
@@ -23,6 +25,7 @@ import {
   type ArtifactSummary,
   type ExportFormat,
   type ExportResult,
+  type ObsidianPushResult,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
@@ -58,6 +61,10 @@ export interface ExportDialogProps {
   availableFormats?: readonly ExportFormat[];
   defaultVenue?: AcademicVenue;
   showVenueForPdf?: boolean;
+  obsidianContext?: {
+    artifacts: ArtifactSummary[];
+    projectId?: string | null;
+  };
   testIds?: ExportDialogTestIds;
   onExport: (params: {
     format: ExportFormat;
@@ -175,6 +182,7 @@ export function ExportModal({
       availableFormats={availableFormats}
       defaultVenue={defaultVenue ?? (isResearchContext ? "neurips" : "generic")}
       showVenueForPdf={isResearchContext}
+      obsidianContext={{ artifacts, projectId }}
       onExport={({ format, outputPath, includeCitations, venue }) =>
         api.exportArtifact({
           format,
@@ -199,6 +207,7 @@ function ExportDialogInner({
   availableFormats,
   defaultVenue = "generic",
   showVenueForPdf = false,
+  obsidianContext,
   testIds,
   onExport,
 }: Omit<ExportDialogProps, "isOpen" | "sessionKey">) {
@@ -207,6 +216,9 @@ function ExportDialogInner({
   const titleId = useId();
   const pathInputId = useId();
   const citationsInputId = useId();
+  const obsidianVaultInputId = useId();
+  const obsidianSubfolderInputId = useId();
+  const obsidianWikilinkInputId = useId();
 
   const formatOptions =
     availableFormats && availableFormats.length > 0 ? availableFormats : FORMAT_OPTIONS;
@@ -218,6 +230,17 @@ function ExportDialogInner({
   const [outputPath, setOutputPath] = useState("");
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [obsidianVaultDraft, setObsidianVaultDraft] = useState<string | null>(null);
+  const [obsidianSubfolder, setObsidianSubfolder] = useState("");
+  const [useWikilinkEmbeds, setUseWikilinkEmbeds] = useState(true);
+  const [obsidianResult, setObsidianResult] = useState<ObsidianPushResult | null>(null);
+  const [obsidianError, setObsidianError] = useState<string | null>(null);
+
+  const canPushToObsidian = Boolean(
+    obsidianContext &&
+      obsidianContext.artifacts.length > 0 &&
+      !obsidianContext.artifacts.some((a) => a.outputType === "interactive_html"),
+  );
 
   const ids = {
     backdrop: testIds?.backdrop ?? "export-modal-backdrop",
@@ -245,6 +268,16 @@ function ExportDialogInner({
     staleTime: 30_000,
   });
 
+  const settingsQuery = useQuery({
+    queryKey: SETTINGS_KEY,
+    queryFn: async () => (await api.settingsGet()) ?? null,
+    enabled: canPushToObsidian,
+    staleTime: 30_000,
+  });
+
+  const obsidianVaultPath =
+    obsidianVaultDraft ?? settingsQuery.data?.obsidianVaultPath ?? "";
+
   const exportMutation = useMutation({
     mutationFn: (params: {
       format: ExportFormat;
@@ -260,15 +293,75 @@ function ExportDialogInner({
     onError: (err) => setErrorMsg(errorText(err)),
   });
 
+  const obsidianPushMutation = useMutation({
+    mutationFn: async () => {
+      if (!obsidianContext) return null;
+      let targetVault = obsidianVaultPath.trim();
+      if (!targetVault) {
+        const picked = (await open({
+          directory: true,
+          multiple: false,
+        })) as string | string[] | null;
+        const pickedDir = Array.isArray(picked)
+          ? picked.find((item): item is string => typeof item === "string" && Boolean(item.trim()))
+          : typeof picked === "string" && picked.trim()
+            ? picked.trim()
+            : null;
+        if (!pickedDir) return null;
+        targetVault = pickedDir;
+        setObsidianVaultDraft(pickedDir);
+      }
+      return api.obsidianPushArtifacts({
+        artifactIds: obsidianContext.artifacts.map((a) => a.id),
+        vaultPath: targetVault,
+        subfolder: obsidianSubfolder.trim() || null,
+        includeCitations,
+        useWikilinkEmbeds,
+        ...(obsidianContext.projectId ? { projectId: obsidianContext.projectId } : {}),
+      });
+    },
+    onMutate: () => {
+      setObsidianError(null);
+      setObsidianResult(null);
+    },
+    onSuccess: (res) => {
+      if (res) setObsidianResult(res);
+    },
+    onError: (err) => setObsidianError(errorText(err)),
+  });
+
+  const anyPending = exportMutation.isPending || obsidianPushMutation.isPending;
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !exportMutation.isPending) {
+      if (e.key === "Escape" && !anyPending) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [exportMutation.isPending, onClose]);
+  }, [anyPending, onClose]);
+
+  const handleBrowseObsidianVault = async () => {
+    try {
+      const picked = (await open({
+        directory: true,
+        multiple: false,
+      })) as string | string[] | null;
+      const pickedDir = Array.isArray(picked)
+        ? picked.find((item): item is string => typeof item === "string" && Boolean(item.trim()))
+        : typeof picked === "string" && picked.trim()
+          ? picked.trim()
+          : null;
+      if (pickedDir) {
+        setObsidianVaultDraft(pickedDir);
+        setObsidianError(null);
+        setObsidianResult(null);
+      }
+    } catch (err) {
+      setObsidianError(errorText(err));
+    }
+  };
 
   const ext = FORMAT_EXTENSIONS[format];
   const baseName = sanitizeFilename(defaultFileNameBase);
@@ -311,6 +404,7 @@ function ExportDialogInner({
   );
 
   const handleSelectFormat = (next: ExportFormat) => {
+    if (anyPending) return;
     setFormat(next);
     setOutputPath((prev) => replaceKnownExtension(prev, FORMAT_EXTENSIONS[next]));
     setErrorMsg(null);
@@ -318,6 +412,7 @@ function ExportDialogInner({
   };
 
   const handleBrowse = async () => {
+    if (anyPending) return;
     try {
       const picked = await save({
         title: t("export.saveDialogTitle"),
@@ -335,7 +430,7 @@ function ExportDialogInner({
   };
 
   const handleExport = async () => {
-    if (disabledSubmit || exportMutation.isPending) return;
+    if (disabledSubmit || anyPending) return;
     let targetPath = outputPath.trim();
     if (!targetPath) {
       try {
@@ -370,7 +465,7 @@ function ExportDialogInner({
       data-testid={ids.backdrop}
       className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !exportMutation.isPending) {
+        if (e.target === e.currentTarget && !anyPending) {
           onClose();
         }
       }}
@@ -396,7 +491,7 @@ function ExportDialogInner({
             variant="ghost"
             size="icon"
             aria-label={t("common.close")}
-            disabled={exportMutation.isPending}
+            disabled={anyPending}
             onClick={onClose}
           >
             <X className="size-4" />
@@ -416,7 +511,7 @@ function ExportDialogInner({
                     type="button"
                     data-testid={`${ids.formatPrefix}-${fmt}`}
                     aria-pressed={selected}
-                    disabled={exportMutation.isPending}
+                    disabled={anyPending}
                     onClick={() => handleSelectFormat(fmt)}
                     className={cn(
                       "flex flex-col items-start gap-1 rounded-lg border p-3 text-left transition-colors",
@@ -460,7 +555,7 @@ function ExportDialogInner({
                       type="button"
                       data-testid={`${ids.venuePrefix}-${v}`}
                       aria-pressed={active}
-                      disabled={exportMutation.isPending}
+                      disabled={anyPending}
                       onClick={() => {
                         setVenue(v);
                         setErrorMsg(null);
@@ -496,7 +591,13 @@ function ExportDialogInner({
                 {anyToolMissing && (
                   <Link
                     to="/settings?tab=general"
-                    onClick={onClose}
+                    onClick={(e) => {
+                      if (anyPending) {
+                        e.preventDefault();
+                        return;
+                      }
+                      onClose();
+                    }}
                     className="text-primary underline-offset-2 hover:underline"
                   >
                     {t("export.toolsStatus.goSettings")}
@@ -507,7 +608,7 @@ function ExportDialogInner({
                   variant="ghost"
                   size="sm"
                   data-testid={ids.recheckTools}
-                  disabled={toolsQuery.isFetching}
+                  disabled={toolsQuery.isFetching || anyPending}
                   onClick={() => void toolsQuery.refetch()}
                   className="h-7 px-2 text-xs"
                 >
@@ -586,7 +687,7 @@ function ExportDialogInner({
               data-testid={ids.includeCitations}
               type="checkbox"
               checked={includeCitations}
-              disabled={exportMutation.isPending}
+              disabled={anyPending}
               onChange={(e) => setIncludeCitations(e.target.checked)}
               className="mt-0.5 size-4 rounded border-input accent-primary"
             />
@@ -607,7 +708,7 @@ function ExportDialogInner({
                 id={pathInputId}
                 data-testid={ids.outputPath}
                 value={outputPath}
-                disabled={exportMutation.isPending}
+                disabled={anyPending}
                 onChange={(e) => setOutputPath(e.target.value)}
                 placeholder={t("export.outputPathPlaceholder")}
               />
@@ -615,7 +716,7 @@ function ExportDialogInner({
                 type="button"
                 variant="outline"
                 data-testid={ids.browseBtn}
-                disabled={exportMutation.isPending}
+                disabled={anyPending}
                 onClick={() => void handleBrowse()}
               >
                 <FolderOpen className="size-4" />
@@ -623,6 +724,132 @@ function ExportDialogInner({
               </Button>
             </div>
           </div>
+
+          {canPushToObsidian && (
+            <div
+              data-testid="export-obsidian-card"
+              className="space-y-3 rounded-xl border border-border bg-muted/20 p-3.5"
+            >
+              <div className="space-y-0.5">
+                <div className="text-sm font-medium">{t("export.obsidian.title")}</div>
+                <p className="text-xs text-muted-foreground">
+                  {t("export.obsidian.desc")}
+                </p>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1 sm:col-span-2">
+                  <Label htmlFor={obsidianVaultInputId} className="text-xs">
+                    {t("export.obsidian.vaultLabel")}
+                  </Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id={obsidianVaultInputId}
+                      data-testid="export-obsidian-vault-path"
+                      value={obsidianVaultPath}
+                      disabled={anyPending}
+                      onChange={(e) => setObsidianVaultDraft(e.target.value)}
+                      placeholder={t("export.obsidian.vaultPlaceholder")}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="export-obsidian-browse-btn"
+                      disabled={anyPending}
+                      onClick={() => void handleBrowseObsidianVault()}
+                    >
+                      <FolderOpen className="size-3.5" />
+                      {t("export.browse")}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="space-y-1 sm:col-span-2">
+                  <Label htmlFor={obsidianSubfolderInputId} className="text-xs">
+                    {t("export.obsidian.subfolderLabel")}
+                  </Label>
+                  <Input
+                    id={obsidianSubfolderInputId}
+                    data-testid="export-obsidian-subfolder"
+                    value={obsidianSubfolder}
+                    disabled={anyPending}
+                    onChange={(e) => setObsidianSubfolder(e.target.value)}
+                    placeholder={t("export.obsidian.subfolderPlaceholder")}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor={obsidianWikilinkInputId}
+                  className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                >
+                  <input
+                    id={obsidianWikilinkInputId}
+                    data-testid="export-obsidian-wikilink"
+                    type="checkbox"
+                    checked={useWikilinkEmbeds}
+                    disabled={anyPending}
+                    onChange={(e) => setUseWikilinkEmbeds(e.target.checked)}
+                    className="size-3.5 rounded border-input accent-primary"
+                  />
+                  <span>{t("export.obsidian.wikilinkEmbeds")}</span>
+                </label>
+
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-testid="export-obsidian-push-btn"
+                  disabled={disabledSubmit || anyPending}
+                  onClick={() => obsidianPushMutation.mutate()}
+                >
+                  <Send className="size-3.5" />
+                  {obsidianPushMutation.isPending
+                    ? t("export.obsidian.pushing")
+                    : t("export.obsidian.pushBtn")}
+                </Button>
+              </div>
+
+              {obsidianError && (
+                <div
+                  role="alert"
+                  data-testid="export-obsidian-error"
+                  className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+                >
+                  {obsidianError}
+                </div>
+              )}
+
+              {obsidianResult && (
+                <div
+                  role="status"
+                  data-testid="export-obsidian-success"
+                  className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+                >
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <CheckCircle2 className="size-3.5 shrink-0" />
+                    <span>
+                      {t("export.obsidian.pushSuccess", {
+                        created: obsidianResult.createdCount,
+                        updated: obsidianResult.updatedExistingCount,
+                        assets: obsidianResult.copiedAssetsCount,
+                      })}
+                    </span>
+                  </div>
+                  {obsidianResult.notePaths.map((notePath) => (
+                    <code
+                      key={notePath}
+                      className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground"
+                    >
+                      {notePath}
+                    </code>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {toolsMissingForSelectedFormat && (
             <div
@@ -705,7 +932,7 @@ function ExportDialogInner({
             type="button"
             variant="outline"
             data-testid={ids.cancelBtn}
-            disabled={exportMutation.isPending}
+            disabled={anyPending}
             onClick={onClose}
           >
             {t("common.close")}
@@ -715,7 +942,7 @@ function ExportDialogInner({
             data-testid={ids.submitBtn}
             disabled={
               disabledSubmit ||
-              exportMutation.isPending ||
+              anyPending ||
               toolsMissingForSelectedFormat
             }
             onClick={() => void handleExport()}

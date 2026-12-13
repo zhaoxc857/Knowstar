@@ -189,6 +189,7 @@ fn t1_m0_09_settings_and_provider_caps_and_delete_cascade() {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            ..AppSettings::default()
         },
     )
     .unwrap();

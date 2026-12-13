@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Loader2, MessageSquare, Plus, Puzzle, Star, X } from "lucide-react";
+import { Check, Loader2, MessageSquare, Plus, Puzzle, Search, Star, X } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/card";
@@ -58,6 +58,7 @@ export function SkillAddonSelector({
   const qc = useQueryClient();
 
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [addonSearch, setAddonSearch] = useState("");
   const [enablingId, setEnablingId] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
   const popoverContainerRef = useRef<HTMLDivElement | null>(null);
@@ -156,6 +157,21 @@ export function SkillAddonSelector({
   }
 
   const popoverCount = disabledCandidates.length + tuckedInteractiveEnabled.length;
+
+  const normalizedAddonQuery = addonSearch.trim().toLowerCase();
+  const matchesAddonSearch = (skill: SkillView) => {
+    if (!normalizedAddonQuery) return true;
+    return (
+      skill.id.toLowerCase().includes(normalizedAddonQuery) ||
+      (skill.name["zh-CN"] ?? "").toLowerCase().includes(normalizedAddonQuery) ||
+      (skill.name["en-US"] ?? "").toLowerCase().includes(normalizedAddonQuery) ||
+      (skill.description["zh-CN"] ?? "").toLowerCase().includes(normalizedAddonQuery) ||
+      (skill.description["en-US"] ?? "").toLowerCase().includes(normalizedAddonQuery) ||
+      (skill.attribution?.category ?? "").toLowerCase().includes(normalizedAddonQuery)
+    );
+  };
+  const filteredTucked = tuckedInteractiveEnabled.filter(matchesAddonSearch);
+  const filteredDisabled = disabledCandidates.filter(matchesAddonSearch);
 
   const toggleSkill = (id: string) => {
     setToggleError(null);
@@ -311,14 +327,33 @@ export function SkillAddonSelector({
                 </div>
               )}
 
+              {popoverCount >= 4 && (
+                <div className="relative mb-2">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    type="text"
+                    data-testid="skill-addon-search-input"
+                    value={addonSearch}
+                    onChange={(e) => setAddonSearch(e.target.value)}
+                    placeholder={t("skills.addons.searchPlaceholder")}
+                    className="h-7 w-full rounded-lg border border-border bg-background/70 pl-8 pr-2 text-xs text-foreground outline-none focus:border-primary"
+                  />
+                </div>
+              )}
+
               <div className="max-h-64 space-y-3 overflow-y-auto pr-0.5">
-                {tuckedInteractiveEnabled.length > 0 && (
+                {filteredTucked.length === 0 && filteredDisabled.length === 0 && (
+                  <p className="py-3 text-center text-[11px] text-muted-foreground">
+                    {t("skills.addons.noMatches")}
+                  </p>
+                )}
+                {filteredTucked.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
                       <MessageSquare className="size-3" />
                       <span>{t("skills.addons.interactiveSection")}</span>
                     </div>
-                    {tuckedInteractiveEnabled.map((skill) => {
+                    {filteredTucked.map((skill) => {
                       const title = localizedSkillText(skill.name, i18n.language, skill.id);
                       const desc = localizedSkillText(skill.description, i18n.language, "");
                       return (
@@ -367,12 +402,12 @@ export function SkillAddonSelector({
                   </div>
                 )}
 
-                {disabledCandidates.length > 0 && (
+                {filteredDisabled.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
                       {t("skills.addons.disabledSection")}
                     </div>
-                    {disabledCandidates.map((skill) => {
+                    {filteredDisabled.map((skill) => {
                       const title = localizedSkillText(skill.name, i18n.language, skill.id);
                       const desc = localizedSkillText(skill.description, i18n.language, "");
                       const isEnabling = enablingId === skill.id;

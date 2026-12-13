@@ -21,6 +21,7 @@ import {
   Pencil,
   Plus,
   Search,
+  Send,
   Star,
   Trash2,
   X,
@@ -46,6 +47,7 @@ import {
   type PaperView,
   type ResearchProjectStatus,
   type ResearchProjectView,
+  type ZoteroPushResult,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
@@ -87,6 +89,23 @@ const CITATION_FORMATS: readonly CitationExportFormat[] = [
 ] as const;
 
 export const LIBRARY_PAGE_SIZE = 20;
+
+function sanitizeHttpPaperUrl(url: string | null | undefined): string | null {
+  if (!isSafePaperUrl(url)) return null;
+  const trimmed = url.trim();
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 function parseTabParam(raw: string | null): ResearchTab {
   if (raw === "library" || raw === "projects" || raw === "search") return raw;
@@ -218,8 +237,11 @@ export function ResearchPage() {
   const [libraryError, setLibraryError] = useState<string | null>(null);
   const [citationModalOpen, setCitationModalOpen] = useState(false);
   const [citationFormat, setCitationFormat] = useState<CitationExportFormat>("bibtex");
+  const [includeCitationNotes, setIncludeCitationNotes] = useState(false);
   const [copiedCitations, setCopiedCitations] = useState(false);
   const [savingCitations, setSavingCitations] = useState(false);
+  const [pushingZotero, setPushingZotero] = useState(false);
+  const [zoteroPushResult, setZoteroPushResult] = useState<ZoteroPushResult | null>(null);
   const [citationSavePath, setCitationSavePath] = useState<string | null>(null);
   const [citationSaveError, setCitationSaveError] = useState<string | null>(null);
 
@@ -297,15 +319,16 @@ export function ResearchPage() {
   useEffect(() => {
     if (!citationModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !savingCitations) {
+      if (e.key === "Escape" && !savingCitations && !pushingZotero) {
         setCitationModalOpen(false);
         setCitationSavePath(null);
         setCitationSaveError(null);
+        setZoteroPushResult(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [citationModalOpen, savingCitations]);
+  }, [citationModalOpen, pushingZotero, savingCitations]);
 
   const searchMutation = useMutation({
     mutationFn: () =>
@@ -349,8 +372,8 @@ export function ResearchPage() {
         arxivId: item.arxivId,
         openalexId: item.openalexId,
         s2Id: item.s2Id,
-        url: item.url,
-        pdfUrl: item.pdfUrl,
+        url: sanitizeHttpPaperUrl(item.url),
+        pdfUrl: sanitizeHttpPaperUrl(item.pdfUrl),
         isOpenAccess: item.isOpenAccess,
         citationCount: item.citationCount,
         referenceCount: item.referenceCount,
@@ -381,7 +404,8 @@ export function ResearchPage() {
   });
 
   const handleIngestFromSearch = async (item: PaperSearchResult) => {
-    if (ingestingKey) return;
+    const safePdfUrl = sanitizeHttpPaperUrl(item.pdfUrl);
+    if (ingestingKey || !safePdfUrl) return;
     setIngestingKey(item.externalId);
     setIngestStatusText(null);
     setSearchActionError(null);
@@ -398,8 +422,8 @@ export function ResearchPage() {
           arxivId: item.arxivId,
           openalexId: item.openalexId,
           s2Id: item.s2Id,
-          url: item.url,
-          pdfUrl: item.pdfUrl,
+          url: sanitizeHttpPaperUrl(item.url),
+          pdfUrl: safePdfUrl,
           isOpenAccess: item.isOpenAccess,
           citationCount: item.citationCount,
           referenceCount: item.referenceCount,
@@ -410,7 +434,7 @@ export function ResearchPage() {
       }
 
       const updated = await api.researchPaperIngestPdf(
-        { paperId, pdfUrl: item.pdfUrl },
+        { paperId, pdfUrl: safePdfUrl },
         (ev: PaperIngestEvent) => {
           if (ev.type === "downloading") {
             if (ev.totalBytes && ev.totalBytes > 0) {
@@ -519,11 +543,17 @@ export function ResearchPage() {
   };
 
   const citationExportQuery = useQuery({
-    queryKey: ["researchCitationsExport", selectedPaperIds, citationFormat],
+    queryKey: [
+      "researchCitationsExport",
+      selectedPaperIds,
+      citationFormat,
+      includeCitationNotes,
+    ],
     queryFn: () =>
       api.researchCitationsExport({
         paperIds: selectedPaperIds,
         format: citationFormat,
+        ...(includeCitationNotes ? { includeNotes: true } : {}),
       }),
     enabled: citationModalOpen && selectedPaperIds.length > 0,
   });
@@ -665,6 +695,51 @@ export function ResearchPage() {
         paperIds: selectedPaperIds,
         format: citationFormat,
         outputPath: targetPath,
+        ...(includeCitationNotes ? { includeNotes: true } : {}),
+      });
+      setCitationSavePath(targetPath);
+    } catch (err) {
+      setCitationSaveError(errorText(err));
+    } finally {
+      setSavingCitations(false);
+    }
+  };
+
+  const handlePushToZotero = async () => {
+    if (pushingZotero || selectedPaperIds.length === 0) return;
+    setCitationSaveError(null);
+    setZoteroPushResult(null);
+    setPushingZotero(true);
+    try {
+      const res = await api.researchZoteroPushPapers({
+        paperIds: selectedPaperIds,
+        ...(includeCitationNotes ? { includeNotes: true } : {}),
+      });
+      setZoteroPushResult(res);
+    } catch (err) {
+      setCitationSaveError(errorText(err));
+    } finally {
+      setPushingZotero(false);
+    }
+  };
+
+  const handleSaveFallbackRis = async () => {
+    if (savingCitations || selectedPaperIds.length === 0) return;
+    setCitationSaveError(null);
+    setCitationSavePath(null);
+    setSavingCitations(true);
+    try {
+      const outputPath = await save({
+        defaultPath: "knowstar-zotero.ris",
+        filters: [{ name: "RIS", extensions: ["ris"] }],
+      });
+      if (typeof outputPath !== "string" || !outputPath.trim()) return;
+      const targetPath = outputPath.trim();
+      await api.researchCitationsExport({
+        paperIds: selectedPaperIds,
+        format: "ris",
+        outputPath: targetPath,
+        ...(includeCitationNotes ? { includeNotes: true } : {}),
       });
       setCitationSavePath(targetPath);
     } catch (err) {
@@ -1113,7 +1188,7 @@ export function ResearchPage() {
                               <BookOpen className="size-3.5" />
                               {t("research.search.openReader")}
                             </Link>
-                          ) : item.pdfUrl ? (
+                          ) : sanitizeHttpPaperUrl(item.pdfUrl) ? (
                             <Button
                               type="button"
                               size="sm"
@@ -1132,7 +1207,7 @@ export function ResearchPage() {
                             </Button>
                           ) : null}
 
-                          {isSafePaperUrl(item.url) && (
+                          {sanitizeHttpPaperUrl(item.url) && (
                             <Button
                               type="button"
                               variant="ghost"
@@ -1472,7 +1547,7 @@ export function ResearchPage() {
                               {t("research.library.attachLocalPdf")}
                             </Button>
                           )}
-                          {isSafePaperUrl(paper.url) && (
+                          {sanitizeHttpPaperUrl(paper.url) && (
                             <Button
                               type="button"
                               variant="ghost"
@@ -1676,10 +1751,11 @@ export function ResearchPage() {
           data-testid="citation-export-modal-backdrop"
           className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !savingCitations) {
+            if (e.target === e.currentTarget && !savingCitations && !pushingZotero) {
               setCitationModalOpen(false);
               setCitationSavePath(null);
               setCitationSaveError(null);
+              setZoteroPushResult(null);
             }
           }}
         >
@@ -1705,43 +1781,97 @@ export function ResearchPage() {
                 variant="ghost"
                 size="icon"
                 aria-label={t("common.close")}
-                disabled={savingCitations}
+                disabled={savingCitations || pushingZotero}
                 onClick={() => {
                   setCitationModalOpen(false);
                   setCitationSavePath(null);
                   setCitationSaveError(null);
+                  setZoteroPushResult(null);
                 }}
               >
                 <X className="size-4" />
               </Button>
             </div>
 
-            <div className="space-y-1">
-              <Label className="text-xs">{t("research.library.exportFormatLabel")}</Label>
-              <Select
-                data-testid="citation-export-format-select"
-                value={citationFormat}
-                onChange={(e) => {
-                  setCitationFormat(e.target.value as CitationExportFormat);
-                  setCitationSavePath(null);
-                  setCitationSaveError(null);
-                }}
-              >
-                {CITATION_FORMATS.map((fmt) => (
-                  <option key={fmt} value={fmt}>
-                    {t(`research.library.exportFormats.${fmt}`)}
-                  </option>
-                ))}
-              </Select>
+            <div className="space-y-2">
+              <div className="space-y-1">
+                <Label className="text-xs">{t("research.library.exportFormatLabel")}</Label>
+                <Select
+                  data-testid="citation-export-format-select"
+                  value={citationFormat}
+                  onChange={(e) => {
+                    setCitationFormat(e.target.value as CitationExportFormat);
+                    setCitationSavePath(null);
+                    setCitationSaveError(null);
+                  }}
+                >
+                  {CITATION_FORMATS.map((fmt) => (
+                    <option key={fmt} value={fmt}>
+                      {t(`research.library.exportFormats.${fmt}`)}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              {(citationFormat === "bibtex" || citationFormat === "ris") && (
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    data-testid="citation-export-include-notes"
+                    checked={includeCitationNotes}
+                    disabled={savingCitations || pushingZotero}
+                    onChange={(e) => {
+                      setIncludeCitationNotes(e.target.checked);
+                      setCitationSavePath(null);
+                      setZoteroPushResult(null);
+                    }}
+                    className="size-3.5 accent-primary"
+                  />
+                  <span>{t("research.library.includeNotes")}</span>
+                </label>
+              )}
             </div>
 
-            {citationSaveError && (
+            {zoteroPushResult && (
+              <div
+                role="status"
+                data-testid="citation-export-zotero-status"
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2.5 text-xs",
+                  zoteroPushResult.connectorReachable
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200",
+                )}
+              >
+                <span>
+                  {zoteroPushResult.connectorReachable
+                    ? t("research.library.pushZoteroSuccess", {
+                        count: zoteroPushResult.pushedCount,
+                      })
+                    : t("research.library.pushZoteroOffline")}
+                </span>
+                {!zoteroPushResult.connectorReachable && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="citation-export-zotero-save-ris-btn"
+                    disabled={savingCitations}
+                    onClick={() => void handleSaveFallbackRis()}
+                  >
+                    <Download className="size-3.5" />
+                    {t("research.library.saveFallbackRisBtn")}
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {(citationSaveError || citationExportQuery.error) && (
               <div
                 role="alert"
                 data-testid="citation-export-error"
                 className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
               >
-                {citationSaveError}
+                {citationSaveError ?? errorText(citationExportQuery.error)}
               </div>
             )}
 
@@ -1763,34 +1893,53 @@ export function ResearchPage() {
               className="font-mono text-xs"
             />
 
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <Button
                 type="button"
-                variant="outline"
+                variant="secondary"
                 size="sm"
-                data-testid="citation-export-copy-btn"
-                disabled={!citationExportQuery.data?.content}
-                onClick={() => void handleCopyCitations()}
+                data-testid="citation-export-push-zotero-btn"
+                disabled={selectedPaperIds.length === 0 || pushingZotero || savingCitations}
+                onClick={() => void handlePushToZotero()}
               >
-                {copiedCitations ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                {copiedCitations
-                  ? t("research.library.copiedCitations")
-                  : t("research.library.copyCitations")}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                data-testid="citation-export-save-btn"
-                disabled={!citationExportQuery.data?.content || savingCitations}
-                onClick={() => void handleSaveCitationsFile()}
-              >
-                {savingCitations ? (
+                {pushingZotero ? (
                   <Loader2 className="size-3.5 animate-spin" />
                 ) : (
-                  <Download className="size-3.5" />
+                  <Send className="size-3.5" />
                 )}
-                {t("research.library.saveCitationsFile")}
+                {pushingZotero
+                  ? t("research.library.pushingZotero")
+                  : t("research.library.pushZoteroBtn")}
               </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="citation-export-copy-btn"
+                  disabled={!citationExportQuery.data?.content}
+                  onClick={() => void handleCopyCitations()}
+                >
+                  {copiedCitations ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  {copiedCitations
+                    ? t("research.library.copiedCitations")
+                    : t("research.library.copyCitations")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="citation-export-save-btn"
+                  disabled={!citationExportQuery.data?.content || savingCitations}
+                  onClick={() => void handleSaveCitationsFile()}
+                >
+                  {savingCitations ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="size-3.5" />
+                  )}
+                  {t("research.library.saveCitationsFile")}
+                </Button>
+              </div>
             </div>
           </div>
         </div>

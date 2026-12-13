@@ -1,6 +1,17 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowRightLeft, BookOpenCheck, ExternalLink, FileText, FolderUp, Sparkles, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  BookOpenCheck,
+  ChevronDown,
+  ChevronUp,
+  ExternalLink,
+  FileText,
+  FolderUp,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ArtifactsPanel } from "@/components/ArtifactsPanel";
@@ -32,6 +43,7 @@ const SINGLE_FILE_TABS = [
   "review",
 ] as const;
 type SingleFileTab = (typeof SINGLE_FILE_TABS)[number];
+type FileKindFilter = "all" | "pdf" | "slides" | "docs";
 
 export function SingleFilePage() {
   const { t } = useTranslation();
@@ -67,6 +79,8 @@ export function SingleFilePage() {
   const [reviewMaterial, setReviewMaterial] = useState<Material | null>(null);
   const [bundleMaterials, setBundleMaterials] = useState<Material[] | null>(null);
   const [bundleTitle, setBundleTitle] = useState("");
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const [kindFilter, setKindFilter] = useState<FileKindFilter>("all");
 
   const materialsQuery = useQuery({
     queryKey: ["materials", { onlyImplicit: true }],
@@ -201,17 +215,40 @@ export function SingleFilePage() {
     promoteMutation.mutate();
   };
 
-  const materials = materialsQuery.data ?? [];
-  const courses = coursesQuery.data ?? [];
+  const materials = useMemo(() => materialsQuery.data ?? [], [materialsQuery.data]);
+  const courses = useMemo(() => coursesQuery.data ?? [], [coursesQuery.data]);
+  const readyMaterials = useMemo(
+    () => materials.filter((m) => m.parseStatus === "ready"),
+    [materials],
+  );
+  const totalPages = useMemo(
+    () => materials.reduce((sum, m) => sum + (m.pageCount || 0), 0),
+    [materials],
+  );
+  const isCollapsed =
+    userExpanded === false
+      ? materials.length > 0
+      : readyMaterials.length > 0 && userExpanded !== true;
+
+  const filteredMaterials = useMemo(() => {
+    if (kindFilter === "all") return materials;
+    return materials.filter((m) => {
+      const k = m.kind.toLowerCase();
+      if (kindFilter === "pdf") return k === "pdf";
+      if (kindFilter === "slides") return k === "pptx" || k === "ppt";
+      return k !== "pdf" && k !== "pptx" && k !== "ppt";
+    });
+  }, [kindFilter, materials]);
+
   const activeMaterial =
     materials.find((m) => m.id === selectedMaterialId) ?? materials[0] ?? null;
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-6">
       <PageHeader title={t("files.title")} description={t("files.desc")} />
 
       <div
-        className="ks-glass-surface flex gap-1 overflow-x-auto rounded-2xl border p-1"
+        className="ks-glass-chrome flex gap-1 overflow-x-auto rounded-2xl border p-1.5"
         data-testid="single-file-tabs"
       >
         {SINGLE_FILE_TABS.map((key) => (
@@ -230,8 +267,8 @@ export function SingleFilePage() {
             className={cn(
               "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
               activeTab === key
-                ? "ks-glass-pill border font-medium text-foreground"
-                : "border border-transparent text-muted-foreground hover:text-foreground",
+                ? "ks-glass-pill border border-primary/30 bg-primary/12 font-semibold text-foreground shadow-xs"
+                : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
             )}
           >
             {key === "files" ? t("workspace.tabs.files") : t(`workspace.tabs.${key}`)}
@@ -241,18 +278,84 @@ export function SingleFilePage() {
 
       {activeTab === "files" && (
         <>
-          <MaterialImportPanel
-            courseId={null}
-            onGenerateReviewDoc={(batch) => {
-              if (batch.length === 1) {
-                setReviewMaterial(batch[0]);
-              } else if (batch.length > 1) {
-                setBundleMaterials(batch);
-                setBundleTitle(batch[0].title.replace(/\.[^.]+$/, ""));
-                setActionError(null);
-              }
-            }}
-          />
+          <div
+            data-testid="single-file-import-capsule"
+            data-collapsed={isCollapsed ? "true" : "false"}
+            onDragEnter={() => setUserExpanded(true)}
+            onDragOver={() => setUserExpanded(true)}
+            className={cn(
+              "rounded-2xl transition-colors",
+              materials.length > 0 && "ks-glass-chrome border px-4 py-3",
+            )}
+          >
+            {materials.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
+                    <FileText className="size-4" />
+                  </div>
+                  <span className="truncate text-sm font-medium text-foreground tabular-nums">
+                    {t("files.capsule.readySummary", {
+                      ready: readyMaterials.length,
+                      total: materials.length,
+                      pages: totalPages,
+                      defaultValue:
+                        "已就绪 {{ready}} / {{total}} 份单文件资料 · 共 {{pages}} 页",
+                    })}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="single-file-import-toggle"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => setUserExpanded(isCollapsed)}
+                  className="shrink-0"
+                >
+                  {isCollapsed ? (
+                    <>
+                      <ChevronDown className="size-3.5" />
+                      {t("files.capsule.expandImport", { defaultValue: "展开导入" })}
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp className="size-3.5" />
+                      {t("files.capsule.collapseImport", { defaultValue: "收起导入" })}
+                    </>
+                  )}
+                </Button>
+              </div>
+            )}
+
+            <div
+              onDragEnter={() => setUserExpanded(true)}
+              onDragOver={() => setUserExpanded(true)}
+              onFocusCapture={() => setUserExpanded(true)}
+              onChangeCapture={() => setUserExpanded(true)}
+              className={cn(
+                "grid transition-[grid-template-rows,opacity] duration-200",
+                isCollapsed
+                  ? "grid-rows-[0fr] opacity-0 pointer-events-none"
+                  : cn("grid-rows-[1fr] opacity-100", materials.length > 0 && "mt-3"),
+              )}
+            >
+              <div className="min-h-0 overflow-hidden">
+                <MaterialImportPanel
+                  courseId={null}
+                  onGenerateReviewDoc={(batch) => {
+                    if (batch.length === 1) {
+                      setReviewMaterial(batch[0]);
+                    } else if (batch.length > 1) {
+                      setBundleMaterials(batch);
+                      setBundleTitle(batch[0].title.replace(/\.[^.]+$/, ""));
+                      setActionError(null);
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </div>
 
           {bundleMaterials && bundleMaterials.length > 1 && (
             <Card data-testid="bundle-course-review-form">
@@ -375,10 +478,68 @@ export function SingleFilePage() {
             />
           ) : (
             <div className="space-y-3">
-              {materials.map((m) => {
-                const targetCourseId = moveTargets[m.id] ?? courses[0]?.id ?? "";
-                return (
-                  <Card key={m.id} data-testid={`standalone-file-${m.id}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  data-testid="single-file-kind-filters"
+                  className="ks-glass-chrome inline-flex flex-wrap items-center gap-1 rounded-2xl border p-1"
+                >
+                  {(
+                    [
+                      {
+                        id: "all",
+                        label: t("files.filters.all", { defaultValue: "全部格式" }),
+                      },
+                      {
+                        id: "pdf",
+                        label: t("files.filters.pdf", { defaultValue: "PDF" }),
+                      },
+                      {
+                        id: "slides",
+                        label: t("files.filters.slides", { defaultValue: "课件 PPT" }),
+                      },
+                      {
+                        id: "docs",
+                        label: t("files.filters.docs", { defaultValue: "文档与笔记" }),
+                      },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`single-file-filter-${item.id}`}
+                      aria-pressed={kindFilter === item.id}
+                      onClick={() => setKindFilter(item.id)}
+                      className={cn(
+                        "rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all",
+                        kindFilter === item.id
+                          ? "ks-glass-pill border border-primary/30 bg-primary/12 text-foreground shadow-xs"
+                          : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+                      )}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredMaterials.length === 0 ? (
+                <div className="ks-glass-surface flex flex-col items-center justify-center gap-2 rounded-2xl border py-10 text-center">
+                  <FileText className="size-5 text-primary/70" />
+                  <p className="text-sm text-foreground/75">{t("files.empty")}</p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setKindFilter("all")}
+                  >
+                    {t("files.filters.all", { defaultValue: "全部格式" })}
+                  </Button>
+                </div>
+              ) : (
+                filteredMaterials.map((m) => {
+                  const targetCourseId = moveTargets[m.id] ?? courses[0]?.id ?? "";
+                  return (
+                    <Card key={m.id} data-testid={`standalone-file-${m.id}`} className="min-w-0">
                     <CardHeader className="pb-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 space-y-1">
@@ -484,7 +645,8 @@ export function SingleFilePage() {
                     )}
                   </Card>
                 );
-              })}
+                })
+              )}
             </div>
           )}
         </>

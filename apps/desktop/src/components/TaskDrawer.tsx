@@ -486,7 +486,7 @@ export function TaskDrawer() {
 
   return (
     <div
-      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end"
+      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end overflow-hidden"
       data-testid="task-drawer-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) closeDrawer();
@@ -497,7 +497,7 @@ export function TaskDrawer() {
         aria-modal="true"
         aria-label={t("tasks.drawerTitle")}
         data-testid="task-drawer"
-        className="ks-glass-dense flex h-full w-full max-w-2xl flex-col border-l"
+        className="ks-glass-dense flex h-full w-full max-w-2xl min-w-0 flex-col overflow-hidden border-l"
       >
         <header className="flex items-center justify-between border-b border-border/60 bg-transparent px-5 py-3.5">
           <div className="flex items-center gap-2">
@@ -526,7 +526,7 @@ export function TaskDrawer() {
         )}
 
         <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          <div className="max-h-64 overflow-y-auto border-b border-border p-3 md:max-h-none md:w-64 md:shrink-0 md:border-r md:border-b-0">
+          <div className="ks-scroll-stable max-h-64 overflow-y-auto border-b border-border p-3 md:max-h-none md:w-64 md:shrink-0 md:border-r md:border-b-0">
             {tasksQuery.isLoading ? (
               <div className="py-8 text-center text-xs text-muted-foreground">
                 {t("common.loading")}
@@ -576,7 +576,7 @@ export function TaskDrawer() {
             )}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-5">
+          <div className="ks-scroll-stable min-h-0 min-w-0 flex-1 overflow-y-auto p-5">
             {!selectedTask ? (
               <div className="py-12 text-center text-xs text-muted-foreground">
                 {t("tasks.selectPrompt")}

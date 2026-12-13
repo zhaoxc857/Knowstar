@@ -29,6 +29,7 @@ import {
   extractComparableNumber,
 } from "./CompareMatrixView";
 import { ReproChecklistPanel } from "./ReproChecklistPanel";
+import { PaperImportModal } from "./PaperImportModal";
 import { ResearchPage } from "./ResearchPage";
 import { ResearchProjectPage } from "./ResearchProjectPage";
 import { WorkbenchDatasetPanel } from "./WorkbenchDatasetPanel";
@@ -723,5 +724,227 @@ describe("W2-S8 Research Workbench & Hub Regressions", () => {
     fireEvent.change(screen.getByTestId("dataset-rubric-input"), { target: { value: "Rubric" } });
     fireEvent.change(screen.getByTestId("dataset-rubric-input"), { target: { value: "" } });
     expect(detailsEl.open).toBe(true);
+  });
+
+  it("Phase 3 Zotero inspect/collection/notes import and citation export includeNotes + Zotero offline push fallback", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const zoteroScanPayloads: Array<Record<string, unknown>> = [];
+    const citationExportPayloads: Array<Record<string, unknown>> = [];
+    const zoteroPushPayloads: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_project_list") return [];
+      if (cmd === "research_paper_list") return { items: [BASE_PAPER], total: 1 };
+      if (cmd === "research_s2_key_status") return { configured: false };
+      if (cmd === "settings_get") {
+        return {
+          uiLang: "en-US",
+          outputLang: null,
+          theme: "light",
+          roles: {},
+          zoteroDataDir: null,
+        };
+      }
+      if (cmd === "settings_set") return undefined;
+      if (cmd === "research_zotero_inspect") {
+        return {
+          detectedDir: "C:\\Users\\demo\\Zotero",
+          activeDir: "C:\\Users\\demo\\Zotero",
+          valid: true,
+          collections: [
+            {
+              id: 42,
+              key: "COL42",
+              name: "Attention",
+              parentId: 1,
+              fullPath: "NLP / Attention",
+              itemCount: 3,
+            },
+          ],
+        };
+      }
+      if (cmd === "research_zotero_scan_import") {
+        const { input } = args as { input: Record<string, unknown> };
+        zoteroScanPayloads.push(input);
+        return {
+          importedCount: 1,
+          deduplicatedCount: 0,
+          pdfImportedCount: 0,
+          skippedCount: 0,
+          papers: [BASE_PAPER],
+          warnings: [],
+        };
+      }
+      if (cmd === "research_citations_export") {
+        const { input } = args as { input: Record<string, unknown> };
+        citationExportPayloads.push(input);
+        return {
+          format: input.format,
+          content: input.includeNotes
+            ? "@article{shah2024flash,\n  annote = {Fast Hopper attention.},\n}"
+            : "@article{shah2024flash,\n  title = {FlashAttention-3},\n}",
+          count: 1,
+        };
+      }
+      if (cmd === "research_zotero_push_papers") {
+        const { input } = args as { input: Record<string, unknown> };
+        zoteroPushPayloads.push(input);
+        return {
+          pushedCount: 0,
+          connectorReachable: false,
+          fallbackRis: "TY  - JOUR\nTI  - FlashAttention-3\nER  -",
+        };
+      }
+      return undefined;
+    });
+
+    // 1. PaperImportModal Zotero tab: auto-detect, select collection, toggle notes
+    const { unmount } = renderWithProviders(
+      <PaperImportModal isOpen onClose={vi.fn()} defaultTab="zotero" />,
+    );
+    await screen.findByTestId("paper-import-zotero-detected");
+    expect(screen.getByTestId("paper-import-zotero-dir-input")).toHaveValue(
+      "C:\\Users\\demo\\Zotero",
+    );
+    fireEvent.change(screen.getByTestId("paper-import-zotero-collection-select"), {
+      target: { value: "42" },
+    });
+    expect(screen.getByTestId("paper-import-zotero-import-notes")).toBeChecked();
+    fireEvent.click(screen.getByTestId("paper-import-zotero-submit"));
+    await waitFor(() => expect(zoteroScanPayloads).toHaveLength(1));
+    expect(zoteroScanPayloads[0]).toMatchObject({
+      zoteroDir: "C:\\Users\\demo\\Zotero",
+      collectionId: 42,
+      importNotes: true,
+    });
+    unmount();
+
+    // 2. ResearchPage Citation Export modal: toggle includeNotes & push to offline Zotero
+    renderWithProviders(<ResearchPage />, { route: "/research?tab=library", path: "/research" });
+    const paperCard = await screen.findByTestId("library-paper-paper_1");
+    fireEvent.click(within(paperCard).getByRole("checkbox"));
+    fireEvent.click(screen.getByTestId("library-export-citations-btn"));
+    await screen.findByTestId("citation-export-modal");
+
+    fireEvent.click(screen.getByTestId("citation-export-include-notes"));
+    await waitFor(() =>
+      expect(screen.getByTestId("citation-export-preview")).toHaveValue(
+        "@article{shah2024flash,\n  annote = {Fast Hopper attention.},\n}",
+      ),
+    );
+    expect(citationExportPayloads.some((p) => p.includeNotes === true)).toBe(true);
+
+    fireEvent.click(screen.getByTestId("citation-export-push-zotero-btn"));
+    const zStatus = await screen.findByTestId("citation-export-zotero-status");
+    expect(zStatus).toHaveTextContent("127.0.0.1:23119");
+    expect(screen.getByTestId("citation-export-zotero-save-ris-btn")).toBeInTheDocument();
+    expect(zoteroPushPayloads).toEqual([{ paperIds: ["paper_1"], includeNotes: true }]);
+  });
+
+  it("Slice 3: sanitizes unsafe URL schemes on search/import, flags rejected Zotero directory inspect, and surfaces citation export errors", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const createdInputs: Array<Record<string, unknown>> = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "research_project_list") return [];
+      if (cmd === "research_paper_list") return { items: [BASE_PAPER], total: 1 };
+      if (cmd === "research_s2_key_status") return { hasKey: false };
+      if (cmd === "research_zotero_inspect") {
+        const { zoteroDir } = (args as { zoteroDir?: string | null }) ?? {};
+        if (zoteroDir === "C:\\evil\\symlink-zotero") {
+          throw new Error("Zotero import failed: Rejected symlinked zotero.sqlite");
+        }
+        return {
+          detectedDir: null,
+          activeDir: null,
+          valid: false,
+          collections: [],
+        };
+      }
+      if (cmd === "research_paper_search") {
+        return {
+          results: [
+            {
+              externalId: "adv_hit_1",
+              sourceProvider: "openalex",
+              sources: ["openalex"],
+              title: "Adversarial Link Paper",
+              authors: ["Eve Mallory"],
+              abstractText: null,
+              year: 2025,
+              venue: "SecConf",
+              doi: null,
+              arxivId: null,
+              openalexId: "W1",
+              s2Id: null,
+              url: "javascript:alert(1)",
+              pdfUrl: "https://user:secret@example.com/evil.pdf",
+              isOpenAccess: true,
+              citationCount: 0,
+              referenceCount: 0,
+              bibtexRaw: null,
+              inLibraryPaperId: null,
+            },
+          ],
+          providerStatuses: [],
+        };
+      }
+      if (cmd === "research_paper_create") {
+        const { input } = args as { input: Record<string, unknown> };
+        createdInputs.push(input);
+        return {
+          ...BASE_PAPER,
+          id: `created_${createdInputs.length}`,
+          url: (input.url as string | null) ?? null,
+          pdfUrl: (input.pdfUrl as string | null) ?? null,
+        };
+      }
+      if (cmd === "research_citations_export") {
+        throw new Error("outputPath must not use reserved Windows device name: CON.bib");
+      }
+      return undefined;
+    });
+
+    // 1. PaperImportModal flags rejected Zotero dir & strips unsafe URLs on search import
+    const { unmount } = renderWithProviders(
+      <PaperImportModal isOpen onClose={vi.fn()} defaultTab="zotero" />,
+    );
+    fireEvent.change(screen.getByTestId("paper-import-zotero-dir-input"), {
+      target: { value: "C:\\evil\\symlink-zotero" },
+    });
+    expect(await screen.findByTestId("paper-import-zotero-invalid")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("paper-import-tab-search"));
+    fireEvent.change(screen.getByTestId("paper-import-search-input"), {
+      target: { value: "adversarial" },
+    });
+    fireEvent.click(screen.getByTestId("paper-import-search-submit"));
+    fireEvent.click(await screen.findByTestId("paper-import-hit-btn-adv_hit_1"));
+    await waitFor(() => expect(createdInputs).toHaveLength(1));
+    expect(createdInputs[0].url).toBeNull();
+    expect(createdInputs[0].pdfUrl).toBeNull();
+    unmount();
+
+    // 2. ResearchPage hides unsafe external/PDF buttons, strips URLs on bookmark, and surfaces citation export errors
+    renderWithProviders(<ResearchPage />, { route: "/research?tab=search", path: "/research" });
+    fireEvent.change(screen.getByTestId("research-search-input"), {
+      target: { value: "adversarial" },
+    });
+    fireEvent.click(screen.getByTestId("research-search-submit"));
+    await screen.findByTestId("search-result-adv_hit_1");
+    expect(screen.queryByTestId("search-ingest-adv_hit_1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("search-external-adv_hit_1")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("search-bookmark-adv_hit_1"));
+    await waitFor(() => expect(createdInputs).toHaveLength(2));
+    expect(createdInputs[1].url).toBeNull();
+    expect(createdInputs[1].pdfUrl).toBeNull();
+
+    fireEvent.click(screen.getByTestId("research-tab-library"));
+    const card = await screen.findByTestId("library-paper-paper_1");
+    fireEvent.click(within(card).getByRole("checkbox"));
+    fireEvent.click(screen.getByTestId("library-export-citations-btn"));
+    expect(await screen.findByTestId("citation-export-error")).toHaveTextContent("CON.bib");
   });
 });

@@ -380,10 +380,14 @@ pub fn extract_citation_ids(markdown: &str) -> Vec<String> {
     if !markdown.contains("[cite:") {
         return Vec::new();
     }
+    let pre = normalize_knowstar_markdown(markdown);
+    if !pre.contains("[cite:") {
+        return Vec::new();
+    }
 
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
-    let lines: Vec<&str> = markdown.split('\n').collect();
+    let lines: Vec<&str> = pre.split('\n').collect();
     let mut i = 0usize;
     let mut prev_blank = true;
     let mut in_list = false;

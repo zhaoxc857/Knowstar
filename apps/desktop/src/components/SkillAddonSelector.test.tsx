@@ -405,4 +405,26 @@ describe("SkillAddonSelector", () => {
       ),
     );
   });
+
+  it("filters popover candidates using the built-in search box when 4+ candidates are tucked", async () => {
+    const skills = [
+      makeSkill({ id: "community.obsidian-markdown", enabled: false, name: { "zh-CN": "Obsidian 双链", "en-US": "Obsidian Markdown" } }),
+      makeSkill({ id: "community.humanizer", enabled: false, name: { "zh-CN": "英文润色", "en-US": "Humanizer" } }),
+      makeSkill({ id: "community.mermaid", enabled: false, name: { "zh-CN": "Mermaid 图表", "en-US": "Mermaid Diagrams" } }),
+      makeSkill({ id: "community.adhd", enabled: false, name: { "zh-CN": "ADHD 结构", "en-US": "ADHD Output" } }),
+    ];
+    mockIPC((cmd) => (cmd === "skill_list" ? skills : undefined));
+
+    renderWithProviders(<SelectorHarness />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    fireEvent.click(await screen.findByTestId("skill-addon-popover-trigger"));
+    const searchInput = await screen.findByTestId("skill-addon-search-input");
+    fireEvent.change(searchInput, { target: { value: "mermaid" } });
+
+    expect(screen.getByTestId("skill-addon-enable-community.mermaid")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-addon-enable-community.obsidian-markdown")).not.toBeInTheDocument();
+  });
 });

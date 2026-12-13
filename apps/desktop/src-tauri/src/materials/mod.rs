@@ -1,4 +1,6 @@
+pub mod clipper;
 pub mod import;
+pub mod obsidian_sync;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

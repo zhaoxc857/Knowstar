@@ -233,6 +233,7 @@ fn configure_mock_roles(
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            ..AppSettings::default()
         },
     )
     .unwrap();

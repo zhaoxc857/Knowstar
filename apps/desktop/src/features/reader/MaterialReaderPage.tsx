@@ -666,7 +666,7 @@ function ReaderBody({
           <Badge className="bg-muted">{t("common.pages", { count: totalPages })}</Badge>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <Button
             type="button"
             variant="outline"
@@ -1087,7 +1087,7 @@ function ReaderBody({
         </div>
 
         {showSearch && (
-          <aside className="ks-glass-surface flex w-64 shrink-0 flex-col overflow-hidden border-l p-3 xl:w-80">
+          <aside className="ks-glass-surface flex w-64 min-w-0 shrink-0 flex-col overflow-hidden border-l p-3 xl:w-80">
             {researchPaper && (
               <div
                 role="tablist"
@@ -1126,7 +1126,7 @@ function ReaderBody({
                 </button>
               </div>
             )}
-            <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
               {researchPaper && rightTab === "notes" ? (
                 <PaperNotesPanel
                   paper={researchPaper}

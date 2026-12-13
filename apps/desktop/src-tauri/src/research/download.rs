@@ -272,7 +272,7 @@ pub async fn validate_and_resolve_url(
     Ok((url, raw_host, addrs))
 }
 
-fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> AppResult<reqwest::Client> {
+pub(crate) fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> AppResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

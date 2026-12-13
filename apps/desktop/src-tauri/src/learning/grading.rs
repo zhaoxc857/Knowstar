@@ -1234,6 +1234,7 @@ mod tests {
                     pandoc_path: None,
                     typst_path: None,
                     onboarding_completed: false,
+                    ..AppSettings::default()
                 },
             )
             .unwrap();
@@ -1491,6 +1492,7 @@ mod tests {
                     pandoc_path: None,
                     typst_path: None,
                     onboarding_completed: false,
+                    ..AppSettings::default()
                 },
             )
             .unwrap();
@@ -1664,6 +1666,7 @@ mod tests {
                     pandoc_path: None,
                     typst_path: None,
                     onboarding_completed: false,
+                    ..AppSettings::default()
                 },
             )
             .unwrap();

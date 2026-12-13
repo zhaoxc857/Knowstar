@@ -415,6 +415,8 @@ pub struct CitationExportInput {
     pub format: CitationExportFormat,
     #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub include_notes: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -442,6 +444,46 @@ pub struct ZoteroScanInput {
     pub project_id: Option<String>,
     pub import_pdfs: Option<bool>,
     pub collection_name: Option<String>,
+    #[serde(default)]
+    pub collection_id: Option<i64>,
+    #[serde(default)]
+    pub import_notes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoteroCollectionNode {
+    pub id: i64,
+    pub key: String,
+    pub name: String,
+    pub parent_id: Option<i64>,
+    pub full_path: String,
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoteroInspectResult {
+    pub detected_dir: Option<String>,
+    pub active_dir: Option<String>,
+    pub valid: bool,
+    pub collections: Vec<ZoteroCollectionNode>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoteroPushInput {
+    pub paper_ids: Vec<String>,
+    #[serde(default)]
+    pub include_notes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoteroPushResult {
+    pub pushed_count: usize,
+    pub connector_reachable: bool,
+    pub fallback_ris: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

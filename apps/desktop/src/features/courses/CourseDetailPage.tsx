@@ -213,7 +213,7 @@ export function CourseDetailPage() {
       />
 
       <div
-        className="ks-glass-surface flex gap-1 overflow-x-auto rounded-2xl border p-1"
+        className="ks-glass-chrome flex gap-1 overflow-x-auto rounded-2xl border p-1.5"
         data-testid="course-detail-tabs"
       >
         {COURSE_TABS.map((key) => (
@@ -225,8 +225,8 @@ export function CourseDetailPage() {
             className={cn(
               "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
               activeTab === key
-                ? "ks-glass-pill border font-medium text-foreground"
-                : "border border-transparent text-muted-foreground hover:text-foreground",
+                ? "ks-glass-pill border border-primary/30 bg-primary/12 font-semibold text-foreground shadow-xs"
+                : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
             )}
           >
             {t(`workspace.tabs.${key}`)}
@@ -281,7 +281,7 @@ export function CourseDetailPage() {
           )}
 
           <div className="grid gap-6 lg:grid-cols-3">
-            <section className="space-y-3 lg:col-span-2">
+            <section className="min-w-0 space-y-3 lg:col-span-2">
               <h2 className="text-base font-semibold">{t("courses.materialsTitle")}</h2>
 
               {materials.length === 0 ? (
@@ -295,7 +295,7 @@ export function CourseDetailPage() {
                   {materials.map((m: Material) => {
                     const targetId = moveTargets[m.id] ?? otherCourses[0]?.id ?? "";
                     return (
-                      <Card key={m.id} data-testid={`material-card-${m.id}`}>
+                      <Card key={m.id} data-testid={`material-card-${m.id}`} className="min-w-0">
                         <CardHeader className="pb-3">
                           <div className="flex flex-wrap items-start justify-between gap-2">
                             <div className="min-w-0 space-y-1">
@@ -375,7 +375,7 @@ export function CourseDetailPage() {
               )}
             </section>
 
-            <aside className="ks-glass-chrome rounded-2xl border p-4">
+            <aside className="ks-glass-chrome min-w-0 rounded-2xl border p-4">
               <SearchPanel
                 courseId={course.id}
                 onSelectHit={(hit) =>

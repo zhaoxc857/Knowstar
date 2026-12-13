@@ -218,8 +218,12 @@ export function TextReader({
   }
 
   return (
-    <div ref={containerRef} className="h-full overflow-y-auto p-6" data-testid="text-reader">
-      <div className="mx-auto max-w-3xl space-y-6">
+    <div
+      ref={containerRef}
+      className="ks-scroll-stable h-full overflow-y-auto p-6"
+      data-testid="text-reader"
+    >
+      <div className="mx-auto w-full min-w-0 max-w-3xl space-y-6">
         {activeCitation && (
           <div
             ref={citationHighlightRef}

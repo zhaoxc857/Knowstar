@@ -4,6 +4,7 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SkillsPage } from "@/features/skills/SkillsPage";
 import { replaceYamlIdLine } from "@/features/skills/SkillEditorModal";
+import { MAX_SKILL_MD_BYTES, detectVisionInSkillMd } from "@/features/skills/SkillImportModal";
 import type { SaveCustomSkillInput, SkillDetail, SkillView } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 
@@ -839,5 +840,156 @@ describe("SkillsPage", () => {
     fireEvent.click(screen.getByTestId("skill-import-ksskill-btn"));
     const warnBanner = await screen.findByTestId("skill-import-warnings");
     expect(warnBanner.textContent?.match(/附带脚本已默认禁用/g)?.length).toBe(1);
+  });
+
+  it("opens imported SKILL.md skills in visual editor, filters by status/category, backs up custom skills, and imports from URL with localized vision warning", async () => {
+    const importedSkillMd: SkillDetail = {
+      ...CUSTOM_DETAIL,
+      id: "custom.imported-visual",
+      source: "skill_md",
+      enabled: false,
+      name: { "zh-CN": "导入可视化技能", "en-US": "Imported Visual Skill" },
+      promptTemplates: {
+        "prompts/skill.md.j2": "<!-- KS_SYSTEM -->\nBe concise\n<!-- KS_USER -->\n{{ ctx.output.formattedContext }}",
+      },
+    };
+    store.set(importedSkillMd.id, importedSkillMd);
+
+    const backupPaths: string[] = [];
+    const urlCalls: Array<{ url: string; options?: unknown }> = [];
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\custom-skills-backup.zip");
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") return Array.from(store.values()).map(toSummary);
+      if (cmd === "skill_get") return store.get(String(a.slug))!;
+      if (cmd === "skill_export_custom_bundle") {
+        backupPaths.push(String(a.outputPath));
+        return {
+          outputPath: String(a.outputPath),
+          exportedCount: 2,
+          bytesWritten: 4096,
+        };
+      }
+      if (cmd === "skill_import_from_url") {
+        urlCalls.push({ url: String(a.url), options: a.options });
+        const remote: SkillDetail = {
+          ...importedSkillMd,
+          id: "custom.remote-vision",
+          enabled: true,
+          name: { "zh-CN": "远程视觉技能", "en-US": "Remote Vision Skill" },
+        };
+        store.set(remote.id, remote);
+        return {
+          skill: remote,
+          warnings: [
+            "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件",
+          ],
+          skippedScripts: [],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    await screen.findByTestId("skill-card-custom.imported-visual");
+
+    // Status filter: disabled only -> hides enabled skills, keeps disabled imported skill
+    fireEvent.change(screen.getByTestId("skills-status-filter"), {
+      target: { value: "disabled" },
+    });
+    expect(screen.getByTestId("skill-card-custom.imported-visual")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-card-ks.learn.lecture-notes")).not.toBeInTheDocument();
+
+    // Edit imported single-template skill opens directly in Visual Mode (not Advanced YAML!)
+    fireEvent.click(await screen.findByTestId("skill-edit-btn"));
+    expect(await screen.findByTestId("skill-editor-slug")).toBeInTheDocument();
+    expect(screen.queryByTestId("skill-editor-yaml-textarea")).not.toBeInTheDocument();
+    expect(screen.getByTestId("skill-editor-template-prompts/skill.md.j2")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Backup custom skills bundle
+    fireEvent.click(screen.getByTestId("skills-backup-custom-btn"));
+    await waitFor(() => expect(backupPaths).toEqual(["C:\\tmp\\custom-skills-backup.zip"]));
+
+    // Import from GitHub URL with overwrite option -> renders vision security warning
+    fireEvent.click(screen.getByTestId("skills-import-btn"));
+    fireEvent.click(await screen.findByTestId("skill-import-overwrite"));
+    fireEvent.change(screen.getByTestId("skill-import-url-input"), {
+      target: { value: "https://github.com/org/repo/blob/main/skills/vision/SKILL.md" },
+    });
+    fireEvent.click(screen.getByTestId("skill-import-url-btn"));
+
+    const warnBanner = await screen.findByTestId("skill-import-warnings");
+    expect(warnBanner.textContent).toContain("vision");
+    expect(urlCalls).toHaveLength(1);
+    expect(urlCalls[0].options).toEqual({ overwrite: true });
+  });
+
+  it("detects flow-YAML and commented vision declarations and rejects > 512 KiB SKILL.md files before file.text()", async () => {
+    expect(
+      detectVisionInSkillMd(
+        "---\nname: Flow Vision\nsteps: [{ id: ocr, use: vision }]\n---\n\nInspect image.\n",
+      ),
+    ).toBe(true);
+    expect(
+      detectVisionInSkillMd(
+        "---\nname: Commented Vision\nrole: 'vision' # inline comment\n---\n\nInspect image.\n",
+      ),
+    ).toBe(true);
+    expect(
+      detectVisionInSkillMd(
+        "---\nname: Text Only\nrole: main\n---\n\nBody mentions use: vision outside frontmatter.\n",
+      ),
+    ).toBe(false);
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") return Array.from(store.values()).map(toSummary);
+      if (cmd === "skill_get") return store.get(String(a.slug))!;
+      if (cmd === "skill_import_md") {
+        const md = String(a.markdown ?? "");
+        const imported: SkillDetail = {
+          ...CUSTOM_DETAIL,
+          id: "custom.flow-vision",
+          source: "skill_md",
+          name: { "zh-CN": "Flow Vision", "en-US": "Flow Vision" },
+          skillMd: md,
+        };
+        store.set(imported.id, imported);
+        return imported;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    fireEvent.click(await screen.findByTestId("skills-import-btn"));
+    await screen.findByTestId("skill-import-modal");
+
+    // 1. Oversized (> 512 KiB) file rejected prior to calling file.text()
+    const oversizedPayload = new Uint8Array(MAX_SKILL_MD_BYTES + 1024);
+    const oversizedFile = new File([oversizedPayload], "huge-skill.md", {
+      type: "text/markdown",
+    });
+    const textSpy = vi.spyOn(oversizedFile, "text");
+    fireEvent.change(screen.getByTestId("skill-import-file-input"), {
+      target: { files: [oversizedFile] },
+    });
+
+    const errBanner = await screen.findByTestId("skill-import-error");
+    expect(errBanner).toHaveAttribute("role", "alert");
+    expect(errBanner.textContent).toContain("512 KiB");
+    expect(textSpy).not.toHaveBeenCalled();
+
+    // 2. Flow-YAML `{ id: ocr, use: vision }` triggers vision security warning banner on submit
+    const flowVisionMd =
+      "---\nname: Flow Vision\nsteps: [{ id: ocr, use: vision }]\n---\n\nRead diagram text.\n";
+    fireEvent.change(screen.getByTestId("skill-import-textarea"), {
+      target: { value: flowVisionMd },
+    });
+    fireEvent.click(screen.getByTestId("skill-import-submit"));
+
+    const warnBanner = await screen.findByTestId("skill-import-warnings");
+    expect(warnBanner.textContent).toContain("vision");
   });
 });

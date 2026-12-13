@@ -82,6 +82,69 @@
       "progress": "{{done}} / {{total}} done",
       "openStage": "Open stage",
       "managePlans": "Manage plans"
+    },
+    "hero": {
+      "greetingMorning": "Good morning, what would you like to master today?",
+      "greetingAfternoon": "Good afternoon, what study or research task can I help with?",
+      "greetingEvening": "Good evening, ready for a focused study session?",
+      "pills": {
+        "importCourseware": "Import courseware",
+        "reviewStudio": "Review Studio",
+        "quickClip": "Web Quick Clip",
+        "newPlan": "New study plan",
+        "researchLibrary": "Literature & Zotero"
+      },
+      "tryLabel": "Try:",
+      "starters": {
+        "reviewGuide": "Synthesize multi-slide review guide",
+        "clipArticle": "Clip a web article into notes",
+        "examSprint": "Create a 7-day exam sprint plan",
+        "paperScout": "Search arXiv research papers"
+      },
+      "contextCourses": "{{count}} active courses",
+      "contextToday": "Today {{done}}/{{total}}",
+      "contextModelReady": "Model: {{model}}",
+      "contextModelUnset": "No model configured · Set up",
+      "composerPlaceholder": "Search courses, files & docs, paste an https:// URL to clip, or type a study intent…",
+      "composerUrlDetected": "Web URL detected · Press Enter to clip",
+      "composerSubmitLabel": "Run or jump",
+      "composerAllCourses": "All workspaces / Auto",
+      "composerNoMatches": "No local matches · Press Enter for Review Studio",
+      "resultKindCourse": "Course",
+      "resultKindMaterial": "Material",
+      "resultKindPlan": "Plan",
+      "resultKindArtifact": "Artifact"
+    },
+    "bento": {
+      "toolbarModeBento": "Bento Widgets",
+      "toolbarModeClassic": "Classic Board",
+      "customizeBtn": "Customize",
+      "resetWidgets": "Reset widgets",
+      "todayPulseTitle": "Today's Study Pulse",
+      "todayPulseSub": "{{done}} of {{total}} scheduled tasks done",
+      "todayPulseIdle": "No tasks scheduled today",
+      "pomodoroTitle": "Focus Pomodoro",
+      "pomodoroStart": "Start",
+      "pomodoroPause": "Pause",
+      "pomodoroResume": "Resume",
+      "pomodoroReset": "Reset",
+      "pomodoroSessions": "{{count}} session(s) today",
+      "pomodoroDone": "Session complete!",
+      "libraryTitle": "Knowledge Library",
+      "libraryTotalUnit": "assets",
+      "librarySegCourses": "Courses {{count}}",
+      "librarySegMaterials": "Files {{count}}",
+      "librarySegPlans": "Plans {{count}}",
+      "librarySegArtifacts": "Docs {{count}}",
+      "quotaTitle": "AI Gateway & Quota",
+      "quotaTodayTokens": "{{tokens}} tokens today",
+      "quotaCalls": "{{count}} total calls",
+      "pipelineTitle": "Ingest & Task Pipeline",
+      "pipelineActive": "{{count}} active task(s)",
+      "pipelineIdle": "Pipeline ready",
+      "pipelineClipBtn": "Web Clip",
+      "pipelineObsidianBtn": "Obsidian Sync",
+      "pipelineTasksBtn": "Task Queue"
     }
   },
   "courses": {
@@ -106,7 +169,17 @@
     "selectTargetCourse": "Move to…",
     "openReader": "Open in reader",
     "deleteMaterialConfirm": "Delete material \"{{title}}\"?",
-    "notFound": "Course not found"
+    "notFound": "Course not found",
+    "filters": {
+      "all": "All courses",
+      "withMaterials": "With files",
+      "emptyOnly": "Empty",
+      "searchPlaceholder": "Filter courses…"
+    },
+    "kpi": {
+      "totalCourses": "Total courses",
+      "totalMaterials": "Course files"
+    }
   },
   "files": {
     "title": "Standalone files",
@@ -121,7 +194,18 @@
     "movePlaceholder": "Select course…",
     "moveAction": "Move",
     "openReader": "Open in reader",
-    "selectMaterialForWorkspace": "Active material"
+    "selectMaterialForWorkspace": "Active material",
+    "capsule": {
+      "readySummary": "{{ready}} / {{total}} standalone file(s) ready · {{pages}} pages",
+      "expandImport": "Expand import",
+      "collapseImport": "Collapse import"
+    },
+    "filters": {
+      "all": "All types",
+      "pdf": "PDF",
+      "slides": "Slides",
+      "docs": "Docs & Notes"
+    }
   },
   "plans": {
     "title": "Study plans",
@@ -158,6 +242,28 @@
       "noDeadlineHint": "No deadline set — defaulting to a 7-day rolling schedule.",
       "todayBadge": "Today",
       "taskCount": "{{count}} tasks"
+    },
+    "templates": {
+      "heading": "Or start in one click from a template:",
+      "sprint7dTitle": "7-Day Exam Sprint",
+      "sprint7dPlanName": "7-Day High-Yield Exam Sprint",
+      "sprint7dGoal": "Focus on core formulas, cram sheets, and weak-point practice variants over a 7-day sprint.",
+      "chapter14dTitle": "Chapter-by-Chapter Mastery",
+      "chapter14dPlanName": "14-Day Chapter Mastery Plan",
+      "chapter14dGoal": "Complete preview guides, KP extraction, tiered practice, and FSRS flashcard review chapter by chapter.",
+      "literature14dTitle": "Literature Topic Deep-Dive",
+      "literature14dPlanName": "14-Day Literature Deep-Dive Plan",
+      "literature14dGoal": "Synthesize key materials and methodology, extract core findings, and produce structured review notes."
+    },
+    "filters": {
+      "all": "All plans",
+      "upcoming": "Upcoming",
+      "withCourse": "Course-linked"
+    },
+    "kpi": {
+      "totalPlans": "Total plans",
+      "linkedMaterials": "Linked files",
+      "withDeadline": "With deadline"
     }
   },
   "import": {
@@ -204,6 +310,44 @@
     "warnings": {
       "vision_skipped": "Vision analysis was skipped; using OCR and extracted text.",
       "vision_failed": "Vision analysis failed for one or more images; fell back to OCR and text content."
+    },
+    "obsidianSyncBtn": "Sync from Obsidian",
+    "obsidianSync": {
+      "title": "Incremental Sync from Obsidian Vault",
+      "desc": "Select Markdown notes from your Vault to index. Modified notes update chunks and embeddings in place without creating duplicates.",
+      "vaultLabel": "Obsidian Vault folder",
+      "vaultPlaceholder": "Select Obsidian Vault root folder…",
+      "browseVault": "Browse Vault",
+      "loadNotes": "Scan Notes",
+      "searchPlaceholder": "Filter notes by filename or path…",
+      "selectUpdated": "Select updated ({{count}})",
+      "selectAll": "Select visible",
+      "clearSelection": "Clear",
+      "emptyNotes": "No Markdown notes found in this Vault folder.",
+      "badgeSynced": "Synced",
+      "badgeNeedsUpdate": "Modified",
+      "syncBtn": "Sync Selected ({{count}})",
+      "syncing": "Syncing & indexing…",
+      "syncSuccess": "Sync complete: {{created}} created · {{updated}} updated in place · {{unchanged}} unchanged."
+    },
+    "quickClipBtn": "Quick Clip",
+    "quickClip": {
+      "title": "Quick Clip into Library",
+      "desc": "Paste Markdown notes directly from your clipboard or clip a public HTTPS webpage into clean indexed Markdown.",
+      "tabMarkdown": "Paste Markdown",
+      "tabUrl": "Clip Web URL",
+      "titleLabel": "Material title (optional)",
+      "titlePlaceholder": "Leave blank to infer from first heading or page title…",
+      "markdownLabel": "Notes / Markdown content",
+      "markdownPlaceholder": "Paste lecture notes, derivations, or Markdown snippets…",
+      "pasteClipboardBtn": "Paste from clipboard",
+      "urlLabel": "Public webpage URL (HTTPS)",
+      "urlPlaceholder": "https://example.com/article",
+      "urlSecurityHint": "Only public HTTPS URLs are allowed (SSRF-checked, 2 MB max). Strips scripts and navigation chrome into clean Markdown.",
+      "submitMarkdown": "Save & Index",
+      "submitUrl": "Fetch & Index",
+      "clipping": "Clipping & indexing…",
+      "success": "Clipped into library: {{title}}"
     }
   },
   "search": {
@@ -334,7 +478,15 @@
     "importFolderBtn": "Choose Skill Folder",
     "importKsskillSuccess": "Imported skill: {{name}}",
     "scriptsDisabledWarning": "Bundled scripts are disabled by default; only prompts and metadata were imported.",
+    "visionSecurityWarning": "Security notice: this skill declares vision image reading and is restricted at runtime to real image files inside managed data folders (materials/, mistakes/).",
+    "referencesTruncatedWarning": "Bundled references/examples markdown exceeded the 32 KB limit and was truncated.",
     "skippedScriptsLabel": "Skipped script files: {{scripts}}",
+    "backupCustomBtn": "Backup Custom Skills",
+    "backupCustomSuccess": "Exported {{count}} custom skills to: {{path}}",
+    "allCategories": "All categories",
+    "allStatuses": "All statuses",
+    "statusEnabled": "Enabled only",
+    "statusDisabled": "Disabled only",
     "manageLink": "Manage skills",
     "customBadge": "Custom",
     "importedBadge": "SKILL.md",
@@ -362,6 +514,7 @@
       "notes": "Notes",
       "writing-polish": "Writing Polish",
       "academic": "Academic",
+      "research": "Research Synthesis",
       "critical-thinking": "Critical Thinking",
       "diagrams": "Diagrams",
       "reflection": "Reflection",
@@ -395,7 +548,9 @@
       "bestForTutor": "Best for Tutor",
       "selectAction": "Select",
       "enableAndSelect": "Enable & attach",
-      "enabling": "Enabling…"
+      "enabling": "Enabling…",
+      "searchPlaceholder": "Search add-on skills by name, ID, or category…",
+      "noMatches": "No matching add-on skills"
     },
     "stages": {
       "preview": "Preview",
@@ -477,6 +632,7 @@
       "promptTemplatesTitle": "Prompt Templates",
       "promptZhLabel": "Chinese Prompt Template (prompts/main.zh-CN.md.j2)",
       "promptEnLabel": "English Prompt Template (prompts/main.en-US.md.j2)",
+      "promptUnifiedLabel": "Unified Prompt Template (prompts/skill.md.j2)",
       "saveAction": "Save Skill",
       "saving": "Saving…"
     },
@@ -489,6 +645,13 @@
       "filenamePlaceholder": "e.g. formula-master.md",
       "markdownLabel": "SKILL.md Content",
       "pastePlaceholder": "---\nname: My Study Skill\ndescription: Summarize core derivations\nstage: learn\nscope:\n  - material\n  - course\n---\n\n# Instructions\n...",
+      "urlLabel": "Import SKILL.md from GitHub / HTTPS URL",
+      "urlPlaceholder": "Paste a GitHub blob or raw SKILL.md URL…",
+      "urlSubmit": "Fetch & Import",
+      "dropHint": "Drag & drop a .md file anywhere here to fill",
+      "stageOverrideLabel": "Stage override",
+      "stageAutoOption": "Auto (Frontmatter or universal 'any')",
+      "overwriteLabel": "Overwrite existing custom skill if slug matches",
       "submitAction": "Import Skill",
       "importing": "Importing…"
     },
@@ -570,7 +733,15 @@
       "typstPath": "Typst executable path",
       "autoDetectPlaceholder": "Auto-detect",
       "browseBinary": "Browse",
-      "clearBinary": "Clear"
+      "clearBinary": "Clear",
+      "ecosystemTitle": "External Knowledge Base & Ecosystem",
+      "ecosystemDesc": "Configure your local Obsidian Vault and Zotero data directory for one-click note push, incremental sync, and library inspection.",
+      "obsidianVaultPath": "Default Obsidian Vault folder",
+      "obsidianVaultPlaceholder": "Choose your Obsidian Vault root folder…",
+      "obsidianAssetsDir": "Obsidian attachments subfolder",
+      "obsidianAssetsPlaceholder": "e.g. assets or attachments",
+      "zoteroDataDir": "Local Zotero data directory",
+      "zoteroDataDirPlaceholder": "Leave blank to auto-detect ~/Zotero (containing zotero.sqlite)"
     },
     "models": {
       "providers": "Model providers",
@@ -980,6 +1151,18 @@
     "success": "Successfully exported {{count}} artifact(s):",
     "warningsTitle": "Export warnings",
     "missingCitationsWarning": "{{count}} citation source(s) could not be resolved and were degraded in the exported file.",
+    "obsidian": {
+      "title": "Push directly to Obsidian Vault",
+      "desc": "Injects YAML frontmatter (with knowstar_artifact_id for idempotent updates), native single-line callouts, and copies assets into your vault.",
+      "vaultLabel": "Vault root folder",
+      "vaultPlaceholder": "Select local Obsidian Vault directory…",
+      "subfolderLabel": "Target subfolder (optional)",
+      "subfolderPlaceholder": "e.g. KnowStar/Notes",
+      "wikilinkEmbeds": "Embed images with Obsidian ![[filename]] wikilinks (uncheck for relative paths)",
+      "pushBtn": "Push to Obsidian",
+      "pushing": "Pushing…",
+      "pushSuccess": "Pushed to Obsidian ({{created}} created · {{updated}} updated · {{assets}} assets copied)"
+    },
     "toolsStatus": {
       "title": "Export toolchain status",
       "checking": "Checking tools…",
@@ -1530,7 +1713,13 @@
       "copyCitations": "Copy citations",
       "copiedCitations": "Copied",
       "saveCitationsFile": "Save to file",
-      "citationsSaved": "Citations saved: {{path}}"
+      "citationsSaved": "Citations saved: {{path}}",
+      "includeNotes": "Include tags, TL;DR & reading notes (BibTeX annote / RIS N1)",
+      "pushZoteroBtn": "Push to Zotero",
+      "pushingZotero": "Pushing…",
+      "pushZoteroSuccess": "Pushed {{count}} paper(s) to Zotero Desktop via local Connector.",
+      "pushZoteroOffline": "Zotero Desktop Connector (127.0.0.1:23119) is not reachable. Save a compatible .ris file instead:",
+      "saveFallbackRisBtn": "Save .ris File"
     },
     "importModal": {
       "title": "Import Academic Papers",
@@ -1562,9 +1751,15 @@
       "bibSubmit": "Parse & Import",
       "zoteroDirLabel": "Zotero data directory (containing zotero.sqlite)",
       "zoteroDirPlaceholder": "e.g. C:\\Users\\name\\Zotero",
+      "zoteroDetectedBadge": "Auto-detected local Zotero directory",
+      "zoteroInvalidHint": "No zotero.sqlite found in this directory",
+      "zoteroCollectionSelectLabel": "Collection (includes subcollections)",
+      "zoteroAllCollections": "Entire Library (all collections)",
+      "zoteroCollectionCount": "{{path}} ({{count}})",
       "zoteroCollection": "Collection name filter (optional, leave blank for all)",
       "zoteroCollectionPlaceholder": "e.g. Transformer Survey",
       "zoteroImportPdfs": "Import local PDF attachments from Zotero storage",
+      "zoteroImportNotes": "Import item notes & PDF highlight annotations",
       "zoteroNotice": "KnowStar creates a read-only snapshot copy so a running Zotero instance is never locked or modified.",
       "zoteroSubmit": "Scan & Import Zotero",
       "localPdfLabel": "Choose a local paper PDF",
@@ -2041,7 +2236,37 @@
     "opacityLabel": "Glass opacity",
     "blurLabel": "Backdrop blur",
     "dimLabel": "Wallpaper dim",
-    "moreSettings": "More Appearance & Wallpaper Engine…"
+    "moreSettings": "More Appearance & Wallpaper Engine…",
+    "chromeLayoutLabel": "Chrome layout",
+    "chromeDocked": "Docked",
+    "chromeFloating": "Floating island",
+    "widgetStyleLabel": "Dashboard widget style",
+    "widgetBento": "Bento widgets",
+    "widgetClassic": "Classic cards",
+    "zenPeekBtn": "Zen wallpaper peek",
+    "zenPeekExit": "Exit Zen Peek (Esc)"
+  },
+  "spotlight": {
+    "triggerLabel": "Search & commands",
+    "dialogLabel": "Global Spotlight Command Palette",
+    "inputPlaceholder": "Jump to pages, search courses & materials, clip a URL, or toggle UI styles…",
+    "empty": "No matching commands or study materials found",
+    "groups": {
+      "actions": "Quick Actions & Appearance",
+      "navigation": "Navigation",
+      "courses": "Courses",
+      "materials": "Materials (Open in Reader)"
+    },
+    "actions": {
+      "quickClip": "Open Quick Clip (Markdown / Web URL)",
+      "clipTypedUrl": "Clip web URL: {{url}}",
+      "togglePolarity": "Toggle light / dark theme polarity",
+      "toggleWidgetStyle": "Toggle Bento small-widgets / Classic dashboard",
+      "toggleChromeLayout": "Toggle Floating Island / Docked chrome",
+      "toggleZenPeek": "Enter Zen Peek wallpaper mode",
+      "openTaskDrawer": "Open Background Tasks Drawer"
+    },
+    "footerHint": "↑↓ Navigate · Enter Run · Esc Close"
   },
   "agentMemory": {
     "triggerBtn": "Agent Memory",
@@ -2297,6 +2522,11 @@
     "step3Title": "Generated Review Documents",
     "step3Desc": "Generated study guides appear here with clickable citations, interactive recall checks, and one-click PDF / Word / Markdown export.",
     "noArtifactsYet": "No review documents generated for this workspace yet. Run Step 2 above to create one.",
-    "exportDoc": "Export"
+    "exportDoc": "Export",
+    "capsule": {
+      "readySummary": "{{ready}} / {{total}} review material(s) ready · {{pages}} pages",
+      "expandImport": "Expand import & files",
+      "collapseImport": "Collapse import"
+    }
   }
 }

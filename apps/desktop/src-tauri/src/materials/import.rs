@@ -1679,9 +1679,17 @@ where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
     let emit = Arc::new(on_event);
-    let res =
-        import_material_inner(state, path, course_id, enable_vision, None, false, Arc::clone(&emit))
-            .await;
+    let res = import_material_inner(
+        state,
+        path,
+        course_id,
+        enable_vision,
+        None,
+        None,
+        false,
+        Arc::clone(&emit),
+    )
+    .await;
     if let Err(ref err) = res {
         emit(ImportEvent::Error {
             code: err.code.to_string(),
@@ -1714,6 +1722,45 @@ where
         course_id,
         enable_vision,
         Some(existing.id),
+        None,
+        true,
+        Arc::clone(&emit),
+    )
+    .await;
+    if let Err(ref err) = res {
+        emit(ImportEvent::Error {
+            code: err.code.to_string(),
+            message: err.message.clone(),
+        });
+    }
+    res
+}
+
+pub(crate) async fn replace_material_from_external_path<F>(
+    state: &Arc<AppState>,
+    material_id: String,
+    new_source_path: String,
+    title_override: Option<String>,
+    enable_vision: Option<bool>,
+    on_event: F,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
+    let emit = Arc::new(on_event);
+    let existing = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let (mat, _) = get_material(&conn, &material_id)?;
+        mat
+    };
+    let course_id = Some(existing.course_id.clone());
+    let res = import_material_inner(
+        state,
+        new_source_path.clone(),
+        course_id,
+        enable_vision,
+        Some(existing.id),
+        Some((new_source_path, title_override)),
         true,
         Arc::clone(&emit),
     )
@@ -1746,12 +1793,14 @@ fn import_scope_lock_prefix(conn: &Connection, cid: &str) -> AppResult<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn import_material_inner<F>(
     state: &Arc<AppState>,
     path: String,
     course_id: Option<String>,
     enable_vision: Option<bool>,
     force_existing_id: Option<String>,
+    external_source_override: Option<(String, Option<String>)>,
     bypass_cache: bool,
     emit: Arc<F>,
 ) -> AppResult<Material>
@@ -1768,7 +1817,7 @@ where
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let (mat, _) = get_material(&conn, existing_id)?;
         let scope_key = import_scope_lock_prefix(&conn, &mat.course_id)?;
-        format!("{scope_key}:{}", mat.sha256)
+        format!("{scope_key}:existing:{}", mat.id)
     } else {
         let src_path_pre = PathBuf::from(path.trim());
         if !src_path_pre.is_file() {
@@ -1805,10 +1854,14 @@ where
         None
     };
 
-    let effective_path = force_existing
-        .as_ref()
-        .map(|m| m.file_path.as_str())
-        .unwrap_or(path.as_str());
+    let effective_path = if let Some((ref override_path, _)) = external_source_override {
+        override_path.as_str()
+    } else {
+        force_existing
+            .as_ref()
+            .map(|m| m.file_path.as_str())
+            .unwrap_or(path.as_str())
+    };
     let src_path = PathBuf::from(effective_path.trim());
     if !src_path.is_file() {
         return Err(AppError::file_not_found(effective_path));
@@ -1821,10 +1874,18 @@ where
         .to_ascii_lowercase();
     let kind = MaterialKind::from_extension(&ext)?;
 
-    let file_stem = force_existing
+    let file_stem = external_source_override
         .as_ref()
-        .map(|m| m.title.trim().to_string())
+        .and_then(|(_, title_opt)| title_opt.as_deref())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            force_existing
+                .as_ref()
+                .map(|m| m.title.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| {
             src_path
                 .file_stem()
@@ -2400,13 +2461,14 @@ where
 
         tx.execute(
             "UPDATE material
-             SET title = ?1, file_path = ?2, page_count = ?3, parse_status = ?4, lang = ?5,
-                 vision_used = ?6, vision_skipped_reason = ?7, warnings_json = ?8,
-                 text_content = ?9, updated_at = ?10
-             WHERE id = ?11",
+             SET title = ?1, file_path = ?2, sha256 = ?3, page_count = ?4, parse_status = ?5, lang = ?6,
+                 vision_used = ?7, vision_skipped_reason = ?8, warnings_json = ?9,
+                 text_content = ?10, updated_at = ?11
+             WHERE id = ?12",
             params![
                 final_title,
                 dest_file.to_string_lossy().as_ref(),
+                sha256,
                 page_count,
                 ParseStatus::Ready.as_str(),
                 doctree.lang,

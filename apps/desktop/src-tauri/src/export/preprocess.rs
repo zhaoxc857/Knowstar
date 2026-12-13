@@ -11,6 +11,7 @@ use crate::tasks::ResolvedChunk;
 pub enum PreprocessTarget {
     Markdown,
     MarkdownZip,
+    ObsidianMarkdown,
     PandocDocx,
     PandocTypst,
 }
@@ -42,13 +43,22 @@ enum CalloutKind {
 }
 
 impl CalloutKind {
-    fn from_marker(token: &str) -> Option<Self> {
+    fn from_marker_ext(token: &str) -> Option<(Self, bool)> {
         match token.to_ascii_uppercase().as_str() {
-            "NOTE" => Some(Self::Note),
-            "TIP" => Some(Self::Tip),
-            "IMPORTANT" => Some(Self::Important),
-            "WARNING" => Some(Self::Warning),
-            "CAUTION" => Some(Self::Caution),
+            "NOTE" => Some((Self::Note, true)),
+            "TIP" => Some((Self::Tip, true)),
+            "IMPORTANT" => Some((Self::Important, true)),
+            "WARNING" => Some((Self::Warning, true)),
+            "CAUTION" => Some((Self::Caution, true)),
+            "ABSTRACT" | "SUMMARY" | "TLDR" | "INFO" | "TODO" | "EXAMPLE" | "QUOTE" | "CITE" => {
+                Some((Self::Note, false))
+            }
+            "HINT" | "SUCCESS" | "CHECK" | "DONE" => Some((Self::Tip, false)),
+            "QUESTION" | "HELP" | "FAQ" => Some((Self::Important, false)),
+            "ATTENTION" => Some((Self::Warning, false)),
+            "FAILURE" | "FAIL" | "MISSING" | "DANGER" | "ERROR" | "BUG" => {
+                Some((Self::Caution, false))
+            }
             _ => None,
         }
     }
@@ -301,6 +311,304 @@ fn escape_obvious_currency_dollars(segment: &str) -> String {
     out
 }
 
+fn repair_asymmetric_inline_math_dollars(segment: &str) -> String {
+    if !segment.contains("$$") {
+        return segment.to_string();
+    }
+    let bytes = segment.as_bytes();
+    let mut math_runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += next_escaped_advance(segment, i);
+            continue;
+        }
+        if bytes[i] == b'$' {
+            let run = count_repeating(bytes, i, b'$');
+            if run == 1 || run == 2 {
+                math_runs.push((i, run));
+            }
+            i += run;
+            continue;
+        }
+        i += segment[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+
+    let mut ones = 0usize;
+    let mut twos = 0usize;
+    for &(_, len) in &math_runs {
+        if len == 1 {
+            ones += 1;
+        } else {
+            twos += 1;
+        }
+    }
+    if ones == 0 || twos == 0 {
+        return segment.to_string();
+    }
+
+    let mut collapse_indices: Vec<usize> = Vec::new();
+    let mut ones_seen = 0usize;
+    let mut p = 0usize;
+    while p < math_runs.len() {
+        if math_runs[p].1 == 1 {
+            ones_seen += 1;
+            p += 1;
+            continue;
+        }
+        let mut q = p;
+        while q < math_runs.len() && math_runs[q].1 == 2 {
+            q += 1;
+        }
+        let group_len = q - p;
+        if group_len % 2 == 1 {
+            let open_parity = (ones_seen + collapse_indices.len()) % 2;
+            let pick = if open_parity == 1 {
+                math_runs[p].0
+            } else {
+                math_runs[q - 1].0
+            };
+            collapse_indices.push(pick);
+        }
+        p = q;
+    }
+
+    if collapse_indices.is_empty() || !(ones + collapse_indices.len()).is_multiple_of(2) {
+        return segment.to_string();
+    }
+
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0usize;
+    for idx in collapse_indices {
+        out.push_str(&segment[cursor..idx]);
+        out.push('$');
+        cursor = idx + 2;
+    }
+    out.push_str(&segment[cursor..]);
+    out
+}
+
+fn find_first_unescaped_dollar_run_outside_code(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let ticks = count_repeating(bytes, i, b'`');
+            if let Some(close_pos) = find_closing_ticks(bytes, i + ticks, ticks) {
+                i = close_pos + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            i += next_escaped_advance(line, i);
+            continue;
+        }
+        if bytes[i] == b'$' {
+            let run = count_repeating(bytes, i, b'$');
+            return Some((i, run));
+        }
+        i += line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    None
+}
+
+fn count_blockquote_depth(prefix: &str) -> usize {
+    prefix.bytes().filter(|&b| b == b'>').count()
+}
+
+fn strip_leading_blockquote_depth(line: &str, depth: usize) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..depth {
+        let bytes = rest.as_bytes();
+        let mut k = 0usize;
+        while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+            k += 1;
+        }
+        if k >= bytes.len() || bytes[k] != b'>' {
+            return None;
+        }
+        k += 1;
+        if k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+            k += 1;
+        }
+        rest = &rest[k..];
+    }
+    Some(rest)
+}
+
+fn has_callout_prefix(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut saw_gt = false;
+    loop {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            saw_gt = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_gt {
+        return false;
+    }
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if !line[i..].starts_with("[!") {
+        return false;
+    }
+    let after_bang = &bytes[i + 2..];
+    let alpha_len = after_bang
+        .iter()
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    alpha_len >= 2 && after_bang.get(alpha_len) == Some(&b']')
+}
+
+fn has_html_img_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'<'
+            && s.get(i + 1..i + 4)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+            && bytes
+                .get(i + 4)
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_gfm_table_delimiter_line(unquoted: &str) -> bool {
+    let trimmed = unquoted.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    let has_leading_pipe = trimmed.starts_with('|');
+    let has_trailing_pipe = trimmed.ends_with('|') && !trimmed.ends_with("\\|");
+    let mut core = if has_leading_pipe {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
+    if has_trailing_pipe && core.ends_with('|') {
+        core = &core[..core.len() - 1];
+    }
+    let cells: Vec<&str> = core.split('|').map(str::trim).collect();
+    if cells.is_empty() {
+        return false;
+    }
+    let valid_cell = |c: &str, min_dashes: usize| -> bool {
+        if c.is_empty() {
+            return false;
+        }
+        let inner = c.trim_start_matches(':').trim_end_matches(':');
+        inner.len() >= min_dashes && inner.bytes().all(|b| b == b'-')
+    };
+    if cells.len() == 1 {
+        return has_leading_pipe && has_trailing_pipe && valid_cell(cells[0], 3);
+    }
+    cells.iter().all(|c| valid_cell(c, 1))
+}
+
+fn is_thematic_break_line(rest_after_ws: &str) -> bool {
+    let trimmed = rest_after_ws.trim_end();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let first = trimmed.as_bytes()[0];
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b == first || b == b' ' || b == b'\t')
+        && trimmed.bytes().filter(|&b| b == first).count() >= 3
+}
+
+fn is_display_math_hard_boundary(
+    lines: &[&str],
+    j: usize,
+    cont_prefix: &str,
+    bq_depth: usize,
+) -> bool {
+    let raw = lines[j];
+    if has_callout_prefix(raw) {
+        return true;
+    }
+    let Some(unquoted) = strip_leading_blockquote_depth(raw, bq_depth) else {
+        return true;
+    };
+    if unquoted.trim().is_empty() {
+        return true;
+    }
+    if parse_fence_open(unquoted.trim_start()).is_some() {
+        return true;
+    }
+    let after_cont = raw.strip_prefix(cont_prefix).unwrap_or(unquoted);
+    let lead_ws = after_cont
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    if lead_ws <= 3 {
+        let rest_after_ws = &after_cont[lead_ws..];
+        if rest_after_ws.starts_with('#') {
+            let hashes = rest_after_ws.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes)
+                && rest_after_ws
+                    .as_bytes()
+                    .get(hashes)
+                    .is_none_or(|&b| b == b' ' || b == b'\t')
+            {
+                return true;
+            }
+        }
+        if is_thematic_break_line(rest_after_ws) {
+            return true;
+        }
+        if rest_after_ws.starts_with(":::") {
+            return true;
+        }
+    }
+    if unquoted.contains("![") || has_html_img_prefix(unquoted) {
+        return true;
+    }
+    if unquoted.contains('|')
+        && j + 1 < lines.len()
+        && let Some(next_unq) = strip_leading_blockquote_depth(lines[j + 1], bq_depth)
+        && is_gfm_table_delimiter_line(next_unq)
+    {
+        return true;
+    }
+    false
+}
+
+fn format_display_math_continuation_line(
+    raw_mid: &str,
+    cont_prefix: &str,
+    bq_depth: usize,
+) -> String {
+    if cont_prefix.is_empty() || raw_mid.starts_with(cont_prefix) {
+        return raw_mid.to_string();
+    }
+    let unquoted = strip_leading_blockquote_depth(raw_mid, bq_depth).unwrap_or(raw_mid);
+    let trimmed = unquoted.trim_start();
+    if trimmed.is_empty() {
+        cont_prefix.trim_end().to_string()
+    } else {
+        format!("{cont_prefix}{trimmed}")
+    }
+}
+
 fn is_structural_markdown_boundary(after_prefix: &str) -> bool {
     let trimmed = after_prefix.trim();
     if trimmed.is_empty() {
@@ -312,20 +620,12 @@ fn is_structural_markdown_boundary(after_prefix: &str) -> bool {
             && trimmed
                 .as_bytes()
                 .get(hashes)
-                .is_some_and(|&b| b == b' ' || b == b'\t')
+                .is_none_or(|&b| b == b' ' || b == b'\t')
         {
             return true;
         }
     }
-    if trimmed.len() >= 3
-        && (trimmed.bytes().all(|b| b == b'-' || b == b' ')
-            || trimmed.bytes().all(|b| b == b'*' || b == b' ')
-            || trimmed.bytes().all(|b| b == b'_' || b == b' '))
-        && trimmed.bytes().filter(|b| !b.is_ascii_whitespace()).count() >= 3
-    {
-        return true;
-    }
-    false
+    is_thematic_break_line(trimmed)
 }
 
 fn normalize_inline_math_line(line: &str) -> String {
@@ -349,7 +649,8 @@ fn normalize_inline_math_line(line: &str) -> String {
         let step2 = replace_delimited_math(&step1, "\\[", "\\]", "$$");
         let step3 = replace_delimited_math(&step2, "\\(", "\\)", "$");
         let step4 = escape_obvious_currency_dollars(&step3);
-        dst.push_str(&step4);
+        let step5 = repair_asymmetric_inline_math_dollars(&step4);
+        dst.push_str(&step5);
     };
 
     while i < bytes.len() {
@@ -595,7 +896,9 @@ pub fn repair_json_latex_control_chars(input: &str) -> String {
 }
 
 /// Normalizes LLM-generated KnowStar Doc Markdown deterministically:
+/// - Normalizes non-standalone `$$` display math blocks and bounds unclosed `$$`
 /// - Converts `\(...\)` and `\[...\]` (including multi-line and blockquoted) to `$...$` / `$$...$$`
+/// - Repairs asymmetric single-line inline math (`$ ... $$` / `$$ ... $`)
 /// - Rescues standalone `$\left[[cite:id|label]\right]$` wrappers to `[[cite:id|label]]`
 /// - Labels bare Mermaid fences as ```` ```mermaid ````
 ///
@@ -617,7 +920,6 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut prev_blank = true;
-    let mut open_display_math_prefix: Option<String> = None;
 
     while i < lines.len() {
         let line = lines[i];
@@ -625,9 +927,6 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
 
         // 1. Fenced code blocks
         if let Some((fence_ch, fence_len, info)) = parse_fence_open(trimmed_start) {
-            if let Some(math_prefix) = open_display_math_prefix.take() {
-                out.push(format!("{math_prefix}$$"));
-            }
             let mut body = Vec::new();
             let mut j = i + 1;
             let mut closed = false;
@@ -664,10 +963,7 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
         }
 
         // 2. Indented code blocks
-        if open_display_math_prefix.is_none()
-            && prev_blank
-            && (line.starts_with("    ") || line.starts_with('\t'))
-        {
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
             out.push(line.to_string());
             let mut j = i + 1;
             while j < lines.len() {
@@ -684,30 +980,127 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
             continue;
         }
 
-        // 3. Standalone `$$` display math block tracking (prevents unclosed `$$` from swallowing later headings/sections)
+        // 3. Bounded-lookahead `$$` display math normalizer (R8-01 & R8-02)
         let (open_prefix, cont_prefix, after_prefix) = split_math_line_prefix(line);
-        if after_prefix.trim() == "$$" {
-            if open_display_math_prefix.is_some() {
-                open_display_math_prefix = None;
-            } else {
-                open_display_math_prefix = Some(cont_prefix.clone());
-            }
-            out.push(line.to_string());
-            prev_blank = false;
-            i += 1;
-            continue;
-        }
-        if open_display_math_prefix.is_some() {
-            if is_structural_markdown_boundary(after_prefix) {
-                if let Some(math_prefix) = open_display_math_prefix.take() {
-                    out.push(format!("{math_prefix}$$"));
+        if let Some(after_open) = after_prefix.strip_prefix("$$")
+            && !after_open.starts_with('$')
+        {
+            let first_run = find_first_unescaped_dollar_run_outside_code(after_open);
+            if let Some((close_idx, 2)) = first_run {
+                // Case A: Same-line `$$ <inner> $$ [<trailing>]`
+                let inner = &after_open[..close_idx];
+                let trailing = &after_open[close_idx + 2..];
+                if trailing.trim().is_empty() {
+                    out.push(format!("{open_prefix}$${inner}$$"));
+                } else if !inner.trim().is_empty() {
+                    out.push(format!("{open_prefix}$$"));
+                    out.push(format!("{cont_prefix}{}", inner.trim()));
+                    out.push(format!("{cont_prefix}$$"));
+                    out.push(format!(
+                        "{cont_prefix}{}",
+                        normalize_inline_math_line(trailing.trim())
+                    ));
+                } else {
+                    out.push(normalize_inline_math_line(line));
                 }
-            } else {
-                out.push(line.to_string());
-                prev_blank = line.trim().is_empty();
                 i += 1;
+                prev_blank = false;
                 continue;
             }
+
+            if first_run.is_none() {
+                // Case B: Multi-line `$$` or `$$ <firstLineFormula>` (no `$` on opening line)
+                let bq_depth = count_blockquote_depth(&cont_prefix);
+                let mut j = i + 1;
+                let mut closed = false;
+
+                while j < lines.len() {
+                    if is_display_math_hard_boundary(&lines, j, &cont_prefix, bq_depth) {
+                        break;
+                    }
+                    let has_full_cont =
+                        !cont_prefix.is_empty() && lines[j].starts_with(&cont_prefix);
+                    let line_body = if has_full_cont {
+                        &lines[j][cont_prefix.len()..]
+                    } else {
+                        strip_leading_blockquote_depth(lines[j], bq_depth)
+                            .unwrap_or(lines[j])
+                            .trim_start()
+                    };
+                    if let Some((close_pos, 2)) =
+                        find_first_unescaped_dollar_run_outside_code(line_body)
+                    {
+                        let before_close = if has_full_cont {
+                            line_body[..close_pos].trim_end()
+                        } else {
+                            line_body[..close_pos].trim()
+                        };
+                        let after_close = line_body[close_pos + 2..].trim();
+
+                        out.push(format!("{open_prefix}$$"));
+                        if !after_open.trim().is_empty() {
+                            out.push(format!("{cont_prefix}{}", after_open.trim()));
+                        }
+                        for &mid in &lines[i + 1..j] {
+                            out.push(format_display_math_continuation_line(
+                                mid,
+                                &cont_prefix,
+                                bq_depth,
+                            ));
+                        }
+                        if !before_close.trim().is_empty() {
+                            out.push(format!("{cont_prefix}{before_close}"));
+                        }
+                        out.push(format!("{cont_prefix}$$"));
+                        if !after_close.is_empty() {
+                            out.push(format!(
+                                "{cont_prefix}{}",
+                                normalize_inline_math_line(after_close)
+                            ));
+                        }
+                        i = j + 1;
+                        prev_blank = false;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+
+                if closed {
+                    continue;
+                }
+
+                if !after_open.trim().is_empty() {
+                    out.push(format!(
+                        "{open_prefix}\\$\\${}",
+                        normalize_inline_math_line(after_open)
+                    ));
+                    i += 1;
+                    prev_blank = false;
+                    continue;
+                }
+
+                if j == i + 1 {
+                    out.push(format!("{open_prefix}\\$\\$"));
+                    i += 1;
+                    prev_blank = false;
+                    continue;
+                }
+
+                out.push(format!("{open_prefix}$$"));
+                for &mid in &lines[i + 1..j] {
+                    out.push(format_display_math_continuation_line(
+                        mid,
+                        &cont_prefix,
+                        bq_depth,
+                    ));
+                }
+                out.push(format!("{cont_prefix}$$"));
+                i = j;
+                prev_blank = false;
+                continue;
+            }
+            // Case C: `after_open` has a single `$` (e.g. `$$x = 1$`) -> fall through to `normalize_inline_math_line`
         }
 
         // 4. Multi-line `\[ ... \]` display math (including blockquote `> ` and list prefixes)
@@ -715,14 +1108,22 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
             if let Some(close_pos) = after_open.find("\\]") {
                 let inner = after_open[..close_pos].trim();
                 let rest = &after_open[close_pos + 2..];
-                out.push(format!(
-                    "{open_prefix}$${inner}$${}",
-                    normalize_inline_math_line(rest)
-                ));
+                if rest.trim().is_empty() {
+                    out.push(format!("{open_prefix}$${inner}$${rest}"));
+                } else {
+                    out.push(format!("{open_prefix}$$"));
+                    out.push(format!("{cont_prefix}{inner}"));
+                    out.push(format!("{cont_prefix}$$"));
+                    out.push(format!(
+                        "{cont_prefix}{}",
+                        normalize_inline_math_line(rest.trim())
+                    ));
+                }
                 i += 1;
                 prev_blank = false;
                 continue;
             }
+            let bq_depth = count_blockquote_depth(&cont_prefix);
             let mut close_line_idx: Option<(usize, usize)> = None;
             for (j, cand) in lines.iter().enumerate().skip(i + 1) {
                 let cand_unquoted = strip_leading_blockquote_prefixes(cand).trim_start();
@@ -740,18 +1141,11 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
                     out.push(format!("{cont_prefix}{}", after_open.trim()));
                 }
                 for &mid in &lines[i + 1..close_idx] {
-                    if !cont_prefix.is_empty() && !mid.starts_with(&cont_prefix) {
-                        let stripped_mid = if cont_prefix.contains('>') {
-                            strip_leading_blockquote_prefixes(mid)
-                        } else {
-                            mid
-                        };
-                        if !stripped_mid.trim().is_empty() {
-                            out.push(format!("{cont_prefix}{stripped_mid}"));
-                            continue;
-                        }
-                    }
-                    out.push(mid.to_string());
+                    out.push(format_display_math_continuation_line(
+                        mid,
+                        &cont_prefix,
+                        bq_depth,
+                    ));
                 }
                 let close_line = lines[close_idx];
                 let before_close_stripped =
@@ -759,11 +1153,14 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
                 if !before_close_stripped.is_empty() {
                     out.push(format!("{cont_prefix}{before_close_stripped}"));
                 }
-                let after_close = &close_line[close_pos + 2..];
-                out.push(format!(
-                    "{cont_prefix}$${}",
-                    normalize_inline_math_line(after_close)
-                ));
+                let after_close = close_line[close_pos + 2..].trim();
+                out.push(format!("{cont_prefix}$$"));
+                if !after_close.is_empty() {
+                    out.push(format!(
+                        "{cont_prefix}{}",
+                        normalize_inline_math_line(after_close)
+                    ));
+                }
                 i = close_idx + 1;
                 prev_blank = false;
                 continue;
@@ -776,6 +1173,449 @@ pub fn normalize_knowstar_markdown(input: &str) -> String {
     }
 
     out.join("\n")
+}
+
+fn is_verbatim_brace_latex_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "text"
+            | "textbf"
+            | "textit"
+            | "textrm"
+            | "textsf"
+            | "texttt"
+            | "textup"
+            | "textsl"
+            | "textsc"
+            | "mathrm"
+            | "mathbf"
+            | "mathsf"
+            | "mathtt"
+            | "mbox"
+            | "hbox"
+            | "operatorname"
+            | "begin"
+            | "end"
+    )
+}
+
+fn is_excluded_post_script_latex_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "right"
+            | "end"
+            | "middle"
+            | "big"
+            | "Big"
+            | "bigg"
+            | "Bigg"
+            | "bigr"
+            | "Bigr"
+            | "biggr"
+            | "Biggr"
+            | "bigm"
+            | "Bigm"
+            | "biggm"
+            | "Biggm"
+            | "quad"
+            | "qquad"
+            | "limits"
+            | "nolimits"
+            | "notag"
+            | "nonumber"
+            | "label"
+            | "tag"
+            | "hline"
+            | "cr"
+    )
+}
+
+fn find_matching_latex_brace(src: &str, open_brace_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_brace_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut k = open_brace_idx + 1;
+    let mut depth = 1usize;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' {
+            k += next_escaped_advance(src, k);
+            continue;
+        }
+        if bytes[k] == b'%' {
+            while k < bytes.len() && bytes[k] != b'\n' {
+                k += 1;
+            }
+            continue;
+        }
+        if bytes[k] == b'{' {
+            depth += 1;
+            k += 1;
+            continue;
+        }
+        if bytes[k] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(k);
+            }
+            k += 1;
+            continue;
+        }
+        k += src[k..].chars().next().map(char::len_utf8).unwrap_or(1);
+    }
+    None
+}
+
+fn sanitize_latex_math_inner(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
+
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                out.push('\\');
+                break;
+            }
+            if !bytes[i + 1].is_ascii_alphabetic() {
+                let step = next_escaped_advance(src, i);
+                out.push_str(&src[i..i + step]);
+                i += step;
+                continue;
+            }
+            let mut cmd_end = i + 1;
+            while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                cmd_end += 1;
+            }
+            let cmd = &src[i + 1..cmd_end];
+            if is_verbatim_brace_latex_cmd(cmd) {
+                out.push('\\');
+                out.push_str(cmd);
+                i = cmd_end;
+                if cmd == "operatorname" && bytes.get(i) == Some(&b'*') {
+                    out.push('*');
+                    i += 1;
+                }
+                let ws_start = i;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                out.push_str(&src[ws_start..i]);
+                if bytes.get(i) == Some(&b'{')
+                    && let Some(close_brace) = find_matching_latex_brace(src, i)
+                {
+                    out.push_str(&src[i..=close_brace]);
+                    i = close_brace + 1;
+                }
+                continue;
+            }
+            out.push('\\');
+            match cmd {
+                "bm" => out.push_str("boldsymbol"),
+                "mathbbm" => out.push_str("mathbb"),
+                _ => out.push_str(cmd),
+            }
+            i = cmd_end;
+            continue;
+        }
+
+        if bytes[i] == b'{' {
+            if let Some(close_brace) = find_matching_latex_brace(src, i) {
+                out.push('{');
+                out.push_str(&sanitize_latex_math_inner(&src[i + 1..close_brace]));
+                out.push('}');
+                i = close_brace + 1;
+                continue;
+            }
+            out.push('{');
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'^' || bytes[i] == b'_' {
+            loop {
+                out.push(bytes[i] as char);
+                i += 1;
+                let ws_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                out.push_str(&src[ws_start..i]);
+                if i >= bytes.len() {
+                    break;
+                }
+
+                if bytes[i] == b'{' {
+                    if let Some(close_brace) = find_matching_latex_brace(src, i) {
+                        out.push('{');
+                        out.push_str(&sanitize_latex_math_inner(&src[i + 1..close_brace]));
+                        out.push('}');
+                        i = close_brace + 1;
+                    } else {
+                        out.push('{');
+                        i += 1;
+                        break;
+                    }
+                } else if bytes[i] == b'\\' {
+                    if i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+                        let mut cmd_end = i + 1;
+                        while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                            cmd_end += 1;
+                        }
+                        let cmd = &src[i + 1..cmd_end];
+                        let is_verbatim = is_verbatim_brace_latex_cmd(cmd);
+                        out.push('\\');
+                        match cmd {
+                            "bm" => out.push_str("boldsymbol"),
+                            "mathbbm" => out.push_str("mathbb"),
+                            _ => out.push_str(cmd),
+                        }
+                        i = cmd_end;
+                        if cmd == "operatorname" && bytes.get(i) == Some(&b'*') {
+                            out.push('*');
+                            i += 1;
+                        }
+                        while bytes.get(i) == Some(&b'{') {
+                            let Some(close_brace) = find_matching_latex_brace(src, i) else {
+                                break;
+                            };
+                            if is_verbatim {
+                                out.push_str(&src[i..=close_brace]);
+                            } else {
+                                out.push('{');
+                                out.push_str(&sanitize_latex_math_inner(&src[i + 1..close_brace]));
+                                out.push('}');
+                            }
+                            i = close_brace + 1;
+                        }
+                    } else {
+                        let step = next_escaped_advance(src, i);
+                        out.push_str(&src[i..i + step]);
+                        i += step;
+                    }
+                } else {
+                    let ch = src[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+
+                let mut peek = i;
+                while peek < bytes.len() && matches!(bytes[peek], b' ' | b'\t') {
+                    peek += 1;
+                }
+                if peek < bytes.len() && (bytes[peek] == b'^' || bytes[peek] == b'_') {
+                    out.push_str(&src[i..peek]);
+                    i = peek;
+                    continue;
+                }
+                break;
+            }
+
+            if !src[i..].starts_with("{}") {
+                let mut peek = i;
+                while peek < bytes.len() && bytes[peek].is_ascii_whitespace() {
+                    peek += 1;
+                }
+                let needs_empty_group = if peek < bytes.len() && bytes[peek].is_ascii_alphanumeric()
+                {
+                    true
+                } else if peek + 1 < bytes.len()
+                    && bytes[peek] == b'\\'
+                    && bytes[peek + 1].is_ascii_alphabetic()
+                {
+                    let mut cmd_end = peek + 1;
+                    while cmd_end < bytes.len() && bytes[cmd_end].is_ascii_alphabetic() {
+                        cmd_end += 1;
+                    }
+                    let next_cmd = &src[peek + 1..cmd_end];
+                    !is_excluded_post_script_latex_cmd(next_cmd)
+                } else {
+                    false
+                };
+                if needs_empty_group {
+                    out.push_str("{}");
+                }
+            }
+            continue;
+        }
+
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn sanitize_latex_math_on_line(line: &str) -> String {
+    if !line.contains('$') {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            let ticks = count_repeating(bytes, idx, b'`');
+            if let Some(close_pos) = find_closing_ticks(bytes, idx + ticks, ticks) {
+                out.push_str(&line[idx..close_pos + ticks]);
+                idx = close_pos + ticks;
+                continue;
+            }
+            out.push_str(&line[idx..idx + ticks]);
+            idx += ticks;
+            continue;
+        }
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            let step = next_escaped_advance(line, idx);
+            out.push_str(&line[idx..idx + step]);
+            idx += step;
+            continue;
+        }
+        if bytes[idx] == b'$' {
+            let dlen = count_repeating(bytes, idx, b'$');
+            if dlen <= 2
+                && let Some(close_pos) = find_closing_math(line, idx + dlen, dlen)
+            {
+                let inner = &line[idx + dlen..close_pos];
+                out.push_str(&line[idx..idx + dlen]);
+                out.push_str(&sanitize_latex_math_inner(inner));
+                out.push_str(&line[close_pos..close_pos + dlen]);
+                idx = close_pos + dlen;
+                continue;
+            }
+            out.push_str(&line[idx..idx + dlen]);
+            idx += dlen;
+            continue;
+        }
+        let ch = line[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn sanitize_latex_math_for_pandoc_typst(markdown: &str) -> String {
+    if !markdown.contains('$') {
+        return markdown.to_string();
+    }
+    let has_trailing_newline = markdown.ends_with('\n');
+    let body = if has_trailing_newline {
+        &markdown[..markdown.len() - 1]
+    } else {
+        markdown
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut prev_blank = true;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed_start = line.trim_start();
+
+        if let Some((fence_ch, fence_len, _)) = parse_fence_open(trimmed_start) {
+            out.push(line.to_string());
+            let mut j = i + 1;
+            while j < lines.len() {
+                out.push(lines[j].to_string());
+                if is_fence_close(lines[j].trim_start(), fence_ch, fence_len) {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            prev_blank = false;
+            continue;
+        }
+
+        if prev_blank && (line.starts_with("    ") || line.starts_with('\t')) {
+            out.push(line.to_string());
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next = lines[j];
+                if next.trim().is_empty() || next.starts_with("    ") || next.starts_with('\t') {
+                    out.push(next.to_string());
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            prev_blank = false;
+            continue;
+        }
+
+        let (_, cont_prefix, after_prefix) = split_math_line_prefix(line);
+        if after_prefix.trim() == "$$" {
+            let mut close_idx = None;
+            let mut j = i + 1;
+            while j < lines.len() {
+                let cand_unquoted = strip_leading_blockquote_prefixes(lines[j]).trim_start();
+                if parse_fence_open(cand_unquoted).is_some() {
+                    break;
+                }
+                let (_, _, cand_after) = split_math_line_prefix(lines[j]);
+                if cand_after.trim() == "$$" {
+                    close_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_j) = close_idx {
+                out.push(line.to_string());
+                let mut prefixes: Vec<&str> = Vec::with_capacity(end_j - i - 1);
+                let mut bodies: Vec<&str> = Vec::with_capacity(end_j - i - 1);
+                for &mid in &lines[i + 1..end_j] {
+                    if !cont_prefix.is_empty() && mid.starts_with(&cont_prefix) {
+                        prefixes.push(&mid[..cont_prefix.len()]);
+                        bodies.push(&mid[cont_prefix.len()..]);
+                    } else if cont_prefix.contains('>') {
+                        let stripped = strip_leading_blockquote_prefixes(mid);
+                        let p_len = mid.len() - stripped.len();
+                        prefixes.push(&mid[..p_len]);
+                        bodies.push(stripped);
+                    } else {
+                        prefixes.push("");
+                        bodies.push(mid);
+                    }
+                }
+                let joined_math = bodies.join("\n");
+                let sanitized_math = sanitize_latex_math_inner(&joined_math);
+                for (idx_line, s_line) in sanitized_math.split('\n').enumerate() {
+                    let pref = prefixes.get(idx_line).copied().unwrap_or(cont_prefix.as_str());
+                    out.push(format!("{pref}{s_line}"));
+                }
+                out.push(lines[end_j].to_string());
+                i = end_j + 1;
+                prev_blank = false;
+                continue;
+            }
+        }
+
+        out.push(sanitize_latex_math_on_line(line));
+        prev_blank = line.trim().is_empty();
+        i += 1;
+    }
+
+    let mut joined = out.join("\n");
+    if has_trailing_newline {
+        joined.push('\n');
+    }
+    joined
 }
 
 impl<'a> Scanner<'a> {
@@ -826,7 +1666,9 @@ impl<'a> Scanner<'a> {
     fn markdown_academic_citations_active(&self) -> bool {
         matches!(
             self.target,
-            PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip
+            PreprocessTarget::Markdown
+                | PreprocessTarget::MarkdownZip
+                | PreprocessTarget::ObsidianMarkdown
         ) && self.include_citations
             && self.academic_bib.is_some()
     }
@@ -872,6 +1714,9 @@ impl<'a> Scanner<'a> {
         let mut result = out_lines.join("\n");
         if !result.ends_with('\n') {
             result.push('\n');
+        }
+        if self.target == PreprocessTarget::PandocTypst {
+            result = sanitize_latex_math_for_pandoc_typst(&result);
         }
         result
     }
@@ -946,7 +1791,9 @@ impl<'a> Scanner<'a> {
                 if info_lang == "mermaid" {
                     let body_str = block_body.join("\n");
                     match self.target {
-                        PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                        PreprocessTarget::Markdown
+                        | PreprocessTarget::MarkdownZip
+                        | PreprocessTarget::ObsidianMarkdown => {
                             out_lines.push(line.to_string());
                             for b in &block_body {
                                 out_lines.push((*b).to_string());
@@ -1117,8 +1964,8 @@ impl<'a> Scanner<'a> {
                 continue;
             }
 
-            // 6. GitHub-style Callout block (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION] [title])
-            if let Some((kind, custom_title)) = parse_callout_header(trimmed_start) {
+            // 6. GitHub / Obsidian-style Callout block (> [!TYPE][+|-] [title])
+            if let Some(header) = parse_callout_header(trimmed_start) {
                 let mut quote_lines = Vec::new();
                 let mut j = i + 1;
                 while j < lines.len() {
@@ -1130,7 +1977,7 @@ impl<'a> Scanner<'a> {
                         break;
                     }
                 }
-                self.emit_callout_block(kind, custom_title, &quote_lines, &mut out_lines);
+                self.emit_callout_block(header, &quote_lines, &mut out_lines);
                 i = j;
                 prev_blank = false;
                 continue;
@@ -1156,7 +2003,12 @@ impl<'a> Scanner<'a> {
                 continue;
             }
 
-            out_lines.push(self.process_inline(line));
+            let processed_line = self.process_inline(line);
+            if !trimmed.is_empty() && processed_line.trim().is_empty() {
+                i += 1;
+                continue;
+            }
+            out_lines.push(processed_line);
             prev_blank = trimmed.is_empty();
             i += 1;
         }
@@ -1166,12 +2018,13 @@ impl<'a> Scanner<'a> {
 
     fn emit_callout_block(
         &mut self,
-        kind: CalloutKind,
-        custom_title: Option<&str>,
+        header: ParsedCalloutHeader<'_>,
         raw_body: &[&str],
         out_lines: &mut Vec<String>,
     ) {
-        let title_processed = custom_title
+        let kind = header.kind;
+        let title_processed = header
+            .custom_title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|t| self.process_inline(t));
@@ -1232,12 +2085,44 @@ impl<'a> Scanner<'a> {
         }
 
         match self.target {
-            PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
-                out_lines.push(format!("> [!{}]", kind.gfm_tag()));
+            PreprocessTarget::ObsidianMarkdown => {
+                let tag = header.raw_tag.to_ascii_lowercase();
+                let fold = header
+                    .fold_marker
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
                 if let Some(title) = title_processed {
-                    out_lines.push(format!("> **{title}**"));
-                    if !body_processed.is_empty() {
+                    out_lines.push(format!("> [!{tag}]{fold} {title}"));
+                } else {
+                    out_lines.push(format!("> [!{tag}]{fold}"));
+                }
+                for line in body_processed {
+                    if line.is_empty() {
                         out_lines.push(">".to_string());
+                    } else {
+                        out_lines.push(format!("> {line}"));
+                    }
+                }
+            }
+            PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                if header.is_gfm && header.fold_marker.is_none() {
+                    out_lines.push(format!("> [!{}]", kind.gfm_tag()));
+                    if let Some(title) = title_processed {
+                        out_lines.push(format!("> **{title}**"));
+                        if !body_processed.is_empty() {
+                            out_lines.push(">".to_string());
+                        }
+                    }
+                } else {
+                    let tag = header.raw_tag.to_ascii_lowercase();
+                    let fold = header
+                        .fold_marker
+                        .map(|c| c.to_string())
+                        .unwrap_or_default();
+                    if let Some(title) = title_processed {
+                        out_lines.push(format!("> [!{tag}]{fold} {title}"));
+                    } else {
+                        out_lines.push(format!("> [!{tag}]{fold}"));
                     }
                 }
                 for line in body_processed {
@@ -1287,7 +2172,9 @@ impl<'a> Scanner<'a> {
             };
 
             match self.target {
-                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                PreprocessTarget::Markdown
+                | PreprocessTarget::MarkdownZip
+                | PreprocessTarget::ObsidianMarkdown => {
                     out_lines.push(format!("> {header} {}", self.process_inline(&q.stem)));
                     if !q.options.is_empty() {
                         out_lines.push(">".to_string());
@@ -1811,7 +2698,9 @@ impl<'a> Scanner<'a> {
             || path_token.starts_with('#')
         {
             return match self.target {
-                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                PreprocessTarget::Markdown
+                | PreprocessTarget::MarkdownZip
+                | PreprocessTarget::ObsidianMarkdown => {
                     format!("![{alt}]({dest_trimmed})")
                 }
                 PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
@@ -1823,7 +2712,9 @@ impl<'a> Scanner<'a> {
 
         if lower.starts_with("data:") {
             return match self.target {
-                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                PreprocessTarget::Markdown
+                | PreprocessTarget::MarkdownZip
+                | PreprocessTarget::ObsidianMarkdown => {
                     if lower.starts_with("data:image/svg")
                         && super::image_util::process_typst_data_uri(path_token).is_err()
                     {
@@ -1961,7 +2852,9 @@ impl<'a> Scanner<'a> {
                     };
                     (adjusted_name, prepared.transcoded_png)
                 }
-                PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => (base_file_name, None),
+                PreprocessTarget::Markdown
+                | PreprocessTarget::MarkdownZip
+                | PreprocessTarget::ObsidianMarkdown => (base_file_name, None),
             };
 
             let rel = format!("assets/{next_idx}_{file_name}");
@@ -1978,6 +2871,7 @@ impl<'a> Scanner<'a> {
 
         let rewritten_dest = match self.target {
             PreprocessTarget::MarkdownZip
+            | PreprocessTarget::ObsidianMarkdown
             | PreprocessTarget::PandocDocx
             | PreprocessTarget::PandocTypst => rel_path,
             PreprocessTarget::Markdown => {
@@ -2642,20 +3536,43 @@ fn strip_blockquote_prefix(trimmed_start: &str) -> Option<&str> {
     }
 }
 
-fn parse_callout_header(trimmed_start: &str) -> Option<(CalloutKind, Option<&str>)> {
+struct ParsedCalloutHeader<'a> {
+    kind: CalloutKind,
+    raw_tag: &'a str,
+    is_gfm: bool,
+    fold_marker: Option<char>,
+    custom_title: Option<&'a str>,
+}
+
+fn parse_callout_header(trimmed_start: &str) -> Option<ParsedCalloutHeader<'_>> {
     let after_gt = strip_blockquote_prefix(trimmed_start)?.trim_start();
     if !after_gt.starts_with("[!") {
         return None;
     }
     let close_bracket = after_gt.find(']')?;
     let marker = &after_gt[2..close_bracket];
-    let kind = CalloutKind::from_marker(marker)?;
-    let rest = &after_gt[close_bracket + 1..];
+    let (kind, is_gfm) = CalloutKind::from_marker_ext(marker)?;
+    let mut rest = &after_gt[close_bracket + 1..];
+    let fold_marker = if let Some(after_fold) = rest.strip_prefix('+') {
+        rest = after_fold;
+        Some('+')
+    } else if let Some(after_fold) = rest.strip_prefix('-') {
+        rest = after_fold;
+        Some('-')
+    } else {
+        None
+    };
     if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
         return None;
     }
     let title = rest.trim();
-    Some((kind, if title.is_empty() { None } else { Some(title) }))
+    Some(ParsedCalloutHeader {
+        kind,
+        raw_tag: marker,
+        is_gfm,
+        fold_marker,
+        custom_title: if title.is_empty() { None } else { Some(title) },
+    })
 }
 
 fn count_repeating(bytes: &[u8], start: usize, target: u8) -> usize {
@@ -3274,6 +4191,23 @@ mod tests {
             None,
         );
         assert!(md_out.markdown.contains("> [!NOTE]\n> **Custom Note Title**\n>\n> Body one"));
+
+        let obs_md = concat!(
+            "> [!abstract]- Executive Summary\n> Folded body\n\n",
+            "> [!question]+ Open Problem\n> Expanded body\n\n",
+            "> [!NOTE] Custom Note Title\n> Body one\n",
+        );
+        let obs_out = preprocess_knowstar_doc(
+            obs_md,
+            &HashMap::new(),
+            true,
+            "en-US",
+            PreprocessTarget::ObsidianMarkdown,
+            None,
+        );
+        assert!(obs_out.markdown.contains("> [!abstract]- Executive Summary\n> Folded body"));
+        assert!(obs_out.markdown.contains("> [!question]+ Open Problem\n> Expanded body"));
+        assert!(obs_out.markdown.contains("> [!note] Custom Note Title\n> Body one"));
     }
 
     #[test]
@@ -3356,8 +4290,8 @@ mod tests {
             "must not leak raw chunk UUID: {}",
             with_cites.markdown
         );
-        assert!(with_cites.markdown.contains("$$a^2 + b^2 = c^2$$ [p.12][1]"));
-        assert!(with_cites.markdown.contains("$$\nx^2\n$$ [p.13][1]"));
+        assert!(with_cites.markdown.contains("$$\na^2 + b^2 = c^2\n$$\n[p.12][1]"));
+        assert!(with_cites.markdown.contains("$$\nx^2\n$$\n[p.13][1]"));
         assert!(with_cites.markdown.contains("## References"));
 
         let without_cites = preprocess_knowstar_doc(
@@ -3373,7 +4307,7 @@ mod tests {
             "must not leak raw chunk UUID when include_citations=false: {}",
             without_cites.markdown
         );
-        assert!(without_cites.markdown.contains("$$a^2 + b^2 = c^2$$\n"));
+        assert!(without_cites.markdown.contains("$$\na^2 + b^2 = c^2\n$$\n"));
         assert!(without_cites.markdown.contains("$$\nx^2\n$$\n"));
         assert!(!without_cites.markdown.contains("## References"));
     }
@@ -3481,6 +4415,7 @@ mod tests {
             for target in [
                 PreprocessTarget::Markdown,
                 PreprocessTarget::MarkdownZip,
+                PreprocessTarget::ObsidianMarkdown,
                 PreprocessTarget::PandocDocx,
                 PreprocessTarget::PandocTypst,
             ] {
@@ -3505,7 +4440,9 @@ mod tests {
                 assert!(!out.markdown.contains("![Dir]"));
                 assert!(out.markdown.contains(&format!("![InlineValid]({valid_data_png})")));
                 match target {
-                    PreprocessTarget::Markdown | PreprocessTarget::MarkdownZip => {
+                    PreprocessTarget::Markdown
+                    | PreprocessTarget::MarkdownZip
+                    | PreprocessTarget::ObsidianMarkdown => {
                         assert!(out.markdown.contains("![Remote](https://example.com/a.png)"));
                         assert!(out.markdown.contains("![Anchor](#anchor)"));
                         assert!(out.markdown.contains("![InlineInvalid](data:image/png;base64,AAAA)"));
@@ -3986,5 +4923,63 @@ mod tests {
         assert!(out.markdown.contains("[图解]"));
         assert!(out.markdown.contains("[属]"));
         assert!(out.markdown.contains("[边界]"));
+    }
+
+    #[test]
+    fn normalize_knowstar_markdown_handles_chebyshev_parity_asymmetric_inline_and_boundaries() {
+        let doc = concat!(
+            "$$ a = b\n$$\n\n",
+            "$$\n",
+            "P\\{|X-\\mu|<\\varepsilon\\}\\ge 1-\\frac{\\sigma^2}{\\varepsilon^2} $$ 证明思路 $P\\{|X-\\mu|\\ge\\varepsilon\\}\\le\\frac{\\sigma^2}{\\varepsilon^2}$ 结合 $P(A)=1-P(\\bar{A})$ 导出 [[cite:ck_1|p.42]]。\n\n",
+            "$$ c = d\n+ e $$\n\n",
+            "$$\nformula\n$$ [[cite:ck_1|p.4]]\n\n",
+            "$$ E = mc^2 $$ [[cite:ck_1|p.6]]\n\n",
+            "$$\na^2 + b^2 = c^2\n\n下一段正文\n\n",
+            "非对称 $x = 1$$ 之后 $y = 2$ 以及 $$u = 3$ 之后 $v = 4$。\n\n",
+            "```tex\n$$\nP $$ text\n```\n",
+        );
+
+        let norm = normalize_knowstar_markdown(doc);
+        assert!(norm.contains("$$\na = b\n$$"));
+        assert!(norm.contains(
+            "$$\nP\\{|X-\\mu|<\\varepsilon\\}\\ge 1-\\frac{\\sigma^2}{\\varepsilon^2}\n$$\n证明思路 $P\\{|X-\\mu|\\ge\\varepsilon\\}\\le\\frac{\\sigma^2}{\\varepsilon^2}$ 结合 $P(A)=1-P(\\bar{A})$ 导出 [[cite:ck_1|p.42]]。"
+        ));
+        assert!(norm.contains("$$\nc = d\n+ e\n$$"));
+        assert!(norm.contains("$$\nformula\n$$\n[[cite:ck_1|p.4]]"));
+        assert!(norm.contains("$$\nE = mc^2\n$$\n[[cite:ck_1|p.6]]"));
+        assert!(norm.contains("$$\na^2 + b^2 = c^2\n$$\n\n下一段正文"));
+        assert!(norm.contains("非对称 $x = 1$ 之后 $y = 2$ 以及 $u = 3$ 之后 $v = 4$。"));
+        assert!(norm.contains("```tex\n$$\nP $$ text\n```"));
+    }
+
+    #[test]
+    fn sanitize_latex_math_for_pandoc_typst_separates_scripts_rewrites_bm_and_skips_text_and_code() {
+        let md = concat!(
+            "Inline $x_k = \\frac{(-1)^k 2^k}{k},\\quad p_k = 1 / 2^k$ and $(-1)^{k} 2^k + (-1)^n n^2 + (-1)^k \\alpha_k + f(x)_i y_i + (-1)^2 2^k$.\n\n",
+            "Macros $\\bm{w}^T \\mathbbm{1}$ and text $\\text{a^k 2 and \\bm{z}} + \\mathrm{x^k 2}$.\n\n",
+            "Inline code `$(-1)^k 2^k$` untouched.\n\n",
+            "```tex\n$(-1)^k 2^k + \\bm{x}$\n```\n",
+        );
+
+        let out = preprocess_knowstar_doc(
+            md,
+            &HashMap::new(),
+            false,
+            "en-US",
+            PreprocessTarget::PandocTypst,
+            None,
+        );
+
+        assert!(out.markdown.contains("(-1)^k{} 2^k"));
+        assert!(out.markdown.contains("(-1)^{k}{} 2^k"));
+        assert!(out.markdown.contains("(-1)^n{} n^2"));
+        assert!(out.markdown.contains("(-1)^k{} \\alpha_k"));
+        assert!(out.markdown.contains("f(x)_i{} y_i"));
+        assert!(out.markdown.contains("(-1)^2{} 2^k"));
+        assert!(out.markdown.contains("$\\boldsymbol{w}^T{} \\mathbb{1}$"));
+        assert!(out.markdown.contains("\\text{a^k 2 and \\bm{z}}"));
+        assert!(out.markdown.contains("\\mathrm{x^k 2}"));
+        assert!(out.markdown.contains("`$(-1)^k 2^k$`"));
+        assert!(out.markdown.contains("```tex\n$(-1)^k 2^k + \\bm{x}$\n```"));
     }
 }

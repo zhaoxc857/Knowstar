@@ -533,6 +533,7 @@ mod driver_impl {
                             pandoc_path: None,
                             typst_path: None,
                             onboarding_completed: false,
+                            ..AppSettings::default()
                         },
                     )
                     .map_err(|e| e.to_string())?;

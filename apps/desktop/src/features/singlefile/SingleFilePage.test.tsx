@@ -480,4 +480,116 @@ describe("SingleFilePage & HomePage Quick Import", () => {
       }
     });
   });
+
+  it("auto-collapses Smart Import Capsule when ready files exist, toggles expand/collapse, auto-expands on dragover/change, and filters by file kind", async () => {
+    const standaloneFiles: Material[] = [
+      {
+        id: "m_pdf",
+        courseId: "c_imp_pdf",
+        kind: "pdf",
+        title: "Paper.pdf",
+        filePath: "/docs/Paper.pdf",
+        sha256: "k1",
+        pageCount: 10,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "m_pptx",
+        courseId: "c_imp_pptx",
+        kind: "pptx",
+        title: "Deck.pptx",
+        filePath: "/docs/Deck.pptx",
+        sha256: "k2",
+        pageCount: 20,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      {
+        id: "m_md",
+        courseId: "c_imp_md",
+        kind: "md",
+        title: "Notes.md",
+        filePath: "/docs/Notes.md",
+        sha256: "k3",
+        pageCount: 3,
+        parseStatus: "ready",
+        lang: "en",
+        visionUsed: false,
+        visionSkippedReason: null,
+        warnings: [],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "material_list") return standaloneFiles;
+      if (cmd === "course_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
+    await screen.findByText("Paper.pdf");
+
+    const capsule = screen.getByTestId("single-file-import-capsule");
+    const toggle = screen.getByTestId("single-file-import-toggle");
+    expect(capsule).toHaveAttribute("data-collapsed", "true");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(capsule).toHaveTextContent("33");
+
+    // MaterialImportPanel stays mounted in DOM without aria-hidden
+    const panel = screen.getByTestId("material-import-panel");
+    expect(panel).toBeInTheDocument();
+    expect(panel.closest("[aria-hidden='true']")).toBeNull();
+
+    // Manual toggle expand -> collapse
+    fireEvent.click(toggle);
+    expect(capsule).toHaveAttribute("data-collapsed", "false");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(toggle);
+    expect(capsule).toHaveAttribute("data-collapsed", "true");
+
+    // Dragover auto-expands
+    fireEvent.dragOver(capsule);
+    expect(capsule).toHaveAttribute("data-collapsed", "false");
+
+    // Collapse again, then fireEvent.change on path input inside MaterialImportPanel auto-expands
+    fireEvent.click(toggle);
+    expect(capsule).toHaveAttribute("data-collapsed", "true");
+    fireEvent.change(within(panel).getByLabelText("文件路径"), {
+      target: { value: "C:\\docs\\new.pdf" },
+    });
+    expect(capsule).toHaveAttribute("data-collapsed", "false");
+
+    // Kind filters: pdf / slides / docs / all
+    fireEvent.click(screen.getByTestId("single-file-filter-pdf"));
+    expect(screen.getByTestId("standalone-file-m_pdf")).toBeInTheDocument();
+    expect(screen.queryByTestId("standalone-file-m_pptx")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("standalone-file-m_md")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("single-file-filter-slides"));
+    expect(screen.getByTestId("standalone-file-m_pptx")).toBeInTheDocument();
+    expect(screen.queryByTestId("standalone-file-m_pdf")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("single-file-filter-docs"));
+    expect(screen.getByTestId("standalone-file-m_md")).toBeInTheDocument();
+    expect(screen.queryByTestId("standalone-file-m_pptx")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("single-file-filter-all"));
+    expect(screen.getByTestId("standalone-file-m_pdf")).toBeInTheDocument();
+    expect(screen.getByTestId("standalone-file-m_pptx")).toBeInTheDocument();
+    expect(screen.getByTestId("standalone-file-m_md")).toBeInTheDocument();
+  });
 });

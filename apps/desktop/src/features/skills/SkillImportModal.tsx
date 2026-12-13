@@ -1,11 +1,21 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, CheckCircle2, FileUp, FolderOpen, Loader2, Package, X } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileUp,
+  FolderOpen,
+  Globe,
+  Loader2,
+  Package,
+  X,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { Input, Label, Textarea } from "@/components/ui/form";
+import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
-import { api, type SkillDetail } from "@/lib/ipc";
+import { api, type SkillDetail, type SkillImportMdOptions } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
 
 const EXECUTABLE_SCRIPT_EXTENSIONS = new Set([
   "py",
@@ -31,6 +41,20 @@ function isExecutableScriptName(name: string): boolean {
   return EXECUTABLE_SCRIPT_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
 }
 
+const GENERIC_SKILL_FOLDER_NAMES = new Set(["skill", "skills", "readme", "index"]);
+const MAX_CLIENT_REFERENCE_BYTES = 32 * 1024;
+export const MAX_SKILL_MD_BYTES = 512 * 1024;
+
+export function detectVisionInSkillMd(md: string): boolean {
+  const normalized = md.replace(/\r\n/g, "\n").trimStart();
+  if (!normalized.startsWith("---")) return false;
+  const rest = normalized.slice(3);
+  const endIdx = rest.search(/\n(?:---|\.\.\.)\s*(?:\n|$)/);
+  if (endIdx < 0) return false;
+  const fm = rest.slice(0, endIdx);
+  return /(?:^|[{,\s])(?:role|use)\s*:\s*['"]?vision['"]?(?:\s*(?:[#},]|$))/im.test(fm);
+}
+
 export interface SkillImportModalProps {
   onClose: () => void;
   onImported: (detail: SkillDetail, opts?: { keepOpen?: boolean }) => void;
@@ -45,11 +69,24 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
   const [markdown, setMarkdown] = useState("");
   const [filename, setFilename] = useState("");
   const [loadedFileName, setLoadedFileName] = useState<string | null>(null);
+  const [urlInput, setUrlInput] = useState("");
+  const [stageOverride, setStageOverride] = useState("");
+  const [overwrite, setOverwrite] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [skippedScripts, setSkippedScripts] = useState<string[]>([]);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const buildImportOptions = (): SkillImportMdOptions | undefined => {
+    const trimmedStage = stageOverride.trim();
+    if (!overwrite && !trimmedStage) return undefined;
+    return {
+      ...(trimmedStage ? { stageOverride: trimmedStage } : {}),
+      ...(overwrite ? { overwrite: true } : {}),
+    };
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -66,6 +103,18 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
     const file = inputEl.files?.[0];
     inputEl.value = "";
     if (!file) return;
+    if (file.size > MAX_SKILL_MD_BYTES) {
+      setError(
+        errorText({
+          code: "invalid_input",
+          message: "SKILL.md exceeds maximum size (512 KiB)",
+        }),
+      );
+      setWarnings([]);
+      setSkippedScripts([]);
+      setSuccessMsg(null);
+      return;
+    }
     const text = await file.text();
     setMarkdown(text);
     setFilename(file.name);
@@ -94,7 +143,7 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
       if (typeof picked !== "string" || !picked.trim()) return;
 
       setImporting(true);
-      const res = await api.skillImportKsskill(picked.trim());
+      const res = await api.skillImportKsskill(picked.trim(), overwrite ? true : undefined);
       if (res.warnings.length > 0 || res.skippedScripts.length > 0) {
         setWarnings(res.warnings);
         setSkippedScripts(res.skippedScripts);
@@ -107,6 +156,96 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
       setError(errorText(err));
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleChooseFolder = async () => {
+    if (importing) return;
+    setError(null);
+    setWarnings([]);
+    setSkippedScripts([]);
+    setSuccessMsg(null);
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked !== "string" || !picked.trim()) return;
+      setImporting(true);
+      const res = await api.skillImportFolder(picked.trim(), overwrite ? true : undefined);
+      if (res.warnings.length > 0 || res.skippedScripts.length > 0) {
+        setWarnings(res.warnings);
+        setSkippedScripts(res.skippedScripts);
+        setSuccessMsg(t("skills.importKsskillSuccess", { name: localizedSkillName(res.skill) }));
+        onImported(res.skill, { keepOpen: true });
+      } else {
+        onImported(res.skill);
+      }
+    } catch (err) {
+      // Fallback to browser webkitdirectory input if native dialog is unavailable
+      if (typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+        folderRef.current?.click();
+      } else {
+        setError(errorText(err));
+      }
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleImportUrl = async () => {
+    const trimmed = urlInput.trim();
+    if (!trimmed || importing) return;
+    setError(null);
+    setWarnings([]);
+    setSkippedScripts([]);
+    setSuccessMsg(null);
+    setImporting(true);
+    try {
+      const res = await api.skillImportFromUrl(trimmed, buildImportOptions());
+      if (res.warnings.length > 0 || res.skippedScripts.length > 0) {
+        setWarnings(res.warnings);
+        setSkippedScripts(res.skippedScripts);
+        setSuccessMsg(t("skills.importKsskillSuccess", { name: localizedSkillName(res.skill) }));
+        onImported(res.skill, { keepOpen: true });
+      } else {
+        onImported(res.skill);
+      }
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleDrop = async (e: DragEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (importing) return;
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    const mdFile = dropped.find((f) => /\.(md|markdown|txt)$/i.test(f.name));
+    if (!mdFile) return;
+    if (mdFile.size > MAX_SKILL_MD_BYTES) {
+      setError(
+        errorText({
+          code: "invalid_input",
+          message: "SKILL.md exceeds maximum size (512 KiB)",
+        }),
+      );
+      setWarnings([]);
+      setSkippedScripts([]);
+      setSuccessMsg(null);
+      return;
+    }
+    try {
+      const text = await mdFile.text();
+      setMarkdown(text);
+      setFilename(mdFile.name);
+      setLoadedFileName(mdFile.name);
+      setError(null);
+      setWarnings([]);
+      setSkippedScripts([]);
+      setSuccessMsg(null);
+    } catch (err) {
+      setError(errorText(err));
     }
   };
 
@@ -136,6 +275,15 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
       setError(errorText({ code: "skill_invalid", message: "No SKILL.md found in selected folder" }));
       return;
     }
+    if (targetMd.size > MAX_SKILL_MD_BYTES) {
+      setError(
+        errorText({
+          code: "invalid_input",
+          message: "SKILL.md exceeds maximum size (512 KiB)",
+        }),
+      );
+      return;
+    }
 
     const foundScripts = fileList
       .map((f) => f.webkitRelativePath || f.name)
@@ -143,15 +291,60 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
 
     setImporting(true);
     try {
-      const text = await targetMd.text();
-      const relParts = (targetMd.webkitRelativePath || targetMd.name)
-        .replace(/\\/g, "/")
-        .split("/")
-        .filter(Boolean);
-      const derivedFilename = relParts.length >= 2 ? `${relParts[0]}.md` : targetMd.name;
-      const detail = await api.skillImportMd(text, derivedFilename);
+      let text = await targetMd.text();
+      const targetRel = (targetMd.webkitRelativePath || targetMd.name).replace(/\\/g, "/");
+      const relParts = targetRel.split("/").filter(Boolean);
+      const immediateParent = relParts.length >= 2 ? relParts[relParts.length - 2] : null;
+      const derivedFilename =
+        immediateParent && !GENERIC_SKILL_FOLDER_NAMES.has(immediateParent.toLowerCase())
+          ? `${immediateParent}.md`
+          : targetMd.name;
+
+      const basePrefix =
+        relParts.length >= 2 ? `${relParts.slice(0, -1).join("/")}/` : "";
+      const refFiles = fileList
+        .filter((f) => {
+          const rel = (f.webkitRelativePath || f.name).replace(/\\/g, "/");
+          if (rel === targetRel) return false;
+          const sub = basePrefix && rel.startsWith(basePrefix) ? rel.slice(basePrefix.length) : rel;
+          const lower = sub.toLowerCase();
+          return (
+            (lower.startsWith("references/") || lower.startsWith("examples/")) &&
+            /\.(md|markdown|txt)$/i.test(lower)
+          );
+        })
+        .sort((a, b) =>
+          (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name),
+        );
+
+      const folderWarnings: string[] = [];
+      let refBytes = 0;
+      for (const rf of refFiles) {
+        if (rf.size > MAX_SKILL_MD_BYTES) {
+          folderWarnings.push("skill_references_truncated");
+          break;
+        }
+        const rfText = (await rf.text()).trim();
+        if (!rfText) continue;
+        const rfRel = (rf.webkitRelativePath || rf.name).replace(/\\/g, "/");
+        const section = `\n\n---\n\n## Bundled Reference: ${rfRel}\n\n${rfText}`;
+        if (refBytes + section.length > MAX_CLIENT_REFERENCE_BYTES) {
+          folderWarnings.push("skill_references_truncated");
+          break;
+        }
+        text += section;
+        refBytes += section.length;
+      }
+
+      const detail = await api.skillImportMd(text, derivedFilename, buildImportOptions());
       if (foundScripts.length > 0) {
-        setWarnings([t("skills.scriptsDisabledWarning")]);
+        folderWarnings.unshift(t("skills.scriptsDisabledWarning"));
+      }
+      if (detectVisionInSkillMd(text)) {
+        folderWarnings.push(t("skills.visionSecurityWarning"));
+      }
+      if (folderWarnings.length > 0 || foundScripts.length > 0) {
+        setWarnings(folderWarnings);
         setSkippedScripts(foundScripts);
         setSuccessMsg(t("skills.importKsskillSuccess", { name: localizedSkillName(detail) }));
         onImported(detail, { keepOpen: true });
@@ -168,11 +361,36 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (importing) return;
+    if (new TextEncoder().encode(markdown).length > MAX_SKILL_MD_BYTES) {
+      setError(
+        errorText({
+          code: "invalid_input",
+          message: "SKILL.md exceeds maximum size (512 KiB)",
+        }),
+      );
+      setWarnings([]);
+      setSkippedScripts([]);
+      setSuccessMsg(null);
+      return;
+    }
     setImporting(true);
     setError(null);
+    setWarnings([]);
+    setSkippedScripts([]);
+    setSuccessMsg(null);
     try {
-      const detail = await api.skillImportMd(markdown, filename.trim() || null);
-      onImported(detail);
+      const detail = await api.skillImportMd(
+        markdown,
+        filename.trim() || null,
+        buildImportOptions(),
+      );
+      if (detectVisionInSkillMd(markdown)) {
+        setWarnings([t("skills.visionSecurityWarning")]);
+        setSuccessMsg(t("skills.importKsskillSuccess", { name: localizedSkillName(detail) }));
+        onImported(detail, { keepOpen: true });
+      } else {
+        onImported(detail);
+      }
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -211,7 +429,19 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
           </Button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="flex-1 space-y-4 overflow-y-auto p-5">
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!dragging) setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => void handleDrop(e)}
+          className={cn(
+            "flex-1 space-y-4 overflow-y-auto p-5 transition-colors",
+            dragging && "bg-primary/5 ring-2 ring-inset ring-primary/40",
+          )}
+        >
           <div className="flex flex-wrap items-center gap-2">
             <input
               ref={fileRef}
@@ -257,7 +487,7 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
               size="sm"
               data-testid="skill-import-folder-btn"
               disabled={importing}
-              onClick={() => folderRef.current?.click()}
+              onClick={() => void handleChooseFolder()}
             >
               <FolderOpen className="size-4" />
               {t("skills.importFolderBtn")}
@@ -267,6 +497,70 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
                 {t("skills.import.selectedFile", { name: loadedFileName })}
               </span>
             )}
+          </div>
+
+          <div className="space-y-1.5 rounded-lg border border-border/80 bg-muted/20 p-3">
+            <Label htmlFor="skill-import-url">{t("skills.import.urlLabel")}</Label>
+            <div className="flex gap-2">
+              <Input
+                id="skill-import-url"
+                data-testid="skill-import-url-input"
+                value={urlInput}
+                disabled={importing}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder={t("skills.import.urlPlaceholder")}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="skill-import-url-btn"
+                disabled={importing || !urlInput.trim()}
+                onClick={() => void handleImportUrl()}
+                className="shrink-0"
+              >
+                <Globe className="size-3.5" />
+                {t("skills.import.urlSubmit")}
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <Label htmlFor="skill-import-stage-override" className="text-xs">
+                {t("skills.import.stageOverrideLabel")}
+              </Label>
+              <Select
+                id="skill-import-stage-override"
+                data-testid="skill-import-stage-override"
+                value={stageOverride}
+                disabled={importing}
+                onChange={(e) => setStageOverride(e.target.value)}
+                className="h-8 text-xs"
+              >
+                <option value="">{t("skills.import.stageAutoOption")}</option>
+                {(["any", "learn", "preview", "practice", "mistakes", "review", "research"] as const).map(
+                  (st) => (
+                    <option key={st} value={st}>
+                      {t(`skills.stages.${st}`)}
+                    </option>
+                  ),
+                )}
+              </Select>
+            </div>
+            <div className="flex items-end pb-1">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  data-testid="skill-import-overwrite"
+                  checked={overwrite}
+                  disabled={importing}
+                  onChange={(e) => setOverwrite(e.target.checked)}
+                  className="size-4 accent-primary"
+                />
+                <span>{t("skills.import.overwriteLabel")}</span>
+              </label>
+            </div>
           </div>
 
           <div className="space-y-1.5">
@@ -281,11 +575,14 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="skill-import-textarea">{t("skills.import.markdownLabel")}</Label>
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="skill-import-textarea">{t("skills.import.markdownLabel")}</Label>
+              <span className="text-[11px] text-muted-foreground">{t("skills.import.dropHint")}</span>
+            </div>
             <Textarea
               id="skill-import-textarea"
               data-testid="skill-import-textarea"
-              rows={11}
+              rows={9}
               className="font-mono text-xs"
               value={markdown}
               onChange={(e) => setMarkdown(e.target.value)}
@@ -295,8 +592,23 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
 
           {(() => {
             const scriptsDisabledText = t("skills.scriptsDisabledWarning");
+            const visionSecurityText = t("skills.visionSecurityWarning");
+            const refsTruncatedText = t("skills.referencesTruncatedWarning");
+            const localizeWarning = (w: string): string => {
+              if (
+                w === visionSecurityText ||
+                w.includes("vision 图像读取步骤") ||
+                w.toLowerCase().includes("vision image reading")
+              ) {
+                return visionSecurityText;
+              }
+              if (w === "skill_references_truncated" || w === refsTruncatedText) {
+                return refsTruncatedText;
+              }
+              return w;
+            };
             const uniqueWarnings = Array.from(
-              new Set(warnings.map((w) => w.trim()).filter(Boolean)),
+              new Set(warnings.map((w) => localizeWarning(w.trim())).filter(Boolean)),
             );
             const uniqueSkipped = Array.from(
               new Set(skippedScripts.map((s) => s.trim()).filter(Boolean)),

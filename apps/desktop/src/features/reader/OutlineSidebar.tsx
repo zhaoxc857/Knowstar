@@ -85,7 +85,7 @@ export function OutlineSidebar({
         </div>
       )}
 
-      <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
+      <div className="ks-scroll-stable flex-1 space-y-0.5 overflow-y-auto p-2">
         {sections.length === 0 ? (
           <p className="px-2 py-4 text-xs text-muted-foreground">{t("reader.noOutline")}</p>
         ) : (

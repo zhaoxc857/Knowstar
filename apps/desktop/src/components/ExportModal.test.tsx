@@ -7,6 +7,7 @@ import type {
   ArtifactSummary,
   ExportArtifactRequest,
   ExportToolsStatus,
+  ObsidianPushRequest,
 } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { ExportModal } from "./ExportModal";
@@ -477,5 +478,129 @@ describe("ExportModal", () => {
     const warningsBox = await screen.findByTestId("export-result-warnings");
     expect(warningsBox).toHaveTextContent("3");
     expect(warningsBox).toHaveTextContent("Skipped unresolved figure asset fig2.png");
+  });
+
+  it("prefills configured Obsidian Vault and pushes artifacts via obsidian_push_artifacts", async () => {
+    const pushCalls: ObsidianPushRequest[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") return ALL_TOOLS_READY;
+      if (cmd === "settings_get") {
+        return {
+          uiLang: "zh-CN",
+          outputLang: null,
+          theme: "light",
+          roles: {},
+          obsidianVaultPath: "D:\\MyObsidianVault",
+          obsidianAssetsDir: "assets",
+        };
+      }
+      if (cmd === "obsidian_push_artifacts") {
+        const { req } = args as { req: ObsidianPushRequest };
+        pushCalls.push(req);
+        return {
+          vaultPath: req.vaultPath ?? "D:\\MyObsidianVault",
+          notePaths: ["D:\\MyObsidianVault\\KnowStar\\Chapter 1- Eigenvalues.md"],
+          updatedExistingCount: 0,
+          createdCount: 1,
+          copiedAssetsCount: 2,
+          bytesWritten: 1024,
+          warnings: [],
+        };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />,
+    );
+
+    const vaultInput = await screen.findByTestId("export-obsidian-vault-path");
+    await waitFor(() => expect(vaultInput).toHaveValue("D:\\MyObsidianVault"));
+
+    fireEvent.change(screen.getByTestId("export-obsidian-subfolder"), {
+      target: { value: "KnowStar" },
+    });
+    fireEvent.click(screen.getByTestId("export-obsidian-wikilink"));
+    fireEvent.click(screen.getByTestId("export-obsidian-push-btn"));
+
+    const successBox = await screen.findByTestId("export-obsidian-success");
+    expect(successBox).toHaveTextContent("D:\\MyObsidianVault\\KnowStar\\Chapter 1- Eigenvalues.md");
+    expect(pushCalls).toEqual([
+      {
+        artifactIds: ["art_1"],
+        vaultPath: "D:\\MyObsidianVault",
+        subfolder: "KnowStar",
+        includeCitations: true,
+        useWikilinkEmbeds: false,
+      },
+    ]);
+  });
+
+  it("locks close, cancel, format, path, and export controls while obsidianPushArtifacts is pending (R5-01)", async () => {
+    const deferred: { resolve: ((value: unknown) => void) | null } = { resolve: null };
+    const onClose = vi.fn();
+
+    mockIPC((cmd) => {
+      if (cmd === "export_check_tools") return ALL_TOOLS_READY;
+      if (cmd === "settings_get") {
+        return {
+          uiLang: "zh-CN",
+          outputLang: null,
+          theme: "light",
+          roles: {},
+          obsidianVaultPath: "D:\\MyObsidianVault",
+          obsidianAssetsDir: "assets",
+        };
+      }
+      if (cmd === "obsidian_push_artifacts") {
+        return new Promise((resolve) => {
+          deferred.resolve = resolve;
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ExportModal isOpen onClose={onClose} artifacts={[SAMPLE_ARTIFACT]} />,
+    );
+
+    const vaultInput = await screen.findByTestId("export-obsidian-vault-path");
+    await waitFor(() => expect(vaultInput).toHaveValue("D:\\MyObsidianVault"));
+
+    fireEvent.click(screen.getByTestId("export-obsidian-push-btn"));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("export-obsidian-push-btn")).toBeDisabled(),
+    );
+
+    const closeButtons = screen.getAllByRole("button", { name: "关闭" });
+    for (const btn of closeButtons) {
+      expect(btn).toBeDisabled();
+      fireEvent.click(btn);
+    }
+    expect(screen.getByTestId("export-cancel-btn")).toBeDisabled();
+    expect(screen.getByTestId("export-submit-btn")).toBeDisabled();
+    expect(screen.getByTestId("export-format-pdf")).toBeDisabled();
+    expect(screen.getByTestId("export-include-citations")).toBeDisabled();
+    expect(screen.getByTestId("export-output-path")).toBeDisabled();
+    expect(screen.getByTestId("export-browse-btn")).toBeDisabled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("export-modal-backdrop"));
+    expect(onClose).not.toHaveBeenCalled();
+
+    deferred.resolve?.({
+      vaultPath: "D:\\MyObsidianVault",
+      notePaths: ["D:\\MyObsidianVault\\Chapter 1- Eigenvalues.md"],
+      updatedExistingCount: 0,
+      createdCount: 1,
+      copiedAssetsCount: 0,
+      bytesWritten: 512,
+      warnings: [],
+    });
+
+    await screen.findByTestId("export-obsidian-success");
+    expect(screen.getByTestId("export-cancel-btn")).not.toBeDisabled();
+    expect(screen.getByTestId("export-submit-btn")).not.toBeDisabled();
   });
 });

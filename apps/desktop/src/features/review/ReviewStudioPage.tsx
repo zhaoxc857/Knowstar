@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
   BookOpenCheck,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   FileText,
@@ -68,6 +70,8 @@ export function ReviewStudioPage() {
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [hasImportedInSession, setHasImportedInSession] = useState(false);
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
 
   const coursesQuery = useQuery({
     queryKey: ["courses"],
@@ -109,6 +113,14 @@ export function ReviewStudioPage() {
     () => materials.filter((m) => m.parseStatus === "ready"),
     [materials],
   );
+  const totalPages = useMemo(
+    () => materials.reduce((sum, m) => sum + (m.pageCount || 0), 0),
+    [materials],
+  );
+  const isCollapsed =
+    userExpanded === false
+      ? materials.length > 0
+      : readyMaterials.length > 0 && !hasImportedInSession && userExpanded !== true;
 
   const artifactsQuery = useQuery({
     queryKey: ["artifacts", "review-studio", effectiveCourseId],
@@ -148,6 +160,8 @@ export function ReviewStudioPage() {
     paths: string[],
     sourceDir?: string | null,
   ): Promise<string | null> => {
+    setHasImportedInSession(true);
+    setUserExpanded((prev) => (prev === false ? true : prev));
     if (effectiveCourseId) {
       return effectiveCourseId;
     }
@@ -167,6 +181,8 @@ export function ReviewStudioPage() {
   };
 
   const handleBatchComplete = (_imported: Material[]) => {
+    setHasImportedInSession(true);
+    setUserExpanded((prev) => (prev === false ? true : prev));
     void Promise.all([
       qc.invalidateQueries({ queryKey: ["materials"] }),
       qc.invalidateQueries({ queryKey: ["courses"] }),
@@ -176,17 +192,17 @@ export function ReviewStudioPage() {
   const activeArtifactSummary = reviewArtifacts.find((a) => a.id === activeArtifactId) ?? null;
 
   return (
-    <div data-testid="review-studio-page" className="space-y-6">
+    <div data-testid="review-studio-page" className="min-w-0 space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
+      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-start justify-between gap-4 rounded-2xl border px-5 py-4">
+        <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-2">
-            <BookOpenCheck className="size-6 text-primary" />
+            <BookOpenCheck className="size-6 shrink-0 text-primary" />
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">
               {t("reviewStudio.title")}
             </h1>
           </div>
-          <p className="max-w-3xl text-sm text-muted-foreground">
+          <p className="max-w-3xl text-sm text-foreground/80">
             {t("reviewStudio.subtitle")}
           </p>
         </div>
@@ -209,7 +225,7 @@ export function ReviewStudioPage() {
       </div>
 
       {/* Step 1: One-click multi-file / folder import & workspace selector */}
-      <Card data-testid="review-studio-import-card">
+      <Card data-testid="review-studio-import-card" className="min-w-0">
         <CardHeader className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -226,6 +242,7 @@ export function ReviewStudioPage() {
                 onClick={() => {
                   setModeExplicit(true);
                   setMode("new");
+                  setUserExpanded(true);
                 }}
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors",
@@ -296,6 +313,8 @@ export function ReviewStudioPage() {
                   onChange={(e) => {
                     setSelectedCourseId(e.target.value);
                     setSelectedArtifactId(null);
+                    setHasImportedInSession(false);
+                    setUserExpanded(null);
                   }}
                 >
                   {courses.map((c) => (
@@ -317,84 +336,160 @@ export function ReviewStudioPage() {
             </div>
           )}
 
-          <MaterialImportPanel
-            courseId={effectiveCourseId}
-            prominentActions
-            onBeforeBatchImport={handleBeforeBatchImport}
-            onBatchComplete={handleBatchComplete}
-          />
-
-          {effectiveCourseId && materials.length > 0 && (
-            <div
-              data-testid="review-studio-materials-list"
-              className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-medium text-foreground">
-                  {t("reviewStudio.materialsTitle")}
-                </span>
-                <span className="text-muted-foreground">
-                  {t("reviewStudio.materialsCount", {
-                    total: materials.length,
-                    ready: readyMaterials.length,
-                  })}
-                </span>
+          <div
+            data-testid="review-studio-import-capsule"
+            data-collapsed={isCollapsed ? "true" : "false"}
+            onDragEnter={() => setUserExpanded(true)}
+            onDragOver={() => setUserExpanded(true)}
+            className={cn(
+              "rounded-2xl transition-colors",
+              materials.length > 0 && "ks-glass-surface border px-4 py-3",
+            )}
+          >
+            {materials.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
+                    <FileText className="size-4" />
+                  </div>
+                  <span className="truncate text-sm font-medium text-foreground tabular-nums">
+                    {t("reviewStudio.capsule.readySummary", {
+                      ready: readyMaterials.length,
+                      total: materials.length,
+                      pages: totalPages,
+                      defaultValue:
+                        "已就绪 {{ready}} / {{total}} 份复习资料 · 共 {{pages}} 页",
+                    })}
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="review-studio-import-toggle"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => setUserExpanded(isCollapsed)}
+                  className="shrink-0"
+                >
+                  {isCollapsed ? (
+                    <>
+                      <ChevronDown className="size-3.5" />
+                      {t("reviewStudio.capsule.expandImport", {
+                        defaultValue: "展开导入与资料管理",
+                      })}
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp className="size-3.5" />
+                      {t("reviewStudio.capsule.collapseImport", {
+                        defaultValue: "收起导入面板",
+                      })}
+                    </>
+                  )}
+                </Button>
               </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                {materials.map((m) => (
+            )}
+
+            <div
+              onDragEnter={() => setUserExpanded(true)}
+              onDragOver={() => setUserExpanded(true)}
+              onFocusCapture={() => setUserExpanded(true)}
+              onChangeCapture={() => setUserExpanded(true)}
+              className={cn(
+                "grid transition-[grid-template-rows,opacity] duration-200",
+                isCollapsed
+                  ? "grid-rows-[0fr] opacity-0 pointer-events-none"
+                  : cn("grid-rows-[1fr] opacity-100", materials.length > 0 && "mt-3"),
+              )}
+            >
+              <div className="min-h-0 overflow-hidden space-y-4">
+                <MaterialImportPanel
+                  courseId={effectiveCourseId}
+                  prominentActions
+                  onBeforeBatchImport={handleBeforeBatchImport}
+                  onImported={() => {
+                    setHasImportedInSession(true);
+                    setUserExpanded((prev) => (prev === false ? true : prev));
+                  }}
+                  onBatchComplete={handleBatchComplete}
+                />
+
+                {effectiveCourseId && materials.length > 0 && (
                   <div
-                    key={m.id}
-                    data-testid={`review-studio-material-${m.id}`}
-                    className="ks-glass-surface flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs"
+                    data-testid="review-studio-materials-list"
+                    className="space-y-2 rounded-xl border border-border/80 bg-muted/20 p-3"
                   >
-                    <div className="flex min-w-0 items-center gap-2">
-                      <FileText className="size-4 shrink-0 text-primary" />
-                      <div className="min-w-0">
-                        <div className="truncate font-medium text-foreground">{m.title}</div>
-                        <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                          <span className="uppercase">{m.kind}</span>
-                          {m.pageCount > 0 && (
-                            <span>· {t("reviewStudio.pagesBadge", { count: m.pageCount })}</span>
-                          )}
-                          <span>
-                            ·{" "}
-                            {t(`import.status.${m.parseStatus}`, {
-                              defaultValue: m.parseStatus,
-                            })}
-                          </span>
-                        </div>
-                      </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-foreground">
+                        {t("reviewStudio.materialsTitle")}
+                      </span>
+                      <span className="text-muted-foreground">
+                        {t("reviewStudio.materialsCount", {
+                          total: materials.length,
+                          ready: readyMaterials.length,
+                        })}
+                      </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <Link
-                        to={`/reader/${m.id}`}
-                        className={buttonVariants({ variant: "ghost", size: "sm" })}
-                      >
-                        {t("import.openMaterial")}
-                      </Link>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        data-testid={`review-studio-delete-material-${m.id}`}
-                        aria-label={t("reviewStudio.removeMaterial")}
-                        disabled={deleteMaterialMut.isPending}
-                        onClick={() => deleteMaterialMut.mutate(m.id)}
-                        className="size-7 text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {materials.map((m) => (
+                        <div
+                          key={m.id}
+                          data-testid={`review-studio-material-${m.id}`}
+                          className="ks-glass-surface flex min-w-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <FileText className="size-4 shrink-0 text-primary" />
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-foreground">{m.title}</div>
+                              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                <span className="uppercase">{m.kind}</span>
+                                {m.pageCount > 0 && (
+                                  <span>
+                                    · {t("reviewStudio.pagesBadge", { count: m.pageCount })}
+                                  </span>
+                                )}
+                                <span>
+                                  ·{" "}
+                                  {t(`import.status.${m.parseStatus}`, {
+                                    defaultValue: m.parseStatus,
+                                  })}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <Link
+                              to={`/reader/${m.id}`}
+                              className={buttonVariants({ variant: "ghost", size: "sm" })}
+                            >
+                              {t("import.openMaterial")}
+                            </Link>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              data-testid={`review-studio-delete-material-${m.id}`}
+                              aria-label={t("reviewStudio.removeMaterial")}
+                              disabled={deleteMaterialMut.isPending}
+                              onClick={() => deleteMaterialMut.mutate(m.id)}
+                              className="size-7 text-muted-foreground hover:text-destructive"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
-                ))}
+                )}
               </div>
             </div>
-          )}
+          </div>
         </CardContent>
       </Card>
 
       {/* Step 2: Inline Smart Skill Recommendation & Review Document Generator */}
-      <Card data-testid="review-studio-generator-card">
+      <Card data-testid="review-studio-generator-card" className="min-w-0">
         <CardHeader className="space-y-1.5">
           <div className="flex items-center gap-2">
             <Badge className="border-primary/40 bg-primary/10 text-primary">
@@ -434,7 +529,7 @@ export function ReviewStudioPage() {
       </Card>
 
       {/* Step 3: Generated Review Documents (Preview & Export) */}
-      <Card data-testid="review-studio-artifacts-card">
+      <Card data-testid="review-studio-artifacts-card" className="min-w-0">
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
@@ -510,7 +605,7 @@ export function ReviewStudioPage() {
               ) : artifactDetailQuery.data ? (
                 <div
                   data-testid="review-studio-artifact-preview"
-                  className="rounded-xl border border-border bg-background/70 p-4"
+                  className="min-w-0 overflow-hidden rounded-xl border border-border bg-background/70 p-4"
                 >
                   <DocRenderer
                     content={artifactDetailQuery.data.contentMd}

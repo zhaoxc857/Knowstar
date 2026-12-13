@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 use crate::research::library::{
-    extract_arxiv_id_from_url, normalize_arxiv_id, normalize_doi, research_paper_get,
+    extract_arxiv_id_from_url, normalize_arxiv_id, normalize_doi, research_note_list,
+    research_paper_get,
 };
 use crate::research::types::{
-    CitationExportFormat, CitationExportInput, CitationExportResult, PaperCreateInput, PaperView,
+    CitationExportFormat, CitationExportInput, CitationExportResult, PaperCreateInput,
+    PaperNoteView, PaperView,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -270,11 +273,57 @@ fn parse_year_str(raw: &str) -> Option<i32> {
     None
 }
 
+pub(crate) fn sanitize_http_paper_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn has_disallowed_attachment_uri_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphabetic()
+            || (i > 0 && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'+' | b'-' | b'.'))))
+    {
+        i += 1;
+    }
+    // Single ASCII letter followed by ':' is a Windows drive prefix like `C:\...`, not a URI scheme.
+    if i >= 2 && bytes.get(i) == Some(&b':') {
+        let scheme = &trimmed[..i];
+        if scheme.eq_ignore_ascii_case("file")
+            || scheme.eq_ignore_ascii_case("javascript")
+            || scheme.eq_ignore_ascii_case("vbscript")
+            || scheme.eq_ignore_ascii_case("data")
+            || scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || bytes.get(i + 1..i + 3) == Some(b"//")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_bibtex_file_field(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for item in raw.split(';') {
         let trimmed = item.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || has_disallowed_attachment_uri_scheme(trimmed) {
             continue;
         }
         // Better BibTeX / JabRef formats:
@@ -294,7 +343,7 @@ fn parse_bibtex_file_field(raw: &str) -> Vec<String> {
             unescaped
         };
         let cleaned = candidate.trim().to_string();
-        if !cleaned.is_empty() {
+        if !cleaned.is_empty() && !has_disallowed_attachment_uri_scheme(&cleaned) {
             out.push(cleaned);
         }
     }
@@ -522,22 +571,23 @@ pub fn parse_bibtex(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
             .map(|s| unescape_latex(s))
             .filter(|s| !s.is_empty());
         let doi = normalize_doi(fields.get("doi").map(String::as_str));
+        let explicit_url = fields
+            .get("url")
+            .and_then(|s| sanitize_http_paper_url(s));
         let arxiv_id = normalize_arxiv_id(
             fields
                 .get("eprint")
                 .or_else(|| fields.get("arxivid"))
                 .map(String::as_str),
         )
-        .or_else(|| extract_arxiv_id_from_url(fields.get("url").map(String::as_str)));
-        let url = fields
-            .get("url")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| doi.as_ref().map(|d| format!("https://doi.org/{d}")));
+        .or_else(|| extract_arxiv_id_from_url(explicit_url.as_deref()));
+        let url = explicit_url.or_else(|| {
+            doi.as_ref()
+                .and_then(|d| sanitize_http_paper_url(&format!("https://doi.org/{d}")))
+        });
         let pdf_url = fields
             .get("pdf")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .and_then(|s| sanitize_http_paper_url(s))
             .or_else(|| {
                 url.as_ref()
                     .filter(|u| u.to_ascii_lowercase().ends_with(".pdf"))
@@ -546,7 +596,9 @@ pub fn parse_bibtex(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
             .or_else(|| {
                 arxiv_id
                     .as_ref()
-                    .map(|aid| format!("https://arxiv.org/pdf/{aid}.pdf"))
+                    .and_then(|aid| {
+                        sanitize_http_paper_url(&format!("https://arxiv.org/pdf/{aid}.pdf"))
+                    })
             });
         let abstract_text = fields
             .get("abstract")
@@ -652,11 +704,14 @@ pub fn parse_ris(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
                     }
                 }
                 "UR" => {
-                    if entry.url.is_none() && !val.is_empty() {
-                        entry.url = Some(val.to_string());
+                    let safe_url = sanitize_http_paper_url(val);
+                    if entry.url.is_none()
+                        && let Some(ref u) = safe_url
+                    {
+                        entry.url = Some(u.clone());
                     }
                     if entry.arxiv_id.is_none() {
-                        entry.arxiv_id = extract_arxiv_id_from_url(Some(val));
+                        entry.arxiv_id = extract_arxiv_id_from_url(safe_url.as_deref());
                     }
                 }
                 "AB" => {
@@ -676,11 +731,11 @@ pub fn parse_ris(input: &str) -> AppResult<Vec<ParsedBibEntry>> {
                     }
                 }
                 "L1" if !val.is_empty() => {
-                    if val.starts_with("https://") || val.starts_with("http://") {
+                    if let Some(safe_pdf) = sanitize_http_paper_url(val) {
                         if entry.pdf_url.is_none() {
-                            entry.pdf_url = Some(val.to_string());
+                            entry.pdf_url = Some(safe_pdf);
                         }
-                    } else {
+                    } else if !has_disallowed_attachment_uri_scheme(val) {
                         entry.attached_files.push(val.to_string());
                     }
                 }
@@ -853,11 +908,30 @@ fn escape_academic_bibtex_text(raw: &str) -> String {
             '#' => out.push_str("\\#"),
             '_' => out.push_str("\\_"),
             '\r' => {}
-            '\n' => out.push(' '),
+            '\n' | '\t' => out.push(' '),
+            c if c.is_ascii_control() => {}
             _ => out.push(ch),
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn sanitize_citekey_token(raw: &str, fallback_paper: &PaperView) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+        .collect();
+    if cleaned
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && cleaned.len() <= 128
+    {
+        cleaned
+    } else {
+        make_citekey(fallback_paper)
+    }
 }
 
 fn is_conference_venue(venue: &str) -> bool {
@@ -922,7 +996,8 @@ pub fn format_academic_bibtex_entry(paper: &PaperView, citekey: &str) -> String 
         None => "misc",
     };
 
-    let mut lines = vec![format!("@{entry_type}{{{citekey},")];
+    let safe_citekey = sanitize_citekey_token(citekey, paper);
+    let mut lines = vec![format!("@{entry_type}{{{safe_citekey},")];
     lines.push(format!(
         "  title = {{{{{}}}}},",
         escape_academic_bibtex_text(&paper.title)
@@ -952,7 +1027,7 @@ pub fn format_academic_bibtex_entry(paper: &PaperView, citekey: &str) -> String 
             escape_academic_bibtex_text(venue)
         ));
     } else if let Some(ref arxiv) = paper.arxiv_id {
-        let trimmed = arxiv.trim();
+        let trimmed = escape_bibtex_field(arxiv.trim());
         if !trimmed.is_empty() {
             lines.push(format!(
                 "  howpublished = {{arXiv preprint arXiv:{trimmed}}},"
@@ -960,20 +1035,20 @@ pub fn format_academic_bibtex_entry(paper: &PaperView, citekey: &str) -> String 
         }
     }
     if let Some(ref doi) = paper.doi {
-        let trimmed = doi.trim();
+        let trimmed = escape_bibtex_field(doi.trim());
         if !trimmed.is_empty() {
             lines.push(format!("  doi = {{{trimmed}}},"));
         }
     }
     if let Some(ref arxiv) = paper.arxiv_id {
-        let trimmed = arxiv.trim();
+        let trimmed = escape_bibtex_field(arxiv.trim());
         if !trimmed.is_empty() {
             lines.push(format!("  eprint = {{{trimmed}}},"));
             lines.push("  archivePrefix = {arXiv},".to_string());
         }
     }
     if let Some(ref url) = paper.url {
-        let trimmed = url.trim();
+        let trimmed = escape_bibtex_field(url.trim());
         if !trimmed.is_empty() {
             lines.push(format!("  url = {{{trimmed}}},"));
         }
@@ -1117,12 +1192,136 @@ pub fn build_academic_bibliography(papers: &[PaperView]) -> AcademicBibliography
     bib
 }
 
-fn escape_bibtex_field(raw: &str) -> String {
-    raw.replace('{', "\\{").replace('}', "\\}")
+pub(crate) fn escape_bibtex_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut prev_nl_space = false;
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => {
+                if !prev_nl_space {
+                    out.push(' ');
+                    prev_nl_space = true;
+                }
+            }
+            c if c.is_ascii_control() => {}
+            '\\' => {
+                prev_nl_space = false;
+                out.push_str("\\\\");
+            }
+            '{' => {
+                prev_nl_space = false;
+                out.push_str("\\{");
+            }
+            '}' => {
+                prev_nl_space = false;
+                out.push_str("\\}");
+            }
+            c => {
+                prev_nl_space = false;
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_ris_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch.is_ascii_control() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = ch == ' ';
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
 }
 
 pub fn format_bibtex(paper: &PaperView) -> String {
-    let key = make_citekey(paper);
+    format_bibtex_inner(paper, None)
+}
+
+fn extract_tldr_summary(paper: &PaperView) -> Option<String> {
+    let raw = paper
+        .tldr_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let text = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(serde_json::Value::Object(map)) => {
+            for key in ["tldr", "summary", "oneLiner", "one_liner", "text"] {
+                if let Some(s) = map.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(
+                        s.replace('\r', "")
+                            .replace('\n', " ")
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                }
+            }
+            let parts: Vec<String> = map
+                .values()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if parts.is_empty() {
+                raw.to_string()
+            } else {
+                parts.join("; ")
+            }
+        }
+        _ => raw.to_string(),
+    };
+    let clean = text
+        .replace('\r', "")
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+fn format_note_line(note: &PaperNoteView) -> String {
+    let clean_content = note
+        .content_md
+        .replace('\r', "")
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let quote = note
+        .quote_text
+        .as_deref()
+        .map(|q| {
+            q.replace('\r', "")
+                .replace('\n', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|q| !q.is_empty());
+    match quote {
+        Some(q) if q != clean_content => format!("[p.{}] \"{q}\" — {clean_content}", note.page_number),
+        Some(q) => format!("[p.{}] \"{q}\"", note.page_number),
+        None => format!("[p.{}] {clean_content}", note.page_number),
+    }
+}
+
+fn format_bibtex_inner(paper: &PaperView, notes: Option<&[PaperNoteView]>) -> String {
+    let key = paper
+        .bibtex_raw
+        .as_deref()
+        .and_then(extract_raw_bibtex_citekey)
+        .unwrap_or_else(|| make_citekey(paper));
     let mut lines = vec![format!("@article{{{key},")];
     lines.push(format!("  title = {{{}}},", escape_bibtex_field(&paper.title)));
     if !paper.authors.is_empty() {
@@ -1138,45 +1337,105 @@ pub fn format_bibtex(paper: &PaperView) -> String {
         lines.push(format!("  journal = {{{}}},", escape_bibtex_field(venue)));
     }
     if let Some(ref doi) = paper.doi {
-        lines.push(format!("  doi = {{{doi}}},"));
+        lines.push(format!("  doi = {{{}}},", escape_bibtex_field(doi)));
     }
     if let Some(ref arxiv) = paper.arxiv_id {
-        lines.push(format!("  eprint = {{{arxiv}}},"));
+        lines.push(format!("  eprint = {{{}}},", escape_bibtex_field(arxiv)));
         lines.push("  archivePrefix = {arXiv},".to_string());
     }
     if let Some(ref url) = paper.url {
-        lines.push(format!("  url = {{{url}}},"));
+        lines.push(format!("  url = {{{}}},", escape_bibtex_field(url)));
     }
     if let Some(ref abs) = paper.abstract_text {
         lines.push(format!("  abstract = {{{}}},", escape_bibtex_field(abs)));
+    }
+    if let Some(note_rows) = notes {
+        if !paper.tags.is_empty() {
+            lines.push(format!(
+                "  keywords = {{{}}},",
+                escape_bibtex_field(&paper.tags.join(", "))
+            ));
+        }
+        let mut annote_parts = Vec::new();
+        if let Some(tldr) = extract_tldr_summary(paper) {
+            annote_parts.push(format!("TL;DR: {tldr}"));
+        }
+        for note in note_rows {
+            let line = format_note_line(note);
+            if !line.trim().is_empty() {
+                annote_parts.push(line);
+            }
+        }
+        if !annote_parts.is_empty() {
+            lines.push(format!(
+                "  annote = {{{}}},",
+                escape_bibtex_field(&annote_parts.join(" | "))
+            ));
+        }
     }
     lines.push("}".to_string());
     lines.join("\n")
 }
 
 pub fn format_ris(paper: &PaperView) -> String {
+    format_ris_inner(paper, None)
+}
+
+fn format_ris_inner(paper: &PaperView, notes: Option<&[PaperNoteView]>) -> String {
     let mut lines = vec!["TY  - JOUR".to_string()];
-    lines.push(format!("TI  - {}", paper.title.trim()));
+    lines.push(format!("TI  - {}", sanitize_ris_value(&paper.title)));
     for a in &paper.authors {
-        lines.push(format!("AU  - {}", a.trim()));
+        let clean = sanitize_ris_value(a);
+        if !clean.is_empty() {
+            lines.push(format!("AU  - {clean}"));
+        }
     }
     if let Some(year) = paper.year {
-        lines.push(format!("PY  - {year}"));
+        lines.push(format!("PY  - {}", sanitize_ris_value(&year.to_string())));
     }
     if let Some(ref venue) = paper.venue {
-        lines.push(format!("JO  - {}", venue.trim()));
+        let clean = sanitize_ris_value(venue);
+        if !clean.is_empty() {
+            lines.push(format!("JO  - {clean}"));
+        }
     }
     if let Some(ref doi) = paper.doi {
-        lines.push(format!("DO  - {}", doi.trim()));
+        let clean = sanitize_ris_value(doi);
+        if !clean.is_empty() {
+            lines.push(format!("DO  - {clean}"));
+        }
     }
     if let Some(ref url) = paper.url {
-        lines.push(format!("UR  - {}", url.trim()));
+        let clean = sanitize_ris_value(url);
+        if !clean.is_empty() {
+            lines.push(format!("UR  - {clean}"));
+        }
     }
     if let Some(ref abs) = paper.abstract_text {
-        lines.push(format!("AB  - {}", abs.replace('\n', " ").trim()));
+        let clean = sanitize_ris_value(abs);
+        if !clean.is_empty() {
+            lines.push(format!("AB  - {clean}"));
+        }
     }
     for t in &paper.tags {
-        lines.push(format!("KW  - {}", t.trim()));
+        let clean = sanitize_ris_value(t);
+        if !clean.is_empty() {
+            lines.push(format!("KW  - {clean}"));
+        }
+    }
+    if let Some(note_rows) = notes {
+        if let Some(tldr) = extract_tldr_summary(paper) {
+            let clean = sanitize_ris_value(&format!("TL;DR: {tldr}"));
+            if !clean.is_empty() {
+                lines.push(format!("N1  - {clean}"));
+            }
+        }
+        for note in note_rows {
+            let clean = sanitize_ris_value(&format_note_line(note));
+            if !clean.is_empty() {
+                lines.push(format!("N1  - {clean}"));
+            }
+        }
     }
     lines.push("ER  -".to_string());
     lines.join("\n")
@@ -1311,6 +1570,171 @@ pub fn format_gbt7714(paper: &PaperView) -> String {
     out
 }
 
+fn is_windows_reserved_device_stem(component: &str) -> bool {
+    let trimmed = component.trim_matches(' ').trim_end_matches([' ', '.']);
+    let stem = trimmed.split(['.', ':']).next().unwrap_or("").trim();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "COM\u{00b9}"
+            | "COM\u{00b2}"
+            | "COM\u{00b3}"
+            | "LPT\u{00b9}"
+            | "LPT\u{00b2}"
+            | "LPT\u{00b3}"
+    )
+}
+
+fn atomic_write_citation_file(raw_out: &str, bytes: &[u8]) -> AppResult<()> {
+    if raw_out.contains('\0') {
+        return Err(AppError::invalid_input(
+            "outputPath must not contain NUL bytes",
+        ));
+    }
+    let trimmed = raw_out.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input("outputPath must not be empty"));
+    }
+    if trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with("//./")
+        || trimmed.starts_with("//?/")
+    {
+        return Err(AppError::invalid_input(format!(
+            "outputPath must not target a device namespace: {trimmed}"
+        )));
+    }
+
+    let path = PathBuf::from(trimmed);
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err(AppError::invalid_input(format!(
+            "outputPath must specify a valid file name: {trimmed}"
+        )));
+    };
+    if file_name.trim_end_matches([' ', '.']).is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "outputPath file name must not be empty: {trimmed}"
+        )));
+    }
+
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let Some(seg_str) = seg.to_str() else {
+                return Err(AppError::invalid_input(
+                    "outputPath contains non-UTF-8 path component",
+                ));
+            };
+            if seg_str.contains(':') {
+                return Err(AppError::invalid_input(format!(
+                    "outputPath must not contain NTFS alternate data stream: {trimmed}"
+                )));
+            }
+            if is_windows_reserved_device_stem(seg_str) {
+                return Err(AppError::invalid_input(format!(
+                    "outputPath must not use reserved Windows device name: {seg_str}"
+                )));
+            }
+        }
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input(format!(
+                "outputPath must not be a symlink: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(AppError::invalid_input(format!(
+                "outputPath must be a file path, got directory: {}",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(AppError::invalid_input(format!(
+                "outputPath is not a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let parent: &Path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            if let Ok(pmeta) = std::fs::symlink_metadata(p)
+                && pmeta.file_type().is_symlink()
+            {
+                return Err(AppError::invalid_input(format!(
+                    "outputPath parent directory must not be a symlink: {}",
+                    p.display()
+                )));
+            }
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ks-citations-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|e| {
+            AppError::export_failed(format!(
+                "Failed creating temporary citation file in {}: {e}",
+                parent.display()
+            ))
+        })?;
+    tmp.as_file_mut().write_all(bytes)?;
+    tmp.as_file_mut().flush()?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid_input(format!(
+                "outputPath must not be a symlink: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(AppError::invalid_input(format!(
+                "outputPath must be a file path, got directory: {}",
+                path.display()
+            )));
+        }
+    }
+
+    tmp.into_temp_path().persist(&path).map_err(|e| {
+        AppError::export_failed(format!(
+            "Failed persisting citation export to {}: {}",
+            path.display(),
+            e.error
+        ))
+    })?;
+    Ok(())
+}
+
 pub fn research_citations_export(
     conn: &Connection,
     input: CitationExportInput,
@@ -1318,12 +1742,22 @@ pub fn research_citations_export(
     if input.paper_ids.is_empty() {
         return Err(AppError::invalid_input("paperIds must not be empty"));
     }
+    let include_notes = input.include_notes.unwrap_or(false);
     let mut formatted = Vec::with_capacity(input.paper_ids.len());
     for pid in &input.paper_ids {
         let paper = research_paper_get(conn, pid)?;
+        let notes_opt = if include_notes
+            && matches!(
+                input.format,
+                CitationExportFormat::Bibtex | CitationExportFormat::Ris
+            ) {
+            Some(research_note_list(conn, &paper.id, None)?)
+        } else {
+            None
+        };
         let item = match input.format {
-            CitationExportFormat::Bibtex => format_bibtex(&paper),
-            CitationExportFormat::Ris => format_ris(&paper),
+            CitationExportFormat::Bibtex => format_bibtex_inner(&paper, notes_opt.as_deref()),
+            CitationExportFormat::Ris => format_ris_inner(&paper, notes_opt.as_deref()),
             CitationExportFormat::Apa => format_apa7(&paper),
             CitationExportFormat::Gbt7714 => format_gbt7714(&paper),
         };
@@ -1341,25 +1775,8 @@ pub fn research_citations_export(
             .join("\n"),
     };
 
-    if let Some(raw_out) = input
-        .output_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let path = PathBuf::from(raw_out);
-        if path.is_dir() {
-            return Err(AppError::invalid_input(format!(
-                "outputPath must be a file path, got directory: {}",
-                path.display()
-            )));
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, content.as_bytes())?;
+    if let Some(ref raw_out) = input.output_path {
+        atomic_write_citation_file(raw_out, content.as_bytes())?;
     }
 
     Ok(CitationExportResult {
@@ -1446,6 +1863,7 @@ mod tests {
                 paper_ids: vec![paper.id.clone()],
                 format: CitationExportFormat::Bibtex,
                 output_path: Some(out_file.to_string_lossy().to_string()),
+                include_notes: None,
             },
         )
         .unwrap();
@@ -1461,10 +1879,95 @@ mod tests {
                 paper_ids: vec![paper.id],
                 format: CitationExportFormat::Bibtex,
                 output_path: Some(dir.path().to_string_lossy().to_string()),
+                include_notes: None,
             },
         )
         .unwrap_err();
         assert_eq!(err.code, "invalid_input");
+    }
+
+    #[test]
+    fn research_citations_export_include_notes_appends_keywords_annote_and_ris_n1() {
+        use crate::research::library::{research_note_upsert, research_paper_update};
+        use crate::research::types::{PaperNoteKind, PaperNoteUpsertInput, PaperUpdateInput};
+
+        let conn = crate::db::open_memory().unwrap();
+        let paper = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Scaling Laws for Neural Language Models".to_string(),
+                authors: Some(vec!["Jared Kaplan".to_string()]),
+                year: Some(2020),
+                venue: Some("arXiv".to_string()),
+                tags: Some(vec!["scaling".to_string(), "llm".to_string()]),
+                bibtex_raw: Some("@article{Kaplan2020Scaling,\n  title={Scaling}\n}".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = research_paper_update(
+            &conn,
+            PaperUpdateInput {
+                id: paper.id.clone(),
+                tldr_json: Some(r#"{"summary":"Performance scales smoothly as a power-law."}"#.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = research_note_upsert(
+            &conn,
+            PaperNoteUpsertInput {
+                id: None,
+                paper_id: paper.id.clone(),
+                page_number: Some(4),
+                quote_text: Some("Compute is the primary bottleneck.".to_string()),
+                content_md: "Matches {power-law} slope.".to_string(),
+                note_kind: Some(PaperNoteKind::Insight),
+            },
+        )
+        .unwrap();
+
+        let bib_plain = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id.clone()],
+                format: CitationExportFormat::Bibtex,
+                output_path: None,
+                include_notes: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(bib_plain.content.starts_with("@article{Kaplan2020Scaling,"));
+        assert!(!bib_plain.content.contains("annote ="));
+        assert!(!bib_plain.content.contains("keywords ="));
+
+        let bib_rich = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id.clone()],
+                format: CitationExportFormat::Bibtex,
+                output_path: None,
+                include_notes: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(bib_rich.content.contains("keywords = {scaling, llm},"));
+        assert!(bib_rich.content.contains("annote = {TL;DR: Performance scales smoothly as a power-law."));
+        assert!(bib_rich.content.contains(r"Matches \{power-law\} slope."));
+
+        let ris_rich = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id],
+                format: CitationExportFormat::Ris,
+                output_path: None,
+                include_notes: Some(true),
+            },
+        )
+        .unwrap();
+        assert!(ris_rich.content.contains("KW  - scaling"));
+        assert!(ris_rich.content.contains("N1  - TL;DR: Performance scales smoothly as a power-law."));
+        assert!(ris_rich.content.contains("N1  - [p.4] \"Compute is the primary bottleneck.\" — Matches {power-law} slope."));
     }
 
     #[test]
@@ -1504,5 +2007,297 @@ mod tests {
         assert!(bib.entries[0].bibtex_entry.contains("booktitle = {NeurIPS}"));
         assert!(bib.entries[1].bibtex_entry.starts_with("@article{vaswani2017attention2,"));
         assert!(bib.entries[1].bibtex_entry.contains(r"Attention \& 100\% Scaling\_Laws \#2"));
+    }
+
+    #[cfg(windows)]
+    fn create_test_reparse_or_symlink(link_path: &Path, file_target: &Path, dir_target: &Path) {
+        if std::os::windows::fs::symlink_file(file_target, link_path).is_ok() {
+            return;
+        }
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &dir_target.to_string_lossy(),
+            ])
+            .output()
+            .expect("failed running mklink /J");
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn create_test_reparse_or_symlink(link_path: &Path, file_target: &Path, _dir_target: &Path) {
+        std::os::unix::fs::symlink(file_target, link_path).unwrap();
+    }
+
+    #[test]
+    fn bibtex_export_prevents_trailing_backslash_and_brace_newline_breakout() {
+        use crate::research::library::research_note_upsert;
+        use crate::research::types::{PaperNoteKind, PaperNoteUpsertInput};
+
+        let conn = crate::db::open_memory().unwrap();
+        let paper = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: " Trail\\".to_string(),
+                authors: Some(vec!["Alice}\\".to_string()]),
+                year: Some(2025),
+                venue: Some("NeurIPS\\".to_string()),
+                doi: Some("10.1/x}\n@article{injected,".to_string()),
+                arxiv_id: Some("2401.00001}\n@article{injected2,".to_string()),
+                url: Some("https://example.com/p}\n@article{injected3,".to_string()),
+                abstract_text: Some("Abstract ending with \\".to_string()),
+                tags: Some(vec!["tag\\".to_string(), "brace}\n@article{inj4,".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let _ = research_note_upsert(
+            &conn,
+            PaperNoteUpsertInput {
+                id: None,
+                paper_id: paper.id.clone(),
+                page_number: Some(1),
+                quote_text: None,
+                content_md: "Note ending in \\".to_string(),
+                note_kind: Some(PaperNoteKind::Insight),
+            },
+        )
+        .unwrap();
+
+        let exported = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id.clone()],
+                format: CitationExportFormat::Bibtex,
+                output_path: None,
+                include_notes: Some(true),
+            },
+        )
+        .unwrap();
+
+        let reparsed = parse_bibtex(&exported.content).unwrap();
+        assert_eq!(
+            reparsed.len(),
+            1,
+            "exported BibTeX must parse as exact 1 entry without breakout: {}",
+            exported.content
+        );
+
+        // Also verify format_academic_bibtex_entry with adversarial PaperView metadata
+        let mut adversarial_view = crate::research::research_paper_get(&conn, &paper.id).unwrap();
+        adversarial_view.doi = Some("10.1/x}\n@article{injected,\n  title={Evil},".to_string());
+        adversarial_view.arxiv_id = Some("2401.00001\\".to_string());
+        adversarial_view.url = Some("https://example.com/a}\n@article{injected2,\n  title={Evil2},".to_string());
+        let academic = format_academic_bibtex_entry(&adversarial_view, "bad}\n@article{injkey,");
+        let reparsed_academic = parse_bibtex(&academic).unwrap();
+        assert_eq!(
+            reparsed_academic.len(),
+            1,
+            "academic BibTeX entry must parse as exact 1 entry: {academic}"
+        );
+    }
+
+    #[test]
+    fn ris_export_prevents_newline_record_and_tag_injection() {
+        use crate::research::library::research_note_upsert;
+        use crate::research::types::{PaperNoteKind, PaperNoteUpsertInput};
+
+        let conn = crate::db::open_memory().unwrap();
+        let paper = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Real Title\nER  -\nTY  - JOUR\nTI  - Forged Record\nL1  - file:///C:/secret.pdf"
+                    .to_string(),
+                authors: Some(vec!["Doe, Jane\r\nER  -\r\nTY  - JOUR\r\nTI  - Forged Author".to_string()]),
+                year: Some(2025),
+                venue: Some("ICLR\nER  -\nTY  - JOUR\nTI  - Forged Venue".to_string()),
+                tags: Some(vec!["ml\nER  -\nTY  - JOUR\nTI  - Forged Tag".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let _ = research_note_upsert(
+            &conn,
+            PaperNoteUpsertInput {
+                id: None,
+                paper_id: paper.id.clone(),
+                page_number: Some(2),
+                quote_text: None,
+                content_md: "Legit note\nER  -\nTY  - JOUR\nTI  - Forged Note".to_string(),
+                note_kind: Some(PaperNoteKind::Insight),
+            },
+        )
+        .unwrap();
+
+        let exported = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id],
+                format: CitationExportFormat::Ris,
+                output_path: None,
+                include_notes: Some(true),
+            },
+        )
+        .unwrap();
+
+        let ty_count = exported
+            .content
+            .lines()
+            .filter(|line| line.starts_with("TY  -"))
+            .count();
+        let er_count = exported
+            .content
+            .lines()
+            .filter(|line| line.starts_with("ER  -"))
+            .count();
+        let l1_count = exported
+            .content
+            .lines()
+            .filter(|line| line.starts_with("L1  -"))
+            .count();
+        assert_eq!(ty_count, 1, "expected exact 1 TY record start: {}", exported.content);
+        assert_eq!(er_count, 1, "expected exact 1 ER record end: {}", exported.content);
+        assert_eq!(l1_count, 0, "forged L1 attachment tag must never appear: {}", exported.content);
+
+        let reparsed = parse_ris(&exported.content).unwrap();
+        assert_eq!(reparsed.len(), 1);
+    }
+
+    #[test]
+    fn bibtex_and_ris_sanitize_non_http_and_credentialed_urls_to_none() {
+        let evil_bib = r#"
+@article{evil2025,
+  title = {Adversarial URL Schemes},
+  author = {Attacker, Eve},
+  year = {2025},
+  url = {javascript:alert(1)},
+  pdf = {data:application/pdf;base64,JVBERi0=},
+  file = {file:///C:/secret.pdf}
+}
+@article{cred2025,
+  title = {Credentialed URL},
+  url = {https://user:secret@arxiv.org/abs/2401.00001},
+  pdf = {http://admin@example.com/paper.pdf}
+}
+@article{good2025,
+  title = {Valid HTTPS URL},
+  url = {https://arxiv.org/abs/2401.00001}
+}
+"#;
+        let parsed_bib = parse_bibtex(evil_bib).unwrap();
+        assert_eq!(parsed_bib.len(), 3);
+        assert_eq!(parsed_bib[0].url, None);
+        assert_eq!(parsed_bib[0].pdf_url, None);
+        assert!(parsed_bib[0].attached_files.is_empty());
+
+        assert_eq!(parsed_bib[1].url, None);
+        assert_eq!(parsed_bib[1].pdf_url, None);
+        assert_eq!(parsed_bib[1].arxiv_id, None);
+
+        assert_eq!(
+            parsed_bib[2].url.as_deref(),
+            Some("https://arxiv.org/abs/2401.00001")
+        );
+        assert_eq!(
+            parsed_bib[2].pdf_url.as_deref(),
+            Some("https://arxiv.org/pdf/2401.00001.pdf")
+        );
+
+        let evil_ris = "\
+TY  - JOUR
+TI  - Adversarial RIS Entry
+UR  - javascript:alert(1)
+L1  - file:///C:/secret.pdf
+ER  -
+TY  - JOUR
+TI  - File URL RIS Entry
+UR  - file:///etc/passwd
+L1  - vbscript:msgbox(1)
+ER  -
+";
+        let parsed_ris = parse_ris(evil_ris).unwrap();
+        assert_eq!(parsed_ris.len(), 2);
+        assert_eq!(parsed_ris[0].url, None);
+        assert_eq!(parsed_ris[0].pdf_url, None);
+        assert!(parsed_ris[0].attached_files.is_empty());
+        assert_eq!(parsed_ris[1].url, None);
+        assert_eq!(parsed_ris[1].pdf_url, None);
+        assert!(parsed_ris[1].attached_files.is_empty());
+    }
+
+    #[test]
+    fn research_citations_export_rejects_empty_nul_reserved_devices_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_memory().unwrap();
+        let paper = crate::research::research_paper_create(
+            &conn,
+            PaperCreateInput {
+                title: "Atomic Export Safety".to_string(),
+                authors: Some(vec!["Grace Hopper".to_string()]),
+                year: Some(2024),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for bad_out in [
+            "".to_string(),
+            "   ".to_string(),
+            format!("{}\0evil.bib", dir.path().display()),
+            dir.path().join("CON.bib").to_string_lossy().to_string(),
+            dir.path().join("aux.ris").to_string_lossy().to_string(),
+            dir.path().join("NUL").to_string_lossy().to_string(),
+            dir.path().join("PRN.txt").to_string_lossy().to_string(),
+            dir.path().join("COM1.bib").to_string_lossy().to_string(),
+            dir.path().join("LPT9.bib").to_string_lossy().to_string(),
+            dir.path().join("refs.bib:ads").to_string_lossy().to_string(),
+        ] {
+            let err = research_citations_export(
+                &conn,
+                CitationExportInput {
+                    paper_ids: vec![paper.id.clone()],
+                    format: CitationExportFormat::Bibtex,
+                    output_path: Some(bad_out.clone()),
+                    include_notes: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_input", "expected invalid_input for {bad_out:?}");
+        }
+
+        let target_file = dir.path().join("victim.txt");
+        std::fs::write(&target_file, "DO_NOT_OVERWRITE").unwrap();
+        let target_dir = dir.path().join("victim_dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link_out = dir.path().join("symlink_out.bib");
+        create_test_reparse_or_symlink(&link_out, &target_file, &target_dir);
+        assert!(
+            std::fs::symlink_metadata(&link_out)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let sym_err = research_citations_export(
+            &conn,
+            CitationExportInput {
+                paper_ids: vec![paper.id],
+                format: CitationExportFormat::Bibtex,
+                output_path: Some(link_out.to_string_lossy().to_string()),
+                include_notes: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.code, "invalid_input");
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "DO_NOT_OVERWRITE");
     }
 }

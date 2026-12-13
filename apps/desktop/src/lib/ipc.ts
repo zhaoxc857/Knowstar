@@ -114,6 +114,9 @@ export interface AppSettings {
   pandocPath?: string | null;
   typstPath?: string | null;
   onboardingCompleted?: boolean;
+  obsidianVaultPath?: string | null;
+  obsidianAssetsDir?: string | null;
+  zoteroDataDir?: string | null;
 }
 
 export interface ModelCaps {
@@ -334,11 +337,17 @@ export const api = {
     invoke<SkillView>("skill_toggle", { slug, enabled }),
   skillSaveCustom: (input: SaveCustomSkillInput) =>
     invoke<SkillDetail>("skill_save_custom", { input }),
-  skillImportMd: (markdown: string, filename?: string | null) =>
-    invoke<SkillDetail>("skill_import_md", {
-      markdown,
-      filename: filename ?? null,
-    }),
+  skillImportMd: (
+    markdown: string,
+    filename?: string | null,
+    options?: SkillImportMdOptions,
+  ) =>
+    invoke<SkillDetail>(
+      "skill_import_md",
+      options
+        ? { markdown, filename: filename ?? null, options }
+        : { markdown, filename: filename ?? null },
+    ),
   skillDeleteCustom: (slug: string) =>
     invoke<void>("skill_delete_custom", { slug }),
   skillRecommendForReview: (req: ReviewSkillRecommendRequest) =>
@@ -392,6 +401,17 @@ export const api = {
   exportArtifact: (req: ExportArtifactRequest) =>
     invoke<ExportResult>("export_artifact", { req }),
   exportCheckTools: () => invoke<ExportToolsStatus>("export_check_tools"),
+  obsidianPushArtifacts: (req: ObsidianPushRequest) =>
+    invoke<ObsidianPushResult>("obsidian_push_artifacts", { req }),
+  obsidianVaultListNotes: (params?: { vaultPath?: string | null; courseId?: string | null }) =>
+    invoke<ObsidianVaultNoteEntry[]>("obsidian_vault_list_notes", {
+      vaultPath: params?.vaultPath ?? null,
+      courseId: params?.courseId ?? null,
+    }),
+  obsidianVaultSyncNotes: (req: ObsidianVaultSyncRequest) =>
+    invoke<ObsidianVaultSyncResult>("obsidian_vault_sync_notes", { req }),
+  materialQuickClip: (input: QuickClipInput) =>
+    invoke<Material>("material_quick_clip", { input }),
 
   // M3-A: Preview & Practice Core
   previewPrereqCheck: (params: {
@@ -607,8 +627,23 @@ export const api = {
   // M5-B: .ksskill Packaging
   skillExportKsskill: (slug: string, outputPath: string) =>
     invoke<SkillPackageExportResult>("skill_export_ksskill", { slug, outputPath }),
-  skillImportKsskill: (archivePath: string) =>
-    invoke<SkillPackageImportResult>("skill_import_ksskill", { archivePath }),
+  skillImportKsskill: (archivePath: string, overwrite?: boolean) =>
+    invoke<SkillPackageImportResult>(
+      "skill_import_ksskill",
+      overwrite !== undefined ? { archivePath, overwrite } : { archivePath },
+    ),
+  skillImportFolder: (folderPath: string, overwrite?: boolean) =>
+    invoke<SkillPackageImportResult>(
+      "skill_import_folder",
+      overwrite !== undefined ? { folderPath, overwrite } : { folderPath },
+    ),
+  skillImportFromUrl: (url: string, options?: SkillImportMdOptions) =>
+    invoke<SkillPackageImportResult>(
+      "skill_import_from_url",
+      options ? { url, options } : { url },
+    ),
+  skillExportCustomBundle: (outputPath: string) =>
+    invoke<SkillBatchBackupResult>("skill_export_custom_bundle", { outputPath }),
 
   // M6-B: Diagnostics & Updater
   diagnosticsExportBundle: (outputPath: string) =>
@@ -707,8 +742,12 @@ export const api = {
   },
   researchPaperImportBib: (input: BibImportInput) =>
     invoke<BatchPaperImportResult>("research_paper_import_bib", { input }),
+  researchZoteroInspect: (zoteroDir?: string | null) =>
+    invoke<ZoteroInspectResult>("research_zotero_inspect", { zoteroDir: zoteroDir ?? null }),
   researchZoteroScanImport: (input: ZoteroScanInput) =>
     invoke<BatchPaperImportResult>("research_zotero_scan_import", { input }),
+  researchZoteroPushPapers: (input: ZoteroPushInput) =>
+    invoke<ZoteroPushResult>("research_zotero_push_papers", { input }),
   researchCitationsExport: (input: CitationExportInput) =>
     invoke<CitationExportResult>("research_citations_export", { input }),
   researchNoteList: (paperId: string, noteKind?: PaperNoteKind | string | null) =>
@@ -1273,6 +1312,71 @@ export interface ExportToolsStatus {
   cjkFonts: string[];
 }
 
+export interface ObsidianPushRequest {
+  artifactIds: string[];
+  vaultPath?: string | null;
+  subfolder?: string | null;
+  assetsDir?: string | null;
+  includeCitations?: boolean | null;
+  useWikilinkEmbeds?: boolean | null;
+  tags?: string[] | null;
+  projectId?: string | null;
+}
+
+export interface ObsidianPushResult {
+  vaultPath: string;
+  notePaths: string[];
+  updatedExistingCount: number;
+  createdCount: number;
+  copiedAssetsCount: number;
+  bytesWritten: number;
+  warnings: string[];
+}
+
+export interface ObsidianNoteMetadata {
+  frontmatterTags: string[];
+  aliases: string[];
+  wikilinks: string[];
+}
+
+export interface ObsidianVaultNoteEntry {
+  relativePath: string;
+  title: string;
+  sizeBytes: number;
+  modifiedAt: number;
+  syncedMaterialId: string | null;
+  needsUpdate: boolean;
+}
+
+export interface ObsidianVaultSyncRequest {
+  vaultPath?: string | null;
+  relativePaths: string[];
+  courseId?: string | null;
+  enableVision?: boolean | null;
+}
+
+export interface ObsidianVaultSyncItem {
+  material: Material;
+  sourceRelPath: string;
+  action: string;
+  metadata: ObsidianNoteMetadata;
+}
+
+export interface ObsidianVaultSyncResult {
+  createdCount: number;
+  updatedCount: number;
+  unchangedCount: number;
+  items: ObsidianVaultSyncItem[];
+  warnings: string[];
+}
+
+export interface QuickClipInput {
+  title?: string | null;
+  markdown?: string | null;
+  url?: string | null;
+  courseId?: string | null;
+}
+
 export type QuestionKind =
   | "mcq"
   | "tf"
@@ -1788,11 +1892,23 @@ export interface CreateFlashcardInput {
 
 // M5-B: .ksskill Package DTOs
 
+export interface SkillImportMdOptions {
+  stageOverride?: string | null;
+  scopeOverride?: string[] | null;
+  overwrite?: boolean | null;
+}
+
 export interface SkillPackageExportResult {
   outputPath: string;
   slug: string;
   bytesWritten: number;
   fileCount: number;
+}
+
+export interface SkillBatchBackupResult {
+  outputPath: string;
+  exportedCount: number;
+  bytesWritten: number;
 }
 
 export interface SkillPackageImportResult {
@@ -2035,6 +2151,7 @@ export interface CitationExportInput {
   paperIds: string[];
   format: CitationExportFormat;
   outputPath?: string | null;
+  includeNotes?: boolean | null;
 }
 
 export interface CitationExportResult {
@@ -2056,6 +2173,35 @@ export interface ZoteroScanInput {
   projectId?: string | null;
   importPdfs?: boolean | null;
   collectionName?: string | null;
+  collectionId?: number | null;
+  importNotes?: boolean | null;
+}
+
+export interface ZoteroCollectionNode {
+  id: number;
+  key: string;
+  name: string;
+  parentId: number | null;
+  fullPath: string;
+  itemCount: number;
+}
+
+export interface ZoteroInspectResult {
+  detectedDir: string | null;
+  activeDir: string | null;
+  valid: boolean;
+  collections: ZoteroCollectionNode[];
+}
+
+export interface ZoteroPushInput {
+  paperIds: string[];
+  includeNotes?: boolean | null;
+}
+
+export interface ZoteroPushResult {
+  pushedCount: number;
+  connectorReachable: boolean;
+  fallbackRis: string;
 }
 
 export interface BatchPaperImportResult {

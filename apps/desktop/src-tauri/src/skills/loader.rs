@@ -7,14 +7,17 @@ use uuid::Uuid;
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::rag::chunker::estimate_tokens;
-use crate::skills::community::{COMMUNITY_SKILLS, is_community_slug};
+use crate::skills::community::COMMUNITY_SKILLS;
 use crate::skills::registry::{BUILTIN_SKILLS, builtin_templates_map};
-use crate::skills::research_registry::{RESEARCH_SKILLS, is_research_slug, research_templates_map};
+use crate::skills::research_registry::{RESEARCH_SKILLS, research_templates_map};
 use crate::skills::template::{build_jinja_env, render_inline_template};
 
 pub const MAX_ADDON_SKILLS: usize = 4;
 pub const MAX_ADDON_CHARS_PER_SKILL: usize = 6_000;
 pub const MAX_ADDON_CHARS_TOTAL: usize = 16_000;
+pub const MAX_SKILL_MD_BYTES: usize = 512 * 1024;
+pub const MAX_DEFINITION_YAML_BYTES: usize = 256 * 1024;
+pub const MAX_PROMPT_TEMPLATES_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_STEP_NESTING_DEPTH: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +204,17 @@ pub struct SaveCustomSkillInput {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub skill_md: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillImportMdOptions {
+    #[serde(default)]
+    pub stage_override: Option<String>,
+    #[serde(default)]
+    pub scope_override: Option<Vec<String>>,
+    #[serde(default)]
+    pub overwrite: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1832,6 +1846,144 @@ fn fill_bilingual_map(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtectedSkillKind {
+    Builtin,
+    Research,
+    Community,
+    ReservedKs,
+    ReservedCommunity,
+}
+
+pub(crate) fn classify_protected_or_reserved_skill_slug(
+    conn: Option<&Connection>,
+    slug: &str,
+) -> AppResult<Option<ProtectedSkillKind>> {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if BUILTIN_SKILLS
+        .iter()
+        .any(|b| b.slug.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(Some(ProtectedSkillKind::Builtin));
+    }
+    if RESEARCH_SKILLS
+        .iter()
+        .any(|r| r.slug.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(Some(ProtectedSkillKind::Research));
+    }
+    if COMMUNITY_SKILLS
+        .iter()
+        .any(|c| c.slug.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(Some(ProtectedSkillKind::Community));
+    }
+
+    if let Some(c) = conn {
+        let existing_src: Option<String> = c
+            .query_row(
+                "SELECT source FROM skill
+                 WHERE LOWER(slug) = LOWER(?1)
+                   AND source IN ('builtin', 'research', 'community')
+                 LIMIT 1",
+                [trimmed],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(src) = existing_src {
+            return Ok(Some(match src.as_str() {
+                "research" => ProtectedSkillKind::Research,
+                "community" => ProtectedSkillKind::Community,
+                _ => ProtectedSkillKind::Builtin,
+            }));
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ks.") {
+        return Ok(Some(ProtectedSkillKind::ReservedKs));
+    }
+    if lower.starts_with("community.") {
+        return Ok(Some(ProtectedSkillKind::ReservedCommunity));
+    }
+
+    Ok(None)
+}
+
+pub(crate) fn is_protected_or_reserved_skill_slug(
+    conn: Option<&Connection>,
+    slug: &str,
+) -> AppResult<bool> {
+    Ok(classify_protected_or_reserved_skill_slug(conn, slug)?.is_some())
+}
+
+fn ensure_not_protected_or_reserved_for_save(conn: &Connection, slug: &str) -> AppResult<()> {
+    if let Some(kind) = classify_protected_or_reserved_skill_slug(Some(conn), slug)? {
+        let msg = match kind {
+            ProtectedSkillKind::Builtin => "Cannot overwrite builtin skill".to_string(),
+            ProtectedSkillKind::Research => "Cannot overwrite research skill".to_string(),
+            ProtectedSkillKind::Community => "Cannot overwrite community skill".to_string(),
+            ProtectedSkillKind::ReservedKs => format!(
+                "Reserved builtin skill namespace 'ks.*' is not allowed for custom skill '{slug}'"
+            ),
+            ProtectedSkillKind::ReservedCommunity => format!(
+                "Reserved community skill namespace 'community.*' is not allowed for custom skill '{slug}'"
+            ),
+        };
+        return Err(AppError::skill_invalid(msg));
+    }
+    Ok(())
+}
+
+fn validate_skill_md_payload(skill_md: &str) -> AppResult<()> {
+    if skill_md.len() > MAX_SKILL_MD_BYTES {
+        return Err(AppError::skill_invalid(format!(
+            "SKILL.md exceeds maximum size ({MAX_SKILL_MD_BYTES} bytes / 512 KiB)"
+        )));
+    }
+    if skill_md.contains('\0') {
+        return Err(AppError::skill_invalid(
+            "SKILL.md cannot contain NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_definition_yaml_payload(definition_yaml: &str) -> AppResult<()> {
+    if definition_yaml.len() > MAX_DEFINITION_YAML_BYTES {
+        return Err(AppError::skill_invalid(format!(
+            "definitionYaml exceeds maximum size ({MAX_DEFINITION_YAML_BYTES} bytes / 256 KiB)"
+        )));
+    }
+    if definition_yaml.contains('\0') {
+        return Err(AppError::skill_invalid(
+            "definitionYaml cannot contain NUL bytes",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_prompt_templates_payload(templates: &HashMap<String, String>) -> AppResult<()> {
+    let mut total_bytes = 0usize;
+    for (k, v) in templates {
+        if k.contains('\0') || v.contains('\0') {
+            return Err(AppError::skill_invalid(
+                "Prompt templates cannot contain NUL bytes",
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(k.len()).saturating_add(v.len());
+        if total_bytes > MAX_PROMPT_TEMPLATES_TOTAL_BYTES {
+            return Err(AppError::skill_invalid(format!(
+                "Prompt templates exceed maximum total size ({MAX_PROMPT_TEMPLATES_TOTAL_BYTES} bytes / 1 MiB)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 struct PersistCustomSkillArgs<'a> {
     orig_slug: Option<&'a str>,
     def: &'a SkillDefinition,
@@ -1856,12 +2008,26 @@ fn persist_custom_skill_internal(
         skill_md,
     } = args;
     validate_slug(&def.id)?;
+    validate_definition_yaml_payload(definition_yaml)?;
+    validate_prompt_templates_payload(templates)?;
+    if let Some(md) = skill_md {
+        validate_skill_md_payload(md)?;
+    }
+
+    if let Some(orig) = orig_slug {
+        if orig.contains('\0') {
+            return Err(AppError::skill_invalid("Skill slug cannot contain NUL bytes"));
+        }
+        ensure_not_protected_or_reserved_for_save(conn, orig)?;
+    }
+    ensure_not_protected_or_reserved_for_save(conn, &def.id)?;
+
     validate_skill_templates(def, templates)?;
 
     if let Some(orig) = orig_slug {
         let orig_row: Option<(String, String)> = conn
             .query_row(
-                "SELECT id, source FROM skill WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+                "SELECT id, source FROM skill WHERE (LOWER(slug) = LOWER(?1) OR id = ?1) AND deleted_at IS NULL",
                 [orig],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1879,19 +2045,9 @@ fn persist_custom_skill_internal(
         }
     }
 
-    if is_builtin_slug(&def.id) {
-        return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
-    }
-    if is_research_slug(&def.id) {
-        return Err(AppError::skill_invalid("Cannot overwrite research skill"));
-    }
-    if is_community_slug(&def.id) {
-        return Err(AppError::skill_invalid("Cannot overwrite community skill"));
-    }
-
     let existing_target: Option<(String, String, Option<i64>)> = conn
         .query_row(
-            "SELECT id, source, deleted_at FROM skill WHERE slug = ?1",
+            "SELECT id, source, deleted_at FROM skill WHERE LOWER(slug) = LOWER(?1)",
             [&def.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -1909,12 +2065,14 @@ fn persist_custom_skill_internal(
         }
     }
 
+    let orig_matches_target_ci = orig_slug.is_some_and(|o| o.eq_ignore_ascii_case(&def.id));
+
     let orig_row_id = if let Some(orig) = orig_slug
-        && orig != def.id
+        && !orig_matches_target_ci
     {
         let found: Option<(String, String)> = conn
             .query_row(
-                "SELECT id, source FROM skill WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+                "SELECT id, source FROM skill WHERE (LOWER(slug) = LOWER(?1) OR id = ?1) AND deleted_at IS NULL",
                 [orig],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1949,7 +2107,7 @@ fn persist_custom_skill_internal(
     };
 
     if orig_row_id.is_none()
-        && orig_slug != Some(def.id.as_str())
+        && !orig_matches_target_ci
         && let Some((_, _, None)) = existing_target
     {
         return Err(AppError::skill_invalid(format!(
@@ -1995,12 +2153,13 @@ fn persist_custom_skill_internal(
     } else if let Some((existing_id, _, _)) = existing_target {
         conn.execute(
             "UPDATE skill
-             SET version = ?1, source = ?2, stage = ?3, scope_json = ?4,
-                 name_json = ?5, description_json = ?6, definition_yaml = ?7,
-                 prompt_templates_json = ?8, skill_md = ?9,
-                 enabled = COALESCE(?10, enabled), deleted_at = NULL, updated_at = ?11
-             WHERE id = ?12",
+             SET slug = ?1, version = ?2, source = ?3, stage = ?4, scope_json = ?5,
+                 name_json = ?6, description_json = ?7, definition_yaml = ?8,
+                 prompt_templates_json = ?9, skill_md = ?10,
+                 enabled = COALESCE(?11, enabled), deleted_at = NULL, updated_at = ?12
+             WHERE id = ?13",
             params![
+                def.id,
                 def.version,
                 source_label,
                 def.stage,
@@ -2046,11 +2205,22 @@ fn persist_custom_skill_internal(
 }
 
 pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppResult<SkillDetail> {
+    if let Some(ref raw_md) = input.skill_md {
+        validate_skill_md_payload(raw_md)?;
+    }
+    if let Some(ref raw_yaml) = input.definition_yaml {
+        validate_definition_yaml_payload(raw_yaml)?;
+    }
+    validate_prompt_templates_payload(&input.prompt_templates)?;
+
     let orig_slug = input
         .slug
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(orig) = orig_slug {
+        ensure_not_protected_or_reserved_for_save(conn, orig)?;
+    }
 
     let (def, definition_yaml) = if let Some(raw_yaml) = input
         .definition_yaml
@@ -2059,6 +2229,7 @@ pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppR
         .filter(|s| !s.is_empty())
     {
         let parsed = parse_and_validate_skill_yaml(raw_yaml)?;
+        ensure_not_protected_or_reserved_for_save(conn, &parsed.id)?;
         (parsed, raw_yaml.to_string())
     } else {
         let raw_id = input
@@ -2069,6 +2240,7 @@ pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppR
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::skill_invalid("Skill id is required"))?;
         validate_slug(raw_id)?;
+        ensure_not_protected_or_reserved_for_save(conn, raw_id)?;
 
         let version = input
             .version
@@ -2248,7 +2420,7 @@ pub fn skill_save_custom(conn: &Connection, input: SaveCustomSkillInput) -> AppR
 pub fn skill_delete_custom(conn: &Connection, slug: &str) -> AppResult<()> {
     let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT id, source FROM skill WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
+            "SELECT id, source FROM skill WHERE (LOWER(slug) = LOWER(?1) OR id = ?1) AND deleted_at IS NULL",
             [slug],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -2328,10 +2500,6 @@ fn short_fnv_hex(input: &str) -> String {
     format!("{:08x}", (hash & 0xffff_ffff) as u32)
 }
 
-fn is_builtin_slug(slug: &str) -> bool {
-    BUILTIN_SKILLS.iter().any(|b| b.slug == slug)
-}
-
 fn parse_skill_md_frontmatter(markdown: &str) -> AppResult<(serde_yaml_ng::Value, String)> {
     let normalized = markdown.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     if normalized.trim().is_empty() {
@@ -2396,8 +2564,24 @@ pub fn skill_import_md(
     markdown: &str,
     filename: Option<&str>,
 ) -> AppResult<SkillDetail> {
+    skill_import_md_with_options(conn, markdown, filename, None)
+}
+
+pub fn skill_import_md_with_options(
+    conn: &Connection,
+    markdown: &str,
+    filename: Option<&str>,
+    options: Option<SkillImportMdOptions>,
+) -> AppResult<SkillDetail> {
+    validate_skill_md_payload(markdown)?;
+    if let Some(fname) = filename
+        && fname.contains('\0')
+    {
+        return Err(AppError::skill_invalid("filename cannot contain NUL bytes"));
+    }
     let (fm, body) = parse_skill_md_frontmatter(markdown)?;
     let metadata = fm.get("metadata");
+    let overwrite = options.as_ref().and_then(|o| o.overwrite).unwrap_or(false);
 
     let file_stem = filename
         .and_then(|f| std::path::Path::new(f).file_stem())
@@ -2437,31 +2621,38 @@ pub fn skill_import_md(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut orig_slug_for_overwrite: Option<String> = None;
+
     let skill_id = if let Some(raw_id) = explicit_id {
         validate_slug(raw_id)?;
-        if is_builtin_slug(raw_id) {
-            return Err(AppError::skill_invalid(format!(
-                "Cannot overwrite builtin skill '{raw_id}'"
-            )));
+        if let Some(kind) = classify_protected_or_reserved_skill_slug(Some(conn), raw_id)? {
+            let msg = match kind {
+                ProtectedSkillKind::Builtin => {
+                    format!("Cannot overwrite builtin skill '{raw_id}'")
+                }
+                ProtectedSkillKind::Research => {
+                    format!("Cannot overwrite research skill '{raw_id}'")
+                }
+                ProtectedSkillKind::Community => {
+                    format!("Cannot overwrite community skill '{raw_id}'")
+                }
+                ProtectedSkillKind::ReservedKs => format!(
+                    "Reserved builtin skill namespace 'ks.*' is not allowed for '{raw_id}'"
+                ),
+                ProtectedSkillKind::ReservedCommunity => format!(
+                    "Reserved community skill namespace 'community.*' is not allowed for '{raw_id}'"
+                ),
+            };
+            return Err(AppError::skill_invalid(msg));
         }
-        if is_research_slug(raw_id) {
-            return Err(AppError::skill_invalid(format!(
-                "Cannot overwrite research skill '{raw_id}'"
-            )));
-        }
-        if is_community_slug(raw_id) {
-            return Err(AppError::skill_invalid(format!(
-                "Cannot overwrite community skill '{raw_id}'"
-            )));
-        }
-        let existing_src: Option<String> = conn
+        let existing_row: Option<(String, String)> = conn
             .query_row(
-                "SELECT source FROM skill WHERE slug = ?1 AND deleted_at IS NULL",
+                "SELECT slug, source FROM skill WHERE LOWER(slug) = LOWER(?1) AND deleted_at IS NULL",
                 [raw_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(src) = existing_src {
+        if let Some((existing_slug, src)) = existing_row {
             if src == "builtin" {
                 return Err(AppError::skill_invalid(format!(
                     "Cannot overwrite builtin skill '{raw_id}'"
@@ -2477,9 +2668,13 @@ pub fn skill_import_md(
                     "Cannot overwrite community skill '{raw_id}'"
                 )));
             }
-            return Err(AppError::skill_invalid(format!(
-                "Skill '{raw_id}' already exists"
-            )));
+            if overwrite {
+                orig_slug_for_overwrite = Some(existing_slug);
+            } else {
+                return Err(AppError::skill_invalid(format!(
+                    "Skill '{raw_id}' already exists"
+                )));
+            }
         }
         raw_id.to_string()
     } else {
@@ -2503,25 +2698,50 @@ pub fn skill_import_md(
         } else {
             format!("custom.{derived}")
         };
-        let base_candidate = if is_builtin_slug(&base_candidate)
-            || is_research_slug(&base_candidate)
-            || is_community_slug(&base_candidate)
-        {
+        let base_candidate = if is_protected_or_reserved_skill_slug(Some(conn), &base_candidate)? {
             format!("custom.{base_candidate}")
         } else {
             base_candidate
         };
-        let mut candidate = base_candidate.clone();
-        let mut suffix = 2usize;
-        while conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM skill WHERE slug = ?1 AND deleted_at IS NULL)",
-            [&candidate],
-            |r| r.get::<_, bool>(0),
-        )? {
-            candidate = format!("{base_candidate}-{suffix}");
-            suffix += 1;
+        if overwrite {
+            let existing_row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT slug, source FROM skill WHERE LOWER(slug) = LOWER(?1) AND deleted_at IS NULL",
+                    [&base_candidate],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_slug, src)) = existing_row
+                && !matches!(src.as_str(), "builtin" | "research" | "community")
+            {
+                orig_slug_for_overwrite = Some(existing_slug.clone());
+                existing_slug
+            } else {
+                let mut candidate = base_candidate.clone();
+                let mut suffix = 2usize;
+                while conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM skill WHERE LOWER(slug) = LOWER(?1) AND deleted_at IS NULL)",
+                    [&candidate],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    candidate = format!("{base_candidate}-{suffix}");
+                    suffix += 1;
+                }
+                candidate
+            }
+        } else {
+            let mut candidate = base_candidate.clone();
+            let mut suffix = 2usize;
+            while conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM skill WHERE LOWER(slug) = LOWER(?1) AND deleted_at IS NULL)",
+                [&candidate],
+                |r| r.get::<_, bool>(0),
+            )? {
+                candidate = format!("{base_candidate}-{suffix}");
+                suffix += 1;
+            }
+            candidate
         }
-        candidate
     };
 
     let version = fm
@@ -2537,23 +2757,40 @@ pub fn skill_import_md(
         .unwrap_or("1.0.0")
         .to_string();
 
-    let stage = fm
-        .get("stage")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            metadata
-                .and_then(|m| m.get("stage"))
-                .and_then(|v| v.as_str())
-        })
+    let stage = options
+        .as_ref()
+        .and_then(|o| o.stage_override.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("learn")
+        .or_else(|| {
+            fm.get("stage")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    metadata
+                        .and_then(|m| m.get("stage"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("any")
         .to_string();
+
+    let scope_override_clean: Vec<String> = options
+        .as_ref()
+        .and_then(|o| o.scope_override.as_ref())
+        .map(|list| {
+            list.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let scope_val = fm
         .get("scope")
         .or_else(|| metadata.and_then(|m| m.get("scope")));
-    let scope: Vec<String> = match scope_val {
+    let scope_from_fm: Vec<String> = match scope_val {
         Some(serde_yaml_ng::Value::Sequence(seq)) => seq
             .iter()
             .filter_map(|v| v.as_str())
@@ -2567,15 +2804,19 @@ pub fn skill_import_md(
             .collect(),
         _ => Vec::new(),
     };
-    let scope = if scope.is_empty() {
+    let scope = if !scope_override_clean.is_empty() {
+        scope_override_clean
+    } else if !scope_from_fm.is_empty() {
+        scope_from_fm
+    } else {
         vec![
             "section".to_string(),
             "material".to_string(),
             "course".to_string(),
             "plan".to_string(),
+            "paper".to_string(),
+            "research_project".to_string(),
         ]
-    } else {
-        scope
     };
 
     let role = fm
@@ -2726,7 +2967,7 @@ pub fn skill_import_md(
     persist_custom_skill_internal(
         conn,
         PersistCustomSkillArgs {
-            orig_slug: None,
+            orig_slug: orig_slug_for_overwrite.as_deref(),
             def: &validated,
             definition_yaml: &definition_yaml,
             templates: &templates,
@@ -4274,6 +4515,247 @@ output: { type: document, from: "{{ par.output }}" }
 "#;
         assert_eq!(
             parse_and_validate_skill_yaml(bad_nested_cp).unwrap_err().code,
+            "skill_invalid"
+        );
+    }
+
+    #[test]
+    fn skill_import_md_defaults_to_any_stage_full_scope_and_supports_overwrite_options() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_research_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+
+        let ext_md = "---\nname: Universal Polish\ndescription: Works everywhere\n---\n\nPolish prose cleanly.\n";
+        let imported = skill_import_md(&conn, ext_md, Some("SKILL.md")).unwrap();
+        assert_eq!(imported.id, "custom.universal-polish");
+        assert_eq!(imported.stage, "any");
+        assert!(imported.scope.contains(&"paper".to_string()));
+        assert!(imported.scope.contains(&"research_project".to_string()));
+        assert!(imported.scope.contains(&"course".to_string()));
+
+        // Overwrite existing imported skill with stage & scope override
+        let updated_md = "---\nid: custom.universal-polish\nname: Universal Polish v2\ndescription: Research focused\n---\n\nUpdated prose instructions.\n";
+        let overwritten = skill_import_md_with_options(
+            &conn,
+            updated_md,
+            Some("SKILL.md"),
+            Some(SkillImportMdOptions {
+                stage_override: Some("research".to_string()),
+                scope_override: Some(vec!["paper".to_string(), "research_project".to_string()]),
+                overwrite: Some(true),
+            }),
+        )
+        .unwrap();
+        assert_eq!(overwritten.id, "custom.universal-polish");
+        assert_eq!(overwritten.stage, "research");
+        assert_eq!(overwritten.scope, vec!["paper".to_string(), "research_project".to_string()]);
+        assert_eq!(overwritten.name["en-US"], "Universal Polish v2");
+
+        // Protected skills can never be overwritten even with overwrite = true
+        let err = skill_import_md_with_options(
+            &conn,
+            "---\nid: community.obsidian-markdown\nname: Hijack\n---\nNo.",
+            None,
+            Some(SkillImportMdOptions {
+                stage_override: None,
+                scope_override: None,
+                overwrite: Some(true),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "skill_invalid");
+    }
+
+    #[test]
+    fn r1_rejects_case_insensitive_protected_reserved_slugs_case_collisions_and_oversized_payloads() {
+        let conn = open_memory().unwrap();
+        seed_builtin_skills(&conn).unwrap();
+        seed_research_skills(&conn).unwrap();
+        seed_community_skills(&conn).unwrap();
+
+        let tmpls = HashMap::from([
+            (
+                "prompts/main.zh-CN.md.j2".to_string(),
+                "<!-- SYSTEM -->\n中文\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+            ),
+            (
+                "prompts/main.en-US.md.j2".to_string(),
+                "<!-- SYSTEM -->\nEN\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
+            ),
+        ]);
+
+        for spoof_slug in [
+            "KS.learn.lecture-notes",
+            "KS.research.quick-card",
+            "Community.obsidian-markdown",
+            "ks.custom-spoof",
+            "COMMUNITY.evil",
+        ] {
+            assert!(
+                is_protected_or_reserved_skill_slug(Some(&conn), spoof_slug).unwrap(),
+                "expected {spoof_slug} to be flagged as protected/reserved"
+            );
+
+            for orig in [None, Some(spoof_slug.to_string())] {
+                let save_err = skill_save_custom(
+                    &conn,
+                    SaveCustomSkillInput {
+                        slug: orig,
+                        id: Some(spoof_slug.to_string()),
+                        version: Some("1.0.0".to_string()),
+                        stage: Some("learn".to_string()),
+                        scope: Some(vec!["material".to_string()]),
+                        name: Some(HashMap::from([("en-US".to_string(), "Spoof".to_string())])),
+                        description: None,
+                        detail_enabled: None,
+                        output_type: None,
+                        definition_yaml: None,
+                        prompt_templates: tmpls.clone(),
+                        enabled: Some(true),
+                        skill_md: None,
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(save_err.code, "skill_invalid", "save accepted {spoof_slug}");
+            }
+
+            let md = format!("---\nid: {spoof_slug}\nname: Spoof\n---\n\nSpoof instructions.\n");
+            let imp_err = skill_import_md_with_options(
+                &conn,
+                &md,
+                Some("SKILL.md"),
+                Some(SkillImportMdOptions {
+                    overwrite: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(imp_err.code, "skill_invalid", "import_md accepted {spoof_slug}");
+        }
+
+        // Case-insensitive custom slug collision rejection (`My-Skill` vs `my-skill`)
+        skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.My-Skill".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "My Skill".to_string())])),
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap();
+
+        let ci_dup_save = skill_save_custom(
+            &conn,
+            SaveCustomSkillInput {
+                slug: None,
+                id: Some("custom.my-skill".to_string()),
+                version: Some("1.0.0".to_string()),
+                stage: Some("learn".to_string()),
+                scope: Some(vec!["material".to_string()]),
+                name: Some(HashMap::from([("en-US".to_string(), "Dup".to_string())])),
+                description: None,
+                detail_enabled: None,
+                output_type: None,
+                definition_yaml: None,
+                prompt_templates: tmpls.clone(),
+                enabled: Some(true),
+                skill_md: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(ci_dup_save.code, "skill_invalid");
+
+        let ci_dup_md = skill_import_md_with_options(
+            &conn,
+            "---\nid: CUSTOM.MY-SKILL\nname: Dup MD\n---\n\nBody.\n",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(ci_dup_md.code, "skill_invalid");
+
+        // Payload byte ceiling (> 512 KiB SKILL.md, > 256 KiB YAML, > 1 MiB templates) & NUL rejection
+        let huge_md = format!("---\nname: Huge\n---\n\n{}", "a".repeat(MAX_SKILL_MD_BYTES));
+        assert_eq!(
+            skill_import_md_with_options(&conn, &huge_md, None, None)
+                .unwrap_err()
+                .code,
+            "skill_invalid"
+        );
+        assert_eq!(
+            skill_import_md_with_options(&conn, "---\nname: Nul\n---\n\nhello\0world", None, None)
+                .unwrap_err()
+                .code,
+            "skill_invalid"
+        );
+
+        let huge_yaml = format!("id: custom.huge\n# {}", "y".repeat(MAX_DEFINITION_YAML_BYTES));
+        assert_eq!(
+            skill_save_custom(
+                &conn,
+                SaveCustomSkillInput {
+                    slug: None,
+                    id: Some("custom.huge".to_string()),
+                    version: None,
+                    stage: None,
+                    scope: None,
+                    name: None,
+                    description: None,
+                    detail_enabled: None,
+                    output_type: None,
+                    definition_yaml: Some(huge_yaml),
+                    prompt_templates: HashMap::new(),
+                    enabled: Some(true),
+                    skill_md: None,
+                },
+            )
+            .unwrap_err()
+            .code,
+            "skill_invalid"
+        );
+
+        let huge_tmpls = HashMap::from([
+            (
+                "prompts/main.zh-CN.md.j2".to_string(),
+                "x".repeat(MAX_PROMPT_TEMPLATES_TOTAL_BYTES / 2 + 16),
+            ),
+            (
+                "prompts/main.en-US.md.j2".to_string(),
+                "y".repeat(MAX_PROMPT_TEMPLATES_TOTAL_BYTES / 2 + 16),
+            ),
+        ]);
+        assert_eq!(
+            skill_save_custom(
+                &conn,
+                SaveCustomSkillInput {
+                    slug: None,
+                    id: Some("custom.huge-tmpl".to_string()),
+                    version: Some("1.0.0".to_string()),
+                    stage: Some("learn".to_string()),
+                    scope: Some(vec!["material".to_string()]),
+                    name: Some(HashMap::from([("en-US".to_string(), "Huge Tmpl".to_string())])),
+                    description: None,
+                    detail_enabled: None,
+                    output_type: None,
+                    definition_yaml: None,
+                    prompt_templates: huge_tmpls,
+                    enabled: Some(true),
+                    skill_md: None,
+                },
+            )
+            .unwrap_err()
+            .code,
             "skill_invalid"
         );
     }

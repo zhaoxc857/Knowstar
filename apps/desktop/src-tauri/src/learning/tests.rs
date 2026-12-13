@@ -233,6 +233,7 @@ fn configure_mock_roles(state: &Arc<AppState>, main_uri: &str, reasoner_uri: Opt
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            ..AppSettings::default()
         },
     )
     .unwrap();

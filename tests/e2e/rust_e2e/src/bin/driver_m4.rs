@@ -87,6 +87,7 @@ async fn setup_mock_llm_for_driver(state: &Arc<AppState>) -> MockServer {
             pandoc_path: None,
             typst_path: None,
             onboarding_completed: false,
+            ..AppSettings::default()
         },
     )
     .unwrap();

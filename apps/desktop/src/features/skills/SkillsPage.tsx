@@ -96,12 +96,15 @@ export function SkillsPage() {
   const [search, setSearch] = useState("");
   const [stageFilter, setStageFilter] = useState<string>("all");
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [exportingKsskill, setExportingKsskill] = useState(false);
   const [exportKsskillSuccess, setExportKsskillSuccess] = useState<string | null>(null);
+  const [backingUpCustom, setBackingUpCustom] = useState(false);
 
   const [editorState, setEditorState] = useState<{
     mode: "create" | "edit" | "duplicate";
@@ -156,6 +159,11 @@ export function SkillsPage() {
       if (sourceFilter === "custom" && skill.source !== "custom" && skill.source !== "skill_md") {
         return false;
       }
+      if (categoryFilter !== "all" && skill.attribution?.category !== categoryFilter) {
+        return false;
+      }
+      if (statusFilter === "enabled" && !skill.enabled) return false;
+      if (statusFilter === "disabled" && skill.enabled) return false;
       if (!q) return true;
       const zhName = (skill.name["zh-CN"] ?? "").toLowerCase();
       const enName = (skill.name["en-US"] ?? "").toLowerCase();
@@ -177,7 +185,7 @@ export function SkillsPage() {
         license.includes(q)
       );
     });
-  }, [allSkills, search, sourceFilter, stageFilter]);
+  }, [allSkills, categoryFilter, search, sourceFilter, stageFilter, statusFilter]);
 
   useEffect(() => {
     if (filteredSkills.length === 0) {
@@ -277,8 +285,14 @@ export function SkillsPage() {
     setActionError(null);
     setExportKsskillSuccess(null);
     try {
+      const remappedFileName =
+        skillDetail.source === "builtin" ||
+        skillDetail.source === "research" ||
+        skillDetail.source === "community"
+          ? `${skillDetail.id.replace(/^(?:ks|community)\./, "custom.")}.ksskill`
+          : `${skillDetail.id}.ksskill`;
       const outputPath = await save({
-        defaultPath: `${skillDetail.id}.ksskill`,
+        defaultPath: remappedFileName,
         filters: [{ name: "KnowStar Skill Package", extensions: ["ksskill"] }],
       });
       if (typeof outputPath !== "string" || !outputPath.trim()) return;
@@ -289,6 +303,31 @@ export function SkillsPage() {
       setActionError(errorText(err));
     } finally {
       setExportingKsskill(false);
+    }
+  };
+
+  const handleBackupCustomSkills = async () => {
+    if (backingUpCustom) return;
+    setActionError(null);
+    setExportKsskillSuccess(null);
+    try {
+      const outputPath = await save({
+        defaultPath: "knowstar-custom-skills-backup.zip",
+        filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+      });
+      if (typeof outputPath !== "string" || !outputPath.trim()) return;
+      setBackingUpCustom(true);
+      const res = await api.skillExportCustomBundle(outputPath.trim());
+      setExportKsskillSuccess(
+        t("skills.backupCustomSuccess", {
+          count: res.exportedCount,
+          path: res.outputPath,
+        }),
+      );
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setBackingUpCustom(false);
     }
   };
 
@@ -322,6 +361,23 @@ export function SkillsPage() {
         description={t("skills.desc")}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            {sourceCounts.custom > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="skills-backup-custom-btn"
+                disabled={backingUpCustom}
+                onClick={() => void handleBackupCustomSkills()}
+              >
+                {backingUpCustom ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <Package className="size-4" />
+                )}
+                {t("skills.backupCustomBtn")}
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -478,7 +534,7 @@ export function SkillsPage() {
 
           <Select
             data-testid="skills-source-filter"
-            className="w-44"
+            className="w-40"
             value={sourceFilter}
             onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
             aria-label={t("skills.allSources")}
@@ -488,6 +544,48 @@ export function SkillsPage() {
             <option value="research">{t("skills.sources.research")}</option>
             <option value="community">{t("skills.sources.community")}</option>
             <option value="custom">{t("skills.sources.custom")}</option>
+          </Select>
+
+          <Select
+            data-testid="skills-category-filter"
+            className="w-40"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            aria-label={t("skills.allCategories")}
+          >
+            <option value="all">{t("skills.allCategories")}</option>
+            {(
+              [
+                "notes",
+                "writing-polish",
+                "academic",
+                "research",
+                "critical-thinking",
+                "diagrams",
+                "reflection",
+                "accessibility",
+                "tutor-socratic",
+                "slides",
+              ] as const
+            ).map((cat) => (
+              <option key={cat} value={cat}>
+                {t(`skills.categories.${cat}`)}
+              </option>
+            ))}
+          </Select>
+
+          <Select
+            data-testid="skills-status-filter"
+            className="w-36"
+            value={statusFilter}
+            onChange={(e) =>
+              setStatusFilter(e.target.value as "all" | "enabled" | "disabled")
+            }
+            aria-label={t("skills.allStatuses")}
+          >
+            <option value="all">{t("skills.allStatuses")}</option>
+            <option value="enabled">{t("skills.statusEnabled")}</option>
+            <option value="disabled">{t("skills.statusDisabled")}</option>
           </Select>
         </div>
       </div>

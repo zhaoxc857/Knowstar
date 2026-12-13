@@ -6,6 +6,7 @@ pub mod image_util;
 pub mod latex;
 pub mod markdown;
 pub mod mindmap;
+pub mod obsidian;
 pub mod pdf;
 pub mod preprocess;
 
@@ -178,7 +179,7 @@ pub async fn export_check_tools(state: &AppState) -> AppResult<ExportToolsStatus
     Ok(discovery::check_tools(&settings, state.resource_dir.as_deref()).await)
 }
 
-fn collect_linked_academic_bibliography(
+pub(crate) fn collect_linked_academic_bibliography(
     conn: &Connection,
     artifacts: &[ArtifactDetail],
     explicit_project_id: Option<&str>,

@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
+  Eye,
   ExternalLink,
   Laptop,
+  LayoutGrid,
   Moon,
+  PanelTop,
   Sparkles,
   Sun,
   Zap,
@@ -21,12 +24,19 @@ import {
 import { useSettings } from "@/app/useSettings";
 import type { Theme, ThemePresetId } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import {
+  setChromeLayout,
+  setWidgetStyle,
+  toggleZenPeek,
+  useUiStyleStore,
+} from "@/stores/uiStyleStore";
 
 export function QuickAppearancePopover() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { settings, update: updateSettings, resolvedTheme } = useSettings();
   const { appearance, wallpapers, updateAppearance, applyThemePreset } = useAppearance();
+  const uiStyle = useUiStyleStore();
   const isWallpaperPaused = useWallpaperPowerSave(Boolean(appearance.reducedTransparency));
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -100,7 +110,7 @@ export function QuickAppearancePopover() {
           role="dialog"
           aria-label={t("quickAppearance.title")}
           data-testid="quick-appearance-popover"
-          className="ks-glass-dense absolute right-0 z-50 mt-2 w-80 space-y-3.5 rounded-2xl border p-4 text-xs"
+          className="ks-glass-dense ks-scroll-stable absolute right-0 z-50 mt-2 max-h-[calc(100vh-4.5rem)] w-80 space-y-3.5 overflow-y-auto rounded-2xl border p-4 text-xs"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-sm font-semibold text-foreground">
@@ -200,6 +210,108 @@ export function QuickAppearancePopover() {
             </div>
           </div>
 
+          {/* 2.5 Chrome Layout, Widget Style & Zen Peek */}
+          <div className="space-y-2 border-t border-border/60 pt-2.5">
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {t("quickAppearance.chromeLayoutLabel")}
+              </div>
+              <div className="ks-glass-surface grid grid-cols-2 gap-1 rounded-xl border p-1">
+                <button
+                  type="button"
+                  data-testid="quick-chrome-docked"
+                  aria-pressed={uiStyle.chromeLayout === "docked"}
+                  onClick={() => setChromeLayout("docked")}
+                  className={cn(
+                    "inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-all",
+                    uiStyle.chromeLayout === "docked"
+                      ? "ks-glass-pill border text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <PanelTop className="size-3.5" />
+                  <span>{t("quickAppearance.chromeDocked")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="quick-chrome-floating"
+                  aria-pressed={uiStyle.chromeLayout === "floating"}
+                  onClick={() => setChromeLayout("floating")}
+                  className={cn(
+                    "inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-all",
+                    uiStyle.chromeLayout === "floating"
+                      ? "ks-glass-pill border text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <Sparkles className="size-3.5" />
+                  <span>{t("quickAppearance.chromeFloating")}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-muted-foreground">
+                {t("quickAppearance.widgetStyleLabel")}
+              </div>
+              <div className="ks-glass-surface grid grid-cols-2 gap-1 rounded-xl border p-1">
+                <button
+                  type="button"
+                  data-testid="quick-widget-bento"
+                  aria-pressed={uiStyle.widgetStyle === "bento"}
+                  onClick={() => setWidgetStyle("bento")}
+                  className={cn(
+                    "inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-all",
+                    uiStyle.widgetStyle === "bento"
+                      ? "ks-glass-pill border text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <LayoutGrid className="size-3.5" />
+                  <span>{t("quickAppearance.widgetBento")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="quick-widget-classic"
+                  aria-pressed={uiStyle.widgetStyle === "classic"}
+                  onClick={() => setWidgetStyle("classic")}
+                  className={cn(
+                    "inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-all",
+                    uiStyle.widgetStyle === "classic"
+                      ? "ks-glass-pill border text-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <PanelTop className="size-3.5" />
+                  <span>{t("quickAppearance.widgetClassic")}</span>
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="quick-zen-peek-btn"
+              aria-pressed={uiStyle.zenPeek}
+              onClick={() => {
+                toggleZenPeek();
+                setOpen(false);
+              }}
+              className={cn(
+                "flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-medium transition-colors",
+                uiStyle.zenPeek
+                  ? "ks-glass-pill border-primary text-primary"
+                  : "ks-glass-surface text-foreground hover:bg-accent/60",
+              )}
+            >
+              <Eye className="size-3.5 text-primary" />
+              <span>
+                {uiStyle.zenPeek
+                  ? t("quickAppearance.zenPeekExit")
+                  : t("quickAppearance.zenPeekBtn")}
+              </span>
+            </button>
+          </div>
+
           {/* 3. Live Glass Opacity / Blur / Dim Sliders */}
           <div className="space-y-2.5 border-t border-border/60 pt-2.5">
             <label className="block space-y-1">
@@ -292,7 +404,7 @@ export function QuickAppearancePopover() {
 
           {/* 4. Quick Wallpaper Strip & Deep Link */}
           <div className="space-y-2 border-t border-border/60 pt-2.5">
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            <div className="flex items-center gap-1.5 overflow-x-auto overflow-y-hidden px-0.5 py-1">
               {BUILTIN_WALLPAPERS.map((wp) => {
                 const selected =
                   appearance.wallpaperKind === "builtin" &&

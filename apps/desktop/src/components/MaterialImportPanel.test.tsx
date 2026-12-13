@@ -346,4 +346,183 @@ describe("MaterialImportPanel", () => {
     fireEvent.click(screen.getByTestId("import-browse-folder-btn"));
     expect(await screen.findByTestId("import-error")).toHaveTextContent("未找到支持的课本或课件");
   });
+
+  it("supports Quick Clip (Markdown paste and Web URL) and Obsidian Vault incremental sync", async () => {
+    const clipCalls: Array<Record<string, unknown>> = [];
+    vi.spyOn(api, "materialQuickClip").mockImplementation(async (input) => {
+      clipCalls.push(input as unknown as Record<string, unknown>);
+      return {
+        ...SAMPLE_MAT,
+        id: `mat_clip_${clipCalls.length}`,
+        kind: "md",
+        title: input.title ?? "Clipped Note",
+      };
+    });
+    vi.spyOn(api, "settingsGet").mockResolvedValue({
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "system",
+      roles: {},
+      obsidianVaultPath: "D:\\Vault",
+    });
+    vi.spyOn(api, "obsidianVaultListNotes").mockResolvedValue([
+      {
+        relativePath: "Linear.md",
+        title: "Linear Algebra",
+        sizeBytes: 512,
+        modifiedAt: 1700000000000,
+        syncedMaterialId: "mat_old",
+        needsUpdate: true,
+      },
+    ]);
+    const syncSpy = vi.spyOn(api, "obsidianVaultSyncNotes").mockResolvedValue({
+      createdCount: 0,
+      updatedCount: 1,
+      unchangedCount: 0,
+      items: [
+        {
+          material: { ...SAMPLE_MAT, id: "mat_old", kind: "md", title: "Linear Algebra" },
+          sourceRelPath: "Linear.md",
+          action: "updated",
+          metadata: { frontmatterTags: ["math"], aliases: [], wikilinks: [] },
+        },
+      ],
+      warnings: [],
+    });
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    // 1. Quick Clip Markdown
+    fireEvent.click(screen.getByTestId("import-quick-clip-btn"));
+    await screen.findByTestId("quick-clip-modal");
+    fireEvent.change(screen.getByTestId("quick-clip-title-input"), {
+      target: { value: "Lecture Snippets" },
+    });
+    fireEvent.change(screen.getByTestId("quick-clip-markdown-input"), {
+      target: { value: "# Key Formula\n\n$Ax = \\lambda x$" },
+    });
+    fireEvent.click(screen.getByTestId("quick-clip-submit-btn"));
+    await waitFor(() => expect(clipCalls).toHaveLength(1));
+    expect(clipCalls[0]).toEqual({
+      title: "Lecture Snippets",
+      markdown: "# Key Formula\n\n$Ax = \\lambda x$",
+      url: null,
+      courseId: "c1",
+    });
+
+    // 2. Quick Clip Web URL
+    fireEvent.click(screen.getByTestId("import-quick-clip-btn"));
+    await screen.findByTestId("quick-clip-modal");
+    fireEvent.click(screen.getByTestId("quick-clip-tab-url"));
+    fireEvent.change(screen.getByTestId("quick-clip-url-input"), {
+      target: { value: "https://example.com/notes" },
+    });
+    fireEvent.click(screen.getByTestId("quick-clip-submit-btn"));
+    await waitFor(() => expect(clipCalls).toHaveLength(2));
+    expect(clipCalls[1]).toEqual({
+      title: null,
+      markdown: null,
+      url: "https://example.com/notes",
+      courseId: "c1",
+    });
+
+    // 3. Obsidian Vault incremental sync modal
+    fireEvent.click(screen.getByTestId("import-obsidian-sync-btn"));
+    await screen.findByTestId("obsidian-sync-modal");
+    await screen.findByTestId("obsidian-sync-note-row");
+    fireEvent.click(screen.getByTestId("obsidian-sync-select-updated"));
+    fireEvent.click(screen.getByTestId("obsidian-sync-submit-btn"));
+
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+    expect(syncSpy).toHaveBeenCalledWith({
+      vaultPath: "D:\\Vault",
+      relativePaths: ["Linear.md"],
+      courseId: "c1",
+      enableVision: false,
+    });
+    expect(await screen.findByTestId("obsidian-sync-success")).toBeInTheDocument();
+  });
+
+  it("pins ObsidianVaultSyncModal sync requests to effectiveScanPath when draft input diverges and clears selection on new scan", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue({
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "system",
+      roles: {},
+      obsidianVaultPath: "D:\\VaultA",
+    });
+    const listSpy = vi.spyOn(api, "obsidianVaultListNotes").mockImplementation(async (params) => {
+      if (params?.vaultPath === "D:\\VaultB") {
+        return [
+          {
+            relativePath: "Topology.md",
+            title: "Topology",
+            sizeBytes: 256,
+            modifiedAt: 1700000001000,
+            syncedMaterialId: null,
+            needsUpdate: false,
+          },
+        ];
+      }
+      return [
+        {
+          relativePath: "VaultAOnly.md",
+          title: "Vault A Note",
+          sizeBytes: 512,
+          modifiedAt: 1700000000000,
+          syncedMaterialId: "mat_a",
+          needsUpdate: true,
+        },
+      ];
+    });
+    const syncSpy = vi.spyOn(api, "obsidianVaultSyncNotes").mockResolvedValue({
+      createdCount: 0,
+      updatedCount: 1,
+      unchangedCount: 0,
+      items: [],
+      warnings: [],
+    });
+
+    renderWithProviders(<MaterialImportPanel courseId="c1" />, {
+      route: "/courses/c1",
+      path: "/courses/:courseId",
+    });
+
+    fireEvent.click(screen.getByTestId("import-obsidian-sync-btn"));
+    await screen.findByTestId("obsidian-sync-modal");
+    await screen.findByTestId("obsidian-sync-note-row");
+
+    // Select note scanned from VaultA, then edit draft input to VaultB WITHOUT clicking Scan
+    fireEvent.click(screen.getByTestId("obsidian-sync-select-updated"));
+    fireEvent.change(screen.getByTestId("obsidian-sync-vault-input"), {
+      target: { value: "D:\\VaultB" },
+    });
+    fireEvent.click(screen.getByTestId("obsidian-sync-submit-btn"));
+
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1));
+    // Must submit against the scanned VaultA, never the unscanned draft VaultB
+    expect(syncSpy).toHaveBeenCalledWith({
+      vaultPath: "D:\\VaultA",
+      relativePaths: ["VaultAOnly.md"],
+      courseId: "c1",
+      enableVision: false,
+    });
+
+    // Re-select a VaultA note, then click Scan on VaultB -> selection must clear automatically
+    await screen.findByTestId("obsidian-sync-success");
+    fireEvent.click(screen.getByTestId("obsidian-sync-select-updated"));
+    expect(screen.getByTestId("obsidian-sync-submit-btn")).not.toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("obsidian-sync-scan-btn"));
+    await waitFor(() =>
+      expect(listSpy).toHaveBeenCalledWith({
+        vaultPath: "D:\\VaultB",
+        courseId: "c1",
+      }),
+    );
+    expect(screen.getByTestId("obsidian-sync-submit-btn")).toBeDisabled();
+  });
 });

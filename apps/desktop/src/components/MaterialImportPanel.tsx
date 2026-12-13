@@ -10,10 +10,14 @@ import {
   FolderInput,
   FolderOpen,
   Info,
+  RefreshCw,
+  Scissors,
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner } from "@/components/MaterialWarnings";
+import { ObsidianVaultSyncModal } from "@/components/ObsidianVaultSyncModal";
+import { QuickClipModal } from "@/components/QuickClipModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/form";
 import { isLegacyFormatError, LEGACY_FORMAT_ERROR_CODE, useErrorText } from "@/lib/errors";
@@ -70,6 +74,8 @@ export function MaterialImportPanel({
   const [readyMaterial, setReadyMaterial] = useState<Material | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [legacyErrorDetail, setLegacyErrorDetail] = useState<string | null>(null);
+  const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false);
+  const [quickClipOpen, setQuickClipOpen] = useState(false);
 
   const importQueueRef = useRef<string[]>([]);
   const processingQueueRef = useRef(false);
@@ -411,6 +417,30 @@ export function MaterialImportPanel({
               <FolderInput className="size-4" />
               {t("import.browseFolder")}
             </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="import-obsidian-sync-btn"
+              disabled={importing}
+              onClick={() => setObsidianSyncOpen(true)}
+              className="shrink-0"
+            >
+              <RefreshCw className="size-4" />
+              {t("import.obsidianSyncBtn")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="import-quick-clip-btn"
+              disabled={importing}
+              onClick={() => setQuickClipOpen(true)}
+              className="shrink-0"
+            >
+              <Scissors className="size-4" />
+              {t("import.quickClipBtn")}
+            </Button>
           </div>
           <Input
             value={filePath}
@@ -557,6 +587,38 @@ export function MaterialImportPanel({
           <span>{errorMsg}</span>
         </div>
       )}
+
+      <ObsidianVaultSyncModal
+        isOpen={obsidianSyncOpen}
+        onClose={() => setObsidianSyncOpen(false)}
+        courseId={courseId}
+        enableVision={enableVision}
+        onSynced={(res) => {
+          const readyMats = res.items
+            .map((item) => item.material)
+            .filter((mat) => mat.parseStatus === "ready");
+          if (readyMats.length > 0) {
+            setReadyMaterial(readyMats[readyMats.length - 1]);
+            setImportedBatch(readyMats);
+            onBatchComplete?.(readyMats);
+          }
+        }}
+      />
+
+      <QuickClipModal
+        isOpen={quickClipOpen}
+        onClose={() => setQuickClipOpen(false)}
+        courseId={courseId}
+        onClipped={(mat) => {
+          setDedupId(null);
+          setErrorMsg(null);
+          setReadyMaterial(mat);
+          if (mat.parseStatus === "ready") {
+            setImportedBatch([mat]);
+          }
+          onImported?.(mat);
+        }}
+      />
     </div>
   );
 }

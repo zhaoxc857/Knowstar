@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, FileUp, FolderOpen, Info, Loader2, Plus, Search, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { SETTINGS_KEY } from "@/app/useSettings";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
@@ -39,6 +40,24 @@ const DEFAULT_CS_IMPORT_PROVIDERS: readonly AcademicProviderId[] = [
 ] as const;
 
 const BIOMED_IMPORT_PROVIDERS: readonly AcademicProviderId[] = ["pubmed", "biorxiv"] as const;
+
+function sanitizeHttpPaperUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 export interface PaperImportModalProps {
   isOpen: boolean;
@@ -98,8 +117,11 @@ function PaperImportModalBody({
   const [bibBaseDir, setBibBaseDir] = useState("");
 
   const [zoteroDir, setZoteroDir] = useState("");
+  const [zoteroDirTouched, setZoteroDirTouched] = useState(false);
   const [zoteroCollection, setZoteroCollection] = useState("");
+  const [zoteroCollectionId, setZoteroCollectionId] = useState<number | null>(null);
   const [zoteroImportPdfs, setZoteroImportPdfs] = useState(true);
+  const [zoteroImportNotes, setZoteroImportNotes] = useState(true);
 
   const [localPdfPath, setLocalPdfPath] = useState("");
 
@@ -113,6 +135,52 @@ function PaperImportModalBody({
     queryKey: ["researchProjects"],
     queryFn: async () => (await api.researchProjectList()) ?? [],
   });
+
+  const zoteroInspectQuery = useQuery({
+    queryKey: ["researchZoteroInspect", zoteroDirTouched ? zoteroDir.trim() : ""],
+    queryFn: async () => {
+      const trimmed = zoteroDirTouched ? zoteroDir.trim() : "";
+      try {
+        return (await api.researchZoteroInspect(trimmed || null)) ?? null;
+      } catch {
+        if (trimmed) {
+          return {
+            detectedDir: null,
+            activeDir: trimmed,
+            valid: false,
+            collections: [],
+          };
+        }
+        return null;
+      }
+    },
+    enabled: tab === "zotero",
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const effectiveZoteroDir = zoteroDirTouched
+    ? zoteroDir
+    : zoteroDir ||
+      zoteroInspectQuery.data?.activeDir ||
+      zoteroInspectQuery.data?.detectedDir ||
+      "";
+  const zoteroCollections = zoteroInspectQuery.data?.collections ?? [];
+
+  const persistZoteroDirSetting = async (dirPath: string) => {
+    const trimmed = dirPath.trim();
+    if (!trimmed) return;
+    try {
+      const current = await api.settingsGet();
+      if (current && (current.zoteroDataDir ?? null) !== trimmed) {
+        const next = { ...current, zoteroDataDir: trimmed };
+        await api.settingsSet(next);
+        qc.setQueryData(SETTINGS_KEY, next);
+      }
+    } catch {
+      // Ignore outside configured settings context (e.g. partial mocks)
+    }
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -195,8 +263,8 @@ function PaperImportModalBody({
         arxivId: item.arxivId,
         openalexId: item.openalexId,
         s2Id: item.s2Id,
-        url: item.url,
-        pdfUrl: item.pdfUrl,
+        url: sanitizeHttpPaperUrl(item.url),
+        pdfUrl: sanitizeHttpPaperUrl(item.pdfUrl),
         isOpenAccess: item.isOpenAccess,
         citationCount: item.citationCount,
         referenceCount: item.referenceCount,
@@ -278,19 +346,23 @@ function PaperImportModalBody({
   };
 
   const handleZoteroSubmit = async () => {
-    if (!zoteroDir.trim() || busy) return;
+    const targetDir = effectiveZoteroDir.trim();
+    if (!targetDir || busy) return;
     setBusy(true);
     setErrorMsg(null);
     setBatchResult(null);
     setSinglePaperResult(null);
     try {
       const res = await api.researchZoteroScanImport({
-        zoteroDir: zoteroDir.trim(),
+        zoteroDir: targetDir,
         projectId: projectIdOrNull,
         importPdfs: zoteroImportPdfs,
         collectionName: zoteroCollection.trim() || null,
+        ...(zoteroCollectionId !== null ? { collectionId: zoteroCollectionId } : {}),
+        importNotes: zoteroImportNotes,
       });
       setBatchResult(res);
+      void persistZoteroDirSetting(targetDir);
       await invalidateResearch();
       onImported?.(res.papers);
     } catch (err) {
@@ -791,24 +863,78 @@ function PaperImportModalBody({
                 <span>{t("research.importModal.zoteroNotice")}</span>
               </div>
               <div className="space-y-1">
-                <Label>{t("research.importModal.zoteroDirLabel")}</Label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>{t("research.importModal.zoteroDirLabel")}</Label>
+                  {zoteroInspectQuery.data?.valid && (
+                    <Badge
+                      data-testid="paper-import-zotero-detected"
+                      className="border-emerald-500/40 bg-emerald-500/10 text-[11px] text-emerald-700 dark:text-emerald-300"
+                    >
+                      {t("research.importModal.zoteroDetectedBadge")}
+                    </Badge>
+                  )}
+                </div>
                 <div className="flex gap-2">
                   <Input
                     data-testid="paper-import-zotero-dir-input"
-                    value={zoteroDir}
-                    onChange={(e) => setZoteroDir(e.target.value)}
+                    value={effectiveZoteroDir}
+                    onChange={(e) => {
+                      setZoteroDirTouched(true);
+                      setZoteroDir(e.target.value);
+                      setZoteroCollectionId(null);
+                    }}
                     placeholder={t("research.importModal.zoteroDirPlaceholder")}
                   />
                   <Button
                     type="button"
                     variant="outline"
-                    onClick={() => void pickDirectory(setZoteroDir)}
+                    onClick={() =>
+                      void pickDirectory((dir) => {
+                        setZoteroDirTouched(true);
+                        setZoteroDir(dir);
+                        setZoteroCollectionId(null);
+                        void persistZoteroDirSetting(dir);
+                      })
+                    }
                   >
                     <FolderOpen className="size-4" />
                     {t("research.importModal.chooseDir")}
                   </Button>
                 </div>
+                {effectiveZoteroDir.trim() &&
+                  zoteroInspectQuery.data &&
+                  !zoteroInspectQuery.data.valid && (
+                    <p
+                      data-testid="paper-import-zotero-invalid"
+                      className="text-xs text-amber-700 dark:text-amber-300"
+                    >
+                      {t("research.importModal.zoteroInvalidHint")}
+                    </p>
+                  )}
               </div>
+              {zoteroCollections.length > 0 && (
+                <div className="space-y-1">
+                  <Label>{t("research.importModal.zoteroCollectionSelectLabel")}</Label>
+                  <Select
+                    data-testid="paper-import-zotero-collection-select"
+                    value={zoteroCollectionId !== null ? String(zoteroCollectionId) : ""}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setZoteroCollectionId(raw ? Number.parseInt(raw, 10) : null);
+                    }}
+                  >
+                    <option value="">{t("research.importModal.zoteroAllCollections")}</option>
+                    {zoteroCollections.map((col) => (
+                      <option key={col.id} value={String(col.id)}>
+                        {t("research.importModal.zoteroCollectionCount", {
+                          path: col.fullPath,
+                          count: col.itemCount,
+                        })}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              )}
               <div className="space-y-1">
                 <Label>{t("research.importModal.zoteroCollection")}</Label>
                 <Input
@@ -826,11 +952,21 @@ function PaperImportModalBody({
                 />
                 <span>{t("research.importModal.zoteroImportPdfs")}</span>
               </label>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                <input
+                  type="checkbox"
+                  data-testid="paper-import-zotero-import-notes"
+                  checked={zoteroImportNotes}
+                  onChange={(e) => setZoteroImportNotes(e.target.checked)}
+                  className="size-4 accent-primary"
+                />
+                <span>{t("research.importModal.zoteroImportNotes")}</span>
+              </label>
               <div className="flex justify-end">
                 <Button
                   type="button"
                   data-testid="paper-import-zotero-submit"
-                  disabled={!zoteroDir.trim() || busy}
+                  disabled={!effectiveZoteroDir.trim() || busy}
                   onClick={() => void handleZoteroSubmit()}
                 >
                   {busy ? <Loader2 className="size-4 animate-spin" /> : null}

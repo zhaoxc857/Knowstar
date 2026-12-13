@@ -82,6 +82,69 @@
       "progress": "已完成 {{done}} / {{total}}",
       "openStage": "进入阶段",
       "managePlans": "管理计划"
+    },
+    "hero": {
+      "greetingMorning": "上午好，今天想攻克哪部分知识？",
+      "greetingAfternoon": "下午好，有什么学习或科研任务要交给我？",
+      "greetingEvening": "晚上好，准备好开启高效专注学习了吗？",
+      "pills": {
+        "importCourseware": "导入课件",
+        "reviewStudio": "复习工作台",
+        "quickClip": "网页剪藏",
+        "newPlan": "新建计划",
+        "researchLibrary": "文献与 Zotero"
+      },
+      "tryLabel": "试试：",
+      "starters": {
+        "reviewGuide": "一键汇总多份课件复习导学",
+        "clipArticle": "剪藏技术博客或讲义网页",
+        "examSprint": "制定 7 天考前冲刺计划",
+        "paperScout": "检索 arXiv 前沿论文"
+      },
+      "contextCourses": "{{count}} 门活跃课程",
+      "contextToday": "今日任务 {{done}}/{{total}}",
+      "contextModelReady": "主模型：{{model}}",
+      "contextModelUnset": "未配置大模型 · 点击配置",
+      "composerPlaceholder": "搜索课程、资料与文档，粘贴 https:// 链接一键剪藏，或输入学习指令…",
+      "composerUrlDetected": "已识别网页链接 · 按回车一键剪藏",
+      "composerSubmitLabel": "执行或跳转",
+      "composerAllCourses": "全部星域 / 自动归档",
+      "composerNoMatches": "无本地匹配项 · 按回车前往复习工作台",
+      "resultKindCourse": "课程",
+      "resultKindMaterial": "资料",
+      "resultKindPlan": "计划",
+      "resultKindArtifact": "文档"
+    },
+    "bento": {
+      "toolbarModeBento": "Bento 小组件",
+      "toolbarModeClassic": "经典看板",
+      "customizeBtn": "组件管理",
+      "resetWidgets": "恢复默认组件",
+      "todayPulseTitle": "今日学习脉搏",
+      "todayPulseSub": "已完成 {{done}} / {{total}} 项排程",
+      "todayPulseIdle": "今日暂无排程任务",
+      "pomodoroTitle": "专注番茄钟",
+      "pomodoroStart": "开始专注",
+      "pomodoroPause": "暂停",
+      "pomodoroResume": "继续",
+      "pomodoroReset": "重置",
+      "pomodoroSessions": "今日已完成 {{count}} 轮",
+      "pomodoroDone": "专注完成！休息一下",
+      "libraryTitle": "知识资产构成",
+      "libraryTotalUnit": "项资产",
+      "librarySegCourses": "课程 {{count}}",
+      "librarySegMaterials": "资料 {{count}}",
+      "librarySegPlans": "计划 {{count}}",
+      "librarySegArtifacts": "文档 {{count}}",
+      "quotaTitle": "AI 网关与用量",
+      "quotaTodayTokens": "今日 {{tokens}} Tokens",
+      "quotaCalls": "累计 {{count}} 次调用",
+      "pipelineTitle": "采集与任务流水线",
+      "pipelineActive": "{{count}} 个任务运行中",
+      "pipelineIdle": "流水线空闲就绪",
+      "pipelineClipBtn": "网页剪藏",
+      "pipelineObsidianBtn": "Obsidian 同步",
+      "pipelineTasksBtn": "任务队列"
     }
   },
   "courses": {
@@ -106,7 +169,17 @@
     "selectTargetCourse": "移动到…",
     "openReader": "在阅读器中打开",
     "deleteMaterialConfirm": "确定删除资料“{{title}}”？",
-    "notFound": "找不到该课程"
+    "notFound": "找不到该课程",
+    "filters": {
+      "all": "全部课程",
+      "withMaterials": "含资料",
+      "emptyOnly": "待导入",
+      "searchPlaceholder": "筛选课程名称或简介…"
+    },
+    "kpi": {
+      "totalCourses": "课程总数",
+      "totalMaterials": "归档资料"
+    }
   },
   "files": {
     "title": "单文件资料",
@@ -121,7 +194,18 @@
     "movePlaceholder": "选择目标课程…",
     "moveAction": "移入",
     "openReader": "在阅读器中打开",
-    "selectMaterialForWorkspace": "当前操作的资料"
+    "selectMaterialForWorkspace": "当前操作的资料",
+    "capsule": {
+      "readySummary": "已就绪 {{ready}} / {{total}} 份单文件资料 · 共 {{pages}} 页",
+      "expandImport": "展开导入",
+      "collapseImport": "收起导入"
+    },
+    "filters": {
+      "all": "全部格式",
+      "pdf": "PDF",
+      "slides": "课件 PPT",
+      "docs": "文档与笔记"
+    }
   },
   "plans": {
     "title": "学习计划",
@@ -158,6 +242,28 @@
       "noDeadlineHint": "未设置截止日期 —— 将默认按未来 7 天生成排程。",
       "todayBadge": "今日",
       "taskCount": "{{count}} 项任务"
+    },
+    "templates": {
+      "heading": "或者从预设模板一键开启：",
+      "sprint7dTitle": "7天考前冲刺",
+      "sprint7dPlanName": "7天考前高频考点冲刺计划",
+      "sprint7dGoal": "聚焦核心公式、高频考点速记单与薄弱错题变式演练，7天完成全覆盖冲刺。",
+      "chapter14dTitle": "章节循序精学",
+      "chapter14dPlanName": "14天章节循序精学计划",
+      "chapter14dGoal": "按章节完成课前导读、知识点提取、分层练习与 FSRS 间隔闪卡巩固。",
+      "literature14dTitle": "文献专题攻坚",
+      "literature14dPlanName": "14天文献与专题深度精读计划",
+      "literature14dGoal": "系统梳理专题核心资料与方法脉络，提炼关键结论并完成结构化综述笔记。"
+    },
+    "filters": {
+      "all": "全部计划",
+      "upcoming": "进行中",
+      "withCourse": "已关联课程"
+    },
+    "kpi": {
+      "totalPlans": "计划总数",
+      "linkedMaterials": "覆盖资料",
+      "withDeadline": "设定截止日"
     }
   },
   "import": {
@@ -204,6 +310,44 @@
     "warnings": {
       "vision_skipped": "本次导入已跳过图像理解，已降级为 OCR 与提取文本。",
       "vision_failed": "部分图片图像理解调用失败，已降级为 OCR 与文本内容。"
+    },
+    "obsidianSyncBtn": "从 Obsidian 同步",
+    "obsidianSync": {
+      "title": "从 Obsidian Vault 增量同步笔记",
+      "desc": "选择 Vault 内的 Markdown 笔记同步入库；已在库的笔记修改后将原地更新分块与向量，不产生重复资料。",
+      "vaultLabel": "Obsidian Vault 目录",
+      "vaultPlaceholder": "选择 Obsidian 笔记库根目录…",
+      "browseVault": "选择 Vault",
+      "loadNotes": "扫描笔记",
+      "searchPlaceholder": "按文件名或路径筛选笔记…",
+      "selectUpdated": "全选有更新 ({{count}})",
+      "selectAll": "全选当前",
+      "clearSelection": "清空选择",
+      "emptyNotes": "该 Vault 目录下未找到 Markdown 笔记。",
+      "badgeSynced": "已同步",
+      "badgeNeedsUpdate": "有变更待更新",
+      "syncBtn": "同步所选 ({{count}})",
+      "syncing": "同步索引中…",
+      "syncSuccess": "同步完成：新增 {{created}} 篇 · 原地更新 {{updated}} 篇 · 未变更跳过 {{unchanged}} 篇。"
+    },
+    "quickClipBtn": "快速剪藏",
+    "quickClip": {
+      "title": "快速剪藏入库",
+      "desc": "直接粘贴剪贴板 Markdown / 笔记文本，或输入公开网页 HTTPS 链接一键清洗正文并索引入库。",
+      "tabMarkdown": "粘贴 Markdown",
+      "tabUrl": "网页链接剪藏",
+      "titleLabel": "资料标题（可选）",
+      "titlePlaceholder": "留空将自动从首行标题或网页标题提取…",
+      "markdownLabel": "笔记 / Markdown 内容",
+      "markdownPlaceholder": "粘贴课堂笔记、公式推导或任意 Markdown 文本…",
+      "pasteClipboardBtn": "从剪贴板粘贴",
+      "urlLabel": "公开网页链接 (HTTPS)",
+      "urlPlaceholder": "https://example.com/article",
+      "urlSecurityHint": "仅允许公网 HTTPS 链接（已启用 SSRF 校验与 2 MB 上限），自动剥离脚本与导航栏并转为干净 Markdown。",
+      "submitMarkdown": "保存并索引",
+      "submitUrl": "抓取并索引",
+      "clipping": "正在剪藏入库…",
+      "success": "已剪藏入库：{{title}}"
     }
   },
   "search": {
@@ -334,7 +478,15 @@
     "importFolderBtn": "选择 Skill 文件夹",
     "importKsskillSuccess": "已成功导入 Skill：{{name}}",
     "scriptsDisabledWarning": "附带脚本已默认禁用，仅导入提示词与元数据。",
+    "visionSecurityWarning": "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件。",
+    "referencesTruncatedWarning": "附带 references/examples 参考文档体积超出 32 KB 上限，已自动截断保留前半部分。",
     "skippedScriptsLabel": "已跳过的脚本文件：{{scripts}}",
+    "backupCustomBtn": "备份自定义 Skills",
+    "backupCustomSuccess": "已导出 {{count}} 个自定义 Skill 至：{{path}}",
+    "allCategories": "全部分类",
+    "allStatuses": "全部状态",
+    "statusEnabled": "仅看已启用",
+    "statusDisabled": "仅看已禁用",
     "manageLink": "管理 Skills",
     "customBadge": "自定义",
     "importedBadge": "SKILL.md",
@@ -362,6 +514,7 @@
       "notes": "笔记规范",
       "writing-polish": "写作润色",
       "academic": "学术写作",
+      "research": "科研综述",
       "critical-thinking": "批判性思维",
       "diagrams": "图表绘制",
       "reflection": "思辨追问",
@@ -395,7 +548,9 @@
       "bestForTutor": "适合 AI 助教",
       "selectAction": "选用",
       "enableAndSelect": "启用并选用",
-      "enabling": "启用中…"
+      "enabling": "启用中…",
+      "searchPlaceholder": "搜索叠加 Skill 名称、ID 或分类…",
+      "noMatches": "没有匹配的叠加 Skill"
     },
     "stages": {
       "preview": "预习",
@@ -477,6 +632,7 @@
       "promptTemplatesTitle": "Prompt 模板",
       "promptZhLabel": "中文 Prompt 模板 (prompts/main.zh-CN.md.j2)",
       "promptEnLabel": "英文 Prompt 模板 (prompts/main.en-US.md.j2)",
+      "promptUnifiedLabel": "统一 Prompt 模板 (prompts/skill.md.j2)",
       "saveAction": "保存 Skill",
       "saving": "保存中…"
     },
@@ -489,6 +645,13 @@
       "filenamePlaceholder": "例如：formula-master.md",
       "markdownLabel": "SKILL.md 内容",
       "pastePlaceholder": "---\nname: My Study Skill\ndescription: Summarize core derivations\nstage: learn\nscope:\n  - material\n  - course\n---\n\n# Instructions\n...",
+      "urlLabel": "从 GitHub / HTTPS 链接导入 SKILL.md",
+      "urlPlaceholder": "粘贴 GitHub blob 或 raw SKILL.md 链接…",
+      "urlSubmit": "拉取导入",
+      "dropHint": "支持将 .md 文件拖拽到此处快速填充",
+      "stageOverrideLabel": "导入阶段覆盖",
+      "stageAutoOption": "自动（优先 Frontmatter，未声明则全域通用）",
+      "overwriteLabel": "若已存在同名自定义 Skill 则直接覆盖更新",
       "submitAction": "导入 Skill",
       "importing": "导入中…"
     },
@@ -570,7 +733,15 @@
       "typstPath": "Typst 可执行文件路径",
       "autoDetectPlaceholder": "自动检测",
       "browseBinary": "浏览",
-      "clearBinary": "清除"
+      "clearBinary": "清除",
+      "ecosystemTitle": "外部知识库与学术生态联动",
+      "ecosystemDesc": "配置本机 Obsidian Vault 与 Zotero 数据目录，实现笔记一键推送、增量双向同步与文献馆藏直连。",
+      "obsidianVaultPath": "Obsidian Vault 默认目录",
+      "obsidianVaultPlaceholder": "选择 Obsidian 笔记库根目录（含 .obsidian）…",
+      "obsidianAssetsDir": "Obsidian 附件子目录",
+      "obsidianAssetsPlaceholder": "例如：assets 或 attachments",
+      "zoteroDataDir": "Zotero 本地数据目录",
+      "zoteroDataDirPlaceholder": "留空自动探测 ~/Zotero（含 zotero.sqlite）"
     },
     "models": {
       "providers": "模型服务商",
@@ -980,6 +1151,18 @@
     "success": "已成功导出 {{count}} 份文档：",
     "warningsTitle": "导出注意事项",
     "missingCitationsWarning": "有 {{count}} 处引用来源缺失或已删除，已在导出文档中降级显示。",
+    "obsidian": {
+      "title": "一键推送至 Obsidian Vault",
+      "desc": "自动注入 YAML Frontmatter（含 knowstar_artifact_id 幂等覆盖）、原生同行 Callout 语法并将图片复制到附件目录。",
+      "vaultLabel": "Vault 根目录",
+      "vaultPlaceholder": "选择本地 Obsidian Vault 目录…",
+      "subfolderLabel": "目标子目录（可选）",
+      "subfolderPlaceholder": "例如：KnowStar/Notes",
+      "wikilinkEmbeds": "使用 Obsidian ![[附件名]] 嵌入图片（取消则使用相对路径）",
+      "pushBtn": "推送到 Obsidian",
+      "pushing": "推送中…",
+      "pushSuccess": "已推送至 Obsidian（新建 {{created}} 篇 · 更新 {{updated}} 篇 · 复制附件 {{assets}} 个）"
+    },
     "toolsStatus": {
       "title": "导出工具链状态",
       "checking": "正在检测工具…",
@@ -1530,7 +1713,13 @@
       "copyCitations": "复制引用文本",
       "copiedCitations": "已复制",
       "saveCitationsFile": "保存为文件",
-      "citationsSaved": "已保存引文文件：{{path}}"
+      "citationsSaved": "已保存引文文件：{{path}}",
+      "includeNotes": "附带标签、TL;DR 与阅读批注（BibTeX annote / RIS N1）",
+      "pushZoteroBtn": "推送至 Zotero",
+      "pushingZotero": "推送中…",
+      "pushZoteroSuccess": "已通过本地 Connector 推送 {{count}} 篇文献至 Zotero Desktop。",
+      "pushZoteroOffline": "未检测到运行中的 Zotero Desktop（127.0.0.1:23119），可一键保存兼容 .ris 文件导入：",
+      "saveFallbackRisBtn": "保存 .ris 文件"
     },
     "importModal": {
       "title": "导入学术文献",
@@ -1562,9 +1751,15 @@
       "bibSubmit": "解析并批量导入",
       "zoteroDirLabel": "Zotero 数据目录（包含 zotero.sqlite）",
       "zoteroDirPlaceholder": "例如 C:\\Users\\name\\Zotero",
+      "zoteroDetectedBadge": "已自动检测到本地 Zotero 目录",
+      "zoteroInvalidHint": "该目录下未检测到 zotero.sqlite",
+      "zoteroCollectionSelectLabel": "选择分类（含子分类）",
+      "zoteroAllCollections": "全部文库（不限分类）",
+      "zoteroCollectionCount": "{{path}} ({{count}})",
       "zoteroCollection": "指定 Collection 名称（可选，留空导入全部）",
       "zoteroCollectionPlaceholder": "例如 Transformer Survey",
       "zoteroImportPdfs": "同时导入 Zotero storage 中的本地 PDF 附件",
+      "zoteroImportNotes": "同步导入条目笔记与 PDF 高亮批注",
       "zoteroNotice": "KnowStar 会先创建只读数据库快照，不会锁定或修改正在运行的 Zotero。",
       "zoteroSubmit": "扫描并导入 Zotero",
       "localPdfLabel": "选择本地论文 PDF 文件",
@@ -2041,7 +2236,37 @@
     "opacityLabel": "玻璃不透明度",
     "blurLabel": "毛玻璃模糊",
     "dimLabel": "壁纸压暗蒙版",
-    "moreSettings": "更多外观与 Wallpaper Engine 设置…"
+    "moreSettings": "更多外观与 Wallpaper Engine 设置…",
+    "chromeLayoutLabel": "导航栏形态",
+    "chromeDocked": "贴边停靠",
+    "chromeFloating": "悬浮灵动岛",
+    "widgetStyleLabel": "看板组件风格",
+    "widgetBento": "Bento 小组件",
+    "widgetClassic": "经典看板",
+    "zenPeekBtn": "禅意赏景",
+    "zenPeekExit": "退出赏景 (Esc)"
+  },
+  "spotlight": {
+    "triggerLabel": "命令与搜索",
+    "dialogLabel": "全局命令与资料检索面板",
+    "inputPlaceholder": "跳转页面、检索课程/资料、粘贴网页剪藏，或切换界面风格…",
+    "empty": "未找到匹配的命令或学习资料",
+    "groups": {
+      "actions": "快捷操作与外观",
+      "navigation": "页面导航",
+      "courses": "课程",
+      "materials": "学习资料（直达阅读器）"
+    },
+    "actions": {
+      "quickClip": "打开快速剪藏（Markdown / 网页链接）",
+      "clipTypedUrl": "一键剪藏链接：{{url}}",
+      "togglePolarity": "切换明暗主题极性",
+      "toggleWidgetStyle": "切换 Bento 小组件 / 经典看板模式",
+      "toggleChromeLayout": "切换悬浮灵动岛 / 贴边停靠导航栏",
+      "toggleZenPeek": "开启禅意赏景模式（隐藏前景卡片）",
+      "openTaskDrawer": "打开后台任务中心"
+    },
+    "footerHint": "↑↓ 选择 · Enter 执行 · Esc 关闭"
   },
   "agentMemory": {
     "triggerBtn": "智能体记忆",
@@ -2297,6 +2522,11 @@
     "step3Title": "已生成的复习文档",
     "step3Desc": "生成完成后自动展示在此，支持点击原文引用跳转、交互自测与一键导出 PDF / Word / Markdown。",
     "noArtifactsYet": "当前专题还没有生成的复习文档。完成上方第 2 步后，文档会直接出现在这里。",
-    "exportDoc": "导出文档"
+    "exportDoc": "导出文档",
+    "capsule": {
+      "readySummary": "已就绪 {{ready}} / {{total}} 份复习资料 · 共 {{pages}} 页",
+      "expandImport": "展开导入与资料管理",
+      "collapseImport": "收起导入面板"
+    }
   }
 }

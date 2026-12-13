@@ -755,4 +755,81 @@ describe("DocRenderer", () => {
     expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
     expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(2);
   });
+
+  it("renders live Chebyshev non-standalone $$ display math with trailing prose, inline math, citation, callout, table, and h3 without katex-error (R8-01)", () => {
+    const chebyshevMd = [
+      "$$",
+      "P\\{|X-\\mu|<\\varepsilon\\}\\ge 1-\\frac{\\sigma^2}{\\varepsilon^2} $$ 证明思路是利用切比雪夫不等式的变形 $P\\{|X-\\mu|\\ge\\varepsilon\\}\\le\\frac{\\sigma^2}{\\varepsilon^2}$，结合对立事件概率关系 $P(A)=1-P(\\bar{A})$ 直接导出 [[cite:ck_1|p.42]]。",
+      "",
+      "> [!IMPORTANT] 核心结论",
+      "> 内容",
+      "",
+      "| 分布 | 方差 |",
+      "| --- | --- |",
+      "| 均匀 | 1 |",
+      "",
+      "### 下一节",
+    ].join("\n");
+
+    expect(extractDocCitationIds(chebyshevMd)).toEqual(["ck_1"]);
+    const { container } = render(
+      <DocRenderer content={chebyshevMd} autoResolveCitations={false} citations={CHUNK_MAP} />,
+    );
+
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+    expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
+    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(3);
+    expect(screen.getByTestId("citation-link-trigger")).toHaveTextContent("[p.42]");
+    const callout = screen.getByTestId("doc-callout-important");
+    expect(callout).toHaveTextContent("核心结论");
+    expect(callout).toHaveTextContent("内容");
+    expect(screen.getByRole("table")).toHaveTextContent("均匀");
+    expect(screen.getByRole("heading", { level: 3, name: "下一节" })).toBeInTheDocument();
+  });
+
+  it("prevents parity inversion across $$ a = b\\n$$, repairs asymmetric inline math, bounds unclosed $$, and preserves code blocks (R8-01..03)", () => {
+    const doc = [
+      "$$ a = b",
+      "$$",
+      "",
+      "$$",
+      "P\\{|X-\\mu|<\\varepsilon\\}\\ge 1-\\frac{\\sigma^2}{\\varepsilon^2} $$ 紧接正文 [[cite:ck_1|p.4]]。",
+      "",
+      "$$ c = d",
+      "+ e $$",
+      "",
+      "$$",
+      "x_1 + x_2 = 1",
+      "$$ [[cite:ck_1|p.5]]",
+      "",
+      "$$ E = mc^2 $$ [[cite:ck_1|p.6]]",
+      "",
+      "$$",
+      "a^2 + b^2 = c^2",
+      "",
+      "下一段正文不受未闭合公式吞噬。",
+      "",
+      "非对称行内 $x = 1$$ 之后 $y = 2$ 以及 $$u = 3$ 之后 $v = 4$。",
+      "",
+      "```tex",
+      "$$",
+      "P $$ text",
+      "```",
+    ].join("\n");
+
+    const norm = normalizeKnowStarMarkdown(doc);
+    expect(norm).toContain("```tex\n$$\nP $$ text\n```");
+    expect(norm).toContain("非对称行内 $x = 1$ 之后 $y = 2$ 以及 $u = 3$ 之后 $v = 4$。");
+    expect(norm).toContain("$$\na^2 + b^2 = c^2\n$$\n\n下一段正文不受未闭合公式吞噬。");
+
+    const { container } = render(
+      <DocRenderer content={doc} autoResolveCitations={false} citations={CHUNK_MAP} />,
+    );
+
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+    expect(container.querySelectorAll(".katex-display")).toHaveLength(6);
+    expect(container).toHaveTextContent("下一段正文不受未闭合公式吞噬。");
+    expect(screen.getAllByTestId("citation-link-trigger")).toHaveLength(3);
+    expect(container.querySelector("pre code")).toHaveTextContent("P $$ text");
+  });
 });

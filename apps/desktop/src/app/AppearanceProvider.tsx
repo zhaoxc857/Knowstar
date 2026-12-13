@@ -266,7 +266,7 @@ export function AppearanceProvider() {
         <div
           data-testid={`wallpaper-builtin-${builtinDef.id}`}
           className={cn(
-            "absolute inset-0 scale-105 transition-all duration-300",
+            "absolute inset-0 scale-105 transform-gpu transition-[filter,opacity,transform] duration-300",
             builtinDef.cssClass,
           )}
           style={{
@@ -283,7 +283,10 @@ export function AppearanceProvider() {
           src={localBlobUrl}
           alt=""
           data-testid="wallpaper-local-image"
-          className={cn("h-full w-full transition-all duration-300", fitClass)}
+          className={cn(
+            "h-full w-full transform-gpu transition-[filter,opacity,transform] duration-300",
+            fitClass,
+          )}
           style={mediaFilterStyle}
         />
       )}
@@ -305,7 +308,10 @@ export function AppearanceProvider() {
               setFailedWorkshopVideoId(workshopWallpaperId);
             }
           }}
-          className={cn("h-full w-full transition-all duration-300", fitClass)}
+          className={cn(
+            "h-full w-full transform-gpu transition-[filter,opacity,transform] duration-300",
+            fitClass,
+          )}
           style={mediaFilterStyle}
         />
       )}
@@ -326,18 +332,27 @@ export function AppearanceProvider() {
               src={getKsMediaUrl("workshop", workshopWallpaperId, "preview")}
               alt=""
               data-testid="wallpaper-workshop-preview"
-              className={cn("relative h-full w-full transition-all duration-300", fitClass)}
+              className={cn(
+                "relative h-full w-full transform-gpu transition-[filter,opacity,transform] duration-300",
+                fitClass,
+              )}
               style={mediaFilterStyle}
             />
           </div>
         )}
 
-      {/* Protective Contrast Scrim */}
+      {/* Protective Contrast & Atmospheric Radial/Vignette Scrim */}
       {appearance.wallpaperKind !== "none" && (
-        <div
-          className="absolute inset-0 transition-opacity duration-200"
-          style={{ backgroundColor: "var(--ks-wallpaper-scrim)" }}
-        />
+        <>
+          <div
+            className="absolute inset-0 transition-opacity duration-200"
+            style={{ backgroundColor: "var(--ks-wallpaper-scrim)" }}
+          />
+          <div
+            data-testid="appearance-atmospheric-scrim"
+            className="ks-atmospheric-scrim absolute inset-0 transition-opacity duration-200"
+          />
+        </>
       )}
     </div>
   );

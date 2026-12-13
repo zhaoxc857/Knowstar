@@ -243,7 +243,7 @@ export function SlideViewer({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto bg-muted/30 p-6">
+      <div className="ks-scroll-stable flex-1 overflow-y-auto bg-muted/30 p-6">
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
           <div
             className={cn(
