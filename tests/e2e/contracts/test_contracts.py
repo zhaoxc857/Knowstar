@@ -1026,7 +1026,7 @@ def test_all_tauri_commands_parity_across_rust_and_ts() -> None:
     rust_registered = _extract_rust_registered_commands(lib_rs)
     rust_declared = _extract_rust_tauri_commands(SRC_TAURI / "src")
 
-    assert len(rust_declared) >= 153, f"Expected at least 153 Tauri commands, found {len(rust_declared)}"
+    assert len(rust_declared) >= 158, f"Expected at least 158 Tauri commands, found {len(rust_declared)}"
     assert rust_declared == rust_registered, (
         f"Rust #[tauri::command] vs lib.rs mismatch: "
         f"only_in_declared={sorted(rust_declared - rust_registered)}, "
@@ -1226,6 +1226,32 @@ def test_p0_2_pdf_annotations_migration_csp_and_ipc_parity() -> None:
     ):
         ts_fields = _extract_ts_interface_fields(ann_ts, struct_name)
         rs_fields = _extract_rust_struct_fields(ann_rs_text, struct_name)
+        assert ts_fields == rs_fields, (
+            f"Field mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
+        )
+
+
+@pytest.mark.baseline
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_p0_3_home_dashboard_summary_ipc_parity() -> None:
+    """Verify P0-3 home_dashboard_summary command and struct field parity across Rust and TS."""
+    ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
+    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    commands_rs = SRC_TAURI / "src" / "commands.rs"
+    home_summary_rs = (SRC_TAURI / "src" / "home_summary.rs").read_text(encoding="utf-8")
+
+    ts_cmds = _extract_ts_invoked_commands(_strip_ts_comments(ipc_ts))
+    rust_registered = _extract_rust_registered_commands(lib_rs)
+    rust_declared = _extract_rust_tauri_commands(commands_rs)
+
+    assert "home_dashboard_summary" in ts_cmds
+    assert "home_dashboard_summary" in rust_registered
+    assert "home_dashboard_summary" in rust_declared
+
+    for struct_name in ("HomeRecentPaper", "HomeDashboardSummary"):
+        ts_fields = _extract_ts_interface_fields(ipc_ts, struct_name)
+        rs_fields = _extract_rust_struct_fields(home_summary_rs, struct_name)
         assert ts_fields == rs_fields, (
             f"Field mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
         )

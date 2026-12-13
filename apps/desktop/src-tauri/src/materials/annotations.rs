@@ -452,10 +452,7 @@ pub fn material_annotations_list(
     state: State<'_, Arc<AppState>>,
     material_id: String,
 ) -> AppResult<Vec<MaterialAnnotation>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_annotations(&conn, &material_id)
 }
 
@@ -750,9 +747,10 @@ pub fn handle_ks_material_request(
         return build_ks_material_error_response(Some(cors_origin), 400, "Invalid ks-material URI");
     };
 
-    // Query active material path under brief DB lock, then immediately release before disk I/O.
+    // Query active material path via the WAL read pool (falling back to writer lock in :memory:
+    // tests), then immediately release before disk I/O.
     let record: Option<(String, String)> = {
-        let Ok(conn) = state.db.lock() else {
+        let Ok(conn) = state.db_read() else {
             return build_ks_material_error_response(
                 Some(cors_origin),
                 500,
@@ -1404,5 +1402,57 @@ mod tests {
             .body(Vec::new())
             .unwrap();
         assert_eq!(handle_ks_material_request(&state, &req_post).status().as_u16(), 405);
+    }
+
+    #[test]
+    fn ks_material_and_annotations_read_use_wal_read_pool_without_blocking_on_writer() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("knowstar.db");
+        let materials_dir = dir.path().join("materials");
+        std::fs::create_dir_all(&materials_dir).unwrap();
+
+        let payload = b"%PDF-1.7\nWAL-READ-POOL-STREAMING-TEST\n%%EOF\n";
+        let pdf_path = materials_dir.join("wal_test.pdf");
+        std::fs::write(&pdf_path, payload).unwrap();
+
+        let conn = crate::db::open_db(&db_path).unwrap();
+        seed_material(&conn, "m_wal", &pdf_path, None);
+        create_annotation(
+            &conn,
+            MaterialAnnotationCreateInput {
+                material_id: "m_wal".to_string(),
+                page: 1,
+                kind: AnnotationKind::Bookmark,
+                color: None,
+                quote_text: None,
+                note_text: Some("WAL read test".to_string()),
+                rects_json: None,
+            },
+        )
+        .unwrap();
+
+        let state = make_test_state(conn, dir.path().to_path_buf());
+        state.init_read_pool(&db_path).unwrap();
+        assert!(state.has_read_pool());
+
+        // Hold the writer mutex while serving both ks-material Range requests and annotation reads.
+        let _writer_guard = state.db.lock().unwrap();
+
+        let read_conn = state.db_read().unwrap();
+        let anns = list_annotations(&read_conn, "m_wal").unwrap();
+        assert_eq!(anns.len(), 1);
+        assert_eq!(anns[0].note_text, "WAL read test");
+        drop(read_conn);
+
+        let req = tauri::http::Request::builder()
+            .method("GET")
+            .uri("http://ks-material.localhost/file/m_wal")
+            .header("Origin", "http://tauri.localhost")
+            .header("Range", "bytes=0-7")
+            .body(Vec::new())
+            .unwrap();
+        let resp = handle_ks_material_request(&state, &req);
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(resp.body().as_slice(), &payload[0..8]);
     }
 }
