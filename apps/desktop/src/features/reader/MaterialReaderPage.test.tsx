@@ -5,7 +5,13 @@ import { Route, useNavigate } from "react-router";
 import i18n from "@/i18n";
 import type { AgentSessionStartInput } from "@/lib/agentIpc";
 import type { Material, MaterialDetail, SearchHit } from "@/lib/ipc";
+import type {
+  MaterialAnnotation,
+  MaterialAnnotationCreateInput,
+  MaterialAnnotationUpdateInput,
+} from "@/lib/materialAnnotationsIpc";
 import { loadPdfDocument } from "@/lib/pdf";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
 import { MaterialReaderPage } from "./MaterialReaderPage";
 
@@ -986,5 +992,188 @@ describe("MaterialReaderPage", () => {
     await waitFor(() => expect(startCalls).toHaveLength(2));
     expect(startCalls[1].scopeKind).toBe("global");
     expect(startCalls[1].scopeId).toBeNull();
+  });
+
+  it("supports persistent PDF bookmarks, multi-color highlights, AnnotationsSidebar CRUD, Flashcard, and Tutor send", async () => {
+    const detail: MaterialDetail = {
+      material: makeMaterial({ id: "m_ann", kind: "pdf", title: "Quantum Mechanics.pdf", pageCount: 5 }),
+      sections: [
+        { id: "s1", materialId: "m_ann", parentId: null, ord: 0, level: 1, title: "Wave Mechanics", pageStart: 1, pageEnd: 5 },
+      ],
+      slideImages: [],
+      textContent: null,
+    };
+
+    let annotationsStore: MaterialAnnotation[] = [
+      {
+        id: "ann_existing",
+        materialId: "m_ann",
+        page: 2,
+        kind: "highlight",
+        color: "emerald",
+        quoteText: "Schrodinger equation governs state evolution.",
+        noteText: "Key postulate",
+        rectsJson: JSON.stringify([{ x: 0.1, y: 0.2, width: 0.4, height: 0.04 }]),
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+    let nextId = 1;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "material_get") return detail;
+      if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+      if (cmd === "course_list") {
+        return [
+          {
+            id: "c1",
+            title: "Physics",
+            description: null,
+            isImplicit: false,
+            materialCount: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ];
+      }
+      if (cmd === "material_annotations_list") {
+        return [...annotationsStore];
+      }
+      if (cmd === "material_annotation_create") {
+        const input = (args as { input: MaterialAnnotationCreateInput }).input;
+        const created: MaterialAnnotation = {
+          id: `ann_new_${nextId++}`,
+          materialId: input.materialId,
+          page: input.page,
+          kind: input.kind,
+          color: input.color ?? "amber",
+          quoteText: input.quoteText ?? "",
+          noteText: input.noteText ?? "",
+          rectsJson: input.rectsJson ?? null,
+          createdAt: 2000 + nextId,
+          updatedAt: 2000 + nextId,
+        };
+        annotationsStore = [...annotationsStore, created];
+        return created;
+      }
+      if (cmd === "material_annotation_update") {
+        const input = (args as { input: MaterialAnnotationUpdateInput }).input;
+        annotationsStore = annotationsStore.map((a) =>
+          a.id === input.id
+            ? {
+                ...a,
+                color: input.color ?? a.color,
+                noteText: input.noteText ?? a.noteText,
+                updatedAt: a.updatedAt + 100,
+              }
+            : a,
+        );
+        return annotationsStore.find((a) => a.id === input.id);
+      }
+      if (cmd === "material_annotation_delete") {
+        const { id } = args as { id: string };
+        annotationsStore = annotationsStore.filter((a) => a.id !== id);
+        return true;
+      }
+      return undefined;
+    });
+
+    act(() => {
+      useTutorDrawerStore.getState().closeTutor();
+    });
+
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_ann",
+      path: "/reader/:materialId",
+    });
+
+    await screen.findByTestId("pdf-viewer");
+    await screen.findByTestId("pdf-canvas");
+
+    // 1. Toggle page 1 bookmark on and verify badge appears
+    fireEvent.click(screen.getByTestId("pdf-bookmark-toggle"));
+    await screen.findByTestId("pdf-page-bookmark-badge-1");
+    expect(annotationsStore.some((a) => a.kind === "bookmark" && a.page === 1)).toBe(true);
+
+    // 2. Select text in pdf-text-layer -> click sky swatch -> saves persistent highlight
+    const textLayer = screen.getByTestId("pdf-text-layer");
+    const span = document.createElement("span");
+    span.textContent = "Heisenberg uncertainty principle";
+    textLayer.appendChild(span);
+
+    const range = document.createRange();
+    range.setStart(span.firstChild!, 0);
+    range.setEnd(span.firstChild!, span.textContent.length);
+    const mockRect = {
+      top: 120,
+      left: 80,
+      bottom: 140,
+      right: 280,
+      width: 200,
+      height: 20,
+      x: 80,
+      y: 120,
+      toJSON: () => ({}),
+    } as DOMRect;
+    range.getBoundingClientRect = () => mockRect;
+    range.getClientRects = () => [mockRect] as unknown as DOMRectList;
+
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(screen.getByTestId("pdf-scroll-container"));
+
+    const skySwatch = await screen.findByTestId("pdf-highlight-swatch-sky");
+    fireEvent.click(skySwatch);
+
+    const newHighlightOverlay = await screen.findByTestId("pdf-annotation-highlight-ann_new_2");
+    expect(newHighlightOverlay).toBeInTheDocument();
+    const createdHl = annotationsStore.find((a) => a.id === "ann_new_2")!;
+    expect(createdHl.color).toBe("sky");
+    expect(createdHl.quoteText).toBe("Heisenberg uncertainty principle");
+    expect(createdHl.rectsJson).toBeTruthy();
+
+    // 3. Click persisted highlight overlay -> opens Annotations tab and focuses card
+    sel.removeAllRanges();
+    fireEvent.click(newHighlightOverlay);
+    await screen.findByTestId("annotations-sidebar");
+    expect(screen.getByTestId("annotation-card-ann_new_2")).toBeInTheDocument();
+
+    // 4. Filter by highlight, edit note + color, verify update persists
+    fireEvent.click(screen.getByTestId("annotations-filter-highlight"));
+    expect(screen.queryByTestId("annotation-card-ann_new_1")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("annotation-edit-ann_new_2"));
+    fireEvent.click(screen.getByTestId("annotation-edit-color-rose"));
+    fireEvent.change(screen.getByTestId("annotation-edit-input-ann_new_2"), {
+      target: { value: "Delta x * Delta p >= hbar / 2" },
+    });
+    fireEvent.click(screen.getByTestId("annotation-edit-save-ann_new_2"));
+    await waitFor(() =>
+      expect(screen.getByTestId("annotation-card-ann_new_2")).toHaveTextContent(
+        "Delta x * Delta p >= hbar / 2",
+      ),
+    );
+    expect(annotationsStore.find((a) => a.id === "ann_new_2")?.color).toBe("rose");
+
+    // 5. Jump to page 2 from existing highlight card
+    fireEvent.click(screen.getByTestId("annotation-jump-ann_existing"));
+    await waitFor(() => expect(mockGetPage).toHaveBeenCalledWith(2));
+
+    // 6. 1-click turn highlight into Flashcard
+    fireEvent.click(screen.getByTestId("annotation-flashcard-ann_existing"));
+    expect(await screen.findByTestId("flashcard-quick-modal")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("关闭"));
+
+    // 7. 1-click send highlight to Tutor
+    fireEvent.click(screen.getByTestId("annotation-tutor-ann_existing"));
+    expect(useTutorDrawerStore.getState().isOpen).toBe(true);
+    expect(useTutorDrawerStore.getState().context?.page).toBe(2);
+    expect(useTutorDrawerStore.getState().context?.selectionText).toContain("Schrodinger equation");
+
+    // 8. Delete annotation
+    fireEvent.click(screen.getByTestId("annotation-delete-ann_new_2"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("annotation-card-ann_new_2")).not.toBeInTheDocument(),
+    );
   });
 });

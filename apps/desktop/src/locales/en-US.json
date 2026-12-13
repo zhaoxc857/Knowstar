@@ -446,6 +446,59 @@
       "save": "Save Flashcard",
       "cancel": "Cancel",
       "savedSuccess": "Saved to FSRS flashcards"
+    },
+    "pdfControls": {
+      "continuousMode": "Continuous",
+      "singlePageMode": "Single page",
+      "switchToSinglePage": "Switch to single-page view",
+      "switchToContinuous": "Switch to continuous scroll",
+      "fitWidth": "Fit width",
+      "fitPage": "Fit page",
+      "findInDoc": "Find in PDF (Ctrl+F)",
+      "findPlaceholder": "Find in document…",
+      "findSearching": "Searching…",
+      "findNoMatches": "0 / 0",
+      "findPrev": "Previous match",
+      "findNext": "Next match"
+    },
+    "annotations": {
+      "tab": "Annotations",
+      "highlightToolbarLabel": "PDF highlight colors",
+      "highlightAction": "Highlight",
+      "addNoteAction": "Note",
+      "notePlaceholder": "Add a margin note…",
+      "saveAction": "Save",
+      "addBookmark": "Bookmark this page",
+      "removeBookmark": "Remove page bookmark",
+      "bookmarkedPage": "Bookmarked page {{page}}",
+      "addPageNoteBtn": "Add Note",
+      "bookmarkPageBtn": "Bookmark p.{{page}}",
+      "bookmarkedBtn": "Bookmarked",
+      "searchPlaceholder": "Filter highlights, notes, pages…",
+      "filterAll": "All",
+      "kinds": {
+        "highlight": "Highlight",
+        "note": "Note",
+        "bookmark": "Bookmark"
+      },
+      "colors": {
+        "all": "All colors",
+        "amber": "Amber",
+        "emerald": "Emerald",
+        "sky": "Sky",
+        "rose": "Rose"
+      },
+      "pageLabel": "p. {{page}}",
+      "jumpToPage": "Jump to page {{page}}",
+      "noteInputLabel": "Note",
+      "quoteInputLabel": "Quoted text (optional)",
+      "pageInputLabel": "Page",
+      "colorInputLabel": "Color",
+      "empty": "No annotations yet",
+      "emptyDesc": "Select text on any PDF page to highlight in color, add margin notes, or bookmark key pages.",
+      "toFlashcard": "Flashcard",
+      "sendToTutor": "Ask Tutor",
+      "bookmarkTitle": "Bookmarked page {{page}}"
     }
   },
   "quota": {

@@ -446,6 +446,59 @@
       "save": "保存闪卡",
       "cancel": "取消",
       "savedSuccess": "已加入 FSRS 复习闪卡"
+    },
+    "pdfControls": {
+      "continuousMode": "连续滚动",
+      "singlePageMode": "单页",
+      "switchToSinglePage": "切换为单页视图",
+      "switchToContinuous": "切换为连续滚动",
+      "fitWidth": "适应宽度",
+      "fitPage": "适应整页",
+      "findInDoc": "文档内查找 (Ctrl+F)",
+      "findPlaceholder": "在文档中查找…",
+      "findSearching": "查找中…",
+      "findNoMatches": "0 / 0",
+      "findPrev": "上一个匹配",
+      "findNext": "下一个匹配"
+    },
+    "annotations": {
+      "tab": "标注",
+      "highlightToolbarLabel": "PDF 高亮颜色",
+      "highlightAction": "高亮",
+      "addNoteAction": "批注",
+      "notePlaceholder": "输入批注内容…",
+      "saveAction": "保存",
+      "addBookmark": "添加本页书签",
+      "removeBookmark": "取消本页书签",
+      "bookmarkedPage": "已书签第 {{page}} 页",
+      "addPageNoteBtn": "新建批注",
+      "bookmarkPageBtn": "书签第 {{page}} 页",
+      "bookmarkedBtn": "已加书签",
+      "searchPlaceholder": "筛选高亮、批注或页码…",
+      "filterAll": "全部",
+      "kinds": {
+        "highlight": "高亮",
+        "note": "批注",
+        "bookmark": "书签"
+      },
+      "colors": {
+        "all": "全部颜色",
+        "amber": "琥珀黄",
+        "emerald": "翠绿",
+        "sky": "天蓝",
+        "rose": "玫红"
+      },
+      "pageLabel": "第 {{page}} 页",
+      "jumpToPage": "跳转到第 {{page}} 页",
+      "noteInputLabel": "批注内容",
+      "quoteInputLabel": "引用原文（可选）",
+      "pageInputLabel": "页码",
+      "colorInputLabel": "颜色",
+      "empty": "暂无标注与书签",
+      "emptyDesc": "在 PDF 页面上划词即可多色高亮、添加批注，或一键收藏重点页码书签。",
+      "toFlashcard": "转闪卡",
+      "sendToTutor": "问助教",
+      "bookmarkTitle": "第 {{page}} 页书签"
     }
   },
   "quota": {

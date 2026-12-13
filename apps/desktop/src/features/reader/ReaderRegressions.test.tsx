@@ -351,4 +351,289 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
     expect(await screen.findByTestId("paper-notes-empty")).toBeInTheDocument();
     expect(screen.getByTestId("paper-notes-export-btn")).not.toBeDisabled();
   });
+
+  it("PdfViewer virtualizes continuous scroll pages (±2 buffer via IntersectionObserver) and toggles Single Page mode", async () => {
+    await i18n.changeLanguage("en-US");
+    const observedElements = new Map<Element, IntersectionObserverCallback>();
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root: Element | Document | null = null;
+      readonly rootMargin = "0px";
+      readonly scrollMargin = "0px";
+      readonly thresholds = [0, 0.25];
+      private readonly cb: IntersectionObserverCallback;
+
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        observedElements.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        observedElements.delete(target);
+      }
+      disconnect() {
+        for (const [el, cb] of observedElements.entries()) {
+          if (cb === this.cb) observedElements.delete(el);
+        }
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+
+    globalThis.IntersectionObserver =
+      MockIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    vi.mocked(loadPdfDocument).mockImplementation(
+      () =>
+        ({
+          promise: Promise.resolve({
+            numPages: 20,
+            getPage: vi.fn(async (num: number) => ({
+              pageNumber: num,
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+              }),
+              render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+            })),
+            cleanup: vi.fn(async () => {}),
+          }),
+          destroy: vi.fn(async () => {}),
+        }) as unknown as ReturnType<typeof loadPdfDocument>,
+    );
+
+    mockIPC((cmd) => {
+      if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+      return undefined;
+    });
+
+    renderWithProviders(
+      <PdfViewer materialId="m_virt_20" page={1} totalPages={20} onPageChange={vi.fn()} />,
+    );
+
+    await screen.findByTestId("pdf-canvas");
+    const page1El = screen.getByTestId("pdf-page-1");
+    const page10El = screen.getByTestId("pdf-page-10");
+    await waitFor(() => expect(observedElements.has(page1El)).toBe(true));
+
+    // Page 1 visible -> pages 1..3 rendered, pages 4..20 are placeholders
+    const cb = observedElements.get(page1El)!;
+    act(() => {
+      cb(
+        [
+          {
+            isIntersecting: true,
+            intersectionRatio: 1,
+            target: page1El,
+          } as unknown as IntersectionObserverEntry,
+        ],
+        {} as IntersectionObserver,
+      );
+    });
+
+    await screen.findByTestId("pdf-canvas-2");
+    await screen.findByTestId("pdf-canvas-3");
+    expect(screen.getByTestId("pdf-page-placeholder-4")).toBeInTheDocument();
+    expect(screen.getByTestId("pdf-page-placeholder-20")).toBeInTheDocument();
+    expect(screen.queryByTestId("pdf-canvas-4")).not.toBeInTheDocument();
+
+    // Scroll to page 10 -> pages 8..12 rendered, off-screen pages stay placeholders
+    act(() => {
+      cb(
+        [
+          {
+            isIntersecting: false,
+            intersectionRatio: 0,
+            target: page1El,
+          } as unknown as IntersectionObserverEntry,
+          {
+            isIntersecting: true,
+            intersectionRatio: 1,
+            target: page10El,
+          } as unknown as IntersectionObserverEntry,
+        ],
+        {} as IntersectionObserver,
+      );
+    });
+
+    await screen.findByTestId("pdf-canvas-8");
+    await screen.findByTestId("pdf-canvas-10");
+    await screen.findByTestId("pdf-canvas-12");
+    expect(screen.getByTestId("pdf-page-placeholder-7")).toBeInTheDocument();
+    expect(screen.getByTestId("pdf-page-placeholder-13")).toBeInTheDocument();
+
+    // Toggle Single Page mode -> only active page renders, zero placeholders
+    fireEvent.click(screen.getByTestId("pdf-view-mode-toggle"));
+    expect(screen.getByTestId("pdf-scroll-container")).toHaveAttribute("data-view-mode", "single");
+    expect(screen.queryByTestId("pdf-page-placeholder-13")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pdf-canvas")).toBeInTheDocument();
+  });
+
+  it("PdfViewer supports Ctrl+F cross-page search navigation and Fit Width / Fit Page controls", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const pageTexts: Record<number, string> = {
+      1: "Vector spaces and linear maps",
+      2: "Matrix rank and Eigenvalues introduction",
+      3: "Spectral Eigenvalues theorem proof",
+    };
+
+    vi.mocked(loadPdfDocument).mockImplementation(
+      () =>
+        ({
+          promise: Promise.resolve({
+            numPages: 3,
+            getPage: vi.fn(async (num: number) => ({
+              pageNumber: num,
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+              }),
+              render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+              getTextContent: vi.fn(async () => ({
+                items: [
+                  {
+                    str: pageTexts[num] ?? "",
+                    transform: [12, 0, 0, 12, 40, 700],
+                    width: 240,
+                    height: 12,
+                  },
+                ],
+                styles: {},
+              })),
+            })),
+            cleanup: vi.fn(async () => {}),
+          }),
+          destroy: vi.fn(async () => {}),
+        }) as unknown as ReturnType<typeof loadPdfDocument>,
+    );
+
+    mockIPC((cmd) => {
+      if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+      return undefined;
+    });
+
+    const onPageChange = vi.fn();
+    renderWithProviders(
+      <PdfViewer materialId="m_find_3" page={1} totalPages={3} onPageChange={onPageChange} />,
+    );
+
+    await screen.findByTestId("pdf-canvas");
+
+    // Open Ctrl+F search bar
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const findInput = await screen.findByTestId("pdf-find-input");
+    fireEvent.change(findInput, { target: { value: "eigenvalues" } });
+
+    await waitFor(() => expect(screen.getByTestId("pdf-find-count")).toHaveTextContent("1 / 2"));
+    expect(onPageChange).toHaveBeenCalledWith(2);
+
+    // Navigate next/prev matches
+    fireEvent.click(screen.getByTestId("pdf-find-next"));
+    expect(screen.getByTestId("pdf-find-count")).toHaveTextContent("2 / 2");
+    expect(onPageChange).toHaveBeenCalledWith(3);
+
+    fireEvent.click(screen.getByTestId("pdf-find-prev"));
+    expect(screen.getByTestId("pdf-find-count")).toHaveTextContent("1 / 2");
+    expect(onPageChange).toHaveBeenCalledWith(2);
+
+    // Close find bar with Escape
+    fireEvent.keyDown(findInput, { key: "Escape" });
+    expect(screen.queryByTestId("pdf-find-bar")).not.toBeInTheDocument();
+
+    // Test Fit Width and Fit Page zoom calculation with container dimensions
+    const container = screen.getByTestId("pdf-scroll-container");
+    Object.defineProperty(container, "clientWidth", { value: 948, configurable: true });
+    Object.defineProperty(container, "clientHeight", { value: 448, configurable: true });
+    fireEvent.click(screen.getByTestId("pdf-fit-width-btn"));
+    expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("150%");
+    fireEvent.click(screen.getByTestId("pdf-fit-page-btn"));
+    expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("50%");
+    fireEvent.click(screen.getByLabelText("Reset zoom"));
+    expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("100%");
+  });
+
+  it("PdfViewer streams via ks-material:// in Tauri runtime and falls back to material_read_bytes on protocol failure", async () => {
+    await i18n.changeLanguage("en-US");
+    const originalUa = navigator.userAgent;
+    const originalTauri = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+
+    Object.defineProperty(navigator, "userAgent", {
+      value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0",
+      configurable: true,
+    });
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {
+      invoke: vi.fn(),
+    };
+
+    try {
+      const readBytesSpy = vi.fn(() => [37, 80, 68, 70]);
+      const loadCalls: unknown[] = [];
+
+      vi.mocked(loadPdfDocument).mockImplementation((source: unknown) => {
+        loadCalls.push(source);
+        const isUrlSource = typeof source === "object" && source !== null && "url" in source;
+        if (isUrlSource && (source as { url: string }).url.includes("m_fallback")) {
+          return {
+            promise: Promise.reject(new Error("ks-material protocol unavailable")),
+            destroy: vi.fn(async () => {}),
+          } as unknown as ReturnType<typeof loadPdfDocument>;
+        }
+        return {
+          promise: Promise.resolve({
+            numPages: 2,
+            getPage: vi.fn(async (num: number) => ({
+              pageNumber: num,
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+              }),
+              render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+            })),
+            cleanup: vi.fn(async () => {}),
+          }),
+          destroy: vi.fn(async () => {}),
+        } as unknown as ReturnType<typeof loadPdfDocument>;
+      });
+
+      mockIPC((cmd) => {
+        if (cmd === "material_read_bytes") return readBytesSpy();
+        return undefined;
+      });
+
+      // Case 1: ks-material:// URL range streaming succeeds without calling material_read_bytes
+      const { unmount } = renderWithProviders(
+        <PdfViewer materialId="m_stream_ok" page={1} totalPages={2} onPageChange={vi.fn()} />,
+      );
+      await screen.findByTestId("pdf-canvas");
+      expect(readBytesSpy).not.toHaveBeenCalled();
+      expect(loadCalls[0]).toMatchObject({
+        url: "http://ks-material.localhost/file/m_stream_ok",
+        disableAutoFetch: true,
+        disableStream: false,
+      });
+      unmount();
+
+      // Case 2: ks-material:// URL fails -> gracefully falls back to material_read_bytes
+      loadCalls.length = 0;
+      renderWithProviders(
+        <PdfViewer materialId="m_fallback" page={1} totalPages={2} onPageChange={vi.fn()} />,
+      );
+      await screen.findByTestId("pdf-canvas");
+      expect(readBytesSpy).toHaveBeenCalledTimes(1);
+      expect(loadCalls.length).toBeGreaterThanOrEqual(2);
+      expect(loadCalls[0]).toMatchObject({
+        url: "http://ks-material.localhost/file/m_fallback",
+      });
+      expect(loadCalls[1]).toBeInstanceOf(Uint8Array);
+    } finally {
+      Object.defineProperty(navigator, "userAgent", {
+        value: originalUa,
+        configurable: true,
+      });
+      (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = originalTauri;
+    }
+  });
 });

@@ -1172,3 +1172,60 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
         assert expected_wb_cmd in wb_ts_cmds, f"researchWorkbenchIpc.ts missing {expected_wb_cmd}"
     assert wb_ts_cmds == wb_rs_cmds
     assert wb_rs_cmds <= rust_registered
+
+
+@pytest.mark.baseline
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_p0_2_pdf_annotations_migration_csp_and_ipc_parity() -> None:
+    """Verify P0-2 migration 0013, ks-material URI scheme + CSP, and material_annotation IPC parity."""
+    mig_13 = SRC_TAURI / "migrations" / "0013_material_annotations.sql"
+    assert mig_13.is_file(), f"Missing migration 0013: {mig_13}"
+    sql_13 = " ".join(mig_13.read_text(encoding="utf-8").lower().split())
+    assert "create table if not exists material_annotation" in sql_13
+    assert "idx_material_annotation_mat_page" in sql_13
+
+    db_rs = _strip_rust_comments((SRC_TAURI / "src" / "db.rs").read_text(encoding="utf-8"))
+    assert "0013_material_annotations.sql" in db_rs and (
+        re.search(r"version:\s*13\b", db_rs) or "(13," in db_rs
+    ), "db.rs must register migration version 13 (0013_material_annotations.sql)"
+
+    conf = json.loads((SRC_TAURI / "tauri.conf.json").read_text(encoding="utf-8"))
+    csp = conf["app"]["security"]["csp"]
+    assert "ks-material:" in csp and "http://ks-material.localhost" in csp, (
+        "tauri.conf.json CSP connect-src must allow ks-material: and http://ks-material.localhost"
+    )
+
+    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert 'register_uri_scheme_protocol("ks-material"' in lib_rs
+    rust_registered = _extract_rust_registered_commands(lib_rs)
+
+    ann_ts_path = DESKTOP_DIR / "src" / "lib" / "materialAnnotationsIpc.ts"
+    ann_rs_path = SRC_TAURI / "src" / "materials" / "annotations.rs"
+    assert ann_ts_path.is_file(), f"Missing {ann_ts_path}"
+    assert ann_rs_path.is_file(), f"Missing {ann_rs_path}"
+
+    ann_ts = _strip_ts_comments(ann_ts_path.read_text(encoding="utf-8"))
+    ann_ts_cmds = _extract_ts_invoked_commands(ann_ts)
+    ann_rs_cmds = _extract_rust_tauri_commands(ann_rs_path)
+    expected_ann_cmds = {
+        "material_annotations_list",
+        "material_annotation_create",
+        "material_annotation_update",
+        "material_annotation_delete",
+    }
+    assert ann_ts_cmds == expected_ann_cmds
+    assert ann_rs_cmds == expected_ann_cmds
+    assert ann_rs_cmds <= rust_registered
+
+    ann_rs_text = ann_rs_path.read_text(encoding="utf-8")
+    for struct_name in (
+        "MaterialAnnotation",
+        "MaterialAnnotationCreateInput",
+        "MaterialAnnotationUpdateInput",
+    ):
+        ts_fields = _extract_ts_interface_fields(ann_ts, struct_name)
+        rs_fields = _extract_rust_struct_fields(ann_rs_text, struct_name)
+        assert ts_fields == rs_fields, (
+            f"Field mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
+        )

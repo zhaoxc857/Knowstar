@@ -123,6 +123,10 @@ pub fn run() {
             let state = ctx.app_handle().state::<Arc<AppState>>();
             appearance::handle_ks_media_request(state.inner(), &req)
         })
+        .register_uri_scheme_protocol("ks-material", |ctx, req| {
+            let state = ctx.app_handle().state::<Arc<AppState>>();
+            materials::annotations::handle_ks_material_request(state.inner(), &req)
+        })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::settings_get,
@@ -317,6 +321,11 @@ pub fn run() {
             research::workbench_commands::research_validate_epistemic,
             // === P0-3 Home Summary & Spotlight ===
             commands::home_dashboard_summary,
+            // === P0-2 Material Annotations ===
+            materials::annotations::material_annotations_list,
+            materials::annotations::material_annotation_create,
+            materials::annotations::material_annotation_update,
+            materials::annotations::material_annotation_delete,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

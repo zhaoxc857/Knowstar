@@ -27,11 +27,18 @@ import {
   type SearchHit,
   type SectionNode,
 } from "@/lib/ipc";
+import {
+  materialAnnotationsApi,
+  type MaterialAnnotation,
+  type MaterialAnnotationCreateInput,
+  type MaterialAnnotationUpdateInput,
+} from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { AnnotationsSidebar } from "./AnnotationsSidebar";
 import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
 import { PaperNotesPanel } from "./PaperNotesPanel";
-import { PdfViewer } from "./PdfViewer";
+import { PdfViewer, type PdfHighlightCreatePayload } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
 import { TextReader } from "./TextReader";
 
@@ -148,6 +155,7 @@ export function MaterialReaderPage() {
       onToggleOutline={() => setShowOutline((v) => !v)}
       showSearch={showSearch}
       onToggleSearch={() => setShowSearch((v) => !v)}
+      onOpenSidebar={() => setShowSearch(true)}
     />
   );
 }
@@ -158,6 +166,7 @@ interface ReaderBodyProps {
   onToggleOutline: () => void;
   showSearch: boolean;
   onToggleSearch: () => void;
+  onOpenSidebar: () => void;
 }
 
 function ReaderBody({
@@ -166,6 +175,7 @@ function ReaderBody({
   onToggleOutline,
   showSearch,
   onToggleSearch,
+  onOpenSidebar,
 }: ReaderBodyProps) {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
@@ -176,7 +186,8 @@ function ReaderBody({
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
   const readerRegionRef = useRef<HTMLDivElement | null>(null);
   const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
-  const [rightTab, setRightTab] = useState<"search" | "notes">("search");
+  const [rightTab, setRightTab] = useState<"search" | "annotations" | "notes">("search");
+  const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
   const [noteModalDraft, setNoteModalDraft] = useState<{
     quoteText: string;
     pageNumber: number;
@@ -239,6 +250,127 @@ function ReaderBody({
     retry: false,
   });
   const researchPaper = researchPaperQuery.data ?? null;
+
+  const annotationsQuery = useQuery({
+    queryKey: ["materialAnnotations", materialId],
+    queryFn: async () => {
+      try {
+        return (await materialAnnotationsApi.list(materialId!)) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: Boolean(materialId),
+    retry: false,
+  });
+  const annotations = useMemo(() => annotationsQuery.data ?? [], [annotationsQuery.data]);
+
+  const createAnnotationMutation = useMutation({
+    mutationFn: (input: MaterialAnnotationCreateInput) => materialAnnotationsApi.create(input),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["materialAnnotations", materialId] });
+    },
+  });
+
+  const updateAnnotationMutation = useMutation({
+    mutationFn: (input: MaterialAnnotationUpdateInput) => materialAnnotationsApi.update(input),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["materialAnnotations", materialId] });
+    },
+  });
+
+  const deleteAnnotationMutation = useMutation({
+    mutationFn: (id: string) => materialAnnotationsApi.delete(id),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["materialAnnotations", materialId] });
+    },
+  });
+
+  const handleToggleBookmark = useCallback(
+    async (targetPage: number) => {
+      if (!materialId) return;
+      const existing = annotations.find(
+        (a) => a.kind === "bookmark" && a.page === targetPage,
+      );
+      if (existing) {
+        await deleteAnnotationMutation.mutateAsync(existing.id);
+      } else {
+        await createAnnotationMutation.mutateAsync({
+          materialId,
+          page: Math.max(1, targetPage),
+          kind: "bookmark",
+          color: "amber",
+        });
+      }
+    },
+    [annotations, createAnnotationMutation, deleteAnnotationMutation, materialId],
+  );
+
+  const handleCreatePdfHighlight = useCallback(
+    async (payload: PdfHighlightCreatePayload) => {
+      if (!materialId) return;
+      const created = await createAnnotationMutation.mutateAsync({
+        materialId,
+        page: payload.page,
+        kind: "highlight",
+        color: payload.color,
+        quoteText: payload.quoteText,
+        noteText: payload.noteText || null,
+        rectsJson: payload.rectsJson,
+      });
+      if (created?.id) {
+        setFocusedAnnotationId(created.id);
+      }
+    },
+    [createAnnotationMutation, materialId],
+  );
+
+  const handleAnnotationClick = useCallback(
+    (ann: MaterialAnnotation) => {
+      setFocusedAnnotationId(ann.id);
+      setRightTab("annotations");
+      onOpenSidebar();
+    },
+    [onOpenSidebar],
+  );
+
+  const handleAnnotationToFlashcard = useCallback(
+    (ann: MaterialAnnotation) => {
+      const front =
+        ann.quoteText.trim() ||
+        ann.noteText.trim() ||
+        t("reader.annotations.bookmarkTitle", { page: ann.page });
+      const back = ann.quoteText.trim() ? ann.noteText.trim() : "";
+      setFlashcardSeed({ front, back });
+    },
+    [t],
+  );
+
+  const handleAnnotationToTutor = useCallback(
+    (ann: MaterialAnnotation) => {
+      const mat = detailQuery.data?.material;
+      const secs = detailQuery.data?.sections ?? [];
+      if (!mat) return;
+      const deepest = findDeepestSection(secs, ann.page);
+      const excerpt = ann.quoteText.trim() || ann.noteText.trim();
+      const draftPrompt = excerpt
+        ? buildReaderSelectionPrompt("explain", excerpt, i18n.language)
+        : "";
+      openTutor(
+        {
+          scopeType: researchPaper ? "paper" : "material",
+          scopeId: researchPaper ? researchPaper.id : mat.id,
+          materialId: mat.id,
+          page: ann.page,
+          sectionTitle: deepest?.title ?? null,
+          selectionText: excerpt || null,
+          label: researchPaper?.title ?? mat.title,
+        },
+        { draftPrompt },
+      );
+    },
+    [detailQuery.data?.material, detailQuery.data?.sections, i18n.language, openTutor, researchPaper],
+  );
 
   const saveQuickNoteMutation = useMutation({
     mutationFn: async () => {
@@ -884,12 +1016,17 @@ function ReaderBody({
               page={currentPage}
               totalPages={totalPages}
               activeCitation={activeCitation}
+              annotations={annotations}
+              focusedAnnotationId={focusedAnnotationId}
               onPageChange={(p) => jumpToPage(p)}
               onDocumentLoaded={(n) => {
                 setPdfLoadFailed(false);
                 setPdfNumPages(n);
               }}
               onDocumentError={() => setPdfLoadFailed(true)}
+              onCreateHighlight={handleCreatePdfHighlight}
+              onToggleBookmark={handleToggleBookmark}
+              onAnnotationClick={handleAnnotationClick}
             />
           ) : material.kind === "pptx" || (material.kind === "ppt" && slideImages.length > 0) ? (
             <SlideViewer
@@ -1088,27 +1225,50 @@ function ReaderBody({
 
         {showSearch && (
           <aside className="ks-glass-surface flex w-64 min-w-0 shrink-0 flex-col overflow-hidden border-l p-3 xl:w-80">
-            {researchPaper && (
-              <div
-                role="tablist"
-                data-testid="reader-right-tabs"
-                className="mb-3 grid shrink-0 grid-cols-2 rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
+            <div
+              role="tablist"
+              data-testid="reader-right-tabs"
+              className={cn(
+                "mb-3 grid shrink-0 rounded-lg border border-border bg-muted/40 p-0.5 text-xs",
+                researchPaper ? "grid-cols-3" : "grid-cols-2",
+              )}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === "search"}
+                data-testid="reader-tab-search"
+                onClick={() => setRightTab("search")}
+                className={cn(
+                  "truncate rounded-md px-2 py-1 font-medium transition-colors",
+                  rightTab === "search"
+                    ? "ks-glass-pill border text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === "search"}
-                  data-testid="reader-tab-search"
-                  onClick={() => setRightTab("search")}
-                  className={cn(
-                    "rounded-md px-2 py-1 font-medium transition-colors",
-                    rightTab === "search"
-                      ? "ks-glass-pill border text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {t("reader.tabs.search")}
-                </button>
+                {t("reader.tabs.search")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightTab === "annotations"}
+                data-testid="reader-tab-annotations"
+                onClick={() => setRightTab("annotations")}
+                className={cn(
+                  "inline-flex items-center justify-center gap-1 truncate rounded-md px-2 py-1 font-medium transition-colors",
+                  rightTab === "annotations"
+                    ? "ks-glass-pill border text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <span className="truncate">{t("reader.annotations.tab")}</span>
+                {annotations.length > 0 && (
+                  <span className="rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary">
+                    {annotations.length}
+                  </span>
+                )}
+              </button>
+              {researchPaper && (
                 <button
                   type="button"
                   role="tab"
@@ -1116,7 +1276,7 @@ function ReaderBody({
                   data-testid="reader-tab-notes"
                   onClick={() => setRightTab("notes")}
                   className={cn(
-                    "rounded-md px-2 py-1 font-medium transition-colors",
+                    "truncate rounded-md px-2 py-1 font-medium transition-colors",
                     rightTab === "notes"
                       ? "ks-glass-pill border text-foreground"
                       : "text-muted-foreground hover:text-foreground",
@@ -1124,14 +1284,29 @@ function ReaderBody({
                 >
                   {t("reader.tabs.notes")}
                 </button>
-              </div>
-            )}
+              )}
+            </div>
             <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
               {researchPaper && rightTab === "notes" ? (
                 <PaperNotesPanel
                   paper={researchPaper}
                   currentPage={currentPage}
                   onJumpToPage={(page) => jumpToPage(page)}
+                />
+              ) : rightTab === "annotations" ? (
+                <AnnotationsSidebar
+                  materialId={material.id}
+                  currentPage={currentPage}
+                  annotations={annotations}
+                  isLoading={annotationsQuery.isLoading}
+                  focusedAnnotationId={focusedAnnotationId}
+                  onJumpToPage={(page) => jumpToPage(page)}
+                  onCreateAnnotation={(input) => createAnnotationMutation.mutateAsync(input)}
+                  onUpdateAnnotation={(input) => updateAnnotationMutation.mutateAsync(input)}
+                  onDeleteAnnotation={(id) => deleteAnnotationMutation.mutateAsync(id)}
+                  onToggleBookmark={handleToggleBookmark}
+                  onTurnIntoFlashcard={handleAnnotationToFlashcard}
+                  onSendToTutor={handleAnnotationToTutor}
                 />
               ) : (
                 <SearchPanel

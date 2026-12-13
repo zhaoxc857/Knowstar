@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod clipper;
 pub mod import;
 pub mod obsidian_sync;

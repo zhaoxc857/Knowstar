@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 12;
+pub const LATEST_SCHEMA_VERSION: i32 = 13;
 
 struct Migration {
     version: i32,
@@ -73,6 +73,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 12,
         sql: include_str!("../migrations/0012_agent_memory_and_research_lifecycle.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 13,
+        sql: include_str!("../migrations/0013_material_annotations.sql"),
         disable_foreign_keys: false,
     },
 ];
@@ -245,6 +250,7 @@ mod tests {
             "agent_memories",
             "research_dataset_spec",
             "research_experiment_plan",
+            "material_annotation",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -266,7 +272,7 @@ mod tests {
         let version_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_after, 12);
+        assert_eq!(version_after, LATEST_SCHEMA_VERSION);
 
         // Verify research_charter.epistemic_mode and R4 hot composite indexes exist
         let has_epistemic_col: i32 = conn
@@ -286,6 +292,7 @@ mod tests {
             "idx_artifact_course_active_created",
             "idx_artifact_material_active_created",
             "idx_rpp_project_role",
+            "idx_material_annotation_mat_page",
         ] {
             let has_idx: i32 = conn
                 .query_row(
@@ -466,11 +473,11 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("upgrading v5 -> v12 should succeed");
+        run_migrations(&mut conn).expect("upgrading v5 -> latest should succeed");
         let ver_latest: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_latest, 12);
+        assert_eq!(ver_latest, LATEST_SCHEMA_VERSION);
 
         let (slug, pt_json, skill_md, attribution_json): (
             String,
@@ -511,11 +518,11 @@ mod tests {
             .unwrap();
         assert_eq!(ver_v8, 8);
 
-        run_migrations(&mut conn).expect("upgrading v8 -> v12 should succeed");
+        run_migrations(&mut conn).expect("upgrading v8 -> latest should succeed");
         let ver_latest: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_latest, 12);
+        assert_eq!(ver_latest, LATEST_SCHEMA_VERSION);
 
         for table in [
             "research_project",
@@ -533,6 +540,7 @@ mod tests {
             "agent_memories",
             "research_dataset_spec",
             "research_experiment_plan",
+            "material_annotation",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -660,13 +668,13 @@ mod tests {
             .is_err()
         );
 
-        // Upgrade v9 -> v12
-        run_migrations(&mut conn).expect("upgrading populated v9 -> v12 should succeed");
+        // Upgrade v9 -> latest
+        run_migrations(&mut conn).expect("upgrading populated v9 -> latest should succeed");
 
         let ver_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 12);
+        assert_eq!(ver_after, LATEST_SCHEMA_VERSION);
 
         let fk_on: i32 = conn
             .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
@@ -763,5 +771,86 @@ mod tests {
 
         // Re-running migrations again is a clean no-op
         run_migrations(&mut conn).unwrap();
+    }
+
+    #[test]
+    fn upgrade_v12_to_v13_creates_material_annotation_with_checks_and_cascade() {
+        ensure_sqlite_vec();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+        for migration in &MIGRATIONS[..12] {
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            }
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(migration.sql).unwrap();
+            tx.pragma_update(None, "user_version", migration.version).unwrap();
+            tx.commit().unwrap();
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            }
+        }
+        let ver_v12: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v12, 12);
+
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c_v12', 'Physics', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_v12', 'c_v12', 'pdf', 'Quantum', '/tmp/q.pdf', 'hash12', 20, 'ready', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).expect("v12 -> v13 upgrade should succeed");
+        let ver_after: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_after, 13);
+
+        // Idempotent re-run
+        run_migrations(&mut conn).expect("re-running v13 migration should be idempotent");
+
+        // Reject invalid kind via CHECK constraint
+        assert!(
+            conn.execute(
+                "INSERT INTO material_annotation (id, material_id, page, kind, created_at, updated_at)
+                 VALUES ('a_bad', 'm_v12', 1, 'invalid_kind', ?1, ?1)",
+                [now],
+            )
+            .is_err()
+        );
+
+        // Valid insert with defaults
+        conn.execute(
+            "INSERT INTO material_annotation (id, material_id, page, kind, quote_text, note_text, rects_json, created_at, updated_at)
+             VALUES ('a_1', 'm_v12', 3, 'highlight', 'Wave function', 'Core concept', '[{\"x\":0.1,\"y\":0.2,\"width\":0.3,\"height\":0.04}]', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let color: String = conn
+            .query_row("SELECT color FROM material_annotation WHERE id = 'a_1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(color, "amber");
+
+        // ON DELETE CASCADE from material
+        conn.execute("DELETE FROM material WHERE id = 'm_v12'", []).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM material_annotation WHERE material_id = 'm_v12'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }
