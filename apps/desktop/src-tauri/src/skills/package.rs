@@ -29,9 +29,8 @@ const MAX_BUNDLED_REFERENCE_BYTES: usize = 32 * 1024;
 const MAX_URL_SKILL_BYTES: usize = 512 * 1024;
 const MAX_URL_REDIRECT_HOPS: usize = 3;
 const URL_SKILL_FETCH_TIMEOUT_SECS: u64 = 30;
-pub const DISABLED_SCRIPTS_WARNING: &str = "附带脚本已默认禁用";
-pub const VISION_STEP_SECURITY_WARNING: &str =
-    "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件";
+pub const DISABLED_SCRIPTS_WARNING: &str = "skill_scripts_disabled";
+pub const VISION_STEP_SECURITY_WARNING: &str = "skill_vision_step_security";
 pub const REFERENCES_TRUNCATED_WARNING: &str = "skill_references_truncated";
 
 const EXECUTABLE_SCRIPT_EXTENSIONS: &[&str] = &[
@@ -566,10 +565,7 @@ fn parse_ksskill_archive(archive_path: &Path) -> AppResult<ExtractedPackage> {
 
     let mut warnings = Vec::new();
     if !skipped_scripts.is_empty() {
-        warnings.push(format!(
-            "{DISABLED_SCRIPTS_WARNING}：{}",
-            skipped_scripts.join(", ")
-        ));
+        warnings.push(DISABLED_SCRIPTS_WARNING.to_string());
     }
 
     Ok(ExtractedPackage {
@@ -1292,10 +1288,7 @@ pub fn import_skill_folder_to_conn(
     let skipped_scripts = walk.skipped_scripts;
     let mut warnings = Vec::new();
     if !skipped_scripts.is_empty() {
-        warnings.push(format!(
-            "{DISABLED_SCRIPTS_WARNING}：{}",
-            skipped_scripts.join(", ")
-        ));
+        warnings.push(DISABLED_SCRIPTS_WARNING.to_string());
     }
 
     let files = strip_single_root_folder(walk.files)?;
@@ -1915,11 +1908,17 @@ mod tests {
             res.skipped_scripts,
             vec!["scripts/helper.py", "bin/RUN.PS1", "native/tool.EXE"]
         );
+        assert_eq!(DISABLED_SCRIPTS_WARNING, "skill_scripts_disabled");
         assert!(
             res.warnings
                 .iter()
-                .any(|w| w.contains(DISABLED_SCRIPTS_WARNING)),
-            "expected disabled scripts warning, got {:?}",
+                .any(|w| w == DISABLED_SCRIPTS_WARNING),
+            "expected disabled scripts warning code, got {:?}",
+            res.warnings
+        );
+        assert!(
+            res.warnings.iter().all(|w| w.is_ascii()),
+            "package warnings must be ASCII i18n codes, got {:?}",
             res.warnings
         );
     }
@@ -1990,6 +1989,7 @@ mod tests {
             ],
         );
         let res_yaml = import_ksskill_to_conn(&conn, &yaml_pkg).unwrap();
+        assert_eq!(VISION_STEP_SECURITY_WARNING, "skill_vision_step_security");
         assert!(
             res_yaml
                 .warnings
@@ -1998,6 +1998,7 @@ mod tests {
             "expected vision security warning for skill.yaml, got {:?}",
             res_yaml.warnings
         );
+        assert!(res_yaml.warnings.iter().all(|w| w.is_ascii()));
 
         // 2) SKILL.md declaring vision role/step
         let md_pkg = dir.path().join("vision-md.ksskill");

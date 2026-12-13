@@ -1012,7 +1012,7 @@ fn t1_m5b_01_ksskill_export_import_roundtrip_and_script_skip() {
     assert_eq!(imp.skill.id, "custom.pack-roundtrip");
     assert!(imp.skipped_scripts.is_empty());
 
-    // 2. Archive containing executable script skips it and returns "附带脚本已默认禁用"
+    // 2. Archive containing executable script skips it and returns "skill_scripts_disabled"
     let script_pkg = dir.path().join("with_script.ksskill");
     {
         let f = std::fs::File::create(&script_pkg).unwrap();
@@ -1036,8 +1036,8 @@ fn t1_m5b_01_ksskill_export_import_roundtrip_and_script_skip() {
         imp_script
             .warnings
             .iter()
-            .any(|w| w.contains("附带脚本已默认禁用")),
-        "Expected disabled-scripts warning, got {:?}",
+            .any(|w| w == knowstar_lib::skills::package::DISABLED_SCRIPTS_WARNING),
+        "Expected disabled-scripts warning code, got {:?}",
         imp_script.warnings
     );
 }

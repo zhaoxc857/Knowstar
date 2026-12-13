@@ -2,8 +2,6 @@ name: Release
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -12,46 +10,60 @@ on:
         description: "Optional release tag override (e.g. v0.3.0)"
         required: false
         type: string
+      bundle_mode:
+        description: "Installer bundle mode (lite = on-demand models ~150MB, full = offline ONNX models bundled ~1GB, both = lite & full)"
+        required: false
+        default: "lite"
+        type: choice
+        options:
+          - lite
+          - full
+          - both
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.sha }}
+  group: release-${{ github.ref }}-${{ github.event.inputs.bundle_mode || 'lite' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    name: Prepare Release Tag & Version
+    name: Prepare Release Tag, Version & Bundle Mode
     runs-on: ubuntu-latest
     outputs:
       should_release: ${{ steps.resolve.outputs.should_release }}
       tag_name: ${{ steps.resolve.outputs.tag_name }}
       app_version: ${{ steps.resolve.outputs.app_version }}
+      bundle_mode: ${{ steps.resolve.outputs.bundle_mode }}
+      variants_json: ${{ steps.resolve.outputs.variants_json }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve next release version and tag
+      - name: Resolve release tag, version, and bundle variants
         id: resolve
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ github.event.inputs.tag || '' }}
+          INPUT_BUNDLE_MODE: ${{ github.event.inputs.bundle_mode || 'lite' }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          HEAD_MSG: ${{ github.event.head_commit.message || '' }}
         run: |
           set -euo pipefail
 
-          if [[ "$REF_TYPE" != "tag" ]] && [[ -z "$INPUT_TAG" ]]; then
-            if echo "$HEAD_MSG" | grep -qiE '\[(skip release|no release|release skip)\]'; then
-              echo "Commit message requested release skip."
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
+          BUNDLE_MODE="${INPUT_BUNDLE_MODE:-lite}"
+          case "$BUNDLE_MODE" in
+            lite) VARIANTS_JSON='["lite"]' ;;
+            full) VARIANTS_JSON='["full"]' ;;
+            both) VARIANTS_JSON='["lite","full"]' ;;
+            *)
+              echo "Invalid bundle_mode '$BUNDLE_MODE' (expected lite, full, or both)" >&2
+              exit 1
+              ;;
+          esac
 
           git fetch --tags --force origin
 
@@ -62,19 +74,8 @@ jobs:
             RAW_VER="${REF_NAME#v}"
             TAG_NAME="v${RAW_VER}"
           else
-            # Triggered by push to main: if a v* tag was ALREADY pushed for this exact SHA externally, avoid duplicate run.
-            EXISTING_SHA_TAG=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
-            if [[ -n "$EXISTING_SHA_TAG" ]]; then
-              if gh release view "$EXISTING_SHA_TAG" >/dev/null 2>&1; then
-                echo "Release $EXISTING_SHA_TAG already exists for HEAD; skipping duplicate main trigger."
-                echo "should_release=false" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              TAG_NAME="$EXISTING_SHA_TAG"
-              RAW_VER="${TAG_NAME#v}"
-            else
-              # Compute next non-colliding semantic version from tauri.conf.json base version + existing v* tags
-              RAW_VER=$(python3 - <<'PY'
+            # workflow_dispatch without explicit tag: derive next non-colliding semver from tauri.conf.json
+            RAW_VER=$(python3 - <<'PY'
           import json, re, subprocess
           from pathlib import Path
 
@@ -100,12 +101,16 @@ jobs:
 
           print(f"{candidate[0]}.{candidate[1]}.{candidate[2]}")
           PY
-              )
-              TAG_NAME="v${RAW_VER}"
-            fi
+            )
+            TAG_NAME="v${RAW_VER}"
           fi
 
-          # Create and push tag if it does not exist on origin yet
+          if ! [[ "$RAW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semantic version derived from tag '$TAG_NAME': '$RAW_VER'" >&2
+            exit 1
+          fi
+
+          # Create and push tag if workflow_dispatch targeted a new tag not on origin yet
           if ! git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -119,13 +124,15 @@ jobs:
             gh release create "$TAG_NAME" \
               --draft \
               --title "智星 KnowStar $TAG_NAME" \
-              --notes "Building multi-platform installers for KnowStar $TAG_NAME..."
+              --notes "Building multi-platform installers for KnowStar $TAG_NAME (bundle_mode=${BUNDLE_MODE})..."
           fi
 
           echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "app_version=$RAW_VER" >> "$GITHUB_OUTPUT"
-          echo "Resolved release: tag=$TAG_NAME version=$RAW_VER"
+          echo "bundle_mode=$BUNDLE_MODE" >> "$GITHUB_OUTPUT"
+          echo "variants_json=$VARIANTS_JSON" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=$TAG_NAME version=$RAW_VER bundle_mode=$BUNDLE_MODE variants=$VARIANTS_JSON"
 
   verify:
     name: Pre-Release Quality & Contract Gates
@@ -178,7 +185,7 @@ jobs:
           uv --directory sidecar run python ../scripts/generate_icons.py --verify
 
   release:
-    name: Build (${{ matrix.platform }})
+    name: Build (${{ matrix.platform }} · ${{ matrix.variant }})
     needs: [prepare, verify]
     if: needs.prepare.outputs.should_release == 'true'
     env:
@@ -186,6 +193,7 @@ jobs:
       UPDATER_PRIMARY_URL: ${{ vars.UPDATER_PRIMARY_URL || '' }}
       # Fallback updater manifest endpoint via GitHub Releases.
       UPDATER_FALLBACK_URL: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+      BUNDLE_VARIANT: ${{ matrix.variant }}
     strategy:
       fail-fast: false
       matrix:
@@ -194,6 +202,7 @@ jobs:
           - macos-15
           - macos-15-intel
           - ubuntu-22.04
+        variant: ${{ fromJson(needs.prepare.outputs.variants_json) }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -276,12 +285,13 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
-      - name: Fetch Typst & Pandoc export binaries and build Python sidecar + offline ONNX models
+      - name: Fetch Typst & Pandoc export binaries and build Python sidecar (${{ matrix.variant }})
         working-directory: sidecar
         shell: bash
         env:
           MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
           HF_ENDPOINT: "https://huggingface.co"
+          BUNDLE_VARIANT: ${{ matrix.variant }}
         run: |
           uv sync
           uv run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
@@ -289,7 +299,13 @@ jobs:
           uv run pytest
           uv run python build.py
           rm -rf ../apps/desktop/src-tauri/sidecar/ks-sidecar
-          uv run python scripts/download_models.py --models-dir dist/ks-sidecar/models
+          if [[ "$BUNDLE_VARIANT" == "full" ]]; then
+            echo "Full bundle mode: downloading offline bge-m3 + RapidOCR ONNX models into sidecar bundle..."
+            uv run python scripts/download_models.py --models-dir dist/ks-sidecar/models
+          else
+            echo "Lite bundle mode: omitting bundled ONNX weights (~580 MB downloaded on first run via sidecar_download_models)."
+            rm -rf dist/ks-sidecar/models
+          fi
 
       - name: Configure Windows Authenticode signing (conditional)
         id: windows_sign_config
@@ -340,6 +356,7 @@ jobs:
           RAW_APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           WIN_SIGN_CONF: ${{ steps.windows_sign_config.outputs.config_path }}
+          BUNDLE_VARIANT: ${{ matrix.variant }}
         run: |
           # Only export optional signing/notarization env vars when non-empty.
           # Passing empty strings (e.g. APPLE_SIGNING_IDENTITY="") causes tauri-bundler
@@ -376,7 +393,7 @@ jobs:
           if [ -n "${WIN_SIGN_CONF:-}" ]; then
             BASE_ARGS="$BASE_ARGS --config $WIN_SIGN_CONF"
           fi
-          if [ -n "${RAW_TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+          if [ "$BUNDLE_VARIANT" = "lite" ] && [ -n "${RAW_TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
             UPDATER_CONF="$RUNNER_TEMP/tauri.updater.conf.json"
             node -e '
               const fs = require("fs");
@@ -395,13 +412,15 @@ jobs:
               fs.writeFileSync(process.argv[1], JSON.stringify(cfg, null, 2));
             ' "$UPDATER_CONF"
             echo "args=$BASE_ARGS --config $UPDATER_CONF" >> "$GITHUB_OUTPUT"
-            echo "Updater signing enabled with ${UPDATER_CONF}"
+            echo "Updater signing enabled for Lite build with ${UPDATER_CONF}"
           else
             echo "args=$BASE_ARGS" >> "$GITHUB_OUTPUT"
-            echo "TAURI_SIGNING_PRIVATE_KEY or updater pubkey not set; building unsigned updater-disabled release"
+            echo "Building ${BUNDLE_VARIANT} variant without signed updater manifest"
           fi
 
-      - uses: tauri-apps/tauri-action@v1
+      - name: Build and upload Lite installer (tauri-action)
+        if: matrix.variant == 'lite'
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -414,6 +433,60 @@ jobs:
           releaseBody: "See the assets below to download and install KnowStar."
           releaseDraft: true
           prerelease: false
+
+      - name: Build Full offline installer
+        if: matrix.variant == 'full'
+        shell: bash
+        env:
+          TAURI_ARGS: ${{ steps.updater_config.outputs.args }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          pnpm --dir apps/desktop tauri build $TAURI_ARGS
+
+      - name: Rename and upload Full offline installer assets
+        if: matrix.variant == 'full'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="apps/desktop/src-tauri/target/release/bundle"
+          OUT_DIR="$RUNNER_TEMP/full_assets"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+
+          shopt -s nullglob
+          UPLOADED=0
+          for f in "$BUNDLE_DIR"/nsis/*-setup.exe "$BUNDLE_DIR"/nsis/*-setup.exe.sig; do
+            base="$(basename "$f")"
+            target="${base/-setup.exe/-full-setup.exe}"
+            cp -f "$f" "$OUT_DIR/$target"
+            UPLOADED=$((UPLOADED + 1))
+          done
+          for f in "$BUNDLE_DIR"/dmg/*.dmg; do
+            base="$(basename "$f")"
+            target="${base%.dmg}-full.dmg"
+            cp -f "$f" "$OUT_DIR/$target"
+            UPLOADED=$((UPLOADED + 1))
+          done
+          for f in "$BUNDLE_DIR"/deb/*.deb; do
+            base="$(basename "$f")"
+            target="${base%.deb}-full.deb"
+            cp -f "$f" "$OUT_DIR/$target"
+            UPLOADED=$((UPLOADED + 1))
+          done
+
+          if [[ "$UPLOADED" -eq 0 ]]; then
+            echo "No Full offline installer artifacts found under $BUNDLE_DIR" >&2
+            ls -laR "$BUNDLE_DIR" || true
+            exit 1
+          fi
+
+          echo "Uploading $UPLOADED Full offline installer artifact(s) to $TAG_NAME:"
+          ls -lh "$OUT_DIR"
+          gh release upload "$TAG_NAME" "$OUT_DIR"/* --clobber
 
       - name: Cleanup temporary Windows signing files
         if: always() && matrix.platform == 'windows-latest'
@@ -437,29 +510,51 @@ jobs:
           Write-Host "SignPath token configured for project '$($env:SIGNPATH_PROJECT_SLUG)'; submit $nsisDir artifacts via SignPath CLI/API."
 
   publish:
-    name: Publish GitHub Release
+    name: Generate Checksums & Publish GitHub Release
     needs: [prepare, verify, release]
-    if: always() && needs.prepare.outputs.should_release == 'true' && needs.verify.result == 'success' && (needs.release.result == 'success' || needs.release.result == 'failure')
+    if: needs.prepare.outputs.should_release == 'true' && needs.verify.result == 'success' && needs.release.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Generate changelog and publish draft release live
+      - name: Generate SHA256SUMS.txt, build release notes, and publish live
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+          BUNDLE_MODE: ${{ needs.prepare.outputs.bundle_mode }}
         run: |
           set -euo pipefail
 
           git fetch --tags --force origin
-          ASSET_COUNT=$(gh release view "$TAG_NAME" --json assets --jq '.assets | length')
+          ASSETS_DIR="$RUNNER_TEMP/release_assets"
+          rm -rf "$ASSETS_DIR"
+          mkdir -p "$ASSETS_DIR"
+
+          gh release download "$TAG_NAME" --dir "$ASSETS_DIR" --clobber
+          rm -f "$ASSETS_DIR/SHA256SUMS.txt"
+
+          ASSET_COUNT=$(find "$ASSETS_DIR" -maxdepth 1 -type f | wc -l | tr -d ' ')
           if [[ "$ASSET_COUNT" -eq 0 ]]; then
-            echo "No installer assets were uploaded to $TAG_NAME; keeping draft unpublished."
+            echo "No installer assets were uploaded to $TAG_NAME; keeping draft unpublished." >&2
             exit 1
           fi
+
+          # Generate deterministic SHA-256 checksums for every uploaded release artifact
+          CHECKSUMS_FILE="$RUNNER_TEMP/SHA256SUMS.txt"
+          : > "$CHECKSUMS_FILE"
+          (
+            cd "$ASSETS_DIR"
+            while IFS= read -r filename; do
+              sha256sum -- "$filename" >> "$CHECKSUMS_FILE"
+            done < <(LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          )
+          test -s "$CHECKSUMS_FILE"
+          echo "Generated SHA256SUMS.txt for $ASSET_COUNT asset(s):"
+          cat "$CHECKSUMS_FILE"
+          gh release upload "$TAG_NAME" "$CHECKSUMS_FILE" --clobber
 
           PREV_TAG=$(git tag -l 'v*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)
           if [[ -n "$PREV_TAG" ]]; then
@@ -471,13 +566,23 @@ jobs:
           cat > "$RUNNER_TEMP/release_notes.md" <<EOF
           ## 智星 · KnowStar ${TAG_NAME}
 
-          本地优先的 AI 认知学习与全生命周期实证科研桌面工作台（内置 Python ONNX Sidecar、`bge-m3` + `RapidOCR` 离线模型权重及 `Typst` / `Pandoc` 出版级导出引擎，开箱即用）。
+          本地优先的 AI 认知学习与全生命周期实证科研桌面工作台（内置 Python ONNX Sidecar 与 \`Typst\` / \`Pandoc\` 出版级导出引擎）。
+
+          ### 🪶 轻量版 (Lite) vs 完整离线版 (Full) / Lite vs Full Installers
+          本次发布构建模式 / Bundle Mode: **\`${BUNDLE_MODE}\`**
+          - **轻量版 Lite（默认推荐，约 120–200 MB）**：文件名 \`KnowStar_*_x64-setup.exe\` / \`KnowStar_*_aarch64.dmg\` / \`KnowStar_*_x64.dmg\` / \`KnowStar_*_amd64.deb\`。安装包轻量快速下载，首次启动引导或「设置 → 通用」中可一键按需下载离线 AI 模型（\`bge-m3\` 向量模型 + \`RapidOCR\` 扫描件识别模型，共约 580 MB，支持断点续传与镜像自动切换）。
+          - **完整离线版 Full（约 1 GB，当发布包含 \`*-full-*\` 资产时提供）**：文件名含 \`-full\`（如 \`KnowStar_*_x64-full-setup.exe\` / \`KnowStar_*_aarch64-full.dmg\`），已预置全部 \`bge-m3\` + \`RapidOCR\` 离线 ONNX 模型权重，适合完全离线/内网环境开箱即用。
 
           ### 📦 各平台安装包说明 / Platform Installers
-          - **Windows 10 / 11 (x64)**：下载 \`KnowStar_*_x64-setup.exe\` 双击安装（内置中英双语向导）
-          - **macOS Apple Silicon (M1–M4)**：下载 \`KnowStar_*_aarch64.dmg\` 拖入 Applications（首次打开若提示未公证，终端执行一次 \`xattr -cr /Applications/KnowStar.app\`）
-          - **macOS Intel (x64)**：下载 \`KnowStar_*_x64.dmg\`
+          - **Windows 10 / 11 (x64)**：下载 \`KnowStar_*_x64-setup.exe\`（或 \`*-full-setup.exe\`）双击安装（内置中英双语向导）
+          - **macOS Apple Silicon (M1–M4)**：下载 \`KnowStar_*_aarch64.dmg\`（或 \`*-aarch64-full.dmg\`）拖入 Applications（首次打开若提示未公证，终端执行一次 \`xattr -cr /Applications/KnowStar.app\`）
+          - **macOS Intel (x64)**：下载 \`KnowStar_*_x64.dmg\`（或 \`*-x64-full.dmg\`）
           - **Linux (Ubuntu 22.04+ / Debian 12+, x64)**：下载 \`KnowStar_*_amd64.deb\`（\`sudo apt install ./KnowStar_*_amd64.deb\`）
+
+          ### 🔐 完整性校验 / SHA-256 Checksums
+          请下载 \`SHA256SUMS.txt\` 校验安装包完整性：
+          - macOS / Linux: \`sha256sum -c SHA256SUMS.txt --ignore-missing\`
+          - Windows PowerShell: \`Get-FileHash <installer> -Algorithm SHA256\`
 
           ### ✨ 本次更新记录 / Changelog
           ${CHANGELOG}
@@ -489,4 +594,4 @@ jobs:
             --title "智星 KnowStar ${TAG_NAME}" \
             --notes-file "$RUNNER_TEMP/release_notes.md"
 
-          echo "Published live release $TAG_NAME with $ASSET_COUNT installer asset(s)!"
+          echo "Published live release $TAG_NAME with $ASSET_COUNT installer asset(s) + SHA256SUMS.txt!"

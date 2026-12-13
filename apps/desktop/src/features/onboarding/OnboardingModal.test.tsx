@@ -389,4 +389,91 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
       model: "gemini-2.5-flash",
     });
   });
+
+  it("surfaces a non-blocking 1-click offline AI model download card for Lite builds with live progress and retry", async () => {
+    const settings: AppSettings = {
+      uiLang: "en-US",
+      outputLang: null,
+      theme: "light",
+      roles: {},
+      onboardingCompleted: false,
+    };
+    let modelsReady = false;
+    let downloadAttempts = 0;
+    let resolveSecondAttempt: (() => void) | null = null;
+    let emitProgress: ((ev: { id: number; stage: string; done: number; total: number }) => void) | null = null;
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "providers_list") return [];
+      if (cmd === "sidecar_ping") {
+        return {
+          version: "0.1.0",
+          python: "3.12.14",
+          modelsDir: "C:\\knowstar\\models",
+          bgeM3Ready: modelsReady,
+          rapidocrReady: modelsReady,
+        };
+      }
+      if (cmd === "sidecar_download_models") {
+        downloadAttempts += 1;
+        const onEvent = (args as { onEvent?: { onmessage?: (ev: { id: number; stage: string; done: number; total: number }) => void } }).onEvent;
+        if (downloadAttempts === 1) {
+          throw { code: "network", message: "Mirror connection reset" };
+        }
+        return new Promise((resolve) => {
+          emitProgress = (ev) => onEvent?.onmessage?.(ev);
+          resolveSecondAttempt = () => {
+            modelsReady = true;
+            resolve({
+              modelsDir: "C:\\knowstar\\models",
+              only: "all",
+              bgeM3Ready: true,
+              rapidocrReady: true,
+              files: ["bge-m3/model_int8.onnx"],
+            });
+          };
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<OnboardingModal isOpen onClose={vi.fn()} />);
+
+    // Lite build card appears immediately on Step 1 without blocking Next/Skip
+    const modelsCard = await screen.findByTestId("onboarding-models-card");
+    expect(modelsCard).toHaveTextContent("Download Offline AI Models (~580 MB)");
+    expect(screen.getByTestId("onboarding-next-btn")).not.toBeDisabled();
+    expect(screen.getByTestId("onboarding-skip-btn")).not.toBeDisabled();
+
+    // First click fails -> shows error alert with explicit Retry button
+    fireEvent.click(screen.getByTestId("onboarding-download-models-btn"));
+    expect(await screen.findByTestId("onboarding-models-error")).toHaveTextContent(
+      "Mirror connection reset",
+    );
+
+    // Retry -> shows live progress bar updating to 55% -> completes to Ready
+    fireEvent.click(screen.getByTestId("onboarding-models-retry-btn"));
+    const progressBar = await screen.findByTestId("onboarding-models-progress-bar");
+    expect(progressBar).toHaveAttribute("aria-valuenow", "0");
+
+    await waitFor(() => expect(emitProgress).not.toBeNull());
+    act(() => {
+      emitProgress?.({ id: 1, stage: "download_models", done: 55, total: 100 });
+    });
+    expect(screen.getByTestId("onboarding-models-progress-bar")).toHaveAttribute(
+      "aria-valuenow",
+      "55",
+    );
+
+    await act(async () => {
+      resolveSecondAttempt?.();
+    });
+    expect(await screen.findByTestId("onboarding-models-ready")).toBeInTheDocument();
+    expect(downloadAttempts).toBe(2);
+  });
 });

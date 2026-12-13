@@ -3,11 +3,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
+  Download,
   FileUp,
   Languages,
   Loader2,
+  RotateCcw,
   Wand2,
   X,
+  XCircle,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { SETTINGS_KEY, useSettings } from "@/app/useSettings";
@@ -26,6 +29,7 @@ import {
   type Material,
   type ProviderKind,
   type ProviderView,
+  type SidecarProgress,
   type Theme,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -110,11 +114,211 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   const [importProgress, setImportProgress] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const lastUpsertedProviderRef = useRef<ProviderView | null>(null);
+  const mountedRef = useRef(true);
+
+  // Offline AI models (Lite installer on-demand download)
+  const [downloadingModels, setDownloadingModels] = useState(false);
+  const [modelDownloadProgress, setModelDownloadProgress] = useState<SidecarProgress | null>(null);
+  const [modelDownloadError, setModelDownloadError] = useState<string | null>(null);
+  const [modelDownloadReady, setModelDownloadReady] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const providersQuery = useQuery({
     queryKey: ["providers"],
     queryFn: async () => (await api.providersList()) ?? [],
   });
+
+  const sidecarQuery = useQuery({
+    queryKey: ["sidecarPing"],
+    queryFn: async () => (await api.sidecarPing()) ?? null,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const sidecarInfo = sidecarQuery.data;
+  const hasMissingModels = Boolean(
+    sidecarInfo && (sidecarInfo.bgeM3Ready === false || sidecarInfo.rapidocrReady === false),
+  );
+  const showOfflineModelsCard =
+    hasMissingModels || downloadingModels || modelDownloadReady || Boolean(modelDownloadError);
+  const modelDownloadPercent =
+    modelDownloadProgress && modelDownloadProgress.total > 0
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((modelDownloadProgress.done / modelDownloadProgress.total) * 100)),
+        )
+      : 0;
+
+  const handleDownloadOfflineModels = async () => {
+    if (downloadingModels) return;
+    setDownloadingModels(true);
+    setModelDownloadError(null);
+    setModelDownloadReady(false);
+    setModelDownloadProgress({ id: 0, stage: "download_models", done: 0, total: 100 });
+    try {
+      const res = await api.sidecarDownloadModels({ only: "all", force: false }, (ev) => {
+        if (mountedRef.current) {
+          setModelDownloadProgress(ev);
+        }
+      });
+      if (mountedRef.current) {
+        setModelDownloadReady(Boolean(res.bgeM3Ready && res.rapidocrReady));
+        setModelDownloadProgress({ id: 0, stage: "download_models", done: 100, total: 100 });
+      }
+      await qc.invalidateQueries({ queryKey: ["sidecarPing"] });
+    } catch (err) {
+      if (mountedRef.current) {
+        setModelDownloadError(errorText(err));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setDownloadingModels(false);
+      }
+    }
+  };
+
+  const renderOfflineModelsCard = () => {
+    if (!showOfflineModelsCard) return null;
+    const bgeReady = Boolean(sidecarInfo?.bgeM3Ready || modelDownloadReady);
+    const ocrReady = Boolean(sidecarInfo?.rapidocrReady || modelDownloadReady);
+    const allReady = bgeReady && ocrReady;
+
+    return (
+      <div
+        data-testid="onboarding-models-card"
+        className="space-y-3 rounded-xl border border-primary/25 bg-primary/5 p-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-0.5">
+            <h4 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <Download className="size-3.5 text-primary" />
+              {t("onboarding.models.title")}
+            </h4>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              {t("onboarding.models.desc")}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="flex items-center justify-between rounded-lg border border-border/80 bg-background/70 px-2.5 py-1.5 text-[11px]">
+            <span className="font-medium">{t("settings.modelBgeM3")}</span>
+            <span
+              className={
+                bgeReady
+                  ? "inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+                  : "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
+              }
+            >
+              {bgeReady ? <CheckCircle2 className="size-3" /> : <XCircle className="size-3" />}
+              {bgeReady ? t("settings.modelReady") : t("settings.modelMissing")}
+            </span>
+          </div>
+          <div className="flex items-center justify-between rounded-lg border border-border/80 bg-background/70 px-2.5 py-1.5 text-[11px]">
+            <span className="font-medium">{t("settings.modelRapidOcr")}</span>
+            <span
+              className={
+                ocrReady
+                  ? "inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400"
+                  : "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400"
+              }
+            >
+              {ocrReady ? <CheckCircle2 className="size-3" /> : <XCircle className="size-3" />}
+              {ocrReady ? t("settings.modelReady") : t("settings.modelMissing")}
+            </span>
+          </div>
+        </div>
+
+        {downloadingModels && (
+          <div className="space-y-1.5">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={modelDownloadPercent}
+                data-testid="onboarding-models-progress-bar"
+                className="h-full rounded-full bg-primary transition-[width] duration-200"
+                style={{ width: `${modelDownloadPercent}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-muted-foreground">
+              {t("onboarding.models.progressDetail", {
+                done: modelDownloadProgress?.done ?? 0,
+                total: modelDownloadProgress?.total ?? 100,
+                percent: modelDownloadPercent,
+              })}
+            </p>
+          </div>
+        )}
+
+        {allReady && !downloadingModels && (
+          <div
+            role="status"
+            data-testid="onboarding-models-ready"
+            className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="size-3.5 shrink-0" />
+            <span>{t("onboarding.models.ready")}</span>
+          </div>
+        )}
+
+        {modelDownloadError && (
+          <div
+            role="alert"
+            data-testid="onboarding-models-error"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            <span>{modelDownloadError}</span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="onboarding-models-retry-btn"
+              disabled={downloadingModels}
+              onClick={() => void handleDownloadOfflineModels()}
+              className="h-7 px-2.5 text-xs"
+            >
+              <RotateCcw className="size-3" />
+              {t("onboarding.models.retry")}
+            </Button>
+          </div>
+        )}
+
+        {!allReady && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="onboarding-download-models-btn"
+              disabled={downloadingModels}
+              onClick={() => void handleDownloadOfflineModels()}
+            >
+              {downloadingModels ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Download className="size-3.5" />
+              )}
+              {downloadingModels
+                ? t("onboarding.models.downloading", { percent: modelDownloadPercent })
+                : modelDownloadError
+                  ? t("onboarding.models.retry")
+                  : t("onboarding.models.downloadCta")}
+            </Button>
+            <span className="text-[11px] text-muted-foreground">
+              {t("onboarding.models.laterHint")}
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const isBusy = finishing || testingModel || importingMaterial;
 
@@ -411,6 +615,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                   })}
                 </div>
               </div>
+
+              {renderOfflineModelsCard()}
             </div>
           )}
 
@@ -613,6 +819,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                   {importError}
                 </div>
               )}
+
+              {renderOfflineModelsCard()}
             </div>
           )}
         </div>

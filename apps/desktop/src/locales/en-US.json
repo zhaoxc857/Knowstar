@@ -530,6 +530,11 @@
     "importKsskillBtn": "Import .ksskill",
     "importFolderBtn": "Choose Skill Folder",
     "importKsskillSuccess": "Imported skill: {{name}}",
+    "packageWarnings": {
+      "skill_scripts_disabled": "Bundled scripts are disabled by default; only prompts and metadata were imported.",
+      "skill_vision_step_security": "Security notice: this skill declares vision image reading and is restricted at runtime to real image files inside managed data folders (materials/, mistakes/).",
+      "skill_references_truncated": "Bundled references/examples markdown exceeded the 32 KB limit and was truncated."
+    },
     "scriptsDisabledWarning": "Bundled scripts are disabled by default; only prompts and metadata were imported.",
     "visionSecurityWarning": "Security notice: this skill declares vision image reading and is restricted at runtime to real image files inside managed data folders (materials/, mistakes/).",
     "referencesTruncatedWarning": "Bundled references/examples markdown exceeded the 32 KB limit and was truncated.",
@@ -1662,7 +1667,19 @@
     "prev": "Back",
     "next": "Next",
     "finish": "Finish Setup",
-    "skipAll": "Skip Setup"
+    "skipAll": "Skip Setup",
+    "models": {
+      "title": "Offline AI Models (Optional · ~580 MB)",
+      "desc": "This Lite build omits bundled local weights to keep the installer small. Download bge-m3 and RapidOCR in one click for offline semantic search and scanned PDF OCR without blocking setup.",
+      "downloadCta": "Download Offline AI Models (~580 MB)",
+      "downloading": "Downloading offline models… {{percent}}%",
+      "progressDetail": "Progress {{done}} / {{total}} ({{percent}}%) · Resumable with automatic mirror fallback",
+      "ready": "Offline AI models are ready for local semantic search and scanned PDF OCR.",
+      "retry": "Retry Download",
+      "liteBannerTitle": "Lite build detected: offline AI models are not installed yet",
+      "liteBannerDesc": "Click below to download bge-m3 embeddings and RapidOCR models (~580 MB total) with resumable transfers and automatic mirror fallback.",
+      "laterHint": "You can also download them anytime later in Settings → General."
+    }
   },
   "research": {
     "title": "Research Hub",

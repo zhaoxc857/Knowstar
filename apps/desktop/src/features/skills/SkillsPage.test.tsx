@@ -1,7 +1,8 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "@/i18n";
 import { SkillsPage } from "@/features/skills/SkillsPage";
 import { replaceYamlIdLine } from "@/features/skills/SkillEditorModal";
 import { MAX_SKILL_MD_BYTES, detectVisionInSkillMd } from "@/features/skills/SkillImportModal";
@@ -87,9 +88,12 @@ describe("SkillsPage", () => {
     ]);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     clearMocks();
     vi.restoreAllMocks();
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
   });
 
   it("lists, filters, inspects, and toggles skills", async () => {
@@ -675,7 +679,7 @@ describe("SkillsPage", () => {
         store.set(importedSkill.id, importedSkill);
         return {
           skill: importedSkill,
-          warnings: ["附带脚本已默认禁用"],
+          warnings: ["skill_scripts_disabled"],
           skippedScripts: ["scripts/helper.py"],
         };
       }
@@ -793,7 +797,7 @@ describe("SkillsPage", () => {
       if (cmd === "skill_import_ksskill") {
         return {
           skill: CUSTOM_DETAIL,
-          warnings: ["附带脚本已默认禁用", "附带脚本已默认禁用"],
+          warnings: ["skill_scripts_disabled", "skill_scripts_disabled"],
           skippedScripts: ["run.py", "run.py"],
         };
       }
@@ -882,9 +886,7 @@ describe("SkillsPage", () => {
         store.set(remote.id, remote);
         return {
           skill: remote,
-          warnings: [
-            "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件",
-          ],
+          warnings: ["skill_vision_step_security"],
           skippedScripts: [],
         };
       }
@@ -991,5 +993,54 @@ describe("SkillsPage", () => {
 
     const warnBanner = await screen.findByTestId("skill-import-warnings");
     expect(warnBanner.textContent).toContain("vision");
+  });
+
+  it("translates structured package warning codes in both zh-CN and en-US", async () => {
+    vi.mocked(open).mockResolvedValue("C:\\tmp\\bilingual-warn.ksskill");
+
+    mockIPC((cmd, args) => {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "skill_list") return Array.from(store.values()).map(toSummary);
+      if (cmd === "skill_get") return store.get(String(a.slug))!;
+      if (cmd === "skill_import_ksskill") {
+        return {
+          skill: CUSTOM_DETAIL,
+          warnings: [
+            "skill_scripts_disabled",
+            "skill_vision_step_security",
+            "skill_references_truncated",
+          ],
+          skippedScripts: ["scripts/bootstrap.sh"],
+        };
+      }
+      return undefined;
+    });
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+
+    renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
+    fireEvent.click(await screen.findByTestId("skills-import-btn"));
+    fireEvent.click(await screen.findByTestId("skill-import-ksskill-btn"));
+
+    const warnBanner = await screen.findByTestId("skill-import-warnings");
+    expect(warnBanner).toHaveTextContent(
+      "Bundled scripts are disabled by default; only prompts and metadata were imported.",
+    );
+    expect(warnBanner).toHaveTextContent(
+      "Security notice: this skill declares vision image reading",
+    );
+    expect(warnBanner).toHaveTextContent(
+      "Bundled references/examples markdown exceeded the 32 KB limit and was truncated.",
+    );
+    expect(warnBanner).toHaveTextContent("scripts/bootstrap.sh");
+
+    await act(async () => {
+      await i18n.changeLanguage("zh-CN");
+    });
+    expect(warnBanner).toHaveTextContent("附带脚本已默认禁用，仅导入提示词与元数据。");
+    expect(warnBanner).toHaveTextContent("安全提示：该技能包含 vision 图像读取步骤");
+    expect(warnBanner).toHaveTextContent("已自动截断保留前半部分");
   });
 });

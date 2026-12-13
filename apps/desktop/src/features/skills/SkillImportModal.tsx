@@ -45,6 +45,39 @@ const GENERIC_SKILL_FOLDER_NAMES = new Set(["skill", "skills", "readme", "index"
 const MAX_CLIENT_REFERENCE_BYTES = 32 * 1024;
 export const MAX_SKILL_MD_BYTES = 512 * 1024;
 
+export const SKILL_WARNING_SCRIPTS_DISABLED = "skill_scripts_disabled";
+export const SKILL_WARNING_VISION_SECURITY = "skill_vision_step_security";
+export const SKILL_WARNING_REFERENCES_TRUNCATED = "skill_references_truncated";
+
+export function normalizeSkillPackageWarningCode(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const lower = trimmed.toLowerCase();
+  if (
+    trimmed === SKILL_WARNING_SCRIPTS_DISABLED ||
+    trimmed.startsWith(`${SKILL_WARNING_SCRIPTS_DISABLED}:`) ||
+    trimmed.startsWith(`${SKILL_WARNING_SCRIPTS_DISABLED}：`) ||
+    trimmed.includes("附带脚本已默认禁用") ||
+    lower.includes("bundled scripts are disabled")
+  ) {
+    return SKILL_WARNING_SCRIPTS_DISABLED;
+  }
+  if (
+    trimmed === SKILL_WARNING_VISION_SECURITY ||
+    trimmed.includes("vision 图像读取步骤") ||
+    lower.includes("vision image reading")
+  ) {
+    return SKILL_WARNING_VISION_SECURITY;
+  }
+  if (
+    trimmed === SKILL_WARNING_REFERENCES_TRUNCATED ||
+    trimmed.includes("32 KB") && (trimmed.includes("截断") || lower.includes("truncated"))
+  ) {
+    return SKILL_WARNING_REFERENCES_TRUNCATED;
+  }
+  return trimmed;
+}
+
 export function detectVisionInSkillMd(md: string): boolean {
   const normalized = md.replace(/\r\n/g, "\n").trimStart();
   if (!normalized.startsWith("---")) return false;
@@ -338,10 +371,10 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
 
       const detail = await api.skillImportMd(text, derivedFilename, buildImportOptions());
       if (foundScripts.length > 0) {
-        folderWarnings.unshift(t("skills.scriptsDisabledWarning"));
+        folderWarnings.unshift(SKILL_WARNING_SCRIPTS_DISABLED);
       }
       if (detectVisionInSkillMd(text)) {
-        folderWarnings.push(t("skills.visionSecurityWarning"));
+        folderWarnings.push(SKILL_WARNING_VISION_SECURITY);
       }
       if (folderWarnings.length > 0 || foundScripts.length > 0) {
         setWarnings(folderWarnings);
@@ -385,7 +418,7 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
         buildImportOptions(),
       );
       if (detectVisionInSkillMd(markdown)) {
-        setWarnings([t("skills.visionSecurityWarning")]);
+        setWarnings([SKILL_WARNING_VISION_SECURITY]);
         setSuccessMsg(t("skills.importKsskillSuccess", { name: localizedSkillName(detail) }));
         onImported(detail, { keepOpen: true });
       } else {
@@ -591,24 +624,18 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
           </div>
 
           {(() => {
-            const scriptsDisabledText = t("skills.scriptsDisabledWarning");
-            const visionSecurityText = t("skills.visionSecurityWarning");
-            const refsTruncatedText = t("skills.referencesTruncatedWarning");
+            const scriptsDisabledText = t("skills.packageWarnings.skill_scripts_disabled");
+            const visionSecurityText = t("skills.packageWarnings.skill_vision_step_security");
+            const refsTruncatedText = t("skills.packageWarnings.skill_references_truncated");
             const localizeWarning = (w: string): string => {
-              if (
-                w === visionSecurityText ||
-                w.includes("vision 图像读取步骤") ||
-                w.toLowerCase().includes("vision image reading")
-              ) {
-                return visionSecurityText;
-              }
-              if (w === "skill_references_truncated" || w === refsTruncatedText) {
-                return refsTruncatedText;
-              }
-              return w;
+              const code = normalizeSkillPackageWarningCode(w);
+              if (code === SKILL_WARNING_SCRIPTS_DISABLED) return scriptsDisabledText;
+              if (code === SKILL_WARNING_VISION_SECURITY) return visionSecurityText;
+              if (code === SKILL_WARNING_REFERENCES_TRUNCATED) return refsTruncatedText;
+              return code;
             };
             const uniqueWarnings = Array.from(
-              new Set(warnings.map((w) => localizeWarning(w.trim())).filter(Boolean)),
+              new Set(warnings.map((w) => localizeWarning(w)).filter(Boolean)),
             );
             const uniqueSkipped = Array.from(
               new Set(skippedScripts.map((s) => s.trim()).filter(Boolean)),
@@ -616,14 +643,11 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
             if (uniqueWarnings.length === 0 && uniqueSkipped.length === 0) {
               return null;
             }
-            const isScriptDisabledWarn = (w: string) =>
-              w === scriptsDisabledText ||
-              w.includes("附带脚本已默认禁用") ||
-              w.toLowerCase().includes("bundled scripts are disabled");
             const showScriptsHeader =
-              uniqueSkipped.length > 0 || uniqueWarnings.some(isScriptDisabledWarn);
+              uniqueSkipped.length > 0 ||
+              uniqueWarnings.includes(scriptsDisabledText);
             const extraWarnings = showScriptsHeader
-              ? uniqueWarnings.filter((w) => !isScriptDisabledWarn(w))
+              ? uniqueWarnings.filter((w) => w !== scriptsDisabledText)
               : uniqueWarnings;
 
             return (

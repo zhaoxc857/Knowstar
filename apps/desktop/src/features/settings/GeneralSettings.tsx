@@ -59,7 +59,7 @@ export function GeneralSettings() {
 
   const sidecarQuery = useQuery({
     queryKey: ["sidecarPing"],
-    queryFn: api.sidecarPing,
+    queryFn: async () => (await api.sidecarPing()) ?? null,
     staleTime: 30_000,
   });
 
@@ -185,7 +185,7 @@ export function GeneralSettings() {
     setDownloadingModels(true);
     setModelError(null);
     setModelNotice(null);
-    setModelProgress(null);
+    setModelProgress({ id: 0, stage: "download_models", done: 0, total: 100 });
     try {
       const res = await api.sidecarDownloadModels({ only: "all", force: false }, (ev) => {
         setModelProgress(ev);
@@ -203,6 +203,13 @@ export function GeneralSettings() {
   const tools = toolsQuery.data;
   const sidecarInfo = sidecarQuery.data;
   const allModelsReady = Boolean(sidecarInfo?.bgeM3Ready && sidecarInfo?.rapidocrReady);
+  const hasMissingModels = Boolean(
+    sidecarInfo && (sidecarInfo.bgeM3Ready === false || sidecarInfo.rapidocrReady === false),
+  );
+  const modelDownloadPercent =
+    modelProgress && modelProgress.total > 0
+      ? Math.min(100, Math.max(0, Math.round((modelProgress.done / modelProgress.total) * 100)))
+      : 0;
 
   return (
     <div className="space-y-4">
@@ -607,16 +614,28 @@ export function GeneralSettings() {
               <Download className="size-3.5" />
             )}
             {downloadingModels
-              ? t("settings.downloadingModels", {
-                  done: modelProgress?.done ?? 0,
-                  total: modelProgress?.total ?? 8,
-                })
+              ? t("onboarding.models.downloading", { percent: modelDownloadPercent })
               : allModelsReady
                 ? t("settings.redownloadModels")
-                : t("settings.downloadModels")}
+                : hasMissingModels
+                  ? t("onboarding.models.downloadCta")
+                  : t("settings.downloadModels")}
           </Button>
         </CardHeader>
         <CardContent className="space-y-3">
+          {hasMissingModels && !downloadingModels && !modelNotice && (
+            <div
+              data-testid="settings-models-lite-banner"
+              className="rounded-lg border border-primary/30 bg-primary/5 p-3 text-xs"
+            >
+              <div className="font-semibold text-foreground">
+                {t("onboarding.models.liteBannerTitle")}
+              </div>
+              <p className="mt-0.5 text-muted-foreground">
+                {t("onboarding.models.liteBannerDesc")}
+              </p>
+            </div>
+          )}
           <div className="grid gap-2 sm:grid-cols-2">
             <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs">
               <span className="font-medium">{t("settings.modelBgeM3")}</span>
@@ -653,6 +672,28 @@ export function GeneralSettings() {
               </span>
             </div>
           </div>
+          {downloadingModels && (
+            <div className="space-y-1.5">
+              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={modelDownloadPercent}
+                  data-testid="settings-models-progress-bar"
+                  className="h-full rounded-full bg-primary transition-[width] duration-200"
+                  style={{ width: `${modelDownloadPercent}%` }}
+                />
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                {t("onboarding.models.progressDetail", {
+                  done: modelProgress?.done ?? 0,
+                  total: modelProgress?.total ?? 100,
+                  percent: modelDownloadPercent,
+                })}
+              </p>
+            </div>
+          )}
           {modelNotice && (
             <div
               role="status"
@@ -666,9 +707,21 @@ export function GeneralSettings() {
             <div
               role="alert"
               data-testid="settings-models-error"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
-              {modelError}
+              <span>{modelError}</span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="settings-models-retry-btn"
+                disabled={downloadingModels}
+                onClick={() => void handleDownloadModels()}
+                className="h-7 px-2.5 text-xs"
+              >
+                <RotateCcw className="size-3" />
+                {t("onboarding.models.retry")}
+              </Button>
             </div>
           )}
         </CardContent>

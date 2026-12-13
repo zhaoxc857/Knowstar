@@ -235,4 +235,110 @@ describe("GeneralSettings", () => {
     fireEvent.click(await screen.findByTestId("settings-obsidian-vault-clear"));
     await waitFor(() => expect(settings.obsidianVaultPath).toBeNull());
   });
+
+  it("surfaces Lite-build missing offline models banner with live progress bar and error retry", async () => {
+    const settings: AppSettings = {
+      uiLang: "en-US",
+      outputLang: null,
+      theme: "system",
+      roles: {},
+      pandocPath: null,
+      typstPath: null,
+    };
+    let modelsReady = false;
+    let attempts = 0;
+    let emitProgress: ((ev: { id: number; stage: string; done: number; total: number }) => void) | null = null;
+    let finishDownload: (() => void) | null = null;
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "export_check_tools") {
+        return {
+          pandocAvailable: true,
+          pandocPath: "pandoc",
+          pandocVersion: "3.1",
+          typstAvailable: true,
+          typstPath: "typst",
+          typstVersion: "0.11",
+          fontsAvailable: true,
+          cjkFonts: ["Noto Sans SC"],
+        };
+      }
+      if (cmd === "sidecar_ping") {
+        return {
+          version: "0.1.0",
+          python: "3.12.14",
+          modelsDir: "C:\\knowstar\\models",
+          bgeM3Ready: modelsReady,
+          rapidocrReady: modelsReady,
+        };
+      }
+      if (cmd === "sidecar_download_models") {
+        attempts += 1;
+        const onEvent = (args as { onEvent?: { onmessage?: (ev: { id: number; stage: string; done: number; total: number }) => void } }).onEvent;
+        if (attempts === 1) {
+          throw { code: "network", message: "Upstream timed out" };
+        }
+        return new Promise((resolve) => {
+          emitProgress = (ev) => onEvent?.onmessage?.(ev);
+          finishDownload = () => {
+            modelsReady = true;
+            resolve({
+              modelsDir: "C:\\knowstar\\models",
+              only: "all",
+              bgeM3Ready: true,
+              rapidocrReady: true,
+              files: ["bge-m3/model_int8.onnx", "rapidocr/ch_PP-OCRv4_det_mobile.onnx"],
+            });
+          };
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<GeneralSettings />);
+
+    // Lite banner & 1-click ~580 MB download CTA appear when sidecar reports missing models
+    expect(await screen.findByTestId("settings-models-lite-banner")).toHaveTextContent(
+      "Lite build detected",
+    );
+    expect(screen.getByTestId("settings-download-models")).toHaveTextContent(
+      "Download Offline AI Models (~580 MB)",
+    );
+
+    // First attempt fails -> shows error + retry button
+    fireEvent.click(screen.getByTestId("settings-download-models"));
+    expect(await screen.findByTestId("settings-models-error")).toHaveTextContent(
+      "Upstream timed out",
+    );
+
+    // Retry -> renders live progress bar and finishes cleanly
+    fireEvent.click(screen.getByTestId("settings-models-retry-btn"));
+    const progressBar = await screen.findByTestId("settings-models-progress-bar");
+    expect(progressBar).toHaveAttribute("aria-valuenow", "0");
+
+    await waitFor(() => expect(emitProgress).not.toBeNull());
+    act(() => {
+      emitProgress?.({ id: 1, stage: "download_models", done: 72, total: 100 });
+    });
+    expect(screen.getByTestId("settings-models-progress-bar")).toHaveAttribute(
+      "aria-valuenow",
+      "72",
+    );
+
+    await act(async () => {
+      finishDownload?.();
+    });
+    expect(await screen.findByTestId("settings-models-success")).toHaveTextContent(
+      "C:\\knowstar\\models",
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("settings-models-lite-banner")).not.toBeInTheDocument();
+    });
+    expect(attempts).toBe(2);
+  });
 });

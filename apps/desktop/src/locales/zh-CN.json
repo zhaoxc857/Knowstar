@@ -530,6 +530,11 @@
     "importKsskillBtn": "导入 .ksskill 包",
     "importFolderBtn": "选择 Skill 文件夹",
     "importKsskillSuccess": "已成功导入 Skill：{{name}}",
+    "packageWarnings": {
+      "skill_scripts_disabled": "附带脚本已默认禁用，仅导入提示词与元数据。",
+      "skill_vision_step_security": "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件。",
+      "skill_references_truncated": "附带 references/examples 参考文档体积超出 32 KB 上限，已自动截断保留前半部分。"
+    },
     "scriptsDisabledWarning": "附带脚本已默认禁用，仅导入提示词与元数据。",
     "visionSecurityWarning": "安全提示：该技能包含 vision 图像读取步骤，运行时仅允许访问受控数据目录（materials/、mistakes/）内的真实图片文件。",
     "referencesTruncatedWarning": "附带 references/examples 参考文档体积超出 32 KB 上限，已自动截断保留前半部分。",
@@ -1662,7 +1667,19 @@
     "prev": "上一步",
     "next": "下一步",
     "finish": "完成引导",
-    "skipAll": "跳过引导"
+    "skipAll": "跳过引导",
+    "models": {
+      "title": "离线 AI 模型（可选 · 约 580 MB）",
+      "desc": "当前轻量安装包未预置本地向量与 OCR 权重。一键下载 bge-m3 与 RapidOCR 模型即可启用离线语义检索与扫描件识别，不影响继续配置。",
+      "downloadCta": "一键下载离线 AI 模型（约 580 MB）",
+      "downloading": "正在下载离线模型… {{percent}}%",
+      "progressDetail": "已完成 {{done}} / {{total}}（{{percent}}%）· 支持断点续传与镜像自动切换",
+      "ready": "离线 AI 模型已就绪，可离线使用语义检索与扫描件 OCR。",
+      "retry": "重试下载",
+      "liteBannerTitle": "检测到轻量版安装：离线 AI 模型尚未下载",
+      "liteBannerDesc": "点击下方按钮一键下载 bge-m3 向量模型与 RapidOCR 识别模型（共约 580 MB），支持断点续传与国内镜像自动回退。",
+      "laterHint": "也可稍后在「设置 → 通用」中随时下载。"
+    }
   },
   "research": {
     "title": "科研论文工作台",
