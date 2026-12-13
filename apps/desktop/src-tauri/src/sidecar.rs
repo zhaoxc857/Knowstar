@@ -28,6 +28,10 @@ pub struct SidecarInfo {
     pub bge_m3_ready: Option<bool>,
     #[serde(default, alias = "rapidocr_ready", skip_serializing_if = "Option::is_none")]
     pub rapidocr_ready: Option<bool>,
+    #[serde(default, alias = "reranker_ready", skip_serializing_if = "Option::is_none")]
+    pub reranker_ready: Option<bool>,
+    #[serde(default, alias = "execution_provider", skip_serializing_if = "Option::is_none")]
+    pub execution_provider: Option<String>,
     #[serde(default, alias = "searched_model_paths", skip_serializing_if = "Option::is_none")]
     pub searched_model_paths: Option<Vec<String>>,
 }
@@ -203,6 +207,19 @@ pub struct EmbedResponse {
     pub dim: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerankParams {
+    pub query: String,
+    pub documents: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RerankResponse {
+    pub scores: Vec<f64>,
+    #[serde(default)]
+    pub used_model: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportAnkiCard {
     pub front: String,
@@ -238,6 +255,15 @@ pub trait SidecarClient: Send + Sync {
     fn ocr(&self, params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>>;
 
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>>;
+
+    fn rerank(&self, _params: RerankParams) -> BoxFuture<'_, AppResult<RerankResponse>> {
+        Box::pin(async {
+            Ok(RerankResponse {
+                scores: Vec::new(),
+                used_model: false,
+            })
+        })
+    }
 
     fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>>;
 
@@ -1072,6 +1098,18 @@ impl SidecarClient for SidecarManager {
         })
     }
 
+    fn rerank(&self, params: RerankParams) -> BoxFuture<'_, AppResult<RerankResponse>> {
+        Box::pin(async move {
+            let val = serde_json::to_value(params)?;
+            let res = self
+                .call_with_options("rerank", val, Duration::from_secs(60), None)
+                .await?;
+            serde_json::from_value(res).map_err(|e| {
+                AppError::sidecar_unavailable(format!("Invalid sidecar rerank response: {e}"))
+            })
+        })
+    }
+
     fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
         Box::pin(async move {
             let val = serde_json::to_value(params)?;
@@ -1524,5 +1562,48 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!alive, "Grandchild PID {grandchild_pid} survived Job Object close");
+    }
+
+    #[tokio::test]
+    async fn ping_parses_execution_provider_and_rerank_rpc_roundtrips() {
+        let script = r#"
+import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    m = req["method"]
+    if m == "ping":
+        res = {
+            "version": "0.1.0",
+            "python": "3.12",
+            "execution_provider": "DmlExecutionProvider",
+            "reranker_ready": True
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+    elif m == "rerank":
+        docs = req["params"]["documents"]
+        scores = [0.95 if "eigen" in d else 0.12 for d in docs]
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"scores": scores, "used_model": True}}), flush=True)
+"#;
+        let script_owned = script.to_string();
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            Ok(python_script_command(&script_owned))
+        }));
+
+        let info = mgr.ping().await.unwrap();
+        assert_eq!(info.execution_provider.as_deref(), Some("DmlExecutionProvider"));
+        assert_eq!(info.reranker_ready, Some(true));
+
+        let rr = SidecarClient::rerank(
+            &mgr,
+            RerankParams {
+                query: "eigenvalue".to_string(),
+                documents: vec!["unrelated".to_string(), "eigenvalue proof".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(rr.used_model);
+        assert_eq!(rr.scores, vec![0.12, 0.95]);
     }
 }

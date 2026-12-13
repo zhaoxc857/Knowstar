@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -898,6 +899,156 @@ pub fn get_usage_summary(conn: &Connection, since_ms: Option<i64>) -> AppResult<
     })
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MonthlyBudgetStatus {
+    pub month_cost_cny: f64,
+    pub monthly_budget_cny: Option<f64>,
+    pub budget_hard_stop: bool,
+    pub utilization_ratio: Option<f64>,
+    pub warning: bool,
+    pub exceeded: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedFallbackTarget {
+    pub config: ProviderConfig,
+    pub model_caps: HashMap<String, ModelCaps>,
+    pub model: String,
+}
+
+pub fn current_month_start_millis(now_ms: i64) -> i64 {
+    let dt = Utc
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .unwrap_or_else(Utc::now);
+    Utc.with_ymd_and_hms(dt.year(), dt.month(), 1, 0, 0, 0)
+        .single()
+        .map(|start| start.timestamp_millis())
+        .unwrap_or(0)
+}
+
+pub fn get_month_cost_cny(conn: &Connection, month_start_ms: i64) -> AppResult<f64> {
+    let mut stmt = conn.prepare(
+        "SELECT p.kind, u.model, COALESCE(u.prompt_tokens, 0), COALESCE(u.completion_tokens, 0), u.created_at
+         FROM llm_usage u
+         LEFT JOIN provider p ON p.id = u.provider_id
+         WHERE u.created_at >= ?1",
+    )?;
+    let rows = stmt.query_map([month_start_ms], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?.max(0) as u64,
+            r.get::<_, i64>(3)?.max(0) as u64,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut total_cny = 0.0_f64;
+    for row in rows {
+        let (kind, model, pt, ct, ts) = row?;
+        total_cny += estimate_usage_cost_cny(kind.as_deref(), &model, pt, ct, ts);
+    }
+    Ok(total_cny)
+}
+
+/// Evaluates current calendar month's `llm_usage` spend against `AppSettings.monthly_budget_cny`.
+/// Returns `Err(AppError { code: "budget_exceeded", .. })` when `budget_hard_stop == true` and
+/// current month spend meets or exceeds `monthly_budget_cny`; otherwise returns a status summary
+/// (with `warning: true` at >= 80% utilization).
+pub fn check_monthly_budget(conn: &Connection) -> AppResult<MonthlyBudgetStatus> {
+    check_monthly_budget_at(conn, now_millis())
+}
+
+pub fn check_monthly_budget_at(conn: &Connection, now_ms: i64) -> AppResult<MonthlyBudgetStatus> {
+    let settings = crate::settings::get_settings(conn)?;
+    let month_start = current_month_start_millis(now_ms);
+    let month_cost_cny = get_month_cost_cny(conn, month_start)?;
+
+    let Some(limit) = settings.monthly_budget_cny else {
+        return Ok(MonthlyBudgetStatus {
+            month_cost_cny,
+            monthly_budget_cny: None,
+            budget_hard_stop: settings.budget_hard_stop,
+            utilization_ratio: None,
+            warning: false,
+            exceeded: false,
+        });
+    };
+
+    let utilization_ratio = if limit > 0.0 {
+        Some(month_cost_cny / limit)
+    } else if month_cost_cny > 0.0 {
+        Some(f64::INFINITY)
+    } else {
+        Some(1.0)
+    };
+    let exceeded = month_cost_cny >= limit;
+    let warning = exceeded || utilization_ratio.is_some_and(|r| r >= 0.8);
+
+    if exceeded && settings.budget_hard_stop {
+        return Err(AppError::new(
+            "budget_exceeded",
+            format!(
+                "Monthly LLM budget exceeded (¥{month_cost_cny:.2} / ¥{limit:.2}). Adjust budget limits in Settings > Models to continue."
+            ),
+        ));
+    }
+
+    if warning {
+        log::warn!(
+            "Monthly LLM budget warning: ¥{month_cost_cny:.2} / ¥{limit:.2} (hard_stop={})",
+            settings.budget_hard_stop
+        );
+    }
+
+    Ok(MonthlyBudgetStatus {
+        month_cost_cny,
+        monthly_budget_cny: Some(limit),
+        budget_hard_stop: settings.budget_hard_stop,
+        utilization_ratio,
+        warning,
+        exceeded,
+    })
+}
+
+/// Resolves an optional configured fallback provider + model for `role` from `AppSettings.role_fallbacks`.
+/// Returns `Ok(None)` if no fallback is configured, if it points to the same `(provider_id, model)`
+/// as the primary target, or if the fallback provider is no longer available.
+pub fn resolve_role_fallback_target(
+    conn: &Connection,
+    secrets: &dyn SecretStore,
+    role: ModelRole,
+    primary_provider_id: &str,
+    primary_model: &str,
+) -> AppResult<Option<ResolvedFallbackTarget>> {
+    let settings = crate::settings::get_settings(conn)?;
+    let Some(model_ref) = settings.role_fallbacks.get(role.as_str()) else {
+        return Ok(None);
+    };
+    if model_ref.provider_id == primary_provider_id && model_ref.model == primary_model {
+        return Ok(None);
+    }
+    let config = match get_provider_config(conn, secrets, &model_ref.provider_id) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::warn!(
+                "Skipping unavailable fallback provider '{}' for role '{}': {}",
+                model_ref.provider_id,
+                role.as_str(),
+                err.message
+            );
+            return Ok(None);
+        }
+    };
+    let model_caps = load_model_caps_map(conn, &model_ref.provider_id).unwrap_or_default();
+    Ok(Some(ResolvedFallbackTarget {
+        config,
+        model_caps,
+        model: model_ref.model.clone(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,5 +1556,165 @@ mod tests {
         assert!(!v01.reasoning);
         let qwen_vl = guess_model_caps("qwen2.5-vl-72b-instruct");
         assert!(qwen_vl.vision);
+    }
+
+    #[test]
+    fn monthly_budget_guard_warns_or_blocks_on_hard_stop_and_ignores_prior_month() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let p = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Anthropic".to_string(),
+                kind: ProviderKind::Anthropic,
+                base_url: "https://api.anthropic.com".to_string(),
+                api_key: Some("sk-ant".to_string()),
+            },
+        )
+        .unwrap();
+
+        // 2026-06-15T12:00:00Z
+        let june_mid_ms = Utc
+            .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        // 2026-05-20T12:00:00Z (previous month)
+        let may_ms = Utc
+            .with_ymd_and_hms(2026, 5, 20, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+
+        // Large usage in May (~¥130.50) must NOT count toward June budget
+        conn.execute(
+            "INSERT INTO llm_usage (id, provider_id, model, role, prompt_tokens, completion_tokens, created_at)
+             VALUES ('u_may', ?1, 'claude-sonnet-4-20250514', 'main', 1000000, 1000000, ?2)",
+            params![&p.id, may_ms],
+        )
+        .unwrap();
+        // Current month (June) usage: 100k input + 100k output on Sonnet = $1.80 = ¥13.05
+        conn.execute(
+            "INSERT INTO llm_usage (id, provider_id, model, role, prompt_tokens, completion_tokens, created_at)
+             VALUES ('u_jun', ?1, 'claude-sonnet-4-20250514', 'main', 100000, 100000, ?2)",
+            params![&p.id, june_mid_ms],
+        )
+        .unwrap();
+
+        // 1. Soft budget of ¥10.00 (hard_stop = false) -> returns Ok with warning & exceeded
+        set_settings(
+            &conn,
+            &AppSettings {
+                monthly_budget_cny: Some(10.0),
+                budget_hard_stop: false,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        let soft = check_monthly_budget_at(&conn, june_mid_ms).unwrap();
+        assert!(soft.month_cost_cny > 13.0 && soft.month_cost_cny < 13.5);
+        assert!(soft.warning);
+        assert!(soft.exceeded);
+
+        // 2. Hard stop enabled with ¥10.00 budget -> returns Err(budget_exceeded)
+        set_settings(
+            &conn,
+            &AppSettings {
+                monthly_budget_cny: Some(10.0),
+                budget_hard_stop: true,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        let err = check_monthly_budget_at(&conn, june_mid_ms).unwrap_err();
+        assert_eq!(err.code, "budget_exceeded");
+        assert!(err.message.contains("10.00"));
+
+        // 3. Generous budget of ¥100.00 -> May spend ignored, June spend is well under limit
+        set_settings(
+            &conn,
+            &AppSettings {
+                monthly_budget_cny: Some(100.0),
+                budget_hard_stop: true,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+        let ok = check_monthly_budget_at(&conn, june_mid_ms).unwrap();
+        assert!(!ok.warning);
+        assert!(!ok.exceeded);
+    }
+
+    #[test]
+    fn delete_provider_clears_role_fallbacks_and_resolve_fallback_skips_identical_primary() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+        let p1 = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Primary".to_string(),
+                kind: ProviderKind::Deepseek,
+                base_url: "https://api.deepseek.com".to_string(),
+                api_key: Some("sk-1".to_string()),
+            },
+        )
+        .unwrap();
+        let p2 = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "Backup".to_string(),
+                kind: ProviderKind::Anthropic,
+                base_url: "https://api.anthropic.com".to_string(),
+                api_key: Some("sk-2".to_string()),
+            },
+        )
+        .unwrap();
+
+        let mut fallbacks = HashMap::new();
+        fallbacks.insert(
+            "main".to_string(),
+            ModelRef {
+                provider_id: p2.id.clone(),
+                model: "claude-sonnet-4-20250514".to_string(),
+            },
+        );
+        set_settings(
+            &conn,
+            &AppSettings {
+                role_fallbacks: fallbacks,
+                ..AppSettings::default()
+            },
+        )
+        .unwrap();
+
+        let fb = resolve_role_fallback_target(&conn, &secrets, ModelRole::Main, &p1.id, "deepseek-chat")
+            .unwrap()
+            .expect("should resolve backup target");
+        assert_eq!(fb.config.id, p2.id);
+        assert_eq!(fb.model, "claude-sonnet-4-20250514");
+
+        // Identical to primary -> returns None
+        assert!(
+            resolve_role_fallback_target(
+                &conn,
+                &secrets,
+                ModelRole::Main,
+                &p2.id,
+                "claude-sonnet-4-20250514"
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Deleting backup provider cleans role_fallbacks too
+        delete_provider(&conn, &secrets, &p2.id).unwrap();
+        let reloaded = get_settings(&conn).unwrap();
+        assert!(!reloaded.role_fallbacks.contains_key("main"));
     }
 }

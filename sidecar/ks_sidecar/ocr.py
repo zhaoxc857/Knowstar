@@ -102,10 +102,13 @@ def _get_engine() -> Any:
 
         try:
             from rapidocr import RapidOCR  # noqa: PLC0415
+            from ks_sidecar.embed import resolve_onnx_providers  # noqa: PLC0415
 
             _ensure_rapidocr_stderr_logging()
             cpu_count = os.cpu_count() or 4
             intra_threads = max(1, min(4, cpu_count // 2 if cpu_count >= 4 else cpu_count))
+            preferred_eps = resolve_onnx_providers()
+            use_dml = bool(preferred_eps and preferred_eps[0] == "DmlExecutionProvider")
             params: dict[str, Any] = {
                 "Global.use_det": True,
                 "Global.use_rec": True,
@@ -118,6 +121,8 @@ def _get_engine() -> Any:
                 "Det.model_path": str(model_files["det"]),
                 "Rec.model_path": str(model_files["rec"]),
             }
+            if use_dml:
+                params["EngineConfig.onnxruntime.use_dml"] = True
             if "cls" in model_files:
                 params["Cls.model_path"] = str(model_files["cls"])
             if "dict" in model_files:
@@ -126,7 +131,8 @@ def _get_engine() -> Any:
             try:
                 _engine = RapidOCR(params=params)
             except Exception:  # noqa: BLE001
-                # Fallback if installed RapidOCR version rejects arena config keys.
+                # Fallback if installed RapidOCR version rejects DML or arena config keys.
+                params.pop("EngineConfig.onnxruntime.use_dml", None)
                 params.pop("EngineConfig.onnxruntime.enable_cpu_mem_arena", None)
                 params.pop("EngineConfig.onnxruntime.enable_mem_pattern", None)
                 _engine = RapidOCR(params=params)

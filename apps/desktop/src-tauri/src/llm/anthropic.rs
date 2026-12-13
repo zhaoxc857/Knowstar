@@ -18,11 +18,11 @@ use crate::llm::transport::{
     MAX_HTTP_RESPONSE_BYTES, Transport, TransportMethod, TransportRequest,
 };
 use crate::llm::{
-    ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
-    ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent, MultimodalMessage,
-    TextCompletionRequest, ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest,
-    ToolCompletionResponse, ToolDef, ToolStreamEvent, Usage, VisionContentPart,
-    emit_tool_completion_as_stream_events, parse_data_uri,
+    CacheUsageStats, ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest,
+    CompletionResponse, ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent,
+    MultimodalMessage, TextCompletionRequest, ToolCall, ToolChatMessage, ToolChoice,
+    ToolCompletionRequest, ToolCompletionResponse, ToolDef, ToolStreamEvent, Usage,
+    VisionContentPart, emit_tool_completion_as_stream_events, parse_data_uri,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -404,8 +404,16 @@ fn split_tool_messages(
     Ok((system, out))
 }
 
+fn build_cached_system_blocks(system: &str) -> serde_json::Value {
+    json!([{
+        "type": "text",
+        "text": system,
+        "cache_control": { "type": "ephemeral" }
+    }])
+}
+
 fn build_anthropic_tools_payload(tools: &[ToolDef]) -> Vec<serde_json::Value> {
-    tools
+    let mut payload: Vec<serde_json::Value> = tools
         .iter()
         .map(|tool| {
             json!({
@@ -414,7 +422,13 @@ fn build_anthropic_tools_payload(tools: &[ToolDef]) -> Vec<serde_json::Value> {
                 "input_schema": ensure_anthropic_input_schema(&tool.parameters_schema),
             })
         })
-        .collect()
+        .collect();
+    if let Some(last) = payload.last_mut()
+        && let Some(obj) = last.as_object_mut()
+    {
+        obj.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
+    }
+    payload
 }
 
 fn build_anthropic_tool_choice(choice: &ToolChoice) -> serde_json::Value {
@@ -445,6 +459,31 @@ struct AnthropicModelEntry {
 struct AnthropicUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+}
+
+fn merge_anthropic_cache_usage(u: &AnthropicUsage, cache: &mut CacheUsageStats) {
+    if let Some(read) = u.cache_read_input_tokens {
+        cache.cache_read_input_tokens = read;
+    }
+    if let Some(created) = u.cache_creation_input_tokens {
+        cache.cache_creation_input_tokens = created;
+    }
+}
+
+fn log_anthropic_cache_usage(context: &str, model: &str, usage: Option<&Usage>, cache: &CacheUsageStats) {
+    if cache.cache_read_input_tokens > 0 || cache.cache_creation_input_tokens > 0 {
+        let prompt = usage.map(|u| u.prompt_tokens).unwrap_or(0);
+        let completion = usage.map(|u| u.completion_tokens).unwrap_or(0);
+        log::info!(
+            "[anthropic] {context} model={model} prompt_tokens={prompt} completion_tokens={completion} cache_read_input_tokens={} cache_creation_input_tokens={}",
+            cache.cache_read_input_tokens,
+            cache.cache_creation_input_tokens
+        );
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,6 +549,7 @@ struct AnthropicToolStreamAcc {
     reasoning: String,
     tool_calls: BTreeMap<usize, (String, String, String)>,
     usage: Usage,
+    cache_usage: CacheUsageStats,
     finish_reason: Option<String>,
 }
 
@@ -570,6 +610,7 @@ impl AnthropicProvider {
     fn handle_sse_event<F>(
         ev: &SseEvent,
         last_usage: &mut Option<Usage>,
+        cache_usage: &mut CacheUsageStats,
         emit: &mut F,
     ) -> AppResult<bool>
     where
@@ -600,6 +641,7 @@ impl AnthropicProvider {
                     if let Some(out) = u.output_tokens {
                         current.completion_tokens = out;
                     }
+                    merge_anthropic_cache_usage(&u, cache_usage);
                 }
             }
             "content_block_delta" => {
@@ -632,6 +674,7 @@ impl AnthropicProvider {
                     if let Some(out) = u.output_tokens {
                         current.completion_tokens = out;
                     }
+                    merge_anthropic_cache_usage(&u, cache_usage);
                 }
             }
             "message_stop" => return Ok(true),
@@ -712,13 +755,18 @@ impl AnthropicProvider {
         } else {
             Some(thinking_parts.join("\n"))
         };
+        let mut cache_usage = CacheUsageStats::default();
         let usage = parsed
             .usage
-            .map(|u| Usage {
-                prompt_tokens: u.input_tokens.unwrap_or(0),
-                completion_tokens: u.output_tokens.unwrap_or(0),
+            .map(|u| {
+                merge_anthropic_cache_usage(&u, &mut cache_usage);
+                Usage {
+                    prompt_tokens: u.input_tokens.unwrap_or(0),
+                    completion_tokens: u.output_tokens.unwrap_or(0),
+                }
             })
             .unwrap_or_default();
+        log_anthropic_cache_usage("complete_with_tools", &self.id, Some(&usage), &cache_usage);
 
         Ok(ToolCompletionResponse {
             content,
@@ -758,6 +806,7 @@ impl AnthropicProvider {
                     if let Some(out) = u.output_tokens {
                         acc.usage.completion_tokens = out;
                     }
+                    merge_anthropic_cache_usage(&u, &mut acc.cache_usage);
                     let _ = tx.send(ToolStreamEvent::Usage(acc.usage.clone()));
                 }
             }
@@ -862,6 +911,7 @@ impl AnthropicProvider {
                     if let Some(out) = u.output_tokens {
                         acc.usage.completion_tokens = out;
                     }
+                    merge_anthropic_cache_usage(&u, &mut acc.cache_usage);
                     let _ = tx.send(ToolStreamEvent::Usage(acc.usage.clone()));
                 }
             }
@@ -1147,7 +1197,7 @@ impl ChatProvider for AnthropicProvider {
             "stream": false
         });
         if let Some(sys) = system {
-            payload["system"] = json!(sys);
+            payload["system"] = build_cached_system_blocks(&sys);
         }
         if let Some(temp) = req.temperature {
             payload["temperature"] = json!(temp);
@@ -1209,7 +1259,7 @@ impl AnthropicProvider {
             "stream": true
         });
         if let Some(sys) = system {
-            payload["system"] = json!(sys);
+            payload["system"] = build_cached_system_blocks(&sys);
         }
         if let Some(temp) = req.temperature {
             payload["temperature"] = json!(temp);
@@ -1233,6 +1283,7 @@ impl AnthropicProvider {
 
         let mut parser = SseParser::new();
         let mut last_usage: Option<Usage> = None;
+        let mut cache_usage = CacheUsageStats::default();
         let mut done_seen = false;
         let mut emit = |ev: ChatEvent| {
             let _ = tx.send(ev);
@@ -1241,6 +1292,7 @@ impl AnthropicProvider {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    log_anthropic_cache_usage("chat_stream", &req.model, last_usage.as_ref(), &cache_usage);
                     emit(ChatEvent::Done { usage: last_usage.clone() });
                     return Ok(last_usage);
                 }
@@ -1248,7 +1300,7 @@ impl AnthropicProvider {
                     match next {
                         Ok(Some(Ok(bytes))) => {
                             for ev in parser.try_push_events(&bytes)? {
-                                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
+                                if Self::handle_sse_event(&ev, &mut last_usage, &mut cache_usage, &mut emit)? {
                                     done_seen = true;
                                     break;
                                 }
@@ -1272,12 +1324,13 @@ impl AnthropicProvider {
 
         if !done_seen {
             for ev in parser.finish_events() {
-                if Self::handle_sse_event(&ev, &mut last_usage, &mut emit)? {
+                if Self::handle_sse_event(&ev, &mut last_usage, &mut cache_usage, &mut emit)? {
                     break;
                 }
             }
         }
 
+        log_anthropic_cache_usage("chat_stream", &req.model, last_usage.as_ref(), &cache_usage);
         emit(ChatEvent::Done {
             usage: last_usage.clone(),
         });
@@ -1303,7 +1356,7 @@ impl AnthropicProvider {
             "stream": true
         });
         if let Some(sys) = system {
-            payload["system"] = json!(sys);
+            payload["system"] = build_cached_system_blocks(&sys);
         }
         if let Some(temp) = req.temperature {
             payload["temperature"] = json!(temp);
@@ -1449,6 +1502,7 @@ impl AnthropicProvider {
             });
         }
 
+        log_anthropic_cache_usage("stream_with_tools", &req.model, Some(&acc.usage), &acc.cache_usage);
         let _ = tx.send(ToolStreamEvent::Done(acc.finish_reason.clone()));
         Ok(ToolCompletionResponse {
             content: (!acc.text.is_empty()).then_some(acc.text),
@@ -1503,7 +1557,11 @@ mod tests {
             .and(header("anthropic-version", "2023-06-01"))
             .and(body_partial_json(serde_json::json!({
                 "model": "claude-sonnet-4-20250514",
-                "system": "Be concise",
+                "system": [{
+                    "type": "text",
+                    "text": "Be concise",
+                    "cache_control": { "type": "ephemeral" }
+                }],
                 "max_tokens": 8192,
                 "messages": [{"role": "user", "content": "Explain"}]
             })))
@@ -1979,9 +2037,20 @@ mod tests {
         let recorded = server.received_requests().await.unwrap();
         assert_eq!(recorded.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
-        assert_eq!(body["system"], "Audit claims strictly.");
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "Audit claims strictly.",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
         assert_eq!(body["tools"][0]["name"], "fetch_chunks_by_id");
         assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
         assert_eq!(body["tool_choice"], json!({ "type": "any" }));
         // Assistant turn has text + 2 tool_use blocks
         assert_eq!(body["messages"][1]["role"], "assistant");
@@ -2077,5 +2146,96 @@ mod tests {
         assert!(events.contains(&ToolStreamEvent::ReasoningDelta("Inspecting claim.".to_string())));
         assert!(events.contains(&ToolStreamEvent::TextDelta("Checking chunk.".to_string())));
         assert!(events.contains(&ToolStreamEvent::Done(Some("tool_use".to_string()))));
+    }
+
+    #[tokio::test]
+    async fn prompt_caching_marks_system_and_last_tool_and_parses_cache_tokens_cleanly() {
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"output_tokens\":0,\"cache_creation_input_tokens\":1200,\"cache_read_input_tokens\":8400}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Cached answer.\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":14,\"cache_read_input_tokens\":8400}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let resp = provider
+            .stream_with_tools(
+                ToolCompletionRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![
+                        ToolChatMessage::system("Stable static system instructions."),
+                        ToolChatMessage::user("Solve problem 1."),
+                    ],
+                    tools: vec![
+                        ToolDef {
+                            name: "rag_search_scope".to_string(),
+                            description: "Search chunks".to_string(),
+                            parameters_schema: json!({"type": "object"}),
+                        },
+                        ToolDef {
+                            name: "fetch_chunks_by_id".to_string(),
+                            description: "Fetch exact chunks".to_string(),
+                            parameters_schema: json!({"type": "object"}),
+                        },
+                    ],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.content.as_deref(), Some("Cached answer."));
+        assert_eq!(resp.usage, Usage { prompt_tokens: 50, completion_tokens: 14 });
+
+        let recorded = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
+        assert_eq!(
+            body["system"],
+            json!([{
+                "type": "text",
+                "text": "Stable static system instructions.",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+        // Only the LAST tool definition gets cache_control
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(
+            body["tools"][1]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+
+        // Verify cache token parsing directly via SSE helper
+        let mut cache_stats = CacheUsageStats::default();
+        let mut last_usage = None;
+        let mut noop = |_ev: ChatEvent| {};
+        let start_ev = SseEvent {
+            event: Some("message_start".to_string()),
+            data: r#"{"type":"message_start","message":{"usage":{"input_tokens":50,"output_tokens":0,"cache_creation_input_tokens":1200,"cache_read_input_tokens":8400}}}"#.to_string(),
+        };
+        AnthropicProvider::handle_sse_event(&start_ev, &mut last_usage, &mut cache_stats, &mut noop).unwrap();
+        assert_eq!(cache_stats.cache_creation_input_tokens, 1200);
+        assert_eq!(cache_stats.cache_read_input_tokens, 8400);
     }
 }

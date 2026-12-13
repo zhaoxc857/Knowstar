@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 13;
+pub const LATEST_SCHEMA_VERSION: i32 = 14;
 
 struct Migration {
     version: i32,
@@ -78,6 +78,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 13,
         sql: include_str!("../migrations/0013_material_annotations.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 14,
+        sql: include_str!("../migrations/0014_memory_vec.sql"),
         disable_foreign_keys: false,
     },
 ];
@@ -251,6 +256,7 @@ mod tests {
             "research_dataset_spec",
             "research_experiment_plan",
             "material_annotation",
+            "memory_vec",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -541,6 +547,7 @@ mod tests {
             "research_dataset_spec",
             "research_experiment_plan",
             "material_annotation",
+            "memory_vec",
         ] {
             let exists: i32 = conn
                 .query_row(
@@ -814,14 +821,14 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("v12 -> v13 upgrade should succeed");
+        run_migrations(&mut conn).expect("v12 -> latest upgrade should succeed");
         let ver_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 13);
+        assert_eq!(ver_after, LATEST_SCHEMA_VERSION);
 
         // Idempotent re-run
-        run_migrations(&mut conn).expect("re-running v13 migration should be idempotent");
+        run_migrations(&mut conn).expect("re-running latest migration should be idempotent");
 
         // Reject invalid kind via CHECK constraint
         assert!(
@@ -852,5 +859,104 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM material_annotation WHERE material_id = 'm_v12'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn upgrade_v13_to_v14_creates_memory_vec_and_is_idempotent() {
+        ensure_sqlite_vec();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+
+        for migration in &MIGRATIONS[..13] {
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            }
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch(migration.sql).unwrap();
+            tx.pragma_update(None, "user_version", migration.version).unwrap();
+            tx.commit().unwrap();
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            }
+        }
+        let ver_v13: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_v13, 13);
+
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO agent_memories (
+                id, scope_kind, scope_id, category, memory_key, content,
+                confidence, pinned, access_count, created_at, updated_at
+             ) VALUES (
+                'mem_v13', 'course', 'c_1', 'finding', 'k1', 'Eigenvalues determine stability',
+                0.9, 0, 0, ?1, ?1
+             )",
+            [now],
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).expect("v13 -> v14 upgrade should succeed");
+        let ver_after: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver_after, 14);
+
+        // Idempotent re-run must succeed cleanly
+        run_migrations(&mut conn).expect("re-running v14 migration should be idempotent");
+
+        // Verify memory_vec supports 1024-dim cosine KNN filtered by scope_kind & scope_id
+        let mut emb1 = vec![0.0_f32; 1024];
+        emb1[0] = 1.0;
+        let bytes1: Vec<u8> = emb1.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut emb2 = vec![0.0_f32; 1024];
+        emb2[1] = 1.0;
+        let bytes2: Vec<u8> = emb2.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        conn.execute(
+            "INSERT INTO memory_vec (memory_id, scope_kind, scope_id, embedding) VALUES ('mem_v13', 'course', 'c_1', ?1)",
+            [&bytes1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_vec (memory_id, scope_kind, scope_id, embedding) VALUES ('mem_other', 'course', 'c_2', ?1)",
+            [&bytes1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_vec (memory_id, scope_kind, scope_id, embedding) VALUES ('mem_far', 'course', 'c_1', ?1)",
+            [&bytes2],
+        )
+        .unwrap();
+
+        let (hit_id, dist): (String, f64) = conn
+            .query_row(
+                "SELECT memory_id, distance
+                 FROM memory_vec
+                 WHERE embedding MATCH ?1 AND k = 5 AND scope_kind = 'course' AND scope_id = 'c_1'
+                 ORDER BY distance ASC",
+                [&bytes1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(hit_id, "mem_v13");
+        assert!(dist < 1e-6);
+
+        // Delete removes cleanly from vec0
+        conn.execute("DELETE FROM memory_vec WHERE memory_id = 'mem_v13'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memory_vec WHERE memory_id = 'mem_v13'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

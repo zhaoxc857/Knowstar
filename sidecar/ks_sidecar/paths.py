@@ -86,6 +86,20 @@ def get_rapidocr_dir() -> Path:
     return get_models_dir() / "rapidocr"
 
 
+def get_reranker_dir() -> Path:
+    for models_dir in get_models_search_paths():
+        for name in ("bge-reranker", "bge-reranker-v2-m3", "bge-reranker-int8"):
+            candidate = models_dir / name
+            if candidate.is_dir() and _find_first_onnx(candidate) is not None:
+                return candidate
+    for models_dir in get_models_search_paths():
+        for name in ("bge-reranker", "bge-reranker-v2-m3", "bge-reranker-int8"):
+            candidate = models_dir / name
+            if candidate.is_dir():
+                return candidate
+    return get_models_dir() / "bge-reranker"
+
+
 def _find_first_onnx(directory: Path) -> Path | None:
     rel_candidates = (
         "model_int8.onnx",
@@ -181,6 +195,32 @@ def has_rapidocr_weights() -> bool:
     return find_rapidocr_files() is not None
 
 
+def find_reranker_files(model_dir: Path | None = None) -> tuple[Path, Path] | None:
+    if model_dir is not None:
+        if not model_dir.is_dir():
+            return None
+        onnx_path = _find_first_onnx(model_dir)
+        tokenizer_path = model_dir / "tokenizer.json"
+        if onnx_path is None or not tokenizer_path.is_file() or tokenizer_path.stat().st_size == 0:
+            return None
+        return onnx_path, tokenizer_path
+
+    for models_dir in get_models_search_paths():
+        for name in ("bge-reranker", "bge-reranker-v2-m3", "bge-reranker-int8"):
+            root = models_dir / name
+            if not root.is_dir():
+                continue
+            onnx_path = _find_first_onnx(root)
+            tokenizer_path = root / "tokenizer.json"
+            if onnx_path is not None and tokenizer_path.is_file() and tokenizer_path.stat().st_size > 0:
+                return onnx_path, tokenizer_path
+    return None
+
+
+def has_reranker_weights() -> bool:
+    return find_reranker_files() is not None
+
+
 def format_searched_paths(subpath: str = "") -> str:
     paths = [p / subpath if subpath else p for p in get_models_search_paths()]
     return ", ".join(str(p) for p in paths)
@@ -192,4 +232,5 @@ def get_model_diagnostics() -> dict[str, Any]:
         "searched_paths": [str(p) for p in get_models_search_paths()],
         "bge_m3_ready": has_bge_m3_weights(),
         "rapidocr_ready": has_rapidocr_weights(),
+        "reranker_ready": has_reranker_weights(),
     }

@@ -871,7 +871,35 @@
       "selectModel": "选择模型",
       "modelId": "模型 ID",
       "testOk": "连接成功：{{latency}} ms，{{count}} 个模型",
-      "deleteConfirm": "确定删除服务商“{{name}}”及其 API Key？"
+      "deleteConfirm": "确定删除服务商“{{name}}”及其 API Key？",
+      "failover": {
+        "title": "自动故障转移（备用模型）",
+        "desc": "主服务商遭遇 429 限流、5xx 或网络故障时，熔断器将自动切换至该角色对应的备用模型。",
+        "label": "{{role}}备用模型",
+        "none": "未配置（仅使用主模型）"
+      },
+      "budget": {
+        "title": "月度费用预算保护",
+        "desc": "按当月估算消耗（人民币）实时防护，达到 80% 发出预警；开启硬性停止后超额将拦截新调用。",
+        "limitLabel": "月度预算上限（CNY）",
+        "limitPlaceholder": "留空表示不限制（例如：100）",
+        "hardStopLabel": "超出预算时硬性停止新的 LLM 请求",
+        "hardStopHint": "关闭时仅记录预警，不中断正在进行的学习与科研任务。",
+        "apply": "保存预算",
+        "clear": "取消限制",
+        "saved": "预算配置已保存",
+        "invalid": "请输入大于等于 0 的有效金额"
+      },
+      "acceleration": {
+        "title": "本地 ONNX 硬件加速与重排引擎",
+        "desc": "自动探测 Windows DirectML 或 Apple Silicon CoreML 加速后端，不可用时安全回退至 CPU。",
+        "providerLabel": "当前执行后端",
+        "rerankerLabel": "交叉编码器重排（bge-reranker-v2-m3）",
+        "rerankerReady": "模型已就绪",
+        "rerankerFallback": "未安装（使用轻量词法回退）",
+        "detecting": "检测中…",
+        "unavailable": "未连接解析引擎"
+      }
     },
     "about": {
       "version": "版本",

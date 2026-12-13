@@ -350,4 +350,82 @@ describe("ModelSettings", () => {
       "providers table locked",
     );
   });
+
+  it("persists role fallbacks, monthly budget cap, hard stop toggle, and renders ONNX acceleration status", async () => {
+    const providers: ProviderView[] = [
+      {
+        id: "p-ds",
+        name: "DeepSeek",
+        kind: "deepseek",
+        baseUrl: DEEPSEEK_BASE_URL,
+        hasKey: true,
+        models: [
+          { id: "deepseek-chat", caps: { vision: false, json: true, tools: true, reasoning: false } },
+        ],
+      },
+      {
+        id: "p-ant",
+        name: "Anthropic",
+        kind: "anthropic",
+        baseUrl: ANTHROPIC_BASE_URL,
+        hasKey: true,
+        models: [
+          { id: "claude-sonnet-4-20250514", caps: { vision: true, json: true, tools: true, reasoning: true } },
+        ],
+      },
+    ];
+    let currentSettings: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      roles: {
+        main: { providerId: "p-ds", model: "deepseek-chat" },
+      },
+    };
+
+    vi.spyOn(api, "providersList").mockResolvedValue(providers);
+    vi.spyOn(api, "settingsGet").mockImplementation(async () => currentSettings);
+    const settingsSetSpy = vi.spyOn(api, "settingsSet").mockImplementation(async (next) => {
+      currentSettings = next;
+    });
+    vi.spyOn(api, "sidecarPing").mockResolvedValue({
+      version: "0.1.0",
+      python: "3.12.14",
+      executionProvider: "DmlExecutionProvider",
+      rerankerReady: true,
+    });
+
+    renderWithProviders(<ModelSettings />);
+
+    // 1. Hardware acceleration & reranker status displayed
+    await waitFor(() =>
+      expect(screen.getByTestId("sidecar-execution-provider")).toHaveTextContent(
+        "DmlExecutionProvider",
+      ),
+    );
+    expect(screen.getByTestId("sidecar-reranker-status")).toHaveTextContent("模型已就绪");
+
+    // 2. Configure backup failover model for main role
+    const mainFallbackSel = (await screen.findByLabelText("主模型备用模型")) as HTMLSelectElement;
+    fireEvent.change(mainFallbackSel, { target: { value: "p-ant::claude-sonnet-4-20250514" } });
+    await waitFor(() =>
+      expect(settingsSetSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          roleFallbacks: expect.objectContaining({
+            main: { providerId: "p-ant", model: "claude-sonnet-4-20250514" },
+          }),
+        }),
+      ),
+    );
+
+    // 3. Configure monthly budget cap and toggle hard stop
+    const budgetInput = screen.getByLabelText("月度预算上限（CNY）") as HTMLInputElement;
+    fireEvent.change(budgetInput, { target: { value: "88.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存预算" }));
+    await waitFor(() =>
+      expect(currentSettings.monthlyBudgetCny).toBe(88.5),
+    );
+
+    const hardStopBox = screen.getByLabelText("超出预算时硬性停止新的 LLM 请求") as HTMLInputElement;
+    fireEvent.click(hardStopBox);
+    await waitFor(() => expect(currentSettings.budgetHardStop).toBe(true));
+  });
 });

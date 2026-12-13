@@ -23,8 +23,8 @@ use crate::skills::template::{render_inline_template, split_system_user_messages
 use crate::state::AppState;
 use crate::tools::{ToolAccess, ToolContext, ToolOutput, ToolRegistry};
 use crate::tutor::memory::{
-    AgentMemoryScope, AgentMemoryUpsertInput, format_memories_for_prompt,
-    resolve_memory_scope_for_context, upsert_agent_memory,
+    AgentMemoryRecord, AgentMemoryScope, AgentMemoryUpsertInput, recall_relevant_memories,
+    resolve_memory_scope_for_context, sync_memory_embedding_best_effort, upsert_agent_memory,
 };
 
 const MAX_TOOL_RESULT_CHARS_FOR_LLM: usize = 12_000;
@@ -388,13 +388,62 @@ pub fn compact_agent_history(messages: &mut Vec<ToolChatMessage>) -> bool {
     true
 }
 
+fn extract_memory_query_from_context(ctx: &serde_json::Value) -> String {
+    let Some(obj) = ctx.as_object() else {
+        return ctx
+            .as_str()
+            .map(|s| truncate_chars(s.trim(), 512))
+            .unwrap_or_default();
+    };
+    const PRIORITY_KEYS: &[&str] = &[
+        "userMessage",
+        "question",
+        "query",
+        "topic",
+        "goal",
+        "sectionTitle",
+        "focus",
+        "manuscriptSection",
+        "title",
+        "problem",
+        "prompt",
+        "draft",
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for key in PRIORITY_KEYS {
+        if let Some(s) = obj
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(truncate_chars(s, 220));
+            if parts.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        for val in obj.values() {
+            if let Some(s) = val.as_str().map(str::trim).filter(|s| s.len() >= 4) {
+                parts.push(truncate_chars(s, 180));
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    truncate_chars(&parts.join(" "), 512)
+}
+
 fn distill_post_run_memories(
     conn: &rusqlite::Connection,
     agent_id: &str,
     raw_scope_kind: &str,
     raw_scope_id: &str,
     structured_outputs: &[(String, serde_json::Value)],
-) {
+) -> Vec<AgentMemoryRecord> {
+    let mut saved_records: Vec<AgentMemoryRecord> = Vec::new();
     let (scope, scope_id) = resolve_memory_scope_for_context(conn, raw_scope_kind, raw_scope_id);
     let scope_id_opt = if scope == AgentMemoryScope::Global {
         None
@@ -415,8 +464,8 @@ fn distill_post_run_memories(
                         &serde_json::to_string(hyps).unwrap_or_default(),
                         900,
                     );
-                    if !summary.is_empty() && summary != "[]" {
-                        let _ = upsert_agent_memory(
+                    if !summary.is_empty() && summary != "[]"
+                        && let Ok(rec) = upsert_agent_memory(
                             conn,
                             AgentMemoryUpsertInput {
                                 id: None,
@@ -429,7 +478,9 @@ fn distill_post_run_memories(
                                 confidence: Some(0.9),
                                 pinned: None,
                             },
-                        );
+                        )
+                    {
+                        saved_records.push(rec);
                     }
                 }
             }
@@ -463,7 +514,7 @@ fn distill_post_run_memories(
                             })
                             .take(48)
                             .collect();
-                        let _ = upsert_agent_memory(
+                        if let Ok(rec) = upsert_agent_memory(
                             conn,
                             AgentMemoryUpsertInput {
                                 id: None,
@@ -481,7 +532,9 @@ fn distill_post_run_memories(
                                 confidence: Some(0.92),
                                 pinned: None,
                             },
-                        );
+                        ) {
+                            saved_records.push(rec);
+                        }
                     }
                 }
             }
@@ -501,7 +554,7 @@ fn distill_post_run_memories(
                         .get("mistakeId")
                         .and_then(|v| v.as_str())
                         .unwrap_or("mistake");
-                    let _ = upsert_agent_memory(
+                    if let Ok(rec) = upsert_agent_memory(
                         conn,
                         AgentMemoryUpsertInput {
                             id: None,
@@ -517,12 +570,15 @@ fn distill_post_run_memories(
                             confidence: Some(0.9),
                             pinned: None,
                         },
-                    );
+                    ) {
+                        saved_records.push(rec);
+                    }
                 }
             }
             _ => {}
         }
     }
+    saved_records
 }
 
 fn effective_budgets(base: AgentBudgets, override_opt: Option<AgentBudgets>) -> AgentBudgets {
@@ -589,11 +645,12 @@ fn emit_live_event(on_event: &Option<AgentLiveEmitter>, ev: AgentLoopLiveEvent) 
 async fn stream_agent_turn(
     state: &Arc<AppState>,
     provider: &dyn ChatProvider,
+    fallback: Option<(&dyn ChatProvider, &str)>,
     req: ToolCompletionRequest,
     cancel: &CancellationToken,
     turn: u32,
     on_event: &Option<AgentLiveEmitter>,
-) -> AppResult<ToolCompletionResponse> {
+) -> AppResult<(ToolCompletionResponse, bool)> {
     emit_live_event(on_event, AgentLoopLiveEvent::TurnStarted { turn });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let fwd = async {
@@ -612,7 +669,9 @@ async fn stream_agent_turn(
         }
     };
     let (res, ()) = tokio::join!(
-        state.llm.stream_with_tools(provider, req, cancel.clone(), tx),
+        state
+            .llm
+            .stream_with_tools_with_failover(provider, fallback, req, cancel.clone(), tx),
         fwd
     );
     res
@@ -771,24 +830,38 @@ pub async fn run_agent_loop_with_events(
         .epistemic_mode
         .or_else(|| EpistemicMode::default_for_research_agent(&manifest.id));
 
-    let (target, scoped_memories_block) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let (target, fallback_target) = {
+        let conn = state.db_read()?;
+        providers::check_monthly_budget(&conn)?;
         let target = resolve_role_target(&conn, state.secrets.as_ref(), requested_role)?;
-        let mem_block = format_memories_for_prompt(
+        let fallback_target = providers::resolve_role_fallback_target(
             &conn,
-            &req.scope_kind,
-            &req.scope_id,
-            SCOPED_MEMORY_PROMPT_MAX_CHARS,
+            state.secrets.as_ref(),
+            requested_role,
+            &target.config.id,
+            &target.model,
         )
-        .unwrap_or_default();
-        (target, mem_block)
+        .ok()
+        .flatten();
+        (target, fallback_target)
     };
+    let memory_query = extract_memory_query_from_context(&req.prompt_context);
+    let scoped_memories_block = recall_relevant_memories(
+        state,
+        &req.scope_kind,
+        &req.scope_id,
+        &memory_query,
+        SCOPED_MEMORY_PROMPT_MAX_CHARS,
+    )
+    .await
+    .unwrap_or_default();
+
     let provider = state
         .llm
         .provider_for(&target.config, target.model_caps.clone());
+    let fallback_provider = fallback_target
+        .as_ref()
+        .map(|fb| state.llm.provider_for(&fb.config, fb.model_caps.clone()));
 
     let mut messages = build_stabilized_initial_messages(
         registry,
@@ -844,9 +917,14 @@ pub async fn run_agent_loop_with_events(
             (tool_defs.clone(), ToolChoice::Auto)
         };
 
-        let resp = stream_agent_turn(
+        let fallback_ref = match (&fallback_provider, &fallback_target) {
+            (Some(fb_p), Some(fb_t)) => Some((fb_p.as_ref(), fb_t.model.as_str())),
+            _ => None,
+        };
+        let (resp, used_fallback) = stream_agent_turn(
             state,
             provider.as_ref(),
+            fallback_ref,
             ToolCompletionRequest {
                 model: target.model.clone(),
                 messages: messages.clone(),
@@ -869,9 +947,20 @@ pub async fn run_agent_loop_with_events(
         prompt_tokens = prompt_tokens.saturating_add(turn_usage.prompt_tokens);
         completion_tokens = completion_tokens.saturating_add(turn_usage.completion_tokens);
 
+        let (used_provider_id, used_provider_kind, used_model) =
+            if used_fallback && let Some(ref fb_t) = fallback_target {
+                (fb_t.config.id.as_str(), fb_t.config.kind.as_str(), fb_t.model.as_str())
+            } else {
+                (
+                    target.config.id.as_str(),
+                    target.config.kind.as_str(),
+                    target.model.as_str(),
+                )
+            };
+
         let turn_cost = providers::estimate_usage_cost_cny(
-            Some(target.config.kind.as_str()),
-            &target.model,
+            Some(used_provider_kind),
+            used_model,
             turn_usage.prompt_tokens,
             turn_usage.completion_tokens,
             now_millis(),
@@ -885,8 +974,8 @@ pub async fn run_agent_loop_with_events(
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
             let _ = providers::record_usage_for_task(
                 &conn,
-                &target.config.id,
-                &target.model,
+                used_provider_id,
+                used_model,
                 target.role,
                 &turn_usage,
                 req.task_id.as_deref(),
@@ -1202,9 +1291,14 @@ pub async fn run_agent_loop_with_events(
                     compact_agent_history(&mut messages);
                 }
                 let synth_turn = turns_used.saturating_add(1);
-                let synth_resp = stream_agent_turn(
+                let fallback_ref = match (&fallback_provider, &fallback_target) {
+                    (Some(fb_p), Some(fb_t)) => Some((fb_p.as_ref(), fb_t.model.as_str())),
+                    _ => None,
+                };
+                let (synth_resp, synth_used_fallback) = stream_agent_turn(
                     state,
                     provider.as_ref(),
+                    fallback_ref,
                     ToolCompletionRequest {
                         model: target.model.clone(),
                         messages: messages.clone(),
@@ -1225,9 +1319,19 @@ pub async fn run_agent_loop_with_events(
                 };
                 prompt_tokens = prompt_tokens.saturating_add(synth_usage.prompt_tokens);
                 completion_tokens = completion_tokens.saturating_add(synth_usage.completion_tokens);
+                let (synth_pid, synth_pkind, synth_model) =
+                    if synth_used_fallback && let Some(ref fb_t) = fallback_target {
+                        (fb_t.config.id.as_str(), fb_t.config.kind.as_str(), fb_t.model.as_str())
+                    } else {
+                        (
+                            target.config.id.as_str(),
+                            target.config.kind.as_str(),
+                            target.model.as_str(),
+                        )
+                    };
                 cost_cny += providers::estimate_usage_cost_cny(
-                    Some(target.config.kind.as_str()),
-                    &target.model,
+                    Some(synth_pkind),
+                    synth_model,
                     synth_usage.prompt_tokens,
                     synth_usage.completion_tokens,
                     now_millis(),
@@ -1239,8 +1343,8 @@ pub async fn run_agent_loop_with_events(
                         .map_err(|_| AppError::db("DB lock poisoned"))?;
                     let _ = providers::record_usage_for_task(
                         &conn,
-                        &target.config.id,
-                        &target.model,
+                        synth_pid,
+                        synth_model,
                         target.role,
                         &synth_usage,
                         req.task_id.as_deref(),
@@ -1264,21 +1368,23 @@ pub async fn run_agent_loop_with_events(
         final_text = last_assistant_text;
     }
 
-    let epistemic_report = {
+    let (epistemic_report, distilled_memories) = {
         let conn = state
             .db
             .lock()
             .map_err(|_| AppError::db("DB lock poisoned"))?;
-        if !structured_mutation_outputs.is_empty() {
+        let distilled = if !structured_mutation_outputs.is_empty() {
             distill_post_run_memories(
                 &conn,
                 &manifest.id,
                 &req.scope_kind,
                 &req.scope_id,
                 &structured_mutation_outputs,
-            );
-        }
-        if let Some(mode) = effective_epistemic_mode {
+            )
+        } else {
+            Vec::new()
+        };
+        let report = if let Some(mode) = effective_epistemic_mode {
             let pid_opt = if req.scope_kind.eq_ignore_ascii_case("research_project")
                 && !req.scope_id.trim().is_empty()
             {
@@ -1301,8 +1407,13 @@ pub async fn run_agent_loop_with_events(
             Some(report)
         } else {
             None
-        }
+        };
+        (report, distilled)
     };
+
+    for rec in &distilled_memories {
+        let _ = sync_memory_embedding_best_effort(state, rec).await;
+    }
 
     let total_tokens = prompt_tokens.saturating_add(completion_tokens);
     Ok(AgentLoopOutcome {
@@ -2730,5 +2841,117 @@ mod tests {
             .collect();
         assert_eq!(started_ids, vec!["c1", "c2", "c3", "c4", "c5"]);
         assert_eq!(finished_ids, vec!["c1", "c2", "c3", "c4", "c5"]);
+    }
+
+    #[tokio::test]
+    async fn agent_loop_fails_over_on_primary_503_and_enforces_monthly_budget_hard_stop() {
+        let primary_srv = MockServer::start().await;
+        let backup_srv = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("primary down"))
+            .mount(&primary_srv)
+            .await;
+
+        let backup_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered via backup.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":25,\"completion_tokens\":10}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(backup_sse),
+            )
+            .mount(&backup_srv)
+            .await;
+
+        let (state, _dir, project_id) = setup_state_with_llm(&primary_srv.uri());
+
+        // Add backup provider and register it as main role fallback
+        let backup_prov = {
+            let conn = state.db.lock().unwrap();
+            let bp = crate::providers::upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                crate::providers::ProviderInput {
+                    id: None,
+                    name: "Backup".to_string(),
+                    kind: crate::providers::ProviderKind::OpenaiCompatible,
+                    base_url: backup_srv.uri(),
+                    api_key: Some("sk-backup".to_string()),
+                },
+            )
+            .unwrap();
+            let mut s = crate::settings::get_settings(&conn).unwrap();
+            s.role_fallbacks.insert(
+                "main".to_string(),
+                crate::settings::ModelRef {
+                    provider_id: bp.id.clone(),
+                    model: "gpt-4o".to_string(),
+                },
+            );
+            crate::settings::set_settings(&conn, &s).unwrap();
+            bp
+        };
+
+        let reg = ToolRegistry::new();
+        let outcome = run_agent_loop(
+            &state,
+            AgentLoopRequest {
+                agent_id: "literature-scout".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                role_override: Some(ModelRole::Main),
+                out_lang: "en-US".to_string(),
+                prompt_context: json!({ "topic": "failover verification" }),
+                ..Default::default()
+            },
+            &reg,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.final_text, "Recovered via backup.");
+
+        // Confirm usage row was recorded against backup provider
+        {
+            let conn = state.db.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM llm_usage WHERE provider_id = ?1",
+                    [&backup_prov.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+
+            // Enable strict 0.0 CNY monthly budget hard stop -> next agent loop must return budget_exceeded
+            let mut s = crate::settings::get_settings(&conn).unwrap();
+            s.monthly_budget_cny = Some(0.0);
+            s.budget_hard_stop = true;
+            crate::settings::set_settings(&conn, &s).unwrap();
+        }
+
+        let err = run_agent_loop(
+            &state,
+            AgentLoopRequest {
+                agent_id: "literature-scout".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id,
+                role_override: Some(ModelRole::Main),
+                out_lang: "en-US".to_string(),
+                prompt_context: json!({ "topic": "blocked by budget" }),
+                ..Default::default()
+            },
+            &reg,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "budget_exceeded");
     }
 }

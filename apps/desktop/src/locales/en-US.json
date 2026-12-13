@@ -871,7 +871,35 @@
       "selectModel": "Select a model",
       "modelId": "Model ID",
       "testOk": "Connected: {{latency}} ms, {{count}} models",
-      "deleteConfirm": "Delete provider \"{{name}}\" and its API key?"
+      "deleteConfirm": "Delete provider \"{{name}}\" and its API key?",
+      "failover": {
+        "title": "Automatic Failover (Backup Models)",
+        "desc": "When the primary provider encounters 429 rate limits, 5xx errors, or network failures, the circuit breaker automatically routes requests to the role's backup model.",
+        "label": "{{role}} fallback",
+        "none": "None (primary only)"
+      },
+      "budget": {
+        "title": "Monthly Budget Guard",
+        "desc": "Tracks estimated monthly LLM spend (CNY). Logs a warning at 80% utilization; enable hard stop to block new requests once exceeded.",
+        "limitLabel": "Monthly budget cap (CNY)",
+        "limitPlaceholder": "Leave blank for unlimited (e.g. 100)",
+        "hardStopLabel": "Hard stop new LLM requests when budget is exceeded",
+        "hardStopHint": "When disabled, KnowStar warns without interrupting active study or research tasks.",
+        "apply": "Save budget",
+        "clear": "Remove cap",
+        "saved": "Budget settings saved",
+        "invalid": "Enter a valid non-negative amount"
+      },
+      "acceleration": {
+        "title": "Local ONNX Acceleration & Reranker",
+        "desc": "Auto-detects Windows DirectML or Apple Silicon CoreML execution providers with safe CPU fallback.",
+        "providerLabel": "Active ExecutionProvider",
+        "rerankerLabel": "Cross-Encoder Reranker (bge-reranker-v2-m3)",
+        "rerankerReady": "Model ready",
+        "rerankerFallback": "Not installed (lightweight lexical fallback)",
+        "detecting": "Detecting…",
+        "unavailable": "Sidecar unavailable"
+      }
     },
     "about": {
       "version": "Version",

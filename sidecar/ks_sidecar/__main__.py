@@ -28,6 +28,7 @@ def _prewarm_sidecar_modules() -> None:
     import ks_sidecar.model_downloader  # noqa: F401, PLC0415
     import ks_sidecar.ocr  # noqa: F401, PLC0415
     import ks_sidecar.parsers  # noqa: F401, PLC0415
+    import ks_sidecar.rerank  # noqa: F401, PLC0415
 
 
 def main() -> int:

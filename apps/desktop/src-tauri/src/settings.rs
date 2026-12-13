@@ -71,7 +71,7 @@ pub struct ModelRef {
     pub model: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub ui_lang: String,
@@ -91,6 +91,12 @@ pub struct AppSettings {
     pub obsidian_assets_dir: Option<String>,
     #[serde(default)]
     pub zotero_data_dir: Option<String>,
+    #[serde(default)]
+    pub role_fallbacks: HashMap<String, ModelRef>,
+    #[serde(default)]
+    pub monthly_budget_cny: Option<f64>,
+    #[serde(default)]
+    pub budget_hard_stop: bool,
 }
 
 impl Default for AppSettings {
@@ -106,6 +112,9 @@ impl Default for AppSettings {
             obsidian_vault_path: None,
             obsidian_assets_dir: None,
             zotero_data_dir: None,
+            role_fallbacks: HashMap::new(),
+            monthly_budget_cny: None,
+            budget_hard_stop: false,
         }
     }
 }
@@ -230,6 +239,30 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
     let zotero_data_dir =
         validate_optional_path_field("zoteroDataDir", settings.zotero_data_dir.as_deref())?;
 
+    if let Some(budget) = settings.monthly_budget_cny
+        && (!budget.is_finite() || budget < 0.0)
+    {
+        return Err(AppError::invalid_input(
+            "monthlyBudgetCny must be a non-negative finite number",
+        ));
+    }
+
+    let mut normalized_fallbacks: HashMap<String, ModelRef> = HashMap::new();
+    for (raw_role, model_ref) in &settings.role_fallbacks {
+        let role_key = raw_role.trim().to_ascii_lowercase();
+        let pid = model_ref.provider_id.trim();
+        let model = model_ref.model.trim();
+        if !role_key.is_empty() && !pid.is_empty() && !model.is_empty() {
+            normalized_fallbacks.insert(
+                role_key,
+                ModelRef {
+                    provider_id: pid.to_string(),
+                    model: model.to_string(),
+                },
+            );
+        }
+    }
+
     let normalized = AppSettings {
         ui_lang: settings.ui_lang.clone(),
         output_lang: settings.output_lang.clone(),
@@ -241,6 +274,9 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
         obsidian_vault_path,
         obsidian_assets_dir,
         zotero_data_dir,
+        role_fallbacks: normalized_fallbacks,
+        monthly_budget_cny: settings.monthly_budget_cny,
+        budget_hard_stop: settings.budget_hard_stop,
     };
 
     let json = serde_json::to_string(&normalized)?;
@@ -263,11 +299,15 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
 
 pub fn clear_provider_roles(conn: &Connection, provider_id: &str) -> AppResult<()> {
     let mut settings = get_settings(conn)?;
-    let before = settings.roles.len();
+    let before_roles = settings.roles.len();
+    let before_fallbacks = settings.role_fallbacks.len();
     settings
         .roles
         .retain(|_, model_ref| model_ref.provider_id != provider_id);
-    if settings.roles.len() != before {
+    settings
+        .role_fallbacks
+        .retain(|_, model_ref| model_ref.provider_id != provider_id);
+    if settings.roles.len() != before_roles || settings.role_fallbacks.len() != before_fallbacks {
         set_settings(conn, &settings)?;
     }
     Ok(())
@@ -306,6 +346,15 @@ mod tests {
             },
         );
 
+        let mut role_fallbacks = HashMap::new();
+        role_fallbacks.insert(
+            "main".to_string(),
+            ModelRef {
+                provider_id: "prov-2".to_string(),
+                model: "claude-sonnet-4-20250514".to_string(),
+            },
+        );
+
         let updated = AppSettings {
             ui_lang: "en-US".to_string(),
             output_lang: Some("zh-CN".to_string()),
@@ -317,6 +366,9 @@ mod tests {
             obsidian_vault_path: Some("  /vault/notes  ".to_string()),
             obsidian_assets_dir: Some("  attachments ".to_string()),
             zotero_data_dir: Some("  /home/user/Zotero ".to_string()),
+            role_fallbacks: role_fallbacks.clone(),
+            monthly_budget_cny: Some(120.5),
+            budget_hard_stop: true,
         };
         set_settings(&conn, &updated).unwrap();
 
@@ -331,13 +383,32 @@ mod tests {
         assert_eq!(reloaded.obsidian_vault_path.as_deref(), Some("/vault/notes"));
         assert_eq!(reloaded.obsidian_assets_dir.as_deref(), Some("attachments"));
         assert_eq!(reloaded.zotero_data_dir.as_deref(), Some("/home/user/Zotero"));
+        assert_eq!(reloaded.role_fallbacks, role_fallbacks);
+        assert_eq!(reloaded.monthly_budget_cny, Some(120.5));
+        assert!(reloaded.budget_hard_stop);
     }
 
     #[test]
-    fn legacy_settings_json_defaults_onboarding_completed_to_false() {
+    fn legacy_settings_json_defaults_new_fields_and_rejects_invalid_budget() {
+        let conn = open_memory().unwrap();
         let legacy_json = r#"{"uiLang":"zh-CN","outputLang":null,"theme":"light","roles":{}}"#;
         let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert!(!parsed.onboarding_completed);
+        assert!(parsed.role_fallbacks.is_empty());
+        assert_eq!(parsed.monthly_budget_cny, None);
+        assert!(!parsed.budget_hard_stop);
+
+        for bad_budget in [-1.0, f64::NAN, f64::INFINITY] {
+            let err = set_settings(
+                &conn,
+                &AppSettings {
+                    monthly_budget_cny: Some(bad_budget),
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+        }
     }
 
     #[test]

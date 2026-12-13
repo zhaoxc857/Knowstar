@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import logging
 import os
+import platform
+import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -13,6 +16,8 @@ from ks_sidecar import ONNX_INFER_LOCK
 from ks_sidecar.memory import touch_activity, trim_process_memory
 from ks_sidecar.paths import find_bge_m3_files, format_searched_paths, get_bge_m3_dir
 from ks_sidecar.rpc import ProgressFn, RpcException
+
+logger = logging.getLogger(__name__)
 
 EMBEDDING_DIM = 1024
 # Chunks target ~500 tokens; capping at 512 cuts O(L^2) self-attention memory by 4x
@@ -31,9 +36,168 @@ _cached_output_names: list[str] = []
 _cached_key: tuple[Path, Path] | None = None
 _model_epoch: int = 0
 _last_session_ref: Any = None
+_active_execution_provider: str | None = None
+_available_providers_cache: list[str] | None = None
 
 _embed_cache_lock = threading.Lock()
 _embed_cache: OrderedDict[tuple[int, str], np.ndarray] = OrderedDict()
+
+
+def get_available_onnx_providers(*, use_cache: bool = True) -> list[str]:
+    global _available_providers_cache
+    if use_cache and _available_providers_cache is not None:
+        return list(_available_providers_cache)
+    try:
+        import onnxruntime as ort  # noqa: PLC0415
+
+        providers = list(ort.get_available_providers())
+    except Exception:  # noqa: BLE001
+        providers = ["CPUExecutionProvider"]
+    if "CPUExecutionProvider" not in providers:
+        providers.append("CPUExecutionProvider")
+    _available_providers_cache = list(providers)
+    return providers
+
+
+def resolve_onnx_providers(
+    available_providers: list[str] | None = None,
+    *,
+    platform_name: str | None = None,
+    machine: str | None = None,
+    device_pref: str | None = None,
+) -> list[str]:
+    """Select preferred ONNX Runtime ExecutionProviders based on KNOWSTAR_ONNX_DEVICE and host platform."""
+    avail = (
+        list(available_providers)
+        if available_providers is not None
+        else get_available_onnx_providers()
+    )
+    plat = (platform_name if platform_name is not None else sys.platform).lower()
+    mach = (machine if machine is not None else platform.machine()).lower()
+    raw_pref = (
+        device_pref
+        if device_pref is not None
+        else os.environ.get("KNOWSTAR_ONNX_DEVICE", "auto")
+    )
+    pref = raw_pref.strip().lower() or "auto"
+
+    def _with_cpu(primary: str) -> list[str]:
+        if primary in avail and primary != "CPUExecutionProvider":
+            return [primary, "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+
+    if pref in ("cpu", "cpuexecutionprovider"):
+        return ["CPUExecutionProvider"]
+    if pref in ("dml", "directml", "dmlexecutionprovider"):
+        return _with_cpu("DmlExecutionProvider")
+    if pref in ("coreml", "coremlexecutionprovider", "mps"):
+        return _with_cpu("CoreMLExecutionProvider")
+    if pref in ("cuda", "gpu", "cudaexecutionprovider"):
+        if "CUDAExecutionProvider" in avail:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if plat == "win32" and "DmlExecutionProvider" in avail:
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+        if plat == "darwin" and mach in ("arm64", "aarch64") and "CoreMLExecutionProvider" in avail:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+
+    if pref == "auto":
+        if plat == "win32" and "DmlExecutionProvider" in avail:
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+        if plat == "darwin" and mach in ("arm64", "aarch64") and "CoreMLExecutionProvider" in avail:
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+
+    # Explicit provider name match (case-insensitive)
+    for provider in avail:
+        if provider.lower() == pref:
+            return _with_cpu(provider)
+    return ["CPUExecutionProvider"]
+
+
+def _session_primary_provider(session: Any, fallback: str) -> str:
+    get_providers = getattr(session, "get_providers", None)
+    if callable(get_providers):
+        try:
+            provs = list(get_providers())
+            if provs:
+                return str(provs[0])
+        except Exception:  # noqa: BLE001
+            pass
+    return fallback
+
+
+def create_onnx_session_with_fallback(
+    onnx_path: Path | str,
+    sess_opts: Any,
+    *,
+    smoke_test_fn: Callable[[Any], None] | None = None,
+    available_providers: list[str] | None = None,
+    platform_name: str | None = None,
+    machine: str | None = None,
+    device_pref: str | None = None,
+) -> tuple[Any, str]:
+    """Create an ONNX Runtime session using the best available EP with safe CPU fallback."""
+    import onnxruntime as ort  # noqa: PLC0415
+
+    preferred = resolve_onnx_providers(
+        available_providers,
+        platform_name=platform_name,
+        machine=machine,
+        device_pref=device_pref,
+    )
+    if preferred and preferred[0] != "CPUExecutionProvider":
+        try:
+            session = ort.InferenceSession(
+                str(onnx_path),
+                sess_options=sess_opts,
+                providers=preferred,
+            )
+            if smoke_test_fn is not None:
+                smoke_test_fn(session)
+            active_ep = _session_primary_provider(session, preferred[0])
+            return session, active_ep
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Accelerated ONNX provider %s failed initialization/smoke test (%s); falling back to CPUExecutionProvider",
+                preferred[0],
+                exc,
+            )
+
+    session = ort.InferenceSession(
+        str(onnx_path),
+        sess_options=sess_opts,
+        providers=["CPUExecutionProvider"],
+    )
+    return session, _session_primary_provider(session, "CPUExecutionProvider")
+
+
+def get_execution_provider() -> str:
+    with _model_lock:
+        if _active_execution_provider is not None:
+            return _active_execution_provider
+    return resolve_onnx_providers()[0]
+
+
+def _embed_session_smoke_test(session: Any) -> None:
+    in_names = [inp.name for inp in session.get_inputs()]
+    out_names = [out.name for out in session.get_outputs()]
+    input_ids = np.asarray([[1, 2]], dtype=np.int64)
+    attention_mask = np.ones((1, 2), dtype=np.int64)
+    feed_dict: dict[str, np.ndarray] = {}
+    for name in in_names:
+        if name == "input_ids":
+            feed_dict[name] = input_ids
+        elif name == "attention_mask":
+            feed_dict[name] = attention_mask
+        elif name == "token_type_ids":
+            feed_dict[name] = np.zeros_like(input_ids, dtype=np.int64)
+    outputs = session.run(out_names, feed_dict)
+    if not outputs:
+        raise RuntimeError("ONNX smoke test returned empty outputs")
+    arr = np.asarray(outputs[0], dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        raise RuntimeError("ONNX smoke test produced non-finite output")
 
 
 def get_embed_model_epoch() -> int:
@@ -72,7 +236,7 @@ def _resolve_session_epoch(session: Any) -> int:
 
 
 def _get_model() -> tuple[Any, Any, list[str], list[str]]:
-    global _cached_session, _cached_tokenizer, _cached_input_names, _cached_output_names, _cached_key, _model_epoch, _last_session_ref
+    global _cached_session, _cached_tokenizer, _cached_input_names, _cached_output_names, _cached_key, _model_epoch, _last_session_ref, _active_execution_provider
 
     files = find_bge_m3_files()
     if files is None:
@@ -123,10 +287,10 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
             except Exception:  # noqa: BLE001
                 pass
 
-            session = ort.InferenceSession(
-                str(onnx_path),
-                sess_options=sess_opts,
-                providers=["CPUExecutionProvider"],
+            session, active_ep = create_onnx_session_with_fallback(
+                onnx_path,
+                sess_opts,
+                smoke_test_fn=_embed_session_smoke_test,
             )
             input_names = [inp.name for inp in session.get_inputs()]
             output_names = [out.name for out in session.get_outputs()]
@@ -138,6 +302,7 @@ def _get_model() -> tuple[Any, Any, list[str], list[str]]:
             _cached_key = files
             _model_epoch += 1
             _last_session_ref = session
+            _active_execution_provider = active_ep
             return session, tokenizer, input_names, output_names
         except RpcException:
             raise

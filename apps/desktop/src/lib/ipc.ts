@@ -117,6 +117,9 @@ export interface AppSettings {
   obsidianVaultPath?: string | null;
   obsidianAssetsDir?: string | null;
   zoteroDataDir?: string | null;
+  roleFallbacks?: Partial<Record<ModelRole, ModelRef>>;
+  monthlyBudgetCny?: number | null;
+  budgetHardStop?: boolean;
 }
 
 export interface ModelCaps {
@@ -166,6 +169,8 @@ export interface SidecarInfo {
   modelsDir?: string;
   bgeM3Ready?: boolean;
   rapidocrReady?: boolean;
+  rerankerReady?: boolean;
+  executionProvider?: string;
   searchedModelPaths?: string[];
 }
 
@@ -920,6 +925,7 @@ export interface SearchHit {
   pageEnd: number;
   bboxJson: string | null;
   snippet: string;
+  contextWindow?: string | null;
   score: number;
 }
 

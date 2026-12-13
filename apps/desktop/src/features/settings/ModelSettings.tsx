@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Download, KeyRound, Pencil, Plug, Plus, Trash2, XCircle } from "lucide-react";
+import { CheckCircle2, Cpu, Download, KeyRound, Pencil, Plug, Plus, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
@@ -111,6 +111,9 @@ export function ModelSettings() {
         </div>
       </section>
       <RolesSection providers={providers.data ?? []} />
+      <FailoverSection providers={providers.data ?? []} />
+      <BudgetGuardSection />
+      <AccelerationStatusSection />
     </div>
   );
 }
@@ -471,6 +474,267 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
               </div>
             );
           })}
+        </CardContent>
+      </Card>
+    </section>
+  );
+}
+
+function FailoverSection({ providers }: { providers: ProviderView[] }) {
+  const { t } = useTranslation();
+  const { settings, update } = useSettings();
+  if (!settings) return null;
+
+  const encode = (providerId: string, model: string) => `${providerId}::${model}`;
+  const fallbacks = settings.roleFallbacks ?? {};
+
+  return (
+    <section data-testid="model-failover-section">
+      <h2 className="text-lg font-semibold">{t("settings.models.failover.title")}</h2>
+      <p className="mb-3 mt-1 text-sm text-muted-foreground">{t("settings.models.failover.desc")}</p>
+      <Card>
+        <CardContent className="grid gap-4 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
+          {ROLES.map((role) => {
+            const current = fallbacks[role];
+            const value = current ? encode(current.providerId, current.model) : "";
+            const boundProvider = current
+              ? providers.find((p) => p.id === current.providerId)
+              : undefined;
+            const roleLabel = t(`settings.models.role.${role}`);
+            return (
+              <div key={role} className="contents">
+                <div>
+                  <Label htmlFor={`fallback-${role}`}>
+                    {t("settings.models.failover.label", { role: roleLabel })}
+                  </Label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Select
+                    id={`fallback-${role}`}
+                    value={value}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      update((prev) => {
+                        const nextFallbacks = { ...(prev.roleFallbacks ?? {}) };
+                        if (!nextVal) {
+                          delete nextFallbacks[role];
+                        } else {
+                          const [providerId, ...rest] = nextVal.split("::");
+                          nextFallbacks[role] = { providerId, model: rest.join("::") };
+                        }
+                        return { ...prev, roleFallbacks: nextFallbacks };
+                      });
+                    }}
+                  >
+                    <option value="">{t("settings.models.failover.none")}</option>
+                    {current && !boundProvider && (
+                      <option value={value}>{current.model}</option>
+                    )}
+                    {providers.map((p) => {
+                      const missingBoundInProvider =
+                        current &&
+                        current.providerId === p.id &&
+                        !p.models.some((m) => m.id === current.model);
+                      return (
+                        <optgroup key={p.id} label={p.name}>
+                          {missingBoundInProvider && (
+                            <option key={current.model} value={encode(p.id, current.model)}>
+                              {current.model}
+                            </option>
+                          )}
+                          {p.models.map((m) => (
+                            <option key={m.id} value={encode(p.id, m.id)}>
+                              {m.id}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
+                  </Select>
+                </div>
+              </div>
+            );
+          })}
+        </CardContent>
+      </Card>
+    </section>
+  );
+}
+
+function BudgetGuardSection() {
+  const { t } = useTranslation();
+  const { settings, update } = useSettings();
+  const [budgetDraft, setBudgetDraft] = useState<string | null>(null);
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+  const [budgetSaved, setBudgetSaved] = useState(false);
+
+  if (!settings) return null;
+
+  const budgetVal =
+    budgetDraft ?? (settings.monthlyBudgetCny != null ? String(settings.monthlyBudgetCny) : "");
+
+  const commitBudget = (raw: string) => {
+    setBudgetSaved(false);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setBudgetError(null);
+      setBudgetDraft(null);
+      if (settings.monthlyBudgetCny != null) {
+        update((prev) => ({ ...prev, monthlyBudgetCny: null }));
+        setBudgetSaved(true);
+      }
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setBudgetError(t("settings.models.budget.invalid"));
+      return;
+    }
+    setBudgetError(null);
+    setBudgetDraft(null);
+    update((prev) => ({ ...prev, monthlyBudgetCny: parsed }));
+    setBudgetSaved(true);
+  };
+
+  return (
+    <section data-testid="model-budget-section">
+      <div className="flex items-center gap-2">
+        <ShieldAlert className="size-4 text-amber-500" />
+        <h2 className="text-lg font-semibold">{t("settings.models.budget.title")}</h2>
+      </div>
+      <p className="mb-3 mt-1 text-sm text-muted-foreground">{t("settings.models.budget.desc")}</p>
+      <Card>
+        <CardContent className="flex flex-col gap-4 pt-5">
+          <div className="grid gap-3 sm:grid-cols-[200px_1fr] sm:items-center">
+            <Label htmlFor="monthly-budget-cny">{t("settings.models.budget.limitLabel")}</Label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="monthly-budget-cny"
+                type="number"
+                min="0"
+                step="1"
+                className="max-w-[220px]"
+                placeholder={t("settings.models.budget.limitPlaceholder")}
+                value={budgetVal}
+                onChange={(e) => {
+                  setBudgetDraft(e.target.value);
+                  setBudgetError(null);
+                  setBudgetSaved(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitBudget(budgetVal);
+                  }
+                }}
+              />
+              <Button type="button" size="sm" variant="outline" onClick={() => commitBudget(budgetVal)}>
+                {t("settings.models.budget.apply")}
+              </Button>
+              {settings.monthlyBudgetCny != null && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setBudgetDraft(null);
+                    setBudgetError(null);
+                    update((prev) => ({ ...prev, monthlyBudgetCny: null }));
+                    setBudgetSaved(true);
+                  }}
+                >
+                  {t("settings.models.budget.clear")}
+                </Button>
+              )}
+            </div>
+          </div>
+          {budgetError && (
+            <p role="alert" className="text-xs text-destructive">
+              {budgetError}
+            </p>
+          )}
+          {budgetSaved && !budgetError && (
+            <p className="text-xs text-emerald-600 dark:text-emerald-400">
+              {t("settings.models.budget.saved")}
+            </p>
+          )}
+          <div className="flex items-start gap-2.5">
+            <input
+              id="budget-hard-stop"
+              type="checkbox"
+              className="mt-1 accent-primary"
+              checked={Boolean(settings.budgetHardStop)}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                update((prev) => ({ ...prev, budgetHardStop: checked }));
+              }}
+            />
+            <div>
+              <Label htmlFor="budget-hard-stop" className="cursor-pointer">
+                {t("settings.models.budget.hardStopLabel")}
+              </Label>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t("settings.models.budget.hardStopHint")}
+              </p>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+    </section>
+  );
+}
+
+function AccelerationStatusSection() {
+  const { t } = useTranslation();
+  const sidecarQuery = useQuery({
+    queryKey: ["sidecarPing"],
+    queryFn: async () => {
+      try {
+        return (await api.sidecarPing()) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const info = sidecarQuery.data;
+  const ep = info?.executionProvider;
+
+  return (
+    <section data-testid="model-acceleration-section">
+      <div className="flex items-center gap-2">
+        <Cpu className="size-4 text-primary" />
+        <h2 className="text-lg font-semibold">{t("settings.models.acceleration.title")}</h2>
+      </div>
+      <p className="mb-3 mt-1 text-sm text-muted-foreground">
+        {t("settings.models.acceleration.desc")}
+      </p>
+      <Card>
+        <CardContent className="grid gap-3 pt-5 text-sm sm:grid-cols-[220px_1fr] sm:items-center">
+          <span className="text-muted-foreground">
+            {t("settings.models.acceleration.providerLabel")}
+          </span>
+          <div>
+            <Badge data-testid="sidecar-execution-provider">
+              {sidecarQuery.isLoading
+                ? t("settings.models.acceleration.detecting")
+                : ep || t("settings.models.acceleration.unavailable")}
+            </Badge>
+          </div>
+          <span className="text-muted-foreground">
+            {t("settings.models.acceleration.rerankerLabel")}
+          </span>
+          <div>
+            <Badge data-testid="sidecar-reranker-status">
+              {sidecarQuery.isLoading
+                ? t("settings.models.acceleration.detecting")
+                : info?.rerankerReady
+                  ? t("settings.models.acceleration.rerankerReady")
+                  : t("settings.models.acceleration.rerankerFallback")}
+            </Badge>
+          </div>
         </CardContent>
       </Card>
     </section>

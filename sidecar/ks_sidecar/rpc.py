@@ -45,6 +45,8 @@ def _handle_ping(
     _params: dict[str, Any],
     _emit_progress: ProgressFn | None = None,
 ) -> dict[str, Any]:
+    from ks_sidecar.embed import get_execution_provider  # noqa: PLC0415
+
     diag = get_model_diagnostics()
     return {
         "version": __version__,
@@ -52,6 +54,8 @@ def _handle_ping(
         "models_dir": diag["models_dir"],
         "bge_m3_ready": diag["bge_m3_ready"],
         "rapidocr_ready": diag["rapidocr_ready"],
+        "reranker_ready": diag["reranker_ready"],
+        "execution_provider": get_execution_provider(),
         "searched_model_paths": diag["searched_paths"],
     }
 
@@ -88,6 +92,15 @@ def _handle_embed(
     from ks_sidecar.embed import handle_embed  # noqa: PLC0415
 
     return handle_embed(params, emit_progress)
+
+
+def _handle_rerank(
+    params: dict[str, Any],
+    emit_progress: ProgressFn | None = None,
+) -> dict[str, Any]:
+    from ks_sidecar.rerank import handle_rerank  # noqa: PLC0415
+
+    return handle_rerank(params, emit_progress)
 
 
 def _handle_export_anki(
@@ -172,6 +185,7 @@ METHODS: dict[str, RpcHandler] = {
     "parse": _handle_parse,
     "ocr": _handle_ocr,
     "embed": _handle_embed,
+    "rerank": _handle_rerank,
     "export_anki": _handle_export_anki,
     "prepare_image": _handle_prepare_image,
     "download_models": handle_download_models,

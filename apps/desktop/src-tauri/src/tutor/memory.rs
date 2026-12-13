@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -5,12 +8,17 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::materials::import::{EMBEDDING_DIM, f32_slice_to_le_bytes};
 use crate::research::RESEARCH_LIBRARY_COURSE_ID;
+use crate::sidecar::EmbedParams;
+use crate::state::AppState;
 
 const MAX_MEMORY_CONTENT_CHARS: usize = 2_000;
 const MAX_MEMORY_KEY_CHARS: usize = 160;
 const MAX_UNPINNED_MEMORIES_PER_SCOPE: usize = 200;
 const MAX_LIST_LIMIT: usize = 100;
+const MEMORY_SEMANTIC_MAX_COSINE_DISTANCE: f64 = 0.72;
+const MEMORY_NEAR_DUP_JACCARD_THRESHOLD: f64 = 0.82;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -645,11 +653,106 @@ fn get_agent_memory_by_id(conn: &Connection, id: &str) -> AppResult<Option<Agent
     Ok(row)
 }
 
+fn delete_memory_vec_ids(conn: &Connection, ids: &[String]) {
+    for id in ids {
+        let _ = conn.execute("DELETE FROM memory_vec WHERE memory_id = ?1", [id]);
+    }
+}
+
+fn normalize_memory_key_for_dedup(key: &str) -> String {
+    key.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn normalize_content_for_dedup(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn content_shingles(compact: &str) -> HashSet<String> {
+    let chars: Vec<char> = compact.chars().collect();
+    if chars.is_empty() {
+        return HashSet::new();
+    }
+    if chars.len() <= 3 {
+        let mut set = HashSet::with_capacity(1);
+        set.insert(compact.to_string());
+        return set;
+    }
+    let mut set = HashSet::with_capacity(chars.len());
+    for win in chars.windows(3) {
+        set.insert(win.iter().collect());
+    }
+    set
+}
+
+fn content_similarity(a: &str, b: &str) -> f64 {
+    let ca = normalize_content_for_dedup(a);
+    let cb = normalize_content_for_dedup(b);
+    if ca.is_empty() || cb.is_empty() {
+        return 0.0;
+    }
+    if ca == cb {
+        return 1.0;
+    }
+    let sa = content_shingles(&ca);
+    let sb = content_shingles(&cb);
+    let inter = sa.intersection(&sb).count() as f64;
+    let union = sa.union(&sb).count() as f64;
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+fn is_near_duplicate_memory(existing: &AgentMemoryRecord, candidate: &AgentMemoryRecord) -> bool {
+    if existing.id == candidate.id {
+        return true;
+    }
+    let k1 = normalize_memory_key_for_dedup(&existing.memory_key);
+    let k2 = normalize_memory_key_for_dedup(&candidate.memory_key);
+    if !k1.is_empty() && k1 == k2 {
+        return true;
+    }
+    content_similarity(&existing.content, &candidate.content) >= MEMORY_NEAR_DUP_JACCARD_THRESHOLD
+}
+
 fn prune_excess_unpinned_memories(
     conn: &Connection,
     scope_kind: AgentMemoryScope,
     scope_id: &str,
 ) -> AppResult<()> {
+    let pruned_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM agent_memories
+             WHERE scope_kind = ?1
+               AND scope_id = ?2
+               AND pinned = 0
+               AND id NOT IN (
+                   SELECT id FROM agent_memories
+                   WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0
+                   ORDER BY updated_at DESC, id DESC
+                   LIMIT ?3
+               )",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                scope_kind.as_str(),
+                scope_id,
+                MAX_UNPINNED_MEMORIES_PER_SCOPE as i64
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if pruned_ids.is_empty() {
+        return Ok(());
+    }
     conn.execute(
         "DELETE FROM agent_memories
          WHERE scope_kind = ?1
@@ -667,6 +770,7 @@ fn prune_excess_unpinned_memories(
             MAX_UNPINNED_MEMORIES_PER_SCOPE as i64
         ],
     )?;
+    delete_memory_vec_ids(conn, &pruned_ids);
     Ok(())
 }
 
@@ -709,15 +813,35 @@ pub fn upsert_agent_memory(
     }
     let content = clamp_chars(trimmed_content, MAX_MEMORY_CONTENT_CHARS);
 
-    let memory_key = match input
+    let explicit_key = input
         .memory_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(k) => clamp_chars(k, MAX_MEMORY_KEY_CHARS),
-        None => derive_memory_key(category, &content),
-    };
+        .map(|k| clamp_chars(k, MAX_MEMORY_KEY_CHARS));
+
+    let mut memory_key = explicit_key
+        .clone()
+        .unwrap_or_else(|| derive_memory_key(category, &content));
+
+    // When key is auto-derived on a new insert, collapse near-duplicate content in the same
+    // (scope_kind, scope_id, category) onto the existing key to avoid memory drift.
+    if input.id.as_deref().map(str::trim).unwrap_or("").is_empty() && explicit_key.is_none() {
+        let mut stmt = conn.prepare(
+            "SELECT memory_key, content FROM agent_memories
+             WHERE scope_kind = ?1 AND scope_id = ?2 AND category = ?3
+             ORDER BY updated_at DESC LIMIT 32",
+        )?;
+        let rows = stmt.query_map(params![scope_kind.as_str(), &scope_id, category.as_str()], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows.flatten() {
+            if content_similarity(&row.1, &content) >= 0.90 {
+                memory_key = row.0;
+                break;
+            }
+        }
+    }
 
     let confidence = input
         .confidence
@@ -742,11 +866,23 @@ pub fn upsert_agent_memory(
             let pinned_val = i64::from(input.pinned.unwrap_or(existing.pinned));
             let eff_source = source_agent_id.clone().or(existing.source_agent_id);
             // Remove any conflicting row with the same (scope_kind, scope_id, memory_key) if id differs
+            let conflicting_ids: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM agent_memories
+                     WHERE scope_kind = ?1 AND scope_id = ?2 AND memory_key = ?3 AND id != ?4",
+                )?;
+                let rows = stmt.query_map(
+                    params![scope_kind.as_str(), &scope_id, &memory_key, existing_id],
+                    |r| r.get::<_, String>(0),
+                )?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
             conn.execute(
                 "DELETE FROM agent_memories
                  WHERE scope_kind = ?1 AND scope_id = ?2 AND memory_key = ?3 AND id != ?4",
                 params![scope_kind.as_str(), &scope_id, &memory_key, existing_id],
             )?;
+            delete_memory_vec_ids(conn, &conflicting_ids);
             conn.execute(
                 "UPDATE agent_memories
                  SET scope_kind = ?1,
@@ -856,6 +992,9 @@ pub fn delete_agent_memory(conn: &Connection, id: &str) -> AppResult<bool> {
         return Err(AppError::invalid_input("Memory id cannot be empty"));
     }
     let deleted = conn.execute("DELETE FROM agent_memories WHERE id = ?1", [trimmed])?;
+    if deleted > 0 {
+        delete_memory_vec_ids(conn, &[trimmed.to_string()]);
+    }
     Ok(deleted > 0)
 }
 
@@ -874,30 +1013,150 @@ pub fn clear_agent_memories(
             .to_string(),
     };
 
-    let deleted = if scope != AgentMemoryScope::Global && scope_id.is_empty() {
-        if keep_pinned {
-            conn.execute(
-                "DELETE FROM agent_memories WHERE scope_kind = ?1 AND pinned = 0",
-                [scope.as_str()],
-            )?
+    let (select_sql, delete_sql, binds): (&str, &str, Vec<SqlValue>) =
+        if scope != AgentMemoryScope::Global && scope_id.is_empty() {
+            if keep_pinned {
+                (
+                    "SELECT id FROM agent_memories WHERE scope_kind = ?1 AND pinned = 0",
+                    "DELETE FROM agent_memories WHERE scope_kind = ?1 AND pinned = 0",
+                    vec![SqlValue::Text(scope.as_str().to_string())],
+                )
+            } else {
+                (
+                    "SELECT id FROM agent_memories WHERE scope_kind = ?1",
+                    "DELETE FROM agent_memories WHERE scope_kind = ?1",
+                    vec![SqlValue::Text(scope.as_str().to_string())],
+                )
+            }
+        } else if keep_pinned {
+            (
+                "SELECT id FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0",
+                "DELETE FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0",
+                vec![
+                    SqlValue::Text(scope.as_str().to_string()),
+                    SqlValue::Text(scope_id.clone()),
+                ],
+            )
         } else {
-            conn.execute(
-                "DELETE FROM agent_memories WHERE scope_kind = ?1",
-                [scope.as_str()],
-            )?
-        }
-    } else if keep_pinned {
-        conn.execute(
-            "DELETE FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0",
-            params![scope.as_str(), &scope_id],
-        )?
-    } else {
-        conn.execute(
-            "DELETE FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2",
-            params![scope.as_str(), &scope_id],
-        )?
+            (
+                "SELECT id FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2",
+                "DELETE FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2",
+                vec![
+                    SqlValue::Text(scope.as_str().to_string()),
+                    SqlValue::Text(scope_id.clone()),
+                ],
+            )
+        };
+
+    let ids_to_delete: Vec<String> = {
+        let mut stmt = conn.prepare(select_sql)?;
+        let rows = stmt.query_map(params_from_iter(binds.iter().cloned()), |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
     };
+
+    let deleted = conn.execute(delete_sql, params_from_iter(binds))?;
+    if !ids_to_delete.is_empty() {
+        delete_memory_vec_ids(conn, &ids_to_delete);
+    }
     Ok(deleted)
+}
+
+pub fn upsert_memory_embedding(
+    conn: &Connection,
+    record: &AgentMemoryRecord,
+    embedding: &[f32],
+) -> AppResult<()> {
+    if embedding.len() != EMBEDDING_DIM {
+        return Err(AppError::invalid_input(format!(
+            "Memory embedding dim {} != expected {}",
+            embedding.len(),
+            EMBEDDING_DIM
+        )));
+    }
+    let emb_bytes = f32_slice_to_le_bytes(embedding);
+    conn.execute_batch("SAVEPOINT sp_upsert_memory_vec;")?;
+    let res: AppResult<()> = (|| {
+        conn.execute("DELETE FROM memory_vec WHERE memory_id = ?1", [&record.id])?;
+        conn.execute(
+            "INSERT INTO memory_vec (memory_id, scope_kind, scope_id, embedding)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                &record.id,
+                record.scope_kind.as_str(),
+                &record.scope_id,
+                &emb_bytes,
+            ],
+        )?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_upsert_memory_vec;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_upsert_memory_vec; RELEASE SAVEPOINT sp_upsert_memory_vec;",
+            );
+            Err(err)
+        }
+    }
+}
+
+pub async fn sync_memory_embedding_best_effort(
+    state: &Arc<AppState>,
+    record: &AgentMemoryRecord,
+) -> bool {
+    let embed_text = format!(
+        "[{}] {}: {}",
+        record.category.as_str(),
+        record.memory_key,
+        record.content
+    );
+    let resp = match state
+        .sidecar
+        .embed(EmbedParams {
+            texts: vec![embed_text],
+            batch_size: Some(1),
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log::debug!(
+                "Skipping memory_vec sync for '{}' (sidecar embed unavailable: {})",
+                record.id,
+                err.message
+            );
+            return false;
+        }
+    };
+    let Some(vec) = resp
+        .embeddings
+        .into_iter()
+        .next()
+        .filter(|v| v.len() == EMBEDDING_DIM)
+    else {
+        return false;
+    };
+    let Ok(conn) = state.db_write() else {
+        return false;
+    };
+    upsert_memory_embedding(&conn, record, &vec).is_ok()
+}
+
+pub async fn upsert_agent_memory_with_vec(
+    state: &Arc<AppState>,
+    input: AgentMemoryUpsertInput,
+) -> AppResult<AgentMemoryRecord> {
+    let saved = {
+        let conn = state.db_write()?;
+        upsert_agent_memory(&conn, input)?
+    };
+    let _ = sync_memory_embedding_best_effort(state, &saved).await;
+    Ok(saved)
 }
 
 pub fn touch_memory_access_counts(conn: &Connection, ids: &[String]) -> AppResult<()> {
@@ -974,6 +1233,278 @@ pub fn format_memories_for_prompt(
 
     let _ = touch_memory_access_counts(conn, &used_ids);
     Ok(lines.join("\n"))
+}
+
+fn format_selected_memories_lines(
+    records: &[AgentMemoryRecord],
+    max_chars: usize,
+) -> (String, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut used_ids = Vec::new();
+    let mut total_chars = 0usize;
+
+    for rec in records {
+        let pin_tag = if rec.pinned { " [PINNED]" } else { "" };
+        let line = format!(
+            "- [{}:{}{}] ({}) {}",
+            rec.scope_kind.as_str(),
+            rec.category.as_str(),
+            pin_tag,
+            rec.memory_key,
+            rec.content.replace('\n', " ")
+        );
+        let line_chars = line.chars().count() + 1;
+        if total_chars + line_chars > max_chars && !lines.is_empty() {
+            break;
+        }
+        if total_chars + line_chars > max_chars {
+            lines.push(clamp_chars(&line, max_chars));
+            used_ids.push(rec.id.clone());
+            break;
+        }
+        total_chars += line_chars;
+        lines.push(line);
+        used_ids.push(rec.id.clone());
+    }
+
+    (lines.join("\n"), used_ids)
+}
+
+fn has_memory_vectors_for_scope(
+    conn: &Connection,
+    scope: AgentMemoryScope,
+    scope_id: &str,
+) -> bool {
+    let scoped_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_vec WHERE scope_kind = ?1 AND scope_id = ?2)",
+            params![scope.as_str(), scope_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if scoped_exists || scope == AgentMemoryScope::Global {
+        return scoped_exists;
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_vec WHERE scope_kind = 'global' AND scope_id = '')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn search_memory_vec_scope(
+    conn: &Connection,
+    query_emb: &[f32],
+    scope: AgentMemoryScope,
+    scope_id: &str,
+    k: usize,
+) -> AppResult<Vec<(String, f64)>> {
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    let emb_bytes = f32_slice_to_le_bytes(query_emb);
+    let mut stmt = conn.prepare(
+        "SELECT memory_id, distance
+         FROM memory_vec
+         WHERE embedding MATCH ?1
+           AND k = ?2
+           AND scope_kind = ?3
+           AND scope_id = ?4
+         ORDER BY distance ASC",
+    )?;
+    let rows = stmt.query_map(
+        params![&emb_bytes, k as i64, scope.as_str(), scope_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn hydrate_memories_by_ids(
+    conn: &Connection,
+    ids: &[String],
+) -> AppResult<HashMap<String, AgentMemoryRecord>> {
+    let mut map = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql = format!(
+        "SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
+                confidence, pinned, access_count, created_at, updated_at
+         FROM agent_memories
+         WHERE id IN ({placeholders})"
+    );
+    let binds: Vec<SqlValue> = ids.iter().cloned().map(SqlValue::Text).collect();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(binds), map_memory_row)?;
+    for row in rows {
+        let rec = row?;
+        map.insert(rec.id.clone(), rec);
+    }
+    Ok(map)
+}
+
+/// Recalls the highest-signal memories for an agent turn by combining:
+/// 1. Pinned memories (scope-specific prioritized before global)
+/// 2. Semantic cosine-similarity hits from `memory_vec` for `query_text` (when sidecar embed is ready)
+/// 3. Recent fallback memories for the scope + global
+///
+/// Applies near-duplicate key/content conflict deduplication before formatting.
+pub async fn recall_relevant_memories(
+    state: &Arc<AppState>,
+    raw_scope_kind: &str,
+    raw_scope_id: &str,
+    query_text: &str,
+    max_chars: usize,
+) -> AppResult<String> {
+    if max_chars == 0 {
+        return Ok(String::new());
+    }
+
+    let (resolved_scope, resolved_id, pinned_records, recent_records, has_vecs) = {
+        let conn = state.db_read()?;
+        let (scope, sid) = resolve_memory_scope_for_context(&conn, raw_scope_kind, raw_scope_id);
+        let scope_id_opt = if scope == AgentMemoryScope::Global {
+            None
+        } else {
+            Some(sid.clone())
+        };
+        let pinned = list_agent_memories(
+            &conn,
+            Some(AgentMemoryListFilter {
+                scope_kind: Some(scope.as_str().to_string()),
+                scope_id: scope_id_opt.clone(),
+                include_global: Some(true),
+                pinned_only: Some(true),
+                limit: Some(24),
+                ..Default::default()
+            }),
+        )?;
+        let recent = list_agent_memories(
+            &conn,
+            Some(AgentMemoryListFilter {
+                scope_kind: Some(scope.as_str().to_string()),
+                scope_id: scope_id_opt,
+                include_global: Some(true),
+                limit: Some(32),
+                ..Default::default()
+            }),
+        )?;
+        let has_vecs = has_memory_vectors_for_scope(&conn, scope, &sid);
+        (scope, sid, pinned, recent, has_vecs)
+    };
+
+    if pinned_records.is_empty() && recent_records.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut semantic_records: Vec<AgentMemoryRecord> = Vec::new();
+    let trimmed_query = query_text.trim();
+    if has_vecs && !trimmed_query.is_empty() {
+        let clamped_q = clamp_chars(trimmed_query, 512);
+        if let Ok(resp) = state
+            .sidecar
+            .embed(EmbedParams {
+                texts: vec![clamped_q],
+                batch_size: Some(1),
+            })
+            .await
+            && let Some(query_emb) = resp
+                .embeddings
+                .into_iter()
+                .next()
+                .filter(|v| v.len() == EMBEDDING_DIM)
+        {
+            let conn = state.db_read()?;
+            let mut scored_hits: Vec<(String, f64)> = Vec::new();
+            if let Ok(scoped_hits) =
+                search_memory_vec_scope(&conn, &query_emb, resolved_scope, &resolved_id, 16)
+            {
+                for (mid, dist) in scoped_hits {
+                    if dist <= MEMORY_SEMANTIC_MAX_COSINE_DISTANCE {
+                        // Slight preference for scope-specific memory over global on near ties
+                        let adjusted = if resolved_scope == AgentMemoryScope::Global {
+                            dist
+                        } else {
+                            (dist - 0.02).max(0.0)
+                        };
+                        scored_hits.push((mid, adjusted));
+                    }
+                }
+            }
+            if resolved_scope != AgentMemoryScope::Global
+                && let Ok(global_hits) =
+                    search_memory_vec_scope(&conn, &query_emb, AgentMemoryScope::Global, "", 8)
+            {
+                for (mid, dist) in global_hits {
+                    if dist <= MEMORY_SEMANTIC_MAX_COSINE_DISTANCE {
+                        scored_hits.push((mid, dist));
+                    }
+                }
+            }
+            scored_hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let ids: Vec<String> = scored_hits.iter().map(|(id, _)| id.clone()).collect();
+            if let Ok(mut hydrated) = hydrate_memories_by_ids(&conn, &ids) {
+                for (mid, _) in scored_hits {
+                    if let Some(rec) = hydrated.remove(&mid) {
+                        semantic_records.push(rec);
+                    }
+                }
+            }
+        }
+    }
+
+    // Prioritize scope-specific before global within pinned & recent buckets
+    let sort_scope_first = |items: &mut Vec<AgentMemoryRecord>| {
+        items.sort_by(|a, b| {
+            let a_is_scoped = a.scope_kind != AgentMemoryScope::Global;
+            let b_is_scoped = b.scope_kind != AgentMemoryScope::Global;
+            b_is_scoped
+                .cmp(&a_is_scoped)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    };
+    let mut pinned_sorted = pinned_records;
+    let mut recent_sorted = recent_records;
+    sort_scope_first(&mut pinned_sorted);
+    sort_scope_first(&mut recent_sorted);
+
+    // Combine: Pinned -> Semantic Hits -> Recent Fallback with conflict/near-duplicate dedup
+    let mut selected: Vec<AgentMemoryRecord> = Vec::with_capacity(24);
+    for rec in pinned_sorted
+        .into_iter()
+        .chain(semantic_records)
+        .chain(recent_sorted)
+    {
+        if selected.len() >= 24 {
+            break;
+        }
+        if selected
+            .iter()
+            .any(|existing| is_near_duplicate_memory(existing, &rec))
+        {
+            continue;
+        }
+        selected.push(rec);
+    }
+
+    if selected.is_empty() {
+        return Ok(String::new());
+    }
+
+    let (formatted, used_ids) = format_selected_memories_lines(&selected, max_chars);
+    if !used_ids.is_empty()
+        && let Ok(conn) = state.db_write()
+    {
+        let _ = touch_memory_access_counts(&conn, &used_ids);
+    }
+    Ok(formatted)
 }
 
 #[cfg(test)]
@@ -1223,5 +1754,262 @@ mod tests {
         .unwrap();
         assert_eq!(merged.id, m2.id);
         assert!(get_agent_memory_by_id(&conn, &m1.id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn semantic_memory_recall_combines_pinned_vec_hits_dedup_and_cleans_memory_vec() {
+        use std::sync::Mutex;
+        use futures_util::future::BoxFuture;
+        use tempfile::tempdir;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::llm::gateway::LlmGateway;
+        use crate::secrets::MemoryStore;
+        use crate::sidecar::{
+            DocTree, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrParams, OcrResponse,
+            ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+        };
+
+        struct MemoryEmbedSidecar {
+            fail: bool,
+        }
+
+        fn mem_vec(text: &str) -> Vec<f32> {
+            let mut v = vec![0.0_f32; EMBEDDING_DIM];
+            let lower = text.to_lowercase();
+            if lower.contains("kalman") || lower.contains("state estimation") {
+                v[0] = 1.0;
+            } else if lower.contains("fourier") || lower.contains("fft") {
+                v[1] = 1.0;
+            } else {
+                v[2] = 1.0;
+            }
+            v
+        }
+
+        impl SidecarClient for MemoryEmbedSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async { Ok(SidecarInfo::default()) })
+            }
+            fn parse(
+                &self,
+                _params: ParseParams,
+                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                let fail = self.fail;
+                Box::pin(async move {
+                    if fail {
+                        return Err(AppError::embed_failed("sidecar offline"));
+                    }
+                    Ok(EmbedResponse {
+                        embeddings: params.texts.iter().map(|t| mem_vec(t)).collect(),
+                        dim: EMBEDDING_DIM,
+                    })
+                })
+            }
+            fn export_anki(
+                &self,
+                _params: ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(MemoryEmbedSidecar { fail: false }),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+
+        // 1. Pinned global preference
+        let pinned = upsert_agent_memory_with_vec(
+            &state,
+            AgentMemoryUpsertInput {
+                id: None,
+                scope_kind: "global".to_string(),
+                scope_id: None,
+                category: Some("preference".to_string()),
+                memory_key: Some("notation_style".to_string()),
+                content: "Always show matrix dimensions explicitly.".to_string(),
+                source_agent_id: None,
+                confidence: Some(0.95),
+                pinned: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 2. Older semantic target (Kalman filter)
+        let kalman = upsert_agent_memory_with_vec(
+            &state,
+            AgentMemoryUpsertInput {
+                id: None,
+                scope_kind: "course".to_string(),
+                scope_id: Some("c_ctrl".to_string()),
+                category: Some("finding".to_string()),
+                memory_key: Some("kalman_gain".to_string()),
+                content: "Kalman filter gain balances process covariance and measurement noise.".to_string(),
+                source_agent_id: None,
+                confidence: Some(0.9),
+                pinned: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 3. Near-duplicate key in global scope that conflicts with scoped kalman_gain
+        let _global_dup = upsert_agent_memory_with_vec(
+            &state,
+            AgentMemoryUpsertInput {
+                id: None,
+                scope_kind: "global".to_string(),
+                scope_id: None,
+                category: Some("finding".to_string()),
+                memory_key: Some("Kalman-Gain".to_string()),
+                content: "Older generic global note about Kalman filter gain.".to_string(),
+                source_agent_id: None,
+                confidence: Some(0.7),
+                pinned: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+        // 4. Newer unrelated memory (Fourier) so recent-only ordering would put Fourier ahead of Kalman
+        let fourier = upsert_agent_memory_with_vec(
+            &state,
+            AgentMemoryUpsertInput {
+                id: None,
+                scope_kind: "course".to_string(),
+                scope_id: Some("c_ctrl".to_string()),
+                category: Some("finding".to_string()),
+                memory_key: Some("fft_butterfly".to_string()),
+                content: "Fast Fourier Transform splits DFT into even and odd terms.".to_string(),
+                source_agent_id: None,
+                confidence: Some(0.85),
+                pinned: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute(
+                "UPDATE agent_memories SET updated_at = updated_at + 10000 WHERE id = ?1",
+                [&fourier.id],
+            )
+            .unwrap();
+            let vec_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM memory_vec", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(vec_count, 4);
+        }
+
+        // Recall with query about Kalman state estimation -> pinned first, then Kalman semantic hit BEFORE newer Fourier,
+        // and global conflicting duplicate key is deduplicated!
+        let recalled = recall_relevant_memories(
+            &state,
+            "course",
+            "c_ctrl",
+            "How does state estimation with Kalman covariance work?",
+            4000,
+        )
+        .await
+        .unwrap();
+        let idx_pinned = recalled.find("notation_style").expect("pinned memory missing");
+        let idx_kalman = recalled.find("kalman_gain").expect("semantic kalman memory missing");
+        let idx_fourier = recalled.find("fft_butterfly").expect("recent fallback missing");
+        assert!(idx_pinned < idx_kalman, "pinned should precede semantic: {recalled}");
+        assert!(idx_kalman < idx_fourier, "semantic hit should precede newer unrelated memory: {recalled}");
+        assert!(!recalled.contains("Older generic global note"), "near-duplicate key must be deduplicated: {recalled}");
+
+        // Delete & clear remove rows from memory_vec cleanly
+        {
+            let conn = state.db_write().unwrap();
+            assert!(delete_agent_memory(&conn, &kalman.id).unwrap());
+            let left_kalman: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_vec WHERE memory_id = ?1",
+                    [&kalman.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left_kalman, 0);
+
+            clear_agent_memories(&conn, "course", Some("c_ctrl"), true).unwrap();
+            let left_fourier: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_vec WHERE memory_id = ?1",
+                    [&fourier.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left_fourier, 0);
+
+            // Pinned global memory vec remains intact
+            let left_pinned: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_vec WHERE memory_id = ?1",
+                    [&pinned.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left_pinned, 1);
+        }
+
+        // Offline sidecar degrades gracefully without failing upsert or recall
+        let conn_offline = open_memory().unwrap();
+        let http2 = reqwest::Client::new();
+        let state_offline = Arc::new(AppState {
+            db: Mutex::new(conn_offline),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http2.clone(),
+            llm: Arc::new(LlmGateway::new(http2)),
+            streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(MemoryEmbedSidecar { fail: true }),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+        let saved_offline = upsert_agent_memory_with_vec(
+            &state_offline,
+            AgentMemoryUpsertInput {
+                id: None,
+                scope_kind: "global".to_string(),
+                scope_id: None,
+                category: Some("preference".to_string()),
+                memory_key: Some("offline_pref".to_string()),
+                content: "Concise bullet summaries.".to_string(),
+                source_agent_id: None,
+                confidence: Some(0.9),
+                pinned: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_offline.memory_key, "offline_pref");
+        let recalled_offline = recall_relevant_memories(&state_offline, "global", "", "summaries", 1000)
+            .await
+            .unwrap();
+        assert!(recalled_offline.contains("offline_pref"));
     }
 }

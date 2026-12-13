@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -12,9 +12,9 @@ use crate::llm::openai_compat::OpenAICompatibleProvider;
 use crate::llm::repair::complete_json_with_repair_opts;
 use crate::llm::transport::{ByteStream, DirectHttpTransport, Transport, TransportRequest, TransportResponse};
 use crate::llm::{
-    ChatMessage, ChatProvider, ChatRole, ModelCaps, TextCompletionRequest, ToolCall,
-    ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse, ToolStreamEvent,
-    emit_tool_completion_as_stream_events,
+    ChatMessage, ChatProvider, ChatRole, CompletionResponse, ModelCaps, TextCompletionRequest,
+    ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse,
+    ToolStreamEvent, emit_tool_completion_as_stream_events,
 };
 use crate::providers::{ProviderConfig, ProviderKind};
 
@@ -335,11 +335,42 @@ pub async fn send_stream_with_retry_limited(
     Err(AppError::unknown("Stream retry loop terminated unexpectedly"))
 }
 
+#[derive(Debug, Clone)]
+pub struct CircuitBreakerConfig {
+    pub failure_threshold: u32,
+    pub cooldown: Duration,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 3,
+            cooldown: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProviderCircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+/// Returns true for transient provider/transport failures (429 rate limit, network error,
+/// 408/5xx HTTP status) eligible for circuit-breaker tracking and automatic failover.
+/// Never fails over on auth (401/403), cancellation, invalid input, or budget_exceeded.
+pub fn is_failover_eligible_error(err: &AppError) -> bool {
+    let (retryable, _) = is_retryable_stream_err(err);
+    retryable
+}
+
 pub struct LlmGateway {
     transport: Arc<dyn Transport>,
     retry: RetryConfig,
     default_concurrency: usize,
     limiters: Mutex<HashMap<String, Arc<Semaphore>>>,
+    circuit_breaker: CircuitBreakerConfig,
+    circuits: Mutex<HashMap<String, ProviderCircuitState>>,
 }
 
 impl LlmGateway {
@@ -349,6 +380,8 @@ impl LlmGateway {
             retry: RetryConfig::default(),
             default_concurrency: 5,
             limiters: Mutex::new(HashMap::new()),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            circuits: Mutex::new(HashMap::new()),
         }
     }
 
@@ -362,6 +395,65 @@ impl LlmGateway {
             retry,
             default_concurrency: default_concurrency.max(1),
             limiters: Mutex::new(HashMap::new()),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            circuits: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_circuit_breaker(mut self, cfg: CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = CircuitBreakerConfig {
+            failure_threshold: cfg.failure_threshold.max(1),
+            cooldown: cfg.cooldown,
+        };
+        self
+    }
+
+    pub fn is_provider_circuit_open(&self, provider_id: &str) -> bool {
+        let mut map = self
+            .circuits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(state) = map.get_mut(provider_id) else {
+            return false;
+        };
+        if let Some(until) = state.open_until {
+            if Instant::now() < until {
+                return true;
+            }
+            // Cooldown elapsed: allow half-open probe
+            state.open_until = None;
+            state.consecutive_failures = 0;
+        }
+        false
+    }
+
+    pub fn record_provider_success(&self, provider_id: &str) {
+        let mut map = self
+            .circuits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(provider_id);
+    }
+
+    pub fn record_provider_failure(&self, provider_id: &str, err: &AppError) {
+        if !is_failover_eligible_error(err) {
+            return;
+        }
+        let mut map = self
+            .circuits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = map.entry(provider_id.to_string()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= self.circuit_breaker.failure_threshold {
+            let until = Instant::now() + self.circuit_breaker.cooldown;
+            entry.open_until = Some(until);
+            log::warn!(
+                "Circuit breaker opened for provider '{}' after {} consecutive transient failures (cooldown={}s)",
+                provider_id,
+                entry.consecutive_failures,
+                self.circuit_breaker.cooldown.as_secs()
+            );
         }
     }
 
@@ -559,6 +651,213 @@ impl LlmGateway {
         let resp = complete_with_tools_json_fallback(provider, &req, caps.json, &cancel).await?;
         emit_tool_completion_as_stream_events(&resp, &tx);
         Ok(resp)
+    }
+
+    /// Executes `complete_text` with per-provider circuit breaking and automatic failover to
+    /// an optional backup `(provider, model)` on transient 429/5xx/network errors.
+    /// Returns `(response, used_fallback)`.
+    pub async fn complete_text_with_failover(
+        &self,
+        primary: &dyn ChatProvider,
+        fallback: Option<(&dyn ChatProvider, &str)>,
+        req: TextCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<(CompletionResponse, bool)> {
+        if let Some((fb_prov, fb_model)) = fallback
+            && self.is_provider_circuit_open(primary.id())
+        {
+            log::warn!(
+                "Circuit open for primary provider '{}'; routing directly to fallback '{}' ({})",
+                primary.id(),
+                fb_prov.id(),
+                fb_model
+            );
+            let mut fb_req = req;
+            fb_req.model = fb_model.to_string();
+            let res = fb_prov.complete_text(fb_req, cancel).await;
+            match &res {
+                Ok(_) => self.record_provider_success(fb_prov.id()),
+                Err(e) => self.record_provider_failure(fb_prov.id(), e),
+            }
+            return res.map(|r| (r, true));
+        }
+
+        match primary.complete_text(req.clone(), cancel.clone()).await {
+            Ok(resp) => {
+                self.record_provider_success(primary.id());
+                Ok((resp, false))
+            }
+            Err(err) => {
+                self.record_provider_failure(primary.id(), &err);
+                if is_failover_eligible_error(&err)
+                    && let Some((fb_prov, fb_model)) = fallback
+                {
+                    log::warn!(
+                        "Primary provider '{}' failed with transient error ({}: {}); failing over to '{}' ({})",
+                        primary.id(),
+                        err.code,
+                        err.message,
+                        fb_prov.id(),
+                        fb_model
+                    );
+                    let mut fb_req = req;
+                    fb_req.model = fb_model.to_string();
+                    let res = fb_prov.complete_text(fb_req, cancel).await;
+                    match &res {
+                        Ok(_) => self.record_provider_success(fb_prov.id()),
+                        Err(e) => self.record_provider_failure(fb_prov.id(), e),
+                    }
+                    return res.map(|r| (r, true));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Executes `complete_with_tools` with circuit breaking and automatic failover to an optional
+    /// backup `(provider, model)` on transient errors. Returns `(response, used_fallback)`.
+    pub async fn complete_with_tools_with_failover(
+        &self,
+        primary: &dyn ChatProvider,
+        fallback: Option<(&dyn ChatProvider, &str)>,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<(ToolCompletionResponse, bool)> {
+        if let Some((fb_prov, fb_model)) = fallback
+            && self.is_provider_circuit_open(primary.id())
+        {
+            log::warn!(
+                "Circuit open for primary provider '{}'; routing tool completion to fallback '{}' ({})",
+                primary.id(),
+                fb_prov.id(),
+                fb_model
+            );
+            let mut fb_req = req;
+            fb_req.model = fb_model.to_string();
+            let res = self.complete_with_tools(fb_prov, fb_req, cancel).await;
+            match &res {
+                Ok(_) => self.record_provider_success(fb_prov.id()),
+                Err(e) => self.record_provider_failure(fb_prov.id(), e),
+            }
+            return res.map(|r| (r, true));
+        }
+
+        match self
+            .complete_with_tools(primary, req.clone(), cancel.clone())
+            .await
+        {
+            Ok(resp) => {
+                self.record_provider_success(primary.id());
+                Ok((resp, false))
+            }
+            Err(err) => {
+                self.record_provider_failure(primary.id(), &err);
+                if is_failover_eligible_error(&err)
+                    && let Some((fb_prov, fb_model)) = fallback
+                {
+                    log::warn!(
+                        "Primary provider '{}' tool completion failed ({}: {}); failing over to '{}' ({})",
+                        primary.id(),
+                        err.code,
+                        err.message,
+                        fb_prov.id(),
+                        fb_model
+                    );
+                    let mut fb_req = req;
+                    fb_req.model = fb_model.to_string();
+                    let res = self.complete_with_tools(fb_prov, fb_req, cancel).await;
+                    match &res {
+                        Ok(_) => self.record_provider_success(fb_prov.id()),
+                        Err(e) => self.record_provider_failure(fb_prov.id(), e),
+                    }
+                    return res.map(|r| (r, true));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Executes `stream_with_tools` with circuit breaking and automatic failover to an optional
+    /// backup `(provider, model)` when the primary circuit is open or fails transiently BEFORE
+    /// emitting any stream output deltas. Returns `(response, used_fallback)`.
+    pub async fn stream_with_tools_with_failover(
+        &self,
+        primary: &dyn ChatProvider,
+        fallback: Option<(&dyn ChatProvider, &str)>,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<(ToolCompletionResponse, bool)> {
+        if let Some((fb_prov, fb_model)) = fallback
+            && self.is_provider_circuit_open(primary.id())
+        {
+            log::warn!(
+                "Circuit open for primary provider '{}'; routing tool stream to fallback '{}' ({})",
+                primary.id(),
+                fb_prov.id(),
+                fb_model
+            );
+            let mut fb_req = req;
+            fb_req.model = fb_model.to_string();
+            let res = self.stream_with_tools(fb_prov, fb_req, cancel, tx).await;
+            match &res {
+                Ok(_) => self.record_provider_success(fb_prov.id()),
+                Err(e) => self.record_provider_failure(fb_prov.id(), e),
+            }
+            return res.map(|r| (r, true));
+        }
+
+        let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+        let mut emitted_any = false;
+        let fwd = async {
+            while let Some(ev) = inner_rx.recv().await {
+                if matches!(
+                    ev,
+                    ToolStreamEvent::TextDelta(_)
+                        | ToolStreamEvent::ReasoningDelta(_)
+                        | ToolStreamEvent::ToolCallDelta { .. }
+                ) {
+                    emitted_any = true;
+                }
+                let _ = tx.send(ev);
+            }
+        };
+        let (primary_res, ()) = tokio::join!(
+            self.stream_with_tools(primary, req.clone(), cancel.clone(), inner_tx),
+            fwd
+        );
+
+        match primary_res {
+            Ok(resp) => {
+                self.record_provider_success(primary.id());
+                Ok((resp, false))
+            }
+            Err(err) => {
+                self.record_provider_failure(primary.id(), &err);
+                if !emitted_any
+                    && is_failover_eligible_error(&err)
+                    && let Some((fb_prov, fb_model)) = fallback
+                {
+                    log::warn!(
+                        "Primary provider '{}' stream failed before output ({}: {}); failing over to '{}' ({})",
+                        primary.id(),
+                        err.code,
+                        err.message,
+                        fb_prov.id(),
+                        fb_model
+                    );
+                    let mut fb_req = req;
+                    fb_req.model = fb_model.to_string();
+                    let res = self.stream_with_tools(fb_prov, fb_req, cancel, tx).await;
+                    match &res {
+                        Ok(_) => self.record_provider_success(fb_prov.id()),
+                        Err(e) => self.record_provider_failure(fb_prov.id(), e),
+                    }
+                    return res.map(|r| (r, true));
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1862,5 +2161,198 @@ mod tests {
             ev2.push(ev);
         }
         assert!(ev2.contains(&ToolStreamEvent::TextDelta("Fallback stream answer".to_string())));
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_opens_after_transient_failures_fails_over_and_recovers_after_cooldown() {
+        let primary_srv = MockServer::start().await;
+        let backup_srv = MockServer::start().await;
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+
+        // Primary fails twice with 503, then recovers on call 3 (after cooldown)
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&primary_calls),
+                responses: vec![
+                    (503, None, "service unavailable".to_string()),
+                    (429, Some("0"), "rate limited".to_string()),
+                    (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "choices": [{"message": {"content": "from-primary-recovered"}}],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+                        })
+                        .to_string(),
+                    ),
+                ],
+            })
+            .mount(&primary_srv)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&backup_calls),
+                responses: vec![(
+                    200,
+                    None,
+                    serde_json::json!({
+                        "choices": [{"message": {"content": "from-backup"}}],
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 2}
+                    })
+                    .to_string(),
+                )],
+            })
+            .mount(&backup_srv)
+            .await;
+
+        let gw = LlmGateway::with_transport(
+            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            RetryConfig::no_retry(),
+            4,
+        )
+        .with_circuit_breaker(CircuitBreakerConfig {
+            failure_threshold: 2,
+            cooldown: Duration::from_millis(80),
+        });
+
+        let primary = gw.provider_for(&cfg_for("p-prim", &primary_srv.uri()), HashMap::new());
+        let backup = gw.provider_for(&cfg_for("p-back", &backup_srv.uri()), HashMap::new());
+
+        let make_req = || TextCompletionRequest {
+            model: "primary-model".to_string(),
+            messages: vec![ChatMessage::user("hello")],
+            json_mode: false,
+            temperature: None,
+            max_tokens: None,
+        };
+
+        // Call 1: Primary 503 -> automatic failover to backup (failures=1, circuit still closed)
+        let (r1, used_fb1) = gw
+            .complete_text_with_failover(
+                primary.as_ref(),
+                Some((backup.as_ref(), "backup-model")),
+                make_req(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(used_fb1);
+        assert_eq!(r1.content, "from-backup");
+        assert!(!gw.is_provider_circuit_open("p-prim"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+
+        // Call 2: Primary 429 -> automatic failover to backup (failures=2 -> circuit OPENS!)
+        let (r2, used_fb2) = gw
+            .complete_text_with_failover(
+                primary.as_ref(),
+                Some((backup.as_ref(), "backup-model")),
+                make_req(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(used_fb2);
+        assert_eq!(r2.content, "from-backup");
+        assert!(gw.is_provider_circuit_open("p-prim"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+
+        // Call 3 (during cooldown): skips primary completely and goes straight to backup!
+        let (r3, used_fb3) = gw
+            .complete_text_with_failover(
+                primary.as_ref(),
+                Some((backup.as_ref(), "backup-model")),
+                make_req(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(used_fb3);
+        assert_eq!(r3.content, "from-backup");
+        assert_eq!(
+            primary_calls.load(Ordering::SeqCst),
+            2,
+            "open circuit must bypass primary during cooldown"
+        );
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 3);
+
+        // Wait for cooldown to expire -> half-open probe hits primary, succeeds, and closes circuit!
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (r4, used_fb4) = gw
+            .complete_text_with_failover(
+                primary.as_ref(),
+                Some((backup.as_ref(), "backup-model")),
+                make_req(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!used_fb4);
+        assert_eq!(r4.content, "from-primary-recovered");
+        assert!(!gw.is_provider_circuit_open("p-prim"));
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn auth_error_never_fails_over_or_trips_circuit_breaker() {
+        let primary_srv = MockServer::start().await;
+        let backup_srv = MockServer::start().await;
+        let backup_calls = Arc::new(AtomicUsize::new(0));
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("bad api key"))
+            .mount(&primary_srv)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::clone(&backup_calls),
+                responses: vec![(
+                    200,
+                    None,
+                    serde_json::json!({
+                        "choices": [{"message": {"content": "should-not-run"}}]
+                    })
+                    .to_string(),
+                )],
+            })
+            .mount(&backup_srv)
+            .await;
+
+        let gw = LlmGateway::with_transport(
+            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            RetryConfig::no_retry(),
+            4,
+        )
+        .with_circuit_breaker(CircuitBreakerConfig {
+            failure_threshold: 1,
+            cooldown: Duration::from_secs(30),
+        });
+
+        let primary = gw.provider_for(&cfg_for("p-auth", &primary_srv.uri()), HashMap::new());
+        let backup = gw.provider_for(&cfg_for("p-back", &backup_srv.uri()), HashMap::new());
+
+        let err = gw
+            .complete_text_with_failover(
+                primary.as_ref(),
+                Some((backup.as_ref(), "backup-model")),
+                TextCompletionRequest {
+                    model: "m".to_string(),
+                    messages: vec![ChatMessage::user("hi")],
+                    json_mode: false,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "auth");
+        assert!(!gw.is_provider_circuit_open("p-auth"));
+        assert_eq!(backup_calls.load(Ordering::SeqCst), 0);
     }
 }

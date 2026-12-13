@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 use crate::materials::import::{EMBEDDING_DIM, f32_slice_to_le_bytes};
-use crate::sidecar::EmbedParams;
+use crate::sidecar::{EmbedParams, RerankParams};
 use crate::state::AppState;
 
 const RRF_K: f64 = 60.0;
@@ -25,6 +25,11 @@ const HYBRID_SEARCH_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_CACHED_QUERY_BYTES: usize = 1024;
 const LEXICAL_INDEX_CACHE_CAP: usize = 512;
 const LEXICAL_INDEX_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const RERANK_CANDIDATE_CAP: usize = 32;
+const RERANK_DOC_MAX_CHARS: usize = 1_200;
+const MAX_NEIGHBOR_CONTEXT_CHARS: usize = 600;
+const MAX_CENTER_CONTEXT_CHARS: usize = 1_200;
+const MAX_CONTEXT_WINDOW_CHARS: usize = 2_400;
 
 type QueryCacheKey = (PathBuf, usize, u64, usize, String);
 type HybridSearchCacheKey = (String, usize, u64, [u8; 32], String, usize);
@@ -792,6 +797,8 @@ pub struct SearchHit {
     pub page_end: i32,
     pub bbox_json: Option<String>,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<String>,
     pub score: f64,
 }
 
@@ -1697,6 +1704,92 @@ fn build_snippet(text: &str, query: &str, max_chars: usize) -> String {
     out
 }
 
+fn bound_context_segment(raw: &str, max_chars: usize, keep_tail: bool) -> String {
+    let cleaned = clean_snippet_text(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    if keep_tail {
+        let start_char = chars.len() - max_chars;
+        let start_byte = chars[start_char].0;
+        format!("…{}", trimmed[start_byte..].trim())
+    } else {
+        let end_byte = chars[max_chars].0;
+        format!("{}…", trimmed[..end_byte].trim())
+    }
+}
+
+fn build_context_window(
+    prev_text: Option<&str>,
+    center_text: &str,
+    next_text: Option<&str>,
+) -> Option<String> {
+    let center = bound_context_segment(center_text, MAX_CENTER_CONTEXT_CHARS, false);
+    if center.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if let Some(prev) = prev_text {
+        let seg = bound_context_segment(prev, MAX_NEIGHBOR_CONTEXT_CHARS, true);
+        if !seg.is_empty() {
+            parts.push(seg);
+        }
+    }
+    parts.push(center);
+    if let Some(next) = next_text {
+        let seg = bound_context_segment(next, MAX_NEIGHBOR_CONTEXT_CHARS, false);
+        if !seg.is_empty() {
+            parts.push(seg);
+        }
+    }
+    let combined = parts.join("\n\n");
+    if combined.chars().count() <= MAX_CONTEXT_WINDOW_CHARS {
+        Some(combined)
+    } else {
+        Some(bound_context_segment(&combined, MAX_CONTEXT_WINDOW_CHARS, false))
+    }
+}
+
+fn fetch_adjacent_section_chunks(
+    conn: &Connection,
+    targets: &[(String, i64)],
+) -> AppResult<HashMap<(String, i64), String>> {
+    let mut neighbors: HashMap<(String, i64), String> = HashMap::new();
+    if targets.is_empty() {
+        return Ok(neighbors);
+    }
+    let mut seen_targets: HashSet<(&str, i64)> = HashSet::with_capacity(targets.len());
+    let mut stmt = conn.prepare(
+        "SELECT ord, text
+         FROM chunk
+         WHERE section_id = ?1
+           AND ord IN (?2, ?3)
+         ORDER BY ord ASC",
+    )?;
+    for (section_id, ord) in targets {
+        if !seen_targets.insert((section_id.as_str(), *ord)) {
+            continue;
+        }
+        let prev_ord = ord.saturating_sub(1);
+        let next_ord = ord.saturating_add(1);
+        let rows = stmt.query_map(rusqlite::params![section_id, prev_ord, next_ord], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (n_ord, n_text) = row?;
+            if n_ord != *ord {
+                neighbors.insert((section_id.clone(), n_ord), n_text);
+            }
+        }
+    }
+    Ok(neighbors)
+}
+
 pub async fn rag_search(
     state: &Arc<AppState>,
     query: String,
@@ -1945,7 +2038,12 @@ pub async fn rag_search_materials(
         let min_keep = top_score * 0.32;
         ranked.retain(|(id, sc)| *sc >= min_keep || lexical_ids.contains(id));
     }
-    ranked.truncate(limit);
+
+    let rerank_pool_len = (limit.saturating_mul(3))
+        .clamp(12, RERANK_CANDIDATE_CAP)
+        .max(limit)
+        .min(ranked.len());
+    ranked.truncate(rerank_pool_len);
 
     type RawHydratedChunk = (
         String,
@@ -1957,6 +2055,7 @@ pub async fn rag_search_materials(
         i32,
         Option<String>,
         String,
+        i64,
     );
     let mut hydrated_by_id: HashMap<String, RawHydratedChunk> = HashMap::with_capacity(ranked.len());
     {
@@ -1965,7 +2064,7 @@ pub async fn rag_search_materials(
             let placeholders = build_placeholders(batch.len());
             let sql = format!(
                 "SELECT c.id, c.material_id, m.title, m.course_id, c.section_id, s.title,
-                        c.page_start, c.page_end, c.bbox_json, c.text
+                        c.page_start, c.page_end, c.bbox_json, c.text, c.ord
                  FROM chunk c
                  JOIN section s ON s.id = c.section_id
                  JOIN material m ON m.id = c.material_id
@@ -1986,6 +2085,7 @@ pub async fn rag_search_materials(
                         r.get::<_, i32>(7)?,
                         r.get::<_, Option<String>>(8)?,
                         r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)?,
                     ),
                 ))
             })?;
@@ -1995,6 +2095,87 @@ pub async fn rag_search_materials(
             }
         }
     }
+
+    // Optional cross-encoder reranking stage on top RRF candidates.
+    // Only blends scores when sidecar reports `used_model == true`; pure RRF order & scores
+    // remain 100% deterministic when reranker weights are absent or unavailable.
+    let rerank_count = ranked.len().min(RERANK_CANDIDATE_CAP);
+    if rerank_count > 1 {
+        let mut rerank_docs = Vec::with_capacity(rerank_count);
+        let mut all_present = true;
+        for (cid, _) in &ranked[..rerank_count] {
+            if let Some((_, _, _, _, sec_title, _, _, _, text, _)) = hydrated_by_id.get(cid) {
+                let combined = if sec_title.trim().is_empty() {
+                    bound_context_segment(text, RERANK_DOC_MAX_CHARS, false)
+                } else {
+                    bound_context_segment(
+                        &format!("{sec_title}\n{text}"),
+                        RERANK_DOC_MAX_CHARS,
+                        false,
+                    )
+                };
+                rerank_docs.push(combined);
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+
+        if all_present {
+            match state
+                .sidecar
+                .rerank(RerankParams {
+                    query: trimmed.clone(),
+                    documents: rerank_docs,
+                })
+                .await
+            {
+                Ok(resp)
+                    if resp.used_model
+                        && resp.scores.len() == rerank_count
+                        && resp.scores.iter().all(|s| s.is_finite()) =>
+                {
+                    let max_rrf = ranked[..rerank_count]
+                        .iter()
+                        .map(|(_, s)| *s)
+                        .fold(0.0_f64, f64::max)
+                        .max(1e-9);
+                    for ((_, rrf_score), ce_score) in
+                        ranked[..rerank_count].iter_mut().zip(resp.scores.iter())
+                    {
+                        let norm_rrf = (*rrf_score / max_rrf).clamp(0.0, 1.0);
+                        let ce = ce_score.clamp(0.0, 1.0);
+                        *rrf_score = 0.35 * norm_rrf + 0.65 * ce;
+                    }
+                    ranked[..rerank_count]
+                        .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::debug!(
+                        "Optional sidecar rerank unavailable ({}: {}); keeping pure RRF order",
+                        err.code,
+                        err.message
+                    );
+                }
+            }
+        }
+    }
+
+    ranked.truncate(limit);
+
+    let neighbor_targets: Vec<(String, i64)> = ranked
+        .iter()
+        .filter_map(|(cid, _)| {
+            hydrated_by_id
+                .get(cid)
+                .map(|(_, _, _, sec_id, _, _, _, _, _, ord)| (sec_id.clone(), *ord))
+        })
+        .collect();
+    let adjacent_chunks = {
+        let conn = state.db_read()?;
+        fetch_adjacent_section_chunks(&conn, &neighbor_targets)?
+    };
 
     let mut hits = Vec::with_capacity(ranked.len());
     for (chunk_id, score) in ranked {
@@ -2008,8 +2189,18 @@ pub async fn rag_search_materials(
             page_end,
             bbox_json,
             text,
+            ord,
         )) = hydrated_by_id.remove(&chunk_id)
         {
+            let prev_text = ord
+                .checked_sub(1)
+                .and_then(|p| adjacent_chunks.get(&(sec_id.clone(), p)))
+                .map(String::as_str);
+            let next_text = ord
+                .checked_add(1)
+                .and_then(|n| adjacent_chunks.get(&(sec_id.clone(), n)))
+                .map(String::as_str);
+            let context_window = build_context_window(prev_text, &text, next_text);
             hits.push(SearchHit {
                 chunk_id,
                 material_id: mat_id,
@@ -2021,6 +2212,7 @@ pub async fn rag_search_materials(
                 page_end,
                 bbox_json,
                 snippet: build_snippet(&text, &trimmed, 200),
+                context_window,
                 score,
             });
         }
@@ -3213,5 +3405,248 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].chunk_id, "c_wal");
         assert_eq!(hits[0].page_start, 3);
+    }
+
+    #[tokio::test]
+    async fn rag_search_hydrates_adjacent_same_section_context_window_without_changing_snippet() {
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Context Window Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_ctx', ?1, 'pdf', 'Real Analysis', '/tmp/ra.pdf', 'sha-ctx', 12, 'ready', ?2, ?2)",
+            rusqlite::params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_a', 'm_ctx', NULL, 0, 1, 'Compactness', 1, 6),
+                    ('sec_b', 'm_ctx', NULL, 1, 1, 'Measure Theory', 7, 12)",
+            [],
+        )
+        .unwrap();
+
+        let prev_text = "Hypothesis setup: let K be a closed and bounded subset of R^n.";
+        let center_text = "Heine-Borel theorem states that every open cover of K admits a finite subcover.";
+        let next_text = "Proof sketch: bisect each coordinate interval inductively and apply Cantor intersection.";
+        let other_sec_text = "Lebesgue outer measure is countably subadditive across all subsets.";
+
+        for (cid, sec, ord, txt) in [
+            ("c_prev", "sec_a", 0, prev_text),
+            ("c_center", "sec_a", 1, center_text),
+            ("c_next", "sec_a", 2, next_text),
+            ("c_other_sec", "sec_b", 3, other_sec_text),
+        ] {
+            conn.execute(
+                "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+                 VALUES (?1, ?2, 'm_ctx', ?3, ?4, 2, 2, NULL, 18)",
+                rusqlite::params![cid, sec, ord, txt],
+            )
+            .unwrap();
+        }
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SearchTestSidecar),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+
+        let hits = rag_search(&state, "Heine-Borel".to_string(), None, None, None, Some(5))
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].chunk_id, "c_center");
+        // Original snippet remains strictly focused on the matched chunk
+        assert_eq!(hits[0].snippet, center_text);
+        // context_window expands to ord-1 and ord+1 inside the SAME section_id only
+        let ctx = hits[0].context_window.as_deref().expect("context_window should be hydrated");
+        assert!(ctx.contains("Hypothesis setup"), "missing prev neighbor: {ctx}");
+        assert!(ctx.contains("Heine-Borel theorem"), "missing center chunk: {ctx}");
+        assert!(ctx.contains("Proof sketch"), "missing next neighbor: {ctx}");
+        assert!(!ctx.contains("Lebesgue outer measure"), "must not leak different section: {ctx}");
+    }
+
+    #[tokio::test]
+    async fn rag_search_blends_rerank_scores_when_used_model_is_true_and_preserves_rrf_when_false() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RerankTestSidecar {
+            use_model: AtomicBool,
+        }
+
+        impl SidecarClient for RerankTestSidecar {
+            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
+                Box::pin(async {
+                    Ok(SidecarInfo {
+                        version: "0.1.0".into(),
+                        python: "3.12.0".into(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn parse(
+                &self,
+                _params: ParseParams,
+                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
+            ) -> BoxFuture<'_, AppResult<DocTree>> {
+                unreachable!()
+            }
+            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+                unreachable!()
+            }
+            fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
+                Box::pin(async move {
+                    Ok(EmbedResponse {
+                        embeddings: params.texts.iter().map(|t| mock_vec_for_text(t)).collect(),
+                        dim: EMBEDDING_DIM,
+                    })
+                })
+            }
+            fn rerank(&self, params: RerankParams) -> BoxFuture<'_, AppResult<crate::sidecar::RerankResponse>> {
+                let use_model = self.use_model.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    let scores = params
+                        .documents
+                        .iter()
+                        .map(|d| if d.contains("CROSS_ENCODER_BEST") { 0.99 } else { 0.05 })
+                        .collect();
+                    Ok(crate::sidecar::RerankResponse {
+                        scores,
+                        used_model: use_model,
+                    })
+                })
+            }
+            fn export_anki(
+                &self,
+                _params: crate::sidecar::ExportAnkiParams,
+            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "Rerank Course", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_rr', ?1, 'pdf', 'ML Book', '/tmp/ml.pdf', 'sha-rr', 5, 'ready', ?2, ?2)",
+            rusqlite::params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_rr', 'm_rr', NULL, 0, 1, 'Optimization', 1, 5)",
+            [],
+        )
+        .unwrap();
+
+        // c_rr_1 has exact phrase match so pure RRF ranks it #1; c_rr_2 gets 0.99 from cross-encoder
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('c_rr_1', 'sec_rr', 'm_rr', 0, 'gradient descent convergence proof overview', 1, 1, NULL, 10),
+                    ('c_rr_2', 'sec_rr', 'm_rr', 1, 'CROSS_ENCODER_BEST: deep analysis of gradient descent step size and convergence bounds', 2, 2, NULL, 15)",
+            [],
+        )
+        .unwrap();
+
+        let sidecar_fallback = Arc::new(RerankTestSidecar {
+            use_model: AtomicBool::new(false),
+        });
+        let http = reqwest::Client::new();
+        let state_fallback = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: sidecar_fallback,
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+
+        // With used_model == false, pure RRF keeps exact-phrase c_rr_1 on top
+        let hits_no_model = rag_search(
+            &state_fallback,
+            "gradient descent convergence".to_string(),
+            None,
+            None,
+            None,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits_no_model.len(), 2);
+        assert_eq!(hits_no_model[0].chunk_id, "c_rr_1");
+
+        // Build second state with used_model == true (distinct sidecar_ptr avoids hybrid cache collision)
+        let conn2 = open_memory().unwrap();
+        let course2 = course_create(&conn2, "Rerank Course 2", None).unwrap();
+        conn2.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_rr', ?1, 'pdf', 'ML Book', '/tmp/ml.pdf', 'sha-rr', 5, 'ready', ?2, ?2)",
+            rusqlite::params![course2.id, now],
+        )
+        .unwrap();
+        conn2.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_rr', 'm_rr', NULL, 0, 1, 'Optimization', 1, 5)",
+            [],
+        )
+        .unwrap();
+        conn2.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('c_rr_1', 'sec_rr', 'm_rr', 0, 'gradient descent convergence proof overview', 1, 1, NULL, 10),
+                    ('c_rr_2', 'sec_rr', 'm_rr', 1, 'CROSS_ENCODER_BEST: deep analysis of gradient descent step size and convergence bounds', 2, 2, NULL, 15)",
+            [],
+        )
+        .unwrap();
+
+        let sidecar_model = Arc::new(RerankTestSidecar {
+            use_model: AtomicBool::new(true),
+        });
+        let http2 = reqwest::Client::new();
+        let state_model = Arc::new(AppState {
+            db: Mutex::new(conn2),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http2.clone(),
+            llm: Arc::new(LlmGateway::new(http2)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: sidecar_model,
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+
+        let hits_with_model = rag_search(
+            &state_model,
+            "gradient descent convergence".to_string(),
+            None,
+            None,
+            None,
+            Some(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits_with_model.len(), 2);
+        assert_eq!(hits_with_model[0].chunk_id, "c_rr_2");
+        assert!(hits_with_model[0].score > hits_with_model[1].score);
     }
 }

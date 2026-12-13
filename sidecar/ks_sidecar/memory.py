@@ -108,12 +108,14 @@ def release_idle_resources(
     from ks_sidecar.embed import unload_embed_model  # noqa: PLC0415
     from ks_sidecar.ocr import unload_ocr_engine  # noqa: PLC0415
     from ks_sidecar.parsers import clear_parse_cache, clear_vision_cache  # noqa: PLC0415
+    from ks_sidecar.rerank import unload_rerank_model  # noqa: PLC0415
 
     timeout = DEFAULT_IDLE_UNLOAD_SECS if idle_secs is None else idle_secs
     now = time.monotonic()
 
     unloaded_embed = False
     unloaded_ocr = False
+    unloaded_rerank = False
     cleared_caches = False
 
     def _is_stale(component: str) -> bool:
@@ -132,19 +134,24 @@ def release_idle_resources(
         unloaded_ocr = unload_ocr_engine()
         reset_activity("ocr")
 
+    if _is_stale("rerank"):
+        unloaded_rerank = unload_rerank_model()
+        reset_activity("rerank")
+
     if _is_stale("caches"):
         clear_parse_cache()
         clear_vision_cache()
         reset_activity("caches")
         cleared_caches = True
 
-    if force or unloaded_embed or unloaded_ocr or cleared_caches:
+    if force or unloaded_embed or unloaded_ocr or unloaded_rerank or cleared_caches:
         trim_process_memory()
-        if unloaded_embed or unloaded_ocr:
+        if unloaded_embed or unloaded_ocr or unloaded_rerank:
             logger.info(
-                "Released sidecar memory (embed=%s, ocr=%s, caches=%s, force=%s)",
+                "Released sidecar memory (embed=%s, ocr=%s, rerank=%s, caches=%s, force=%s)",
                 unloaded_embed,
                 unloaded_ocr,
+                unloaded_rerank,
                 cleared_caches,
                 force,
             )
@@ -152,6 +159,7 @@ def release_idle_resources(
     return {
         "unloaded_embed": unloaded_embed,
         "unloaded_ocr": unloaded_ocr,
+        "unloaded_rerank": unloaded_rerank,
         "cleared_caches": cleared_caches,
     }
 
