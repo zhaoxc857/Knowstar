@@ -4,13 +4,15 @@ import {
   BookOpen,
   BookOpenCheck,
   CalendarCheck,
+  ChevronDown,
+  ChevronRight,
   Eye,
   EyeOff,
   FileText,
-  FlaskConical,
   GraduationCap,
   Home,
   Languages,
+  Layers,
   ListChecks,
   Loader2,
   Moon,
@@ -19,6 +21,7 @@ import {
   Puzzle,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Timer,
   X,
@@ -51,6 +54,7 @@ import {
 } from "@/stores/uiStyleStore";
 
 const SIDEBAR_COLLAPSED_KEY = "knowstar.sidebarCollapsed";
+const LEARNING_SUBNAV_OPEN_KEY = "knowstar.learningSubnavOpen";
 
 function loadSidebarCollapsed(): boolean {
   try {
@@ -63,15 +67,61 @@ function loadSidebarCollapsed(): boolean {
   }
 }
 
-const NAV = [
-  { to: "/", key: "home", icon: Home, end: true },
+function loadLearningSubnavOpen(): boolean {
+  try {
+    if (typeof window === "undefined") return true;
+    const raw = window.localStorage?.getItem(LEARNING_SUBNAV_OPEN_KEY);
+    return raw === null ? true : raw !== "false";
+  } catch {
+    return true;
+  }
+}
+
+export function isLearningHubPath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/courses") ||
+    pathname.startsWith("/files") ||
+    pathname.startsWith("/review-studio") ||
+    pathname.startsWith("/plans") ||
+    pathname.startsWith("/reader") ||
+    pathname.startsWith("/artifacts")
+  );
+}
+
+const LEARNING_SUBLINKS = [
   { to: "/courses", key: "courses", icon: BookOpen },
   { to: "/files", key: "files", icon: FileText },
   { to: "/review-studio", key: "reviewStudio", icon: BookOpenCheck },
   { to: "/plans", key: "plans", icon: CalendarCheck },
-  { to: "/research", key: "research", icon: GraduationCap },
-  { to: "/skills", key: "skills", icon: Puzzle },
-  { to: "/playground", key: "playground", icon: FlaskConical },
+] as const;
+
+type TopSpaceId = "home" | "learning" | "research" | "assistant" | "extensions";
+
+const PRIMARY_SPACES: ReadonlyArray<{
+  key: TopSpaceId;
+  to: string;
+  labelKey: `nav.spaces.${"home" | "learningHub" | "research" | "aiAssistant" | "extensions"}`;
+  ariaLabelKey?: "nav.playground" | "nav.skills";
+  icon: typeof Home;
+  end?: boolean;
+}> = [
+  { key: "home", to: "/", labelKey: "nav.spaces.home", icon: Home, end: true },
+  { key: "learning", to: "/courses", labelKey: "nav.spaces.learningHub", icon: Layers },
+  { key: "research", to: "/research", labelKey: "nav.spaces.research", icon: GraduationCap },
+  {
+    key: "assistant",
+    to: "/playground",
+    labelKey: "nav.spaces.aiAssistant",
+    ariaLabelKey: "nav.playground",
+    icon: Sparkles,
+  },
+  {
+    key: "extensions",
+    to: "/skills",
+    labelKey: "nav.spaces.extensions",
+    ariaLabelKey: "nav.skills",
+    icon: Puzzle,
+  },
 ] as const;
 
 export function AppShell() {
@@ -87,6 +137,7 @@ export function AppShell() {
   const taskDrawerOpen = useTaskDrawerStore((s) => s.isOpen);
   const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
   const [collapsed, setCollapsed] = useState<boolean>(loadSidebarCollapsed);
+  const [learningSubnavOpen, setLearningSubnavOpen] = useState<boolean>(loadLearningSubnavOpen);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
   const [autoOnboardingActive, setAutoOnboardingActive] = useState(false);
@@ -185,6 +236,18 @@ export function AppShell() {
     });
   };
 
+  const toggleLearningSubnav = () => {
+    setLearningSubnavOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage?.setItem(LEARNING_SUBNAV_OPEN_KEY, next ? "true" : "false");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
   const handleToggleTheme = () => {
     const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
     update({ theme: nextTheme });
@@ -194,22 +257,42 @@ export function AppShell() {
     }
   };
 
+  const inLearningHub = isLearningHubPath(location.pathname);
+
   const activeNav = (() => {
     const p = location.pathname;
-    if (p === "/") return { key: "home" as const, icon: Home };
-    if (p.startsWith("/courses")) return { key: "courses" as const, icon: BookOpen };
+    if (p === "/") {
+      return { label: t("nav.spaces.home"), subLabel: null as string | null, icon: Home };
+    }
+    if (p.startsWith("/courses")) {
+      return { label: t("nav.spaces.learningHub"), subLabel: t("nav.courses"), icon: BookOpen };
+    }
     if (p.startsWith("/files") || p.startsWith("/reader") || p.startsWith("/artifacts")) {
-      return { key: "files" as const, icon: FileText };
+      return { label: t("nav.spaces.learningHub"), subLabel: t("nav.files"), icon: FileText };
     }
     if (p.startsWith("/review-studio")) {
-      return { key: "reviewStudio" as const, icon: BookOpenCheck };
+      return {
+        label: t("nav.spaces.learningHub"),
+        subLabel: t("nav.reviewStudio"),
+        icon: BookOpenCheck,
+      };
     }
-    if (p.startsWith("/plans")) return { key: "plans" as const, icon: CalendarCheck };
-    if (p.startsWith("/research")) return { key: "research" as const, icon: GraduationCap };
-    if (p.startsWith("/skills")) return { key: "skills" as const, icon: Puzzle };
-    if (p.startsWith("/playground")) return { key: "playground" as const, icon: FlaskConical };
-    if (p.startsWith("/settings")) return { key: "settings" as const, icon: Settings };
-    return { key: "home" as const, icon: Home };
+    if (p.startsWith("/plans")) {
+      return { label: t("nav.spaces.learningHub"), subLabel: t("nav.plans"), icon: CalendarCheck };
+    }
+    if (p.startsWith("/research")) {
+      return { label: t("nav.spaces.research"), subLabel: null, icon: GraduationCap };
+    }
+    if (p.startsWith("/skills")) {
+      return { label: t("nav.spaces.extensions"), subLabel: null, icon: Puzzle };
+    }
+    if (p.startsWith("/playground")) {
+      return { label: t("nav.spaces.aiAssistant"), subLabel: null, icon: Sparkles };
+    }
+    if (p.startsWith("/settings")) {
+      return { label: t("nav.settings"), subLabel: null, icon: Settings };
+    }
+    return { label: t("nav.spaces.home"), subLabel: null, icon: Home };
   })();
   const ActiveSectionIcon = activeNav.icon;
 
@@ -219,6 +302,14 @@ export function AppShell() {
       collapsed ? "justify-center px-2 py-2" : "gap-3 px-3 py-2",
       isActive
         ? "ks-glass-pill border font-medium text-foreground"
+        : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
+    );
+
+  const subNavItem = (isActive: boolean) =>
+    cn(
+      "flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-all",
+      isActive
+        ? "bg-primary/12 font-medium text-foreground"
         : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
     );
 
@@ -268,25 +359,112 @@ export function AppShell() {
           </Button>
         </div>
 
-        <nav className="flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto pr-0.5">
-          {NAV.map(({ to, key, icon: Icon, ...rest }) => (
-            <NavLink
-              key={key}
-              to={to}
-              end={"end" in rest}
-              title={collapsed ? t(`nav.${key}`) : undefined}
-              onMouseEnter={() => {
-                void preloadRouteForPathname(to).catch(() => {});
-              }}
-              onFocus={() => {
-                void preloadRouteForPathname(to).catch(() => {});
-              }}
-              className={navItem}
-            >
-              <Icon className="size-4 shrink-0" />
-              <span className={collapsed ? "sr-only" : "truncate"}>{t(`nav.${key}`)}</span>
-            </NavLink>
-          ))}
+        <nav
+          data-testid="sidebar-primary-nav"
+          className="flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto pr-0.5"
+        >
+          {PRIMARY_SPACES.map((space) => {
+            const Icon = space.icon;
+            const visibleLabel = t(space.labelKey);
+
+            if (space.key === "learning") {
+              return (
+                <div key={space.key} data-testid="nav-group-learning" className="flex flex-col gap-0.5">
+                  <div className="flex items-center gap-0.5">
+                    <NavLink
+                      to={space.to}
+                      data-testid="nav-space-learning"
+                      data-active={inLearningHub ? "true" : "false"}
+                      title={collapsed ? visibleLabel : undefined}
+                      onMouseEnter={() => {
+                        void preloadRouteForPathname(space.to).catch(() => {});
+                      }}
+                      onFocus={() => {
+                        void preloadRouteForPathname(space.to).catch(() => {});
+                      }}
+                      className={() =>
+                        cn(navItem({ isActive: inLearningHub }), "min-w-0 flex-1")
+                      }
+                    >
+                      <Icon className="size-4 shrink-0" />
+                      <span className={collapsed ? "sr-only" : "truncate"}>{visibleLabel}</span>
+                    </NavLink>
+                    {!collapsed && (
+                      <button
+                        type="button"
+                        data-testid="nav-learning-subnav-toggle"
+                        aria-expanded={learningSubnavOpen}
+                        aria-label={t("nav.spaces.toggleLearningSubnav")}
+                        title={t("nav.spaces.toggleLearningSubnav")}
+                        onClick={toggleLearningSubnav}
+                        className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground"
+                      >
+                        {learningSubnavOpen ? (
+                          <ChevronDown className="size-3.5" />
+                        ) : (
+                          <ChevronRight className="size-3.5" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+
+                  {!collapsed && learningSubnavOpen && (
+                    <div
+                      data-testid="nav-learning-sublinks"
+                      className="ml-4 flex flex-col gap-0.5 border-l border-border/60 py-0.5 pl-2.5"
+                    >
+                      {LEARNING_SUBLINKS.map(({ to, key, icon: SubIcon }) => {
+                        const isSubActive =
+                          key === "files"
+                            ? location.pathname.startsWith("/files") ||
+                              location.pathname.startsWith("/reader") ||
+                              location.pathname.startsWith("/artifacts")
+                            : location.pathname.startsWith(to);
+                        return (
+                          <NavLink
+                            key={key}
+                            to={to}
+                            data-testid={`nav-sublink-${key}`}
+                            onMouseEnter={() => {
+                              void preloadRouteForPathname(to).catch(() => {});
+                            }}
+                            onFocus={() => {
+                              void preloadRouteForPathname(to).catch(() => {});
+                            }}
+                            className={() => subNavItem(isSubActive)}
+                          >
+                            <SubIcon className="size-3.5 shrink-0" />
+                            <span className="truncate">{t(`nav.${key}`)}</span>
+                          </NavLink>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <NavLink
+                key={space.key}
+                to={space.to}
+                end={Boolean(space.end)}
+                data-testid={`nav-space-${space.key}`}
+                aria-label={space.ariaLabelKey ? t(space.ariaLabelKey) : undefined}
+                title={collapsed ? visibleLabel : undefined}
+                onMouseEnter={() => {
+                  void preloadRouteForPathname(space.to).catch(() => {});
+                }}
+                onFocus={() => {
+                  void preloadRouteForPathname(space.to).catch(() => {});
+                }}
+                className={navItem}
+              >
+                <Icon className="size-4 shrink-0" />
+                <span className={collapsed ? "sr-only" : "truncate"}>{visibleLabel}</span>
+              </NavLink>
+            );
+          })}
         </nav>
 
         <div className="mt-2 mb-2 shrink-0">
@@ -429,7 +607,13 @@ export function AppShell() {
           <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
             <span className="ks-glass-surface inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium text-foreground">
               <ActiveSectionIcon className="size-3.5 text-primary" />
-              <span className="truncate">{t(`nav.${activeNav.key}`)}</span>
+              <span className="truncate">{activeNav.label}</span>
+              {activeNav.subLabel && (
+                <>
+                  <span aria-hidden="true" className="text-muted-foreground/60">/</span>
+                  <span className="truncate text-muted-foreground">{activeNav.subLabel}</span>
+                </>
+              )}
             </span>
           </div>
 

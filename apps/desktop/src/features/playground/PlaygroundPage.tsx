@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { MessageSquarePlus, Trash2 } from "lucide-react";
+import {
+  Brain,
+  ExternalLink,
+  GraduationCap,
+  MessageSquarePlus,
+  Sparkles,
+  Stethoscope,
+  Trash2,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
@@ -11,8 +19,10 @@ import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
+import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { TutorChatPane } from "@/features/tutor/TutorChatPane";
 import { useTutorStream } from "@/features/tutor/useTutorStream";
+import type { LearningAgentId } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
@@ -63,6 +73,36 @@ function persistSmartSkillMode(enabled: boolean): void {
   }
 }
 
+const COACH_LAUNCHERS: ReadonlyArray<{
+  id: LearningAgentId;
+  titleKey: `playground.coaches.${"socraticTitle" | "feynmanTitle" | "diagnosticianTitle"}`;
+  hintKey: `playground.coaches.${"socraticHint" | "feynmanHint" | "diagnosticianHint"}`;
+  icon: typeof Sparkles;
+  accentClass: string;
+}> = [
+  {
+    id: "socratic-coach",
+    titleKey: "playground.coaches.socraticTitle",
+    hintKey: "playground.coaches.socraticHint",
+    icon: Sparkles,
+    accentClass: "text-amber-600 dark:text-amber-400",
+  },
+  {
+    id: "feynman-examiner",
+    titleKey: "playground.coaches.feynmanTitle",
+    hintKey: "playground.coaches.feynmanHint",
+    icon: Brain,
+    accentClass: "text-emerald-600 dark:text-emerald-400",
+  },
+  {
+    id: "misconception-diagnostician",
+    titleKey: "playground.coaches.diagnosticianTitle",
+    hintKey: "playground.coaches.diagnosticianHint",
+    icon: Stethoscope,
+    accentClass: "text-rose-600 dark:text-rose-400",
+  },
+] as const;
+
 export function PlaygroundPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -82,6 +122,7 @@ export function PlaygroundPage() {
   const [pageError, setPageError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [smartSkillMode, setSmartSkillMode] = useState<boolean>(loadSmartSkillMode);
+  const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
   const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
 
   useEffect(() => {
@@ -360,6 +401,44 @@ export function PlaygroundPage() {
     navigate(buildCitationReaderUrl(resolved));
   }
 
+  const coachScopeKind = activeSession ? activeSession.scopeType : draftScopeType;
+  const coachScopeId = activeSession
+    ? (activeSession.scopeId ??
+      activeSession.materialId ??
+      activeSession.kpId ??
+      activeSession.mistakeId ??
+      null)
+    : draftScopeType === "global"
+      ? null
+      : effectiveTargetId;
+  const coachContextLabel =
+    activeScopeDetailLabel ??
+    (effectiveTargetId
+      ? (targetOptions.find((opt) => opt.id === effectiveTargetId)?.label ?? null)
+      : null);
+
+  const contextJumpPath = useMemo(() => {
+    if (displayedScopeType === "course" && effectiveTargetId) {
+      return `/courses/${effectiveTargetId}`;
+    }
+    if (displayedScopeType === "plan" && effectiveTargetId) {
+      return `/plans/${effectiveTargetId}`;
+    }
+    if (displayedScopeType === "material" && effectiveTargetId) {
+      return `/reader/${effectiveTargetId}`;
+    }
+    if (displayedScopeType === "research_project" && activeSession?.scopeId) {
+      return `/research/${activeSession.scopeId}`;
+    }
+    if (displayedScopeType === "paper") {
+      const matId = activeSession?.materialId ?? activeSession?.scopeId;
+      if (matId) return `/reader/${matId}`;
+    }
+    return "/courses";
+  }, [activeSession?.materialId, activeSession?.scopeId, displayedScopeType, effectiveTargetId]);
+
+  const hasSpecificContext = contextJumpPath !== "/courses";
+
   return (
     <div className="flex h-[calc(100vh-4rem)] flex-col">
       <PageHeader
@@ -459,6 +538,59 @@ export function PlaygroundPage() {
           {displayError}
         </div>
       )}
+
+      <div
+        data-testid="playground-coaches-strip"
+        className="ks-glass-chrome mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 pr-1 text-xs font-semibold text-foreground">
+            <GraduationCap className="size-4 text-primary" />
+            <span>{t("playground.coaches.title")}</span>
+            <span className="hidden text-[11px] font-normal text-muted-foreground lg:inline">
+              · {t("playground.coaches.subtitle")}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {COACH_LAUNCHERS.map((coach) => {
+              const Icon = coach.icon;
+              return (
+                <button
+                  key={coach.id}
+                  type="button"
+                  data-testid={`playground-coach-${coach.id}`}
+                  title={t(coach.hintKey)}
+                  onClick={() => setActiveCoach(coach.id)}
+                  className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary/45 hover:bg-primary/10"
+                >
+                  <Icon className={cn("size-3.5 shrink-0", coach.accentClass)} />
+                  <span>{t(coach.titleKey)}</span>
+                  <span className="hidden text-[10px] font-normal text-muted-foreground xl:inline">
+                    {t(coach.hintKey)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          data-testid="playground-coaches-context-jump"
+          onClick={() => navigate(contextJumpPath)}
+          className="h-7 shrink-0 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ExternalLink className="size-3.5" />
+          <span>
+            {hasSpecificContext
+              ? t("playground.coaches.openContext")
+              : t("playground.coaches.browseCourses")}
+          </span>
+        </Button>
+      </div>
 
       <div className="flex min-h-0 flex-1 gap-4">
         <Card className="flex w-64 shrink-0 flex-col overflow-hidden">
@@ -566,6 +698,20 @@ export function PlaygroundPage() {
           />
         </Card>
       </div>
+
+      <SpecializedAgentModal
+        isOpen={Boolean(activeCoach)}
+        onClose={() => setActiveCoach(null)}
+        agentId={activeCoach ?? "socratic-coach"}
+        title={coachContextLabel}
+        scopeKind={coachScopeKind}
+        scopeId={coachScopeId}
+        kpId={activeSession?.kpId ?? null}
+        mistakeId={activeSession?.mistakeId ?? null}
+        onCompleted={() => {
+          void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
+        }}
+      />
 
       <ConfirmModal
         isOpen={Boolean(confirmDeleteSession)}

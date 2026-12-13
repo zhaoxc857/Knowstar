@@ -1,5 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { Route } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentApi, type AgentSessionStartInput } from "@/lib/agentIpc";
 import {
   api,
   type AppSettings,
@@ -452,5 +454,110 @@ describe("PlaygroundPage", () => {
 
     await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
     expect(sendSpy.mock.calls[0]?.[0]?.addonSkillIds).toBeUndefined();
+  });
+
+  it("renders AI Learning Coaches launcher strip, launches specialized coaches with current scope, and jumps to context route", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    vi.spyOn(api, "courseList").mockResolvedValue([
+      {
+        id: "c_coach",
+        title: "Quantum Mechanics",
+        description: null,
+        isImplicit: false,
+        materialCount: 2,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+
+    const startCalls: AgentSessionStartInput[] = [];
+    vi.spyOn(agentApi, "sessionStart").mockImplementation(async (input) => {
+      startCalls.push(input);
+      return {
+        session: {
+          id: `sess-${input.agentId}`,
+          title: `Coach ${input.agentId}`,
+          scopeType: "course",
+          scopeId: input.scopeId ?? null,
+          materialId: null,
+          kpId: null,
+          mistakeId: null,
+          artifactId: null,
+          providerId: "p1",
+          modelId: "deepseek-chat",
+          createdAt: "2026-12-13T10:00:00.000Z",
+          updatedAt: "2026-12-13T10:00:00.000Z",
+        },
+        agentId: input.agentId,
+        agentName: input.agentId,
+        messages: [],
+        phase: "opening",
+        phaseTitle: "Opening",
+        hintLevel: 0,
+        maxHintLevel: 4,
+        turnCount: 0,
+        completed: false,
+        revealUnlocked: false,
+        canUnlockReveal: false,
+        toolEvents: [],
+        summary: null,
+        mistakeId: null,
+        flawedRule: null,
+        invariantRule: null,
+        mistakeResolved: false,
+        verifiedByAttemptId: null,
+        defenseMode: false,
+      };
+    });
+
+    renderWithProviders(<PlaygroundPage />, {
+      route: "/playground",
+      path: "/playground",
+      extraRoutes: [
+        <Route
+          key="course-dest"
+          path="/courses/:courseId"
+          element={<div data-testid="coach-course-destination">Course Context Open</div>}
+        />,
+      ],
+    });
+
+    expect(await screen.findByTestId("playground-coaches-strip")).toBeInTheDocument();
+
+    // Select a course scope so coaches inherit course context
+    fireEvent.change(screen.getByTestId("playground-scope-type"), { target: { value: "course" } });
+    await waitFor(() =>
+      expect(screen.getByTestId("playground-scope-target")).toHaveValue("c_coach"),
+    );
+
+    // Launch Socratic Coach
+    fireEvent.click(screen.getByTestId("playground-coach-socratic-coach"));
+    expect(await screen.findByTestId("specialized-agent-modal")).toBeInTheDocument();
+    await waitFor(() => expect(startCalls).toHaveLength(1));
+    expect(startCalls[0]).toMatchObject({
+      agentId: "socratic-coach",
+      scopeKind: "course",
+      scopeId: "c_coach",
+    });
+    fireEvent.click(screen.getByTestId("agent-modal-close"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("specialized-agent-modal")).not.toBeInTheDocument(),
+    );
+
+    // Launch Feynman Examiner & Misconception Diagnostician
+    fireEvent.click(screen.getByTestId("playground-coach-feynman-examiner"));
+    await waitFor(() => expect(startCalls).toHaveLength(2));
+    expect(startCalls[1].agentId).toBe("feynman-examiner");
+    fireEvent.click(screen.getByTestId("agent-modal-close"));
+
+    fireEvent.click(screen.getByTestId("playground-coach-misconception-diagnostician"));
+    await waitFor(() => expect(startCalls).toHaveLength(3));
+    expect(startCalls[2].agentId).toBe("misconception-diagnostician");
+    fireEvent.click(screen.getByTestId("agent-modal-close"));
+
+    // Context jump navigates directly to selected course
+    fireEvent.click(screen.getByTestId("playground-coaches-context-jump"));
+    expect(await screen.findByTestId("coach-course-destination")).toBeInTheDocument();
   });
 });

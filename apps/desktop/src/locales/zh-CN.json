@@ -9,7 +9,25 @@
     "research": "科研论文",
     "skills": "Skills",
     "playground": "模型试运行",
-    "settings": "设置"
+    "settings": "设置",
+    "spaces": {
+      "home": "首页",
+      "learningHub": "学习中心",
+      "research": "科研论文",
+      "aiAssistant": "AI 助手",
+      "extensions": "扩展",
+      "toggleLearningSubnav": "展开或收起学习中心子导航"
+    }
+  },
+  "learningSpace": {
+    "label": "学习中心",
+    "navAriaLabel": "学习中心子空间切换",
+    "tabs": {
+      "courses": "课程",
+      "files": "单文件资料",
+      "reviewStudio": "复习文档",
+      "plans": "学习计划"
+    }
   },
   "sidebar": {
     "collapse": "收起侧边栏",
@@ -130,6 +148,13 @@
       "pomodoroReset": "重置",
       "pomodoroSessions": "今日已完成 {{count}} 轮",
       "pomodoroDone": "专注完成！休息一下",
+      "focusStreakSummary": "今日专注 {{minutes}} 分钟 · 连续 {{days}} 天",
+      "focusStreakBannerTitle": "已记录 +{{minutes}} 分钟专注（连续 {{days}} 天）",
+      "focusStreakCheckOffBtn": "记录并勾选今日任务",
+      "focusStreakCheckOffSpecific": "记录并勾选「{{title}}」",
+      "focusStreakCheckedOffToast": "已记录专注并勾选「{{title}}」",
+      "focusStreakLoggedOnly": "本次专注已记录，继续保持！",
+      "focusStreakDismiss": "知道了",
       "libraryTitle": "知识资产构成",
       "libraryTotalUnit": "项资产",
       "librarySegCourses": "课程 {{count}}",
@@ -742,6 +767,18 @@
       "artifact": "学习文档",
       "paper": "论文",
       "research_project": "科研课题"
+    },
+    "coaches": {
+      "title": "AI 学习教练",
+      "subtitle": "一键开启专项互动辅导",
+      "socraticTitle": "苏格拉底引导",
+      "socraticHint": "四阶提示防剧透",
+      "feynmanTitle": "费曼互教考官",
+      "feynmanHint": "以教促学讲透概念",
+      "diagnosticianTitle": "错因深度诊治",
+      "diagnosticianHint": "定位误区与变式巩固",
+      "openContext": "打开当前上下文",
+      "browseCourses": "前往课程空间"
     }
   },
   "tutor": {

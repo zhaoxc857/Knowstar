@@ -5,6 +5,7 @@ import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader, useWidgetStyleMode } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
+import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/form";
@@ -127,6 +128,7 @@ export function CoursesPage() {
 
   return (
     <div className="space-y-6">
+      <LearningSpaceTabs activeTab="courses" />
       <PageHeader
         title={t("courses.title")}
         actions={

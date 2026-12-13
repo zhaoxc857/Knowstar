@@ -48,6 +48,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     clearMocks();
     vi.restoreAllMocks();
     window.localStorage?.removeItem("knowstar.sidebarCollapsed");
+    window.localStorage?.removeItem("knowstar.learningSubnavOpen");
     window.localStorage?.removeItem(UI_STYLE_STORAGE_KEY);
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     delete document.documentElement.dataset.wallpaperPaused;
@@ -448,5 +449,63 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     // Singleton title invariant check
     expect(screen.getByTitle("切换语言")).toBeInTheDocument();
     expect(screen.getByTitle("切换主题")).toBeInTheDocument();
+  });
+
+  it("consolidates sidebar into 5 primary spaces with collapsible Learning Hub sub-links and active route tracking", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "settings_get") {
+        return {
+          uiLang: "zh-CN",
+          outputLang: null,
+          theme: "light",
+          roles: {},
+          onboardingCompleted: true,
+        };
+      }
+      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "providers_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<AppShell />, { route: "/plans", path: "/plans" });
+
+    // 5 clear top-level spaces
+    expect(screen.getByTestId("nav-space-home")).toHaveTextContent("首页");
+    expect(screen.getByTestId("nav-space-learning")).toHaveTextContent("学习中心");
+    expect(screen.getByTestId("nav-space-research")).toHaveTextContent("科研论文");
+    expect(screen.getByTestId("nav-space-assistant")).toHaveTextContent("AI 助手");
+    expect(screen.getByTestId("nav-space-extensions")).toHaveTextContent("扩展");
+
+    // Learning Hub stays highlighted across /plans and topbar shows breadcrumb
+    expect(screen.getByTestId("nav-space-learning")).toHaveAttribute("data-active", "true");
+    expect(screen.getByTestId("app-topbar")).toHaveTextContent("学习中心");
+    expect(screen.getByTestId("app-topbar")).toHaveTextContent("学习计划");
+
+    // Sub-links are expanded by default and collapsible with persistence
+    expect(screen.getByTestId("nav-learning-sublinks")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "单文件资料" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "复习文档" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
+
+    // Backward-compatible accessible names for E2E suites
+    expect(screen.getByRole("link", { name: "模型试运行" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
+
+    // Collapse Learning Hub sub-links -> persists false in localStorage
+    const toggle = screen.getByTestId("nav-learning-subnav-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("nav-learning-sublinks")).not.toBeInTheDocument();
+    expect(window.localStorage.getItem("knowstar.learningSubnavOpen")).toBe("false");
+
+    // Re-expand sub-links, then collapse entire sidebar to icon rail (hides sub-links cleanly)
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("nav-learning-sublinks")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
+    expect(screen.queryByTestId("nav-learning-sublinks")).not.toBeInTheDocument();
   });
 });

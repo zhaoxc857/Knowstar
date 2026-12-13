@@ -19,6 +19,7 @@ import { DocRenderer } from "@/components/DocRenderer";
 import { ExportDialog } from "@/components/ExportModal";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
+import { VirtualizedList } from "@/components/VirtualizedList";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
@@ -583,8 +584,17 @@ export function MistakesPanel({
           description={t("mistakes.emptyDesc")}
         />
       ) : (
-        <div className="space-y-4">
-          {mistakes.map((m) => {
+        <VirtualizedList
+          items={mistakes}
+          getItemKey={(m) => m.id}
+          estimatedItemHeight={320}
+          gap={16}
+          overscan={4}
+          virtualizeThreshold={30}
+          maxHeight="72vh"
+          testId="mistakes-virtualized-list"
+          fallbackClassName="space-y-4"
+          renderItem={(m) => {
             const draftNotes = noteDrafts[m.id] ?? m.notes ?? "";
             const previewUri = imagePreviews[m.id];
             const isUpdatingThis = Boolean(updatingById[m.id]);
@@ -593,7 +603,7 @@ export function MistakesPanel({
             const isGeneratingVariantThis = Boolean(generatingVariantById[m.id]);
 
             return (
-              <Card key={m.id} data-testid={`mistake-card-${m.id}`}>
+              <Card data-testid={`mistake-card-${m.id}`}>
                 <CardHeader className="pb-3">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -874,8 +884,8 @@ export function MistakesPanel({
                 </CardContent>
               </Card>
             );
-          })}
-        </div>
+          }}
+        />
       )}
 
       <SpecializedAgentModal

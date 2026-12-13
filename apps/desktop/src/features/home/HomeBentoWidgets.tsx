@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
+  CheckCircle2,
   Cpu,
+  Flame,
   FolderSync,
   Layers,
   LayoutGrid,
@@ -14,6 +17,7 @@ import {
   SlidersHorizontal,
   Timer,
   Workflow,
+  X,
 } from "lucide-react";
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -24,6 +28,8 @@ import {
   type BentoWidgetId,
   type PomodoroPresetMinutes,
 } from "@/features/home/homeUiBridge";
+import { useErrorText } from "@/lib/errors";
+import { api, type PlanDailyTaskView } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 export interface HomeBentoWidgetsProps {
@@ -67,22 +73,97 @@ export function HomeBentoWidgets({
 }: HomeBentoWidgetsProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const qc = useQueryClient();
+  const errorText = useErrorText();
   const {
     widgetStyle,
     enabledWidgets,
     pomodoro,
     liveRemainingMs,
     todayCompletedSessions,
+    todayFocusMinutes,
+    focusStreakDays,
+    pendingCompletionMinutes,
+    todayYmd,
     setWidgetStyle,
     toggleWidget,
     resetWidgets,
     selectPomodoroPreset,
     startPausePomodoro,
     resetPomodoro,
+    dismissPendingFocusCompletion,
   } = useHomeUiBridge();
 
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [checkoffFeedback, setCheckoffFeedback] = useState<string | null>(null);
+  const [checkoffError, setCheckoffError] = useState<string | null>(null);
   const customizeContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Passively observe HomePage's todayTasks cache without issuing duplicate IPC fetches.
+  const observedTodayTasksQuery = useQuery<PlanDailyTaskView[]>({
+    queryKey: ["todayTasks", todayYmd],
+    queryFn: async () => (await api.homeTodayTasks(todayYmd)) ?? [],
+    enabled: false,
+  });
+
+  const checkOffTaskMutation = useMutation({
+    mutationFn: (task: PlanDailyTaskView) =>
+      api.planDailyTaskUpdateStatus(task.id, true),
+    onMutate: () => {
+      setCheckoffError(null);
+    },
+    onSuccess: async (_updated, task) => {
+      dismissPendingFocusCompletion();
+      setCheckoffFeedback(
+        t("home.bento.focusStreakCheckedOffToast", {
+          title: task.title,
+          defaultValue: "已记录专注并勾选「{{title}}」",
+        }),
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
+        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
+      ]);
+    },
+    onError: (err) => {
+      setCheckoffError(errorText(err));
+    },
+  });
+
+  const findNextIncompleteTodayTask = (): PlanDailyTaskView | null => {
+    const observedFound = observedTodayTasksQuery.data?.find((task) => !task.completed);
+    if (observedFound) return observedFound;
+    const queries = qc.getQueriesData<PlanDailyTaskView[]>({ queryKey: ["todayTasks"] });
+    for (const [, list] of queries) {
+      const candidate = list?.find((task) => !task.completed);
+      if (candidate) return candidate;
+    }
+    return null;
+  };
+
+  const nextIncompleteTask =
+    pendingCompletionMinutes !== null ? findNextIncompleteTodayTask() : null;
+
+  const handleLogAndCheckOffTodayTask = () => {
+    setCheckoffError(null);
+    const pendingTask = findNextIncompleteTodayTask();
+    if (pendingTask) {
+      checkOffTaskMutation.mutate(pendingTask);
+      return;
+    }
+    dismissPendingFocusCompletion();
+    setCheckoffFeedback(
+      t("home.bento.focusStreakLoggedOnly", {
+        defaultValue: "本次专注已记录，继续保持！",
+      }),
+    );
+    if (typeof document !== "undefined") {
+      const card = document.querySelector('[data-testid="home-today-tasks-card"]');
+      if (card && typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+  };
 
   useEffect(() => {
     if (!customizeOpen) return;
@@ -372,6 +453,19 @@ export function HomeBentoWidgets({
                           defaultValue: "今日已完成 {{count}} 轮",
                         })}
                   </div>
+                  <div
+                    data-testid="pomodoro-focus-telemetry"
+                    className="inline-flex items-center gap-1 truncate text-[11px] font-medium text-amber-700/90 tabular-nums dark:text-amber-300/90"
+                  >
+                    <Flame className="size-3 shrink-0 text-amber-500" />
+                    <span className="truncate">
+                      {t("home.bento.focusStreakSummary", {
+                        minutes: todayFocusMinutes,
+                        days: focusStreakDays,
+                        defaultValue: "今日专注 {{minutes}} 分钟 · 连续 {{days}} 天",
+                      })}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -420,6 +514,85 @@ export function HomeBentoWidgets({
                   </button>
                 </div>
               </div>
+
+              {pendingCompletionMinutes !== null && (
+                <div
+                  data-testid="pomodoro-completion-banner"
+                  className="flex flex-col gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-2 text-[11px] text-emerald-900 dark:text-emerald-200"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex min-w-0 items-center gap-1 font-medium">
+                      <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <span className="truncate">
+                        {t("home.bento.focusStreakBannerTitle", {
+                          minutes: pendingCompletionMinutes,
+                          days: focusStreakDays,
+                          defaultValue: "已记录 +{{minutes}} 分钟专注（连续 {{days}} 天）",
+                        })}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="pomodoro-banner-dismiss-btn"
+                      aria-label={t("home.bento.focusStreakDismiss", {
+                        defaultValue: "知道了",
+                      })}
+                      onClick={() => {
+                        setCheckoffError(null);
+                        dismissPendingFocusCompletion();
+                      }}
+                      className="rounded p-0.5 text-emerald-700/75 hover:bg-emerald-500/20 hover:text-emerald-900 dark:text-emerald-300/75 dark:hover:text-emerald-100"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="pomodoro-checkoff-task-btn"
+                      disabled={checkOffTaskMutation.isPending}
+                      onClick={handleLogAndCheckOffTodayTask}
+                      className="ks-glass-pill inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-100"
+                    >
+                      <CheckCircle2 className="size-3 shrink-0" />
+                      <span className="truncate">
+                        {nextIncompleteTask
+                          ? t("home.bento.focusStreakCheckOffSpecific", {
+                              title: nextIncompleteTask.title,
+                              defaultValue: "记录并勾选「{{title}}」",
+                            })
+                          : t("home.bento.focusStreakCheckOffBtn", {
+                              defaultValue: "记录并勾选今日任务",
+                            })}
+                      </span>
+                    </button>
+                  </div>
+                  {checkoffError && (
+                    <div role="alert" className="text-[11px] text-destructive">
+                      {checkoffError}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {pendingCompletionMinutes === null && checkoffFeedback && (
+                <div
+                  data-testid="pomodoro-checkoff-feedback"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200"
+                >
+                  <span className="truncate">{checkoffFeedback}</span>
+                  <button
+                    type="button"
+                    aria-label={t("home.bento.focusStreakDismiss", {
+                      defaultValue: "知道了",
+                    })}
+                    onClick={() => setCheckoffFeedback(null)}
+                    className="rounded p-0.5 hover:bg-emerald-500/20"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

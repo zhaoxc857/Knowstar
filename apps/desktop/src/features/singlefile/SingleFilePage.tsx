@@ -19,6 +19,7 @@ import { EmptyState, PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { GenerationPanel } from "@/components/GenerationPanel";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
+import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
@@ -245,6 +246,7 @@ export function SingleFilePage() {
 
   return (
     <div className="min-w-0 space-y-6">
+      <LearningSpaceTabs activeTab="files" />
       <PageHeader title={t("files.title")} description={t("files.desc")} />
 
       <div

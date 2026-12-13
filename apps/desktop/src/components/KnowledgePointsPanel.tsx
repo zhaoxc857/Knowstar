@@ -4,6 +4,7 @@ import { BookMarked, Brain, ExternalLink, Search, ShieldCheck } from "lucide-rea
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
+import { VirtualizedList } from "@/components/VirtualizedList";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
@@ -202,15 +203,24 @@ export function KnowledgePointsPanel({
           description={t("kp.emptyDesc")}
         />
       ) : (
-        <div className="space-y-3">
-          {filteredKps.map((kp) => {
+        <VirtualizedList
+          items={filteredKps}
+          getItemKey={(kp) => kp.id}
+          estimatedItemHeight={190}
+          gap={12}
+          overscan={5}
+          virtualizeThreshold={30}
+          maxHeight="70vh"
+          testId="kp-virtualized-list"
+          fallbackClassName="space-y-3"
+          renderItem={(kp) => {
             const prereqs = kp.prereqIds
               .map((pid) => kpById.get(pid))
               .filter((p): p is KnowledgePointView => Boolean(p));
             const resolvedSources = resolvedChunksByKp[kp.id];
 
             return (
-              <Card key={kp.id} data-testid={`kp-card-${kp.id}`}>
+              <Card data-testid={`kp-card-${kp.id}`}>
                 <CardHeader className="pb-2">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <CardTitle className="text-base">{kp.title}</CardTitle>
@@ -318,8 +328,8 @@ export function KnowledgePointsPanel({
                 </CardContent>
               </Card>
             );
-          })}
-        </div>
+          }}
+        />
       )}
 
       <SpecializedAgentModal

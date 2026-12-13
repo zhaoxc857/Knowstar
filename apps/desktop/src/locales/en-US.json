@@ -9,7 +9,25 @@
     "research": "Research",
     "skills": "Skills",
     "playground": "Model playground",
-    "settings": "Settings"
+    "settings": "Settings",
+    "spaces": {
+      "home": "Home",
+      "learningHub": "Learning Hub",
+      "research": "Research",
+      "aiAssistant": "AI Assistant",
+      "extensions": "Extensions",
+      "toggleLearningSubnav": "Toggle Learning Hub sub-navigation"
+    }
+  },
+  "learningSpace": {
+    "label": "Learning Hub",
+    "navAriaLabel": "Learning Hub workspace tabs",
+    "tabs": {
+      "courses": "Courses",
+      "files": "Single Files",
+      "reviewStudio": "Review Studio",
+      "plans": "Study Plans"
+    }
   },
   "sidebar": {
     "collapse": "Collapse sidebar",
@@ -130,6 +148,13 @@
       "pomodoroReset": "Reset",
       "pomodoroSessions": "{{count}} session(s) today",
       "pomodoroDone": "Session complete!",
+      "focusStreakSummary": "{{minutes}}m focused today · {{days}}d streak",
+      "focusStreakBannerTitle": "Logged +{{minutes}}m focus ({{days}}d streak)",
+      "focusStreakCheckOffBtn": "Log & Check Off Today Task",
+      "focusStreakCheckOffSpecific": "Log & check off \"{{title}}\"",
+      "focusStreakCheckedOffToast": "Focus logged & checked off \"{{title}}\"",
+      "focusStreakLoggedOnly": "Focus session logged — keep it up!",
+      "focusStreakDismiss": "Dismiss",
       "libraryTitle": "Knowledge Library",
       "libraryTotalUnit": "assets",
       "librarySegCourses": "Courses {{count}}",
@@ -742,6 +767,18 @@
       "artifact": "Artifact",
       "paper": "Paper",
       "research_project": "Research project"
+    },
+    "coaches": {
+      "title": "AI Learning Coaches",
+      "subtitle": "Launch a specialized interactive coach",
+      "socraticTitle": "Socratic Coach",
+      "socraticHint": "4-tier anti-spoiler hints",
+      "feynmanTitle": "Feynman Examiner",
+      "feynmanHint": "Teach back & audit gaps",
+      "diagnosticianTitle": "Misconception Diagnostician",
+      "diagnosticianHint": "Root-cause & variant drill",
+      "openContext": "Open context",
+      "browseCourses": "Open Courses"
     }
   },
   "tutor": {

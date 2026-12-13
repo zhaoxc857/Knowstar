@@ -19,6 +19,7 @@ import { useTranslation } from "react-i18next";
 import { useSettings } from "@/app/useSettings";
 import { DocRenderer } from "@/components/DocRenderer";
 import { ExportModal } from "@/components/ExportModal";
+import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { ReviewDocGeneratorForm } from "@/components/ReviewDocGeneratorForm";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -193,6 +194,7 @@ export function ReviewStudioPage() {
 
   return (
     <div data-testid="review-studio-page" className="min-w-0 space-y-6">
+      <LearningSpaceTabs activeTab="reviewStudio" />
       {/* Header */}
       <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-start justify-between gap-4 rounded-2xl border px-5 py-4">
         <div className="min-w-0 space-y-1">
