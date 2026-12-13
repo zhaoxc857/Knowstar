@@ -147,21 +147,29 @@ def create_onnx_session_with_fallback(
         device_pref=device_pref,
     )
     if preferred and preferred[0] != "CPUExecutionProvider":
+        accel_session: Any = None
+        fallback_reason: str | None = None
         try:
-            session = ort.InferenceSession(
+            accel_session = ort.InferenceSession(
                 str(onnx_path),
                 sess_options=sess_opts,
                 providers=preferred,
             )
             if smoke_test_fn is not None:
-                smoke_test_fn(session)
-            active_ep = _session_primary_provider(session, preferred[0])
-            return session, active_ep
+                smoke_test_fn(accel_session)
+            active_ep = _session_primary_provider(accel_session, preferred[0])
+            return accel_session, active_ep
         except Exception as exc:  # noqa: BLE001
+            # Capture only the formatted error string and drop the failed session before exiting
+            # the except block so logging handlers (e.g. pytest caplog) never retain exc.__traceback__
+            # frames referencing either the failed GPU session or the subsequent CPU fallback session.
+            fallback_reason = str(exc)
+            accel_session = None
+        if fallback_reason is not None:
             logger.warning(
                 "Accelerated ONNX provider %s failed initialization/smoke test (%s); falling back to CPUExecutionProvider",
                 preferred[0],
-                exc,
+                fallback_reason,
             )
 
     session = ort.InferenceSession(

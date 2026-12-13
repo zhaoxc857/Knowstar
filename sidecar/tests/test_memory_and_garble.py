@@ -285,6 +285,74 @@ def test_unload_embed_model_releases_last_session_ref_and_keeps_epoch_monotonic(
     assert sess2_ref() is None
 
 
+def test_unload_embed_model_releases_sessions_after_accelerated_ep_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression: CoreML/DML smoke-test failure logging must not retain traceback frame refs."""
+    import onnxruntime as ort  # noqa: PLC0415
+    from tokenizers import Tokenizer  # noqa: PLC0415
+
+    import ks_sidecar.embed as embed_mod  # noqa: PLC0415
+
+    unload_embed_model()
+
+    onnx_path = tmp_path / "model.onnx"
+    tok_path = tmp_path / "tokenizer.json"
+    onnx_path.write_bytes(b"fake-onnx")
+    tok_path.write_text("{}", encoding="utf-8")
+
+    created_refs: list[weakref.ref[Any]] = []
+
+    class FakeTokenizer:
+        def enable_truncation(self, max_length: int) -> None:
+            self.max_length = max_length
+
+        def token_to_id(self, _token: str) -> int:
+            return 1
+
+        def enable_padding(self, **_kwargs: Any) -> None:
+            pass
+
+    class FakeSessionNoRun:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            created_refs.append(weakref.ref(self))
+
+        def get_inputs(self) -> list[Any]:
+            return [type("IO", (), {"name": "input_ids"})()]
+
+        def get_outputs(self) -> list[Any]:
+            return [type("IO", (), {"name": "dense_vecs"})()]
+
+    monkeypatch.setenv("KNOWSTAR_ONNX_DEVICE", "auto")
+    monkeypatch.setattr(embed_mod, "_available_providers_cache", None)
+    monkeypatch.setattr(embed_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(embed_mod.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(
+        ort,
+        "get_available_providers",
+        lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+    )
+    monkeypatch.setattr(embed_mod, "find_bge_m3_files", lambda: (onnx_path, tok_path))
+    monkeypatch.setattr(Tokenizer, "from_file", staticmethod(lambda _p: FakeTokenizer()))
+    monkeypatch.setattr(ort, "InferenceSession", FakeSessionNoRun)
+
+    def _load() -> weakref.ref[Any]:
+        sess, _tok, _ins, _outs = embed_mod._get_model()
+        return weakref.ref(sess)
+
+    cpu_ref = _load()
+    assert len(created_refs) == 2
+    assert embed_mod.get_execution_provider() == "CPUExecutionProvider"
+    assert cpu_ref() is not None
+
+    assert unload_embed_model() is True
+    gc.collect()
+    assert created_refs[0]() is None
+    assert created_refs[1]() is None
+    assert cpu_ref() is None
+
+
 def test_unload_ocr_engine_releases_last_engine_ref_and_keeps_epoch_monotonic(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

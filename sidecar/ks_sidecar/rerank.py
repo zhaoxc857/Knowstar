@@ -212,14 +212,17 @@ def rerank_documents(
     if total == 0:
         return {"scores": [], "used_model": False}
 
+    load_err: str | None = None
     try:
         loaded = _get_reranker()
     except Exception as exc:  # noqa: BLE001
+        load_err = str(exc)
+        loaded = None
+    if load_err is not None:
         logger.warning(
             "Failed to load bge-reranker ONNX model (%s); falling back to lexical scorer",
-            exc,
+            load_err,
         )
-        loaded = None
 
     if loaded is None:
         return {
@@ -263,9 +266,10 @@ def rerank_documents(
             if emit_progress is not None:
                 emit_progress("rerank", min(start + len(batch_docs), total), total)
     except Exception as exc:  # noqa: BLE001
+        infer_err = str(exc)
         logger.warning(
             "bge-reranker ONNX inference failed (%s); falling back to lexical scorer",
-            exc,
+            infer_err,
         )
         return {
             "scores": lexical_fallback_scores(query, documents),

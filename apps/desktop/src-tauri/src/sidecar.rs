@@ -1357,11 +1357,14 @@ lock = threading.Lock()
 def handle(req):
     rid = req["id"]
     m = req["method"]
-    time.sleep(0.30)
-    if m == "ping":
-        res = {"version":"0.1.0","python":"3.12"}
-    else:
+    if m == "parse":
+        with lock:
+            print(json.dumps({"jsonrpc":"2.0","method":"progress","params":{"id":rid,"stage":"parse","done":0,"total":1}}), flush=True)
+        time.sleep(0.40)
         res = {"doctree":{"title":"LongDoc","kind":"pdf","lang":"en","page_count":1,"sections":[],"warnings":[]}}
+    else:
+        time.sleep(0.40)
+        res = {"version":"0.1.0","python":"3.12"}
     with lock:
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}), flush=True)
 
@@ -1377,21 +1380,28 @@ for line in sys.stdin:
             Ok(python_script_command(&script_owned))
         })));
 
+        let (ptx, mut prx) = mpsc::unbounded_channel();
         let mgr_parse = Arc::clone(&mgr);
         let parse_fut = tokio::spawn(async move {
             mgr_parse
                 .call_with_options(
                     "parse",
                     serde_json::json!({"path": "slow.pdf"}),
-                    Duration::from_secs(5),
-                    None,
+                    Duration::from_secs(15),
+                    Some(ptx),
                 )
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Wait until the Python child process has started and confirmed it is actively inside `parse`.
+        let started = tokio::time::timeout(Duration::from_secs(10), prx.recv())
+            .await
+            .expect("parse progress handshake timed out")
+            .expect("parse progress channel closed unexpectedly");
+        assert_eq!(started.stage, "parse");
+
         let ping_err = mgr
-            .call_with_options("ping", serde_json::json!({}), Duration::from_millis(40), None)
+            .call_with_options("ping", serde_json::json!({}), Duration::from_millis(60), None)
             .await
             .unwrap_err();
         assert_eq!(ping_err.code, "sidecar_unavailable");
@@ -1414,9 +1424,11 @@ def handle(req):
     rid = req["id"]
     m = req["method"]
     if m == "prepare_image":
-        time.sleep(0.40)
+        time.sleep(0.45)
         return
-    time.sleep(0.28)
+    with lock:
+        print(json.dumps({"jsonrpc":"2.0","method":"progress","params":{"id":rid,"stage":"parse","done":0,"total":50}}), flush=True)
+    time.sleep(0.40)
     res = {"doctree":{"title":"50PageAcademicPdf","kind":"pdf","lang":"en","page_count":50,"sections":[],"warnings":[]}}
     with lock:
         print(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}), flush=True)
@@ -1433,24 +1445,30 @@ for line in sys.stdin:
             Ok(python_script_command(&script_owned))
         })));
 
+        let (ptx, mut prx) = mpsc::unbounded_channel();
         let mgr_parse = Arc::clone(&mgr);
         let parse_fut = tokio::spawn(async move {
             mgr_parse
                 .call_with_options(
                     "parse",
                     serde_json::json!({"path": "50pages.pdf"}),
-                    Duration::from_secs(5),
-                    None,
+                    Duration::from_secs(15),
+                    Some(ptx),
                 )
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let started = tokio::time::timeout(Duration::from_secs(10), prx.recv())
+            .await
+            .expect("parse progress handshake timed out")
+            .expect("parse progress channel closed unexpectedly");
+        assert_eq!(started.stage, "parse");
+
         let prep_err = mgr
             .call_with_options(
                 "prepare_image",
                 serde_json::json!({"path": "huge.png", "max_dim": 1280}),
-                Duration::from_millis(45),
+                Duration::from_millis(60),
                 None,
             )
             .await
