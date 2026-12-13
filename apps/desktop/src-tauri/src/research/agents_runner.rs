@@ -34,7 +34,10 @@ use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::skills::template::resolve_out_lang;
 use crate::state::AppState;
-use crate::tasks::agent_loop::{AgentLoopOutcome, AgentLoopRequest, run_agent_loop};
+use crate::tasks::agent_loop::{
+    AgentLiveEmitter, AgentLoopLiveEvent, AgentLoopOutcome, AgentLoopRequest,
+    run_agent_loop_with_events,
+};
 use crate::tasks::repo::{
     NewTaskStep, checkpoint_step_awaiting_approval, checkpoint_step_completed,
     checkpoint_step_failed, checkpoint_step_running, checkpoint_step_skipped,
@@ -44,7 +47,9 @@ use crate::tasks::repo::{
 use crate::tasks::runner::{
     register_resume_token, task_approve_checkpoint, unregister_task_token,
 };
-use crate::tasks::types::{TaskEmitter, TaskEvent, TaskStatus, TaskView};
+use crate::tasks::types::{
+    AgentStreamEmitter, AgentStreamPayload, TaskEmitter, TaskEvent, TaskStatus, TaskView,
+};
 use crate::tools::ToolRegistry;
 use crate::tools::research_tools::{
     extract_explicit_claims_from_markdown, take_proposed_charter_patch,
@@ -285,13 +290,43 @@ fn format_result_facts_summary(facts: &[ResultFact]) -> String {
 // 1. LiteratureScoutAgent Orchestrator + HITL PRISMA Checkpoint Approval
 // ============================================================================
 
+fn make_research_agent_live_emitter(
+    on_stream: &Option<AgentStreamEmitter>,
+    task_id: &str,
+    step_id: &str,
+    agent_id: &str,
+) -> Option<AgentLiveEmitter> {
+    let emitter = on_stream.as_ref()?.clone();
+    let tid = task_id.to_string();
+    let sid = step_id.to_string();
+    let aid = agent_id.to_string();
+    Some(Arc::new(move |event: AgentLoopLiveEvent| {
+        emitter(AgentStreamPayload {
+            session_id: None,
+            task_id: Some(tid.clone()),
+            step_id: Some(sid.clone()),
+            agent_id: aid.clone(),
+            event,
+        });
+    }))
+}
+
 pub async fn run_literature_scout(
     state: &Arc<AppState>,
     req: RunLiteratureScoutInput,
     emit: TaskEmitter,
 ) -> AppResult<LiteratureScoutRunResult> {
+    run_literature_scout_with_stream(state, req, emit, None).await
+}
+
+pub async fn run_literature_scout_with_stream(
+    state: &Arc<AppState>,
+    req: RunLiteratureScoutInput,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<LiteratureScoutRunResult> {
     let tools = ToolRegistry::with_research_tools();
-    run_literature_scout_with_tools(state, req, &tools, emit).await
+    run_literature_scout_with_tools_and_stream(state, req, &tools, emit, on_stream).await
 }
 
 pub async fn run_literature_scout_with_tools(
@@ -299,6 +334,16 @@ pub async fn run_literature_scout_with_tools(
     req: RunLiteratureScoutInput,
     tool_registry: &ToolRegistry,
     emit: TaskEmitter,
+) -> AppResult<LiteratureScoutRunResult> {
+    run_literature_scout_with_tools_and_stream(state, req, tool_registry, emit, None).await
+}
+
+pub async fn run_literature_scout_with_tools_and_stream(
+    state: &Arc<AppState>,
+    req: RunLiteratureScoutInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<LiteratureScoutRunResult> {
     let project_id = req.project_id.trim().to_string();
     if project_id.is_empty() {
@@ -434,7 +479,13 @@ pub async fn run_literature_scout_with_tools(
         )
     });
 
-    let loop_res = run_agent_loop(
+    let live_cb = make_research_agent_live_emitter(
+        &on_stream,
+        &task_id,
+        &agent_step_id,
+        "literature-scout",
+    );
+    let loop_res = run_agent_loop_with_events(
         state,
         AgentLoopRequest {
             agent_id: "literature-scout".to_string(),
@@ -458,6 +509,7 @@ pub async fn run_literature_scout_with_tools(
         },
         tool_registry,
         &cancel,
+        live_cb,
     )
     .await;
 
@@ -951,8 +1003,17 @@ pub async fn run_claim_citation_auditor(
     req: RunClaimAuditorInput,
     emit: TaskEmitter,
 ) -> AppResult<ClaimAuditorRunResult> {
+    run_claim_citation_auditor_with_stream(state, req, emit, None).await
+}
+
+pub async fn run_claim_citation_auditor_with_stream(
+    state: &Arc<AppState>,
+    req: RunClaimAuditorInput,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<ClaimAuditorRunResult> {
     let tools = ToolRegistry::with_research_tools();
-    run_claim_citation_auditor_with_tools(state, req, &tools, emit).await
+    run_claim_citation_auditor_with_tools_and_stream(state, req, &tools, emit, on_stream).await
 }
 
 pub async fn run_claim_citation_auditor_with_tools(
@@ -960,6 +1021,16 @@ pub async fn run_claim_citation_auditor_with_tools(
     req: RunClaimAuditorInput,
     tool_registry: &ToolRegistry,
     emit: TaskEmitter,
+) -> AppResult<ClaimAuditorRunResult> {
+    run_claim_citation_auditor_with_tools_and_stream(state, req, tool_registry, emit, None).await
+}
+
+pub async fn run_claim_citation_auditor_with_tools_and_stream(
+    state: &Arc<AppState>,
+    req: RunClaimAuditorInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<ClaimAuditorRunResult> {
     let project_id = req.project_id.trim().to_string();
     if project_id.is_empty() {
@@ -1243,7 +1314,13 @@ pub async fn run_claim_citation_auditor_with_tools(
         None
     };
 
-    let loop_res = run_agent_loop(
+    let live_cb = make_research_agent_live_emitter(
+        &on_stream,
+        &task_id,
+        &audit_step_id,
+        "claim-citation-auditor",
+    );
+    let loop_res = run_agent_loop_with_events(
         state,
         AgentLoopRequest {
             agent_id: "claim-citation-auditor".to_string(),
@@ -1268,6 +1345,7 @@ pub async fn run_claim_citation_auditor_with_tools(
         },
         tool_registry,
         &cancel,
+        live_cb,
     )
     .await;
 
@@ -1824,8 +1902,17 @@ pub async fn run_manuscript_drafter(
     req: RunManuscriptDrafterInput,
     emit: TaskEmitter,
 ) -> AppResult<ManuscriptDrafterRunResult> {
+    run_manuscript_drafter_with_stream(state, req, emit, None).await
+}
+
+pub async fn run_manuscript_drafter_with_stream(
+    state: &Arc<AppState>,
+    req: RunManuscriptDrafterInput,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<ManuscriptDrafterRunResult> {
     let tools = ToolRegistry::with_research_tools();
-    run_manuscript_drafter_with_tools(state, req, &tools, emit).await
+    run_manuscript_drafter_with_tools_and_stream(state, req, &tools, emit, on_stream).await
 }
 
 pub async fn run_manuscript_drafter_with_tools(
@@ -1833,6 +1920,16 @@ pub async fn run_manuscript_drafter_with_tools(
     req: RunManuscriptDrafterInput,
     tool_registry: &ToolRegistry,
     emit: TaskEmitter,
+) -> AppResult<ManuscriptDrafterRunResult> {
+    run_manuscript_drafter_with_tools_and_stream(state, req, tool_registry, emit, None).await
+}
+
+pub async fn run_manuscript_drafter_with_tools_and_stream(
+    state: &Arc<AppState>,
+    req: RunManuscriptDrafterInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<ManuscriptDrafterRunResult> {
     let project_id = req.project_id.trim().to_string();
     let section_id = req.section_id.trim().to_string();
@@ -2022,7 +2119,13 @@ pub async fn run_manuscript_drafter_with_tools(
         None
     };
 
-    let loop_res = run_agent_loop(
+    let live_cb = make_research_agent_live_emitter(
+        &on_stream,
+        &task_id,
+        &draft_step_id,
+        "manuscript-drafter",
+    );
+    let loop_res = run_agent_loop_with_events(
         state,
         AgentLoopRequest {
             agent_id: "manuscript-drafter".to_string(),
@@ -2051,6 +2154,7 @@ pub async fn run_manuscript_drafter_with_tools(
         },
         tool_registry,
         &cancel,
+        live_cb,
     )
     .await;
 
@@ -3148,8 +3252,17 @@ pub async fn run_design_advisor(
     req: RunDesignAdvisorInput,
     emit: TaskEmitter,
 ) -> AppResult<DesignAdvisorRunResult> {
+    run_design_advisor_with_stream(state, req, emit, None).await
+}
+
+pub async fn run_design_advisor_with_stream(
+    state: &Arc<AppState>,
+    req: RunDesignAdvisorInput,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<DesignAdvisorRunResult> {
     let tools = ToolRegistry::with_research_tools();
-    run_design_advisor_with_tools(state, req, &tools, emit).await
+    run_design_advisor_with_tools_and_stream(state, req, &tools, emit, on_stream).await
 }
 
 pub async fn run_design_advisor_with_tools(
@@ -3157,6 +3270,16 @@ pub async fn run_design_advisor_with_tools(
     req: RunDesignAdvisorInput,
     tool_registry: &ToolRegistry,
     emit: TaskEmitter,
+) -> AppResult<DesignAdvisorRunResult> {
+    run_design_advisor_with_tools_and_stream(state, req, tool_registry, emit, None).await
+}
+
+pub async fn run_design_advisor_with_tools_and_stream(
+    state: &Arc<AppState>,
+    req: RunDesignAdvisorInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<DesignAdvisorRunResult> {
     let project_id = req.project_id.trim().to_string();
     if project_id.is_empty() {
@@ -3319,7 +3442,13 @@ pub async fn run_design_advisor_with_tools(
         .map(ToOwned::to_owned)
         .unwrap_or(default_question);
 
-    let loop_res = run_agent_loop(
+    let live_cb = make_research_agent_live_emitter(
+        &on_stream,
+        &task_id,
+        &advisor_step_id,
+        "research-design-advisor",
+    );
+    let loop_res = run_agent_loop_with_events(
         state,
         AgentLoopRequest {
             agent_id: "research-design-advisor".to_string(),
@@ -3345,6 +3474,7 @@ pub async fn run_design_advisor_with_tools(
         },
         tool_registry,
         &cancel,
+        live_cb,
     )
     .await;
 
@@ -3574,8 +3704,17 @@ pub async fn run_dataset_architect(
     req: RunDatasetArchitectInput,
     emit: TaskEmitter,
 ) -> AppResult<DatasetArchitectRunResult> {
+    run_dataset_architect_with_stream(state, req, emit, None).await
+}
+
+pub async fn run_dataset_architect_with_stream(
+    state: &Arc<AppState>,
+    req: RunDatasetArchitectInput,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<DatasetArchitectRunResult> {
     let tools = ToolRegistry::with_research_tools();
-    run_dataset_architect_with_tools(state, req, &tools, emit).await
+    run_dataset_architect_with_tools_and_stream(state, req, &tools, emit, on_stream).await
 }
 
 pub async fn run_dataset_architect_with_tools(
@@ -3583,6 +3722,16 @@ pub async fn run_dataset_architect_with_tools(
     req: RunDatasetArchitectInput,
     tool_registry: &ToolRegistry,
     emit: TaskEmitter,
+) -> AppResult<DatasetArchitectRunResult> {
+    run_dataset_architect_with_tools_and_stream(state, req, tool_registry, emit, None).await
+}
+
+pub async fn run_dataset_architect_with_tools_and_stream(
+    state: &Arc<AppState>,
+    req: RunDatasetArchitectInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<DatasetArchitectRunResult> {
     let project_id = req.project_id.trim().to_string();
     if project_id.is_empty() {
@@ -3731,7 +3880,13 @@ pub async fn run_dataset_architect_with_tools(
         goal = format!("Target Dataset: {ds_name}\n{goal}");
     }
 
-    let loop_res = run_agent_loop(
+    let live_cb = make_research_agent_live_emitter(
+        &on_stream,
+        &task_id,
+        &step_id,
+        "dataset-architect",
+    );
+    let loop_res = run_agent_loop_with_events(
         state,
         AgentLoopRequest {
             agent_id: "dataset-architect".to_string(),
@@ -3756,6 +3911,7 @@ pub async fn run_dataset_architect_with_tools(
         },
         tool_registry,
         &cancel,
+        live_cb,
     )
     .await;
 
@@ -3846,8 +4002,17 @@ pub async fn run_experiment_analyst(
     req: RunExperimentAnalystInput,
     emit: TaskEmitter,
 ) -> AppResult<ExperimentAnalystRunResult> {
+    run_experiment_analyst_with_stream(state, req, emit, None).await
+}
+
+pub async fn run_experiment_analyst_with_stream(
+    state: &Arc<AppState>,
+    req: RunExperimentAnalystInput,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<ExperimentAnalystRunResult> {
     let tools = ToolRegistry::with_research_tools();
-    run_experiment_analyst_with_tools(state, req, &tools, emit).await
+    run_experiment_analyst_with_tools_and_stream(state, req, &tools, emit, on_stream).await
 }
 
 pub async fn run_experiment_analyst_with_tools(
@@ -3855,6 +4020,16 @@ pub async fn run_experiment_analyst_with_tools(
     req: RunExperimentAnalystInput,
     tool_registry: &ToolRegistry,
     emit: TaskEmitter,
+) -> AppResult<ExperimentAnalystRunResult> {
+    run_experiment_analyst_with_tools_and_stream(state, req, tool_registry, emit, None).await
+}
+
+pub async fn run_experiment_analyst_with_tools_and_stream(
+    state: &Arc<AppState>,
+    req: RunExperimentAnalystInput,
+    tool_registry: &ToolRegistry,
+    emit: TaskEmitter,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<ExperimentAnalystRunResult> {
     let project_id = req.project_id.trim().to_string();
     if project_id.is_empty() {
@@ -4000,7 +4175,13 @@ pub async fn run_experiment_analyst_with_tools(
         goal = format!("Target Experiment Plan ID: {pid}\n{goal}");
     }
 
-    let loop_res = run_agent_loop(
+    let live_cb = make_research_agent_live_emitter(
+        &on_stream,
+        &task_id,
+        &step_id,
+        "experiment-analyst",
+    );
+    let loop_res = run_agent_loop_with_events(
         state,
         AgentLoopRequest {
             agent_id: "experiment-analyst".to_string(),
@@ -4026,6 +4207,7 @@ pub async fn run_experiment_analyst_with_tools(
         },
         tool_registry,
         &cancel,
+        live_cb,
     )
     .await;
 
@@ -5923,5 +6105,76 @@ mod tests {
             let raced = sections.iter().find(|s| s.id == race_sec_id).unwrap();
             assert_eq!(raced.draft_md, "Concurrent human edit");
         }
+    }
+
+    #[tokio::test]
+    async fn run_literature_scout_with_tools_and_stream_forwards_task_scoped_live_events() {
+        let llm_server = MockServer::start().await;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Reviewing charter scope.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Initial scout summary.\"}}],\"finish_reason\":\"stop\"}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":24,\"completion_tokens\":8}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&llm_server)
+            .await;
+
+        let (state, _dir) = build_agent_test_state(&llm_server.uri());
+        let project_id = {
+            let conn = state.db.lock().unwrap();
+            research_project_upsert(
+                &conn,
+                ResearchProjectInput {
+                    title: "Streaming Scout Project".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id
+        };
+
+        let captured: Arc<Mutex<Vec<AgentStreamPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let res = run_literature_scout_with_tools_and_stream(
+            &state,
+            RunLiteratureScoutInput {
+                project_id,
+                task_goal: Some("Stream test".to_string()),
+                max_turns: Some(2),
+                max_tool_calls: Some(2),
+                ..Default::default()
+            },
+            &ToolRegistry::with_research_tools(),
+            noop_emitter(),
+            Some(Arc::new(move |payload| {
+                captured_clone.lock().unwrap().push(payload);
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.outcome.final_text, "Initial scout summary.");
+        let payloads = captured.lock().unwrap().clone();
+        assert!(!payloads.is_empty());
+        assert!(payloads.iter().all(|p| {
+            p.task_id.as_deref() == Some(res.task.id.as_str())
+                && p.step_id.is_some()
+                && p.agent_id == "literature-scout"
+        }));
+        assert!(payloads.iter().any(|p| matches!(
+            &p.event,
+            AgentLoopLiveEvent::ReasoningDelta { delta, .. } if delta == "Reviewing charter scope."
+        )));
+        assert!(payloads.iter().any(|p| matches!(
+            &p.event,
+            AgentLoopLiveEvent::TextDelta { delta, .. } if delta == "Initial scout summary."
+        )));
     }
 }

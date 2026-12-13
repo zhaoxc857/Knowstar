@@ -263,6 +263,48 @@ pub enum ChatEvent {
     Error { code: String, message: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolStreamEvent {
+    TextDelta(String),
+    ReasoningDelta(String),
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        name: Option<String>,
+        arguments_delta: String,
+    },
+    Usage(Usage),
+    Done(Option<String>),
+}
+
+pub(crate) fn emit_tool_completion_as_stream_events(
+    resp: &ToolCompletionResponse,
+    tx: &mpsc::UnboundedSender<ToolStreamEvent>,
+) {
+    if let Some(ref reasoning) = resp.reasoning
+        && !reasoning.is_empty()
+    {
+        let _ = tx.send(ToolStreamEvent::ReasoningDelta(reasoning.clone()));
+    }
+    if let Some(ref content) = resp.content
+        && !content.is_empty()
+    {
+        let _ = tx.send(ToolStreamEvent::TextDelta(content.clone()));
+    }
+    for (index, tc) in resp.tool_calls.iter().enumerate() {
+        let _ = tx.send(ToolStreamEvent::ToolCallDelta {
+            index,
+            id: Some(tc.id.clone()),
+            name: Some(tc.name.clone()),
+            arguments_delta: tc.arguments_json.clone(),
+        });
+    }
+    if resp.usage.prompt_tokens > 0 || resp.usage.completion_tokens > 0 {
+        let _ = tx.send(ToolStreamEvent::Usage(resp.usage.clone()));
+    }
+    let _ = tx.send(ToolStreamEvent::Done(resp.finish_reason.clone()));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageUrlDetail {
     pub url: String,
@@ -350,6 +392,16 @@ pub trait ChatProvider: Send + Sync {
             "tools_unsupported",
             format!("Provider '{}' does not support native tool calling", self.id()),
         ))
+    }
+    async fn stream_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<ToolCompletionResponse> {
+        let resp = self.complete_with_tools(req, cancel).await?;
+        emit_tool_completion_as_stream_events(&resp, &tx);
+        Ok(resp)
     }
 }
 

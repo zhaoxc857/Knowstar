@@ -1,15 +1,16 @@
 import { useRef, useState } from "react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route, useLocation } from "react-router";
 import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
 import { SelectionActionMenu } from "@/components/SelectionActionMenu";
 import { QuizRunner } from "@/features/practice/QuizRunner";
-import type {
-  AgentSessionSendInput,
-  AgentSessionSnapshot,
-  AgentSessionStartInput,
+import {
+  dispatchAgentStreamEvent,
+  type AgentSessionSendInput,
+  type AgentSessionSnapshot,
+  type AgentSessionStartInput,
 } from "@/lib/agentIpc";
 import type { KnowledgePointView, QuestionView } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
@@ -849,5 +850,158 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     expect(await screen.findByTestId("reader-jump-probe")).toHaveTextContent(
       "/reader/mat_99?page=9&chunkId=ck_jump",
     );
+  });
+
+  it("streams live thinking trace, tool pills (running -> done/error), and text deltas filtered by sessionId", async () => {
+    let resolveSend!: (snap: AgentSessionSnapshot) => void;
+    mockIPC((cmd) => {
+      if (cmd === "agent_session_start") {
+        return makeSnapshot();
+      }
+      if (cmd === "agent_session_send") {
+        return new Promise<AgentSessionSnapshot>((res) => {
+          resolveSend = res;
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <SpecializedAgentModal isOpen onClose={vi.fn()} agentId="socratic-coach" kpId="kp_1" />,
+    );
+
+    const input = await screen.findByTestId("agent-modal-input");
+    fireEvent.change(input, { target: { value: "特征向量为什么不能为零？" } });
+    fireEvent.click(screen.getByTestId("agent-modal-send-btn"));
+    await screen.findByTestId("agent-modal-sending");
+
+    // Unrelated sessionId and taskId-only events must be ignored!
+    act(() => {
+      dispatchAgentStreamEvent({
+        sessionId: "other_session",
+        agentId: "socratic-coach",
+        event: { kind: "text_delta", turn: 1, delta: "LEAKED_OTHER_SESSION" },
+      });
+      dispatchAgentStreamEvent({
+        taskId: "research_task_1",
+        agentId: "literature-scout",
+        event: { kind: "text_delta", turn: 1, delta: "LEAKED_RESEARCH_TASK" },
+      });
+    });
+    expect(screen.queryByTestId("agent-live-stream")).not.toBeInTheDocument();
+
+    // Matching sessionId streams turn, reasoning, tool start -> finish, and text deltas
+    act(() => {
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: { kind: "turn_started", turn: 1 },
+      });
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: { kind: "reasoning_delta", turn: 1, delta: "Checking prereq mastery first." },
+      });
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: {
+          kind: "tool_started",
+          turn: 1,
+          callId: "call_kp",
+          toolName: "get_kp_mastery_and_prereqs",
+          argsPreview: '{"kpId":"kp_1"}',
+        },
+      });
+    });
+
+    expect(await screen.findByTestId("agent-live-stream")).toBeInTheDocument();
+    expect(screen.getByTestId("agent-live-tool-call_kp")).toHaveAttribute("data-status", "running");
+
+    // Collapsible thinking trace expands on click
+    expect(screen.queryByTestId("agent-live-thinking-content")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("agent-live-thinking-toggle"));
+    expect(screen.getByTestId("agent-live-thinking-content")).toHaveTextContent(
+      "Checking prereq mastery first.",
+    );
+
+    // Tool finishes and live text deltas stream into bubble
+    act(() => {
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: {
+          kind: "tool_finished",
+          turn: 1,
+          callId: "call_kp",
+          toolName: "get_kp_mastery_and_prereqs",
+          isError: false,
+          denied: false,
+          outputPreview: "已读取前置知识与掌握度（75%）",
+        },
+      });
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: { kind: "turn_started", turn: 2 },
+      });
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: { kind: "text_delta", turn: 2, delta: "很好！试想 " },
+      });
+      dispatchAgentStreamEvent({
+        sessionId: "sess_agent_1",
+        agentId: "socratic-coach",
+        event: { kind: "text_delta", turn: 2, delta: "如果 v = 0 会发生什么？" },
+      });
+    });
+
+    expect(screen.getByTestId("agent-live-tool-call_kp")).toHaveAttribute("data-status", "done");
+    expect(screen.getByTestId("agent-live-tool-call_kp")).toHaveTextContent(
+      "已读取前置知识与掌握度（75%）",
+    );
+    expect(screen.getByTestId("agent-live-text")).toHaveTextContent(
+      "很好！试想 如果 v = 0 会发生什么？",
+    );
+
+    // Resolving final snapshot replaces the temporary live stream bubble cleanly
+    resolveSend(
+      makeSnapshot({
+        turnCount: 1,
+        messages: [
+          ...makeSnapshot().messages,
+          {
+            id: "m_u_s",
+            sessionId: "sess_agent_1",
+            role: "user",
+            content: "特征向量为什么不能为零？",
+            citations: [],
+            citationsJson: null,
+            contextSnippet: null,
+            tokenIn: 0,
+            tokenOut: 0,
+            createdAt: "2026-01-01T00:00:02.000Z",
+          },
+          {
+            id: "m_a_s",
+            sessionId: "sess_agent_1",
+            role: "assistant",
+            content: "很好！试想 如果 v = 0 会发生什么？",
+            citations: [],
+            citationsJson: "[]",
+            contextSnippet: null,
+            tokenIn: 10,
+            tokenOut: 12,
+            createdAt: "2026-01-01T00:00:03.000Z",
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("agent-live-stream")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByText("很好！试想 如果 v = 0 会发生什么？")).toBeInTheDocument();
   });
 });

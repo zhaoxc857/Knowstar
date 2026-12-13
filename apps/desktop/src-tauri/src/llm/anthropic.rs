@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,13 +13,16 @@ use crate::error::{AppError, AppResult};
 use crate::llm::gateway::{
     RetryConfig, send_stream_with_retry_limited, send_with_retry_limited,
 };
-use crate::llm::sse::{SseEvent, SseParser};
-use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
+use crate::llm::sse::{SseEvent, SseParser, looks_like_json_body};
+use crate::llm::transport::{
+    MAX_HTTP_RESPONSE_BYTES, Transport, TransportMethod, TransportRequest,
+};
 use crate::llm::{
     ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
     ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent, MultimodalMessage,
     TextCompletionRequest, ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest,
-    ToolCompletionResponse, ToolDef, Usage, VisionContentPart, parse_data_uri,
+    ToolCompletionResponse, ToolDef, ToolStreamEvent, Usage, VisionContentPart,
+    emit_tool_completion_as_stream_events, parse_data_uri,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -464,9 +467,22 @@ struct AnthropicMessageResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct AnthropicStreamContentBlock {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    text: Option<String>,
+    thinking: Option<String>,
+    input: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AnthropicStreamEnvelope {
     #[serde(rename = "type")]
     kind: Option<String>,
+    index: Option<usize>,
+    content_block: Option<AnthropicStreamContentBlock>,
     message: Option<AnthropicStreamMessage>,
     delta: Option<AnthropicStreamDelta>,
     usage: Option<AnthropicUsage>,
@@ -484,6 +500,23 @@ struct AnthropicStreamDelta {
     kind: Option<String>,
     text: Option<String>,
     thinking: Option<String>,
+    partial_json: Option<String>,
+    stop_reason: Option<String>,
+}
+
+#[derive(Default)]
+struct AnthropicToolStreamAcc {
+    text: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, (String, String, String)>,
+    usage: Usage,
+    finish_reason: Option<String>,
+}
+
+enum AnthropicStreamMode {
+    Unknown(Vec<u8>),
+    Sse,
+    Json(Vec<u8>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -599,6 +632,237 @@ impl AnthropicProvider {
                     if let Some(out) = u.output_tokens {
                         current.completion_tokens = out;
                     }
+                }
+            }
+            "message_stop" => return Ok(true),
+            "error" => {
+                let err_kind = parsed
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.kind.as_deref())
+                    .unwrap_or("api_error");
+                let err_msg = parsed
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.message.clone())
+                    .unwrap_or_else(|| "Anthropic stream error".to_string());
+                return match err_kind {
+                    "authentication_error" | "permission_error" => Err(AppError::auth(err_msg)),
+                    "rate_limit_error" => Err(AppError::rate_limited(err_msg)),
+                    _ => Err(AppError::http(err_msg)),
+                };
+            }
+            _ => {}
+        }
+
+        Ok(false)
+    }
+
+    fn parse_tool_response(&self, body: &[u8]) -> AppResult<ToolCompletionResponse> {
+        let parsed: AnthropicMessageResponse = serde_json::from_slice(body)
+            .map_err(|e| AppError::http(format!("Invalid Anthropic tool response: {e}")))?;
+
+        let mut text_parts = Vec::new();
+        let mut thinking_parts = Vec::new();
+        let mut tool_calls = Vec::new();
+
+        for (idx, block) in parsed.content.into_iter().enumerate() {
+            match block.kind.as_str() {
+                "text" => {
+                    if let Some(text) = block.text
+                        && !text.is_empty()
+                    {
+                        text_parts.push(text);
+                    }
+                }
+                "thinking" => {
+                    if let Some(thinking) = block.thinking
+                        && !thinking.is_empty()
+                    {
+                        thinking_parts.push(thinking);
+                    }
+                }
+                "tool_use" => {
+                    if let Some(name) = block.name {
+                        let id = block
+                            .id
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("toolu_{idx}"));
+                        let input_val = block.input.unwrap_or_else(|| json!({}));
+                        let arguments_json = serde_json::to_string(&input_val)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        tool_calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments_json,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let content = if text_parts.is_empty() {
+            None
+        } else {
+            Some(text_parts.join(""))
+        };
+        let reasoning = if thinking_parts.is_empty() {
+            None
+        } else {
+            Some(thinking_parts.join("\n"))
+        };
+        let usage = parsed
+            .usage
+            .map(|u| Usage {
+                prompt_tokens: u.input_tokens.unwrap_or(0),
+                completion_tokens: u.output_tokens.unwrap_or(0),
+            })
+            .unwrap_or_default();
+
+        Ok(ToolCompletionResponse {
+            content,
+            reasoning,
+            tool_calls,
+            usage,
+            finish_reason: parsed.stop_reason,
+        })
+    }
+
+    fn handle_tool_sse_event(
+        ev: &SseEvent,
+        acc: &mut AnthropicToolStreamAcc,
+        tx: &mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<bool> {
+        let trimmed = ev.data.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Ok(parsed) = serde_json::from_str::<AnthropicStreamEnvelope>(trimmed) else {
+            log::debug!("Ignoring non-JSON Anthropic tool SSE event: {trimmed}");
+            return Ok(false);
+        };
+
+        let event_type = ev
+            .event
+            .as_deref()
+            .or(parsed.kind.as_deref())
+            .unwrap_or_default();
+
+        match event_type {
+            "message_start" => {
+                if let Some(u) = parsed.message.and_then(|m| m.usage) {
+                    if let Some(inp) = u.input_tokens {
+                        acc.usage.prompt_tokens = inp;
+                    }
+                    if let Some(out) = u.output_tokens {
+                        acc.usage.completion_tokens = out;
+                    }
+                    let _ = tx.send(ToolStreamEvent::Usage(acc.usage.clone()));
+                }
+            }
+            "content_block_start" => {
+                if let Some(cb) = parsed.content_block {
+                    let index = parsed.index.unwrap_or(acc.tool_calls.len());
+                    match cb.kind.as_deref() {
+                        Some("tool_use") => {
+                            let id = cb
+                                .id
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| format!("toolu_{index}"));
+                            let name = cb.name.unwrap_or_default();
+                            let initial_args = cb
+                                .input
+                                .filter(|v| !v.as_object().is_some_and(|m| m.is_empty()))
+                                .and_then(|v| serde_json::to_string(&v).ok())
+                                .unwrap_or_default();
+                            acc.tool_calls.insert(
+                                index,
+                                (id.clone(), name.clone(), initial_args.clone()),
+                            );
+                            let _ = tx.send(ToolStreamEvent::ToolCallDelta {
+                                index,
+                                id: Some(id),
+                                name: (!name.is_empty()).then_some(name),
+                                arguments_delta: initial_args,
+                            });
+                        }
+                        Some("text") => {
+                            if let Some(text) = cb.text
+                                && !text.is_empty()
+                            {
+                                acc.text.push_str(&text);
+                                let _ = tx.send(ToolStreamEvent::TextDelta(text));
+                            }
+                        }
+                        Some("thinking") => {
+                            if let Some(thinking) = cb.thinking
+                                && !thinking.is_empty()
+                            {
+                                acc.reasoning.push_str(&thinking);
+                                let _ = tx.send(ToolStreamEvent::ReasoningDelta(thinking));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if let Some(delta) = parsed.delta {
+                    match delta.kind.as_deref() {
+                        Some("text_delta") => {
+                            if let Some(text) = delta.text
+                                && !text.is_empty()
+                            {
+                                acc.text.push_str(&text);
+                                let _ = tx.send(ToolStreamEvent::TextDelta(text));
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = delta.thinking
+                                && !thinking.is_empty()
+                            {
+                                acc.reasoning.push_str(&thinking);
+                                let _ = tx.send(ToolStreamEvent::ReasoningDelta(thinking));
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(partial) = delta.partial_json
+                                && !partial.is_empty()
+                            {
+                                let index = parsed.index.unwrap_or_else(|| {
+                                    acc.tool_calls.keys().next_back().copied().unwrap_or(0)
+                                });
+                                let entry = acc.tool_calls.entry(index).or_default();
+                                entry.2.push_str(&partial);
+                                let _ = tx.send(ToolStreamEvent::ToolCallDelta {
+                                    index,
+                                    id: None,
+                                    name: None,
+                                    arguments_delta: partial,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_delta" => {
+                if let Some(sr) = parsed
+                    .delta
+                    .and_then(|d| d.stop_reason)
+                    .filter(|s| !s.is_empty())
+                {
+                    acc.finish_reason = Some(sr);
+                }
+                if let Some(u) = parsed.usage {
+                    if let Some(inp) = u.input_tokens {
+                        acc.usage.prompt_tokens = inp;
+                    }
+                    if let Some(out) = u.output_tokens {
+                        acc.usage.completion_tokens = out;
+                    }
+                    let _ = tx.send(ToolStreamEvent::Usage(acc.usage.clone()));
                 }
             }
             "message_stop" => return Ok(true),
@@ -909,74 +1173,22 @@ impl ChatProvider for AnthropicProvider {
         )
         .await?;
 
-        let parsed: AnthropicMessageResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| AppError::http(format!("Invalid Anthropic tool response: {e}")))?;
+        self.parse_tool_response(&resp.body)
+    }
 
-        let mut text_parts = Vec::new();
-        let mut thinking_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-
-        for (idx, block) in parsed.content.into_iter().enumerate() {
-            match block.kind.as_str() {
-                "text" => {
-                    if let Some(text) = block.text
-                        && !text.is_empty()
-                    {
-                        text_parts.push(text);
-                    }
-                }
-                "thinking" => {
-                    if let Some(thinking) = block.thinking
-                        && !thinking.is_empty()
-                    {
-                        thinking_parts.push(thinking);
-                    }
-                }
-                "tool_use" => {
-                    if let Some(name) = block.name {
-                        let id = block
-                            .id
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| format!("toolu_{idx}"));
-                        let input_val = block.input.unwrap_or_else(|| json!({}));
-                        let arguments_json = serde_json::to_string(&input_val)
-                            .unwrap_or_else(|_| "{}".to_string());
-                        tool_calls.push(ToolCall {
-                            id,
-                            name,
-                            arguments_json,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let content = if text_parts.is_empty() {
-            None
-        } else {
-            Some(text_parts.join(""))
-        };
-        let reasoning = if thinking_parts.is_empty() {
-            None
-        } else {
-            Some(thinking_parts.join("\n"))
-        };
-        let usage = parsed
-            .usage
-            .map(|u| Usage {
-                prompt_tokens: u.input_tokens.unwrap_or(0),
-                completion_tokens: u.output_tokens.unwrap_or(0),
-            })
-            .unwrap_or_default();
-
-        Ok(ToolCompletionResponse {
-            content,
-            reasoning,
-            tool_calls,
-            usage,
-            finish_reason: parsed.stop_reason,
-        })
+    async fn stream_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<ToolCompletionResponse> {
+        self.stream_with_tools_idle_timeout(
+            req,
+            cancel,
+            tx,
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
+        )
+        .await
     }
 }
 
@@ -1070,6 +1282,181 @@ impl AnthropicProvider {
             usage: last_usage.clone(),
         });
         Ok(last_usage)
+    }
+
+    async fn stream_with_tools_idle_timeout(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+        idle_timeout: Duration,
+    ) -> AppResult<ToolCompletionResponse> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cancelled"));
+        }
+
+        let (system, messages) = split_tool_messages(&req.messages)?;
+        let mut payload = json!({
+            "model": req.model,
+            "messages": messages,
+            "max_tokens": req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": true
+        });
+        if let Some(sys) = system {
+            payload["system"] = json!(sys);
+        }
+        if let Some(temp) = req.temperature {
+            payload["temperature"] = json!(temp);
+        }
+        if !req.tools.is_empty() {
+            payload["tools"] = serde_json::Value::Array(build_anthropic_tools_payload(&req.tools));
+            payload["tool_choice"] = build_anthropic_tool_choice(&req.tool_choice);
+        }
+
+        let url = anthropic_endpoint(&self.base_url, "messages");
+        let (mut stream, _stream_permit) = send_stream_with_retry_limited(
+            self.transport.as_ref(),
+            &self.limiter,
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: anthropic_headers(&self.api_key),
+                body: Some(payload),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut mode = AnthropicStreamMode::Unknown(Vec::new());
+        let mut parser = SseParser::new();
+        let mut acc = AnthropicToolStreamAcc::default();
+        let mut done_seen = false;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AppError::cancelled("Cancelled"));
+                }
+                next = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            let mut sse_bytes_to_parse: Option<Vec<u8>> = None;
+                            match &mut mode {
+                                AnthropicStreamMode::Unknown(pending) => {
+                                    if pending.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                                        return Err(AppError::http(format!(
+                                            "Anthropic stream response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        )));
+                                    }
+                                    pending.extend_from_slice(&bytes);
+                                    match looks_like_json_body(pending) {
+                                        None => {}
+                                        Some(true) => {
+                                            let buf = std::mem::take(pending);
+                                            mode = AnthropicStreamMode::Json(buf);
+                                        }
+                                        Some(false) => {
+                                            let buf = std::mem::take(pending);
+                                            mode = AnthropicStreamMode::Sse;
+                                            sse_bytes_to_parse = Some(buf);
+                                        }
+                                    }
+                                }
+                                AnthropicStreamMode::Json(buf) => {
+                                    if buf.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                                        return Err(AppError::http(format!(
+                                            "Anthropic stream response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        )));
+                                    }
+                                    buf.extend_from_slice(&bytes);
+                                }
+                                AnthropicStreamMode::Sse => {
+                                    sse_bytes_to_parse = Some(bytes.to_vec());
+                                }
+                            }
+
+                            if let Some(chunk_bytes) = sse_bytes_to_parse {
+                                for ev in parser.try_push_events(&chunk_bytes)? {
+                                    if Self::handle_tool_sse_event(&ev, &mut acc, &tx)? {
+                                        done_seen = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if done_seen {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(AppError::network(format!(
+                                "Anthropic SSE tool stream stalled without chunks for {}s",
+                                idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        match mode {
+            AnthropicStreamMode::Json(raw) => {
+                let resp = self.parse_tool_response(&raw)?;
+                emit_tool_completion_as_stream_events(&resp, &tx);
+                return Ok(resp);
+            }
+            AnthropicStreamMode::Unknown(raw) => {
+                if !raw.is_empty() && looks_like_json_body(&raw) == Some(true) {
+                    let resp = self.parse_tool_response(&raw)?;
+                    emit_tool_completion_as_stream_events(&resp, &tx);
+                    return Ok(resp);
+                }
+            }
+            AnthropicStreamMode::Sse => {
+                if !done_seen {
+                    for ev in parser.finish_events() {
+                        if Self::handle_tool_sse_event(&ev, &mut acc, &tx)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tool_calls = Vec::with_capacity(acc.tool_calls.len());
+        for (idx, (id, name, args)) in acc.tool_calls {
+            let clean_name = name.trim().to_string();
+            if clean_name.is_empty() {
+                continue;
+            }
+            let call_id = if id.trim().is_empty() {
+                format!("toolu_{idx}")
+            } else {
+                id
+            };
+            let arguments_json = if args.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                args
+            };
+            tool_calls.push(ToolCall {
+                id: call_id,
+                name: clean_name,
+                arguments_json,
+            });
+        }
+
+        let _ = tx.send(ToolStreamEvent::Done(acc.finish_reason.clone()));
+        Ok(ToolCompletionResponse {
+            content: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
+            tool_calls,
+            usage: acc.usage,
+            finish_reason: acc.finish_reason,
+        })
     }
 }
 
@@ -1611,5 +1998,84 @@ mod tests {
         );
         assert_eq!(body["messages"][2]["content"][1]["type"], "tool_result");
         assert_eq!(body["messages"][2]["content"][1]["is_error"], true);
+    }
+
+    #[tokio::test]
+    async fn stream_with_tools_handles_thinking_text_input_json_delta_and_usage() {
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":60,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting claim.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking chunk.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_stream_1\",\"name\":\"fetch_chunks_by_id\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"chunkIds\\\":[\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"c-9\\\"]}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":28}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({ "stream": true })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = make_anthropic(&server.uri());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resp = provider
+            .stream_with_tools(
+                ToolCompletionRequest {
+                    model: "claude-sonnet-4-20250514".to_string(),
+                    messages: vec![ToolChatMessage::user("Verify c-9")],
+                    tools: vec![ToolDef {
+                        name: "fetch_chunks_by_id".to_string(),
+                        description: "Fetch chunks".to_string(),
+                        parameters_schema: json!({"type": "object"}),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: Some(1024),
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.reasoning.as_deref(), Some("Inspecting claim."));
+        assert_eq!(resp.content.as_deref(), Some("Checking chunk."));
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_use"));
+        assert_eq!(resp.usage, Usage { prompt_tokens: 60, completion_tokens: 28 });
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "toolu_stream_1");
+        assert_eq!(resp.tool_calls[0].name, "fetch_chunks_by_id");
+        let args: serde_json::Value =
+            serde_json::from_str(&resp.tool_calls[0].arguments_json).unwrap();
+        assert_eq!(args["chunkIds"], json!(["c-9"]));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&ToolStreamEvent::ReasoningDelta("Inspecting claim.".to_string())));
+        assert!(events.contains(&ToolStreamEvent::TextDelta("Checking chunk.".to_string())));
+        assert!(events.contains(&ToolStreamEvent::Done(Some("tool_use".to_string()))));
     }
 }

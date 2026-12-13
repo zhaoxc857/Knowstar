@@ -5,6 +5,8 @@ import {
   ArrowRight,
   Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Compass,
   GraduationCap,
   Loader2,
@@ -30,10 +32,14 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/form";
 import {
   agentApi,
+  reduceAgentStreamState,
+  subscribeAgentStream,
   type AgentMemoryScope,
   type AgentSessionSnapshot,
+  type AgentStreamPayload,
   type EpistemicMode,
   type LearningAgentId,
+  type LiveAgentStreamState,
 } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import type { ResolvedChunk, TutorMessage } from "@/lib/ipc";
@@ -188,6 +194,8 @@ export function SpecializedAgentModal({
   const [input, setInput] = useState("");
   const [isStarting, setIsStarting] = useState(false);
   const [isSending, setIsSending] = useState(false);
+  const [liveStream, setLiveStream] = useState<LiveAgentStreamState | null>(null);
+  const [thinkingOpen, setThinkingOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const resolvedDefaultEpistemic: EpistemicMode =
@@ -205,6 +213,11 @@ export function SpecializedAgentModal({
   const reqSeqRef = useRef(0);
   const notifiedCompletedSessionRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const snapshotSessionIdRef = useRef<string | null>(null);
+  snapshotSessionIdRef.current = snapshot?.session.id ?? null;
+  const openingSessionIdRef = useRef<string | null>(null);
+  const isStreamingActiveRef = useRef(false);
+  isStreamingActiveRef.current = isStarting || isSending;
   const errorTextRef = useRef(errorText);
   errorTextRef.current = errorText;
   const onCompletedRef = useRef(onCompleted);
@@ -256,6 +269,9 @@ export function SpecializedAgentModal({
   const startSession = useCallback(async () => {
     const seq = ++reqSeqRef.current;
     setIsStarting(true);
+    setLiveStream(null);
+    setThinkingOpen(false);
+    openingSessionIdRef.current = null;
     setErrorMsg(null);
     setSnapshot(null);
     notifiedCompletedSessionRef.current = null;
@@ -276,9 +292,15 @@ export function SpecializedAgentModal({
         generateOpening: true,
       });
       if (reqSeqRef.current !== seq) return;
+      setLiveStream(null);
+      setThinkingOpen(false);
+      openingSessionIdRef.current = null;
       await handleSnapshotUpdate(next);
     } catch (err) {
       if (reqSeqRef.current !== seq) return;
+      setLiveStream(null);
+      setThinkingOpen(false);
+      openingSessionIdRef.current = null;
       setErrorMsg(errorTextRef.current(err));
     } finally {
       if (reqSeqRef.current === seq) {
@@ -315,8 +337,11 @@ export function SpecializedAgentModal({
     if (!isOpen) {
       reqSeqRef.current += 1;
       notifiedCompletedSessionRef.current = null;
+      openingSessionIdRef.current = null;
       setSnapshot(null);
       setPendingUserMessage(null);
+      setLiveStream(null);
+      setThinkingOpen(false);
       setInput("");
       setErrorMsg(null);
       setIsStarting(false);
@@ -325,11 +350,33 @@ export function SpecializedAgentModal({
       return;
     }
     setPendingUserMessage(null);
+    setLiveStream(null);
+    setThinkingOpen(false);
     setInput("");
     setIsSending(false);
     setMemoryModalOpen(false);
     void startSession();
   }, [isOpen, startSession]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    return subscribeAgentStream((payload: AgentStreamPayload) => {
+      const sid = payload.sessionId?.trim();
+      if (!sid || !isStreamingActiveRef.current) return;
+      const activeSessionId = snapshotSessionIdRef.current;
+      if (activeSessionId) {
+        if (sid !== activeSessionId) return;
+      } else {
+        if (payload.agentId !== agentId) return;
+        if (!openingSessionIdRef.current) {
+          openingSessionIdRef.current = sid;
+        } else if (openingSessionIdRef.current !== sid) {
+          return;
+        }
+      }
+      setLiveStream((prev) => reduceAgentStreamState(prev, payload));
+    });
+  }, [agentId, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -344,12 +391,12 @@ export function SpecializedAgentModal({
 
   useEffect(() => {
     if (
-      (snapshot?.messages.length || pendingUserMessage) &&
+      (snapshot?.messages.length || pendingUserMessage || liveStream) &&
       typeof messagesEndRef.current?.scrollIntoView === "function"
     ) {
       messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
-  }, [pendingUserMessage, snapshot?.messages.length]);
+  }, [liveStream?.text.length, liveStream?.tools.length, pendingUserMessage, snapshot?.messages.length, liveStream]);
 
   const sendMessage = useCallback(
     async (
@@ -363,6 +410,8 @@ export function SpecializedAgentModal({
       const seq = ++reqSeqRef.current;
       const isComposerTurn = !opts?.requestReveal && !opts?.finishAudit;
       setIsSending(true);
+      setLiveStream(null);
+      setThinkingOpen(false);
       setErrorMsg(null);
       if (isComposerTurn) {
         setInput("");
@@ -390,10 +439,14 @@ export function SpecializedAgentModal({
         });
         if (reqSeqRef.current !== seq) return;
         setPendingUserMessage(null);
+        setLiveStream(null);
+        setThinkingOpen(false);
         await handleSnapshotUpdate(next);
       } catch (err) {
         if (reqSeqRef.current !== seq) return;
         setPendingUserMessage(null);
+        setLiveStream(null);
+        setThinkingOpen(false);
         if (isComposerTurn) {
           setInput((prev) => prev || trimmed);
         }
@@ -888,7 +941,7 @@ export function SpecializedAgentModal({
 
         {/* Conversation Body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
-          {isStarting && (
+          {isStarting && !liveStream && (
             <div
               data-testid="agent-modal-loading"
               className="flex items-center justify-center gap-2 py-12 text-sm text-muted-foreground"
@@ -926,6 +979,137 @@ export function SpecializedAgentModal({
             inRouter={inRouter}
             onClose={onClose}
           />
+
+          {(isStarting || isSending) && liveStream && (
+            <div data-testid="agent-live-stream" className="flex flex-row gap-3">
+              <div
+                className={cn(
+                  "mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border",
+                  isSocratic
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    : isDiagnostician
+                      ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+                )}
+              >
+                {isSocratic ? (
+                  <Sparkles className="size-3.5" />
+                ) : isDiagnostician ? (
+                  <Stethoscope className="size-3.5" />
+                ) : (
+                  <GraduationCap className="size-3.5" />
+                )}
+              </div>
+
+              <div className="ks-glass-surface min-w-0 max-w-[85%] flex-1 space-y-2 rounded-xl border border-primary/25 px-3.5 py-2.5 text-sm leading-relaxed text-foreground">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground">
+                  <span>
+                    {isSocratic
+                      ? t("agentsLearning.socraticBadge")
+                      : isDiagnostician
+                        ? t("p2Learning.diagnosticianBadge")
+                        : t("agentsLearning.feynmanBadge")}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-primary">
+                    <Loader2 className="size-3 animate-spin" />
+                    {t("agentStream.streamingLabel")}
+                  </span>
+                  {liveStream.turn > 0 && (
+                    <Badge className="bg-muted text-[10px] text-muted-foreground">
+                      {t("agentStream.turnBadge", { turn: liveStream.turn })}
+                    </Badge>
+                  )}
+                </div>
+
+                {liveStream.reasoning.trim().length > 0 && (
+                  <div className="rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs">
+                    <button
+                      type="button"
+                      data-testid="agent-live-thinking-toggle"
+                      aria-expanded={thinkingOpen}
+                      onClick={() => setThinkingOpen((prev) => !prev)}
+                      className="flex w-full items-center justify-between gap-2 text-left font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        {thinkingOpen ? (
+                          <ChevronDown className="size-3.5 shrink-0" />
+                        ) : (
+                          <ChevronRight className="size-3.5 shrink-0" />
+                        )}
+                        <Brain className="size-3.5 shrink-0 text-primary" />
+                        <span>{t("agentStream.thinkingTitle")}</span>
+                      </span>
+                      <span className="text-[11px] opacity-80">
+                        {thinkingOpen
+                          ? t("agentStream.thinkingCollapse")
+                          : t("agentStream.thinkingExpand")}
+                      </span>
+                    </button>
+                    {thinkingOpen && (
+                      <div
+                        data-testid="agent-live-thinking-content"
+                        className="mt-1.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-t border-border/50 pt-1.5 text-muted-foreground"
+                      >
+                        {liveStream.reasoning}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {liveStream.tools.length > 0 && (
+                  <div
+                    data-testid="agent-live-tools"
+                    className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border/60 bg-muted/30 px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
+                      <Wrench className="size-3" />
+                      {t("agentStream.liveToolsLabel")}:
+                    </span>
+                    {liveStream.tools.map((tool) => (
+                      <Badge
+                        key={tool.callId}
+                        data-testid={`agent-live-tool-${tool.callId}`}
+                        data-status={tool.status}
+                        title={tool.argsPreview || tool.toolName}
+                        className={cn(
+                          "text-[11px]",
+                          tool.status === "running"
+                            ? "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+                            : tool.status === "done"
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                              : "border-destructive/40 bg-destructive/10 text-destructive",
+                        )}
+                      >
+                        {tool.status === "running" ? (
+                          <Loader2 className="mr-1 size-3 animate-spin" />
+                        ) : tool.status === "done" ? (
+                          <CheckCircle2 className="mr-1 size-3" />
+                        ) : (
+                          <AlertCircle className="mr-1 size-3" />
+                        )}
+                        {tool.status === "running"
+                          ? `${tool.toolName} · ${t("agentStream.toolRunning")}`
+                          : tool.outputPreview?.trim() || tool.toolName}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+
+                {liveStream.text.length > 0 ? (
+                  <div data-testid="agent-live-text">
+                    <DocRenderer
+                      content={normalizeTutorCitations(liveStream.text)}
+                      autoResolveCitations={false}
+                    />
+                  </div>
+                ) : (
+                  <div className="text-xs text-muted-foreground">
+                    {t("agentStream.waitingForTokens")}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {isSending && (
             <div

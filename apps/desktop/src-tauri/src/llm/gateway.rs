@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
@@ -13,7 +13,8 @@ use crate::llm::repair::complete_json_with_repair_opts;
 use crate::llm::transport::{ByteStream, DirectHttpTransport, Transport, TransportRequest, TransportResponse};
 use crate::llm::{
     ChatMessage, ChatProvider, ChatRole, ModelCaps, TextCompletionRequest, ToolCall,
-    ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse,
+    ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse, ToolStreamEvent,
+    emit_tool_completion_as_stream_events,
 };
 use crate::providers::{ProviderConfig, ProviderKind};
 
@@ -453,10 +454,116 @@ impl LlmGateway {
 
         complete_with_tools_json_fallback(provider, &req, caps.json, &cancel).await
     }
+
+    /// Streams a tool-enabled completion via provider SSE (`stream_with_tools`), emitting live
+    /// reasoning, text, and tool call deltas while accumulating the final `ToolCompletionResponse`.
+    /// Transparently falls back to `complete_with_tools` (and JSON-action dispatch when `caps.tools`
+    /// is false or unsupported by the upstream endpoint).
+    pub async fn stream_with_tools(
+        &self,
+        provider: &dyn ChatProvider,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<ToolCompletionResponse> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cancelled"));
+        }
+
+        let caps = provider.capabilities(&req.model);
+        if caps.tools {
+            let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+            let mut emitted_any = false;
+            let fwd = async {
+                while let Some(ev) = inner_rx.recv().await {
+                    if matches!(
+                        ev,
+                        ToolStreamEvent::TextDelta(_)
+                            | ToolStreamEvent::ReasoningDelta(_)
+                            | ToolStreamEvent::ToolCallDelta { .. }
+                    ) {
+                        emitted_any = true;
+                    }
+                    let _ = tx.send(ev);
+                }
+            };
+            let (stream_res, ()) = tokio::join!(
+                provider.stream_with_tools(req.clone(), cancel.clone(), inner_tx),
+                fwd
+            );
+            match stream_res {
+                Ok(resp) => return Ok(resp),
+                Err(err) if !emitted_any && is_unsupported_tools_error(&err) => {
+                    log::info!(
+                        "Streaming tool calling unsupported for provider '{}' model '{}' ({}); falling back to complete_with_tools",
+                        provider.id(),
+                        req.model,
+                        err.message
+                    );
+                    let resp = self.complete_with_tools(provider, req, cancel).await?;
+                    emit_tool_completion_as_stream_events(&resp, &tx);
+                    return Ok(resp);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // When `caps.tools` is false and no tool calling is needed on this turn, stream plain text
+        // via `stream_with_tools` with empty tools (which also handles non-SSE JSON proxies and
+        // falls back cleanly if streaming is unsupported).
+        if req.tools.is_empty() || matches!(req.tool_choice, ToolChoice::None) {
+            let plain_msgs: Vec<ToolChatMessage> = convert_tool_messages_to_plain(&req.messages)
+                .into_iter()
+                .map(ToolChatMessage::from)
+                .collect();
+            let plain_req = ToolCompletionRequest {
+                model: req.model.clone(),
+                messages: plain_msgs,
+                tools: Vec::new(),
+                tool_choice: ToolChoice::None,
+                temperature: req.temperature,
+                max_tokens: req.max_tokens,
+            };
+            let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+            let mut emitted_any = false;
+            let fwd = async {
+                while let Some(ev) = inner_rx.recv().await {
+                    if matches!(
+                        ev,
+                        ToolStreamEvent::TextDelta(_)
+                            | ToolStreamEvent::ReasoningDelta(_)
+                            | ToolStreamEvent::ToolCallDelta { .. }
+                    ) {
+                        emitted_any = true;
+                    }
+                    let _ = tx.send(ev);
+                }
+            };
+            let (stream_res, ()) = tokio::join!(
+                provider.stream_with_tools(plain_req, cancel.clone(), inner_tx),
+                fwd
+            );
+            match stream_res {
+                Ok(resp) => return Ok(resp),
+                Err(err) if !emitted_any && is_unsupported_tools_error(&err) => {
+                    log::info!(
+                        "Plain stream fallback failed before output for provider '{}' ({}); falling back to complete_with_tools",
+                        provider.id(),
+                        err.message
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let resp = complete_with_tools_json_fallback(provider, &req, caps.json, &cancel).await?;
+        emit_tool_completion_as_stream_events(&resp, &tx);
+        Ok(resp)
+    }
 }
 
 pub fn is_unsupported_tools_error(err: &AppError) -> bool {
-    if err.code == "tools_unsupported" {
+    if err.code == "tools_unsupported" || err.code == "stream_unsupported" {
         return true;
     }
     if err.code != "http" {
@@ -1632,5 +1739,128 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&recorded[0].body).unwrap();
         assert_eq!(body["max_tokens"], 777);
         assert!((body["temperature"].as_f64().unwrap() - 0.42).abs() < 1e-5);
+    }
+
+    #[tokio::test]
+    async fn stream_with_tools_falls_back_to_json_action_when_caps_tools_false_or_http_400() {
+        // 1. caps.tools == false -> JSON-action fallback emits ToolStreamEvent::ToolCallDelta + Done
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"action":"tool_call","tool_name":"rag_search_scope","arguments":{"query":"eigenvalues"}}"#
+                    }
+                }],
+                "usage": { "prompt_tokens": 18, "completion_tokens": 9 }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut caps = HashMap::new();
+        caps.insert(
+            "no-tools-model".to_string(),
+            ModelCaps {
+                vision: false,
+                json: true,
+                tools: false,
+                reasoning: false,
+                context_window: Some(32_000),
+            },
+        );
+        let gw = fast_gateway();
+        let provider = gw.provider_for(&cfg_for("p-stream-fb", &server.uri()), caps);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resp = gw
+            .stream_with_tools(
+                provider.as_ref(),
+                ToolCompletionRequest {
+                    model: "no-tools-model".to_string(),
+                    messages: vec![ToolChatMessage::user("Search eigenvalues")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "rag_search_scope".to_string(),
+                        description: "Search".to_string(),
+                        parameters_schema: serde_json::json!({ "type": "object" }),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: Some(0.1),
+                    max_tokens: Some(256),
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "rag_search_scope");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ToolStreamEvent::ToolCallDelta {
+                name: Some(n),
+                ..
+            } if n == "rag_search_scope"
+        )));
+        assert!(events.iter().any(|e| matches!(e, ToolStreamEvent::Done(_))));
+
+        // 2. caps.tools == true, upstream returns HTTP 400 rejecting native tools -> falls back to JSON-action!
+        let server2 = MockServer::start().await;
+        struct RejectNativeToolsResponder;
+        impl Respond for RejectNativeToolsResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if body.get("tools").is_some() {
+                    return ResponseTemplate::new(400)
+                        .set_body_string(r#"{"error":{"message":"tools parameter not supported"}}"#);
+                }
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "message": {
+                            "content": r#"{"action":"final","content":"Fallback stream answer"}"#
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+                }))
+            }
+        }
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(RejectNativeToolsResponder)
+            .mount(&server2)
+            .await;
+
+        let provider2 = gw.provider_for(&cfg_for("p-stream-400", &server2.uri()), HashMap::new());
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let resp2 = gw
+            .stream_with_tools(
+                provider2.as_ref(),
+                ToolCompletionRequest {
+                    model: "gpt-4o".to_string(),
+                    messages: vec![ToolChatMessage::user("Answer")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "rag_search_scope".to_string(),
+                        description: "Search".to_string(),
+                        parameters_schema: serde_json::json!({ "type": "object" }),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: Some(0.1),
+                    max_tokens: Some(256),
+                },
+                CancellationToken::new(),
+                tx2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.content.as_deref(), Some("Fallback stream answer"));
+        let mut ev2 = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            ev2.push(ev);
+        }
+        assert!(ev2.contains(&ToolStreamEvent::TextDelta("Fallback stream answer".to_string())));
     }
 }

@@ -8,7 +8,8 @@ use crate::agents::{AgentBudgets, AgentDomain, AgentRegistry, is_auditor_forbidd
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::llm::{
-    ChatRole, ToolChatMessage, ToolChoice, ToolCompletionRequest, Usage,
+    ChatProvider, ChatRole, ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest,
+    ToolCompletionResponse, ToolStreamEvent, Usage,
 };
 use crate::providers;
 use crate::research::epistemic::{
@@ -547,6 +548,168 @@ fn effective_budgets(base: AgentBudgets, override_opt: Option<AgentBudgets>) -> 
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum AgentLoopLiveEvent {
+    TurnStarted {
+        turn: u32,
+    },
+    ReasoningDelta {
+        turn: u32,
+        delta: String,
+    },
+    TextDelta {
+        turn: u32,
+        delta: String,
+    },
+    ToolStarted {
+        turn: u32,
+        call_id: String,
+        tool_name: String,
+        args_preview: String,
+    },
+    ToolFinished {
+        turn: u32,
+        call_id: String,
+        tool_name: String,
+        is_error: bool,
+        denied: bool,
+        output_preview: String,
+    },
+}
+
+pub type AgentLiveEmitter = Arc<dyn Fn(AgentLoopLiveEvent) + Send + Sync>;
+
+fn emit_live_event(on_event: &Option<AgentLiveEmitter>, ev: AgentLoopLiveEvent) {
+    if let Some(cb) = on_event {
+        cb(ev);
+    }
+}
+
+async fn stream_agent_turn(
+    state: &Arc<AppState>,
+    provider: &dyn ChatProvider,
+    req: ToolCompletionRequest,
+    cancel: &CancellationToken,
+    turn: u32,
+    on_event: &Option<AgentLiveEmitter>,
+) -> AppResult<ToolCompletionResponse> {
+    emit_live_event(on_event, AgentLoopLiveEvent::TurnStarted { turn });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let fwd = async {
+        while let Some(ev) = rx.recv().await {
+            if let Some(cb) = on_event {
+                match ev {
+                    ToolStreamEvent::ReasoningDelta(delta) if !delta.is_empty() => {
+                        cb(AgentLoopLiveEvent::ReasoningDelta { turn, delta });
+                    }
+                    ToolStreamEvent::TextDelta(delta) if !delta.is_empty() => {
+                        cb(AgentLoopLiveEvent::TextDelta { turn, delta });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    let (res, ()) = tokio::join!(
+        state.llm.stream_with_tools(provider, req, cancel.clone(), tx),
+        fwd
+    );
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_tool_dispatch_outcome(
+    turn: u32,
+    call: &ToolCall,
+    dispatch_res: AppResult<ToolOutput>,
+    messages: &mut Vec<ToolChatMessage>,
+    tool_trace: &mut Vec<AgentToolTraceEntry>,
+    observed_tool_outputs: &mut Vec<String>,
+    structured_mutation_outputs: &mut Vec<(String, serde_json::Value)>,
+    denied_tool_calls: &mut u32,
+    on_event: &Option<AgentLiveEmitter>,
+) -> AppResult<()> {
+    match dispatch_res {
+        Ok(output) => {
+            let bounded = truncate_chars(&output.content, MAX_TOOL_RESULT_CHARS_FOR_LLM);
+            if !output.is_error {
+                observed_tool_outputs.push(bounded.clone());
+                if let Some(ref st) = output.structured {
+                    structured_mutation_outputs.push((call.name.clone(), st.clone()));
+                }
+            }
+            messages.push(ToolChatMessage::tool_result(
+                &call.id,
+                &call.name,
+                &bounded,
+                output.is_error,
+            ));
+            let output_preview = truncate_chars(&output.content, MAX_TRACE_OUTPUT_PREVIEW);
+            if tool_trace.len() < MAX_TRACE_ENTRIES {
+                tool_trace.push(AgentToolTraceEntry {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments_preview: truncate_chars(&call.arguments_json, MAX_TRACE_ARGS_PREVIEW),
+                    is_error: output.is_error,
+                    denied: false,
+                    output_preview: output_preview.clone(),
+                });
+            }
+            emit_live_event(
+                on_event,
+                AgentLoopLiveEvent::ToolFinished {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    is_error: output.is_error,
+                    denied: false,
+                    output_preview,
+                },
+            );
+            Ok(())
+        }
+        Err(err) => {
+            if err.code == "cancelled" {
+                return Err(err);
+            }
+            let denied = err.code == "tool_access_denied";
+            if denied {
+                *denied_tool_calls += 1;
+            }
+            let err_msg = format!("Tool error [{}]: {}", err.code, err.message);
+            messages.push(ToolChatMessage::tool_result(
+                &call.id, &call.name, &err_msg, true,
+            ));
+            let output_preview = truncate_chars(&err_msg, MAX_TRACE_OUTPUT_PREVIEW);
+            if tool_trace.len() < MAX_TRACE_ENTRIES {
+                tool_trace.push(AgentToolTraceEntry {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments_preview: truncate_chars(&call.arguments_json, MAX_TRACE_ARGS_PREVIEW),
+                    is_error: true,
+                    denied,
+                    output_preview: output_preview.clone(),
+                });
+            }
+            emit_live_event(
+                on_event,
+                AgentLoopLiveEvent::ToolFinished {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    is_error: true,
+                    denied,
+                    output_preview,
+                },
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Runs a bounded tool-calling agent loop for a named `agent_id` in `AgentRegistry::builtin()`.
 ///
 /// Enforces:
@@ -560,6 +723,19 @@ pub async fn run_agent_loop(
     req: AgentLoopRequest,
     tool_registry: &ToolRegistry,
     cancel: &CancellationToken,
+) -> AppResult<AgentLoopOutcome> {
+    run_agent_loop_with_events(state, req, tool_registry, cancel, None).await
+}
+
+/// Variant of `run_agent_loop` that streams live turn, reasoning, text, and tool execution events
+/// to an optional callback while batching contiguous allowed `ToolAccess::ReadOnly` tool calls
+/// concurrently via `futures_util::future::join_all`.
+pub async fn run_agent_loop_with_events(
+    state: &Arc<AppState>,
+    req: AgentLoopRequest,
+    tool_registry: &ToolRegistry,
+    cancel: &CancellationToken,
+    on_event: Option<AgentLiveEmitter>,
 ) -> AppResult<AgentLoopOutcome> {
     if cancel.is_cancelled() {
         return Err(AppError::cancelled("Task cancelled"));
@@ -668,21 +844,22 @@ pub async fn run_agent_loop(
             (tool_defs.clone(), ToolChoice::Auto)
         };
 
-        let resp = state
-            .llm
-            .complete_with_tools(
-                provider.as_ref(),
-                ToolCompletionRequest {
-                    model: target.model.clone(),
-                    messages: messages.clone(),
-                    tools: turn_tools,
-                    tool_choice: turn_choice,
-                    temperature: req.temperature.or(Some(0.2)),
-                    max_tokens: req.max_tokens_per_turn,
-                },
-                cancel.clone(),
-            )
-            .await?;
+        let resp = stream_agent_turn(
+            state,
+            provider.as_ref(),
+            ToolCompletionRequest {
+                model: target.model.clone(),
+                messages: messages.clone(),
+                tools: turn_tools,
+                tool_choice: turn_choice,
+                temperature: req.temperature.or(Some(0.2)),
+                max_tokens: req.max_tokens_per_turn,
+            },
+            cancel,
+            turn,
+            &on_event,
+        )
+        .await?;
 
         turns_used = turn;
         let turn_usage = Usage {
@@ -745,14 +922,38 @@ pub async fn run_agent_loop(
             resp.tool_calls.clone(),
         ));
 
+        let is_allowed_read_only = |call: &ToolCall| -> bool {
+            let requested_name = call.name.trim();
+            !requested_name.is_empty()
+                && manifest
+                    .allowed_tools
+                    .iter()
+                    .any(|entry| entry.trim() == requested_name)
+                && tool_registry
+                    .get(requested_name)
+                    .is_some_and(|t| t.access() == ToolAccess::ReadOnly)
+        };
+
         let mut hit_tool_budget = false;
-        for call in &resp.tool_calls {
+        let mut call_idx = 0usize;
+        while call_idx < resp.tool_calls.len() {
             if cancel.is_cancelled() {
                 return Err(AppError::cancelled("Task cancelled"));
             }
 
             if tool_calls_used >= budgets.max_tool_calls {
                 hit_tool_budget = true;
+                let call = &resp.tool_calls[call_idx];
+                let args_preview = truncate_chars(&call.arguments_json, MAX_TRACE_ARGS_PREVIEW);
+                emit_live_event(
+                    &on_event,
+                    AgentLoopLiveEvent::ToolStarted {
+                        turn,
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        args_preview: args_preview.clone(),
+                    },
+                );
                 let msg = format!(
                     "Tool call budget exceeded ({}/{}). Do not call more tools; emit your final summary.",
                     tool_calls_used, budgets.max_tool_calls
@@ -760,23 +961,183 @@ pub async fn run_agent_loop(
                 messages.push(ToolChatMessage::tool_result(
                     &call.id, &call.name, &msg, true,
                 ));
+                let output_preview = truncate_chars(&msg, MAX_TRACE_OUTPUT_PREVIEW);
                 if tool_trace.len() < MAX_TRACE_ENTRIES {
                     tool_trace.push(AgentToolTraceEntry {
                         turn,
                         call_id: call.id.clone(),
                         tool_name: call.name.clone(),
-                        arguments_preview: truncate_chars(
-                            &call.arguments_json,
-                            MAX_TRACE_ARGS_PREVIEW,
-                        ),
+                        arguments_preview: args_preview,
                         is_error: true,
                         denied: false,
-                        output_preview: truncate_chars(&msg, MAX_TRACE_OUTPUT_PREVIEW),
+                        output_preview: output_preview.clone(),
                     });
                 }
+                emit_live_event(
+                    &on_event,
+                    AgentLoopLiveEvent::ToolFinished {
+                        turn,
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        is_error: true,
+                        denied: false,
+                        output_preview,
+                    },
+                );
+                call_idx += 1;
                 continue;
             }
 
+            if is_allowed_read_only(&resp.tool_calls[call_idx]) {
+                let remaining_budget = (budgets.max_tool_calls - tool_calls_used) as usize;
+                let mut batch_end = call_idx;
+                while batch_end < resp.tool_calls.len()
+                    && (batch_end - call_idx) < remaining_budget
+                    && is_allowed_read_only(&resp.tool_calls[batch_end])
+                {
+                    batch_end += 1;
+                }
+                let batch = &resp.tool_calls[call_idx..batch_end];
+                tool_calls_used += batch.len() as u32;
+
+                enum ReadBatchSlot {
+                    Cached(ToolOutput),
+                    Unique {
+                        idx: usize,
+                        memo_key: Option<(String, String)>,
+                    },
+                    Shared {
+                        idx: usize,
+                        memo_key: Option<(String, String)>,
+                    },
+                }
+
+                let mut slots: Vec<ReadBatchSlot> = Vec::with_capacity(batch.len());
+                let mut in_flight_keys: HashMap<(String, String), usize> = HashMap::new();
+                let mut unique_calls: Vec<&ToolCall> = Vec::new();
+
+                for call in batch {
+                    let args_preview = truncate_chars(&call.arguments_json, MAX_TRACE_ARGS_PREVIEW);
+                    emit_live_event(
+                        &on_event,
+                        AgentLoopLiveEvent::ToolStarted {
+                            turn,
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            args_preview,
+                        },
+                    );
+                    let requested_name = call.name.trim();
+                    let memo_key = canonicalize_tool_args(&call.arguments_json)
+                        .map(|canon_args| (requested_name.to_string(), canon_args));
+
+                    if let Some(ref key) = memo_key
+                        && let Some(cached) = read_only_memo.get(key)
+                    {
+                        slots.push(ReadBatchSlot::Cached(cached.clone()));
+                    } else if let Some(ref key) = memo_key
+                        && let Some(&existing_idx) = in_flight_keys.get(key)
+                    {
+                        slots.push(ReadBatchSlot::Shared {
+                            idx: existing_idx,
+                            memo_key,
+                        });
+                    } else {
+                        let uidx = unique_calls.len();
+                        if let Some(ref key) = memo_key {
+                            in_flight_keys.insert(key.clone(), uidx);
+                        }
+                        unique_calls.push(call);
+                        slots.push(ReadBatchSlot::Unique {
+                            idx: uidx,
+                            memo_key,
+                        });
+                    }
+                }
+
+                let unique_results: Vec<AppResult<ToolOutput>> = if unique_calls.is_empty() {
+                    Vec::new()
+                } else {
+                    let futs = unique_calls.iter().map(|call| {
+                        let allowed = &manifest.allowed_tools;
+                        let ctx = &tool_ctx;
+                        async move {
+                            if cancel.is_cancelled() {
+                                return Err(AppError::cancelled("Task cancelled"));
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => Err(AppError::cancelled("Task cancelled")),
+                                res = tool_registry.dispatch_allowed(allowed, call, ctx) => res,
+                            }
+                        }
+                    });
+                    futures_util::future::join_all(futs).await
+                };
+
+                if cancel.is_cancelled()
+                    || unique_results
+                        .iter()
+                        .any(|r| matches!(r, Err(e) if e.code == "cancelled"))
+                {
+                    return Err(AppError::cancelled("Task cancelled"));
+                }
+
+                for (call, slot) in batch.iter().zip(slots) {
+                    let dispatch_res = match slot {
+                        ReadBatchSlot::Cached(output) => Ok(output),
+                        ReadBatchSlot::Unique { idx, memo_key } => {
+                            let res = unique_results[idx].clone();
+                            if let (Some(key), Ok(output)) = (memo_key, &res)
+                                && !output.is_error
+                            {
+                                read_only_memo.insert(key, output.clone());
+                            }
+                            res
+                        }
+                        ReadBatchSlot::Shared { idx, memo_key } => {
+                            if let Ok(output) = &unique_results[idx]
+                                && !output.is_error
+                            {
+                                Ok(output.clone())
+                            } else {
+                                // Never memoize/share errored tool calls: re-execute fresh!
+                                if cancel.is_cancelled() {
+                                    return Err(AppError::cancelled("Task cancelled"));
+                                }
+                                let res = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => Err(AppError::cancelled("Task cancelled")),
+                                    r = tool_registry.dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx) => r,
+                                };
+                                if let (Some(key), Ok(output)) = (memo_key, &res)
+                                    && !output.is_error
+                                {
+                                    read_only_memo.insert(key, output.clone());
+                                }
+                                res
+                            }
+                        }
+                    };
+                    apply_tool_dispatch_outcome(
+                        turn,
+                        call,
+                        dispatch_res,
+                        &mut messages,
+                        &mut tool_trace,
+                        &mut observed_tool_outputs,
+                        &mut structured_mutation_outputs,
+                        &mut denied_tool_calls,
+                        &on_event,
+                    )?;
+                }
+
+                call_idx = batch_end;
+                continue;
+            }
+
+            // Sequential barrier for ProposeWrite / MutateState / denied / unregistered calls
+            let call = &resp.tool_calls[call_idx];
             tool_calls_used += 1;
             let requested_name = call.name.trim();
             let is_allowed = !requested_name.is_empty()
@@ -789,95 +1150,42 @@ pub async fn run_agent_loop(
             } else {
                 None
             };
-            let memo_key = if tool_access == Some(ToolAccess::ReadOnly) {
-                canonicalize_tool_args(&call.arguments_json)
-                    .map(|canon_args| (requested_name.to_string(), canon_args))
-            } else {
-                None
-            };
 
-            let dispatch_res = if let Some(ref key) = memo_key
-                && let Some(cached_output) = read_only_memo.get(key)
-            {
-                Ok(cached_output.clone())
-            } else {
-                let res = tool_registry
-                    .dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx)
-                    .await;
-                if matches!(
-                    tool_access,
-                    Some(ToolAccess::ProposeWrite | ToolAccess::MutateState)
-                ) {
-                    read_only_memo.clear();
-                } else if let (Some(key), Ok(output)) = (memo_key, &res)
-                    && !output.is_error
-                {
-                    read_only_memo.insert(key, output.clone());
-                }
-                res
-            };
+            let args_preview = truncate_chars(&call.arguments_json, MAX_TRACE_ARGS_PREVIEW);
+            emit_live_event(
+                &on_event,
+                AgentLoopLiveEvent::ToolStarted {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    args_preview,
+                },
+            );
 
-            match dispatch_res {
-                Ok(output) => {
-                    let bounded = truncate_chars(&output.content, MAX_TOOL_RESULT_CHARS_FOR_LLM);
-                    if !output.is_error {
-                        observed_tool_outputs.push(bounded.clone());
-                        if let Some(ref st) = output.structured {
-                            structured_mutation_outputs.push((call.name.clone(), st.clone()));
-                        }
-                    }
-                    messages.push(ToolChatMessage::tool_result(
-                        &call.id,
-                        &call.name,
-                        &bounded,
-                        output.is_error,
-                    ));
-                    if tool_trace.len() < MAX_TRACE_ENTRIES {
-                        tool_trace.push(AgentToolTraceEntry {
-                            turn,
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            arguments_preview: truncate_chars(
-                                &call.arguments_json,
-                                MAX_TRACE_ARGS_PREVIEW,
-                            ),
-                            is_error: output.is_error,
-                            denied: false,
-                            output_preview: truncate_chars(
-                                &output.content,
-                                MAX_TRACE_OUTPUT_PREVIEW,
-                            ),
-                        });
-                    }
-                }
-                Err(err) => {
-                    if err.code == "cancelled" {
-                        return Err(err);
-                    }
-                    let denied = err.code == "tool_access_denied";
-                    if denied {
-                        denied_tool_calls += 1;
-                    }
-                    let err_msg = format!("Tool error [{}]: {}", err.code, err.message);
-                    messages.push(ToolChatMessage::tool_result(
-                        &call.id, &call.name, &err_msg, true,
-                    ));
-                    if tool_trace.len() < MAX_TRACE_ENTRIES {
-                        tool_trace.push(AgentToolTraceEntry {
-                            turn,
-                            call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            arguments_preview: truncate_chars(
-                                &call.arguments_json,
-                                MAX_TRACE_ARGS_PREVIEW,
-                            ),
-                            is_error: true,
-                            denied,
-                            output_preview: truncate_chars(&err_msg, MAX_TRACE_OUTPUT_PREVIEW),
-                        });
-                    }
-                }
+            let dispatch_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(AppError::cancelled("Task cancelled")),
+                res = tool_registry.dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx) => res,
+            };
+            if matches!(
+                tool_access,
+                Some(ToolAccess::ProposeWrite | ToolAccess::MutateState)
+            ) {
+                read_only_memo.clear();
             }
+
+            apply_tool_dispatch_outcome(
+                turn,
+                call,
+                dispatch_res,
+                &mut messages,
+                &mut tool_trace,
+                &mut observed_tool_outputs,
+                &mut structured_mutation_outputs,
+                &mut denied_tool_calls,
+                &on_event,
+            )?;
+            call_idx += 1;
         }
 
         if prompt_tokens.saturating_add(completion_tokens) >= budgets.max_total_tokens {
@@ -893,21 +1201,23 @@ pub async fn run_agent_loop(
                 if turns_used >= 4 {
                     compact_agent_history(&mut messages);
                 }
-                let synth_resp = state
-                    .llm
-                    .complete_with_tools(
-                        provider.as_ref(),
-                        ToolCompletionRequest {
-                            model: target.model.clone(),
-                            messages: messages.clone(),
-                            tools: Vec::new(),
-                            tool_choice: ToolChoice::None,
-                            temperature: req.temperature.or(Some(0.2)),
-                            max_tokens: req.max_tokens_per_turn,
-                        },
-                        cancel.clone(),
-                    )
-                    .await?;
+                let synth_turn = turns_used.saturating_add(1);
+                let synth_resp = stream_agent_turn(
+                    state,
+                    provider.as_ref(),
+                    ToolCompletionRequest {
+                        model: target.model.clone(),
+                        messages: messages.clone(),
+                        tools: Vec::new(),
+                        tool_choice: ToolChoice::None,
+                        temperature: req.temperature.or(Some(0.2)),
+                        max_tokens: req.max_tokens_per_turn,
+                    },
+                    cancel,
+                    synth_turn,
+                    &on_event,
+                )
+                .await?;
                 turns_used = turns_used.saturating_add(1);
                 let synth_usage = Usage {
                     prompt_tokens: synth_resp.usage.prompt_tokens,
@@ -2173,5 +2483,252 @@ mod tests {
         );
         assert_eq!(pt, 100);
         assert_eq!(ct, 45);
+    }
+
+    #[tokio::test]
+    async fn run_agent_loop_with_events_streams_live_deltas_and_parallelizes_read_only_batches_with_write_barriers()
+    {
+        use crate::tools::AgentTool;
+
+        struct ConcurrentReadTool {
+            barrier: Arc<tokio::sync::Barrier>,
+            in_flight: Arc<AtomicUsize>,
+            peak_in_flight: Arc<AtomicUsize>,
+            invocations: Arc<AtomicUsize>,
+            order_log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for ConcurrentReadTool {
+            fn name(&self) -> &'static str {
+                "search_academic_providers"
+            }
+            fn description(&self) -> &'static str {
+                "Concurrent read-only test tool"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({ "type": "object", "properties": { "query": { "type": "string" } } })
+            }
+            fn access(&self) -> ToolAccess {
+                ToolAccess::ReadOnly
+            }
+            async fn execute(
+                &self,
+                _ctx: &ToolContext,
+                args: serde_json::Value,
+            ) -> AppResult<ToolOutput> {
+                let q = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let call_no = self.invocations.fetch_add(1, Ordering::SeqCst);
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+                // First two distinct calls in batch 1 MUST meet at the barrier simultaneously!
+                // If execution were sequential, this wait would time out and fail the test.
+                if call_no < 2 {
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.barrier.wait(),
+                    )
+                    .await
+                    .expect("contiguous ReadOnly tools must execute concurrently");
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                self.order_log.lock().unwrap().push(format!("read:{q}:{call_no}"));
+                Ok(ToolOutput::text(format!("hit:{q}:{call_no}")))
+            }
+        }
+
+        struct WriteBarrierTool {
+            in_flight_reads: Arc<AtomicUsize>,
+            order_log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl AgentTool for WriteBarrierTool {
+            fn name(&self) -> &'static str {
+                "record_screening_candidate"
+            }
+            fn description(&self) -> &'static str {
+                "Sequential write barrier test tool"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                json!({ "type": "object" })
+            }
+            fn access(&self) -> ToolAccess {
+                ToolAccess::MutateState
+            }
+            async fn execute(
+                &self,
+                _ctx: &ToolContext,
+                _args: serde_json::Value,
+            ) -> AppResult<ToolOutput> {
+                assert_eq!(
+                    self.in_flight_reads.load(Ordering::SeqCst),
+                    0,
+                    "MutateState tool must act as a barrier with zero concurrent read tools active"
+                );
+                self.order_log.lock().unwrap().push("write:barrier".to_string());
+                Ok(ToolOutput::text("written"))
+            }
+        }
+
+        struct SequenceSseResponder {
+            idx: Arc<AtomicUsize>,
+            streams: Vec<String>,
+        }
+
+        impl Respond for SequenceSseResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let i = self.idx.fetch_add(1, Ordering::SeqCst);
+                let body = self
+                    .streams
+                    .get(i)
+                    .unwrap_or_else(|| self.streams.last().unwrap());
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body.clone())
+            }
+        }
+
+        let server = MockServer::start().await;
+        // Turn 1: [read(alpha), read(beta), read(alpha) [in-batch dedup!], write_barrier, read(alpha) [cache invalidated!]]
+        let turn1_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Plan parallel reads\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}},",
+            "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"beta\\\"}\"}},",
+            "{\"index\":2,\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}},",
+            "{\"index\":3,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"record_screening_candidate\",\"arguments\":\"{}\"}},",
+            "{\"index\":4,\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}}",
+            "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":20}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let turn2_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Synthesize\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer.\"}}],\"finish_reason\":\"stop\"}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":10}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SequenceSseResponder {
+                idx: Arc::new(AtomicUsize::new(0)),
+                streams: vec![turn1_sse, turn2_sse],
+            })
+            .mount(&server)
+            .await;
+
+        let (state, _dir, project_id) = setup_state_with_llm(&server.uri());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let order_log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(ConcurrentReadTool {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak_in_flight),
+            invocations: Arc::clone(&invocations),
+            order_log: Arc::clone(&order_log),
+        }));
+        reg.register(Arc::new(WriteBarrierTool {
+            in_flight_reads: Arc::clone(&in_flight),
+            order_log: Arc::clone(&order_log),
+        }));
+
+        let captured_events: Arc<Mutex<Vec<AgentLoopLiveEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let cb_events = Arc::clone(&captured_events);
+        let outcome = run_agent_loop_with_events(
+            &state,
+            AgentLoopRequest {
+                agent_id: "literature-scout".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id,
+                out_lang: "en-US".to_string(),
+                prompt_context: json!({ "taskGoal": "parallel test" }),
+                budgets_override: Some(AgentBudgets {
+                    max_turns: 4,
+                    max_tool_calls: 10,
+                    max_total_tokens: 20_000,
+                }),
+                ..Default::default()
+            },
+            &reg,
+            &CancellationToken::new(),
+            Some(Arc::new(move |ev| {
+                cb_events.lock().unwrap().push(ev);
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.final_text, "Streamed answer.");
+        assert_eq!(outcome.tool_calls_used, 5);
+        assert_eq!(
+            peak_in_flight.load(Ordering::SeqCst),
+            2,
+            "Batch 1 read-only calls must overlap concurrently"
+        );
+        // c1 (alpha) + c2 (beta) run once; c3 (alpha) deduplicated in-batch; c4 clears memo; c5 (alpha) runs fresh -> 3 invocations total!
+        assert_eq!(invocations.load(Ordering::SeqCst), 3);
+
+        // Deterministic tool_trace ordering preserved: c1, c2, c3, c4, c5
+        let trace_ids: Vec<&str> = outcome
+            .tool_trace
+            .iter()
+            .map(|t| t.call_id.as_str())
+            .collect();
+        assert_eq!(trace_ids, vec!["c1", "c2", "c3", "c4", "c5"]);
+        // c3 reused c1's output; c5 executed AFTER write barrier so got invocation #2!
+        assert_eq!(outcome.tool_trace[0].output_preview, outcome.tool_trace[2].output_preview);
+        assert_eq!(outcome.tool_trace[4].output_preview, "hit:alpha:2");
+
+        // Write barrier strictly separated batch 1 from post-write read!
+        let log = order_log.lock().unwrap().clone();
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[2], "write:barrier");
+        assert_eq!(log[3], "read:alpha:2");
+
+        // Verify live event stream emitted TurnStarted, ReasoningDelta, TextDelta, ToolStarted, ToolFinished
+        let events = captured_events.lock().unwrap().clone();
+        assert!(events.contains(&AgentLoopLiveEvent::TurnStarted { turn: 1 }));
+        assert!(events.contains(&AgentLoopLiveEvent::TurnStarted { turn: 2 }));
+        assert!(events.contains(&AgentLoopLiveEvent::ReasoningDelta {
+            turn: 1,
+            delta: "Plan parallel reads".to_string(),
+        }));
+        assert!(events.contains(&AgentLoopLiveEvent::TextDelta {
+            turn: 2,
+            delta: "Streamed ".to_string(),
+        }));
+        assert!(events.contains(&AgentLoopLiveEvent::TextDelta {
+            turn: 2,
+            delta: "answer.".to_string(),
+        }));
+        let started_ids: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentLoopLiveEvent::ToolStarted { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let finished_ids: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentLoopLiveEvent::ToolFinished { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started_ids, vec!["c1", "c2", "c3", "c4", "c5"]);
+        assert_eq!(finished_ids, vec!["c1", "c2", "c3", "c4", "c5"]);
     }
 }

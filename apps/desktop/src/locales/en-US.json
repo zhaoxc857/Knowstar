@@ -2593,5 +2593,19 @@
       "expandImport": "Expand import & files",
       "collapseImport": "Collapse import"
     }
+  },
+  "agentStream": {
+    "streamingLabel": "Streaming live",
+    "turnBadge": "Turn {{turn}}",
+    "thinkingTitle": "Thinking trace",
+    "thinkingExpand": "Show",
+    "thinkingCollapse": "Hide",
+    "liveToolsLabel": "Live tool calls",
+    "toolRunning": "Running…",
+    "toolDone": "Done",
+    "toolError": "Failed",
+    "toolDenied": "Denied",
+    "liveOutputLabel": "Live output",
+    "waitingForTokens": "Waiting for model response…"
   }
 }

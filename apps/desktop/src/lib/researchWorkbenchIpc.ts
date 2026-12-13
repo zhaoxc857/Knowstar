@@ -3,10 +3,32 @@
  * Matches `src-tauri/src/research/workbench_commands.rs`.
  */
 import { Channel, invoke } from "@tauri-apps/api/core";
-import type { EpistemicMode } from "@/lib/agentIpc";
+import {
+  AGENT_STREAM_EVENT_NAME,
+  dispatchAgentStreamEvent,
+  reduceAgentStreamState,
+  subscribeAgentStream,
+  type AgentLoopLiveEvent,
+  type AgentStreamPayload,
+  type EpistemicMode,
+  type LiveAgentStreamState,
+  type LiveToolCallItem,
+} from "@/lib/agentIpc";
 import type { AcademicVenue, ArtifactDetail, TaskEvent, TaskView } from "@/lib/ipc";
 
-export type { EpistemicMode };
+export {
+  AGENT_STREAM_EVENT_NAME,
+  dispatchAgentStreamEvent,
+  reduceAgentStreamState,
+  subscribeAgentStream,
+};
+export type {
+  AgentLoopLiveEvent,
+  AgentStreamPayload,
+  EpistemicMode,
+  LiveAgentStreamState,
+  LiveToolCallItem,
+};
 
 // ============================================================================
 // Enums & Domain Types

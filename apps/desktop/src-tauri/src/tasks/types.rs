@@ -269,3 +269,20 @@ pub type TaskEmitter = Arc<dyn Fn(TaskEvent) + Send + Sync>;
 pub fn noop_emitter() -> TaskEmitter {
     Arc::new(|_| {})
 }
+
+pub const AGENT_STREAM_EVENT_NAME: &str = "ks:agent-stream";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStreamPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub agent_id: String,
+    pub event: crate::tasks::agent_loop::AgentLoopLiveEvent,
+}
+
+pub type AgentStreamEmitter = Arc<dyn Fn(AgentStreamPayload) + Send + Sync>;

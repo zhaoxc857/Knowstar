@@ -1,13 +1,14 @@
 import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import i18n from "@/i18n";
+import { dispatchAgentStreamEvent } from "@/lib/agentIpc";
 import type { TaskDetailView, TaskView } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
-import { applyTaskEventToCache, TaskDrawer } from "./TaskDrawer";
+import { applyTaskEventToCache, resetTaskAgentStreams, TaskDrawer } from "./TaskDrawer";
 
 const TASKS: TaskView[] = [
   {
@@ -96,6 +97,7 @@ describe("TaskDrawer", () => {
   afterEach(async () => {
     cleanup();
     clearMocks();
+    resetTaskAgentStreams();
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     await i18n.changeLanguage("zh-CN");
   });
@@ -442,5 +444,140 @@ describe("TaskDrawer", () => {
     fireEvent.click(await screen.findByTestId("task-open-approval-btn"));
     expect(await screen.findByTestId("research-project-approval-dest")).toBeInTheDocument();
     expect(useTaskDrawerStore.getState().isOpen).toBe(false);
+  });
+
+  it("renders live research agent streaming text, collapsible thinking trace, and tool pills, clearing on completion", async () => {
+    const scoutTask: TaskView = {
+      ...TASKS[1],
+      id: "t_scout_live",
+      kind: "agent",
+      skillId: "literature-scout",
+      scopeKind: "research_project",
+      scopeId: "proj_live",
+      title: "Literature Scout · Sparse Attention",
+      status: "running",
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "task_list") return [scoutTask];
+      if (cmd === "task_get") {
+        return {
+          task: scoutTask,
+          steps: [
+            {
+              id: "step_scout_1",
+              taskId: "t_scout_live",
+              stepKey: "literature_scout",
+              ord: 0,
+              title: "Literature Scout",
+              stepKind: "agent_loop",
+              status: "running",
+              promptTokens: 0,
+              completionTokens: 0,
+              attempts: 1,
+              errorCode: null,
+              errorMessage: null,
+              createdAt: 1000,
+              updatedAt: 2000,
+            },
+          ],
+        } satisfies TaskDetailView;
+      }
+      return undefined;
+    });
+
+    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_scout_live" });
+    renderWithProviders(<TaskDrawer />, {
+      route: "/research/proj_live",
+      path: "/research/:projectId",
+    });
+
+    await screen.findByTestId("task-drawer");
+
+    act(() => {
+      dispatchAgentStreamEvent({
+        taskId: "t_scout_live",
+        stepId: "step_scout_1",
+        agentId: "literature-scout",
+        event: { kind: "turn_started", turn: 1 },
+      });
+      dispatchAgentStreamEvent({
+        taskId: "t_scout_live",
+        stepId: "step_scout_1",
+        agentId: "literature-scout",
+        event: { kind: "reasoning_delta", turn: 1, delta: "Querying arXiv and OpenAlex in parallel." },
+      });
+      dispatchAgentStreamEvent({
+        taskId: "t_scout_live",
+        stepId: "step_scout_1",
+        agentId: "literature-scout",
+        event: {
+          kind: "tool_started",
+          turn: 1,
+          callId: "call_search_1",
+          toolName: "search_academic_providers",
+          argsPreview: '{"query":"sparse attention"}',
+        },
+      });
+    });
+
+    expect(await screen.findByTestId("task-live-agent-stream")).toBeInTheDocument();
+    expect(screen.getByTestId("task-live-tool-call_search_1")).toHaveAttribute(
+      "data-status",
+      "running",
+    );
+
+    // Collapsible thinking trace opens on click
+    expect(screen.queryByTestId("task-live-thinking-content")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-live-thinking-toggle"));
+    expect(screen.getByTestId("task-live-thinking-content")).toHaveTextContent(
+      "Querying arXiv and OpenAlex in parallel.",
+    );
+
+    // Tool completes + live output streams
+    act(() => {
+      dispatchAgentStreamEvent({
+        taskId: "t_scout_live",
+        stepId: "step_scout_1",
+        agentId: "literature-scout",
+        event: {
+          kind: "tool_finished",
+          turn: 1,
+          callId: "call_search_1",
+          toolName: "search_academic_providers",
+          isError: false,
+          denied: false,
+          outputPreview: "Found 12 candidate papers",
+        },
+      });
+      dispatchAgentStreamEvent({
+        taskId: "t_scout_live",
+        stepId: "step_scout_1",
+        agentId: "literature-scout",
+        event: { kind: "text_delta", turn: 1, delta: "Synthesizing 12 candidate papers." },
+      });
+    });
+
+    expect(screen.getByTestId("task-live-tool-call_search_1")).toHaveAttribute(
+      "data-status",
+      "done",
+    );
+    expect(screen.getByTestId("task-live-text")).toHaveTextContent(
+      "Synthesizing 12 candidate papers.",
+    );
+
+    // Completing task clears live streaming panel cleanly
+    const qc = new QueryClient();
+    act(() => {
+      applyTaskEventToCache(qc, {
+        type: "completed",
+        task: { ...scoutTask, status: "completed" },
+        artifactId: null,
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("task-live-agent-stream")).not.toBeInTheDocument(),
+    );
   });
 });

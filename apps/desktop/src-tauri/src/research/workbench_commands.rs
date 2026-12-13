@@ -18,8 +18,10 @@ use crate::research::agents_runner::{
     PolishManuscriptSectionResult, RunClaimAuditorInput, RunDatasetArchitectInput,
     RunDesignAdvisorInput, RunExperimentAnalystInput, RunLiteratureScoutInput,
     RunManuscriptDrafterInput, approve_literature_scout_checkpoint,
-    polish_manuscript_section_guarded, run_claim_citation_auditor, run_dataset_architect,
-    run_design_advisor, run_experiment_analyst, run_literature_scout, run_manuscript_drafter,
+    polish_manuscript_section_guarded, run_claim_citation_auditor_with_stream,
+    run_dataset_architect_with_stream, run_design_advisor_with_stream,
+    run_experiment_analyst_with_stream, run_literature_scout_with_stream,
+    run_manuscript_drafter_with_stream,
 };
 use crate::research::epistemic::{
     EpistemicValidateInput, EpistemicValidationReport, validate_epistemic_output,
@@ -42,7 +44,14 @@ use crate::research::workbench::{
 use crate::settings;
 use crate::skills::template::resolve_out_lang;
 use crate::state::AppState;
+use crate::tasks::types::{AGENT_STREAM_EVENT_NAME, AgentStreamEmitter, AgentStreamPayload};
 use crate::tasks::{ArtifactDetail, TaskEmitter, TaskEvent, artifact_get};
+
+fn make_workbench_stream_emitter(app: tauri::AppHandle) -> AgentStreamEmitter {
+    Arc::new(move |payload: AgentStreamPayload| {
+        let _ = app.emit(AGENT_STREAM_EVENT_NAME, &payload);
+    })
+}
 
 fn make_workbench_task_emitter(
     app: tauri::AppHandle,
@@ -522,8 +531,9 @@ pub async fn research_run_literature_scout(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<LiteratureScoutRunResult> {
     let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_workbench_stream_emitter(app.clone());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_literature_scout(&state_arc, input, emit).await
+    run_literature_scout_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
 #[tauri::command]
@@ -715,8 +725,9 @@ pub async fn research_run_claim_auditor(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ClaimAuditorRunResult> {
     let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_workbench_stream_emitter(app.clone());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_claim_citation_auditor(&state_arc, input, emit).await
+    run_claim_citation_auditor_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
 #[tauri::command]
@@ -741,8 +752,9 @@ pub async fn research_run_manuscript_drafter(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ManuscriptDrafterRunResult> {
     let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_workbench_stream_emitter(app.clone());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_manuscript_drafter(&state_arc, input, emit).await
+    run_manuscript_drafter_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
 #[tauri::command]
@@ -762,8 +774,9 @@ pub async fn research_run_design_advisor(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<DesignAdvisorRunResult> {
     let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_workbench_stream_emitter(app.clone());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_design_advisor(&state_arc, input, emit).await
+    run_design_advisor_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
 // --- Stage 3: Dataset Curation Blackboard & Dataset Architect ---
@@ -813,8 +826,9 @@ pub async fn research_run_dataset_architect(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<DatasetArchitectRunResult> {
     let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_workbench_stream_emitter(app.clone());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_dataset_architect(&state_arc, input, emit).await
+    run_dataset_architect_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
 // --- Stage 4: Experiment Matrix Blackboard & Experiment Analyst ---
@@ -864,8 +878,9 @@ pub async fn research_run_experiment_analyst(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ExperimentAnalystRunResult> {
     let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_workbench_stream_emitter(app.clone());
     let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_experiment_analyst(&state_arc, input, emit).await
+    run_experiment_analyst_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
 // --- Dual-Track Epistemic Guard Validator ---

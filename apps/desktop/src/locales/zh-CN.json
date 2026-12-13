@@ -2593,5 +2593,19 @@
       "expandImport": "展开导入与资料管理",
       "collapseImport": "收起导入面板"
     }
+  },
+  "agentStream": {
+    "streamingLabel": "实时生成中",
+    "turnBadge": "第 {{turn}} 轮",
+    "thinkingTitle": "思考过程",
+    "thinkingExpand": "展开",
+    "thinkingCollapse": "收起",
+    "liveToolsLabel": "实时工具调用",
+    "toolRunning": "执行中…",
+    "toolDone": "已完成",
+    "toolError": "失败",
+    "toolDenied": "已拦截",
+    "liveOutputLabel": "实时输出",
+    "waitingForTokens": "正在等待模型响应…"
   }
 }

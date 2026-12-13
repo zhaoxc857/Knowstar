@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +14,15 @@ use crate::llm::gateway::{
     RetryConfig, map_http_status_error, send_stream_with_retry_limited, send_with_retry,
     send_with_retry_limited,
 };
-use crate::llm::sse::SseParser;
-use crate::llm::transport::{DirectHttpTransport, Transport, TransportMethod, TransportRequest};
+use crate::llm::sse::{SseParser, looks_like_json_body};
+use crate::llm::transport::{
+    DirectHttpTransport, MAX_HTTP_RESPONSE_BYTES, Transport, TransportMethod, TransportRequest,
+};
 use crate::llm::{
     ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
     ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalMessage, TextCompletionRequest,
     ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolCompletionResponse, ToolDef,
-    Usage,
+    ToolStreamEvent, Usage, emit_tool_completion_as_stream_events,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -169,6 +171,167 @@ struct ChunkDelta {
 struct ChunkUsage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolChunkFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolChunkCallDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<ToolChunkFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolChunkDelta {
+    content: Option<String>,
+    reasoning_content: Option<String>,
+    reasoning: Option<String>,
+    tool_calls: Option<Vec<ToolChunkCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolChunkChoice {
+    delta: Option<ToolChunkDelta>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolChatChunk {
+    #[serde(default)]
+    choices: Vec<ToolChunkChoice>,
+    usage: Option<ChunkUsage>,
+    error: Option<WireStreamError>,
+}
+
+#[derive(Default)]
+struct OpenAiToolStreamAcc {
+    text: String,
+    reasoning: String,
+    tool_calls: BTreeMap<usize, (String, String, String)>,
+    usage: Usage,
+    finish_reason: Option<String>,
+    emitted_any: bool,
+}
+
+enum IncomingStreamMode {
+    Unknown(Vec<u8>),
+    Sse,
+    Json(Vec<u8>),
+}
+
+fn handle_tool_sse_payload(
+    payload: &str,
+    acc: &mut OpenAiToolStreamAcc,
+    tx: &mpsc::UnboundedSender<ToolStreamEvent>,
+) -> AppResult<bool> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if trimmed == "[DONE]" {
+        return Ok(true);
+    }
+
+    let Ok(chunk) = serde_json::from_str::<ToolChatChunk>(trimmed) else {
+        log::debug!("Ignoring non-JSON tool SSE chunk: {trimmed}");
+        return Ok(false);
+    };
+
+    if let Some(err) = chunk.error {
+        return Err(map_wire_stream_error(err));
+    }
+
+    if let Some(usage) = chunk.usage {
+        acc.usage = Usage {
+            prompt_tokens: usage.prompt_tokens.unwrap_or(0),
+            completion_tokens: usage.completion_tokens.unwrap_or(0),
+        };
+        let _ = tx.send(ToolStreamEvent::Usage(acc.usage.clone()));
+    }
+
+    if let Some(choice) = chunk.choices.into_iter().next() {
+        if let Some(fr) = choice.finish_reason.filter(|s| !s.is_empty()) {
+            acc.finish_reason = Some(fr);
+        }
+        if let Some(delta) = choice.delta {
+            let reasoning_opt = delta
+                .reasoning_content
+                .filter(|s| !s.is_empty())
+                .or_else(|| delta.reasoning.filter(|s| !s.is_empty()));
+            if let Some(reasoning) = reasoning_opt {
+                acc.reasoning.push_str(&reasoning);
+                acc.emitted_any = true;
+                let _ = tx.send(ToolStreamEvent::ReasoningDelta(reasoning));
+            }
+            if let Some(content) = delta.content
+                && !content.is_empty()
+            {
+                acc.text.push_str(&content);
+                acc.emitted_any = true;
+                let _ = tx.send(ToolStreamEvent::TextDelta(content));
+            }
+            if let Some(raw_calls) = delta.tool_calls {
+                for tc in raw_calls {
+                    let incoming_id = tc.id.filter(|s| !s.trim().is_empty());
+                    let idx = match tc.index {
+                        Some(i) => i,
+                        None => {
+                            if acc.tool_calls.is_empty() || incoming_id.is_some() {
+                                acc.tool_calls.len()
+                            } else {
+                                acc.tool_calls.keys().next_back().copied().unwrap_or(0)
+                            }
+                        }
+                    };
+                    let (entry_id, entry_name, entry_args) =
+                        acc.tool_calls.entry(idx).or_default();
+                    let same_id_repeat = incoming_id
+                        .as_deref()
+                        .is_some_and(|i| !entry_id.is_empty() && i == entry_id.as_str());
+                    if let Some(ref id) = incoming_id
+                        && entry_id.is_empty()
+                    {
+                        *entry_id = id.clone();
+                    }
+                    let func_name = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.clone())
+                        .filter(|s| !s.is_empty());
+                    let args_delta = tc
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.arguments.clone())
+                        .unwrap_or_default();
+
+                    if let Some(ref name) = func_name
+                        && !(same_id_repeat && entry_name == name.as_str())
+                    {
+                        entry_name.push_str(name);
+                    }
+                    if !args_delta.is_empty() {
+                        entry_args.push_str(&args_delta);
+                    }
+                    if incoming_id.is_some() || func_name.is_some() || !args_delta.is_empty() {
+                        acc.emitted_any = true;
+                        let _ = tx.send(ToolStreamEvent::ToolCallDelta {
+                            index: idx,
+                            id: incoming_id,
+                            name: func_name,
+                            arguments_delta: args_delta,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 #[derive(Debug, Serialize)]
@@ -749,6 +912,21 @@ impl ChatProvider for OpenAICompatibleProvider {
 
         self.parse_tool_response(&resp.body)
     }
+
+    async fn stream_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<ToolCompletionResponse> {
+        self.stream_with_tools_idle_timeout(
+            req,
+            cancel,
+            tx,
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
+        )
+        .await
+    }
 }
 
 // Legacy free-function wrappers (preserving M0/M1 signatures & unit tests)
@@ -1121,6 +1299,250 @@ impl OpenAICompatibleProvider {
             usage: last_usage.clone(),
         });
         Ok(last_usage)
+    }
+
+    async fn stream_with_tools_idle_timeout(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+        idle_timeout: Duration,
+    ) -> AppResult<ToolCompletionResponse> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cancelled"));
+        }
+
+        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let is_reasoning = is_openai_native_reasoning_model(&req.model);
+
+        let build_stream_req = |include_stream_opts: bool| -> TransportRequest {
+            let mut body = serde_json::json!({
+                "model": req.model,
+                "messages": build_openai_tool_messages(&req.messages),
+                "stream": true,
+            });
+            if include_stream_opts {
+                body["stream_options"] = serde_json::json!({ "include_usage": true });
+            }
+            if !is_reasoning
+                && let Some(temp) = req.temperature
+            {
+                body["temperature"] = serde_json::json!(temp);
+            }
+            if let Some(max_tokens) = req.max_tokens {
+                if is_reasoning {
+                    body["max_completion_tokens"] = serde_json::json!(max_tokens);
+                } else {
+                    body["max_tokens"] = serde_json::json!(max_tokens);
+                }
+            }
+            if !req.tools.is_empty() {
+                body["tools"] = serde_json::Value::Array(build_openai_tools_payload(&req.tools));
+                body["tool_choice"] = build_openai_tool_choice(&req.tool_choice);
+            }
+            TransportRequest {
+                method: TransportMethod::Post,
+                url: url.clone(),
+                headers: auth_headers(&self.api_key),
+                body: Some(body),
+                timeout: None,
+            }
+        };
+
+        let (mut stream, mut _stream_permit, mut used_stream_opts) =
+            match send_stream_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                build_stream_req(true),
+                &self.retry,
+                &cancel,
+            )
+            .await
+            {
+                Ok((s, p)) => (s, p, true),
+                Err(err)
+                    if err.code == "http"
+                        && (err.message.starts_with("HTTP 400")
+                            || err.message.starts_with("HTTP 422")) =>
+                {
+                    let (s, p) = send_stream_with_retry_limited(
+                        self.transport.as_ref(),
+                        &self.limiter,
+                        build_stream_req(false),
+                        &self.retry,
+                        &cancel,
+                    )
+                    .await?;
+                    (s, p, false)
+                }
+                Err(err) => return Err(err),
+            };
+
+        let mut mode = IncomingStreamMode::Unknown(Vec::new());
+        let mut parser = SseParser::new();
+        let mut acc = OpenAiToolStreamAcc::default();
+        let mut done_seen = false;
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AppError::cancelled("Cancelled"));
+                }
+                next = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            let mut retry_without_opts = false;
+                            let mut sse_bytes_to_parse: Option<Vec<u8>> = None;
+
+                            match &mut mode {
+                                IncomingStreamMode::Unknown(pending) => {
+                                    if pending.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                                        return Err(AppError::http(format!(
+                                            "Stream response body exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        )));
+                                    }
+                                    pending.extend_from_slice(&bytes);
+                                    match looks_like_json_body(pending) {
+                                        None => {}
+                                        Some(true) => {
+                                            let buf = std::mem::take(pending);
+                                            mode = IncomingStreamMode::Json(buf);
+                                        }
+                                        Some(false) => {
+                                            let buf = std::mem::take(pending);
+                                            mode = IncomingStreamMode::Sse;
+                                            sse_bytes_to_parse = Some(buf);
+                                        }
+                                    }
+                                }
+                                IncomingStreamMode::Json(buf) => {
+                                    if buf.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                                        return Err(AppError::http(format!(
+                                            "Stream response body exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        )));
+                                    }
+                                    buf.extend_from_slice(&bytes);
+                                }
+                                IncomingStreamMode::Sse => {
+                                    sse_bytes_to_parse = Some(bytes.to_vec());
+                                }
+                            }
+
+                            if let Some(chunk_bytes) = sse_bytes_to_parse {
+                                for payload in parser.try_push(&chunk_bytes)? {
+                                    match handle_tool_sse_payload(&payload, &mut acc, &tx) {
+                                        Ok(true) => {
+                                            done_seen = true;
+                                            break;
+                                        }
+                                        Ok(false) => {}
+                                        Err(err)
+                                            if !acc.emitted_any
+                                                && used_stream_opts
+                                                && err
+                                                    .message
+                                                    .to_ascii_lowercase()
+                                                    .contains("stream_options") =>
+                                        {
+                                            retry_without_opts = true;
+                                            break;
+                                        }
+                                        Err(err) => return Err(err),
+                                    }
+                                }
+                            }
+
+                            if retry_without_opts {
+                                drop(stream);
+                                drop(_stream_permit);
+                                mode = IncomingStreamMode::Unknown(Vec::new());
+                                parser = SseParser::new();
+                                acc = OpenAiToolStreamAcc::default();
+                                used_stream_opts = false;
+                                let (s, p) = send_stream_with_retry_limited(
+                                    self.transport.as_ref(),
+                                    &self.limiter,
+                                    build_stream_req(false),
+                                    &self.retry,
+                                    &cancel,
+                                )
+                                .await?;
+                                stream = s;
+                                _stream_permit = p;
+                                continue;
+                            }
+                            if done_seen {
+                                break;
+                            }
+                        }
+                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(AppError::network(format!(
+                                "SSE tool stream stalled without chunks for {}s",
+                                idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        match mode {
+            IncomingStreamMode::Json(raw) => {
+                let resp = self.parse_tool_response(&raw)?;
+                emit_tool_completion_as_stream_events(&resp, &tx);
+                return Ok(resp);
+            }
+            IncomingStreamMode::Unknown(raw) => {
+                if !raw.is_empty() && looks_like_json_body(&raw) == Some(true) {
+                    let resp = self.parse_tool_response(&raw)?;
+                    emit_tool_completion_as_stream_events(&resp, &tx);
+                    return Ok(resp);
+                }
+            }
+            IncomingStreamMode::Sse => {
+                if !done_seen {
+                    for payload in parser.finish() {
+                        if handle_tool_sse_payload(&payload, &mut acc, &tx)? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tool_calls = Vec::with_capacity(acc.tool_calls.len());
+        for (idx, (id, name, args)) in acc.tool_calls {
+            let clean_name = name.trim().to_string();
+            if clean_name.is_empty() {
+                continue;
+            }
+            let call_id = if id.trim().is_empty() {
+                format!("call_{idx}")
+            } else {
+                id
+            };
+            let arguments_json = if args.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                args
+            };
+            tool_calls.push(ToolCall {
+                id: call_id,
+                name: clean_name,
+                arguments_json,
+            });
+        }
+
+        let _ = tx.send(ToolStreamEvent::Done(acc.finish_reason.clone()));
+        Ok(ToolCompletionResponse {
+            content: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
+            tool_calls,
+            usage: acc.usage,
+            finish_reason: acc.finish_reason,
+        })
     }
 }
 
@@ -1741,5 +2163,101 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "rate_limited");
         assert!(err.message.contains("Upstream overloaded"));
+    }
+
+    #[tokio::test]
+    async fn stream_with_tools_assembles_fragmented_tool_calls_reasoning_text_and_usage() {
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Check \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"chunks\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Searching...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"rag_search_scope\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"svd\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"fetch_chunks_by_id\",\"arguments\":\"{\\\"chunkIds\\\":[\\\"c1\\\"]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":44,\"completion_tokens\":19}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = OpenAICompatibleProvider::new(
+            "oa-stream".to_string(),
+            ProviderKind::OpenaiCompatible,
+            server.uri(),
+            "sk-test".to_string(),
+            HashMap::new(),
+            Arc::new(DirectHttpTransport::new(Client::new())),
+            Arc::new(Semaphore::new(4)),
+            RetryConfig::no_retry(),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resp = provider
+            .stream_with_tools(
+                ToolCompletionRequest {
+                    model: "deepseek-reasoner".to_string(),
+                    messages: vec![ToolChatMessage::user("Find SVD chunks")],
+                    tools: vec![ToolDef {
+                        name: "rag_search_scope".to_string(),
+                        description: "Search".to_string(),
+                        parameters_schema: serde_json::json!({"type": "object"}),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: Some(0.1),
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.reasoning.as_deref(), Some("Check chunks"));
+        assert_eq!(resp.content.as_deref(), Some("Searching..."));
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.usage, Usage { prompt_tokens: 44, completion_tokens: 19 });
+        assert_eq!(resp.tool_calls.len(), 2);
+        assert_eq!(resp.tool_calls[0].id, "call_a");
+        assert_eq!(resp.tool_calls[0].name, "rag_search_scope");
+        assert_eq!(resp.tool_calls[0].arguments_json, r#"{"query":"svd"}"#);
+        assert_eq!(resp.tool_calls[1].id, "call_b");
+        assert_eq!(resp.tool_calls[1].name, "fetch_chunks_by_id");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&ToolStreamEvent::ReasoningDelta("Check ".to_string())));
+        assert!(events.contains(&ToolStreamEvent::TextDelta("Searching...".to_string())));
+        assert!(events.contains(&ToolStreamEvent::Done(Some("tool_calls".to_string()))));
+
+        // Pre-cancelled token returns cancelled error
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let err = provider
+            .stream_with_tools(
+                ToolCompletionRequest {
+                    model: "deepseek-reasoner".to_string(),
+                    messages: vec![ToolChatMessage::user("cancelled")],
+                    tools: vec![],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                cancel,
+                tx2,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "cancelled");
     }
 }

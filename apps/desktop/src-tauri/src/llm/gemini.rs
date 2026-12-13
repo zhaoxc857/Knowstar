@@ -13,13 +13,16 @@ use crate::error::{AppError, AppResult};
 use crate::llm::gateway::{
     RetryConfig, map_http_status_error, send_stream_with_retry_limited, send_with_retry_limited,
 };
-use crate::llm::sse::SseParser;
-use crate::llm::transport::{Transport, TransportMethod, TransportRequest};
+use crate::llm::sse::{SseParser, looks_like_json_body};
+use crate::llm::transport::{
+    MAX_HTTP_RESPONSE_BYTES, Transport, TransportMethod, TransportRequest,
+};
 use crate::llm::{
     ChatEvent, ChatMessage, ChatProvider, ChatRole, ChatStreamRequest, CompletionResponse,
     ModelCaps, ModelInfo, MultimodalCompletionRequest, MultimodalContent, MultimodalMessage,
     TextCompletionRequest, ToolCall, ToolChoice, ToolCompletionRequest, ToolCompletionResponse,
-    Usage, VisionContentPart, parse_data_uri,
+    ToolStreamEvent, Usage, VisionContentPart, emit_tool_completion_as_stream_events,
+    parse_data_uri,
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
@@ -597,6 +600,84 @@ impl GeminiProvider {
         Ok(())
     }
 
+    fn handle_tool_sse_payload(
+        payload: &str,
+        acc: &mut GeminiToolStreamAcc,
+        tx: &mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<()> {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return Ok(());
+        }
+        let Ok(resp) = serde_json::from_str::<GeminiResponse>(trimmed) else {
+            log::debug!("Ignoring non-JSON Gemini tool SSE chunk: {trimmed}");
+            return Ok(());
+        };
+
+        if let Some(err) = resp.error {
+            return Err(map_gemini_error(err));
+        }
+
+        if let Some(meta) = resp.usage_metadata {
+            acc.usage = meta.to_usage();
+            let _ = tx.send(ToolStreamEvent::Usage(acc.usage.clone()));
+        }
+
+        if let Some(cand) = resp.candidates.into_iter().next() {
+            if let Some(fr) = cand.finish_reason.filter(|s| !s.is_empty()) {
+                acc.finish_reason = Some(fr);
+            }
+            if let Some(content) = cand.content {
+                for part in content.parts {
+                    if let Some(text) = part.text
+                        && !text.is_empty()
+                    {
+                        if part.thought == Some(true) {
+                            acc.reasoning.push_str(&text);
+                            let _ = tx.send(ToolStreamEvent::ReasoningDelta(text));
+                        } else {
+                            acc.text.push_str(&text);
+                            let _ = tx.send(ToolStreamEvent::TextDelta(text));
+                        }
+                    }
+                    if let Some(fc) = part.function_call {
+                        let call_idx = acc.tool_calls.len();
+                        let id = fc
+                            .id
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("gemini_call_{}_{call_idx}", acc.turn_uid));
+                        if let Some(sig) = part
+                            .thought_signature
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| acc.pending_thought_sig.take())
+                        {
+                            record_gemini_thought_signature(&id, &sig);
+                        }
+                        let args_val = fc.args.unwrap_or_else(|| json!({}));
+                        let arguments_json =
+                            serde_json::to_string(&args_val).unwrap_or_else(|_| "{}".to_string());
+                        acc.tool_calls.push(ToolCall {
+                            id: id.clone(),
+                            name: fc.name.clone(),
+                            arguments_json: arguments_json.clone(),
+                        });
+                        let _ = tx.send(ToolStreamEvent::ToolCallDelta {
+                            index: call_idx,
+                            id: Some(id),
+                            name: Some(fc.name),
+                            arguments_delta: arguments_json,
+                        });
+                    } else if let Some(sig) =
+                        part.thought_signature.filter(|s| !s.trim().is_empty())
+                    {
+                        acc.pending_thought_sig = Some(sig);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn parse_non_stream_response(&self, body: &[u8], label: &str) -> AppResult<CompletionResponse> {
         let parsed: GeminiResponse = serde_json::from_slice(body)
             .map_err(|e| AppError::http(format!("Invalid Gemini {label} response: {e}")))?;
@@ -925,6 +1006,51 @@ impl ChatProvider for GeminiProvider {
 
         self.parse_tool_response(&resp.body)
     }
+
+    async fn stream_with_tools(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+    ) -> AppResult<ToolCompletionResponse> {
+        self.stream_with_tools_idle_timeout(
+            req,
+            cancel,
+            tx,
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
+        )
+        .await
+    }
+}
+
+struct GeminiToolStreamAcc {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    usage: Usage,
+    finish_reason: Option<String>,
+    turn_uid: String,
+    pending_thought_sig: Option<String>,
+}
+
+impl GeminiToolStreamAcc {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            usage: Usage::default(),
+            finish_reason: None,
+            turn_uid: uuid::Uuid::now_v7().simple().to_string(),
+            pending_thought_sig: None,
+        }
+    }
+}
+
+enum GeminiStreamMode {
+    Unknown(Vec<u8>),
+    Sse,
+    Json(Vec<u8>),
 }
 
 impl GeminiProvider {
@@ -997,6 +1123,135 @@ impl GeminiProvider {
             usage: last_usage.clone(),
         });
         Ok(last_usage)
+    }
+
+    async fn stream_with_tools_idle_timeout(
+        &self,
+        req: ToolCompletionRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ToolStreamEvent>,
+        idle_timeout: Duration,
+    ) -> AppResult<ToolCompletionResponse> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cancelled"));
+        }
+
+        let body = build_tool_payload(&req)?;
+        let model_id = req.model.strip_prefix("models/").unwrap_or(&req.model);
+        let url = format!(
+            "{}/models/{model_id}:streamGenerateContent?alt=sse",
+            gemini_base_url(&self.base_url)
+        );
+
+        let (mut stream, _stream_permit) = send_stream_with_retry_limited(
+            self.transport.as_ref(),
+            &self.limiter,
+            TransportRequest {
+                method: TransportMethod::Post,
+                url,
+                headers: gemini_headers(&self.api_key),
+                body: Some(body),
+                timeout: None,
+            },
+            &self.retry,
+            &cancel,
+        )
+        .await?;
+
+        let mut mode = GeminiStreamMode::Unknown(Vec::new());
+        let mut parser = SseParser::new();
+        let mut acc = GeminiToolStreamAcc::new();
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Err(AppError::cancelled("Cancelled"));
+                }
+                next = tokio::time::timeout(idle_timeout, stream.next()) => {
+                    match next {
+                        Ok(Some(Ok(bytes))) => {
+                            let mut sse_bytes_to_parse: Option<Vec<u8>> = None;
+                            match &mut mode {
+                                GeminiStreamMode::Unknown(pending) => {
+                                    if pending.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                                        return Err(AppError::http(format!(
+                                            "Gemini stream response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        )));
+                                    }
+                                    pending.extend_from_slice(&bytes);
+                                    match looks_like_json_body(pending) {
+                                        None => {}
+                                        Some(true) => {
+                                            let buf = std::mem::take(pending);
+                                            mode = GeminiStreamMode::Json(buf);
+                                        }
+                                        Some(false) => {
+                                            let buf = std::mem::take(pending);
+                                            mode = GeminiStreamMode::Sse;
+                                            sse_bytes_to_parse = Some(buf);
+                                        }
+                                    }
+                                }
+                                GeminiStreamMode::Json(buf) => {
+                                    if buf.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+                                        return Err(AppError::http(format!(
+                                            "Gemini stream response exceeded {MAX_HTTP_RESPONSE_BYTES} byte limit"
+                                        )));
+                                    }
+                                    buf.extend_from_slice(&bytes);
+                                }
+                                GeminiStreamMode::Sse => {
+                                    sse_bytes_to_parse = Some(bytes.to_vec());
+                                }
+                            }
+
+                            if let Some(chunk_bytes) = sse_bytes_to_parse {
+                                for payload in parser.try_push(&chunk_bytes)? {
+                                    Self::handle_tool_sse_payload(&payload, &mut acc, &tx)?;
+                                }
+                            }
+                        }
+                        Ok(Some(Err(err))) => return Err(err),
+                        Ok(None) => break,
+                        Err(_) => {
+                            return Err(AppError::network(format!(
+                                "Gemini SSE tool stream stalled without chunks for {}s",
+                                idle_timeout.as_secs()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        match mode {
+            GeminiStreamMode::Json(raw) => {
+                let resp = self.parse_tool_response(&raw)?;
+                emit_tool_completion_as_stream_events(&resp, &tx);
+                return Ok(resp);
+            }
+            GeminiStreamMode::Unknown(raw) => {
+                if !raw.is_empty() && looks_like_json_body(&raw) == Some(true) {
+                    let resp = self.parse_tool_response(&raw)?;
+                    emit_tool_completion_as_stream_events(&resp, &tx);
+                    return Ok(resp);
+                }
+            }
+            GeminiStreamMode::Sse => {
+                for payload in parser.finish() {
+                    Self::handle_tool_sse_payload(&payload, &mut acc, &tx)?;
+                }
+            }
+        }
+
+        let _ = tx.send(ToolStreamEvent::Done(acc.finish_reason.clone()));
+        Ok(ToolCompletionResponse {
+            content: (!acc.text.is_empty()).then_some(acc.text),
+            reasoning: (!acc.reasoning.is_empty()).then_some(acc.reasoning),
+            tool_calls: acc.tool_calls,
+            usage: acc.usage,
+            finish_reason: acc.finish_reason,
+        })
     }
 }
 
@@ -1643,5 +1898,68 @@ mod tests {
         let all_models = provider.list_models().await.unwrap();
         let ids: Vec<&str> = all_models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
+    }
+
+    #[tokio::test]
+    async fn stream_with_tools_handles_thought_text_function_call_signature_and_usage() {
+        let server = MockServer::start().await;
+        let sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Reasoning step\",\"thought\":true}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Looking up facts.\",\"thoughtSignature\":\"SIG_STREAM_77\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"fc_stream_1\",\"name\":\"lookup_result_facts\",\"args\":{\"factCodes\":[\"N001\"]}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":33,\"candidatesTokenCount\":14}}\n\n"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+            .and(query_param("alt", "sse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = make_gemini(&server.uri());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let resp = provider
+            .stream_with_tools(
+                ToolCompletionRequest {
+                    model: "gemini-2.5-pro".to_string(),
+                    messages: vec![ToolChatMessage::user("Lookup N001")],
+                    tools: vec![crate::llm::ToolDef {
+                        name: "lookup_result_facts".to_string(),
+                        description: "Lookup facts".to_string(),
+                        parameters_schema: json!({"type": "object"}),
+                    }],
+                    tool_choice: ToolChoice::Auto,
+                    temperature: Some(0.1),
+                    max_tokens: Some(512),
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.reasoning.as_deref(), Some("Reasoning step"));
+        assert_eq!(resp.content.as_deref(), Some("Looking up facts."));
+        assert_eq!(resp.finish_reason.as_deref(), Some("STOP"));
+        assert_eq!(resp.usage, Usage { prompt_tokens: 33, completion_tokens: 14 });
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "fc_stream_1");
+        assert_eq!(resp.tool_calls[0].name, "lookup_result_facts");
+        assert_eq!(
+            lookup_gemini_thought_signature("fc_stream_1").as_deref(),
+            Some("SIG_STREAM_77")
+        );
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&ToolStreamEvent::ReasoningDelta("Reasoning step".to_string())));
+        assert!(events.contains(&ToolStreamEvent::TextDelta("Looking up facts.".to_string())));
+        assert!(events.contains(&ToolStreamEvent::Done(Some("STOP".to_string()))));
     }
 }

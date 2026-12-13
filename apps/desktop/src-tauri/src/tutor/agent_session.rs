@@ -13,7 +13,8 @@ use crate::error::{AppError, AppResult};
 use crate::learning::mastery::compute_kp_mastery_for_ids;
 use crate::learning::practice::question_get;
 use crate::llm::{
-    ChatProvider, ChatRole, ToolChatMessage, ToolChoice, ToolCompletionRequest, ToolResult, Usage,
+    ChatProvider, ChatRole, ToolCall, ToolChatMessage, ToolChoice, ToolCompletionRequest,
+    ToolResult, ToolStreamEvent, Usage,
 };
 use crate::providers;
 use crate::rag::chunker::estimate_tokens;
@@ -24,7 +25,9 @@ use crate::research::linter::LintSeverity;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
-use crate::tools::{ToolContext, ToolRegistry};
+use crate::tasks::agent_loop::AgentLoopLiveEvent;
+use crate::tasks::types::{AgentStreamEmitter, AgentStreamPayload};
+use crate::tools::{ToolAccess, ToolContext, ToolOutput, ToolRegistry};
 use crate::tutor::citations::{normalize_tutor_citations, resolve_and_serialize_citations};
 use crate::tutor::repo::{
     InsertAgentMessageParams, StoredAgentSessionRow, agent_message_insert,
@@ -2190,6 +2193,16 @@ fn advance_state_before_turn(
     }
 }
 
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 async fn execute_agent_llm_turn(
     state: &Arc<AppState>,
     row: &StoredAgentSessionRow,
@@ -2197,7 +2210,19 @@ async fn execute_agent_llm_turn(
     session_state: &mut AgentSessionState,
     latest_learner_input: Option<&str>,
     is_opening: bool,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<AgentSessionSnapshot> {
+    let emit_live = |ev: AgentLoopLiveEvent| {
+        if let Some(ref cb) = on_stream {
+            cb(AgentStreamPayload {
+                session_id: Some(row.session.id.clone()),
+                task_id: None,
+                step_id: None,
+                agent_id: manifest.id.clone(),
+                event: ev,
+            });
+        }
+    };
     let turn_user_ts = now_iso();
     let (provider_id, model, actual_role, provider, effective_cw) =
         resolve_agent_provider(state, &row.session, manifest, session_state)?;
@@ -2327,6 +2352,7 @@ async fn execute_agent_llm_turn(
     let mut inserted_internal_msg_ids: Vec<String> = Vec::new();
 
     for round in 0..=MAX_TOOL_ROUNDS_PER_TURN {
+        let turn = (round + 1) as u32;
         let remaining_budget = manifest
             .budgets
             .max_tool_calls
@@ -2351,11 +2377,29 @@ async fn execute_agent_llm_turn(
             max_tokens: Some(2048),
         };
 
-        let resp = match state
-            .llm
-            .complete_with_tools(provider.as_ref(), req, cancel.clone())
-            .await
-        {
+        emit_live(AgentLoopLiveEvent::TurnStarted { turn });
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fwd_stream = async {
+            while let Some(ev) = stream_rx.recv().await {
+                match ev {
+                    ToolStreamEvent::ReasoningDelta(delta) if !delta.is_empty() => {
+                        emit_live(AgentLoopLiveEvent::ReasoningDelta { turn, delta });
+                    }
+                    ToolStreamEvent::TextDelta(delta) if !delta.is_empty() => {
+                        emit_live(AgentLoopLiveEvent::TextDelta { turn, delta });
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let (stream_res, ()) = tokio::join!(
+            state
+                .llm
+                .stream_with_tools(provider.as_ref(), req, cancel.clone(), stream_tx),
+            fwd_stream
+        );
+
+        let resp = match stream_res {
             Ok(r) => r,
             Err(err) => {
                 if !inserted_internal_msg_ids.is_empty()
@@ -2426,36 +2470,112 @@ async fn execute_agent_llm_turn(
             resp.tool_calls.clone(),
         ));
 
-        for call in &resp.tool_calls {
-            let tool_result = if session_state.tool_calls_used >= manifest.budgets.max_tool_calls {
-                let msg = format!(
-                    "Tool call budget exhausted ({}/{})",
-                    session_state.tool_calls_used, manifest.budgets.max_tool_calls
-                );
-                session_state.tool_events.push(AgentToolEvent {
-                    tool_name: call.name.clone(),
-                    summary: summarize_tool_event(
-                        &call.name,
-                        None,
-                        &session_state.out_lang,
-                        true,
-                        &msg,
-                    ),
-                    is_error: true,
-                });
-                ToolResult {
+        let is_allowed_read_only = |c: &ToolCall| -> bool {
+            let name = c.name.trim();
+            !name.is_empty()
+                && manifest
+                    .allowed_tools
+                    .iter()
+                    .any(|entry| entry.trim() == name)
+                && tool_registry
+                    .get(name)
+                    .is_some_and(|t| t.access() == ToolAccess::ReadOnly)
+        };
+
+        let mut call_idx = 0usize;
+        while call_idx < resp.tool_calls.len() {
+            let mut batch_dispatches: Vec<(&ToolCall, Option<AppResult<ToolOutput>>)> = Vec::new();
+            if session_state.tool_calls_used >= manifest.budgets.max_tool_calls {
+                let call = &resp.tool_calls[call_idx];
+                emit_live(AgentLoopLiveEvent::ToolStarted {
+                    turn,
                     call_id: call.id.clone(),
-                    name: call.name.clone(),
-                    content: msg,
-                    is_error: true,
-                }
-            } else {
-                session_state.tool_calls_used = session_state.tool_calls_used.saturating_add(1);
-                match tool_registry
-                    .dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx)
-                    .await
+                    tool_name: call.name.clone(),
+                    args_preview: truncate_preview(&call.arguments_json, 180),
+                });
+                batch_dispatches.push((call, None));
+                call_idx += 1;
+            } else if is_allowed_read_only(&resp.tool_calls[call_idx]) {
+                let remaining =
+                    (manifest.budgets.max_tool_calls - session_state.tool_calls_used) as usize;
+                let mut batch_end = call_idx;
+                while batch_end < resp.tool_calls.len()
+                    && (batch_end - call_idx) < remaining
+                    && is_allowed_read_only(&resp.tool_calls[batch_end])
                 {
-                    Ok(output) => {
+                    batch_end += 1;
+                }
+                let batch = &resp.tool_calls[call_idx..batch_end];
+                session_state.tool_calls_used = session_state
+                    .tool_calls_used
+                    .saturating_add(batch.len() as u32);
+                for call in batch {
+                    emit_live(AgentLoopLiveEvent::ToolStarted {
+                        turn,
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        args_preview: truncate_preview(&call.arguments_json, 180),
+                    });
+                }
+                let futs = batch.iter().map(|call| {
+                    tool_registry.dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx)
+                });
+                let results = futures_util::future::join_all(futs).await;
+                for (call, res) in batch.iter().zip(results) {
+                    batch_dispatches.push((call, Some(res)));
+                }
+                call_idx = batch_end;
+            } else {
+                let call = &resp.tool_calls[call_idx];
+                session_state.tool_calls_used = session_state.tool_calls_used.saturating_add(1);
+                emit_live(AgentLoopLiveEvent::ToolStarted {
+                    turn,
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    args_preview: truncate_preview(&call.arguments_json, 180),
+                });
+                let res = tool_registry
+                    .dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx)
+                    .await;
+                batch_dispatches.push((call, Some(res)));
+                call_idx += 1;
+            }
+
+            for (call, maybe_res) in batch_dispatches {
+                let tool_result = match maybe_res {
+                    None => {
+                        let msg = format!(
+                            "Tool call budget exhausted ({}/{})",
+                            session_state.tool_calls_used, manifest.budgets.max_tool_calls
+                        );
+                        let summary = summarize_tool_event(
+                            &call.name,
+                            None,
+                            &session_state.out_lang,
+                            true,
+                            &msg,
+                        );
+                        session_state.tool_events.push(AgentToolEvent {
+                            tool_name: call.name.clone(),
+                            summary: summary.clone(),
+                            is_error: true,
+                        });
+                        emit_live(AgentLoopLiveEvent::ToolFinished {
+                            turn,
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            is_error: true,
+                            denied: false,
+                            output_preview: summary,
+                        });
+                        ToolResult {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            content: msg,
+                            is_error: true,
+                        }
+                    }
+                    Some(Ok(output)) => {
                         let summary = summarize_tool_event(
                             &call.name,
                             output.structured.as_ref(),
@@ -2570,13 +2690,22 @@ async fn execute_agent_llm_turn(
                             summary: summary.clone(),
                             is_error: output.is_error,
                         });
+                        emit_live(AgentLoopLiveEvent::ToolFinished {
+                            turn,
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            is_error: output.is_error,
+                            denied: false,
+                            output_preview: summary.clone(),
+                        });
                         if !output.is_error {
                             observed_tool_outputs.push(output.content.clone());
                         }
                         turn_tool_summaries.push(summary);
                         output.to_tool_result(call)
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
+                        let denied = err.code == "tool_access_denied";
                         let summary = summarize_tool_event(
                             &call.name,
                             None,
@@ -2586,8 +2715,16 @@ async fn execute_agent_llm_turn(
                         );
                         session_state.tool_events.push(AgentToolEvent {
                             tool_name: call.name.clone(),
-                            summary,
+                            summary: summary.clone(),
                             is_error: true,
+                        });
+                        emit_live(AgentLoopLiveEvent::ToolFinished {
+                            turn,
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            is_error: true,
+                            denied,
+                            output_preview: summary,
                         });
                         ToolResult {
                             call_id: call.id.clone(),
@@ -2596,42 +2733,42 @@ async fn execute_agent_llm_turn(
                             is_error: true,
                         }
                     }
-                }
-            };
+                };
 
-            let tool_msg_id = Uuid::now_v7().to_string();
-            let tool_msg_ts = now_iso();
-            {
-                let conn = state
-                    .db
-                    .lock()
-                    .map_err(|_| AppError::db("DB lock poisoned"))?;
-                agent_message_insert(
-                    &conn,
-                    InsertAgentMessageParams {
-                        id: &tool_msg_id,
-                        session_id: &row.session.id,
-                        role: "tool",
-                        content: &tool_result.content,
-                        citations_json: None,
-                        context_snippet: None,
-                        token_in: 0,
-                        token_out: 0,
-                        created_at: &tool_msg_ts,
-                        tool_calls_json: None,
-                        tool_call_id: Some(&tool_result.call_id),
-                        visibility: "internal",
-                    },
-                )?;
+                let tool_msg_id = Uuid::now_v7().to_string();
+                let tool_msg_ts = now_iso();
+                {
+                    let conn = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    agent_message_insert(
+                        &conn,
+                        InsertAgentMessageParams {
+                            id: &tool_msg_id,
+                            session_id: &row.session.id,
+                            role: "tool",
+                            content: &tool_result.content,
+                            citations_json: None,
+                            context_snippet: None,
+                            token_in: 0,
+                            token_out: 0,
+                            created_at: &tool_msg_ts,
+                            tool_calls_json: None,
+                            tool_call_id: Some(&tool_result.call_id),
+                            visibility: "internal",
+                        },
+                    )?;
+                }
+                inserted_internal_msg_ids.push(tool_msg_id);
+                let budgeted_tool_result = ToolResult {
+                    call_id: tool_result.call_id,
+                    name: tool_result.name,
+                    content: truncate_for_token_budget(&tool_result.content, tool_output_token_cap),
+                    is_error: tool_result.is_error,
+                };
+                messages.push(ToolChatMessage::from_tool_result(&budgeted_tool_result));
             }
-            inserted_internal_msg_ids.push(tool_msg_id);
-            let budgeted_tool_result = ToolResult {
-                call_id: tool_result.call_id,
-                name: tool_result.name,
-                content: truncate_for_token_budget(&tool_result.content, tool_output_token_cap),
-                is_error: tool_result.is_error,
-            };
-            messages.push(ToolChatMessage::from_tool_result(&budgeted_tool_result));
         }
     }
 
@@ -2762,6 +2899,14 @@ pub async fn agent_session_start(
     state: Arc<AppState>,
     input: AgentSessionStartInput,
 ) -> AppResult<AgentSessionSnapshot> {
+    agent_session_start_with_events(state, input, None).await
+}
+
+pub async fn agent_session_start_with_events(
+    state: Arc<AppState>,
+    input: AgentSessionStartInput,
+    on_stream: Option<AgentStreamEmitter>,
+) -> AppResult<AgentSessionSnapshot> {
     let manifest = resolve_learning_manifest(&input.agent_id)?;
     let generate_opening = input.generate_opening.unwrap_or(true);
 
@@ -2851,7 +2996,16 @@ pub async fn agent_session_start(
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
             build_snapshot(&conn, &row, &manifest, &session_state)
         } else {
-            execute_agent_llm_turn(&state, &row, &manifest, &mut session_state, None, true).await
+            execute_agent_llm_turn(
+                &state,
+                &row,
+                &manifest,
+                &mut session_state,
+                None,
+                true,
+                on_stream,
+            )
+            .await
         }
     } else {
         let conn = state
@@ -2881,6 +3035,14 @@ pub fn agent_session_get(state: &AppState, session_id: &str) -> AppResult<AgentS
 pub async fn agent_session_send_turn(
     state: Arc<AppState>,
     input: AgentSessionSendInput,
+) -> AppResult<AgentSessionSnapshot> {
+    agent_session_send_turn_with_events(state, input, None).await
+}
+
+pub async fn agent_session_send_turn_with_events(
+    state: Arc<AppState>,
+    input: AgentSessionSendInput,
+    on_stream: Option<AgentStreamEmitter>,
 ) -> AppResult<AgentSessionSnapshot> {
     let trimmed_content = input.content.trim().to_string();
     if trimmed_content.is_empty() {
@@ -2937,6 +3099,7 @@ pub async fn agent_session_send_turn(
         &mut session_state,
         Some(&trimmed_content),
         false,
+        on_stream,
     )
     .await
 }
@@ -4947,5 +5110,136 @@ mod tests {
             !req3_str.contains("EARLY_TURN_MARKER_ALPHA"),
             "Sliding token budget should trim oldest turn from prompt under tight context_window"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_session_send_turn_with_events_streams_reasoning_text_and_tool_lifecycle() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("stream_session.sqlite");
+        let conn = open_db(&db_path).unwrap();
+        let (course_id, kp_id, _q_id, _chunk_id) = seed_course_kp_question(&conn);
+
+        struct SeqSseResponder {
+            calls: Arc<AtomicUsize>,
+            streams: Vec<String>,
+        }
+        impl Respond for SeqSseResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let body = self
+                    .streams
+                    .get(idx)
+                    .unwrap_or_else(|| self.streams.last().unwrap());
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(body.clone())
+            }
+        }
+
+        let server = MockServer::start().await;
+        let args_json = serde_json::json!({ "kpId": kp_id }).to_string();
+        let chunk_reason = serde_json::json!({
+            "choices": [{ "delta": { "reasoning_content": "Checking KP mastery first." } }]
+        });
+        let chunk_tool = serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "tc_kp_1",
+                        "type": "function",
+                        "function": {
+                            "name": "get_kp_mastery_and_prereqs",
+                            "arguments": args_json
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let chunk_usage = serde_json::json!({
+            "choices": [],
+            "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+        });
+        let turn1_tool_sse = format!(
+            "data: {chunk_reason}\n\ndata: {chunk_tool}\n\ndata: {chunk_usage}\n\ndata: [DONE]\n\n"
+        );
+        let turn2_answer_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Great start! \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"What happens if v = 0?\"}}],\"finish_reason\":\"stop\"}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":35,\"completion_tokens\":12}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(SeqSseResponder {
+                calls: Arc::new(AtomicUsize::new(0)),
+                streams: vec![turn1_tool_sse, turn2_answer_sse],
+            })
+            .mount(&server)
+            .await;
+
+        let state = test_state(conn, dir.path());
+        configure_mock_provider(&state, &server.uri());
+
+        let started = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: Some("course".to_string()),
+                scope_id: Some(course_id),
+                kp_id: Some(kp_id),
+                generate_opening: Some(false),
+                out_lang: Some("en-US".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let captured: Arc<Mutex<Vec<AgentStreamPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let snap = agent_session_send_turn_with_events(
+            Arc::clone(&state),
+            AgentSessionSendInput {
+                session_id: started.session.id.clone(),
+                content: "I think eigenvectors scale along the same line.".to_string(),
+                ..Default::default()
+            },
+            Some(Arc::new(move |payload| {
+                captured_clone.lock().unwrap().push(payload);
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(snap.messages.last().unwrap().content, "Great start! What happens if v = 0?");
+
+        let payloads = captured.lock().unwrap().clone();
+        assert!(!payloads.is_empty());
+        assert!(payloads.iter().all(|p| {
+            p.session_id.as_deref() == Some(started.session.id.as_str())
+                && p.agent_id == "socratic-coach"
+        }));
+        assert!(payloads.iter().any(|p| matches!(
+            &p.event,
+            AgentLoopLiveEvent::ReasoningDelta { delta, .. } if delta == "Checking KP mastery first."
+        )));
+        assert!(payloads.iter().any(|p| matches!(
+            &p.event,
+            AgentLoopLiveEvent::ToolStarted { call_id, tool_name, .. }
+                if call_id == "tc_kp_1" && tool_name == "get_kp_mastery_and_prereqs"
+        )));
+        assert!(payloads.iter().any(|p| matches!(
+            &p.event,
+            AgentLoopLiveEvent::ToolFinished { call_id, is_error: false, denied: false, .. }
+                if call_id == "tc_kp_1"
+        )));
+        assert!(payloads.iter().any(|p| matches!(
+            &p.event,
+            AgentLoopLiveEvent::TextDelta { delta, .. } if delta == "Great start! "
+        )));
     }
 }

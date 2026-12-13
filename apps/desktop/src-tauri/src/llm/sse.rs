@@ -2,6 +2,20 @@ use crate::error::{AppError, AppResult};
 
 pub const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
+/// Inspects the first non-whitespace byte of an incoming stream chunk (skipping an optional
+/// UTF-8 BOM) to determine whether an upstream endpoint returned a plain JSON object body
+/// instead of an SSE stream. Returns `None` if the slice contains only whitespace/BOM.
+pub fn looks_like_json_body(chunk: &[u8]) -> Option<bool> {
+    let trimmed = chunk.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(chunk);
+    for &b in trimmed {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        return Some(b == b'{');
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
     pub event: Option<String>,
@@ -317,5 +331,15 @@ mod tests {
         items.extend(parser.try_push(b"-complete\n\n").unwrap());
         assert_eq!(items.len(), 201);
         assert_eq!(items.last().unwrap(), "trailing-part-complete");
+    }
+
+    #[test]
+    fn looks_like_json_body_detects_json_vs_sse_and_ignores_leading_bom_whitespace() {
+        assert_eq!(looks_like_json_body(b"   \r\n\t "), None);
+        assert_eq!(looks_like_json_body(b"\xEF\xBB\xBF  {\"choices\":[]}"), Some(true));
+        assert_eq!(looks_like_json_body(b"{\"error\":{}}"), Some(true));
+        assert_eq!(looks_like_json_body(b"data: {\"choices\":[]}\n\n"), Some(false));
+        assert_eq!(looks_like_json_body(b": keepalive\n\n"), Some(false));
+        assert_eq!(looks_like_json_body(b"event: message_start\n"), Some(false));
     }
 }
