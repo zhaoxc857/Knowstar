@@ -514,4 +514,85 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     fireEvent.click(screen.getByTestId("bento-pipeline-obsidian-btn"));
     expect(await screen.findByTestId("obsidian-sync-modal")).toBeInTheDocument();
   });
+
+  it("uses home_dashboard_summary for counts and avoids full material_list/artifacts_list/task_list fetches", async () => {
+    const invokedCommands: string[] = [];
+    const recentMaterial: Material = {
+      id: "m-recent-1",
+      courseId: "c-1",
+      kind: "pdf",
+      title: "Quantum Mechanics Summary",
+      filePath: "C:\\docs\\qm.pdf",
+      sha256: "sha-qm",
+      pageCount: 24,
+      parseStatus: "ready",
+      lang: "en",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const recentArtifact: ArtifactSummary = {
+      id: "a-recent-1",
+      courseId: "c-1",
+      materialId: "m-recent-1",
+      planId: null,
+      taskId: null,
+      skillId: "ks.review.guide",
+      stage: "review",
+      outputType: "markdown",
+      title: "Quantum Review Sheet",
+      outLang: "zh-CN",
+      detailTier: "standard",
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    mockIPC((cmd) => {
+      invokedCommands.push(cmd);
+      if (cmd === "home_dashboard_summary") {
+        return {
+          coursesCount: 4,
+          materialsCount: 42,
+          plansCount: 3,
+          artifactsCount: 19,
+          papersCount: 11,
+          researchProjectsCount: 2,
+          activeTasksCount: 2,
+          dueReviewCardsCount: 8,
+          recentMaterials: [recentMaterial],
+          recentArtifacts: [recentArtifact],
+          recentPapers: [],
+        };
+      }
+      if (cmd === "plan_list") return [];
+      if (cmd === "course_list") return [];
+      if (cmd === "home_today_tasks") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<HomePage />);
+
+    // Aggregate counts render directly from home_dashboard_summary (4 + 42 + 3 + 19 = 68 total assets)
+    await waitFor(() => {
+      expect(screen.getByTestId("bento-widget-libraryTelemetry")).toHaveTextContent("68");
+      expect(screen.getByTestId("bento-widget-libraryTelemetry")).toHaveTextContent("42");
+      expect(screen.getByTestId("bento-widget-libraryTelemetry")).toHaveTextContent("19");
+      expect(screen.getByTestId("bento-widget-activePipeline")).toHaveTextContent("2 个任务运行中");
+    });
+
+    // Full-table scans must NOT be triggered when home_dashboard_summary succeeded
+    expect(invokedCommands).toContain("home_dashboard_summary");
+    expect(invokedCommands).not.toContain("material_list");
+    expect(invokedCommands).not.toContain("artifacts_list");
+    expect(invokedCommands).not.toContain("task_list");
+
+    // Recent materials/artifacts from summary remain searchable in Command Composer
+    fireEvent.change(screen.getByTestId("home-command-input"), {
+      target: { value: "Quantum" },
+    });
+    expect(await screen.findByTestId("home-composer-result-material-m-recent-1")).toBeInTheDocument();
+    expect(screen.getByTestId("home-composer-result-artifact-a-recent-1")).toBeInTheDocument();
+  });
 });

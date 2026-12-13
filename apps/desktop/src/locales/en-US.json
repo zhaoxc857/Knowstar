@@ -2255,7 +2255,19 @@
       "actions": "Quick Actions & Appearance",
       "navigation": "Navigation",
       "courses": "Courses",
-      "materials": "Materials (Open in Reader)"
+      "materials": "Materials (Open in Reader)",
+      "rag": "Passages & Semantic Hits (Jump to Page)",
+      "papers": "Research Papers",
+      "researchProjects": "Research Projects",
+      "artifacts": "Artifacts & Notes",
+      "mistakes": "Mistakes Notebook",
+      "skills": "Skills & Workflows"
+    },
+    "rag": {
+      "searching": "Searching full library…",
+      "pageBadge": "p. {{page}}",
+      "pageRangeBadge": "pp. {{start}}-{{end}}",
+      "hint": "Type 2+ characters to search passages, papers, artifacts & mistakes"
     },
     "actions": {
       "quickClip": "Open Quick Clip (Markdown / Web URL)",

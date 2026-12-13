@@ -2,9 +2,11 @@ pub mod agents;
 pub mod appearance;
 pub mod commands;
 pub mod db;
+pub mod db_pool;
 pub mod diagnostics;
 pub mod error;
 pub mod export;
+pub mod home_summary;
 pub mod interactive;
 pub mod learning;
 pub mod llm;
@@ -107,6 +109,7 @@ pub fn run() {
                 resource_dir,
                 app_version: app.package_info().version.to_string(),
             });
+            state.init_read_pool(&db_path)?;
 
             app.manage(state);
             updater::register_updater_if_configured(app.handle())?;
@@ -312,6 +315,8 @@ pub fn run() {
             research::workbench_commands::research_experiment_plan_delete,
             research::workbench_commands::research_run_experiment_analyst,
             research::workbench_commands::research_validate_epistemic,
+            // === P0-3 Home Summary & Spotlight ===
+            commands::home_dashboard_summary,
         ])
         .build(tauri::generate_context!())
         .expect("error while building KnowStar application")

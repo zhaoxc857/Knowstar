@@ -15,6 +15,7 @@ use crate::error::{AppError, AppResult};
 use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
 use crate::export::mindmap::{ExportMindmapRequest, ExportMindmapResult};
 use crate::export::obsidian::{ObsidianPushRequest, ObsidianPushResult};
+use crate::home_summary::{self, HomeDashboardSummary};
 use crate::interactive::{
     self, CreateInteractiveArtifactInput, InteractiveRepairResult, InteractiveTemplateDetail,
     InteractiveTemplateView, SandboxRuntimeError, SaveInteractiveTemplateInput,
@@ -81,7 +82,7 @@ pub fn app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
 
 #[tauri::command]
 pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     settings::get_settings(&conn)
 }
 
@@ -93,7 +94,7 @@ pub fn settings_set(state: State<'_, Arc<AppState>>, settings: AppSettings) -> A
 
 #[tauri::command]
 pub fn appearance_get(state: State<'_, Arc<AppState>>) -> AppResult<AppearanceSettings> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     appearance::get_appearance(&conn)
 }
 
@@ -160,7 +161,7 @@ pub async fn wallpaper_engine_scan(
 
 #[tauri::command]
 pub fn providers_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<ProviderView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     providers::list_providers(&conn, state.secrets.as_ref())
 }
 
@@ -463,7 +464,7 @@ pub fn course_list(
     state: State<'_, Arc<AppState>>,
     include_implicit: Option<bool>,
 ) -> AppResult<Vec<Course>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     materials::course_list(&conn, include_implicit.unwrap_or(false))
 }
 
@@ -536,13 +537,13 @@ pub fn material_list(
     course_id: Option<String>,
     only_implicit: Option<bool>,
 ) -> AppResult<Vec<Material>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     materials::material_list(&conn, course_id.as_deref(), only_implicit.unwrap_or(false))
 }
 
 #[tauri::command]
 pub fn material_get(state: State<'_, Arc<AppState>>, id: String) -> AppResult<MaterialDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     materials::material_get(&conn, &id)
 }
 
@@ -602,7 +603,7 @@ pub async fn rag_search(
 
 #[tauri::command]
 pub fn plan_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<StudyPlan>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     materials::plan_list(&conn)
 }
 
@@ -626,7 +627,7 @@ pub fn usage_summary(
     state: State<'_, Arc<AppState>>,
     since_ms: Option<i64>,
 ) -> AppResult<UsageSummary> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     providers::get_usage_summary(&conn, since_ms)
 }
 
@@ -702,13 +703,13 @@ fn make_task_emitter(
 
 #[tauri::command]
 pub fn skill_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SkillView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     skills::skill_list(&conn)
 }
 
 #[tauri::command]
 pub fn skill_get(state: State<'_, Arc<AppState>>, slug: String) -> AppResult<SkillDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     skills::skill_get(&conn, &slug)
 }
 
@@ -768,7 +769,7 @@ pub fn skill_recommend_for_review(
     state: State<'_, Arc<AppState>>,
     req: skills::ReviewSkillRecommendRequest,
 ) -> AppResult<skills::ReviewSkillRecommendation> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     skills::recommend_review_skills(&conn, &req)
 }
 
@@ -777,7 +778,7 @@ pub fn skill_estimate_cost(
     state: State<'_, Arc<AppState>>,
     req: RunSkillCommandInput,
 ) -> AppResult<CostEstimate> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers(
         &conn,
         state.secrets.as_ref(),
@@ -851,13 +852,13 @@ pub fn task_list(
     scope_kind: Option<String>,
     scope_id: Option<String>,
 ) -> AppResult<Vec<TaskView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::task_list(&conn, scope_kind.as_deref(), scope_id.as_deref())
 }
 
 #[tauri::command]
 pub fn task_get(state: State<'_, Arc<AppState>>, task_id: String) -> AppResult<TaskDetailView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::task_get(&conn, &task_id)
 }
 
@@ -906,7 +907,7 @@ pub fn knowledge_points_list(
     course_id: Option<String>,
     material_id: Option<String>,
 ) -> AppResult<Vec<KnowledgePointView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::knowledge_points_list(&conn, course_id.as_deref(), material_id.as_deref())
 }
 
@@ -918,7 +919,7 @@ pub fn artifacts_list(
     plan_id: Option<String>,
     stage: Option<String>,
 ) -> AppResult<Vec<ArtifactSummary>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::artifacts_list(
         &conn,
         course_id.as_deref(),
@@ -933,7 +934,7 @@ pub fn artifact_get(
     state: State<'_, Arc<AppState>>,
     artifact_id: String,
 ) -> AppResult<ArtifactDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::artifact_get(&conn, &artifact_id)
 }
 
@@ -948,7 +949,7 @@ pub fn chunks_resolve(
     state: State<'_, Arc<AppState>>,
     chunk_ids: Vec<String>,
 ) -> AppResult<Vec<ResolvedChunk>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::chunks_resolve(&conn, &chunk_ids)
 }
 
@@ -1008,7 +1009,7 @@ pub fn preview_prereq_check(
     plan_id: Option<String>,
     section_ids: Option<Vec<String>>,
 ) -> AppResult<PrereqCheckReport> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::preview_prereq_check(
         &conn,
         course_id.as_deref(),
@@ -1030,7 +1031,7 @@ pub fn questions_list(
     kind: Option<String>,
     source: Option<String>,
 ) -> AppResult<Vec<QuestionView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::questions_list_filtered(
         &conn,
         &QuestionListFilter {
@@ -1047,7 +1048,7 @@ pub fn questions_list(
 
 #[tauri::command]
 pub fn question_get(state: State<'_, Arc<AppState>>, question_id: String) -> AppResult<QuestionView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::question_get(&conn, &question_id)
 }
 
@@ -1088,7 +1089,7 @@ pub fn attempts_list(
     question_id: Option<String>,
     course_id: Option<String>,
 ) -> AppResult<Vec<AttemptView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::attempts_list(&conn, question_id.as_deref(), course_id.as_deref())
 }
 
@@ -1123,7 +1124,7 @@ pub fn mistakes_list(
     status: Option<String>,
     error_type: Option<String>,
 ) -> AppResult<Vec<MistakeView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::mistakes_list(
         &conn,
         &MistakeListFilter {
@@ -1139,7 +1140,7 @@ pub fn mistakes_list(
 
 #[tauri::command]
 pub fn mistake_get(state: State<'_, Arc<AppState>>, mistake_id: String) -> AppResult<MistakeView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::mistake_get(&conn, &mistake_id)
 }
 
@@ -1213,7 +1214,7 @@ pub fn mistake_variants_list(
     state: State<'_, Arc<AppState>>,
     mistake_id: String,
 ) -> AppResult<Vec<QuestionView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::mistake_variants_list(&conn, &mistake_id)
 }
 
@@ -1275,7 +1276,7 @@ pub fn review_due_cards(
     limit: Option<u32>,
     include_upcoming: Option<bool>,
 ) -> AppResult<Vec<ReviewCardView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::review_due_cards(
         &conn,
         course_id.as_deref(),
@@ -1301,7 +1302,7 @@ pub fn flashcards_list(
     course_id: Option<String>,
     plan_id: Option<String>,
 ) -> AppResult<Vec<FlashcardView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::flashcards_list(&conn, course_id.as_deref(), plan_id.as_deref())
 }
 
@@ -1312,7 +1313,7 @@ pub fn knowledge_graph_get(
     plan_id: Option<String>,
     material_id: Option<String>,
 ) -> AppResult<KnowledgeGraph> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::mastery::knowledge_graph_get_scoped(
         &conn,
         course_id.as_deref(),
@@ -1336,7 +1337,7 @@ pub fn plan_daily_tasks_list(
     state: State<'_, Arc<AppState>>,
     plan_id: String,
 ) -> AppResult<Vec<PlanDailyTaskView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::plan_daily_tasks_list(&conn, &plan_id)
 }
 
@@ -1355,7 +1356,7 @@ pub fn home_today_tasks(
     state: State<'_, Arc<AppState>>,
     date: Option<String>,
 ) -> AppResult<Vec<PlanDailyTaskView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     learning::home_today_tasks(&conn, date.as_deref())
 }
 
@@ -1384,7 +1385,7 @@ pub fn tutor_session_list(
     scope_type: Option<String>,
     scope_id: Option<String>,
 ) -> AppResult<Vec<TutorSession>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tutor::tutor_session_list(&conn, scope_type.as_deref(), scope_id.as_deref())
 }
 
@@ -1402,7 +1403,7 @@ pub fn tutor_session_get(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> AppResult<TutorSessionDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tutor::tutor_session_get(&conn, &session_id)
 }
 
@@ -1451,7 +1452,7 @@ pub fn tutor_cancel(state: State<'_, Arc<AppState>>, stream_id: String) -> AppRe
 pub fn interactive_template_list(
     state: State<'_, Arc<AppState>>,
 ) -> AppResult<Vec<InteractiveTemplateView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     interactive::list_templates(&conn)
 }
 
@@ -1460,7 +1461,7 @@ pub fn interactive_template_get(
     state: State<'_, Arc<AppState>>,
     id_or_slug: String,
 ) -> AppResult<InteractiveTemplateDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     interactive::get_template(&conn, &id_or_slug)
 }
 
@@ -1601,7 +1602,7 @@ pub fn app_restart(app: tauri::AppHandle) -> AppResult<()> {
 
 #[tauri::command]
 pub fn research_project_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<ResearchProjectView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_project_list(&conn)
 }
 
@@ -1646,13 +1647,13 @@ pub fn research_paper_list(
     state: State<'_, Arc<AppState>>,
     filter: Option<PaperListFilter>,
 ) -> AppResult<PaperListResponse> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_paper_list(&conn, filter)
 }
 
 #[tauri::command]
 pub fn research_paper_get(state: State<'_, Arc<AppState>>, id: String) -> AppResult<PaperView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_paper_get(&conn, &id)
 }
 
@@ -1661,7 +1662,7 @@ pub fn research_paper_get_by_material(
     state: State<'_, Arc<AppState>>,
     material_id: String,
 ) -> AppResult<Option<PaperView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_paper_get_by_material(&conn, &material_id)
 }
 
@@ -1816,7 +1817,7 @@ pub fn research_note_list(
     paper_id: String,
     note_kind: Option<String>,
 ) -> AppResult<Vec<PaperNoteView>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_note_list(&conn, &paper_id, note_kind.as_deref())
 }
 
@@ -1851,7 +1852,7 @@ pub fn research_citation_graph_get(
     paper_id: Option<String>,
     project_id: Option<String>,
 ) -> AppResult<CitationGraphViewData> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_citation_graph_get(&conn, paper_id.as_deref(), project_id.as_deref())
 }
 
@@ -1869,7 +1870,7 @@ pub fn research_artifacts_list(
     project_id: Option<String>,
     paper_id: Option<String>,
 ) -> AppResult<Vec<ArtifactSummary>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     tasks::research_artifacts_list(&conn, project_id.as_deref(), paper_id.as_deref())
 }
 
@@ -1894,4 +1895,15 @@ pub fn research_s2_key_set(
     api_key: Option<String>,
 ) -> AppResult<S2ApiKeyStatus> {
     research::research_s2_key_set(state.secrets.as_ref(), api_key)
+}
+
+// === P0-3 Home Summary & Spotlight ===
+
+#[tauri::command]
+pub fn home_dashboard_summary(
+    state: State<'_, Arc<AppState>>,
+    recent_limit: Option<usize>,
+) -> AppResult<HomeDashboardSummary> {
+    let conn = state.db_read()?;
+    home_summary::home_dashboard_summary(&conn, recent_limit)
 }

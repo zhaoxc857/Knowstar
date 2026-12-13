@@ -2255,7 +2255,19 @@
       "actions": "快捷操作与外观",
       "navigation": "页面导航",
       "courses": "课程",
-      "materials": "学习资料（直达阅读器）"
+      "materials": "学习资料（直达阅读器）",
+      "rag": "全文与语义片段（直达页码）",
+      "papers": "学术论文",
+      "researchProjects": "科研课题",
+      "artifacts": "生成文档与笔记",
+      "mistakes": "错题本",
+      "skills": "技能与工作流"
+    },
+    "rag": {
+      "searching": "正在全库语义检索…",
+      "pageBadge": "第 {{page}} 页",
+      "pageRangeBadge": "第 {{start}}-{{end}} 页",
+      "hint": "输入至少 2 个字符可检索全库语义片段、论文、文档与错题"
     },
     "actions": {
       "quickClip": "打开快速剪藏（Markdown / 网页链接）",

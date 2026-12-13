@@ -1737,7 +1737,7 @@ pub async fn rag_search_materials(
     let embed_epoch = state.sidecar.embed_cache_epoch();
 
     let (eligible_ids, staged_lexical, has_vecs, hybrid_cache_key) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let eligible_ids = resolve_eligible_material_ids(
             &conn,
             course_id.as_deref(),
@@ -1853,7 +1853,7 @@ pub async fn rag_search_materials(
         };
 
         if let Some(query_emb) = query_emb_opt {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             match vector_search_scored(&conn, &query_emb, &eligible_ids, candidate_k) {
                 Ok(scored) => scored,
                 Err(err) => {
@@ -1960,7 +1960,7 @@ pub async fn rag_search_materials(
     );
     let mut hydrated_by_id: HashMap<String, RawHydratedChunk> = HashMap::with_capacity(ranked.len());
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         for batch in ranked.chunks(MATERIAL_BATCH_SIZE) {
             let placeholders = build_placeholders(batch.len());
             let sql = format!(
@@ -3139,5 +3139,79 @@ mod tests {
             "recovered search must execute vector branch instead of serving cached degraded hits: {:?}",
             recovered_hits
         );
+    }
+
+    #[tokio::test]
+    async fn rag_search_uses_wal_read_pool_concurrently_while_writer_lock_is_held() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("rag_wal.db");
+        let conn = crate::db::open_db(&db_path).unwrap();
+        let now = now_millis();
+
+        let course = course_create(&conn, "WAL Concurrent RAG", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m_wal', ?1, 'pdf', 'WAL Guide', '/tmp/wal.pdf', 'sha-wal', 8, 'ready', ?2, ?2)",
+            rusqlite::params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES ('s_wal', 'm_wal', NULL, 0, 1, 'Ch1 WAL', 1, 8)",
+            [],
+        )
+        .unwrap();
+        let chunk_text = "矩阵的特征值分解可以在 SQLite WAL 并发读连接池下高速检索";
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES ('c_wal', 's_wal', 'm_wal', 0, ?1, 3, 3, NULL, 20)",
+            [chunk_text],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES ('c_wal', 'm_wal', ?1)",
+            [f32_slice_to_le_bytes(&mock_vec_for_text(chunk_text))],
+        )
+        .unwrap();
+
+        let http = reqwest::Client::new();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SearchTestSidecar),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+        state.init_read_pool(&db_path).unwrap();
+
+        // Hold the writer mutex on a separate OS thread while running full hybrid lexical + vector
+        // RAG search concurrently. Because all 3 RAG DB phases use `state.db_read()`, this
+        // completes without waiting on or deadlocking against the writer lock.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer_state = Arc::clone(&state);
+        let writer_thread = std::thread::spawn(move || {
+            let _writer_guard = writer_state.db.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let hits = rag_search(&state, "特征值".to_string(), None, None, None, Some(5))
+            .await
+            .unwrap();
+
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].chunk_id, "c_wal");
+        assert_eq!(hits[0].page_start, 3);
     }
 }

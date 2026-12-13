@@ -78,6 +78,21 @@ export function HomePage() {
     setQuickClipState((prev) => ({ ...prev, open: false }));
   }, []);
 
+  const summaryQuery = useQuery({
+    queryKey: ["homeDashboardSummary"],
+    queryFn: async () => {
+      try {
+        return (await api.homeDashboardSummary()) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    retry: false,
+  });
+
+  // Safe graceful fallback when legacy test mocks only stub individual list commands.
+  const needsLegacyFallback = summaryQuery.isFetched && summaryQuery.data === null;
+
   const plansQuery = useQuery({
     queryKey: ["plans"],
     queryFn: async () => (await api.planList()) ?? [],
@@ -91,16 +106,19 @@ export function HomePage() {
   const materialsQuery = useQuery({
     queryKey: ["materials", "all"],
     queryFn: async () => (await api.materialList()) ?? [],
+    enabled: needsLegacyFallback,
   });
 
   const artifactsQuery = useQuery({
     queryKey: ["artifacts", "all"],
     queryFn: async () => (await api.artifactsList()) ?? [],
+    enabled: needsLegacyFallback,
   });
 
   const tasksQuery = useQuery({
     queryKey: ["tasks"],
     queryFn: async () => (await api.taskList()) ?? [],
+    enabled: needsLegacyFallback,
   });
 
   const settingsQuery = useQuery({
@@ -158,10 +176,17 @@ export function HomePage() {
     onError: (err) => setTaskError(errorText(err)),
   });
 
+  const summary = summaryQuery.data ?? null;
   const plans = useMemo(() => plansQuery.data ?? [], [plansQuery.data]);
   const courses = useMemo(() => coursesQuery.data ?? [], [coursesQuery.data]);
-  const materials = useMemo(() => materialsQuery.data ?? [], [materialsQuery.data]);
-  const artifacts = useMemo(() => artifactsQuery.data ?? [], [artifactsQuery.data]);
+  const materials = useMemo(
+    () => (summary ? summary.recentMaterials : (materialsQuery.data ?? [])),
+    [materialsQuery.data, summary],
+  );
+  const artifacts = useMemo(
+    () => (summary ? summary.recentArtifacts : (artifactsQuery.data ?? [])),
+    [artifactsQuery.data, summary],
+  );
   const courseMap = useMemo(() => new Map(courses.map((c) => [c.id, c])), [courses]);
   const todayTasks = todayTasksQuery.data ?? [];
   const completedCount = todayTasks.filter((item) => item.completed).length;
@@ -170,17 +195,23 @@ export function HomePage() {
 
   const activeMainModel = settingsQuery.data?.roles?.main?.model?.trim() || null;
 
-  const activeTaskCount = useMemo(
-    () =>
-      (tasksQuery.data ?? []).filter(
-        (task) =>
-          task.status === "running" ||
-          task.status === "paused" ||
-          task.status === "queued" ||
-          task.status === "awaiting_approval",
-      ).length,
-    [tasksQuery.data],
-  );
+  const activeTaskCount = useMemo(() => {
+    if (summary) {
+      return summary.activeTasksCount;
+    }
+    return (tasksQuery.data ?? []).filter(
+      (task) =>
+        task.status === "running" ||
+        task.status === "paused" ||
+        task.status === "queued" ||
+        task.status === "awaiting_approval",
+    ).length;
+  }, [summary, tasksQuery.data]);
+
+  const coursesCount = summary ? summary.coursesCount : courses.length;
+  const materialsCount = summary ? summary.materialsCount : materials.length;
+  const plansCount = summary ? summary.plansCount : plans.length;
+  const artifactsCount = summary ? summary.artifactsCount : artifacts.length;
 
   const usage = usageQuery.data;
   const todayTokens = usage
@@ -232,10 +263,10 @@ export function HomePage() {
       <HomeBentoWidgets
         completedTodayCount={completedCount}
         totalTodayCount={todayTasks.length}
-        coursesCount={courses.length}
-        materialsCount={materials.length}
-        plansCount={plans.length}
-        artifactsCount={artifacts.length}
+        coursesCount={coursesCount}
+        materialsCount={materialsCount}
+        plansCount={plansCount}
+        artifactsCount={artifactsCount}
         todayTokens={todayTokens}
         totalRequests={totalRequests}
         providerSummaryLabel={providerSummaryLabel}

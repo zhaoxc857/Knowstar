@@ -10,6 +10,7 @@ import {
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   BookOpen,
   BookOpenCheck,
   CalendarCheck,
@@ -17,16 +18,19 @@ import {
   Eye,
   FileText,
   FlaskConical,
+  FolderKanban,
   Globe,
   GraduationCap,
   Home,
   LayoutGrid,
   ListChecks,
+  Loader2,
   PanelTop,
   Puzzle,
   Scissors,
   Search,
   Settings,
+  Sparkles,
   SunMoon,
   X,
 } from "lucide-react";
@@ -35,7 +39,17 @@ import { useNavigate } from "react-router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
 import { QuickClipModal } from "@/components/QuickClipModal";
-import { api, type Course, type Material } from "@/lib/ipc";
+import {
+  api,
+  type ArtifactSummary,
+  type Course,
+  type Material,
+  type MistakeView,
+  type PaperView,
+  type ResearchProjectView,
+  type SearchHit,
+  type SkillView,
+} from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import {
@@ -48,19 +62,44 @@ import {
 export const QUICK_CLIP_PREFILL_EVENT = "knowstar:quick-clip-prefill";
 
 const HTTP_URL_PATTERN = /^https?:\/\/\S+/i;
+const DEEP_SEARCH_DEBOUNCE_MS = 180;
 
-type SpotlightGroupKey = "actions" | "navigation" | "courses" | "materials";
+type SpotlightGroupKey =
+  | "actions"
+  | "navigation"
+  | "courses"
+  | "materials"
+  | "rag"
+  | "papers"
+  | "researchProjects"
+  | "artifacts"
+  | "mistakes"
+  | "skills";
 
 interface SpotlightItem {
   id: string;
   testId: string;
   group: SpotlightGroupKey;
   label: string;
+  snippet?: string;
   subtitle?: string;
   keywords: string;
   icon: ComponentType<{ className?: string }>;
   onSelect: () => void;
 }
+
+const GROUP_ORDER: readonly SpotlightGroupKey[] = [
+  "actions",
+  "navigation",
+  "courses",
+  "materials",
+  "rag",
+  "papers",
+  "researchProjects",
+  "artifacts",
+  "mistakes",
+  "skills",
+] as const;
 
 const ROUTE_ENTRIES = [
   { key: "home", to: "/", icon: Home, keywords: "home dashboard index" },
@@ -94,6 +133,10 @@ const ROUTE_ENTRIES = [
   },
 ] as const;
 
+function localizedSkillText(map: Record<string, string>, lang: string, fallback: string): string {
+  return map[lang] ?? map["zh-CN"] ?? map["en-US"] ?? Object.values(map)[0] ?? fallback;
+}
+
 export interface SpotlightCommandPaletteProps {
   isOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -103,7 +146,7 @@ export function SpotlightCommandPalette({
   isOpen: controlledOpen,
   onOpenChange,
 }: SpotlightCommandPaletteProps = {}) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { settings, update: updateSettings, resolvedTheme } = useSettings();
@@ -125,25 +168,37 @@ export function SpotlightCommandPalette({
   );
 
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const [clipOpen, setClipOpen] = useState(false);
   const [pendingPrefillUrl, setPendingPrefillUrl] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const openRef = useRef(open);
+  const setOpenRef = useRef(setOpen);
 
+  useEffect(() => {
+    openRef.current = open;
+    setOpenRef.current = setOpen;
+  }, [open, setOpen]);
+
+  // Register global Ctrl+K / Cmd+K shortcut once on mount (never re-attach on renders/typing).
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
-        setOpen(!open);
+        const next = !openRef.current;
+        openRef.current = next;
+        setOpenRef.current(next);
       }
     };
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  });
+  }, []);
 
   useEffect(() => {
     if (!open) {
       setQuery("");
+      setDebouncedQuery("");
       setActiveIndex(0);
       return;
     }
@@ -164,6 +219,25 @@ export function SpotlightCommandPalette({
     }
   }, [clipOpen, pendingPrefillUrl]);
 
+  const trimmedQuery = query.trim();
+  const normalizedQuery = trimmedQuery.toLowerCase();
+  const isTypedHttpUrl = HTTP_URL_PATTERN.test(trimmedQuery);
+
+  useEffect(() => {
+    if (!open || trimmedQuery.length < 2 || isTypedHttpUrl) {
+      setDebouncedQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(trimmedQuery);
+    }, DEEP_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [isTypedHttpUrl, open, trimmedQuery]);
+
+  const deepSearchEnabled =
+    open && debouncedQuery.length >= 2 && !HTTP_URL_PATTERN.test(debouncedQuery);
+  const normalizedDebounced = debouncedQuery.toLowerCase();
+
   const coursesQuery = useQuery({
     queryKey: ["courses"],
     queryFn: async () => (await api.courseList(false)) ?? [],
@@ -174,6 +248,91 @@ export function SpotlightCommandPalette({
     queryKey: ["materials", "spotlight"],
     queryFn: async () => (await api.materialList()) ?? [],
     enabled: open,
+  });
+
+  const ragQuery = useQuery({
+    queryKey: ["spotlight", "rag", debouncedQuery],
+    queryFn: async () => {
+      try {
+        return (await api.ragSearch({ query: debouncedQuery, limit: 8 })) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: deepSearchEnabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const papersQuery = useQuery({
+    queryKey: ["spotlight", "papers", debouncedQuery],
+    queryFn: async () => {
+      try {
+        const res = await api.researchPaperList({ search: debouncedQuery, limit: 8 });
+        return res?.items ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: deepSearchEnabled,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const researchProjectsQuery = useQuery({
+    queryKey: ["spotlight", "researchProjects"],
+    queryFn: async () => {
+      try {
+        return (await api.researchProjectList()) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: deepSearchEnabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const artifactsQuery = useQuery({
+    queryKey: ["spotlight", "artifacts"],
+    queryFn: async () => {
+      try {
+        return (await api.artifactsList()) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: deepSearchEnabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const mistakesQuery = useQuery({
+    queryKey: ["spotlight", "mistakes"],
+    queryFn: async () => {
+      try {
+        return (await api.mistakesList()) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: deepSearchEnabled,
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  const skillsQuery = useQuery({
+    queryKey: ["spotlight", "skills"],
+    queryFn: async () => {
+      try {
+        return (await api.skillList()) ?? [];
+      } catch {
+        return [];
+      }
+    },
+    enabled: deepSearchEnabled,
+    staleTime: 60_000,
+    retry: false,
   });
 
   const allCourses = useMemo<Course[]>(() => {
@@ -200,9 +359,60 @@ export function SpotlightCommandPalette({
     return [...byId.values()];
   }, [materialsQuery.data, open, qc]);
 
-  const trimmedQuery = query.trim();
-  const normalizedQuery = trimmedQuery.toLowerCase();
-  const isTypedHttpUrl = HTTP_URL_PATTERN.test(trimmedQuery);
+  const ragHits = useMemo<SearchHit[]>(
+    () => (deepSearchEnabled ? (ragQuery.data ?? []) : []),
+    [deepSearchEnabled, ragQuery.data],
+  );
+
+  const matchedPapers = useMemo<PaperView[]>(
+    () => (deepSearchEnabled ? (papersQuery.data ?? []).slice(0, 8) : []),
+    [deepSearchEnabled, papersQuery.data],
+  );
+
+  const matchedResearchProjects = useMemo<ResearchProjectView[]>(() => {
+    if (!deepSearchEnabled) return [];
+    return (researchProjectsQuery.data ?? [])
+      .filter((project) => {
+        const hay = `${project.title} ${project.description ?? ""} ${project.field ?? ""} ${(project.tags ?? []).join(" ")}`.toLowerCase();
+        return hay.includes(normalizedDebounced);
+      })
+      .slice(0, 6);
+  }, [deepSearchEnabled, normalizedDebounced, researchProjectsQuery.data]);
+
+  const matchedArtifacts = useMemo<ArtifactSummary[]>(() => {
+    if (!deepSearchEnabled) return [];
+    return (artifactsQuery.data ?? [])
+      .filter((art) => {
+        const hay = `${art.title} ${art.stage} ${art.skillId} ${art.outputType}`.toLowerCase();
+        return hay.includes(normalizedDebounced);
+      })
+      .slice(0, 6);
+  }, [artifactsQuery.data, deepSearchEnabled, normalizedDebounced]);
+
+  const matchedMistakes = useMemo<MistakeView[]>(() => {
+    if (!deepSearchEnabled) return [];
+    return (mistakesQuery.data ?? [])
+      .filter((mistake) => {
+        const hay = `${mistake.stem} ${mistake.kpTitle ?? ""} ${mistake.notes ?? ""} ${mistake.diagnosis ?? ""} ${mistake.errorReason ?? ""} ${mistake.errorType}`.toLowerCase();
+        return hay.includes(normalizedDebounced);
+      })
+      .slice(0, 6);
+  }, [deepSearchEnabled, mistakesQuery.data, normalizedDebounced]);
+
+  const matchedSkills = useMemo<SkillView[]>(() => {
+    if (!deepSearchEnabled) return [];
+    return (skillsQuery.data ?? [])
+      .filter((skill) => {
+        const names = Object.values(skill.name ?? {}).join(" ");
+        const descs = Object.values(skill.description ?? {}).join(" ");
+        const hay = `${skill.id} ${skill.stage} ${names} ${descs}`.toLowerCase();
+        return hay.includes(normalizedDebounced);
+      })
+      .slice(0, 6);
+  }, [deepSearchEnabled, normalizedDebounced, skillsQuery.data]);
+
+  const isDeepSearching =
+    deepSearchEnabled && (ragQuery.isFetching || papersQuery.isFetching);
 
   const launchQuickClip = useCallback(
     (prefillUrl?: string) => {
@@ -365,9 +575,7 @@ export function SpotlightCommandPalette({
     }
 
     const matchedCourses = allCourses
-      .filter((c) =>
-        matchesQuery(`${c.title} ${c.description ?? ""}`),
-      )
+      .filter((c) => matchesQuery(`${c.title} ${c.description ?? ""}`))
       .slice(0, normalizedQuery ? 8 : 4);
 
     for (const course of matchedCourses) {
@@ -387,9 +595,7 @@ export function SpotlightCommandPalette({
     }
 
     const matchedMaterials = allMaterials
-      .filter((m) =>
-        matchesQuery(`${m.title} ${m.kind} ${m.filePath}`),
-      )
+      .filter((m) => matchesQuery(`${m.title} ${m.kind} ${m.filePath}`))
       .slice(0, normalizedQuery ? 10 : 5);
 
     for (const mat of matchedMaterials) {
@@ -408,16 +614,145 @@ export function SpotlightCommandPalette({
       });
     }
 
+    for (const hit of ragHits) {
+      const pageStart = Math.max(1, hit.pageStart || 1);
+      const pageEnd = Math.max(pageStart, hit.pageEnd || pageStart);
+      const pageLabel =
+        pageEnd > pageStart
+          ? t("spotlight.rag.pageRangeBadge", { start: pageStart, end: pageEnd })
+          : t("spotlight.rag.pageBadge", { page: pageStart });
+      const titleLabel =
+        hit.sectionTitle && hit.sectionTitle !== hit.materialTitle
+          ? `${hit.materialTitle} · ${hit.sectionTitle}`
+          : hit.materialTitle;
+      result.push({
+        id: `rag-${hit.chunkId}`,
+        testId: `spotlight-rag-${hit.chunkId}`,
+        group: "rag",
+        label: titleLabel,
+        snippet: hit.snippet,
+        subtitle: pageLabel,
+        keywords: `${hit.materialTitle} ${hit.sectionTitle} ${hit.snippet}`,
+        icon: Sparkles,
+        onSelect: () => {
+          setOpen(false);
+          navigate(
+            `/reader/${hit.materialId}?page=${pageStart}&chunkId=${encodeURIComponent(hit.chunkId)}`,
+          );
+        },
+      });
+    }
+
+    for (const paper of matchedPapers) {
+      const metaParts = [
+        paper.year ? String(paper.year) : null,
+        paper.venue || null,
+        paper.authors.length > 0 ? paper.authors.slice(0, 2).join(", ") : null,
+      ].filter(Boolean);
+      result.push({
+        id: `paper-${paper.id}`,
+        testId: `spotlight-paper-${paper.id}`,
+        group: "papers",
+        label: paper.title,
+        subtitle: metaParts.join(" · ") || undefined,
+        keywords: `${paper.title} ${paper.venue ?? ""}`,
+        icon: GraduationCap,
+        onSelect: () => {
+          setOpen(false);
+          if (paper.materialId) {
+            navigate(`/reader/${paper.materialId}`);
+          } else {
+            navigate(`/research?tab=library&paperId=${encodeURIComponent(paper.id)}`);
+          }
+        },
+      });
+    }
+
+    for (const project of matchedResearchProjects) {
+      result.push({
+        id: `research-project-${project.id}`,
+        testId: `spotlight-research-project-${project.id}`,
+        group: "researchProjects",
+        label: project.title,
+        subtitle: project.field || project.description || undefined,
+        keywords: project.title,
+        icon: FolderKanban,
+        onSelect: () => {
+          setOpen(false);
+          navigate(`/research/${project.id}`);
+        },
+      });
+    }
+
+    for (const art of matchedArtifacts) {
+      result.push({
+        id: `artifact-${art.id}`,
+        testId: `spotlight-artifact-${art.id}`,
+        group: "artifacts",
+        label: art.title,
+        subtitle: `${art.stage} · ${art.outputType}`,
+        keywords: art.title,
+        icon: BookOpenCheck,
+        onSelect: () => {
+          setOpen(false);
+          navigate(`/artifacts/${art.id}`);
+        },
+      });
+    }
+
+    for (const mistake of matchedMistakes) {
+      const label = mistake.stem.trim() || mistake.kpTitle || mistake.id;
+      const subtitle = [mistake.kpTitle, mistake.errorType].filter(Boolean).join(" · ");
+      result.push({
+        id: `mistake-${mistake.id}`,
+        testId: `spotlight-mistake-${mistake.id}`,
+        group: "mistakes",
+        label,
+        subtitle: subtitle || undefined,
+        keywords: label,
+        icon: AlertTriangle,
+        onSelect: () => {
+          setOpen(false);
+          navigate(`/courses/${mistake.courseId}?tab=mistakes`);
+        },
+      });
+    }
+
+    for (const skill of matchedSkills) {
+      const label = localizedSkillText(skill.name ?? {}, i18n.language, skill.id);
+      const desc = localizedSkillText(skill.description ?? {}, i18n.language, "");
+      result.push({
+        id: `skill-${skill.id}`,
+        testId: `spotlight-skill-${skill.id}`,
+        group: "skills",
+        label,
+        subtitle: desc || skill.id,
+        keywords: `${label} ${skill.id}`,
+        icon: Puzzle,
+        onSelect: () => {
+          setOpen(false);
+          navigate("/skills");
+        },
+      });
+    }
+
     return result;
   }, [
     allCourses,
     allMaterials,
     handleTogglePolarity,
+    i18n.language,
     isTypedHttpUrl,
     launchQuickClip,
+    matchedArtifacts,
+    matchedMistakes,
+    matchedPapers,
+    matchedResearchProjects,
+    matchedSkills,
     navigate,
     normalizedQuery,
     openTaskDrawer,
+    ragHits,
     setOpen,
     t,
     trimmedQuery,
@@ -429,18 +764,12 @@ export function SpotlightCommandPalette({
     items.length === 0 ? -1 : Math.min(activeIndex, items.length - 1);
 
   const groupedSections = useMemo(() => {
-    const order: SpotlightGroupKey[] = [
-      "actions",
-      "navigation",
-      "courses",
-      "materials",
-    ];
     const sections: Array<{
       group: SpotlightGroupKey;
       entries: Array<{ item: SpotlightItem; flatIndex: number }>;
     }> = [];
 
-    for (const group of order) {
+    for (const group of GROUP_ORDER) {
       const entries: Array<{ item: SpotlightItem; flatIndex: number }> = [];
       items.forEach((item, idx) => {
         if (item.group === group) {
@@ -502,7 +831,14 @@ export function SpotlightCommandPalette({
         className="ks-glass-dense flex max-h-[76vh] w-full max-w-2xl min-w-0 flex-col overflow-hidden rounded-3xl border"
       >
         <div className="flex items-center gap-3 border-b border-border/65 px-4 py-3.5">
-          <Search className="size-4 shrink-0 text-primary" />
+          {isDeepSearching ? (
+            <Loader2
+              data-testid="spotlight-rag-searching"
+              className="size-4 shrink-0 animate-spin text-primary"
+            />
+          ) : (
+            <Search className="size-4 shrink-0 text-primary" />
+          )}
           <input
             ref={inputRef}
             type="text"
@@ -538,13 +874,18 @@ export function SpotlightCommandPalette({
               data-testid="spotlight-empty"
               className="py-10 text-center text-xs text-muted-foreground"
             >
-              {t("spotlight.empty")}
+              {isDeepSearching ? t("spotlight.rag.searching") : t("spotlight.empty")}
             </div>
           ) : (
             groupedSections.map(({ group, entries }) => (
               <div key={group} className="space-y-1">
-                <div className="px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
-                  {t(`spotlight.groups.${group}`)}
+                <div className="flex items-center justify-between px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
+                  <span>{t(`spotlight.groups.${group}`)}</span>
+                  {group === "rag" && isDeepSearching && (
+                    <span className="font-normal text-primary/80">
+                      {t("spotlight.rag.searching")}
+                    </span>
+                  )}
                 </div>
                 {entries.map(({ item, flatIndex }) => {
                   const Icon = item.icon;
@@ -565,7 +906,7 @@ export function SpotlightCommandPalette({
                           : "border-transparent text-foreground/90 hover:bg-accent/50",
                       )}
                     >
-                      <span className="flex min-w-0 items-center gap-2.5">
+                      <span className="flex min-w-0 flex-1 items-center gap-2.5">
                         <span
                           className={cn(
                             "inline-flex size-7 shrink-0 items-center justify-center rounded-lg border",
@@ -576,7 +917,16 @@ export function SpotlightCommandPalette({
                         >
                           <Icon className="size-3.5" />
                         </span>
-                        <span className="truncate font-medium">{item.label}</span>
+                        {item.snippet ? (
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate font-medium">{item.label}</span>
+                            <span className="mt-0.5 line-clamp-2 block text-[11px] font-normal text-muted-foreground">
+                              {item.snippet}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="truncate font-medium">{item.label}</span>
+                        )}
                       </span>
                       <span className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
                         {item.subtitle && (
@@ -592,9 +942,13 @@ export function SpotlightCommandPalette({
           )}
         </div>
 
-        <div className="flex items-center justify-between border-t border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
-          <span>{t("spotlight.footerHint")}</span>
-          <kbd className="ks-glass-surface rounded-md border px-1.5 py-0.5 font-mono text-[10px]">
+        <div className="flex items-center justify-between gap-2 border-t border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
+          <span className="truncate">
+            {trimmedQuery.length < 2 && !isTypedHttpUrl
+              ? `${t("spotlight.footerHint")} · ${t("spotlight.rag.hint")}`
+              : t("spotlight.footerHint")}
+          </span>
+          <kbd className="ks-glass-surface shrink-0 rounded-md border px-1.5 py-0.5 font-mono text-[10px]">
             Ctrl+K
           </kbd>
         </div>

@@ -293,4 +293,33 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     expect(res.detectedDirs).toEqual(["C:\\Steam"]);
     expect(capturedArgs).toEqual({ customDir: "D:\\Workshop\\431960" });
   });
+
+  it("invokes home_dashboard_summary with camelCase payload keys", async () => {
+    let capturedArgs: unknown = null;
+    mockIPC((cmd, args) => {
+      if (cmd === "home_dashboard_summary") {
+        capturedArgs = args;
+        return {
+          coursesCount: 3,
+          materialsCount: 12,
+          plansCount: 2,
+          artifactsCount: 5,
+          papersCount: 7,
+          researchProjectsCount: 1,
+          activeTasksCount: 2,
+          dueReviewCardsCount: 4,
+          recentMaterials: [],
+          recentArtifacts: [],
+          recentPapers: [],
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const summary = await api.homeDashboardSummary(15);
+    expect(capturedArgs).toEqual({ recentLimit: 15 });
+    expect(summary.coursesCount).toBe(3);
+    expect(summary.materialsCount).toBe(12);
+    expect(summary.dueReviewCardsCount).toBe(4);
+  });
 });

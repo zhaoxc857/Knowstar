@@ -587,6 +587,10 @@ export const api = {
     invoke<PlanDailyTaskView>("plan_daily_task_update_status", { taskId, completed }),
   homeTodayTasks: (date?: string | null) =>
     invoke<PlanDailyTaskView[]>("home_today_tasks", { date: date ?? null }),
+  homeDashboardSummary: (recentLimit?: number | null) =>
+    invoke<HomeDashboardSummary>("home_dashboard_summary", {
+      recentLimit: recentLimit ?? null,
+    }),
   exportAnki: (req: ExportAnkiRequest) => invoke<ExportAnkiResult>("export_anki", { req }),
   exportMindmap: (req: ExportMindmapRequest, locale?: string | null) =>
     invoke<ExportMindmapResult>("export_mindmap", locale ? { req, locale } : { req }),
@@ -1671,6 +1675,30 @@ export interface PlanDailyTaskView {
   completed: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface HomeRecentPaper {
+  id: string;
+  materialId: string | null;
+  title: string;
+  year: number | null;
+  venue: string | null;
+  readStatus: PaperReadStatus | string;
+  updatedAt: number;
+}
+
+export interface HomeDashboardSummary {
+  coursesCount: number;
+  materialsCount: number;
+  plansCount: number;
+  artifactsCount: number;
+  papersCount: number;
+  researchProjectsCount: number;
+  activeTasksCount: number;
+  dueReviewCardsCount: number;
+  recentMaterials: Material[];
+  recentArtifacts: ArtifactSummary[];
+  recentPapers: HomeRecentPaper[];
 }
 
 export type AnkiExportFormat = "apkg" | "csv";
