@@ -263,7 +263,20 @@ def _extract_rust_registered_commands(lib_rs_text: str) -> set[str]:
     return set(re.findall(r"(?:[a-zA-Z0-9_]+::\s*)+([a-zA-Z0-9_]+)", body))
 
 
+def _resolve_commands_path() -> Path:
+    single = SRC_TAURI / "src" / "commands.rs"
+    return single if single.is_file() else SRC_TAURI / "src" / "commands"
+
+
+def _read_rust_path_text(path: Path) -> str:
+    if path.is_file():
+        return path.read_text(encoding="utf-8")
+    return "\n".join(f.read_text(encoding="utf-8") for f in sorted(path.rglob("*.rs")))
+
+
 def _extract_rust_tauri_commands(commands_dir_or_file: Path) -> set[str]:
+    if not commands_dir_or_file.exists() and commands_dir_or_file.name == "commands.rs":
+        commands_dir_or_file = commands_dir_or_file.with_suffix("")
     files = [commands_dir_or_file] if commands_dir_or_file.is_file() else sorted(commands_dir_or_file.rglob("*.rs"))
     names: set[str] = set()
     pattern = re.compile(
@@ -1238,7 +1251,7 @@ def test_p0_3_home_dashboard_summary_ipc_parity() -> None:
     """Verify P0-3 home_dashboard_summary command and struct field parity across Rust and TS."""
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
-    commands_rs = SRC_TAURI / "src" / "commands.rs"
+    commands_rs = _resolve_commands_path()
     home_summary_rs = (SRC_TAURI / "src" / "home_summary.rs").read_text(encoding="utf-8")
 
     ts_cmds = _extract_ts_invoked_commands(_strip_ts_comments(ipc_ts))

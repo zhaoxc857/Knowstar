@@ -22,6 +22,8 @@ try:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _read_rust_path_text,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
 except ImportError:
@@ -36,6 +38,8 @@ except ImportError:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _read_rust_path_text,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
 
@@ -133,13 +137,14 @@ def test_t1_m4_02_1_tutor_ipc_dtos_events_and_locale_parity() -> None:
     """T1-M4-02-1: Verify 6 M4 commands, event-based streaming, DTO parity, error codes, locales, and READMEs."""
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
-    commands_rs = (SRC_TAURI / "src" / "commands.rs").read_text(encoding="utf-8")
+    commands_path = _resolve_commands_path()
+    commands_rs = _read_rust_path_text(commands_path)
     tutor_types_rs = (SRC_TAURI / "src" / "tutor" / "types.rs").read_text(encoding="utf-8")
     error_rs = (SRC_TAURI / "src" / "error.rs").read_text(encoding="utf-8")
 
     ts_cmds = _extract_ts_invoked_commands(ipc_ts)
     rust_registered = _extract_rust_registered_commands(lib_rs)
-    rust_declared = _extract_rust_tauri_commands(SRC_TAURI / "src" / "commands.rs")
+    rust_declared = _extract_rust_tauri_commands(commands_path)
 
     for cmd in M4_COMMANDS:
         assert cmd in ts_cmds, f"M4 command missing in ipc.ts: {cmd}"

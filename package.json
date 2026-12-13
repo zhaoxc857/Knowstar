@@ -9,6 +9,8 @@
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
+    "ipc:sync": "python scripts/sync_ipc_types.py --write",
+    "ipc:check": "python scripts/sync_ipc_types.py --check",
     "release": "python scripts/release.py"
   }
 }

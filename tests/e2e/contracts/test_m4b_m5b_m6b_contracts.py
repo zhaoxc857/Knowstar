@@ -21,6 +21,7 @@ try:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
 except ImportError:
@@ -34,6 +35,7 @@ except ImportError:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
 
@@ -183,7 +185,7 @@ def test_m4b_m5b_m6b_migration_ipc_and_dto_parity() -> None:
 
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
-    commands_rs_path = SRC_TAURI / "src" / "commands.rs"
+    commands_rs_path = _resolve_commands_path()
 
     ts_cmds = _extract_ts_invoked_commands(ipc_ts)
     rust_registered = _extract_rust_registered_commands(lib_rs)

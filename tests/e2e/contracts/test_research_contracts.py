@@ -22,6 +22,8 @@ try:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _read_rust_path_text,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
     from .test_m2_contracts import _find_builtin_skills
@@ -38,6 +40,8 @@ except ImportError:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _read_rust_path_text,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
     from test_m2_contracts import _find_builtin_skills
@@ -218,7 +222,7 @@ def test_t1_rh_02_ipc_dtos_locales_routes_and_artifact_preservation() -> None:
     """Verify 3-way parity for 29 research_* commands, exact DTO parity, RunSkillCommandInput/TutorScopeType, locales, and routes."""
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
-    commands_rs_path = SRC_TAURI / "src" / "commands.rs"
+    commands_rs_path = _resolve_commands_path()
     types_rs = SRC_TAURI / "src" / "research" / "types.rs"
     error_rs = (SRC_TAURI / "src" / "error.rs").read_text(encoding="utf-8")
 
@@ -240,7 +244,7 @@ def test_t1_rh_02_ipc_dtos_locales_routes_and_artifact_preservation() -> None:
         )
 
     # Backward-compatible extensions: RunSkillCommandInput & TutorScopeType & ArtifactSummary preserved
-    cmd_rs_text = commands_rs_path.read_text(encoding="utf-8")
+    cmd_rs_text = _read_rust_path_text(commands_rs_path)
     for field in ("paperIds", "paperId", "citationStyle"):
         assert re.search(rf"\b{field}\b", ipc_ts), f"ipc.ts RunSkillRequest missing {field}"
     for rs_field in ("paper_ids", "paper_id", "citation_style"):

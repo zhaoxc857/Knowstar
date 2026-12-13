@@ -23,6 +23,7 @@ try:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
     from .test_m2_contracts import _find_builtin_skills
@@ -39,6 +40,7 @@ except ImportError:
         _extract_ts_interface_fields,
         _extract_ts_invoked_commands,
         _flatten_keys,
+        _resolve_commands_path,
         _strip_rust_comments,
     )
     from test_m2_contracts import _find_builtin_skills
@@ -122,7 +124,7 @@ def test_t1_m5_02_1_skills_ipc_dtos_docs_and_locale_parity() -> None:
 
     ts_cmds = _extract_ts_invoked_commands(ipc_ts)
     rust_registered = _extract_rust_registered_commands(lib_rs)
-    rust_declared = _extract_rust_tauri_commands(SRC_TAURI / "src" / "commands.rs")
+    rust_declared = _extract_rust_tauri_commands(_resolve_commands_path())
 
     for cmd in M5_COMMANDS:
         assert cmd in ts_cmds, f"M5 command missing in ipc.ts: {cmd}"
@@ -218,7 +220,7 @@ def test_review_study_guide_and_skill_recommendation_contract() -> None:
 
     assert "skill_recommend_for_review" in _extract_ts_invoked_commands(ipc_ts)
     assert "skill_recommend_for_review" in _extract_rust_registered_commands(lib_rs)
-    assert "skill_recommend_for_review" in _extract_rust_tauri_commands(SRC_TAURI / "src" / "commands.rs")
+    assert "skill_recommend_for_review" in _extract_rust_tauri_commands(_resolve_commands_path())
 
     for struct_name in (
         "ReviewSkillRecommendRequest",

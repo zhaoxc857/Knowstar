@@ -2146,6 +2146,16 @@
       "downloadAndIngest": "下载 OA PDF 并解析",
       "openInLibrary": "已在文献库中",
       "noPdfAvailable": "暂无开放获取 PDF 链接"
+    },
+    "stepper": {
+      "progressLabel": "阶段进度：已完成 {{completed}} / {{total}}",
+      "completed": "已完成",
+      "inProgress": "进行中",
+      "notStarted": "待开始",
+      "activeStageTabs": "第 {{stage}} 阶段视图",
+      "allViewsShow": "展开全部视图 (+{{count}})",
+      "allViewsHide": "收起其他视图",
+      "otherStageViews": "其他阶段视图"
     }
   },
   "agentsLearning": {
