@@ -14,7 +14,7 @@
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-specialized-agents--dual-track-anti-hallucination"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_v12-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_v14-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
   <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_RapidOCR-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
@@ -117,13 +117,13 @@ Every push to `main` (or `pnpm release`) automatically builds and publishes sync
 ## System Architecture
 
 <p align="center">
-  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite v12 WAL database, Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite v14 WAL database, Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
 </p>
 
 KnowStar is structured as a three-layer local-first desktop system:
 
 1. **React 19 Presentation & Workspace Layer (`apps/desktop/src`)** — Delivers the 3-tier translucent Liquid Glass UI, distraction-free Study Plans Home, dual-pane PDF/slide reader with clickable page citations, 5-stage Course learning workspace, 5-stage Research Workbench, and zero-IPC `ks-sandbox://` interactive micro-widgets.
-2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite `v12` WAL transactions, checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
+2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite `v14` WAL transactions, checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
 3. **Python 3.12 Compute Sidecar (`sidecar/ks_sidecar`)** — Communicates over `stdio JSON-RPC` to handle multi-format document parsing (`PyMuPDF`, `python-pptx`, `python-docx`, `ebooklib`), scanned-page `RapidOCR`, length-sorted `bge-m3` INT8 ONNX embeddings, SHA-256 content-hash LRU caches, and `genanki` `.apkg` packaging.
 
 <a id="9-specialized-agents--dual-track-anti-hallucination"></a>
@@ -182,7 +182,7 @@ Each of KnowStar's **9 specialized agents** runs from an explicit `agent.yaml` s
   4. **Mistakes**: Photo/screenshot OCR capture, AI error classification, `misconception-diagnostician` clinical repair, and variant drills.
   5. **Review**: FSRS spaced-repetition flashcards (exportable to **Anki `.apkg` / `.csv`**), mastery knowledge graphs, and cram sheets.
 * **Contextual AI Tutor** — Hybrid `bge-m3` + FTS5 RAG and anti-spoiler mastery-aware streaming tutor drawer and Playground with persisted sessions across Course, Plan, Material, Knowledge Point, Mistake, Artifact, Paper, and Research Project scopes plus clickable page citations.
-* **Skills Manager** — Includes **13 learning skills**, **8 research skills**, and **12 community open-source skills** (33 workflows total) with enable/disable toggles, visual &amp; YAML custom skill editors, and standard **`SKILL.md`** / `.ksskill` import &amp; export.
+* **Skills Manager** — Includes **14 built-in learning skills**, **8 research skills**, and **12 community open-source skills** (34 workflows total) with enable/disable toggles, visual &amp; YAML custom skill editors, and standard **`SKILL.md`** / `.ksskill` import &amp; export.
 
 <a id="ios-26-liquid-glass-ui--dynamic-wallpaper-engine"></a>
 ## iOS 26 Liquid Glass UI &amp; Dynamic Wallpaper Engine
@@ -200,7 +200,7 @@ Each of KnowStar's **9 specialized agents** runs from an explicit `agent.yaml` s
 
 | Subsystem | Optimization &amp; Verified Benchmark |
 |---|---|
-| **Route &amp; Vendor Code-Splitting** | 12/13 routes lazy-loaded with `preloadRouteForPathname` + async `pdfjs-dist` / `mermaid` / `katex` chunks, shrinking main entry JS from `2,292.08 kB` to **`461.29 kB` (`128.67 kB` gzip, `−79.9%`)** |
+| **Route &amp; Vendor Code-Splitting** | 13/14 routes lazy-loaded with `preloadRouteForPathname` + async `pdfjs-dist` / `mermaid` / `katex` chunks, shrinking main entry JS from `2,292.08 kB` to **`461.29 kB` (`128.67 kB` gzip, `−79.9%`)** |
 | **Sidecar SHA-256 Content-Hash Caches** | Thread-safe SHA-256 LRU caches across document parsing (with on-disk slide/image verification), vision scaling (`363.8×`), and length-sorted `bge-m3` ONNX batches (`248.5×`), cutting digital PDF cache hits from `711.5 ms` to **`0.25 ms` (`2,800.7×`)** |
 | **SQLite WAL &amp; 60fps Stream Batching** | SQLite tuned with `WAL + synchronous=NORMAL + temp_store=MEMORY + 256MB mmap` and hot composite indexes; LLM token streaming flushes the first chunk in `0ms` and batches subsequent tokens into `16ms` frames |
 | **Full-Stack Verification Matrix** | Verified across **`477` Rust unit tests** (`cargo clippy --all-targets -- -D warnings` zero warnings), **`236` Vitest unit tests**, **`51` Sidecar tests**, **`38` cross-stack 3-way contract tests**, **`168` offline frontend E2E tests (8/8 suites green)**, and **`597` milestone E2E cases** |
@@ -235,13 +235,13 @@ knowstar/
 ├── agents/                      # 9 specialized agent manifests (agent.yaml + zh-CN/en-US Jinja2 prompts)
 ├── apps/desktop/
 │   ├── public/                  # Master KnowStar vector emblem (logo.svg) & static assets
-│   ├── src/                     # React 19 + TypeScript UI (Liquid Glass, Study Plans Home, Learning & Research studios)
-│   └── src-tauri/               # Rust core (SQLite v12 migrations, agent_loop, epistemic guard, custom protocols)
+│   ├── src/                     # React 19 + TypeScript UI (14 routes, Liquid Glass, Learning & Research studios)
+│   └── src-tauri/               # Rust core (SQLite v14 migrations, agent_loop, epistemic guard, custom protocols)
 ├── docs/brand/assets/           # Brand banner & system architecture vector diagrams
 ├── packages/interactive-templates/ # Sandboxed KP-scoped interactive micro-widget templates
-├── scripts/                     # Export binary helpers & 4x-supersampled 50-icon generator (generate_icons.py)
+├── scripts/                     # Export binary fetcher (fetch-export-bins.py) & 4x-supersampled desktop icon generator (generate_icons.py)
 ├── sidecar/                     # Python 3.12 JSON-RPC worker (parsing, RapidOCR, bge-m3 ONNX embeddings, Anki)
-├── skills/                      # 33 built-in learning (13), research (8), and community (12) skills
+├── skills/                      # 34 skills: builtin/ (14 learning), research/ (8), community/ (12), and _shared/
 └── tests/e2e/                   # Cross-stack 3-way contracts, 8 offline frontend E2E suites, Rust & Sidecar E2E
 ```
 
@@ -259,7 +259,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 | Add or modify a specialized agent | Author `agents/<id>/agent.yaml` + bilingual prompts, register in `apps/desktop/src-tauri/src/agents/registry.rs`, and sync `tests/e2e/contracts/test_contracts.py` |
 | Add a blackboard table or Tauri command | Add SQLite migration in `apps/desktop/src-tauri/migrations/` and maintain 3-way parity across `#[tauri::command]`, `lib.rs`, and `apps/desktop/src/lib/*.ts` |
 | Author or import a skill | Add `skill.yaml` / `SKILL.md` under `skills/{builtin,research,community}/`, or create &amp; export `.ksskill` bundles visually in the Skills Manager |
-| Regenerate all 50 platform icons | Update `apps/desktop/public/logo.svg` and run `uv --directory sidecar run python ../scripts/generate_icons.py --verify` |
+| Regenerate desktop app icons | Update `apps/desktop/public/logo.svg` and run `uv run --with pillow python scripts/generate_icons.py --verify` |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for bilingual i18n parity rules and contribution conventions.
 
@@ -276,7 +276,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for bilingual i18n parity rules and contr
 <a id="license"></a>
 ## License
 
-Licensed under [**AGPL-3.0**](LICENSE). Third-party open-source notices and community skill attributions are documented in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md).
+Licensed under [**AGPL-3.0**](LICENSE). Third-party open-source notices are documented in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md), and per-pack community skill attributions live in [skills/community/THIRD_PARTY_NOTICES.md](skills/community/THIRD_PARTY_NOTICES.md).
 
 ### Acknowledgements
 

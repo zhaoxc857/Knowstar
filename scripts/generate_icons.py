@@ -1,60 +1,44 @@
 #!/usr/bin/env python3
-"""Deterministic 50-Icon Multi-Platform Generator & Verifier for 智星 · KnowStar.
+"""Deterministic 5-Icon Desktop Generator & Verifier for 智星 · KnowStar.
 
 Rasterizes `apps/desktop/public/logo.svg` at 2048x2048 RGBA (4x supersampling) via
 PyMuPDF (`pymupdf` / `fitz`) and downsamples via Pillow `Image.Resampling.LANCZOS` to
-deterministically build all 50 raster/ICO/ICNS icon assets under
-`apps/desktop/src-tauri/icons/` plus verify Android `#1E1B4B` XML alignment.
+deterministically build the 5 active desktop icon assets configured in
+`apps/desktop/src-tauri/tauri.conf.json`:
+  - `32x32.png`
+  - `128x128.png`
+  - `128x128@2x.png` (256x256)
+  - `icon.ico` (16/24/32/48/64/128/256 multi-frame Windows icon)
+  - `icon.icns` (icp4..ic10 16..1024 macOS icon)
 
 Usage:
-    sidecar\\.venv\\Scripts\\python.exe scripts/generate_icons.py
-    sidecar\\.venv\\Scripts\\python.exe scripts/generate_icons.py --verify
+    uv run --with pillow --with pymupdf python scripts/generate_icons.py
+    uv run --with pillow python scripts/generate_icons.py --verify
 """
 
 from __future__ import annotations
 
 import argparse
 import io
+import json
 import struct
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
-try:
-    import pymupdf
-except ImportError:  # pragma: no cover
-    import fitz as pymupdf  # type: ignore[no-redef]
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOGO_SVG_PATH = REPO_ROOT / "apps" / "desktop" / "public" / "logo.svg"
+TAURI_CONF_PATH = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json"
 ICONS_DIR = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "icons"
 
 SUPERSAMPLE_PX = 2048
-BRAND_BG_HEX = "#1E1B4B"
-BRAND_BG_RGB = (0x1E, 0x1B, 0x4B)
-BRAND_BG_RGBA = (0x1E, 0x1B, 0x4B, 0xFF)
 
 DESKTOP_PNG_SPECS: list[tuple[str, int]] = [
     ("32x32.png", 32),
-    ("64x64.png", 64),
     ("128x128.png", 128),
     ("128x128@2x.png", 256),
-    ("icon.png", 512),
-]
-
-WINDOWS_STORE_SPECS: list[tuple[str, int]] = [
-    ("Square30x30Logo.png", 30),
-    ("Square44x44Logo.png", 44),
-    ("Square71x71Logo.png", 71),
-    ("Square89x89Logo.png", 89),
-    ("Square107x107Logo.png", 107),
-    ("Square142x142Logo.png", 142),
-    ("Square150x150Logo.png", 150),
-    ("Square284x284Logo.png", 284),
-    ("Square310x310Logo.png", 310),
-    ("StoreLogo.png", 50),
 ]
 
 ICO_FRAME_SIZES: list[int] = [16, 24, 32, 48, 64, 128, 256]
@@ -69,47 +53,15 @@ ICNS_CHUNKS: list[tuple[bytes, int]] = [
     (b"ic10", 1024),
 ]
 
-IOS_ICON_SPECS: list[tuple[str, int]] = [
-    ("ios/AppIcon-20x20@1x.png", 20),
-    ("ios/AppIcon-20x20@2x.png", 40),
-    ("ios/AppIcon-20x20@2x-1.png", 40),
-    ("ios/AppIcon-20x20@3x.png", 60),
-    ("ios/AppIcon-29x29@1x.png", 29),
-    ("ios/AppIcon-29x29@2x.png", 58),
-    ("ios/AppIcon-29x29@2x-1.png", 58),
-    ("ios/AppIcon-29x29@3x.png", 87),
-    ("ios/AppIcon-40x40@1x.png", 40),
-    ("ios/AppIcon-40x40@2x.png", 80),
-    ("ios/AppIcon-40x40@2x-1.png", 80),
-    ("ios/AppIcon-40x40@3x.png", 120),
-    ("ios/AppIcon-60x60@2x.png", 120),
-    ("ios/AppIcon-60x60@3x.png", 180),
-    ("ios/AppIcon-76x76@1x.png", 76),
-    ("ios/AppIcon-76x76@2x.png", 152),
-    ("ios/AppIcon-83.5x83.5@2x.png", 167),
-    ("ios/AppIcon-512@2x.png", 1024),
-]
-
-# (density_dir, legacy_px, adaptive_foreground_px)
-ANDROID_DENSITY_SPECS: list[tuple[str, int, int]] = [
-    ("mipmap-mdpi", 48, 108),
-    ("mipmap-hdpi", 72, 162),
-    ("mipmap-xhdpi", 96, 216),
-    ("mipmap-xxhdpi", 144, 324),
-    ("mipmap-xxxhdpi", 192, 432),
-]
-
-EXPECTED_BINARY_ICON_COUNT = (
-    len(DESKTOP_PNG_SPECS)
-    + 1  # icon.ico
-    + len(WINDOWS_STORE_SPECS)
-    + 1  # icon.icns
-    + len(IOS_ICON_SPECS)
-    + len(ANDROID_DENSITY_SPECS) * 3
-)
+EXPECTED_BINARY_ICON_COUNT = len(DESKTOP_PNG_SPECS) + 2  # + icon.ico + icon.icns
 
 
 def _rasterize_svg_bytes(svg_bytes: bytes, target_px: int = SUPERSAMPLE_PX) -> Image.Image:
+    try:
+        import pymupdf
+    except ImportError:  # pragma: no cover
+        import fitz as pymupdf  # type: ignore[no-redef]
+
     with pymupdf.open(stream=svg_bytes, filetype="svg") as doc:
         page = doc[0]
         scale_x = target_px / float(page.rect.width)
@@ -119,17 +71,6 @@ def _rasterize_svg_bytes(svg_bytes: bytes, target_px: int = SUPERSAMPLE_PX) -> I
             img = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
             return img.resize((target_px, target_px), Image.Resampling.LANCZOS)
         return Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
-
-
-def _extract_foreground_only_svg(svg_bytes: bytes) -> bytes:
-    """Strip the outer squircle shell group so Android adaptive foreground is pure emblem."""
-    ET.register_namespace("", "http://www.w3.org/2000/svg")
-    root = ET.fromstring(svg_bytes)
-    for parent in root.iter():
-        for child in list(parent):
-            if child.attrib.get("id") == "ks-squircle-shell":
-                parent.remove(child)
-    return ET.tostring(root, encoding="utf-8", xml_declaration=False)
 
 
 def _encode_png_bytes(img: Image.Image) -> bytes:
@@ -188,53 +129,6 @@ def _build_icns_bytes(master_rgba: Image.Image, chunks: list[tuple[bytes, int]])
     return struct.pack(">4sI", b"icns", total_len) + body
 
 
-def _make_circular_icon(master_rgba: Image.Image, px: int) -> Image.Image:
-    """Downsample RGBA icon and apply 4x supersampled anti-aliased circular alpha mask."""
-    base = _resize_lanczos(master_rgba, px)
-    mask_hi = Image.new("L", (px * 4, px * 4), 0)
-    draw = ImageDraw.Draw(mask_hi)
-    draw.ellipse((2, 2, px * 4 - 3, px * 4 - 3), fill=255)
-    mask = mask_hi.resize((px, px), Image.Resampling.LANCZOS)
-
-    r, g, b, a = base.split()
-    combined_alpha = Image.composite(a, Image.new("L", (px, px), 0), mask)
-    return Image.merge("RGBA", (r, g, b, combined_alpha))
-
-
-def _make_adaptive_foreground(fg_master_rgba: Image.Image, canvas_px: int) -> Image.Image:
-    """Center the transparent celestial emblem within Android's 66% adaptive safe zone."""
-    safe_px = round(canvas_px * 0.66)
-    emblem = _resize_lanczos(fg_master_rgba, safe_px)
-    canvas = Image.new("RGBA", (canvas_px, canvas_px), (0, 0, 0, 0))
-    margin = (canvas_px - safe_px) // 2
-    canvas.alpha_composite(emblem, dest=(margin, margin))
-    return canvas
-
-
-def _ensure_android_xml_configs(icons_dir: Path) -> None:
-    bg_xml_path = icons_dir / "android" / "values" / "ic_launcher_background.xml"
-    bg_xml_path.parent.mkdir(parents=True, exist_ok=True)
-    bg_xml_path.write_text(
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        "<resources>\n"
-        f'  <color name="ic_launcher_background">{BRAND_BG_HEX}</color>\n'
-        "</resources>\n",
-        encoding="utf-8",
-    )
-
-    adaptive_xml_path = icons_dir / "android" / "mipmap-anydpi-v26" / "ic_launcher.xml"
-    if not adaptive_xml_path.is_file():
-        adaptive_xml_path.parent.mkdir(parents=True, exist_ok=True)
-        adaptive_xml_path.write_text(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
-            '  <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n'
-            '  <background android:drawable="@color/ic_launcher_background"/>\n'
-            "</adaptive-icon>\n",
-            encoding="utf-8",
-        )
-
-
 def generate_all_icons(svg_path: Path = LOGO_SVG_PATH, icons_dir: Path = ICONS_DIR) -> int:
     if not svg_path.is_file():
         raise FileNotFoundError(f"Master SVG not found: {svg_path}")
@@ -242,55 +136,26 @@ def generate_all_icons(svg_path: Path = LOGO_SVG_PATH, icons_dir: Path = ICONS_D
     svg_bytes = svg_path.read_bytes()
     master_rgba = _rasterize_svg_bytes(svg_bytes, SUPERSAMPLE_PX)
 
-    # Composite opaque RGB master over #1E1B4B for iOS App Store icons (zero alpha allowed).
-    opaque_backdrop = Image.new("RGBA", (SUPERSAMPLE_PX, SUPERSAMPLE_PX), BRAND_BG_RGBA)
-    master_opaque_rgb = Image.alpha_composite(opaque_backdrop, master_rgba).convert("RGB")
-
-    # Rasterize pure emblem without squircle shell for Android adaptive foregrounds.
-    fg_svg_bytes = _extract_foreground_only_svg(svg_bytes)
-    fg_master_rgba = _rasterize_svg_bytes(fg_svg_bytes, SUPERSAMPLE_PX)
-
     written = 0
 
-    # 1. Desktop PNGs (5)
+    # 1. Desktop PNGs (3)
     for rel, px in DESKTOP_PNG_SPECS:
         _write_png(icons_dir / rel, _resize_lanczos(master_rgba, px))
         written += 1
 
     # 2. Windows multi-frame icon.ico (1)
     ico_path = icons_dir / "icon.ico"
+    ico_path.parent.mkdir(parents=True, exist_ok=True)
     ico_path.write_bytes(_build_ico_bytes(master_rgba, ICO_FRAME_SIZES))
     written += 1
 
-    # 3. Windows Store Tiles (10)
-    for rel, px in WINDOWS_STORE_SPECS:
-        _write_png(icons_dir / rel, _resize_lanczos(master_rgba, px))
-        written += 1
-
-    # 4. macOS icon.icns (1)
+    # 3. macOS icon.icns (1)
     icns_path = icons_dir / "icon.icns"
     icns_path.write_bytes(_build_icns_bytes(master_rgba, ICNS_CHUNKS))
     written += 1
 
-    # 5. iOS AppIcons — opaque RGB composited over #1E1B4B (18)
-    for rel, px in IOS_ICON_SPECS:
-        _write_png(icons_dir / rel, _resize_lanczos(master_opaque_rgb, px))
-        written += 1
-
-    # 6. Android Mipmaps — square, circular round, and 66%-safe-zone foreground (15)
-    for density_dir, legacy_px, fg_px in ANDROID_DENSITY_SPECS:
-        base_dir = icons_dir / "android" / density_dir
-        _write_png(base_dir / "ic_launcher.png", _resize_lanczos(master_rgba, legacy_px))
-        _write_png(base_dir / "ic_launcher_round.png", _make_circular_icon(master_rgba, legacy_px))
-        _write_png(
-            base_dir / "ic_launcher_foreground.png",
-            _make_adaptive_foreground(fg_master_rgba, fg_px),
-        )
-        written += 3
-
-    _ensure_android_xml_configs(icons_dir)
     if written != EXPECTED_BINARY_ICON_COUNT:
-        raise RuntimeError(f"Expected {EXPECTED_BINARY_ICON_COUNT} binary icons, wrote {written}")
+        raise RuntimeError(f"Expected {EXPECTED_BINARY_ICON_COUNT} desktop icons, wrote {written}")
 
     return written
 
@@ -300,7 +165,6 @@ def _verify_png(
     expected_px: int,
     *,
     expected_mode: str | None = None,
-    require_transparent_corner: bool = False,
     errors: list[str],
 ) -> None:
     if not path.is_file():
@@ -318,13 +182,6 @@ def _verify_png(
             errors.append(f"Dimension mismatch in {path}: expected {expected_px}x{expected_px}, got {img.size}")
         if expected_mode is not None and img.mode != expected_mode:
             errors.append(f"Color mode mismatch in {path}: expected {expected_mode}, got {img.mode}")
-        if require_transparent_corner:
-            rgba = img.convert("RGBA")
-            if rgba.getpixel((0, 0))[3] != 0:
-                errors.append(f"Expected transparent corner pixel (0,0) in {path}, got {rgba.getpixel((0, 0))}")
-            center = rgba.getpixel((expected_px // 2, expected_px // 2))
-            if center[3] == 0:
-                errors.append(f"Expected opaque center emblem pixel in {path}, got {center}")
 
 
 def _verify_ico(path: Path, expected_sizes: list[int], errors: list[str]) -> None:
@@ -401,35 +258,27 @@ def _verify_icns(path: Path, expected_chunks: list[tuple[bytes, int]], errors: l
         errors.append(f"ICNS chunks mismatch: expected {expected_chunks}, got {found_chunks}")
 
 
-def _verify_android_xmls(icons_dir: Path, errors: list[str]) -> None:
-    bg_xml = icons_dir / "android" / "values" / "ic_launcher_background.xml"
-    if not bg_xml.is_file():
-        errors.append(f"Missing Android background XML: {bg_xml}")
-    else:
-        try:
-            root = ET.fromstring(bg_xml.read_text(encoding="utf-8"))
-            colors = {
-                el.attrib.get("name"): (el.text or "").strip().upper()
-                for el in root.findall("color")
-            }
-            if colors.get("ic_launcher_background") != BRAND_BG_HEX:
-                errors.append(
-                    f"Android ic_launcher_background must be {BRAND_BG_HEX}, got {colors.get('ic_launcher_background')!r}"
-                )
-        except ET.ParseError as exc:
-            errors.append(f"Invalid XML in {bg_xml}: {exc}")
+def _verify_tauri_conf_parity(icons_dir: Path, errors: list[str]) -> None:
+    if not TAURI_CONF_PATH.is_file():
+        return
+    try:
+        conf = json.loads(TAURI_CONF_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"Failed reading {TAURI_CONF_PATH}: {exc}")
+        return
 
-    adaptive_xml = icons_dir / "android" / "mipmap-anydpi-v26" / "ic_launcher.xml"
-    if not adaptive_xml.is_file():
-        errors.append(f"Missing Android adaptive launcher XML: {adaptive_xml}")
-    else:
-        try:
-            xml_text = adaptive_xml.read_text(encoding="utf-8")
-            ET.fromstring(xml_text)
-            if "@mipmap/ic_launcher_foreground" not in xml_text or "@color/ic_launcher_background" not in xml_text:
-                errors.append(f"Android adaptive XML missing foreground/background bindings: {adaptive_xml}")
-        except ET.ParseError as exc:
-            errors.append(f"Invalid XML in {adaptive_xml}: {exc}")
+    configured = {Path(rel).name for rel in conf.get("bundle", {}).get("icon", [])}
+    expected = {rel for rel, _ in DESKTOP_PNG_SPECS} | {"icon.ico", "icon.icns"}
+    if configured != expected:
+        errors.append(
+            f"tauri.conf.json bundle.icon mismatch: configured={sorted(configured)}, expected={sorted(expected)}"
+        )
+
+    if icons_dir.is_dir():
+        on_disk = {p.relative_to(icons_dir).as_posix() for p in icons_dir.rglob("*") if p.is_file()}
+        extra = sorted(on_disk - expected)
+        if extra:
+            errors.append(f"Unexpected unused icon files in {icons_dir}: {extra}")
 
 
 def verify_all_icons(svg_path: Path = LOGO_SVG_PATH, icons_dir: Path = ICONS_DIR) -> list[str]:
@@ -453,37 +302,11 @@ def verify_all_icons(svg_path: Path = LOGO_SVG_PATH, icons_dir: Path = ICONS_DIR
     _verify_ico(icons_dir / "icon.ico", ICO_FRAME_SIZES, errors)
     checked_binary += 1
 
-    for rel, px in WINDOWS_STORE_SPECS:
-        _verify_png(icons_dir / rel, px, expected_mode="RGBA", errors=errors)
-        checked_binary += 1
-
     _verify_icns(icons_dir / "icon.icns", ICNS_CHUNKS, errors)
     checked_binary += 1
 
-    for rel, px in IOS_ICON_SPECS:
-        _verify_png(icons_dir / rel, px, expected_mode="RGB", errors=errors)
-        checked_binary += 1
-
-    for density_dir, legacy_px, fg_px in ANDROID_DENSITY_SPECS:
-        base_dir = icons_dir / "android" / density_dir
-        _verify_png(base_dir / "ic_launcher.png", legacy_px, expected_mode="RGBA", errors=errors)
-        _verify_png(
-            base_dir / "ic_launcher_round.png",
-            legacy_px,
-            expected_mode="RGBA",
-            require_transparent_corner=True,
-            errors=errors,
-        )
-        _verify_png(
-            base_dir / "ic_launcher_foreground.png",
-            fg_px,
-            expected_mode="RGBA",
-            require_transparent_corner=True,
-            errors=errors,
-        )
-        checked_binary += 3
-
-    _verify_android_xmls(icons_dir, errors)
+    if icons_dir == ICONS_DIR:
+        _verify_tauri_conf_parity(icons_dir, errors)
 
     if checked_binary != EXPECTED_BINARY_ICON_COUNT:
         errors.append(f"Internal audit count mismatch: checked {checked_binary} != {EXPECTED_BINARY_ICON_COUNT}")
@@ -493,12 +316,12 @@ def verify_all_icons(svg_path: Path = LOGO_SVG_PATH, icons_dir: Path = ICONS_DIR
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Deterministically generate or verify all 50 KnowStar multi-platform icons."
+        description="Deterministically generate or verify the 5 active KnowStar desktop icons."
     )
     parser.add_argument(
         "--verify",
         action="store_true",
-        help="Verify existence, exact dimensions, headers, and color modes without modifying files.",
+        help="Verify existence, exact dimensions, headers, color modes, and tauri.conf.json parity.",
     )
     args = parser.parse_args(argv)
 
@@ -509,8 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[FAIL] {err}", file=sys.stderr)
             return 1
         print(
-            f"[OK] Verified all {EXPECTED_BINARY_ICON_COUNT} binary icons "
-            f"(Desktop/ICO/WinStore/ICNS/iOS RGB/Android) + 2 Android XML configs ({BRAND_BG_HEX})."
+            f"[OK] Verified all {EXPECTED_BINARY_ICON_COUNT} active desktop icons "
+            f"(32x32/128x128/128x128@2x PNG + ICO + ICNS) against tauri.conf.json."
         )
         return 0
 
@@ -522,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"[OK] Generated and verified {count} deterministic multi-platform icons "
+        f"[OK] Generated and verified {count} deterministic desktop icons "
         f"from {LOGO_SVG_PATH.relative_to(REPO_ROOT)} (2048x2048 4x Lanczos)."
     )
     return 0

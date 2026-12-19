@@ -61,9 +61,8 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
-      - run: uv --directory sidecar sync
-      - run: uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
-      - run: uv --directory sidecar run python ../scripts/generate_icons.py --verify
+      - run: uv run --with pytest pytest -c tests/e2e/pytest.ini tests/e2e/contracts -v
+      - run: uv run --with pillow python scripts/generate_icons.py --verify
 
   rust:
     name: Rust Backend Tests (${{ matrix.os }})
@@ -117,10 +116,38 @@ jobs:
         working-directory: sidecar
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect sidecar changes for PyInstaller bundle
+        id: sidecar_changes
+        shell: bash
+        working-directory: .
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "${BASE_SHA}" || true
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            elif git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- sidecar/ .github/workflows/ci.yml | grep -q .; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No sidecar/** changes on PR; skipping PyInstaller bundle."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.12"
       - run: uv sync
       - run: uv run pytest
-      - run: uv run python build.py
+      - name: Build PyInstaller sidecar bundle
+        if: steps.sidecar_changes.outputs.should_build == 'true'
+        run: uv run python build.py

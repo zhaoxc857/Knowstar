@@ -21,8 +21,7 @@ Compact Card Output Rules:
    - `standard`: 1–2 items per category (**12–16 items total**)
    - `deep`: 2–3 fine-grained items per category (**16–22 items total**)
    - Mark `- [x]` iff `present`; mark `- [ ]` with `[Partial]` or `[Missing]` prefix otherwise, attaching verbatim `[[cite:<chunkId>|p.<page>]]` outside math delimiters.
-3. **KaTeX Rules**: Use ONLY `$...$` inline and blank-line-delimited `$$...$$` display math (**NEVER `\(...\)` or `\[...\]`**).
-4. **Mandatory Trailing JSON Array**: End with a single fenced ```` ```json ```` block matching `ReproChecklistItem[]`:
+3. **Mandatory Trailing JSON Array**: End with a single fenced ```` ```json ```` block matching `ReproChecklistItem[]`:
    - `id`: `"repro_1"`, `"repro_2"`, ...
    - `category`: one of the **8 exact English strings** above
    - `item`: concise item description (`≤ 20 words`)

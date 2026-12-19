@@ -24,9 +24,7 @@ Card Formatting & Grounding Rules:
 3. **`## Pass 3: Virtual Re-implementation & Critique Cards`** (`deep` only):
    - 3–5 compact single-line triplet cards:
      `- **[Assumption]** ... → **[Failure Mode]** ... → **[Verification Idea]** ... [[cite:<chunkId>|p.<page>]]`
-4. **KaTeX & Grounding Rules**:
-   - Use ONLY `$...$` inline and blank-line-delimited `$$...$$` display math (**NEVER `\(...\)` or `\[...\]`**).
-   - Copy verbatim `[[cite:<chunkId>|p.<page>]]` outside math delimiters from `[chunk:<chunkId>|p.<page>]`. Tag `[Metadata]` when only abstract/metadata is available, write `No explicit material support` where unsupported, and NEVER fabricate chunk IDs.
+4. **Metadata Fallback**: Tag `[Metadata]` when only abstract/metadata is available without PDF chunks.
 
 <!-- USER -->
 {% if paperContext %}

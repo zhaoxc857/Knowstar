@@ -10,10 +10,6 @@ description:
   en-US: Evaluates candidate benchmarks and raw data sources, designs collection/cleaning/annotation schemas, defines stratified/temporal train-val-test splits, audits train-test contamination and selection bias, and writes structured specs to research_dataset_spec while honoring the frozen dataset lock guard.
 default_role: main
 escalation_role: reasoner
-pre_hydrators:
-  - research_charter
-  - paper_evidence_summary
-  - dataset_specs_summary
 allowed_tools:
   - search_academic_providers
   - read_paper_summary
@@ -27,29 +23,18 @@ state_machine:
     title:
       zh-CN: 候选基准与数据源勘探
       en-US: Benchmark & Raw Source Discovery
-    description: Inspect the research charter, prior-art evidence, and academic providers to identify valid public benchmarks, licensing constraints, and candidate raw corpora without inventing dataset URLs or sample counts.
-    allowed_transitions:
-      - schema_and_split_design
   - id: schema_and_split_design
     title:
       zh-CN: 数据 Schema 与划分策略设计
       en-US: Schema, Rubric & Split Strategy Design
-    description: Define typed JSON schema fields, annotation quality rubric (inter-annotator agreement targets), exact split ratios, and entity/temporal grouping keys.
-    allowed_transitions:
-      - leakage_and_bias_audit
   - id: leakage_and_bias_audit
     title:
       zh-CN: 数据泄漏与偏差系统审计
       en-US: Contamination, Leakage & Bias Audit
-    description: Design concrete n-gram/embedding decontamination checks, benchmark overlap filters, label-leakage guards, and selection/distribution bias mitigation notes.
-    allowed_transitions:
-      - blackboard_commit
   - id: blackboard_commit
     title:
       zh-CN: 结构化规格入库与冻结锁合规
       en-US: Blackboard Spec Commit & Lock Compliance
-    description: Persist validated dataset specs via upsert_dataset_spec (honoring dataset_spec_frozen non-mutating advisory on frozen specs) and emit the final dataset architecture report.
-    allowed_transitions: []
     terminal: true
 budgets:
   max_turns: 14

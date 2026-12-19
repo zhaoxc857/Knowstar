@@ -14,7 +14,7 @@
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-大专职智能体与双轨防幻觉机制"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_v12-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_v14-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
   <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_RapidOCR-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
@@ -115,7 +115,7 @@ pnpm dev
 ## 系统架构
 
 <p align="center">
-  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite v12 WAL 数据库、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite v14 WAL 数据库、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
 </p>
 
 智星采用职责清晰的**三进程/三层本地优先桌面架构**：
@@ -179,7 +179,7 @@ pnpm dev
   4. **错题集（Mistakes）**：拍照或截图 OCR 录入、AI 错因分类、错因诊断智能体会话与针对性变式题训练。
   5. **复习（Review）**：FSRS 间隔重复记忆闪卡（支持导出 **Anki `.apkg` / `.csv`**）、认知掌握度演化知识图谱与考前速记单。
 * **上下文 AI 助教**：基于 `bge-m3` + FTS5 混合 RAG 检索与掌握度防剧透感知的流式问答抽屉与独立模型游乐场（Playground），支持课程、计划、资料、知识点、错题、产物、论文与科研课题八大上下文作用域的持久化会话及原文页码一键跳转。
-* **Skills 管理器**：内置 **13 个学习 Skills**、**8 个科研 Skills** 与 **12 个社区精选开源 Skills**（共 33 个可复用工作流），支持启用/禁用切换、可视化与 YAML 双模自定义 Skill 编辑器，以及标准 **`SKILL.md`** 与 `.ksskill` 包导入导出。
+* **Skills 管理器**：内置 **14 个学习 Skills**、**8 个科研 Skills** 与 **12 个社区精选开源 Skills**（共 34 个可复用工作流），支持启用/禁用切换、可视化与 YAML 双模自定义 Skill 编辑器，以及标准 **`SKILL.md`** 与 `.ksskill` 包导入导出。
 
 ## iOS 26 液态毛玻璃与动态壁纸引擎
 
@@ -195,7 +195,7 @@ pnpm dev
 
 | 优化层级 | 核心手段与实测结果 |
 |---|---|
-| **前端按需路由分包** | 除首页外 **12/13 条路由全部按需懒加载**（含 `preloadRouteForPathname` 预热），剥离 `pdfjs-dist` / `mermaid` / `katex` 异步 Chunk，主入口 JS 由 `2,292.08 kB` 降至 **`461.29 kB`（Gzip `128.67 kB`，缩减 `79.9%`）** |
+| **前端按需路由分包** | 除首页外 **13/14 条路由全部按需懒加载**（含 `preloadRouteForPathname` 预热），剥离 `pdfjs-dist` / `mermaid` / `katex` 异步 Chunk，主入口 JS 由 `2,292.08 kB` 降至 **`461.29 kB`（Gzip `128.67 kB`，缩减 `79.9%`）** |
 | **Sidecar SHA-256 多级缓存** | 文档解析（自动核验关联幻灯片/图片产物落盘完整性）、视觉图像缩放与 `bge-m3` 向量化全链路引入线程安全 SHA-256 LRU 缓存与长度排序动态批处理，数字 PDF 重复解析由 `711.5 ms` 降至 **`0.25 ms`（`2,800.7×`）** |
 | **SQLite 与流式 IPC 调优** | SQLite 开启 `WAL + synchronous=NORMAL + temp_store=MEMORY + 256MB mmap` 与复合热点索引；LLM 流式响应采用 **首包 0ms 直通 + 后续 16ms（~60fps）帧合并**，兼顾极低首字延迟与丝滑渲染 |
 | **全栈自动化测试与契约审计** | 持续通过 **`477` 项 Rust 单元测试**（`cargo clippy --all-targets -- -D warnings` 零警告）、**`236` 项前端 Vitest 单测**、**`51` 项 Python Sidecar 测试**、**`38` 项跨栈三方契约审计**、**`168` 项前端离线 E2E 测试（8/8 套件全绿）** 与 **`597` 项里程碑 E2E 规范用例** |
@@ -228,13 +228,13 @@ knowstar/
 ├── agents/                      # 9 大专职智能体配置 (agent.yaml 状态机/RBAC + zh-CN/en-US 双语提示词)
 ├── apps/desktop/
 │   ├── public/                  # 智星 KnowStar 矢量主图标 (logo.svg) 与静态资产
-│   ├── src/                     # React 19 + TypeScript 前端 (液态毛玻璃组件、学习计划首页、学习与科研工作台)
-│   └── src-tauri/               # Rust 核心引擎 (SQLite v12 迁移、agent_loop、epistemic 守卫、自定义协议与导出)
+│   ├── src/                     # React 19 + TypeScript 前端 (14 条路由、液态毛玻璃组件、学习与科研工作台)
+│   └── src-tauri/               # Rust 核心引擎 (SQLite v14 迁移、agent_loop、epistemic 守卫、自定义协议与导出)
 ├── docs/brand/assets/           # 品牌横幅与架构说明矢量图资产
 ├── packages/interactive-templates/ # 知识点级交互式微组件沙箱模板
-├── scripts/                     # 导出二进制拉取与 4x 超采样 50 图标生成校验管线 (generate_icons.py)
+├── scripts/                     # 导出二进制拉取 (fetch-export-bins.py) 与 4x 超采样桌面图标生成校验管线 (generate_icons.py)
 ├── sidecar/                     # Python 3.12 JSON-RPC 算力进程 (解析、RapidOCR、bge-m3 ONNX 向量化、Anki)
-├── skills/                      # 33 个内置学习 (13) / 科研 (8) / 社区精选 (12) Skills
+├── skills/                      # 34 个 Skills：builtin/ (14 学习)、research/ (8 科研)、community/ (12 社区精选) 与 _shared/
 └── tests/e2e/                   # 跨栈三方契约审计、8 套前端离线 E2E、Rust E2E 与 Sidecar E2E 测试套件
 ```
 
@@ -252,7 +252,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 | 新增或调整专职智能体 | 在 `agents/<id>/` 编写 `agent.yaml` 与双语提示词，挂载至 `apps/desktop/src-tauri/src/agents/registry.rs` 并同步 `tests/e2e/contracts/test_contracts.py` |
 | 新增黑板表或 Tauri IPC | SQLite 迁移位于 `apps/desktop/src-tauri/migrations/`；新增命令须保持 Rust `#[tauri::command]`、`lib.rs` 与 `apps/desktop/src/lib/*.ts` 三方一致 |
 | 编写或导入新 Skill | 在 `skills/{builtin,research,community}/` 添加 `skill.yaml` / `SKILL.md`，或直接在应用内「Skills 管理器」创建并导出 `.ksskill` |
-| 重生成多平台应用图标 | 编辑 `apps/desktop/public/logo.svg` 后执行 `uv --directory sidecar run python ../scripts/generate_icons.py --verify` |
+| 重生成桌面应用图标 | 编辑 `apps/desktop/public/logo.svg` 后执行 `uv run --with pillow python scripts/generate_icons.py --verify` |
 
 开发规范与双语 i18n 键值对齐要求详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
@@ -268,7 +268,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 
 ## 开源许可
 
-本项目基于 [**AGPL-3.0**](LICENSE) 许可证开源；第三方开源软件与社区精选 Skills 的署名及授权信息见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md)。
+本项目基于 [**AGPL-3.0**](LICENSE) 许可证开源；第三方开源软件署名及授权信息见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md)，12 个社区精选 Skills 的逐项上游署名与许可声明见 [skills/community/THIRD_PARTY_NOTICES.md](skills/community/THIRD_PARTY_NOTICES.md)。
 
 ### 致谢
 

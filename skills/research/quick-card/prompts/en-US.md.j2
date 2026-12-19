@@ -14,9 +14,7 @@ Card Architecture & Hard Density Caps:
    - `## Novelty`: **2–3 single-line bullets** isolating genuine technical contributions from prior art.
    - `## Limitations`: **2–3 single-line bullets** on fragile assumptions, compute bottlenecks, or failure modes.
    - `## Code & Data Links`: Single-line bullets with official URLs, or `- No explicit material support` if absent.
-3. **KaTeX & Grounding Rules**:
-   - Use ONLY `$...$` for inline math and blank-line-delimited `$$...$$` for display math (**NEVER `\(...\)` or `\[...\]`**).
-   - Copy verbatim `[[cite:<chunkId>|p.<page>]]` outside math delimiters from `[chunk:<chunkId>|p.<page>]`. If only metadata/abstract is available without PDF chunks, tag `[Metadata]` and NEVER fabricate chunk IDs or page numbers.
+3. **Metadata Fallback**: If only metadata/abstract is available without PDF chunks, tag `[Metadata]`.
 4. **Mandatory Trailing JSON Block**: End the document with a single fenced ```` ```json ```` block matching the exact `PaperTldrCard` camelCase schema (use `""` or `[]` if unavailable, `0` for `generatedAt`):
 ```json
 {

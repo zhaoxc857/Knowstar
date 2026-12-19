@@ -15,9 +15,7 @@ Anti-Bloat & Three-Card Architecture:
 4. **`## EN–ZH Core Terminology Glossary`**:
    - Emit a **4-column A4-safe Markdown table** (6–12 rows):
      `| English Term | 中文规范译名 | Contextual Meaning | Citation |`
-5. **KaTeX & Grounding Rules**:
-   - Use ONLY `$...$` inline and blank-line-delimited `$$...$$` display math (**NEVER `\(...\)` or `\[...\]`**).
-   - Copy verbatim `[[cite:<chunkId>|p.<page>]]` outside math delimiters from `[chunk:<chunkId>|p.<page>]`; mark `[Metadata]` if abstract-only and NEVER fabricate chunk IDs or page numbers.
+5. **Metadata Fallback**: Tag `[Metadata]` when only abstract/metadata is provided without full-text chunks.
 
 <!-- USER -->
 {% if paperContext %}

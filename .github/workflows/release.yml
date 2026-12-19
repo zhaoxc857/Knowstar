@@ -180,9 +180,8 @@ jobs:
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Cross-stack contracts and icon verification
         run: |
-          uv --directory sidecar sync
-          uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
-          uv --directory sidecar run python ../scripts/generate_icons.py --verify
+          uv run --with pytest pytest -c tests/e2e/pytest.ini tests/e2e/contracts -v
+          uv run --with pillow python scripts/generate_icons.py --verify
 
   release:
     name: Build (${{ matrix.platform }} · ${{ matrix.variant }})
@@ -294,10 +293,10 @@ jobs:
           BUNDLE_VARIANT: ${{ matrix.variant }}
         run: |
           uv sync
-          uv run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contracts -v
           uv run python ../scripts/fetch-export-bins.py
           uv run pytest
           uv run python build.py
+          # Defensive cleanup: ensure tauri.release.conf.json bundles only sidecar/dist/ks-sidecar/
           rm -rf ../apps/desktop/src-tauri/sidecar/ks-sidecar
           if [[ "$BUNDLE_VARIANT" == "full" ]]; then
             echo "Full bundle mode: downloading offline bge-m3 + RapidOCR ONNX models into sidecar bundle..."
