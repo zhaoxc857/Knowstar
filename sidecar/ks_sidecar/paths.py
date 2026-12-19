@@ -148,7 +148,7 @@ def find_rapidocr_files(rapidocr_dir: Path | None = None) -> dict[str, Path] | N
         dirs_to_check: list[Path] = [rapidocr_dir]
     else:
         dirs_to_check = [models_dir / "rapidocr" for models_dir in get_models_search_paths()]
-    if rapidocr_dir is None and not explicit_override:
+    if rapidocr_dir is None and not explicit_override and not getattr(sys, "frozen", False):
         try:
             import rapidocr  # noqa: PLC0415
 

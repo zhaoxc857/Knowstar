@@ -433,10 +433,7 @@ def _ordered_bge_endpoints() -> list[str]:
     raw_endpoints: list[str] = []
     if env_ep:
         raw_endpoints.append(env_ep)
-    if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
-        raw_endpoints.extend(["https://huggingface.co", "https://hf-mirror.com"])
-    else:
-        raw_endpoints.extend(["https://huggingface.co", "https://hf-mirror.com"])
+    raw_endpoints.extend(["https://huggingface.co", "https://hf-mirror.com"])
 
     seen: set[str] = set()
     ordered: list[str] = []

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -92,7 +93,20 @@ def _rmtree_with_retry(target: Path, attempts: int = 8, delay_sec: float = 0.4) 
         raise last_exc
 
 
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build the frozen ks-sidecar PyInstaller onedir bundle."
+    )
+    parser.add_argument(
+        "--stage-tauri",
+        action="store_true",
+        help="Copy dist/ks-sidecar into apps/desktop/src-tauri/sidecar/ks-sidecar.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
     root = Path(__file__).resolve().parent
     _rmtree_with_retry(root / "build" / "ks-sidecar")
     _rmtree_with_retry(root / "dist" / "ks-sidecar")
@@ -111,12 +125,13 @@ def main() -> int:
 
     dist_dir = root / "dist" / "ks-sidecar"
     _codesign_macos_bundle(dist_dir)
-    tauri_sidecar_dir = root.parent / "apps" / "desktop" / "src-tauri" / "sidecar"
-    tauri_sidecar_dir.mkdir(parents=True, exist_ok=True)
-    staged_dir = tauri_sidecar_dir / "ks-sidecar"
-    _rmtree_with_retry(staged_dir)
-    if dist_dir.is_dir():
-        shutil.copytree(dist_dir, staged_dir, symlinks=True)
+    if args.stage_tauri:
+        tauri_sidecar_dir = root.parent / "apps" / "desktop" / "src-tauri" / "sidecar"
+        tauri_sidecar_dir.mkdir(parents=True, exist_ok=True)
+        staged_dir = tauri_sidecar_dir / "ks-sidecar"
+        _rmtree_with_retry(staged_dir)
+        if dist_dir.is_dir():
+            shutil.copytree(dist_dir, staged_dir, symlinks=True)
     return 0
 
 

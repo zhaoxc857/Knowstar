@@ -278,3 +278,5 @@ def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
     diag = get_model_diagnostics()
     assert isinstance(diag["searched_paths"], list)
     assert len(diag["searched_paths"]) >= 2
+    assert diag["bge_m3_ready"] is False
+    assert diag["rapidocr_ready"] is False

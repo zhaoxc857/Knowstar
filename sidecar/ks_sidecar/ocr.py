@@ -114,6 +114,7 @@ def _get_engine() -> Any:
                 "Global.use_rec": True,
                 "Global.use_cls": "cls" in model_files,
                 "Global.log_level": "warning",
+                "Global.model_root_dir": str(model_files["det"].parent),
                 "EngineConfig.onnxruntime.intra_op_num_threads": intra_threads,
                 "EngineConfig.onnxruntime.inter_op_num_threads": 1,
                 "EngineConfig.onnxruntime.enable_cpu_mem_arena": False,

@@ -169,14 +169,14 @@ def test_embed_token_budget_microbatching_and_compact_float32_cache(
     )
 
 
-def test_idle_memory_release_and_rpc_method(
+def test_idle_memory_release_and_force_eviction(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     import ks_sidecar.embed as embed_mod  # noqa: PLC0415
     import ks_sidecar.ocr as ocr_mod  # noqa: PLC0415
 
-    assert "release_memory" in METHODS
+    assert "release_memory" not in METHODS
     clear_parse_cache()
     clear_vision_cache()
     reset_activity()
@@ -201,16 +201,19 @@ def test_idle_memory_release_and_rpc_method(
     assert embed_mod._cached_session is not None
     assert ocr_mod._engine is not None
 
-    # JSON-RPC release_memory forces immediate unload & cache eviction
-    resp, should_exit = handle_line(
+    # Unused release_memory RPC method is no longer exposed
+    unknown_resp, should_exit = handle_line(
         json.dumps({"jsonrpc": "2.0", "id": 77, "method": "release_memory"})
     )
     assert should_exit is False
-    assert resp is not None
-    assert resp["result"]["ok"] is True
-    assert resp["result"]["unloaded_embed"] is True
-    assert resp["result"]["unloaded_ocr"] is True
-    assert resp["result"]["cleared_caches"] is True
+    assert unknown_resp is not None
+    assert unknown_resp["error"]["code"] == -32601
+
+    # Forced idle release immediately unloads resident models & evicts caches
+    forced_res = release_idle_resources(force=True)
+    assert forced_res["unloaded_embed"] is True
+    assert forced_res["unloaded_ocr"] is True
+    assert forced_res["cleared_caches"] is True
     assert embed_mod._cached_session is None
     assert ocr_mod._engine is None
     assert len(_PARSE_CACHE) == 0

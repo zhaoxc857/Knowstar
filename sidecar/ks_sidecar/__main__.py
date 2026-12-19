@@ -38,8 +38,8 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
     # Reserve the real stdout exclusively for JSON-RPC 2.0 frames and redirect
-    # global sys.stdout to sys.stderr so third-party library banners (such as
-    # pymupdf4llm layout notices) never corrupt the JSON-RPC pipe.
+    # global sys.stdout to sys.stderr so third-party library banners never
+    # corrupt the JSON-RPC pipe.
     rpc_stdout = sys.stdout
     sys.stdout = sys.stderr
 
