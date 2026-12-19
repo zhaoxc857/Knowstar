@@ -8,7 +8,7 @@ type PdfJsModule = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
 
 let cachedPdfJsPromise: Promise<PdfJsModule> | null = null;
 
-export async function getPdfJsModule(): Promise<PdfJsModule> {
+async function getPdfJsModule(): Promise<PdfJsModule> {
   if (!cachedPdfJsPromise) {
     cachedPdfJsPromise = Promise.all([
       import("pdfjs-dist/legacy/build/pdf.mjs"),
@@ -78,7 +78,7 @@ function isPdfUrlLoadOptions(
  * `disableAutoFetch: true` and `disableStream: false` by default so large
  * PDFs open immediately without downloading the full document up front.
  */
-export function loadPdfDocumentFromUrl(
+function loadPdfDocumentFromUrl(
   url: string,
   options?: Omit<PdfUrlLoadOptions, "url">,
 ): PdfUrlLoadingHandle {

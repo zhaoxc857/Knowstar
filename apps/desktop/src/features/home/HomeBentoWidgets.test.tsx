@@ -5,14 +5,16 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HomeBentoWidgets } from "@/features/home/HomeBentoWidgets";
 import {
+  completeExpiredPomodoroIfNeeded,
   computeFocusStreak,
   FOCUS_TELEMETRY_STORAGE_KEY,
   getFocusTelemetrySnapshot,
   parseFocusTelemetryState,
-  reconcileExternalPomodoroCompletion,
   recordFocusSessionCompletion,
+  selectPomodoroPreset,
+  startPausePomodoro,
   UI_STYLE_STORAGE_KEY,
-} from "@/features/home/homeUiBridge";
+} from "@/stores/uiStyleStore";
 import type { PlanDailyTaskView } from "@/lib/ipc";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 
@@ -66,24 +68,20 @@ describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
     expect(computeFocusStreak(byDate, "2026-12-15")).toBe(0);
   });
 
-  it("reconciles external Pomodoro completion idempotently without double-counting", () => {
-    const nowMs = new Date(2026, 11, 13, 14, 0, 0).getTime();
-    const completedPomodoro = {
-      presetMinutes: 25 as const,
-      status: "completed" as const,
-      remainingMs: 0,
-      targetEndAtMs: null,
-      completedSessionsToday: 1,
-      lastSessionDateYmd: "2026-12-13",
-    };
+  it("completes expired Pomodoro and records focus telemetry atomically and idempotently without double-counting", () => {
+    const startMs = new Date(2026, 11, 13, 14, 0, 0).getTime();
+    const expiredMs = startMs + 25 * 60 * 1000;
 
-    expect(reconcileExternalPomodoroCompletion(completedPomodoro, nowMs)).toBe(true);
+    selectPomodoroPreset(25);
+    startPausePomodoro(startMs);
+
+    expect(completeExpiredPomodoroIfNeeded(expiredMs)).toBe(true);
     expect(getFocusTelemetrySnapshot().byDate["2026-12-13"]).toEqual({
       minutes: 25,
       sessions: 1,
     });
     // Second call is a no-op
-    expect(reconcileExternalPomodoroCompletion(completedPomodoro, nowMs)).toBe(false);
+    expect(completeExpiredPomodoroIfNeeded(expiredMs + 1000)).toBe(false);
     expect(getFocusTelemetrySnapshot().byDate["2026-12-13"]).toEqual({
       minutes: 25,
       sessions: 1,

@@ -3,7 +3,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Route } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QUICK_CLIP_PREFILL_EVENT } from "@/components/QuickClipModal";
-import { UI_STYLE_STORAGE_KEY } from "@/features/home/homeUiBridge";
+import { UI_STYLE_STORAGE_KEY } from "@/stores/uiStyleStore";
 import { HomePage, formatLocalDateYmd } from "@/features/home/HomePage";
 import { OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { formatLocalDateYmd as formatPlanLocalDateYmd } from "@/features/plans/PlanSchedulePanel";

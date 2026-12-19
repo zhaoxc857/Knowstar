@@ -26,7 +26,7 @@ import { isSafeGitHubUrl, openExternalGitHubUrl } from "@/lib/external";
 import { api, type UpdateCheckResult, type UpdateProgressEvent } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
-export function formatUpdateBytes(bytes: number): string {
+function formatUpdateBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const kb = bytes / 1024;

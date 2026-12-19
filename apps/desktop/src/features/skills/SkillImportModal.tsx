@@ -45,11 +45,11 @@ const GENERIC_SKILL_FOLDER_NAMES = new Set(["skill", "skills", "readme", "index"
 const MAX_CLIENT_REFERENCE_BYTES = 32 * 1024;
 export const MAX_SKILL_MD_BYTES = 512 * 1024;
 
-export const SKILL_WARNING_SCRIPTS_DISABLED = "skill_scripts_disabled";
-export const SKILL_WARNING_VISION_SECURITY = "skill_vision_step_security";
-export const SKILL_WARNING_REFERENCES_TRUNCATED = "skill_references_truncated";
+const SKILL_WARNING_SCRIPTS_DISABLED = "skill_scripts_disabled";
+const SKILL_WARNING_VISION_SECURITY = "skill_vision_step_security";
+const SKILL_WARNING_REFERENCES_TRUNCATED = "skill_references_truncated";
 
-export function normalizeSkillPackageWarningCode(raw: string): string {
+function normalizeSkillPackageWarningCode(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
   const lower = trimmed.toLowerCase();

@@ -10,7 +10,7 @@ import type {
   AgentSessionSnapshot,
 } from "@/lib/agentIpc";
 import { renderWithProviders } from "@/test/testUtils";
-import { AgentMemoryModal } from "./AgentMemoryModal";
+import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { SpecializedAgentModal } from "./SpecializedAgentModal";
 
 describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration", () => {

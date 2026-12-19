@@ -22,15 +22,6 @@ export function CardContent({ className, ...props }: HTMLAttributes<HTMLDivEleme
   return <div className={cn("p-5 pt-0", className)} {...props} />;
 }
 
-export function GlassSurface({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
-  return (
-    <div
-      className={cn("ks-glass-surface rounded-xl border text-card-foreground", className)}
-      {...props}
-    />
-  );
-}
-
 export function Badge({ className, ...props }: HTMLAttributes<HTMLSpanElement>) {
   return (
     <span

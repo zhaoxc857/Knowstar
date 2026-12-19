@@ -22,12 +22,20 @@ import {
 import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
-  ALL_BENTO_WIDGET_IDS,
-  formatPomodoroMmSs,
-  useHomeUiBridge,
+  BENTO_WIDGET_IDS,
+  dismissPendingFocusCompletion,
+  resetBentoWidgets,
+  resetPomodoro,
+  selectPomodoroPreset,
+  setWidgetStyle,
+  startPausePomodoro,
+  toggleBentoWidget,
+  useFocusTelemetry,
+  usePomodoroCountdown,
+  useUiStyleStore,
   type BentoWidgetId,
   type PomodoroPresetMinutes,
-} from "@/features/home/homeUiBridge";
+} from "@/stores/uiStyleStore";
 import { useErrorText } from "@/lib/errors";
 import { api, type PlanDailyTaskView } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -75,24 +83,18 @@ export function HomeBentoWidgets({
   const navigate = useNavigate();
   const qc = useQueryClient();
   const errorText = useErrorText();
+  const { widgetStyle, enabledWidgets } = useUiStyleStore();
   const {
-    widgetStyle,
-    enabledWidgets,
     pomodoro,
-    liveRemainingMs,
+    formattedClock,
     todayCompletedSessions,
+    todayYmd,
+  } = usePomodoroCountdown();
+  const {
     todayFocusMinutes,
     focusStreakDays,
     pendingCompletionMinutes,
-    todayYmd,
-    setWidgetStyle,
-    toggleWidget,
-    resetWidgets,
-    selectPomodoroPreset,
-    startPausePomodoro,
-    resetPomodoro,
-    dismissPendingFocusCompletion,
-  } = useHomeUiBridge();
+  } = useFocusTelemetry(todayYmd);
 
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [checkoffFeedback, setCheckoffFeedback] = useState<string | null>(null);
@@ -215,7 +217,7 @@ export function HomeBentoWidgets({
     }
   };
 
-  const anyWidgetEnabled = ALL_BENTO_WIDGET_IDS.some((id) => enabledWidgets[id]);
+  const anyWidgetEnabled = BENTO_WIDGET_IDS.some((id) => enabledWidgets[id]);
 
   return (
     <section className="min-w-0 space-y-3">
@@ -282,7 +284,7 @@ export function HomeBentoWidgets({
               className="ks-glass-dense absolute right-0 top-full z-30 mt-2 w-64 space-y-2.5 rounded-2xl border p-3.5 text-xs"
             >
               <div className="space-y-1.5">
-                {ALL_BENTO_WIDGET_IDS.map((widgetId) => (
+                {BENTO_WIDGET_IDS.map((widgetId) => (
                   <label
                     key={widgetId}
                     className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-accent/50"
@@ -294,7 +296,7 @@ export function HomeBentoWidgets({
                       type="checkbox"
                       data-testid={`home-widget-toggle-${widgetId}`}
                       checked={enabledWidgets[widgetId]}
-                      onChange={() => toggleWidget(widgetId)}
+                      onChange={() => toggleBentoWidget(widgetId)}
                       className="size-4 shrink-0 accent-primary"
                     />
                   </label>
@@ -305,7 +307,7 @@ export function HomeBentoWidgets({
                 <button
                   type="button"
                   data-testid="home-bento-reset-btn"
-                  onClick={() => resetWidgets()}
+                  onClick={() => resetBentoWidgets()}
                   className="ks-glass-pill flex w-full items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 font-medium text-foreground transition-colors hover:border-primary/40"
                 >
                   <RotateCcw className="size-3.5" />
@@ -435,7 +437,7 @@ export function HomeBentoWidgets({
                     data-testid="pomodoro-countdown"
                     className="text-2xl font-bold tracking-tight tabular-nums text-amber-600 dark:text-amber-400"
                   >
-                    {formatPomodoroMmSs(liveRemainingMs)}
+                    {formattedClock}
                   </div>
                   <div
                     data-testid="pomodoro-sessions-today"
@@ -472,7 +474,7 @@ export function HomeBentoWidgets({
                   <button
                     type="button"
                     data-testid="pomodoro-start-pause-btn"
-                    onClick={startPausePomodoro}
+                    onClick={() => startPausePomodoro()}
                     className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-amber-500/45"
                   >
                     {pomodoro.status === "running" ? (

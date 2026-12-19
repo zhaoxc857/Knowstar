@@ -29,7 +29,7 @@ function RouteGlassSkeleton() {
   );
 }
 
-export function RouteErrorBoundary() {
+function RouteErrorBoundary() {
   const { t } = useTranslation();
   const error = useRouteError();
 
@@ -93,7 +93,7 @@ export function RouteErrorBoundary() {
   );
 }
 
-export function RouteNotFoundPage() {
+function RouteNotFoundPage() {
   const { t } = useTranslation();
   return (
     <div

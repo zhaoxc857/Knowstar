@@ -3,36 +3,26 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ArrowLeft, BookOpen, BookOpenCheck, ExternalLink, FileText, Sparkles, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
-import { GenerationPanel } from "@/components/GenerationPanel";
-import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
+import {
+  invalidateMaterialScopeQueries,
+  LearningWorkspacePanels,
+  LearningWorkspaceTabs,
+  SHARED_LEARNING_WORKSPACE_TABS,
+  type OpenPracticeOptions,
+} from "@/components/learning/LearningWorkspaceTabs";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SearchPanel } from "@/components/SearchPanel";
-import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
-import { PracticePanel } from "@/features/practice/PracticePanel";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
-import { ReviewPanel } from "@/features/review/ReviewPanel";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
-import { api, type Material, type QuestionSource } from "@/lib/ipc";
-import { cn } from "@/lib/utils";
+import { api, type Material } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
-const COURSE_TABS = [
-  "materials",
-  "preview",
-  "generate",
-  "knowledgePoints",
-  "artifacts",
-  "practice",
-  "mistakes",
-  "review",
-] as const;
+const COURSE_TABS = ["materials", ...SHARED_LEARNING_WORKSPACE_TABS] as const;
 type CourseTab = (typeof COURSE_TABS)[number];
 
 export function CourseDetailPage() {
@@ -80,29 +70,7 @@ export function CourseDetailPage() {
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["material"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["artifact"] }),
-        qc.invalidateQueries({ queryKey: ["questions"] }),
-        qc.invalidateQueries({ queryKey: ["question"] }),
-        qc.invalidateQueries({ queryKey: ["attempts"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["flashcards"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-        qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSession"] }),
-      ]);
+      await invalidateMaterialScopeQueries(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -112,29 +80,7 @@ export function CourseDetailPage() {
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["material"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["artifact"] }),
-        qc.invalidateQueries({ queryKey: ["questions"] }),
-        qc.invalidateQueries({ queryKey: ["question"] }),
-        qc.invalidateQueries({ queryKey: ["attempts"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["flashcards"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-        qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSession"] }),
-      ]);
+      await invalidateMaterialScopeQueries(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -212,27 +158,13 @@ export function CourseDetailPage() {
         }
       />
 
-      <div
-        className="ks-glass-chrome flex gap-1 overflow-x-auto rounded-2xl border p-1.5"
-        data-testid="course-detail-tabs"
-      >
-        {COURSE_TABS.map((key) => (
-          <button
-            key={key}
-            type="button"
-            data-testid={`course-tab-${key}`}
-            onClick={() => setSearchParams({ tab: key }, { replace: true })}
-            className={cn(
-              "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
-              activeTab === key
-                ? "ks-glass-pill border border-primary/30 bg-primary/12 font-semibold text-foreground shadow-xs"
-                : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
-            )}
-          >
-            {t(`workspace.tabs.${key}`)}
-          </button>
-        ))}
-      </div>
+      <LearningWorkspaceTabs
+        tabs={COURSE_TABS}
+        activeTab={activeTab}
+        onSelectTab={(key) => setSearchParams({ tab: key }, { replace: true })}
+        containerTestId="course-detail-tabs"
+        tabTestIdPrefix="course-tab"
+      />
 
       {activeTab === "materials" && (
         <>
@@ -389,71 +321,21 @@ export function CourseDetailPage() {
         </>
       )}
 
-      {activeTab === "preview" && (
-        <PreviewPanel
-          scopeKind="course"
-          scopeId={course.id}
-          courseId={course.id}
-          materials={materials}
-          onOpenPractice={(source) =>
-            setSearchParams(
-              source ? { tab: "practice", source } : { tab: "practice" },
-              { replace: true },
-            )
-          }
-        />
-      )}
-
-      {activeTab === "generate" && (
-        <GenerationPanel scopeKind="course" scopeId={course.id} materials={materials} />
-      )}
-
-      {activeTab === "knowledgePoints" && (
-        <KnowledgePointsPanel courseId={course.id} />
-      )}
-
-      {activeTab === "artifacts" && <ArtifactsPanel courseId={course.id} />}
-
-      {activeTab === "practice" && (
-        <PracticePanel
-          scopeKind="course"
-          scopeId={course.id}
-          courseId={course.id}
-          materials={materials}
-          initialSource={(searchParams.get("source") as QuestionSource | null) ?? null}
-          initialQuestionId={searchParams.get("questionId")}
-          initialKpId={searchParams.get("kpId")}
-        />
-      )}
-
-      {activeTab === "mistakes" && (
-        <MistakesPanel
-          scopeKind="course"
-          scopeId={course.id}
-          courseId={course.id}
-          materials={materials}
-          onOpenPractice={(opts) => {
-            const next: Record<string, string> = { tab: "practice" };
-            if (opts?.source) next.source = opts.source;
-            if (opts?.questionId) next.questionId = opts.questionId;
-            setSearchParams(next, { replace: true });
-          }}
-        />
-      )}
-
-      {activeTab === "review" && (
-        <ReviewPanel
-          scopeKind="course"
-          scopeId={course.id}
-          courseId={course.id}
-          materials={materials}
-          onOpenPractice={(opts) => {
-            const next: Record<string, string> = { tab: "practice" };
-            if (opts?.kpId) next.kpId = opts.kpId;
-            setSearchParams(next, { replace: true });
-          }}
-        />
-      )}
+      <LearningWorkspacePanels
+        activeTab={activeTab}
+        scopeKind="course"
+        scopeId={course.id}
+        courseId={course.id}
+        materials={materials}
+        searchParams={searchParams}
+        onOpenPractice={(opts?: OpenPracticeOptions) => {
+          const next: Record<string, string> = { tab: "practice" };
+          if (opts?.source) next.source = opts.source;
+          if (opts?.questionId) next.questionId = opts.questionId;
+          if (opts?.kpId) next.kpId = opts.kpId;
+          setSearchParams(next, { replace: true });
+        }}
+      />
 
       <ReviewDocGeneratorModal
         isOpen={reviewModalOpen}

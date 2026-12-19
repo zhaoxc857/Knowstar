@@ -1,5 +1,7 @@
 {
-  "app": { "name": "KnowStar", "tagline": "AI Learning & Research Studio" },
+  "app": {
+    "tagline": "AI Learning & Research Studio"
+  },
   "nav": {
     "home": "Home",
     "courses": "Courses",
@@ -39,20 +41,15 @@
     "cancel": "Cancel",
     "delete": "Delete",
     "edit": "Edit",
-    "add": "Add",
-    "create": "Create",
     "open": "Open",
     "back": "Back",
     "close": "Close",
     "search": "Search",
     "test": "Test connection",
     "loading": "Loading…",
-    "comingSoon": "Coming soon",
-    "refresh": "Refresh",
     "none": "Not set",
     "send": "Send",
     "stop": "Stop",
-    "saved": "Saved",
     "switchLanguage": "Switch language",
     "toggleTheme": "Toggle theme",
     "pages": "{{count}} pages",
@@ -67,30 +64,27 @@
   },
   "home": {
     "welcome": "Welcome to KnowStar",
-    "subtitle": "Import slides, e-books, or academic papers and let AI generate study materials, deep-reading digests, and literature reviews.",
-    "openCoursesAction": "Explore Courses",
-    "research": {
-      "title": "Research Hub",
-      "desc": "Search arXiv, OpenAlex, Semantic Scholar & Crossref, ingest OA PDFs, manage BibTeX/Zotero libraries, and build comparison matrices & citation graphs.",
-      "action": "Open Research Hub"
-    },
-    "setupTitle": "Step 1: configure a model",
-    "setupDesc": "Supports DeepSeek, Anthropic, Gemini, and any OpenAI-compatible endpoint. API keys are stored only in your OS keychain.",
-    "setupAction": "Configure",
-    "setupDone": "Main model ready: {{model}}",
-    "tryPlayground": "Try it out",
-    "flowTitle": "Five-stage learning flow",
-    "importTitle": "Quick import a file",
-    "importDesc": "Import PDF, PPTX, DOCX, EPUB, Markdown or TXT directly into Standalone Mode.",
-    "recentFiles": "Recent standalone files",
-    "viewAllFiles": "Manage all",
-    "noRecentFiles": "No standalone files imported yet.",
     "stages": {
-      "preview": { "title": "Preview", "desc": "Guides, prerequisites and a diagnostic quiz" },
-      "learn": { "title": "Study", "desc": "Three-level lecture notes, knowledge points, and a contextual AI tutor" },
-      "practice": { "title": "Practice", "desc": "Tiered exercises, in-app answering and auto-grading" },
-      "mistakes": { "title": "Mistakes", "desc": "Error analysis, variant questions and photo capture" },
-      "review": { "title": "Review", "desc": "Knowledge graph, FSRS spaced repetition and cram sheets" }
+      "preview": {
+        "title": "Preview",
+        "desc": "Guides, prerequisites and a diagnostic quiz"
+      },
+      "learn": {
+        "title": "Study",
+        "desc": "Three-level lecture notes, knowledge points, and a contextual AI tutor"
+      },
+      "practice": {
+        "title": "Practice",
+        "desc": "Tiered exercises, in-app answering and auto-grading"
+      },
+      "mistakes": {
+        "title": "Mistakes",
+        "desc": "Error analysis, variant questions and photo capture"
+      },
+      "review": {
+        "title": "Review",
+        "desc": "Knowledge graph, FSRS spaced repetition and cram sheets"
+      }
     },
     "todayTasks": {
       "title": "Today's Tasks",
@@ -191,7 +185,6 @@
     "noMaterials": "No materials in this course",
     "noMaterialsDesc": "Import a PDF, PPTX, DOCX, EPUB, Markdown, or TXT file above.",
     "moveToCourse": "Move to course",
-    "selectTargetCourse": "Move to…",
     "openReader": "Open in reader",
     "deleteMaterialConfirm": "Delete material \"{{title}}\"?",
     "notFound": "Course not found",
@@ -216,7 +209,6 @@
     "promoteDesc": "Turn this standalone file into a full course so you can add more materials and study plans.",
     "promoteConfirm": "Promote",
     "moveToCourse": "Move to course",
-    "movePlaceholder": "Select course…",
     "moveAction": "Move",
     "openReader": "Open in reader",
     "selectMaterialForWorkspace": "Active material",
@@ -308,7 +300,6 @@
     "batchProgress": "Importing {{current}} of {{total}}: {{fileName}}",
     "batchReadySummary": "{{count}} material(s) ready — launch the best-fit Skill to generate a review study guide directly.",
     "generateReviewDoc": "Generate Review Doc",
-    "bundleAndGenerateReviewDoc": "Bundle as Course & Generate Review Doc",
     "deduplicated": "This file was already imported (SHA-256 matched). Reused cached parse results.",
     "ready": "Import complete",
     "openMaterial": "Open in reader",
@@ -371,8 +362,7 @@
       "urlSecurityHint": "Only public HTTPS URLs are allowed (SSRF-checked, 2 MB max). Strips scripts and navigation chrome into clean Markdown.",
       "submitMarkdown": "Save & Index",
       "submitUrl": "Fetch & Index",
-      "clipping": "Clipping & indexing…",
-      "success": "Clipped into library: {{title}}"
+      "clipping": "Clipping & indexing…"
     }
   },
   "search": {
@@ -385,7 +375,6 @@
     "notReady": "This material is not indexed yet. Wait for import to complete or click Re-index above before searching.",
     "pageBadge": "p. {{page}}",
     "pageRangeBadge": "p. {{start}}-{{end}}",
-    "score": "Score {{score}}",
     "sortPage": "By page",
     "sortRelevance": "By relevance"
   },
@@ -460,7 +449,6 @@
       "noteContentLabel": "Note content (Markdown / KaTeX)",
       "noteContentPlaceholder": "Capture insights, methods, derivations, or critique…",
       "saveNoteAction": "Save Note",
-      "noteSavedSuccess": "Saved to paper research notes",
       "flashcardTitle": "Quick Flashcard",
       "front": "Front (Prompt / Concept)",
       "back": "Back (Answer / Explanation)",
@@ -560,9 +548,6 @@
       "skill_vision_step_security": "Security notice: this skill declares vision image reading and is restricted at runtime to real image files inside managed data folders (materials/, mistakes/).",
       "skill_references_truncated": "Bundled references/examples markdown exceeded the 32 KB limit and was truncated."
     },
-    "scriptsDisabledWarning": "Bundled scripts are disabled by default; only prompts and metadata were imported.",
-    "visionSecurityWarning": "Security notice: this skill declares vision image reading and is restricted at runtime to real image files inside managed data folders (materials/, mistakes/).",
-    "referencesTruncatedWarning": "Bundled references/examples markdown exceeded the 32 KB limit and was truncated.",
     "skippedScriptsLabel": "Skipped script files: {{scripts}}",
     "backupCustomBtn": "Backup Custom Skills",
     "backupCustomSuccess": "Exported {{count}} custom skills to: {{path}}",
@@ -607,8 +592,6 @@
     },
     "attribution": {
       "title": "GitHub Attribution",
-      "repo": "Repository",
-      "stars": "Stars",
       "verifiedAt": "Verified {{date}}",
       "license": "License",
       "author": "Author",
@@ -747,7 +730,6 @@
     "placeholder": "Ask something. Enter to send, Shift+Enter for a new line",
     "noModel": "No model is assigned to this role yet.",
     "goSettings": "Open settings",
-    "clear": "Clear chat",
     "reasoning": "Reasoning",
     "role": "Role",
     "usage": "{{prompt}} prompt / {{completion}} completion tokens",
@@ -793,13 +775,10 @@
     "emptyTitle": "Context-aware AI Tutor",
     "emptyDesc": "Answers are grounded in your indexed materials with clickable page citations.",
     "citationsTitle": "Cited sources ({{count}})",
-    "contextLabel": "Context",
     "selectionLabel": "Selected excerpt",
     "clearSelection": "Remove excerpt",
     "pageBadge": "p. {{page}}",
     "saveToNote": "Save to Note",
-    "saveToNoteTitle": "Save Tutor Conversation as Note",
-    "saveToNotePlaceholder": "Optional note title…",
     "saveToNoteSuccess": "Saved as study note",
     "savingNote": "Saving…",
     "openNote": "Open Note",
@@ -815,13 +794,23 @@
   },
   "settings": {
     "title": "Settings",
-    "tabs": { "general": "General", "appearance": "Appearance", "models": "Models", "backupSync": "Backup & Sync", "about": "About" },
+    "tabs": {
+      "general": "General",
+      "appearance": "Appearance",
+      "models": "Models",
+      "backupSync": "Backup & Sync",
+      "about": "About"
+    },
     "general": {
       "uiLang": "Interface language",
       "outputLang": "Generated content language",
       "outputLangFollowUi": "Same as interface",
       "theme": "Theme",
-      "themes": { "light": "Light", "dark": "Dark", "system": "System" },
+      "themes": {
+        "light": "Light",
+        "dark": "Dark",
+        "system": "System"
+      },
       "exportToolsTitle": "Export toolchain paths (optional)",
       "exportToolsDesc": "Leave blank to auto-detect from bundled resources and PATH; set only for custom installations.",
       "pandocPath": "Pandoc executable path",
@@ -858,17 +847,26 @@
       "fetchModels": "Fetch models",
       "models": "Models & capabilities",
       "noModels": "No models yet. Click \"Fetch models\".",
-      "caps": { "vision": "Vision", "json": "JSON", "tools": "Tools", "reasoning": "Reasoning" },
+      "caps": {
+        "vision": "Vision",
+        "json": "JSON",
+        "tools": "Tools",
+        "reasoning": "Reasoning"
+      },
       "roles": "Role assignment",
       "rolesDesc": "Use different models for different tasks. If the main model can't see images, they are first described by the vision model (vision bridge).",
-      "role": { "main": "Main model", "reasoner": "Reasoning model", "vision": "Vision model", "fast": "Fast model" },
+      "role": {
+        "main": "Main model",
+        "reasoner": "Reasoning model",
+        "vision": "Vision model",
+        "fast": "Fast model"
+      },
       "roleDesc": {
         "main": "Most generation: notes, questions, Q&A",
         "reasoner": "Grading, fact-checking and other hard tasks (optional)",
         "vision": "Slide images, formulas, photographed mistakes (optional)",
         "fast": "Quick summaries, screening, and lightweight extraction (optional)"
       },
-      "selectModel": "Select a model",
       "modelId": "Model ID",
       "testOk": "Connected: {{latency}} ms, {{count}} models",
       "deleteConfirm": "Delete provider \"{{name}}\" and its API key?",
@@ -952,26 +950,45 @@
     "modelMissing": "Not installed",
     "downloadModels": "Download Missing Models",
     "redownloadModels": "Verify / Re-download",
-    "downloadingModels": "Downloading ({{done}}/{{total}})…",
     "modelsDownloadSuccess": "Offline ONNX models ready in {{path}}",
     "appearance": {
       "presetsTitle": "Theme Presets & Liquid Glass",
       "presetsDesc": "Choose an iOS 26 translucent glass preset or tune wallpaper and optical parameters below.",
       "resetDefaults": "Reset defaults",
       "presets": {
-        "ios26-frost": { "title": "iOS 26 Frost", "desc": "Adaptive frosted glass with luminous aurora mesh" },
-        "midnight-aurora": { "title": "Midnight Aurora", "desc": "Fixed dark mode with deep starlight nebula" },
-        "warm-parchment": { "title": "Warm Parchment", "desc": "Fixed light mode with soft academic paper warmth" },
-        "ocean-glass": { "title": "Ocean Glass", "desc": "Adaptive sapphire and teal liquid glass" },
-        "nebula-amethyst": { "title": "Nebula Amethyst", "desc": "Fixed dark mode with cosmic violet-magenta crystal glass" },
-        "pure-minimal": { "title": "Pure Minimal", "desc": "Adaptive distraction-free high-clarity studio glass" },
-        "custom": { "title": "Custom", "desc": "Custom combination of wallpaper and glass sliders" }
+        "ios26-frost": {
+          "title": "iOS 26 Frost",
+          "desc": "Adaptive frosted glass with luminous aurora mesh"
+        },
+        "midnight-aurora": {
+          "title": "Midnight Aurora",
+          "desc": "Fixed dark mode with deep starlight nebula"
+        },
+        "warm-parchment": {
+          "title": "Warm Parchment",
+          "desc": "Fixed light mode with soft academic paper warmth"
+        },
+        "ocean-glass": {
+          "title": "Ocean Glass",
+          "desc": "Adaptive sapphire and teal liquid glass"
+        },
+        "nebula-amethyst": {
+          "title": "Nebula Amethyst",
+          "desc": "Fixed dark mode with cosmic violet-magenta crystal glass"
+        },
+        "pure-minimal": {
+          "title": "Pure Minimal",
+          "desc": "Adaptive distraction-free high-clarity studio glass"
+        },
+        "custom": {
+          "title": "Custom",
+          "desc": "Custom combination of wallpaper and glass sliders"
+        }
       },
       "wallpaperTitle": "Local Wallpaper Engine",
       "wallpaperDesc": "Use zero-network built-in mesh gradients or import local raster images (PNG / JPG / WebP / GIF / AVIF, up to 25 MB).",
       "wallpaperNone": "Solid background",
       "importLocalWallpaper": "Import wallpaper",
-      "imageFilterName": "Wallpaper images",
       "mediaFilterName": "Wallpaper images & videos",
       "videoBadge": "Video",
       "powerSavePaused": "Power-save paused",
@@ -1867,16 +1884,9 @@
       "submit": "Search Papers",
       "searching": "Searching…",
       "providersLabel": "Providers",
-      "providers": {
-        "arxiv": "arXiv",
-        "openalex": "OpenAlex",
-        "semantic_scholar": "Semantic Scholar",
-        "crossref": "Crossref"
-      },
       "yearFrom": "Year from",
       "yearTo": "Year to",
       "openAccessOnly": "Open Access only",
-      "sortBy": "Sort by",
       "sortOptions": {
         "relevance": "Relevance",
         "citations": "Citations",
@@ -1891,14 +1901,12 @@
       "s2KeyClear": "Clear Key",
       "s2KeySaved": "Semantic Scholar API key saved",
       "s2KeyCleared": "Semantic Scholar API key cleared",
-      "idle": "Enter keywords or a topic to concurrently search and deduplicate across arXiv, OpenAlex, Semantic Scholar, and Crossref.",
       "empty": "No matching papers found. Try broadening your query, year range, or OA filter.",
       "citationsCount": "{{count}} citations",
       "referencesCount": "{{count}} refs",
       "openAccessBadge": "Open Access",
       "inLibraryBadge": "In Library",
       "bookmark": "Bookmark",
-      "bookmarking": "Bookmarking…",
       "bookmarked": "Bookmarked",
       "ingestPdf": "Download & Parse PDF",
       "ingesting": "Ingesting PDF…",
@@ -2070,7 +2078,6 @@
         "threePassBtn": "Run Keshav 3-Pass",
         "bilingualBtn": "Generate Bilingual Digest",
         "detailLabel": "Detail level",
-        "starting": "Starting…",
         "tldrTitle": "Structured Paper Quick Card (TL;DR)",
         "tldrEmpty": "No quick card generated yet. Click Generate Quick Card to extract and save structured insights.",
         "tldrFields": {
@@ -2117,12 +2124,10 @@
           "present": "Present",
           "partial": "Partial",
           "missing": "Missing"
-        },
-        "addonsTitle": "Recommended Research Add-ons"
+        }
       }
     },
     "notes": {
-      "title": "Research Notes & Quick Card",
       "addBtn": "New Page Note",
       "exportMd": "Export Notes (.md)",
       "exportSuccess": "Notes exported: {{path}}",
@@ -2149,7 +2154,6 @@
       "fetchBtn": "Fetch / Refresh Citations",
       "fetching": "Fetching citations…",
       "cachedAt": "Cached: {{time}}",
-      "offlineNotice": "Showing locally cached citation graph",
       "empty": "No citation graph data yet",
       "emptyDesc": "Click Fetch / Refresh Citations above to resolve OpenAlex / Semantic Scholar references and store an offline graph.",
       "statuses": {
@@ -2172,8 +2176,7 @@
       "minCitations": "Min citations",
       "bookmarkToProject": "Bookmark to Project",
       "downloadAndIngest": "Download OA PDF & Ingest",
-      "openInLibrary": "In Library",
-      "noPdfAvailable": "No open-access PDF URL available"
+      "openInLibrary": "In Library"
     },
     "stepper": {
       "progressLabel": "Stage Progress: {{completed}} / {{total}} completed",
@@ -2393,7 +2396,6 @@
       "gate_with_variant": "Variant Gate",
       "conclude": "Conclude"
     },
-    "ruleRepairTitle": "Cognitive Rule Repair",
     "flawedRuleLabel": "Flawed Rule",
     "invariantRuleLabel": "Invariant Rule",
     "variantGateLockedTitle": "Variant-Pass Resolution Gate Locked",
@@ -2461,12 +2463,10 @@
     "presets": {
       "csDefault": "CS Top Venues",
       "toggleBiomed": "+ Bio/Med",
-      "biomedActive": "Bio/Med On",
-      "all": "All 7"
+      "biomedActive": "Bio/Med On"
     },
     "idleHint": "Enter keywords or a topic to concurrently search and deduplicate across arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, and bioRxiv.",
     "yearFilterHint": "Server-side year filtering for OpenAlex, Semantic Scholar, PubMed, and bioRxiv; client-side for arXiv, DBLP, and Crossref.",
-    "selectedCount": "{{count}} active",
     "importModal": {
       "tabSearch": "Search Providers",
       "queryPlaceholder": "Search papers across DBLP, arXiv, OpenAlex, PubMed, bioRxiv…",
@@ -2538,7 +2538,6 @@
     "modalTitle": "Scoped Cross-Session Agent Memory",
     "modalSubtitle": "Persist verified hypotheses, dataset schemas, learner weakness profiles, and preferences across sessions.",
     "scopes": {
-      "all": "Active + Global",
       "global": "Global",
       "course": "Course",
       "research_project": "Research Project"
@@ -2583,7 +2582,6 @@
     "accessCount": "Recalled {{count}}x"
   },
   "epistemic": {
-    "label": "Epistemic Track",
     "explorationShort": "Exploration",
     "groundedShort": "Grounded",
     "explorationDesc": "Encourages bold hypotheses tagged [Hypothesis] while blocking fabricated DOIs and fake citation/fact IDs.",
@@ -2642,19 +2640,7 @@
     "launchAdvisorCta": "Launch Design Advisor",
     "launchDatasetCta": "Launch Dataset Architect",
     "launchExperimentCta": "Launch Experiment Analyst",
-    "launchDrafterCta": "Draft Manuscript",
-    "launchAuditorCta": "Run Claim Auditor",
-    "agents": {
-      "socratic-coach": "Socratic Coach",
-      "feynman-examiner": "Feynman Examiner",
-      "misconception-diagnostician": "Misconception Diagnostician",
-      "literature-scout": "Literature Scout",
-      "research-design-advisor": "Research Design Advisor",
-      "dataset-architect": "Dataset Architect",
-      "experiment-analyst": "Experiment Analyst",
-      "manuscript-drafter": "Manuscript Drafter",
-      "claim-citation-auditor": "Claim & Citation Auditor"
-    }
+    "launchAuditorCta": "Run Claim Auditor"
   },
   "researchDataset": {
     "title": "Dataset Architecture & Curation Ledger",

@@ -28,8 +28,6 @@ export interface ResearchStageMeta {
   status: StageCompletionStatus;
 }
 
-export const STAGE_IDS: readonly ResearchStageId[] = [1, 2, 3, 4, 5] as const;
-
 export const STAGE_PRIMARY_TAB: Record<ResearchStageId, ProjectTab> = {
   1: "papers",
   2: "scout",

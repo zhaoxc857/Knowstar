@@ -50,7 +50,7 @@ function notifyTaskAgentStreamListeners() {
   }
 }
 
-export function applyAgentStreamPayloadToTaskStore(payload: AgentStreamPayload): void {
+function applyAgentStreamPayloadToTaskStore(payload: AgentStreamPayload): void {
   const taskId = payload.taskId?.trim();
   if (!taskId) return;
   const prev = taskAgentStreams.get(taskId) ?? null;
@@ -65,7 +65,7 @@ export function applyAgentStreamPayloadToTaskStore(payload: AgentStreamPayload):
   notifyTaskAgentStreamListeners();
 }
 
-export function clearTaskAgentStream(taskId: string): void {
+function clearTaskAgentStream(taskId: string): void {
   if (taskAgentStreams.delete(taskId)) {
     notifyTaskAgentStreamListeners();
   }
@@ -335,7 +335,7 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   }
 }
 
-export function useTaskEventsListener(): void {
+function useTaskEventsListener(): void {
   const qc = useQueryClient();
 
   useEffect(() => {

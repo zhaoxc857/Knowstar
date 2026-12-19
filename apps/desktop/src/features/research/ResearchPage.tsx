@@ -88,7 +88,7 @@ const CITATION_FORMATS: readonly CitationExportFormat[] = [
   "gbt7714",
 ] as const;
 
-export const LIBRARY_PAGE_SIZE = 20;
+const LIBRARY_PAGE_SIZE = 20;
 
 function sanitizeHttpPaperUrl(url: string | null | undefined): string | null {
   if (!isSafePaperUrl(url)) return null;

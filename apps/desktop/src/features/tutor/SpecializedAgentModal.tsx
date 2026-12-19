@@ -44,7 +44,7 @@ import {
 import { useErrorText } from "@/lib/errors";
 import type { ResolvedChunk, TutorMessage } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
-import { AgentMemoryModal } from "./AgentMemoryModal";
+import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { CitationList } from "./CitationList";
 import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
 

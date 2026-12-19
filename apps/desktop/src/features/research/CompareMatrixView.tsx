@@ -22,7 +22,7 @@ interface ParsedMarkdownTable {
   remainingMd: string;
 }
 
-export function splitMarkdownTableRow(line: string): string[] {
+function splitMarkdownTableRow(line: string): string[] {
   let trimmed = line.trim();
   if (trimmed.startsWith("|")) {
     trimmed = trimmed.slice(1);

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import i18n from "@/i18n";
 import zhCN from "@/locales/zh-CN.json";
 import enUS from "@/locales/en-US.json";
 
@@ -26,5 +27,15 @@ describe("i18n resources", () => {
     for (const key of zhKeys) {
       expect(placeholders(enUS, key), key).toEqual(placeholders(zhCN, key));
     }
+  });
+
+  it("lazy-loads inactive locale on changeLanguage and switches back cleanly", async () => {
+    await i18n.changeLanguage("en-US");
+    expect(i18n.language).toBe("en-US");
+    expect(i18n.t("home.welcome")).toBe("Welcome to KnowStar");
+
+    await i18n.changeLanguage("zh-CN");
+    expect(i18n.language).toBe("zh-CN");
+    expect(i18n.t("home.welcome")).toBe("欢迎使用 KnowStar");
   });
 });

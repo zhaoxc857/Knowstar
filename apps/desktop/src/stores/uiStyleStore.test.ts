@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   completeExpiredPomodoroIfNeeded,
   DEFAULT_UI_STYLE_STATE,
+  FOCUS_TELEMETRY_STORAGE_KEY,
   formatPomodoroClock,
+  getFocusTelemetrySnapshot,
   getUiStyleSnapshot,
   resetBentoWidgets,
   resetPomodoro,
@@ -27,6 +29,7 @@ describe("uiStyleStore", () => {
     cleanup();
     vi.useRealTimers();
     window.localStorage.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage.removeItem(FOCUS_TELEMETRY_STORAGE_KEY);
     delete document.documentElement.dataset.widgetStyle;
     delete document.documentElement.dataset.chromeLayout;
     delete document.documentElement.dataset.zenPeek;
@@ -185,5 +188,34 @@ describe("uiStyleStore", () => {
     });
     expect(result.current.pomodoro.status).toBe("idle");
     expect(result.current.formattedClock).toBe("15:00");
+  });
+
+  it("shares a single 1s Pomodoro ticker across multiple mounted consumers and records focus telemetry on expiry", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 13, 10, 0, 0));
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+
+    const first = renderHook(() => usePomodoroCountdown());
+    const second = renderHook(() => usePomodoroCountdown());
+
+    act(() => {
+      selectPomodoroPreset(15);
+      startPausePomodoro(Date.now());
+    });
+
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(15 * 60 * 1000);
+    });
+
+    expect(first.result.current.pomodoro.status).toBe("completed");
+    expect(second.result.current.pomodoro.status).toBe("completed");
+    expect(first.result.current.todayCompletedSessions).toBe(1);
+    expect(getFocusTelemetrySnapshot().byDate["2026-12-13"]).toEqual({
+      minutes: 15,
+      sessions: 1,
+    });
+    setIntervalSpy.mockRestore();
   });
 });

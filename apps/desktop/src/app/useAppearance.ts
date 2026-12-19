@@ -9,8 +9,8 @@ import {
   type WorkshopWallpaperItem,
 } from "@/lib/ipc";
 
-export const APPEARANCE_KEY = ["appearance"] as const;
-export const WALLPAPERS_KEY = ["wallpapers"] as const;
+const APPEARANCE_KEY = ["appearance"] as const;
+const WALLPAPERS_KEY = ["wallpapers"] as const;
 export const WORKSHOP_SCAN_KEY = ["wallpaperEngineScan"] as const;
 export const APPEARANCE_DEBOUNCE_MS = 200;
 
@@ -159,7 +159,7 @@ export const THEME_PRESETS: readonly ThemePresetDef[] = [
   },
 ] as const;
 
-export function getPresetDef(id: ThemePresetId): ThemePresetDef {
+function getPresetDef(id: ThemePresetId): ThemePresetDef {
   return THEME_PRESETS.find((p) => p.id === id) ?? THEME_PRESETS[0];
 }
 

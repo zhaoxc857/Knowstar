@@ -77,7 +77,7 @@ function loadLearningSubnavOpen(): boolean {
   }
 }
 
-export function isLearningHubPath(pathname: string): boolean {
+function isLearningHubPath(pathname: string): boolean {
   return (
     pathname.startsWith("/courses") ||
     pathname.startsWith("/files") ||

@@ -20,7 +20,7 @@ export interface LearningSpaceTabDef {
   icon: typeof BookOpen;
 }
 
-export const LEARNING_SPACE_TABS: readonly LearningSpaceTabDef[] = [
+const LEARNING_SPACE_TABS: readonly LearningSpaceTabDef[] = [
   {
     id: "courses",
     to: "/courses",

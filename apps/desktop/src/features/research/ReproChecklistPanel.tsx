@@ -9,7 +9,7 @@ import { useErrorText } from "@/lib/errors";
 import { api, type PaperView, type ReproChecklistItem } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
-export function parseReproChecklist(raw: string | null | undefined): ReproChecklistItem[] {
+function parseReproChecklist(raw: string | null | undefined): ReproChecklistItem[] {
   if (!raw || !raw.trim()) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;

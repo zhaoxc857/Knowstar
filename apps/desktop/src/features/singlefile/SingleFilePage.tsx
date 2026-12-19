@@ -14,35 +14,26 @@ import {
 } from "lucide-react";
 import { Link, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
-import { GenerationPanel } from "@/components/GenerationPanel";
-import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
+import {
+  invalidateMaterialScopeQueries,
+  LearningWorkspacePanels,
+  LearningWorkspaceTabs,
+  SHARED_LEARNING_WORKSPACE_TABS,
+  type OpenPracticeOptions,
+} from "@/components/learning/LearningWorkspaceTabs";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
-import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
-import { PracticePanel } from "@/features/practice/PracticePanel";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
-import { ReviewPanel } from "@/features/review/ReviewPanel";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
-import { api, type Material, type QuestionSource } from "@/lib/ipc";
+import { api, type Material } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
-const SINGLE_FILE_TABS = [
-  "files",
-  "preview",
-  "generate",
-  "knowledgePoints",
-  "artifacts",
-  "practice",
-  "mistakes",
-  "review",
-] as const;
+const SINGLE_FILE_TABS = ["files", ...SHARED_LEARNING_WORKSPACE_TABS] as const;
 type SingleFileTab = (typeof SINGLE_FILE_TABS)[number];
 type FileKindFilter = "all" | "pdf" | "slides" | "docs";
 
@@ -119,29 +110,7 @@ export function SingleFilePage() {
       api.materialMoveToCourse(materialId, targetCourseId),
     onSuccess: async () => {
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["material"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["artifact"] }),
-        qc.invalidateQueries({ queryKey: ["questions"] }),
-        qc.invalidateQueries({ queryKey: ["question"] }),
-        qc.invalidateQueries({ queryKey: ["attempts"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["flashcards"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-        qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSession"] }),
-      ]);
+      await invalidateMaterialScopeQueries(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -151,29 +120,7 @@ export function SingleFilePage() {
     mutationFn: (id: string) => api.materialDelete(id),
     onSuccess: async () => {
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["material"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["artifact"] }),
-        qc.invalidateQueries({ queryKey: ["questions"] }),
-        qc.invalidateQueries({ queryKey: ["question"] }),
-        qc.invalidateQueries({ queryKey: ["attempts"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["flashcards"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-        qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSession"] }),
-      ]);
+      await invalidateMaterialScopeQueries(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -249,34 +196,20 @@ export function SingleFilePage() {
       <LearningSpaceTabs activeTab="files" />
       <PageHeader title={t("files.title")} description={t("files.desc")} />
 
-      <div
-        className="ks-glass-chrome flex gap-1 overflow-x-auto rounded-2xl border p-1.5"
-        data-testid="single-file-tabs"
-      >
-        {SINGLE_FILE_TABS.map((key) => (
-          <button
-            key={key}
-            type="button"
-            data-testid={`single-file-tab-${key}`}
-            onClick={() =>
-              updateWorkspaceParams({
-                tab: key,
-                source: null,
-                questionId: null,
-                kpId: null,
-              })
-            }
-            className={cn(
-              "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
-              activeTab === key
-                ? "ks-glass-pill border border-primary/30 bg-primary/12 font-semibold text-foreground shadow-xs"
-                : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
-            )}
-          >
-            {key === "files" ? t("workspace.tabs.files") : t(`workspace.tabs.${key}`)}
-          </button>
-        ))}
-      </div>
+      <LearningWorkspaceTabs
+        tabs={SINGLE_FILE_TABS}
+        activeTab={activeTab}
+        onSelectTab={(key) =>
+          updateWorkspaceParams({
+            tab: key,
+            source: null,
+            questionId: null,
+            kpId: null,
+          })
+        }
+        containerTestId="single-file-tabs"
+        tabTestIdPrefix="single-file-tab"
+      />
 
       {activeTab === "files" && (
         <>
@@ -690,86 +623,23 @@ export function SingleFilePage() {
                 </Select>
               </div>
 
-              {activeMaterial && activeTab === "preview" && (
-                <PreviewPanel
-                  key={activeMaterial.id}
+              {activeMaterial && (
+                <LearningWorkspacePanels
+                  activeTab={activeTab}
                   scopeKind="material"
                   scopeId={activeMaterial.id}
                   materialId={activeMaterial.id}
                   courseId={activeMaterial.courseId}
                   materials={[activeMaterial]}
-                  onOpenPractice={(source) =>
-                    updateWorkspaceParams({
-                      tab: "practice",
-                      materialId: activeMaterial.id,
-                      source: source ?? null,
-                      questionId: null,
-                      kpId: null,
-                    })
-                  }
-                />
-              )}
-              {activeMaterial && activeTab === "generate" && (
-                <GenerationPanel
-                  key={activeMaterial.id}
-                  scopeKind="material"
-                  scopeId={activeMaterial.id}
-                  materials={[activeMaterial]}
-                />
-              )}
-              {activeMaterial && activeTab === "knowledgePoints" && (
-                <KnowledgePointsPanel key={activeMaterial.id} materialId={activeMaterial.id} />
-              )}
-              {activeMaterial && activeTab === "artifacts" && (
-                <ArtifactsPanel key={activeMaterial.id} materialId={activeMaterial.id} />
-              )}
-              {activeMaterial && activeTab === "practice" && (
-                <PracticePanel
-                  key={activeMaterial.id}
-                  scopeKind="material"
-                  scopeId={activeMaterial.id}
-                  materialId={activeMaterial.id}
-                  courseId={activeMaterial.courseId}
-                  materials={[activeMaterial]}
-                  initialSource={(searchParams.get("source") as QuestionSource | null) ?? null}
-                  initialQuestionId={searchParams.get("questionId")}
-                  initialKpId={searchParams.get("kpId")}
-                />
-              )}
-              {activeMaterial && activeTab === "mistakes" && (
-                <MistakesPanel
-                  key={activeMaterial.id}
-                  scopeKind="material"
-                  scopeId={activeMaterial.id}
-                  materialId={activeMaterial.id}
-                  courseId={activeMaterial.courseId}
-                  materials={[activeMaterial]}
-                  onOpenPractice={(opts) =>
+                  searchParams={searchParams}
+                  panelKey={activeMaterial.id}
+                  onOpenPractice={(opts?: OpenPracticeOptions) =>
                     updateWorkspaceParams({
                       tab: "practice",
                       materialId: activeMaterial.id,
                       source: opts?.source ?? null,
                       questionId: opts?.questionId ?? null,
-                      kpId: null,
-                    })
-                  }
-                />
-              )}
-              {activeMaterial && activeTab === "review" && (
-                <ReviewPanel
-                  key={activeMaterial.id}
-                  scopeKind="material"
-                  scopeId={activeMaterial.id}
-                  materialId={activeMaterial.id}
-                  courseId={activeMaterial.courseId}
-                  materials={[activeMaterial]}
-                  onOpenPractice={(opts) =>
-                    updateWorkspaceParams({
-                      tab: "practice",
-                      materialId: activeMaterial.id,
                       kpId: opts?.kpId ?? null,
-                      source: null,
-                      questionId: null,
                     })
                   }
                 />

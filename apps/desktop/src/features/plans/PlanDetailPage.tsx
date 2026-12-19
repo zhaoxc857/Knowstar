@@ -3,35 +3,23 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, BookOpenCheck, CalendarCheck, ExternalLink, FileText, Sparkles } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { ArtifactsPanel } from "@/components/ArtifactsPanel";
 import { EmptyState, PageHeader } from "@/components/common";
-import { GenerationPanel } from "@/components/GenerationPanel";
-import { KnowledgePointsPanel } from "@/components/KnowledgePointsPanel";
+import {
+  LearningWorkspacePanels,
+  LearningWorkspaceTabs,
+  SHARED_LEARNING_WORKSPACE_TABS,
+  type OpenPracticeOptions,
+} from "@/components/learning/LearningWorkspaceTabs";
 import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SearchPanel } from "@/components/SearchPanel";
-import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
 import { PlanSchedulePanel } from "@/features/plans/PlanSchedulePanel";
-import { PracticePanel } from "@/features/practice/PracticePanel";
-import { PreviewPanel } from "@/features/preview/PreviewPanel";
-import { ReviewPanel } from "@/features/review/ReviewPanel";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
-import { api, type QuestionSource } from "@/lib/ipc";
-import { cn } from "@/lib/utils";
+import { api } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
-const PLAN_TABS = [
-  "materials",
-  "preview",
-  "generate",
-  "knowledgePoints",
-  "artifacts",
-  "practice",
-  "mistakes",
-  "review",
-  "schedule",
-] as const;
+const PLAN_TABS = ["materials", ...SHARED_LEARNING_WORKSPACE_TABS, "schedule"] as const;
 type PlanTab = (typeof PLAN_TABS)[number];
 
 export function PlanDetailPage() {
@@ -155,27 +143,13 @@ export function PlanDetailPage() {
         </Badge>
       </div>
 
-      <div
-        className="ks-glass-chrome flex gap-1 overflow-x-auto rounded-2xl border p-1.5"
-        data-testid="plan-detail-tabs"
-      >
-        {PLAN_TABS.map((key) => (
-          <button
-            key={key}
-            type="button"
-            data-testid={`plan-tab-${key}`}
-            onClick={() => setSearchParams({ tab: key }, { replace: true })}
-            className={cn(
-              "shrink-0 whitespace-nowrap rounded-xl px-3.5 py-1.5 text-sm transition-all",
-              activeTab === key
-                ? "ks-glass-pill border border-primary/30 bg-primary/12 font-semibold text-foreground shadow-xs"
-                : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
-            )}
-          >
-            {t(`workspace.tabs.${key}`)}
-          </button>
-        ))}
-      </div>
+      <LearningWorkspaceTabs
+        tabs={PLAN_TABS}
+        activeTab={activeTab}
+        onSelectTab={(key) => setSearchParams({ tab: key }, { replace: true })}
+        containerTestId="plan-detail-tabs"
+        tabTestIdPrefix="plan-tab"
+      />
 
       {activeTab === "materials" && (
         <div className="grid gap-6 lg:grid-cols-3">
@@ -226,79 +200,23 @@ export function PlanDetailPage() {
         </div>
       )}
 
-      {activeTab === "preview" && (
-        <PreviewPanel
-          scopeKind="plan"
-          scopeId={plan.id}
-          planId={plan.id}
-          courseId={plan.courseId}
-          materials={linkedMaterials}
-          onOpenPractice={(source) =>
-            setSearchParams(
-              source ? { tab: "practice", source } : { tab: "practice" },
-              { replace: true },
-            )
-          }
-        />
-      )}
-
-      {activeTab === "generate" && (
-        <GenerationPanel scopeKind="plan" scopeId={plan.id} materials={linkedMaterials} />
-      )}
-
-      {activeTab === "knowledgePoints" && (
-        <KnowledgePointsPanel
-          courseId={plan.courseId ?? undefined}
-          materialIds={plan.materialIds}
-        />
-      )}
-
-      {activeTab === "artifacts" && <ArtifactsPanel planId={plan.id} />}
-
-      {activeTab === "practice" && (
-        <PracticePanel
-          scopeKind="plan"
-          scopeId={plan.id}
-          planId={plan.id}
-          courseId={plan.courseId}
-          materialIds={plan.materialIds}
-          materials={linkedMaterials}
-          initialSource={(searchParams.get("source") as QuestionSource | null) ?? null}
-          initialQuestionId={searchParams.get("questionId")}
-          initialKpId={searchParams.get("kpId")}
-        />
-      )}
-
-      {activeTab === "mistakes" && (
-        <MistakesPanel
-          scopeKind="plan"
-          scopeId={plan.id}
-          planId={plan.id}
-          courseId={plan.courseId}
-          materials={linkedMaterials}
-          onOpenPractice={(opts) => {
-            const next: Record<string, string> = { tab: "practice" };
-            if (opts?.source) next.source = opts.source;
-            if (opts?.questionId) next.questionId = opts.questionId;
-            setSearchParams(next, { replace: true });
-          }}
-        />
-      )}
-
-      {activeTab === "review" && (
-        <ReviewPanel
-          scopeKind="plan"
-          scopeId={plan.id}
-          planId={plan.id}
-          courseId={plan.courseId}
-          materials={linkedMaterials}
-          onOpenPractice={(opts) => {
-            const next: Record<string, string> = { tab: "practice" };
-            if (opts?.kpId) next.kpId = opts.kpId;
-            setSearchParams(next, { replace: true });
-          }}
-        />
-      )}
+      <LearningWorkspacePanels
+        activeTab={activeTab}
+        scopeKind="plan"
+        scopeId={plan.id}
+        planId={plan.id}
+        courseId={plan.courseId}
+        materialIds={plan.materialIds}
+        materials={linkedMaterials}
+        searchParams={searchParams}
+        onOpenPractice={(opts?: OpenPracticeOptions) => {
+          const next: Record<string, string> = { tab: "practice" };
+          if (opts?.source) next.source = opts.source;
+          if (opts?.questionId) next.questionId = opts.questionId;
+          if (opts?.kpId) next.kpId = opts.kpId;
+          setSearchParams(next, { replace: true });
+        }}
+      />
 
       {activeTab === "schedule" && <PlanSchedulePanel plan={plan} />}
 

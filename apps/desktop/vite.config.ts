@@ -1,14 +1,30 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath, URL } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
 
+function stripLegacyKatexFontsPlugin(): Plugin {
+  return {
+    name: "knowstar-strip-legacy-katex-fonts",
+    enforce: "pre",
+    transform(code, id) {
+      const cleanId = id.split("?")[0].replace(/\\/g, "/");
+      if (!cleanId.endsWith("katex/dist/katex.min.css")) return null;
+      const transformed = code.replace(
+        /,url\(["']?fonts\/[^"')]+?\.woff["']?\)\s*format\(["']woff["']\)|,url\(["']?fonts\/[^"')]+?\.ttf["']?\)\s*format\(["']truetype["']\)/g,
+        "",
+      );
+      return { code: transformed, map: null };
+    },
+  };
+}
+
 // https://v2.tauri.app/start/frontend/vite/
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), stripLegacyKatexFontsPlugin()],
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },

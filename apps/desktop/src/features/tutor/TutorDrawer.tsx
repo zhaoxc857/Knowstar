@@ -13,7 +13,7 @@ import type { AgentMemoryScope } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import { api, type ResolvedChunk, type TutorSession } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
-import { AgentMemoryModal } from "./AgentMemoryModal";
+import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { TutorChatPane, type QuickPromptItem } from "./TutorChatPane";
 import { useTutorStream } from "./useTutorStream";
 

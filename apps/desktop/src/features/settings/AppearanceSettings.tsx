@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   Check,
   ChevronDown,
@@ -22,8 +22,7 @@ import { useTranslation } from "react-i18next";
 import { useWallpaperPowerSave } from "@/app/AppearanceProvider";
 import { useSettings } from "@/app/useSettings";
 import {
-  APPEARANCE_KEY,
-  applyAppearanceToDocument,
+  APPEARANCE_DEBOUNCE_MS,
   BUILTIN_WALLPAPERS,
   isVideoWallpaperRecord,
   resolveWorkshopItemType,
@@ -46,7 +45,6 @@ import { useErrorText } from "@/lib/errors";
 import {
   api,
   getKsMediaUrl,
-  type AppearanceSettings as AppearanceSettingsModel,
   type ThemePresetId,
   type WallpaperFit,
   type WallpaperRecord,
@@ -64,7 +62,6 @@ const ACCENT_SWATCHES = [
 ] as const;
 
 const WALLPAPER_FITS: readonly WallpaperFit[] = ["cover", "contain", "fill"] as const;
-const APPEARANCE_DEBOUNCE_MS = 200;
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -75,7 +72,6 @@ function formatFileSize(bytes: number): string {
 export function AppearanceSettings() {
   const { t } = useTranslation();
   const errorText = useErrorText();
-  const qc = useQueryClient();
   const { update: updateSettings } = useSettings();
   const {
     appearance,
@@ -83,6 +79,7 @@ export function AppearanceSettings() {
     isLoading: isAppearanceLoading,
     isImportingWallpaper,
     isDeletingWallpaper,
+    updateAppearance,
     applyThemePreset,
     resetAppearance,
     importWallpaper,
@@ -99,88 +96,6 @@ export function AppearanceSettings() {
     () => appearance.wallpaperKind === "workshop" || Boolean(appearance.workshopCustomDir),
   );
   const [showAdvancedGlass, setShowAdvancedGlass] = useState(false);
-
-  const debounceTimerRef = useRef<number | null>(null);
-  const saveSeqRef = useRef(0);
-  const latestDraftRef = useRef<AppearanceSettingsModel | null>(null);
-
-  const cancelPendingDebounce = useCallback(() => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
-    latestDraftRef.current = null;
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-        debounceTimerRef.current = null;
-        const pending = latestDraftRef.current;
-        latestDraftRef.current = null;
-        if (pending) {
-          void api.appearanceSet(pending).catch(() => {});
-        }
-      }
-    };
-  }, []);
-
-  const persistAppearanceGuarded = useCallback(
-    async (next: AppearanceSettingsModel, seq: number) => {
-      try {
-        const saved = (await api.appearanceSet(next)) ?? next;
-        if (seq !== saveSeqRef.current) return;
-        latestDraftRef.current = null;
-        qc.setQueryData(APPEARANCE_KEY, saved);
-        applyAppearanceToDocument(saved);
-      } catch {
-        // Ignore transient save errors while preserving current preview or allowing next retry
-      }
-    },
-    [qc],
-  );
-
-  const commitAppearanceImmediate = useCallback(
-    (patch: Partial<AppearanceSettingsModel>) => {
-      cancelPendingDebounce();
-      const seq = ++saveSeqRef.current;
-      const base =
-        qc.getQueryData<AppearanceSettingsModel>(APPEARANCE_KEY) ?? appearance;
-      const next: AppearanceSettingsModel = { ...base, ...patch };
-      void qc.cancelQueries({ queryKey: APPEARANCE_KEY });
-      qc.setQueryData(APPEARANCE_KEY, next);
-      applyAppearanceToDocument(next);
-      void persistAppearanceGuarded(next, seq);
-      return next;
-    },
-    [appearance, cancelPendingDebounce, persistAppearanceGuarded, qc],
-  );
-
-  const previewAndDebounceAppearance = useCallback(
-    (patch: Partial<AppearanceSettingsModel>) => {
-      const base =
-        latestDraftRef.current ??
-        qc.getQueryData<AppearanceSettingsModel>(APPEARANCE_KEY) ??
-        appearance;
-      const next: AppearanceSettingsModel = { ...base, ...patch };
-      latestDraftRef.current = next;
-      const seq = ++saveSeqRef.current;
-      void qc.cancelQueries({ queryKey: APPEARANCE_KEY });
-      qc.setQueryData(APPEARANCE_KEY, next);
-      applyAppearanceToDocument(next);
-
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
-        void persistAppearanceGuarded(next, seq);
-      }, APPEARANCE_DEBOUNCE_MS);
-      return next;
-    },
-    [appearance, persistAppearanceGuarded, qc],
-  );
 
   const fitId = useId();
   const highContrastId = useId();
@@ -205,16 +120,12 @@ export function AppearanceSettings() {
   });
 
   const handleSelectPreset = (presetId: ThemePresetId) => {
-    cancelPendingDebounce();
-    saveSeqRef.current += 1;
     applyThemePreset(presetId, (polarity) => {
       updateSettings({ theme: polarity });
     });
   };
 
   const handleResetDefaults = () => {
-    cancelPendingDebounce();
-    saveSeqRef.current += 1;
     resetAppearance();
   };
 
@@ -237,7 +148,7 @@ export function AppearanceSettings() {
 
       const record = await importWallpaper(filePath.trim());
       if (record) {
-        commitAppearanceImmediate({
+        updateAppearance({
           themePreset: "custom",
           wallpaperKind: "local",
           wallpaperId: record.id,
@@ -283,7 +194,7 @@ export function AppearanceSettings() {
       if (typeof dirPath !== "string" || !dirPath.trim()) return;
       const trimmed = dirPath.trim();
       const prevDir = customWorkshopDir;
-      commitAppearanceImmediate({ workshopCustomDir: trimmed });
+      updateAppearance({ workshopCustomDir: trimmed });
       if (!hasRequestedScan) {
         setHasRequestedScan(true);
       } else if (prevDir === trimmed) {
@@ -295,7 +206,7 @@ export function AppearanceSettings() {
   };
 
   const handleApplyWorkshopItem = (item: WorkshopWallpaperItem) => {
-    commitAppearanceImmediate({
+    updateAppearance({
       themePreset: "custom",
       wallpaperKind: "workshop",
       wallpaperId: item.id,
@@ -412,7 +323,7 @@ export function AppearanceSettings() {
               variant={appearance.wallpaperKind === "none" ? "secondary" : "outline"}
               data-testid="appearance-wallpaper-none"
               onClick={() =>
-                commitAppearanceImmediate({
+                updateAppearance({
                   themePreset: "custom",
                   wallpaperKind: "none",
                   wallpaperId: null,
@@ -466,7 +377,7 @@ export function AppearanceSettings() {
                     data-testid={`appearance-builtin-wp-${wp.id}`}
                     aria-pressed={selected}
                     onClick={() =>
-                      commitAppearanceImmediate({
+                      updateAppearance({
                         themePreset: "custom",
                         wallpaperKind: "builtin",
                         wallpaperId: wp.id,
@@ -513,7 +424,7 @@ export function AppearanceSettings() {
                     className="h-7 w-28 text-xs"
                     value={appearance.wallpaperFit}
                     onChange={(e) =>
-                      commitAppearanceImmediate({
+                      updateAppearance({
                         wallpaperFit: e.target.value as WallpaperFit,
                       })
                     }
@@ -554,7 +465,7 @@ export function AppearanceSettings() {
                         type="button"
                         className="min-w-0 flex-1 text-left"
                         onClick={() =>
-                          commitAppearanceImmediate({
+                          updateAppearance({
                             themePreset: "custom",
                             wallpaperKind: "local",
                             wallpaperId: wp.id,
@@ -802,10 +713,13 @@ export function AppearanceSettings() {
                 data-testid="appearance-glass-opacity"
                 value={appearance.glassOpacity}
                 onChange={(e) =>
-                  previewAndDebounceAppearance({
-                    themePreset: "custom",
-                    glassOpacity: Number(e.target.value),
-                  })
+                  updateAppearance(
+                    {
+                      themePreset: "custom",
+                      glassOpacity: Number(e.target.value),
+                    },
+                    { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                  )
                 }
                 className="w-full accent-primary"
               />
@@ -828,10 +742,13 @@ export function AppearanceSettings() {
                 data-testid="appearance-glass-blur"
                 value={appearance.glassBlurPx}
                 onChange={(e) =>
-                  previewAndDebounceAppearance({
-                    themePreset: "custom",
-                    glassBlurPx: Number(e.target.value),
-                  })
+                  updateAppearance(
+                    {
+                      themePreset: "custom",
+                      glassBlurPx: Number(e.target.value),
+                    },
+                    { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                  )
                 }
                 className="w-full accent-primary"
               />
@@ -854,10 +771,13 @@ export function AppearanceSettings() {
                 data-testid="appearance-wallpaper-dim"
                 value={appearance.wallpaperDim}
                 onChange={(e) =>
-                  previewAndDebounceAppearance({
-                    themePreset: "custom",
-                    wallpaperDim: Number(e.target.value),
-                  })
+                  updateAppearance(
+                    {
+                      themePreset: "custom",
+                      wallpaperDim: Number(e.target.value),
+                    },
+                    { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                  )
                 }
                 className="w-full accent-primary"
               />
@@ -886,10 +806,13 @@ export function AppearanceSettings() {
                   data-testid="appearance-glass-saturate"
                   value={appearance.glassSaturatePct}
                   onChange={(e) =>
-                    previewAndDebounceAppearance({
-                      themePreset: "custom",
-                      glassSaturatePct: Number(e.target.value),
-                    })
+                    updateAppearance(
+                      {
+                        themePreset: "custom",
+                        glassSaturatePct: Number(e.target.value),
+                      },
+                      { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                    )
                   }
                   className="w-full accent-primary"
                 />
@@ -912,10 +835,13 @@ export function AppearanceSettings() {
                   data-testid="appearance-wallpaper-blur"
                   value={appearance.wallpaperBlurPx}
                   onChange={(e) =>
-                    previewAndDebounceAppearance({
-                      themePreset: "custom",
-                      wallpaperBlurPx: Number(e.target.value),
-                    })
+                    updateAppearance(
+                      {
+                        themePreset: "custom",
+                        wallpaperBlurPx: Number(e.target.value),
+                      },
+                      { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                    )
                   }
                   className="w-full accent-primary"
                 />
@@ -931,7 +857,7 @@ export function AppearanceSettings() {
                     <button
                       type="button"
                       data-testid="appearance-accent-clear"
-                      onClick={() => commitAppearanceImmediate({ accentColor: null })}
+                      onClick={() => updateAppearance({ accentColor: null })}
                       className="text-[11px] text-primary hover:underline"
                     >
                       {t("settings.general.clearBinary")}
@@ -947,7 +873,7 @@ export function AppearanceSettings() {
                         type="button"
                         aria-label={hex}
                         onClick={() =>
-                          commitAppearanceImmediate({ themePreset: "custom", accentColor: hex })
+                          updateAppearance({ themePreset: "custom", accentColor: hex })
                         }
                         className={cn(
                           "size-6 rounded-full border-2 transition-transform hover:scale-110",
@@ -963,10 +889,13 @@ export function AppearanceSettings() {
                     data-testid="appearance-accent-picker"
                     value={appearance.accentColor ?? "#4f46e5"}
                     onChange={(e) =>
-                      previewAndDebounceAppearance({
-                        themePreset: "custom",
-                        accentColor: e.target.value,
-                      })
+                      updateAppearance(
+                        {
+                          themePreset: "custom",
+                          accentColor: e.target.value,
+                        },
+                        { debounceMs: APPEARANCE_DEBOUNCE_MS },
+                      )
                     }
                     className="h-7 w-9 cursor-pointer rounded border border-border bg-transparent p-0.5"
                   />
@@ -986,7 +915,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-high-contrast"
                 checked={appearance.highContrastText}
                 onChange={(e) =>
-                  commitAppearanceImmediate({ highContrastText: e.target.checked })
+                  updateAppearance({ highContrastText: e.target.checked })
                 }
                 className="mt-0.5 size-4 accent-primary"
               />
@@ -1011,7 +940,7 @@ export function AppearanceSettings() {
                 data-testid="appearance-reduced-transparency"
                 checked={appearance.reducedTransparency}
                 onChange={(e) =>
-                  commitAppearanceImmediate({ reducedTransparency: e.target.checked })
+                  updateAppearance({ reducedTransparency: e.target.checked })
                 }
                 className="mt-0.5 size-4 accent-primary"
               />

@@ -1,6 +1,7 @@
 import { ArrowLeft, Brain, FileUp } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
+import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { ExportModal } from "@/components/ExportModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
@@ -17,7 +18,6 @@ import { ResearchProjectReviewTab } from "@/features/research/project/ResearchPr
 import { ResearchProjectSynthesisTab } from "@/features/research/project/ResearchProjectSynthesisTab";
 import { ResearchStageStepper } from "@/features/research/project/ResearchStageStepper";
 import { useResearchProjectWorkspace } from "@/features/research/project/useResearchProjectWorkspace";
-import { AgentMemoryModal } from "@/features/tutor/AgentMemoryModal";
 
 export function ResearchProjectPage() {
   const { projectId } = useParams<{ projectId: string }>();
