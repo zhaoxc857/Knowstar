@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -829,27 +829,47 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
 
     let mut hop2: Vec<(String, String, f64)> = Vec::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT kpp.prereq_kp_id, kpp.strength
-             FROM knowledge_point_prereq kpp
-             JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
-             JOIN course pc ON pc.id = pkp.course_id
-             LEFT JOIN material pm ON pm.id = pkp.material_id
-             WHERE kpp.kp_id = ?1
-               AND kpp.prereq_kp_id != kpp.kp_id
-               AND pkp.deleted_at IS NULL
-               AND pc.deleted_at IS NULL
-               AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
-             ORDER BY kpp.strength DESC, pkp.title ASC",
-        )?;
-        for (parent_id, _) in &hop1 {
-            let rows = stmt.query_map([parent_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+        const HOP2_BATCH_SIZE: usize = 200;
+        let hop1_ids: Vec<String> = hop1.iter().map(|(pid, _)| pid.clone()).collect();
+        let mut hop2_by_parent: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+        for batch in hop1_ids.chunks(HOP2_BATCH_SIZE) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
+                "SELECT kpp.kp_id, kpp.prereq_kp_id, kpp.strength
+                 FROM knowledge_point_prereq kpp
+                 JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
+                 JOIN course pc ON pc.id = pkp.course_id
+                 LEFT JOIN material pm ON pm.id = pkp.material_id
+                 WHERE kpp.kp_id IN ({placeholders})
+                   AND kpp.prereq_kp_id != kpp.kp_id
+                   AND pkp.deleted_at IS NULL
+                   AND pc.deleted_at IS NULL
+                   AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
+                 ORDER BY kpp.strength DESC, pkp.title ASC, pkp.id ASC"
+            );
+            let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                ))
             })?;
             for row in rows {
-                let (grand_id, strength) = row?;
-                if visited.insert(grand_id.clone()) {
-                    hop2.push((parent_id.clone(), grand_id, strength));
+                let (parent_id, grand_id, strength) = row?;
+                hop2_by_parent
+                    .entry(parent_id)
+                    .or_default()
+                    .push((grand_id, strength));
+            }
+        }
+        for (parent_id, _) in &hop1 {
+            if let Some(children) = hop2_by_parent.get(parent_id) {
+                for (grand_id, strength) in children {
+                    if visited.insert(grand_id.clone()) {
+                        hop2.push((parent_id.clone(), grand_id.clone(), *strength));
+                    }
                 }
             }
         }
@@ -1285,12 +1305,12 @@ fn pre_hydrate_session_init(
             pre_hydrated_sections.push(format!(
                 "Cross-KP Transfer / Spot-the-Flaw Defense Context:\n{tc}"
             ));
-            let base_prompt = target_prompt_text.take().unwrap_or_default();
-            target_prompt_text = Some(if base_prompt.is_empty() {
-                tc.clone()
-            } else {
-                format!("{base_prompt}\n\nTransfer Challenge Context:\n{tc}")
-            });
+            if target_prompt_text
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                target_prompt_text = Some(tc.clone());
+            }
         }
     } else if manifest.id == "misconception-diagnostician" {
         if mistake_id.is_none() && scope_type.as_deref() == Some("mistake") {
@@ -1820,6 +1840,11 @@ fn render_agent_prompts(
             } else {
                 state.target_title.as_deref()
             },
+            "transferContext": if state.defense_mode {
+                state.transfer_context.as_deref()
+            } else {
+                None
+            },
             "learnerInput": latest_learner_input,
         })
     };
@@ -1873,10 +1898,7 @@ fn resolve_agent_provider(
     manifest: &AgentManifest,
     session_state: &AgentSessionState,
 ) -> AppResult<ResolvedAgentProvider> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     let role = effective_role_for_turn(manifest, session_state);
 
     let explicit_provider = normalize_opt(session.provider_id.as_deref());
@@ -2195,11 +2217,8 @@ async fn execute_agent_llm_turn(
     let memories_char_budget = (((cw_usize * 6) / 100) * 3).clamp(300, 2_400);
     let tool_output_token_cap = ((cw_usize * 15) / 100).clamp(64, 8_000);
 
-    let (prior_visible, live_variant_status, scoped_memories_block) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let (prior_visible, live_variant_status, scoped_memories_block, used_memory_ids) = {
+        let conn = state.db_read()?;
         let visible = agent_messages_list_visible(&conn, &row.session.id)?;
         let variant_status = if manifest.id == "misconception-diagnostician" {
             if let Some(ref mid) = session_state.mistake_id {
@@ -2210,15 +2229,20 @@ async fn execute_agent_llm_turn(
         } else {
             None
         };
-        let mem_block = crate::tutor::memory::format_memories_for_prompt(
+        let (mem_block, mem_ids) = crate::tutor::memory::select_memories_for_prompt(
             &conn,
             &row.session.scope_type,
             row.session.scope_id.as_deref().unwrap_or(""),
             memories_char_budget,
         )
         .unwrap_or_default();
-        (visible, variant_status, mem_block)
+        (visible, variant_status, mem_block, mem_ids)
     };
+    if !used_memory_ids.is_empty()
+        && let Ok(wconn) = state.db_write()
+    {
+        let _ = crate::tutor::memory::touch_memory_access_counts(&wconn, &used_memory_ids);
+    }
 
     let (system_prompt, mut rendered_user_section) = render_agent_prompts(
         manifest,
@@ -2941,10 +2965,7 @@ pub async fn agent_session_start_with_events(
         let session_lock = acquire_session_turn_mutex(&row.session.id);
         let _turn_guard = session_lock.lock().await;
         let already_opened = {
-            let conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             row = agent_session_get_row(&conn, &row.session.id)?;
             let mut refreshed_state = parse_session_state(&row.state_json, &manifest)?;
             if let Some(ep_mode) = input.epistemic_mode {
@@ -2954,10 +2975,7 @@ pub async fn agent_session_start_with_events(
             !agent_messages_list_visible(&conn, &row.session.id)?.is_empty()
         };
         if already_opened {
-            let conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             build_snapshot(&conn, &row, &manifest, &session_state)
         } else {
             execute_agent_llm_turn(
@@ -2971,26 +2989,24 @@ pub async fn agent_session_start_with_events(
             )
             .await
         }
-    } else {
+    } else if input.epistemic_mode.is_some() {
         let conn = state
             .db
             .lock()
             .map_err(|_| AppError::db("DB lock poisoned"))?;
-        if input.epistemic_mode.is_some() {
-            let updated_json = serde_json::to_string(&session_state)?;
-            agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
-            row = agent_session_get_row(&conn, &row.session.id)?;
-        }
+        let updated_json = serde_json::to_string(&session_state)?;
+        agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
+        row = agent_session_get_row(&conn, &row.session.id)?;
+        build_snapshot(&conn, &row, &manifest, &session_state)
+    } else {
+        let conn = state.db_read()?;
         build_snapshot(&conn, &row, &manifest, &session_state)
     }
 }
 
 #[cfg(test)]
 fn agent_session_get(state: &AppState, session_id: &str) -> AppResult<AgentSessionSnapshot> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     let row = agent_session_get_row(&conn, session_id)?;
     let manifest = resolve_learning_manifest(&row.agent_id)?;
     let session_state = parse_session_state(&row.state_json, &manifest)?;
@@ -3021,10 +3037,7 @@ pub async fn agent_session_send_turn_with_events(
     let finish_audit = input.finish_audit.unwrap_or(false);
 
     let (row, manifest, mut session_state) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let row = agent_session_get_row(&conn, &input.session_id)?;
         let manifest = resolve_learning_manifest(&row.agent_id)?;
         let mut session_state = parse_session_state(&row.state_json, &manifest)?;
@@ -4654,18 +4667,31 @@ mod tests {
         assert!(!sys_audit.contains("Probing Rounds Completed"));
 
         for dm in [false, true] {
+            let mut st_audit = make_state("rubric_audit", dm);
+            let mut st_debrief = make_state("debrief", dm);
+            if dm {
+                st_audit.transfer_context =
+                    Some("Part B Step 3 divides by det(A) without checking invertibility.".to_string());
+                st_debrief.transfer_context = st_audit.transfer_context.clone();
+            }
+            let (sys_dm_audit, usr_dm_audit) =
+                render_agent_prompts(feynman, &st_audit, Some("Done"), None).unwrap();
             let (sys_debrief, usr_debrief) = render_agent_prompts(
                 feynman,
-                &make_state("debrief", dm),
+                &st_debrief,
                 Some("Follow-up question about singular values?"),
                 None,
             )
             .unwrap();
-            if !dm {
-                assert_eq!(
-                    sys_audit, sys_debrief,
-                    "System prompt must remain byte-identical across phases for KV-cache reuse"
-                );
+            assert_eq!(
+                sys_dm_audit, sys_debrief,
+                "System prompt (defense_mode={dm}) must remain byte-identical across phases for KV-cache reuse"
+            );
+            if dm {
+                assert!(usr_dm_audit.contains("Part B Step 3 divides by det(A)"));
+            } else {
+                assert_eq!(sys_audit, sys_debrief);
+                assert!(!usr_dm_audit.contains("Transfer Challenge Artifact Context"));
             }
             assert!(
                 usr_debrief.contains("Do NOT call `record_teachback_evidence` again"),

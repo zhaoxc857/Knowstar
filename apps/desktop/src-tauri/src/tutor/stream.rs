@@ -40,6 +40,98 @@ impl Drop for StreamCleanupGuard {
     }
 }
 
+enum TutorTurnOutcome {
+    Done { cancelled: bool },
+    Error { code: String, message: String },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_tutor_stream_turn(
+    state: &AppState,
+    emitter: &TutorEmitter,
+    stream_id: String,
+    session_id: String,
+    assistant_msg_id: String,
+    raw_content: &str,
+    usage: Option<Usage>,
+    provider_id: &str,
+    model: &str,
+    actual_role: ModelRole,
+    auto_selected_skill_ids: Vec<String>,
+    outcome: TutorTurnOutcome,
+) {
+    let delete_if_empty = match outcome {
+        TutorTurnOutcome::Done { cancelled } => cancelled,
+        TutorTurnOutcome::Error { .. } => true,
+    };
+    let normalized = if raw_content.is_empty() {
+        String::new()
+    } else {
+        normalize_tutor_citations(raw_content)
+    };
+    let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+    let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+    let mut resolved_citations = Vec::new();
+
+    if let Ok(conn) = state.db.lock() {
+        if delete_if_empty && normalized.trim().is_empty() {
+            let _ = delete_message(&conn, &assistant_msg_id);
+        } else {
+            let (resolved, cjson) = resolve_and_serialize_citations(&conn, &normalized)
+                .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+            resolved_citations = resolved;
+            let _ = update_assistant_message(
+                &conn,
+                &assistant_msg_id,
+                &normalized,
+                Some(&cjson),
+                token_in,
+                token_out,
+            );
+            let _ = persist_auto_selected_skills(
+                &conn,
+                &assistant_msg_id,
+                &auto_selected_skill_ids,
+            );
+        }
+        if let Some(ref u) = usage
+            && (u.prompt_tokens > 0 || u.completion_tokens > 0 || !delete_if_empty)
+            && let Err(err) = providers::record_usage(&conn, provider_id, model, actual_role, u)
+        {
+            log::warn!("Failed to record tutor LLM usage: {err}");
+        }
+        let _ = touch_session_updated(&conn, &session_id, &now_iso());
+    }
+
+    if let Ok(mut guard) = state.streams.lock() {
+        guard.remove(&stream_id);
+    }
+
+    match outcome {
+        TutorTurnOutcome::Done { cancelled } => {
+            emitter(TutorStreamEvent::Done(LlmDonePayload {
+                stream_id,
+                session_id,
+                message_id: assistant_msg_id,
+                content: normalized,
+                citations: resolved_citations,
+                usage,
+                cancelled,
+                auto_selected_skill_ids,
+            }));
+        }
+        TutorTurnOutcome::Error { code, message } => {
+            emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                stream_id,
+                session_id,
+                message_id: assistant_msg_id,
+                code,
+                message,
+            }));
+        }
+    }
+}
+
 pub fn tutor_cancel(state: &AppState, stream_id: &str) -> AppResult<()> {
     let trimmed = stream_id.trim();
     if trimmed.is_empty() {
@@ -285,7 +377,7 @@ pub async fn tutor_send_with_emitter(
 
             match selected_res {
                 Ok(selected) if !selected.is_empty() => {
-                    if let Ok(conn) = state.db.lock() {
+                    if let Ok(conn) = state.db_read() {
                         let (applied_auto, resolved_guidance) = resolve_merged_addon_guidance(
                             &conn,
                             &manual_skill_ids,
@@ -564,190 +656,78 @@ pub async fn tutor_send_with_emitter(
         let was_cancelled = cancel.is_cancelled();
 
         if was_cancelled {
-            let normalized = if acc_content.is_empty() {
-                String::new()
-            } else {
-                normalize_tutor_citations(&acc_content)
-            };
             let usage = stream_res.ok().flatten().or(forward_usage);
-            let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-            let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-            let mut resolved_citations = Vec::new();
-
-            if let Ok(conn) = state.db.lock() {
-                if normalized.trim().is_empty() {
-                    let _ = delete_message(&conn, &assistant_msg_id);
-                } else {
-                    let (resolved, cjson) = resolve_and_serialize_citations(&conn, &normalized)
-                        .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
-                    resolved_citations = resolved;
-                    let _ = update_assistant_message(
-                        &conn,
-                        &assistant_msg_id,
-                        &normalized,
-                        Some(&cjson),
-                        token_in,
-                        token_out,
-                    );
-                    let _ = persist_auto_selected_skills(
-                        &conn,
-                        &assistant_msg_id,
-                        &auto_selected_skill_ids,
-                    );
-                }
-                if let Some(ref u) = usage {
-                    let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, u);
-                }
-                let _ = touch_session_updated(&conn, &session.id, &now_iso());
-            }
-
-            emitter(TutorStreamEvent::Done(LlmDonePayload {
-                stream_id: stream_id.clone(),
-                session_id: session.id.clone(),
-                message_id: assistant_msg_id.clone(),
-                content: normalized,
-                citations: resolved_citations,
+            finalize_tutor_stream_turn(
+                &state,
+                &emitter,
+                stream_id,
+                session.id,
+                assistant_msg_id,
+                &acc_content,
                 usage,
-                cancelled: true,
+                &provider_id,
+                &model,
+                actual_role,
                 auto_selected_skill_ids,
-            }));
+                TutorTurnOutcome::Done { cancelled: true },
+            );
             return;
         }
 
         match stream_res {
             Ok(ret_usage) => {
+                let usage = ret_usage.or(forward_usage);
                 if let Some((code, msg)) = forward_err {
-                    let usage = ret_usage.or(forward_usage);
-                    let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-                    let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-                    if let Ok(conn) = state.db.lock() {
-                        if acc_content.trim().is_empty() {
-                            let _ = delete_message(&conn, &assistant_msg_id);
-                        } else {
-                            let normalized = normalize_tutor_citations(&acc_content);
-                            let (_, cjson) = resolve_and_serialize_citations(&conn, &normalized)
-                                .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
-                            let _ = update_assistant_message(
-                                &conn,
-                                &assistant_msg_id,
-                                &normalized,
-                                Some(&cjson),
-                                token_in,
-                                token_out,
-                            );
-                            let _ = persist_auto_selected_skills(
-                                &conn,
-                                &assistant_msg_id,
-                                &auto_selected_skill_ids,
-                            );
-                        }
-                        if let Some(ref u) = usage
-                            && (u.prompt_tokens > 0 || u.completion_tokens > 0)
-                        {
-                            let _ = providers::record_usage(
-                                &conn,
-                                &provider_id,
-                                &model,
-                                actual_role,
-                                u,
-                            );
-                        }
-                        let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                    }
-                    emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                    finalize_tutor_stream_turn(
+                        &state,
+                        &emitter,
                         stream_id,
-                        session_id: session.id,
-                        message_id: assistant_msg_id,
-                        code,
-                        message: msg,
-                    }));
+                        session.id,
+                        assistant_msg_id,
+                        &acc_content,
+                        usage,
+                        &provider_id,
+                        &model,
+                        actual_role,
+                        auto_selected_skill_ids,
+                        TutorTurnOutcome::Error { code, message: msg },
+                    );
                     return;
                 }
 
-                let usage = ret_usage.or(forward_usage);
-                let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-                let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-                let normalized = normalize_tutor_citations(&acc_content);
-
-                let resolved_citations = if let Ok(conn) = state.db.lock() {
-                    let (resolved, cjson) = resolve_and_serialize_citations(&conn, &normalized)
-                        .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
-                    let _ = update_assistant_message(
-                        &conn,
-                        &assistant_msg_id,
-                        &normalized,
-                        Some(&cjson),
-                        token_in,
-                        token_out,
-                    );
-                    let _ = persist_auto_selected_skills(
-                        &conn,
-                        &assistant_msg_id,
-                        &auto_selected_skill_ids,
-                    );
-                    if let Some(ref u) = usage
-                        && let Err(err) =
-                            providers::record_usage(&conn, &provider_id, &model, actual_role, u)
-                    {
-                        log::warn!("Failed to record tutor LLM usage: {err}");
-                    }
-                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                    resolved
-                } else {
-                    Vec::new()
-                };
-
-                emitter(TutorStreamEvent::Done(LlmDonePayload {
+                finalize_tutor_stream_turn(
+                    &state,
+                    &emitter,
                     stream_id,
-                    session_id: session.id,
-                    message_id: assistant_msg_id,
-                    content: normalized,
-                    citations: resolved_citations,
+                    session.id,
+                    assistant_msg_id,
+                    &acc_content,
                     usage,
-                    cancelled: false,
+                    &provider_id,
+                    &model,
+                    actual_role,
                     auto_selected_skill_ids,
-                }));
+                    TutorTurnOutcome::Done { cancelled: false },
+                );
             }
             Err(err) => {
-                let usage = forward_usage;
-                let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-                let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
-                if let Ok(conn) = state.db.lock() {
-                    if acc_content.trim().is_empty() {
-                        let _ = delete_message(&conn, &assistant_msg_id);
-                    } else {
-                        let normalized = normalize_tutor_citations(&acc_content);
-                        let (_, cjson) = resolve_and_serialize_citations(&conn, &normalized)
-                            .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
-                        let _ = update_assistant_message(
-                            &conn,
-                            &assistant_msg_id,
-                            &normalized,
-                            Some(&cjson),
-                            token_in,
-                            token_out,
-                        );
-                        let _ = persist_auto_selected_skills(
-                            &conn,
-                            &assistant_msg_id,
-                            &auto_selected_skill_ids,
-                        );
-                    }
-                    if let Some(ref u) = usage
-                        && (u.prompt_tokens > 0 || u.completion_tokens > 0)
-                    {
-                        let _ =
-                            providers::record_usage(&conn, &provider_id, &model, actual_role, u);
-                    }
-                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                }
-                emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                finalize_tutor_stream_turn(
+                    &state,
+                    &emitter,
                     stream_id,
-                    session_id: session.id,
-                    message_id: assistant_msg_id,
-                    code: err.code.to_string(),
-                    message: err.message,
-                }));
+                    session.id,
+                    assistant_msg_id,
+                    &acc_content,
+                    forward_usage,
+                    &provider_id,
+                    &model,
+                    actual_role,
+                    auto_selected_skill_ids,
+                    TutorTurnOutcome::Error {
+                        code: err.code.to_string(),
+                        message: err.message,
+                    },
+                );
             }
         }
     });

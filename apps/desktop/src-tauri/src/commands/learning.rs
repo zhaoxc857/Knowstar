@@ -184,47 +184,7 @@ pub async fn mistake_read_image(
     state: State<'_, Arc<AppState>>,
     mistake_id: String,
 ) -> AppResult<String> {
-    use base64::Engine as _;
-
-    let raw_path = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        let view = learning::mistake_get(&conn, &mistake_id)?;
-        view.source_image_path
-            .ok_or_else(|| AppError::file_not_found("Mistake has no attached image"))?
-    };
-    let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let root = data_dir.join("mistakes");
-        let canonical_root = std::fs::canonicalize(&root)
-            .map_err(|_| AppError::file_not_found("Mistakes image directory not found"))?;
-        let canonical_file = std::fs::canonicalize(&raw_path)
-            .map_err(|_| AppError::file_not_found("Mistake image file not found"))?;
-        if !canonical_file.starts_with(&canonical_root) {
-            return Err(AppError::invalid_input(
-                "Mistake image path is outside allowed storage root",
-            ));
-        }
-        let bytes = std::fs::read(&canonical_file)?;
-        let ext = canonical_file
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let mime = match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            "gif" => "image/gif",
-            "bmp" => "image/bmp",
-            "tiff" | "tif" => "image/tiff",
-            _ => "image/png",
-        };
-        Ok(format!(
-            "data:{mime};base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&bytes)
-        ))
-    })
-    .await
-    .map_err(|e| AppError::unknown(format!("Mistake image read task failed: {e}")))?
+    learning::mistakes::mistake_read_image_from_state(state.inner(), &mistake_id)
 }
 
 #[tauri::command]

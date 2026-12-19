@@ -177,25 +177,37 @@ pub fn build_prereq_context(
     let metrics = compute_kp_mastery_for_ids(conn, &kp_id_list, now)?;
     let extra_signals = load_tested_signal_kp_ids(conn, &kp_id_list)?;
 
-    let mut out = Vec::with_capacity(raw_kps.len());
-    let mut summary_lines = Vec::new();
-
-    for (kp_id, title, summary) in raw_kps {
-        let mut p_stmt = conn.prepare(
-            "SELECT p.title
+    let mut prereq_titles_map: HashMap<String, Vec<String>> = HashMap::new();
+    for batch in kp_id_list.chunks(PREVIEW_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT kpp.kp_id, p.title
              FROM knowledge_point_prereq kpp
              JOIN knowledge_point p ON p.id = kpp.prereq_kp_id
              JOIN course pc ON pc.id = p.course_id
              LEFT JOIN material pm ON pm.id = p.material_id
-             WHERE kpp.kp_id = ?1
+             WHERE kpp.kp_id IN ({placeholders})
                AND p.deleted_at IS NULL
                AND pc.deleted_at IS NULL
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
-             ORDER BY kpp.strength DESC, p.title ASC",
-        )?;
-        let prereq_titles: Vec<String> = p_stmt
-            .query_map([&kp_id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+             ORDER BY kpp.strength DESC, p.title ASC"
+        );
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut p_stmt = conn.prepare(&sql)?;
+        let rows = p_stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kid, ptitle) = row?;
+            prereq_titles_map.entry(kid).or_default().push(ptitle);
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_kps.len());
+    let mut summary_lines = Vec::new();
+
+    for (kp_id, title, summary) in raw_kps {
+        let prereq_titles = prereq_titles_map.remove(&kp_id).unwrap_or_default();
 
         let metric = metrics.get(&kp_id);
         let past_attempts = metric.map(|m| m.attempt_count).unwrap_or(0);
@@ -416,39 +428,67 @@ pub fn preview_prereq_check(
         });
     }
 
-    // Collect explicit prerequisite KPs required by target KPs.
+    // Collect explicit prerequisite KPs required by target KPs in a batched query,
+    // preserving exact target_kps iteration order and per-target strength/title order.
+    let mut unique_target_ids: Vec<String> = Vec::with_capacity(target_kps.len());
+    let mut seen_targets: HashSet<String> = HashSet::with_capacity(target_kps.len());
+    for (tid, _) in &target_kps {
+        if seen_targets.insert(tid.clone()) {
+            unique_target_ids.push(tid.clone());
+        }
+    }
+
+    let mut prereqs_by_target: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for batch in unique_target_ids.chunks(PREVIEW_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT kpp.kp_id, p.id, p.title
+             FROM knowledge_point_prereq kpp
+             JOIN knowledge_point p ON p.id = kpp.prereq_kp_id
+             JOIN course pc ON pc.id = p.course_id
+             LEFT JOIN material pm ON pm.id = p.material_id
+             WHERE kpp.kp_id IN ({placeholders})
+               AND p.deleted_at IS NULL
+               AND pc.deleted_at IS NULL
+               AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
+             ORDER BY kpp.strength DESC, p.title ASC, p.created_at ASC, p.id ASC"
+        );
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (target_id, pid, ptitle) = row?;
+            prereqs_by_target
+                .entry(target_id)
+                .or_default()
+                .push((pid, ptitle));
+        }
+    }
+
     let mut prereq_required_by: HashMap<String, (String, Vec<String>, Vec<String>)> =
         HashMap::new();
     let mut ordered_prereq_ids: Vec<String> = Vec::new();
     let mut seen_prereq: HashSet<String> = HashSet::new();
 
     for (target_id, target_title) in &target_kps {
-        let mut stmt = conn.prepare(
-            "SELECT p.id, p.title
-             FROM knowledge_point_prereq kpp
-             JOIN knowledge_point p ON p.id = kpp.prereq_kp_id
-             JOIN course pc ON pc.id = p.course_id
-             LEFT JOIN material pm ON pm.id = p.material_id
-             WHERE kpp.kp_id = ?1
-               AND p.deleted_at IS NULL
-               AND pc.deleted_at IS NULL
-               AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
-             ORDER BY kpp.strength DESC, p.title ASC",
-        )?;
-        let rows = stmt.query_map([target_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (pid, ptitle) = row?;
-            if seen_prereq.insert(pid.clone()) {
-                ordered_prereq_ids.push(pid.clone());
-            }
-            let entry = prereq_required_by
-                .entry(pid)
-                .or_insert_with(|| (ptitle, Vec::new(), Vec::new()));
-            if !entry.1.contains(target_id) {
-                entry.1.push(target_id.clone());
-                entry.2.push(target_title.clone());
+        if let Some(prereqs) = prereqs_by_target.get(target_id) {
+            for (pid, ptitle) in prereqs {
+                if seen_prereq.insert(pid.clone()) {
+                    ordered_prereq_ids.push(pid.clone());
+                }
+                let entry = prereq_required_by
+                    .entry(pid.clone())
+                    .or_insert_with(|| (ptitle.clone(), Vec::new(), Vec::new()));
+                if !entry.1.contains(target_id) {
+                    entry.1.push(target_id.clone());
+                    entry.2.push(target_title.clone());
+                }
             }
         }
     }
@@ -477,6 +517,38 @@ pub fn preview_prereq_check(
     let mastery_map = compute_kp_mastery_for_ids(conn, &eval_kp_ids, now)?;
     let extra_signals = load_tested_signal_kp_ids(conn, &eval_kp_ids)?;
 
+    let mut chunks_by_kp: HashMap<String, Vec<String>> = HashMap::new();
+    let mut unique_eval_ids: Vec<String> = Vec::with_capacity(eval_kp_ids.len());
+    let mut seen_eval: HashSet<String> = HashSet::with_capacity(eval_kp_ids.len());
+    for id in &eval_kp_ids {
+        if seen_eval.insert(id.clone()) {
+            unique_eval_ids.push(id.clone());
+        }
+    }
+    for batch in unique_eval_ids.chunks(PREVIEW_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT kpc.kp_id, kpc.chunk_id
+             FROM knowledge_point_chunk kpc
+             JOIN chunk c ON c.id = kpc.chunk_id
+             JOIN material cm ON cm.id = c.material_id
+             JOIN course cmc ON cmc.id = cm.course_id
+             WHERE kpc.kp_id IN ({placeholders})
+               AND cm.deleted_at IS NULL
+               AND cmc.deleted_at IS NULL
+             ORDER BY kpc.relevance DESC, c.ord ASC, kpc.chunk_id ASC"
+        );
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut c_stmt = conn.prepare(&sql)?;
+        let rows = c_stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (kid, cid) = row?;
+            chunks_by_kp.entry(kid).or_default().push(cid);
+        }
+    }
+
     let mut items = Vec::with_capacity(eval_ids.len());
     let mut mastered_count = 0usize;
     let mut needs_review_count = 0usize;
@@ -494,18 +566,7 @@ pub fn preview_prereq_check(
             _ => untested_count += 1,
         }
 
-        let mut c_stmt = conn.prepare(
-            "SELECT kpc.chunk_id
-             FROM knowledge_point_chunk kpc
-             JOIN chunk c ON c.id = kpc.chunk_id
-             JOIN material cm ON cm.id = c.material_id
-             JOIN course cmc ON cmc.id = cm.course_id
-             WHERE kpc.kp_id = ?1 AND cm.deleted_at IS NULL AND cmc.deleted_at IS NULL
-             ORDER BY kpc.relevance DESC",
-        )?;
-        let chunk_ids: Vec<String> = c_stmt
-            .query_map([&kp_id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let chunk_ids = chunks_by_kp.remove(&kp_id).unwrap_or_default();
 
         items.push(PrereqItem {
             kp_id,
@@ -836,5 +897,125 @@ mod tests {
         assert_eq!(rep.overall_status, "ready");
         assert_eq!(rep.mastered_count, 2);
         assert_eq!(rep.untested_count, 0);
+    }
+
+    #[test]
+    fn preview_prereq_check_and_context_batch_over_200_kps_deterministically() {
+        use crate::skills::executor::resolve_scope_context;
+
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("preview_batch_230.db")).unwrap();
+        let now = now_millis();
+        let course = course_create(&conn, "Preview Batch 230 Course", None).unwrap();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_prev_230', ?1, 'pdf', 'M.pdf', 'm.pdf', 'sha', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, title, level, ord, page_start, page_end)
+             VALUES ('sec_prev_230', 'mat_prev_230', 'Sec 1', 1, 0, 1, 10)",
+            [],
+        )
+        .unwrap();
+        for c_idx in 0..3usize {
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES (?1, 'mat_prev_230', 'sec_prev_230', ?2, 1, 1, 'Chunk body', 5)",
+                params![format!("ck_prev_{c_idx}"), c_idx as i64],
+            )
+            .unwrap();
+        }
+
+        // Seed 230 target KPs + 230 prerequisite KPs so both prereq and chunk batch queries cross >200
+        for i in 0..230usize {
+            let tid = format!("kp_tgt_{i:03}");
+            let pid = format!("kp_pre_{i:03}");
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, importance, created_at, updated_at)
+                 VALUES (?1, ?2, 'mat_prev_230', ?3, 'T summary', 5, ?4, ?4),
+                        (?5, ?2, 'mat_prev_230', ?6, 'P summary', 4, ?4, ?4)",
+                params![
+                    tid,
+                    course.id,
+                    format!("Target {i:03}"),
+                    now + (i as i64),
+                    pid,
+                    format!("Prereq {i:03}"),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+                 VALUES (?1, ?2, 0.9)",
+                params![tid, pid],
+            )
+            .unwrap();
+            // Also link target i > 0 to kp_pre_000 with lower strength to verify multi-target ordering
+            if i > 0 && i <= 3 {
+                conn.execute(
+                    "INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+                     VALUES (?1, 'kp_pre_000', 0.5)",
+                    params![tid],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+                 VALUES (?1, 'ck_prev_1', 0.6),
+                        (?1, 'ck_prev_2', 0.95),
+                        (?1, 'ck_prev_0', 0.6)",
+                params![pid],
+            )
+            .unwrap();
+        }
+
+        let rep = preview_prereq_check(&conn, Some(&course.id), None, None, None).unwrap();
+        assert_eq!(rep.target_kp_count, 460);
+        assert_eq!(rep.items.len(), 230);
+        assert_eq!(rep.items[0].kp_id, "kp_pre_000");
+        assert_eq!(
+            rep.items[0].required_by_kp_ids,
+            vec![
+                "kp_tgt_000".to_string(),
+                "kp_tgt_001".to_string(),
+                "kp_tgt_002".to_string(),
+                "kp_tgt_003".to_string(),
+            ]
+        );
+        // Chunk order: relevance DESC (`ck_prev_2` = 0.95), then `c.ord ASC` (`ck_prev_0` ord 0, `ck_prev_1` ord 1)
+        assert_eq!(
+            rep.items[0].chunk_ids,
+            vec![
+                "ck_prev_2".to_string(),
+                "ck_prev_0".to_string(),
+                "ck_prev_1".to_string(),
+            ]
+        );
+        assert_eq!(rep.items[229].kp_id, "kp_pre_229");
+        assert_eq!(
+            rep.items[229].chunk_ids,
+            vec![
+                "ck_prev_2".to_string(),
+                "ck_prev_0".to_string(),
+                "ck_prev_1".to_string(),
+            ]
+        );
+
+        let scope = resolve_scope_context(&conn, "course", &course.id, None).unwrap();
+        let ctx = build_prereq_context(&conn, &scope).unwrap();
+        assert_eq!(ctx.knowledge_points.len(), 60);
+        let t1 = ctx
+            .knowledge_points
+            .iter()
+            .find(|k| k.id == "kp_tgt_001")
+            .unwrap();
+        // Strength 0.9 (`Prereq 001`) comes before strength 0.5 (`Prereq 000`)
+        assert_eq!(
+            t1.prereq_titles,
+            vec!["Prereq 001".to_string(), "Prereq 000".to_string()]
+        );
     }
 }

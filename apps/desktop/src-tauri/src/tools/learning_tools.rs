@@ -342,11 +342,7 @@ impl AgentTool for GetKpMasteryAndPrereqsTool {
         })?;
 
         let (content, structured) = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             let (course_id, title, summary, _) =
                 load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
             let now_ms = now_millis();
@@ -500,11 +496,7 @@ impl AgentTool for GetKpGroundTruthChunksTool {
             .unwrap_or(8);
 
         let (content, structured) = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             let (_, kp_title, kp_summary, _) =
                 load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
 
@@ -1825,11 +1817,7 @@ impl AgentTool for ListPastMistakesForKpTool {
             .unwrap_or(10);
 
         let (content, structured) = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             let (_, kp_title, _, _) = load_active_kp_meta_scoped(&conn, ctx, &args, &kp_id)?;
 
             let mut stmt = conn.prepare(

@@ -407,7 +407,7 @@ pub fn obsidian_vault_list_notes(
     course_id: Option<String>,
 ) -> AppResult<Vec<ObsidianVaultNoteEntry>> {
     let (vault_root, bindings, active_material_ids) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let vault_root = resolve_vault_root(&conn, vault_path.as_deref())?;
         let bindings = load_bindings(&conn)?;
         let mut active_ids = HashSet::new();
@@ -469,7 +469,7 @@ pub async fn obsidian_vault_sync_notes(
     }
 
     let vault_root = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         resolve_vault_root(&conn, req.vault_path.as_deref())?
     };
 

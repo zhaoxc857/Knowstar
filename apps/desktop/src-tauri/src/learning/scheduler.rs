@@ -552,23 +552,10 @@ pub fn plan_generate_schedule_with_locale(
         } = compute_kp_prereqs_and_depths(conn, &kp_ids)?;
         let fsrs_due_map = query_kp_fsrs_due_info(conn, &kp_ids, end_of_today_ms)?;
 
-        let mut kp_course_map: HashMap<String, String> = HashMap::with_capacity(kp_ids.len());
-        for batch in kp_ids.chunks(SCHEDULER_BATCH_SIZE) {
-            let placeholders = vec!["?"; batch.len()].join(", ");
-            let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
-            let sql = format!(
-                "SELECT id, course_id
-                 FROM knowledge_point
-                 WHERE id IN ({placeholders}) AND deleted_at IS NULL"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            for row in stmt.query_map(params_from_iter(bind), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })? {
-                let (kid, cid) = row?;
-                kp_course_map.insert(kid, cid);
-            }
-        }
+        let kp_course_map: HashMap<String, String> = metrics
+            .values()
+            .map(|m| (m.kp_id.clone(), m.course_id.clone()))
+            .collect();
 
         let mut sorted_kps: Vec<&crate::learning::mastery::KpMasteryMetric> =
             metrics.values().collect();
@@ -929,45 +916,50 @@ pub fn plan_daily_tasks_list(
         return Err(AppError::plan_not_found(trimmed));
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.plan_id, sp.title, t.course_id, t.kp_id, kp.title,
-                t.stage, t.title, t.scheduled_date, t.ord, t.completed,
-                t.created_at, t.updated_at
-         FROM plan_daily_task t
-         JOIN study_plan sp ON sp.id = t.plan_id
-         LEFT JOIN course sc ON sc.id = sp.course_id
-         LEFT JOIN course c ON c.id = t.course_id
-         LEFT JOIN knowledge_point kp ON kp.id = t.kp_id AND kp.deleted_at IS NULL
-         LEFT JOIN knowledge_point kp_raw ON kp_raw.id = t.kp_id
-         LEFT JOIN material km ON km.id = kp_raw.material_id
-         WHERE t.plan_id = ?1
-           AND t.deleted_at IS NULL
-           AND sp.deleted_at IS NULL
-           AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)
-           AND (t.course_id IS NULL OR c.deleted_at IS NULL)
-           AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
-         ORDER BY t.scheduled_date ASC, t.ord ASC, t.created_at ASC",
-    )?;
-
-    let rows = stmt.query_map([trimmed], |r| {
-        Ok(PlanDailyTaskView {
-            id: r.get(0)?,
-            plan_id: r.get(1)?,
-            plan_title: r.get(2)?,
-            course_id: r.get(3)?,
-            kp_id: r.get(4)?,
-            kp_title: r.get(5)?,
-            stage: r.get(6)?,
-            title: r.get(7)?,
-            scheduled_date: r.get(8)?,
-            ord: r.get(9)?,
-            completed: r.get::<_, i64>(10)? != 0,
-            created_at: r.get(11)?,
-            updated_at: r.get(12)?,
-        })
-    })?;
+    let sql = format!(
+        "{PLAN_DAILY_TASK_SELECT_PREFIX}
+           AND t.plan_id = ?1
+         ORDER BY t.scheduled_date ASC, t.ord ASC, t.created_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([trimmed], map_plan_daily_task_row)?;
 
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+const PLAN_DAILY_TASK_SELECT_PREFIX: &str =
+    "SELECT t.id, t.plan_id, sp.title, t.course_id, t.kp_id, kp.title,
+            t.stage, t.title, t.scheduled_date, t.ord, t.completed,
+            t.created_at, t.updated_at
+     FROM plan_daily_task t
+     JOIN study_plan sp ON sp.id = t.plan_id
+     LEFT JOIN course sc ON sc.id = sp.course_id
+     LEFT JOIN course c ON c.id = t.course_id
+     LEFT JOIN knowledge_point kp ON kp.id = t.kp_id AND kp.deleted_at IS NULL
+     LEFT JOIN knowledge_point kp_raw ON kp_raw.id = t.kp_id
+     LEFT JOIN material km ON km.id = kp_raw.material_id
+     WHERE t.deleted_at IS NULL
+       AND sp.deleted_at IS NULL
+       AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)
+       AND (t.course_id IS NULL OR c.deleted_at IS NULL)
+       AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))";
+
+fn map_plan_daily_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlanDailyTaskView> {
+    Ok(PlanDailyTaskView {
+        id: r.get(0)?,
+        plan_id: r.get(1)?,
+        plan_title: r.get(2)?,
+        course_id: r.get(3)?,
+        kp_id: r.get(4)?,
+        kp_title: r.get(5)?,
+        stage: r.get(6)?,
+        title: r.get(7)?,
+        scheduled_date: r.get(8)?,
+        ord: r.get(9)?,
+        completed: r.get::<_, i64>(10)? != 0,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
 }
 
 pub fn plan_daily_task_update_status(
@@ -1007,43 +999,9 @@ pub fn plan_daily_task_update_status(
         return Err(AppError::plan_task_not_found(trimmed));
     }
 
+    let select_sql = format!("{PLAN_DAILY_TASK_SELECT_PREFIX} AND t.id = ?1");
     let row: Option<PlanDailyTaskView> = conn
-        .query_row(
-            "SELECT t.id, t.plan_id, sp.title, t.course_id, t.kp_id, kp.title,
-                    t.stage, t.title, t.scheduled_date, t.ord, t.completed,
-                    t.created_at, t.updated_at
-             FROM plan_daily_task t
-             JOIN study_plan sp ON sp.id = t.plan_id
-             LEFT JOIN course sc ON sc.id = sp.course_id
-             LEFT JOIN course c ON c.id = t.course_id
-             LEFT JOIN knowledge_point kp ON kp.id = t.kp_id AND kp.deleted_at IS NULL
-             LEFT JOIN knowledge_point kp_raw ON kp_raw.id = t.kp_id
-             LEFT JOIN material km ON km.id = kp_raw.material_id
-             WHERE t.id = ?1
-               AND t.deleted_at IS NULL
-               AND sp.deleted_at IS NULL
-               AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)
-               AND (t.course_id IS NULL OR c.deleted_at IS NULL)
-               AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))",
-            [trimmed],
-            |r| {
-                Ok(PlanDailyTaskView {
-                    id: r.get(0)?,
-                    plan_id: r.get(1)?,
-                    plan_title: r.get(2)?,
-                    course_id: r.get(3)?,
-                    kp_id: r.get(4)?,
-                    kp_title: r.get(5)?,
-                    stage: r.get(6)?,
-                    title: r.get(7)?,
-                    scheduled_date: r.get(8)?,
-                    ord: r.get(9)?,
-                    completed: r.get::<_, i64>(10)? != 0,
-                    created_at: r.get(11)?,
-                    updated_at: r.get(12)?,
-                })
-            },
-        )
+        .query_row(&select_sql, [trimmed], map_plan_daily_task_row)
         .optional()?;
 
     row.ok_or_else(|| AppError::plan_task_not_found(trimmed))
@@ -1059,43 +1017,13 @@ pub fn home_today_tasks(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| Local::now().date_naive().format("%Y-%m-%d").to_string());
 
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.plan_id, sp.title, t.course_id, t.kp_id, kp.title,
-                t.stage, t.title, t.scheduled_date, t.ord, t.completed,
-                t.created_at, t.updated_at
-         FROM plan_daily_task t
-         JOIN study_plan sp ON sp.id = t.plan_id
-         LEFT JOIN course sc ON sc.id = sp.course_id
-         LEFT JOIN course c ON c.id = t.course_id
-         LEFT JOIN knowledge_point kp ON kp.id = t.kp_id AND kp.deleted_at IS NULL
-         LEFT JOIN knowledge_point kp_raw ON kp_raw.id = t.kp_id
-         LEFT JOIN material km ON km.id = kp_raw.material_id
-         WHERE t.deleted_at IS NULL
-           AND sp.deleted_at IS NULL
-           AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)
-           AND (t.course_id IS NULL OR c.deleted_at IS NULL)
-           AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
+    let sql = format!(
+        "{PLAN_DAILY_TASK_SELECT_PREFIX}
            AND (t.scheduled_date = ?1 OR (t.scheduled_date < ?1 AND t.completed = 0))
-         ORDER BY t.completed ASC, t.scheduled_date ASC, t.ord ASC, t.created_at ASC",
-    )?;
-
-    let rows = stmt.query_map([&today], |r| {
-        Ok(PlanDailyTaskView {
-            id: r.get(0)?,
-            plan_id: r.get(1)?,
-            plan_title: r.get(2)?,
-            course_id: r.get(3)?,
-            kp_id: r.get(4)?,
-            kp_title: r.get(5)?,
-            stage: r.get(6)?,
-            title: r.get(7)?,
-            scheduled_date: r.get(8)?,
-            ord: r.get(9)?,
-            completed: r.get::<_, i64>(10)? != 0,
-            created_at: r.get(11)?,
-            updated_at: r.get(12)?,
-        })
-    })?;
+         ORDER BY t.completed ASC, t.scheduled_date ASC, t.ord ASC, t.created_at ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([&today], map_plan_daily_task_row)?;
 
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }

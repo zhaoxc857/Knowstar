@@ -653,9 +653,14 @@ fn get_agent_memory_by_id(conn: &Connection, id: &str) -> AppResult<Option<Agent
     Ok(row)
 }
 
+const MEMORY_SQL_BATCH_SIZE: usize = 200;
+
 fn delete_memory_vec_ids(conn: &Connection, ids: &[String]) {
-    for id in ids {
-        let _ = conn.execute("DELETE FROM memory_vec WHERE memory_id = ?1", [id]);
+    for batch in ids.chunks(MEMORY_SQL_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!("DELETE FROM memory_vec WHERE memory_id IN ({placeholders})");
+        let binds: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let _ = conn.execute(&sql, params_from_iter(binds));
     }
 }
 
@@ -1163,23 +1168,28 @@ pub fn touch_memory_access_counts(conn: &Connection, ids: &[String]) -> AppResul
     if ids.is_empty() {
         return Ok(());
     }
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "UPDATE agent_memories SET access_count = access_count + 1 WHERE id IN ({placeholders})"
-    );
-    let binds: Vec<SqlValue> = ids.iter().cloned().map(SqlValue::Text).collect();
-    conn.execute(&sql, params_from_iter(binds))?;
+    for batch in ids.chunks(MEMORY_SQL_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "UPDATE agent_memories SET access_count = access_count + 1 WHERE id IN ({placeholders})"
+        );
+        let binds: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        conn.execute(&sql, params_from_iter(binds))?;
+    }
     Ok(())
 }
 
-pub fn format_memories_for_prompt(
+/// Pure read-only memory selector and prompt formatter (safe on `state.db_read()`).
+/// Returns `(formatted_lines, used_memory_ids)` so callers can touch access counts
+/// conditionally on a writer connection outside the read-only guard.
+pub fn select_memories_for_prompt(
     conn: &Connection,
     raw_scope_kind: &str,
     raw_scope_id: &str,
     max_chars: usize,
-) -> AppResult<String> {
+) -> AppResult<(String, Vec<String>)> {
     if max_chars == 0 {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
     let (resolved_scope, resolved_id) =
         resolve_memory_scope_for_context(conn, raw_scope_kind, raw_scope_id);
@@ -1200,39 +1210,24 @@ pub fn format_memories_for_prompt(
     )?;
 
     if records.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
 
-    let mut lines = Vec::new();
-    let mut used_ids = Vec::new();
-    let mut total_chars = 0usize;
+    Ok(format_selected_memories_lines(&records, max_chars))
+}
 
-    for rec in records {
-        let pin_tag = if rec.pinned { " [PINNED]" } else { "" };
-        let line = format!(
-            "- [{}:{}{}] ({}) {}",
-            rec.scope_kind.as_str(),
-            rec.category.as_str(),
-            pin_tag,
-            rec.memory_key,
-            rec.content.replace('\n', " ")
-        );
-        let line_chars = line.chars().count() + 1;
-        if total_chars + line_chars > max_chars && !lines.is_empty() {
-            break;
-        }
-        if total_chars + line_chars > max_chars {
-            lines.push(clamp_chars(&line, max_chars));
-            used_ids.push(rec.id);
-            break;
-        }
-        total_chars += line_chars;
-        lines.push(line);
-        used_ids.push(rec.id);
+pub fn format_memories_for_prompt(
+    conn: &Connection,
+    raw_scope_kind: &str,
+    raw_scope_id: &str,
+    max_chars: usize,
+) -> AppResult<String> {
+    let (formatted, used_ids) =
+        select_memories_for_prompt(conn, raw_scope_kind, raw_scope_id, max_chars)?;
+    if !used_ids.is_empty() {
+        let _ = touch_memory_access_counts(conn, &used_ids);
     }
-
-    let _ = touch_memory_access_counts(conn, &used_ids);
-    Ok(lines.join("\n"))
+    Ok(formatted)
 }
 
 fn format_selected_memories_lines(
@@ -2001,5 +1996,108 @@ mod tests {
             .await
             .unwrap();
         assert!(recalled_offline.contains("offline_pref"));
+    }
+
+    #[test]
+    fn select_memories_for_prompt_runs_on_read_pool_and_delete_memory_vec_chunks_over_200() {
+        use std::sync::Mutex;
+        use tempfile::tempdir;
+
+        use crate::db::open_db;
+        use crate::llm::gateway::LlmGateway;
+        use crate::secrets::MemoryStore;
+        use crate::sidecar::SidecarManager;
+
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mem_read_pool_230.db");
+        let conn = open_db(&db_path).unwrap();
+
+        let saved = upsert_agent_memory(
+            &conn,
+            AgentMemoryUpsertInput {
+                id: None,
+                scope_kind: "global".to_string(),
+                scope_id: None,
+                category: Some("preference".to_string()),
+                memory_key: Some("read_only_key".to_string()),
+                content: "Prefer matrix proofs.".to_string(),
+                source_agent_id: None,
+                confidence: Some(0.95),
+                pinned: Some(true),
+            },
+        )
+        .unwrap();
+
+        let emb_bytes = f32_slice_to_le_bytes(&vec![0.25f32; EMBEDDING_DIM]);
+        let mut vec_ids = Vec::with_capacity(230);
+        for i in 0..230usize {
+            let mid = format!("mem_bulk_vec_{i:03}");
+            conn.execute(
+                "INSERT INTO memory_vec (memory_id, embedding, scope_kind, scope_id)
+                 VALUES (?1, ?2, 'global', '')",
+                params![&mid, &emb_bytes],
+            )
+            .unwrap();
+            vec_ids.push(mid);
+        }
+
+        let http = crate::http_client();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.3.0".to_string(),
+        });
+        state.init_read_pool(&db_path).unwrap();
+
+        // `select_memories_for_prompt` must succeed on a `PRAGMA query_only = ON` read-pool guard!
+        let (formatted, used_ids) = {
+            let rconn = state.db_read().unwrap();
+            select_memories_for_prompt(&rconn, "global", "", 1200).unwrap()
+        };
+        assert!(formatted.contains("read_only_key"));
+        assert_eq!(used_ids, vec![saved.id.clone()]);
+
+        // Verify access_count was NOT mutated during pure read, then increments on db_write()
+        {
+            let rconn = state.db_read().unwrap();
+            let before_cnt: i64 = rconn
+                .query_row(
+                    "SELECT access_count FROM agent_memories WHERE id = ?1",
+                    [&saved.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(before_cnt, 0);
+        }
+        {
+            let wconn = state.db_write().unwrap();
+            touch_memory_access_counts(&wconn, &used_ids).unwrap();
+            delete_memory_vec_ids(&wconn, &vec_ids);
+            let after_cnt: i64 = wconn
+                .query_row(
+                    "SELECT access_count FROM agent_memories WHERE id = ?1",
+                    [&saved.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(after_cnt, 1);
+
+            let remaining_vecs: i64 = wconn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_vec WHERE memory_id LIKE 'mem_bulk_vec_%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining_vecs, 0);
+        }
     }
 }

@@ -137,7 +137,7 @@ pub fn provider_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult
 #[tauri::command]
 pub async fn provider_test(state: State<'_, Arc<AppState>>, id: String) -> AppResult<TestResult> {
     let (cfg, caps) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?;
         let caps = providers::load_model_caps_map(&conn, &id)?;
         (cfg, caps)
@@ -157,7 +157,7 @@ pub async fn provider_fetch_models(
     id: String,
 ) -> AppResult<Vec<ModelInfo>> {
     let (cfg, caps) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?;
         let caps = providers::load_model_caps_map(&conn, &id)?;
         (cfg, caps)
@@ -227,7 +227,7 @@ pub async fn provider_balance(
     id: String,
 ) -> AppResult<DeepSeekBalance> {
     let cfg = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?
     };
     if matches!(cfg.kind, ProviderKind::Anthropic | ProviderKind::Gemini) {

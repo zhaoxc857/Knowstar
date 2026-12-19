@@ -1254,14 +1254,14 @@ pub fn material_read_bytes(conn: &Connection, data_dir: &Path, id: &str) -> AppR
     Ok(std::fs::read(&canonical_path)?)
 }
 
-/// Resolves and validates the confined material path under `state.db.lock()`, immediately
-/// releases the DB lock, and reads disk bytes outside the mutex.
+/// Resolves and validates the confined material path under `state.db_read()`, immediately
+/// releases the read guard, and reads disk bytes outside the pool borrow.
 pub fn material_read_bytes_from_state(
     state: &crate::state::AppState,
     id: &str,
 ) -> AppResult<Vec<u8>> {
     let canonical_path = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         resolve_material_file_path(&conn, &state.data_dir, id)?
     };
     Ok(std::fs::read(&canonical_path)?)
@@ -1348,15 +1348,15 @@ pub fn material_read_slide_image(
     encode_slide_image_data_uri(&canonical_path)
 }
 
-/// Resolves and validates the confined slide path under `state.db.lock()`, immediately
-/// releases the DB lock, and reads/encodes slide bytes outside the mutex.
+/// Resolves and validates the confined slide path under `state.db_read()`, immediately
+/// releases the read guard, and reads/encodes slide bytes outside the pool borrow.
 pub fn material_read_slide_image_from_state(
     state: &crate::state::AppState,
     material_id: &str,
     page: i32,
 ) -> AppResult<String> {
     let canonical_path = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         resolve_material_slide_path(&conn, &state.data_dir, material_id, page)?
     };
     encode_slide_image_data_uri(&canonical_path)

@@ -150,6 +150,8 @@ pub struct MistakeListFilter {
     pub error_type: Option<String>,
 }
 
+const MISTAKES_BATCH_SIZE: usize = 200;
+
 fn load_variant_question_ids(
     conn: &Connection,
     mistake_ids: &[String],
@@ -157,26 +159,36 @@ fn load_variant_question_ids(
     if mistake_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let placeholders = vec!["?"; mistake_ids.len()].join(", ");
-    let sql = format!(
-        "SELECT mv.mistake_id, mv.question_id
-         FROM mistake_variant mv
-         JOIN question q ON q.id = mv.question_id
-         LEFT JOIN material qm ON qm.id = q.material_id
-         WHERE mv.mistake_id IN ({placeholders})
-           AND q.deleted_at IS NULL
-           AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
-         ORDER BY mv.created_at DESC, q.created_at DESC"
-    );
-    let bind: Vec<SqlValue> = mistake_ids.iter().cloned().map(SqlValue::Text).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(bind), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
+    let mut unique_ids = Vec::with_capacity(mistake_ids.len());
+    let mut seen = HashSet::with_capacity(mistake_ids.len());
+    for id in mistake_ids {
+        if seen.insert(id.clone()) {
+            unique_ids.push(id.clone());
+        }
+    }
+
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    for row in rows {
-        let (mid, qid) = row?;
-        out.entry(mid).or_default().push(qid);
+    for batch in unique_ids.chunks(MISTAKES_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT mv.mistake_id, mv.question_id
+             FROM mistake_variant mv
+             JOIN question q ON q.id = mv.question_id
+             LEFT JOIN material qm ON qm.id = q.material_id
+             WHERE mv.mistake_id IN ({placeholders})
+               AND q.deleted_at IS NULL
+               AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
+             ORDER BY mv.created_at DESC, q.created_at DESC"
+        );
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (mid, qid) = row?;
+            out.entry(mid).or_default().push(qid);
+        }
     }
     Ok(out)
 }
@@ -219,8 +231,8 @@ fn load_mistake_kp_ids(
     }
 
     let mut by_question: HashMap<String, Vec<String>> = HashMap::new();
-    if !question_ids.is_empty() {
-        let placeholders = vec!["?"; question_ids.len()].join(", ");
+    for batch in question_ids.chunks(MISTAKES_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
         let sql = format!(
             "SELECT qk.question_id, qk.kp_id
              FROM question_kp qk
@@ -231,7 +243,7 @@ fn load_mistake_kp_ids(
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
              ORDER BY qk.weight DESC, kp.created_at ASC"
         );
-        let bind: Vec<SqlValue> = question_ids.into_iter().map(SqlValue::Text).collect();
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -256,8 +268,8 @@ fn load_mistake_kp_ids(
     }
 
     let mut active_direct_kps: HashSet<String> = HashSet::new();
-    if !direct_kp_ids.is_empty() {
-        let placeholders = vec!["?"; direct_kp_ids.len()].join(", ");
+    for batch in direct_kp_ids.chunks(MISTAKES_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
         let sql = format!(
             "SELECT kp.id
              FROM knowledge_point kp
@@ -268,7 +280,7 @@ fn load_mistake_kp_ids(
                AND c.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
         );
-        let bind: Vec<SqlValue> = direct_kp_ids.into_iter().map(SqlValue::Text).collect();
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
         for row in rows {
@@ -677,7 +689,7 @@ pub async fn mistake_create_from_image(
         .map(ToOwned::to_owned);
 
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let course_implicit: Option<i64> = conn
             .query_row(
                 "SELECT is_implicit FROM course WHERE id = ?1 AND deleted_at IS NULL",
@@ -1083,20 +1095,11 @@ pub fn mistake_update_status(
     mistake_get(conn, mistake_id)
 }
 
-pub fn mistake_read_image(
-    conn: &Connection,
-    data_dir: &Path,
-    mistake_id: &str,
-) -> AppResult<String> {
-    let view = mistake_get(conn, mistake_id)?;
-    let raw_path = view
-        .source_image_path
-        .ok_or_else(|| AppError::file_not_found("Mistake has no attached image"))?;
-
+fn encode_confined_mistake_image(data_dir: &Path, raw_path: &str) -> AppResult<String> {
     let root = data_dir.join("mistakes");
     let canonical_root = std::fs::canonicalize(&root)
         .map_err(|_| AppError::file_not_found("Mistakes image directory not found"))?;
-    let canonical_file = std::fs::canonicalize(&raw_path)
+    let canonical_file = std::fs::canonicalize(raw_path)
         .map_err(|_| AppError::file_not_found("Mistake image file not found"))?;
     if !canonical_file.starts_with(&canonical_root) {
         return Err(AppError::invalid_input(
@@ -1119,6 +1122,30 @@ pub fn mistake_read_image(
         _ => "image/png",
     };
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
+}
+
+pub fn mistake_read_image(
+    conn: &Connection,
+    data_dir: &Path,
+    mistake_id: &str,
+) -> AppResult<String> {
+    let view = mistake_get(conn, mistake_id)?;
+    let raw_path = view
+        .source_image_path
+        .ok_or_else(|| AppError::file_not_found("Mistake has no attached image"))?;
+    encode_confined_mistake_image(data_dir, &raw_path)
+}
+
+/// Resolves the mistake's `source_image_path` under `state.db_read()`, immediately drops
+/// the read guard, and performs confined disk I/O + base64 encoding outside any DB lock.
+pub fn mistake_read_image_from_state(state: &AppState, mistake_id: &str) -> AppResult<String> {
+    let raw_path = {
+        let conn = state.db_read()?;
+        let view = mistake_get(&conn, mistake_id)?;
+        view.source_image_path
+            .ok_or_else(|| AppError::file_not_found("Mistake has no attached image"))?
+    };
+    encode_confined_mistake_image(&state.data_dir, &raw_path)
 }
 
 #[cfg(test)]
@@ -1178,7 +1205,7 @@ pub async fn mistake_classify(
 ) -> AppResult<TaskView> {
     let trimmed = mistake_id.trim().to_string();
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let _ = mistake_get(&conn, &trimmed)?;
     }
     let req = RunSkillRequest {
@@ -1220,7 +1247,7 @@ pub async fn mistake_generate_variants(
 ) -> AppResult<TaskView> {
     let trimmed = mistake_id.trim().to_string();
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let _ = mistake_get(&conn, &trimmed)?;
     }
     let count_val = count.unwrap_or(2).clamp(1, 10);
@@ -1292,7 +1319,7 @@ pub async fn mistake_export(
     }
 
     let (settings, mistakes, citation_map, doc_title, out_lang) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let settings = get_settings(&conn)?;
         let out_lang = settings
             .output_lang
@@ -1323,37 +1350,65 @@ pub async fn mistake_export(
 
         let mut kp_chunk_map: HashMap<String, Vec<(String, i32)>> = HashMap::new();
         let mut all_chunk_ids: Vec<String> = Vec::new();
-        let mut seen_chunks: HashSet<String> = HashSet::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT kpc.kp_id, c.id, c.page_start
-                 FROM knowledge_point_chunk kpc
-                 JOIN knowledge_point kp ON kp.id = kpc.kp_id AND kp.deleted_at IS NULL
-                 LEFT JOIN material km ON km.id = kp.material_id
-                 JOIN chunk c ON c.id = kpc.chunk_id
-                 JOIN material cm ON cm.id = c.material_id
-                 WHERE kpc.kp_id = ?1
-                   AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
-                   AND cm.deleted_at IS NULL
-                 ORDER BY c.ord ASC
-                 LIMIT 3",
-            )?;
+        if req.include_citations {
+            let mut unique_kp_ids: Vec<String> = Vec::new();
+            let mut seen_kps: HashSet<String> = HashSet::new();
             for m in &list {
                 if let Some(ref kp_id) = m.kp_id
-                    && !kp_chunk_map.contains_key(kp_id)
+                    && seen_kps.insert(kp_id.clone())
                 {
-                    let rows = stmt.query_map([kp_id], |r| {
-                        Ok((r.get::<_, String>(1)?, r.get::<_, i32>(2)?))
-                    })?;
-                    let mut pairs = Vec::new();
-                    for row in rows {
-                        let (cid, pg) = row?;
+                    unique_kp_ids.push(kp_id.clone());
+                }
+            }
+            for batch in unique_kp_ids.chunks(MISTAKES_BATCH_SIZE) {
+                let placeholders = vec!["?"; batch.len()].join(", ");
+                let sql = format!(
+                    "SELECT kp_id, chunk_id, page_start
+                     FROM (
+                         SELECT kpc.kp_id AS kp_id,
+                                c.id AS chunk_id,
+                                c.page_start AS page_start,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY kpc.kp_id
+                                    ORDER BY c.ord ASC, c.id ASC
+                                ) AS rn
+                         FROM knowledge_point_chunk kpc
+                         JOIN knowledge_point kp ON kp.id = kpc.kp_id AND kp.deleted_at IS NULL
+                         LEFT JOIN material km ON km.id = kp.material_id
+                         JOIN chunk c ON c.id = kpc.chunk_id
+                         JOIN material cm ON cm.id = c.material_id
+                         WHERE kpc.kp_id IN ({placeholders})
+                           AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                           AND cm.deleted_at IS NULL
+                     )
+                     WHERE rn <= 3
+                     ORDER BY kp_id ASC, rn ASC"
+                );
+                let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(bind), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (kid, cid, pg) = row?;
+                    kp_chunk_map.entry(kid).or_default().push((cid, pg.max(1)));
+                }
+            }
+
+            let mut seen_chunks: HashSet<String> = HashSet::new();
+            for m in &list {
+                if let Some(ref kp_id) = m.kp_id
+                    && let Some(pairs) = kp_chunk_map.get(kp_id)
+                {
+                    for (cid, _) in pairs {
                         if seen_chunks.insert(cid.clone()) {
                             all_chunk_ids.push(cid.clone());
                         }
-                        pairs.push((cid, pg.max(1)));
                     }
-                    kp_chunk_map.insert(kp_id.clone(), pairs);
                 }
             }
         }
@@ -2898,5 +2953,156 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(magic_err.code, "unsupported_format");
+    }
+
+    #[tokio::test]
+    async fn mistakes_list_and_export_chunk_over_200_binds_and_window_top3_citations() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("mistakes_235.db");
+        let conn = open_db(&db_path).unwrap();
+        let course = course_create(&conn, "Mistakes 235 Course", None).unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('mat_m235', ?1, 'pdf', 'Calc.pdf', 'calc.pdf', 'sha235', 'ready', ?2, ?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, title, level, ord, page_start, page_end)
+             VALUES ('sec_m235', 'mat_m235', 'Ch 1', 1, 0, 1, 20)",
+            [],
+        )
+        .unwrap();
+        for c_ord in 0..5usize {
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES (?1, 'mat_m235', 'sec_m235', ?2, ?3, ?3, ?4, 10)",
+                params![
+                    format!("ck_m235_{c_ord}"),
+                    c_ord as i64,
+                    (c_ord + 1) as i64,
+                    format!("Ground truth text {c_ord}"),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Seed 235 KPs, questions, variants, and mistakes (>200 SQLite batch boundary)
+        for i in 0..235usize {
+            let kid = format!("kp_m235_{i:03}");
+            let qid = format!("q_m235_{i:03}");
+            let vid = format!("qv_m235_{i:03}");
+            let mid = format!("mis_m235_{i:03}");
+            conn.execute(
+                "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+                 VALUES (?1, ?2, 'mat_m235', ?3, 'S', ?4, ?4)",
+                params![kid, course.id, format!("KP {i:03}"), now + (i as i64)],
+            )
+            .unwrap();
+            for c_ord in 0..5usize {
+                conn.execute(
+                    "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+                     VALUES (?1, ?2, 1.0)",
+                    params![kid, format!("ck_m235_{c_ord}")],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES (?1, ?2, 'mat_m235', 'mcq', 'basic', ?3, '[]', 'A', ?4, ?4),
+                        (?5, ?2, 'mat_m235', 'mcq', 'basic', ?6, '[]', 'A', ?4, ?4)",
+                params![
+                    qid,
+                    course.id,
+                    format!("Q {i:03}"),
+                    now + (i as i64),
+                    vid,
+                    format!("QV {i:03}"),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO question_kp (question_id, kp_id, weight) VALUES (?1, ?2, 1.0)",
+                params![qid, kid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 'knowledge_gap', ?5, ?6, ?6)",
+                params![
+                    mid,
+                    course.id,
+                    qid,
+                    kid,
+                    format!("Mistake Stem {i:03}"),
+                    now + (i as i64),
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mistake_variant (mistake_id, question_id, created_at)
+                 VALUES (?1, ?2, ?3)",
+                params![mid, vid, now + (i as i64)],
+            )
+            .unwrap();
+        }
+
+        let listed = mistakes_list(
+            &conn,
+            &MistakeListFilter {
+                course_id: Some(course.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 235);
+        for m in &listed {
+            assert_eq!(m.variant_question_ids.len(), 1);
+            assert_eq!(m.kp_ids.len(), 1);
+        }
+
+        let http = crate::http_client();
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            secrets: Arc::new(MemoryStore::new()),
+            http: http.clone(),
+            llm: Arc::new(LlmGateway::new(http)),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            sidecar: Arc::new(SidecarManager::new(None)),
+            data_dir: dir.path().to_path_buf(),
+            resource_dir: None,
+            app_version: "0.1.0".to_string(),
+            import_locks: Arc::new(Mutex::new(HashMap::new())),
+        });
+        state.init_read_pool(&db_path).unwrap();
+
+        let out_md = dir.path().join("batch_235_citations.md");
+        mistake_export(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: out_md.to_string_lossy().into_owned(),
+                include_citations: true,
+                title: Some("Batch 235 Export".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+        let exported = std::fs::read_to_string(&out_md).unwrap();
+        assert!(exported.contains("Mistake Stem 000"));
+        assert!(exported.contains("Mistake Stem 234"));
+        // Top-3 window query includes pages 1, 2, 3 (`ord 0, 1, 2`) and excludes pages 4, 5 (`ord 3, 4`)
+        assert!(exported.contains("Calc.pdf") && exported.contains("p.1"));
+        assert!(exported.contains("p.2") && exported.contains("p.3"));
+        assert!(!exported.contains("p.4") && !exported.contains("p.5"));
     }
 }

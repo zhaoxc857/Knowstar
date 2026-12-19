@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::learning::practice::{QuestionView, question_get};
+use crate::learning::practice::{
+    ACTIVE_QUESTION_KP_VISIBILITY_SQL, QuestionView, map_attempt_row, question_get,
+};
 use crate::llm::repair::complete_json_with_repair;
 use crate::providers;
 use crate::rag::chunker::estimate_tokens;
@@ -615,7 +617,7 @@ async fn run_subjective_llm_grade(
     cancel: &CancellationToken,
 ) -> AppResult<LlmGradeResult> {
     let (bundle, out_lang, target, source_context) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let bundle = get_skill_bundle(&conn, "ks.practice.grade-subjective")?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(None, &app_settings)?;
@@ -704,51 +706,25 @@ fn load_attempt_by_id(conn: &Connection, attempt_id: &str) -> AppResult<AttemptV
     if trimmed_id.is_empty() {
         return Err(AppError::attempt_not_found(attempt_id));
     }
+    let sql = format!(
+        "SELECT a.id, a.question_id, a.answer_json, a.is_correct, a.score, a.max_score,
+                a.feedback, a.grading_mode, a.rubric_breakdown_json, a.mistake_id,
+                a.original_score, a.original_feedback, a.appealed, a.appeal_reason,
+                a.appealed_score, a.appealed_feedback, a.appealed_at,
+                a.created_at, a.updated_at
+         FROM attempt a
+         JOIN question q ON q.id = a.question_id
+         JOIN course c ON c.id = q.course_id
+         LEFT JOIN material qm ON qm.id = q.material_id
+         WHERE a.id = ?1
+           AND a.deleted_at IS NULL
+           AND q.deleted_at IS NULL
+           AND c.deleted_at IS NULL
+           AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
+           AND {ACTIVE_QUESTION_KP_VISIBILITY_SQL}"
+    );
     let row: Option<_> = conn
-        .query_row(
-            "SELECT a.id, a.question_id, a.answer_json, a.is_correct, a.score, a.max_score,
-                    a.feedback, a.grading_mode, a.rubric_breakdown_json, a.mistake_id,
-                    a.original_score, a.original_feedback, a.appealed, a.appeal_reason,
-                    a.appealed_score, a.appealed_feedback, a.appealed_at,
-                    a.created_at, a.updated_at
-             FROM attempt a
-             JOIN question q ON q.id = a.question_id
-             JOIN course c ON c.id = q.course_id
-             LEFT JOIN material qm ON qm.id = q.material_id
-             WHERE a.id = ?1
-               AND a.deleted_at IS NULL
-               AND q.deleted_at IS NULL
-               AND c.deleted_at IS NULL
-               AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
-               AND (q.material_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = q.id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = q.id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))",
-            [trimmed_id],
-            |r| {
-                let rubric_raw: String = r.get(8)?;
-                let rubric_breakdown: Vec<RubricCriterionItem> =
-                    serde_json::from_str(&rubric_raw).unwrap_or_default();
-                Ok(AttemptView {
-                    id: r.get(0)?,
-                    question_id: r.get(1)?,
-                    answer_json: r.get(2)?,
-                    is_correct: r.get::<_, i64>(3)? != 0,
-                    score: r.get(4)?,
-                    max_score: r.get(5)?,
-                    feedback: r.get(6)?,
-                    grading_mode: r.get(7)?,
-                    rubric_breakdown,
-                    mistake_id: r.get(9)?,
-                    original_score: r.get(10)?,
-                    original_feedback: r.get(11)?,
-                    appealed: r.get::<_, i64>(12)? != 0,
-                    appeal_reason: r.get(13)?,
-                    appealed_score: r.get(14)?,
-                    appealed_feedback: r.get(15)?,
-                    appealed_at: r.get(16)?,
-                    created_at: r.get(17)?,
-                    updated_at: r.get(18)?,
-                })
-            },
-        )
+        .query_row(&sql, [trimmed_id], map_attempt_row)
         .optional()?;
     row.ok_or_else(|| AppError::attempt_not_found(trimmed_id))
 }
@@ -771,7 +747,7 @@ pub async fn question_submit_attempt_cancellable(
     }
 
     let (q, is_zh) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let q = question_get(&conn, req.question_id.trim())?;
         let app_settings = settings::get_settings(&conn).ok();
         let lang = app_settings
@@ -940,7 +916,7 @@ pub async fn attempt_appeal_cancellable(
     }
 
     let (attempt, q) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let attempt = load_attempt_by_id(&conn, req.attempt_id.trim())?;
         let q = question_get(&conn, &attempt.question_id)?;
         (attempt, q)

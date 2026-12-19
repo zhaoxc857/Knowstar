@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 
 use crate::db::{RESEARCH_LIBRARY_COURSE_ID, now_millis};
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::learning;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::rag::chunker::estimate_tokens;
@@ -392,40 +392,55 @@ fn lexical_fallback_chunk_ids(
     Ok(out)
 }
 
+const CONTEXT_BATCH_SIZE: usize = 200;
+
 fn hydrate_chunks(conn: &Connection, chunk_ids: &[String]) -> AppResult<Vec<HydratedChunk>> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stmt = conn.prepare(
-        "SELECT c.id, m.title, s.title, c.page_start, c.text
-         FROM chunk c
-         JOIN section s ON s.id = c.section_id
-         JOIN material m ON m.id = c.material_id
-         JOIN course co ON co.id = m.course_id
-         WHERE c.id = ?1
-           AND m.deleted_at IS NULL
-           AND co.deleted_at IS NULL",
-    )?;
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(chunk_ids.len());
+    let mut seen = HashSet::with_capacity(chunk_ids.len());
     for id in chunk_ids {
         let trimmed = id.trim();
-        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
-            continue;
-        }
-        if let Some(ch) = stmt
-            .query_row([trimmed], |r| {
-                Ok(HydratedChunk {
-                    chunk_id: r.get(0)?,
-                    material_title: r.get(1)?,
-                    section_title: r.get(2)?,
-                    page_start: r.get(3)?,
-                    text: r.get(4)?,
-                })
-            })
-            .optional()?
-        {
-            out.push(ch);
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            ordered_ids.push(trimmed.to_string());
         }
     }
-    Ok(out)
+    if ordered_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut by_id: HashMap<String, HydratedChunk> = HashMap::with_capacity(ordered_ids.len());
+    for batch in ordered_ids.chunks(CONTEXT_BATCH_SIZE) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT c.id, m.title, s.title, c.page_start, c.text
+             FROM chunk c
+             JOIN section s ON s.id = c.section_id
+             JOIN material m ON m.id = c.material_id
+             JOIN course co ON co.id = m.course_id
+             WHERE c.id IN ({placeholders})
+               AND m.deleted_at IS NULL
+               AND co.deleted_at IS NULL"
+        );
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok(HydratedChunk {
+                chunk_id: r.get(0)?,
+                material_title: r.get(1)?,
+                section_title: r.get(2)?,
+                page_start: r.get(3)?,
+                text: r.get(4)?,
+            })
+        })?;
+        for row in rows {
+            let ch = row?;
+            by_id.insert(ch.chunk_id.clone(), ch);
+        }
+    }
+
+    Ok(ordered_ids
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect())
 }
 
 fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
@@ -1011,8 +1026,9 @@ pub async fn build_tutor_context_with_addons(
         priority_chunk_ids,
         prior_messages,
         has_mistake_context,
+        used_memory_ids,
     ) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let now = now_millis();
         let mut entity_sections: Vec<String> = Vec::new();
         let mut priority_chunk_ids: Vec<String> = Vec::new();
@@ -1097,9 +1113,16 @@ pub async fn build_tutor_context_with_addons(
             }
 
             let mut stmt = conn.prepare(
-                "SELECT p.id, p.title, p.year, p.material_id, p.tldr_json, p.repro_checklist_json, rpp.role
+                "SELECT p.id, p.title, p.year,
+                        CASE WHEN mc.id IS NOT NULL THEN m.id ELSE NULL END,
+                        p.tldr_json, p.repro_checklist_json, rpp.role
                  FROM research_project_paper rpp
                  JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
+                 LEFT JOIN material m ON m.id = p.material_id
+                   AND m.deleted_at IS NULL
+                   AND m.parse_status = 'ready'
+                 LEFT JOIN course mc ON mc.id = m.course_id
+                   AND mc.deleted_at IS NULL
                  WHERE rpp.project_id = ?1
                  ORDER BY CASE rpp.role
                             WHEN 'core' THEN 0
@@ -1124,10 +1147,8 @@ pub async fn build_tutor_context_with_addons(
             let mut summary_lines = vec!["### [Research Project Papers]".to_string()];
             let mut used_paper_tokens = 0usize;
             for r in rows.flatten() {
-                let (_pid, ptitle, pyear, mat_opt, tldr_opt, repro_opt, role) = r;
-                if let Some(mid) = mat_opt
-                    && is_material_ready(&conn, &mid)
-                {
+                let (_pid, ptitle, pyear, ready_mat_opt, tldr_opt, repro_opt, role) = r;
+                if let Some(mid) = ready_mat_opt {
                     proj_mat_ids.push(mid);
                 }
                 let mut entry = if let Some(y) = pyear {
@@ -1341,14 +1362,17 @@ pub async fn build_tutor_context_with_addons(
                 }
             }
         }
-        if let Ok(mem_block) = crate::tutor::memory::format_memories_for_prompt(
+        let mut used_memory_ids = Vec::new();
+        if let Ok((mem_block, mem_ids)) = crate::tutor::memory::select_memories_for_prompt(
             &conn,
             mem_scope.as_str(),
             &mem_scope_id,
             memories_char_budget,
-        ) && !mem_block.trim().is_empty()
-        {
-            entity_sections.push(format!("### [Cross-Session Memories]\n{}", mem_block.trim()));
+        ) {
+            used_memory_ids = mem_ids;
+            if !mem_block.trim().is_empty() {
+                entity_sections.push(format!("### [Cross-Session Memories]\n{}", mem_block.trim()));
+            }
         }
 
         let prior_messages = load_prior_messages(&conn, &session.id, exclude_msg_ids)?;
@@ -1361,8 +1385,15 @@ pub async fn build_tutor_context_with_addons(
             priority_chunk_ids,
             prior_messages,
             has_mistake_context,
+            used_memory_ids,
         )
     };
+
+    if !used_memory_ids.is_empty()
+        && let Ok(wconn) = state.db_write()
+    {
+        let _ = crate::tutor::memory::touch_memory_access_counts(&wconn, &used_memory_ids);
+    }
 
     // Phase 2: Async RAG search (never holding DB lock across .await)
     let rag_query = match clean_snippet.as_deref() {
@@ -1388,7 +1419,7 @@ pub async fn build_tutor_context_with_addons(
         Ok(hits) => hits.into_iter().map(|h| h.chunk_id).collect(),
         Err(err) => {
             log::warn!("Tutor rag_search unavailable, falling back to SQLite lexical search: {err}");
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             lexical_fallback_chunk_ids(
                 &conn,
                 &rag_query,
@@ -1407,7 +1438,7 @@ pub async fn build_tutor_context_with_addons(
     candidate_ids.extend(rag_chunk_ids);
 
     let hydrated = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         hydrate_chunks(&conn, &candidate_ids)?
     };
 
@@ -1512,19 +1543,6 @@ pub async fn build_tutor_context_with_addons(
     })
 }
 
-fn is_material_ready(conn: &Connection, material_id: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM material m
-            JOIN course c ON c.id = m.course_id
-            WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
-         )",
-        [material_id],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
-}
-
 #[allow(clippy::type_complexity)]
 fn resolve_artifact_rag_scope(
     conn: &Connection,
@@ -1549,29 +1567,57 @@ fn resolve_artifact_rag_scope(
         let meta: serde_json::Value =
             serde_json::from_str(&art.metadata_json).unwrap_or_else(|_| serde_json::json!({}));
 
-        let mut paper_ids: Vec<String> = Vec::new();
+        let mut unique_paper_ids: Vec<String> = Vec::new();
+        let mut seen_papers = HashSet::new();
         if let Some(pid) = meta
             .get("paperId")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && seen_papers.insert(pid.to_string())
         {
-            paper_ids.push(pid.to_string());
+            unique_paper_ids.push(pid.to_string());
         }
         if let Some(arr) = meta.get("paperIds").and_then(|v| v.as_array()) {
             for v in arr {
-                if let Some(pid) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    paper_ids.push(pid.to_string());
+                if let Some(pid) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && seen_papers.insert(pid.to_string())
+                {
+                    unique_paper_ids.push(pid.to_string());
                 }
             }
         }
-        for pid in paper_ids {
-            if let Ok(Some(paper)) = load_paper_row_meta(conn, &pid)
-                && let Some(mid) = paper.material_id
-                && is_material_ready(conn, &mid)
-                && seen.insert(mid.clone())
-            {
-                mat_ids.push(mid);
+        if !unique_paper_ids.is_empty() {
+            let mut ready_by_paper: HashMap<String, String> = HashMap::new();
+            for batch in unique_paper_ids.chunks(CONTEXT_BATCH_SIZE) {
+                let placeholders = vec!["?"; batch.len()].join(", ");
+                let sql = format!(
+                    "SELECT p.id, m.id
+                     FROM paper p
+                     JOIN material m ON m.id = p.material_id
+                     JOIN course mc ON mc.id = m.course_id
+                     WHERE p.id IN ({placeholders})
+                       AND p.deleted_at IS NULL
+                       AND m.deleted_at IS NULL
+                       AND mc.deleted_at IS NULL
+                       AND m.parse_status = 'ready'"
+                );
+                let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(bind), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (pid, mid) = row?;
+                    ready_by_paper.insert(pid, mid);
+                }
+            }
+            for pid in &unique_paper_ids {
+                if let Some(mid) = ready_by_paper.get(pid)
+                    && seen.insert(mid.clone())
+                {
+                    mat_ids.push(mid.clone());
+                }
             }
         }
         if mat_ids.is_empty()
@@ -1582,15 +1628,17 @@ fn resolve_artifact_rag_scope(
                 .filter(|s| !s.is_empty())
         {
             let mut stmt = conn.prepare(
-                "SELECT p.material_id
+                "SELECT m.id
                  FROM research_project_paper rpp
                  JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
-                 WHERE rpp.project_id = ?1 AND p.material_id IS NOT NULL
+                 JOIN material m ON m.id = p.material_id AND m.deleted_at IS NULL AND m.parse_status = 'ready'
+                 JOIN course mc ON mc.id = m.course_id AND mc.deleted_at IS NULL
+                 WHERE rpp.project_id = ?1
                  ORDER BY rpp.added_at ASC",
             )?;
             let rows = stmt.query_map([rpid], |r| r.get::<_, String>(0))?;
             for mid in rows.flatten() {
-                if is_material_ready(conn, &mid) && seen.insert(mid.clone()) {
+                if seen.insert(mid.clone()) {
                     mat_ids.push(mid);
                 }
             }
@@ -2268,5 +2316,71 @@ mod addon_tests {
             !mem_user.contains("UNRELATED_COURSE_MEMORY_SHOULD_NOT_LEAK"),
             "unrelated course memory leaked: {mem_user}"
         );
+    }
+
+    #[test]
+    fn hydrate_chunks_batches_over_200_ids_preserving_input_order_and_dedup() {
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+
+        conn.execute(
+            "INSERT INTO course (id, title, created_at, updated_at)
+             VALUES ('c_hyd', 'Hydrate Course', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at, deleted_at)
+             VALUES ('m_hyd_act', 'c_hyd', 'pdf', 'Active.pdf', 'a.pdf', 's1', 'ready', ?1, ?1, NULL),
+                    ('m_hyd_del', 'c_hyd', 'pdf', 'Deleted.pdf', 'd.pdf', 's2', 'ready', ?1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, title, level, ord, page_start, page_end)
+             VALUES ('s_hyd_act', 'm_hyd_act', 'Active Sec', 1, 0, 1, 50),
+                    ('s_hyd_del', 'm_hyd_del', 'Deleted Sec', 1, 0, 1, 10)",
+            [],
+        )
+        .unwrap();
+
+        for i in 0..235usize {
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES (?1, 'm_hyd_act', 's_hyd_act', ?2, ?3, ?3, ?4, 8)",
+                params![
+                    format!("ck_hyd_{i:03}"),
+                    i as i64,
+                    (i + 1) as i64,
+                    format!("Body {i:03}"),
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+             VALUES ('ck_hyd_deleted', 'm_hyd_del', 's_hyd_del', 0, 1, 1, 'Deleted Body', 4)",
+            [],
+        )
+        .unwrap();
+
+        // Request >200 IDs in reverse order with duplicates, whitespace, missing IDs, and soft-deleted material chunks
+        let mut req_ids: Vec<String> = (0..235usize)
+            .rev()
+            .map(|i| format!("ck_hyd_{i:03}"))
+            .collect();
+        req_ids.insert(0, "  ".to_string());
+        req_ids.insert(3, "  ck_hyd_234  ".to_string()); // duplicate with whitespace
+        req_ids.insert(10, "ck_hyd_missing".to_string());
+        req_ids.insert(20, "ck_hyd_deleted".to_string());
+
+        let hydrated = super::hydrate_chunks(&conn, &req_ids).unwrap();
+        assert_eq!(hydrated.len(), 235);
+        for (pos, ch) in hydrated.iter().enumerate() {
+            let expected_idx = 234 - pos;
+            assert_eq!(ch.chunk_id, format!("ck_hyd_{expected_idx:03}"));
+            assert_eq!(ch.text, format!("Body {expected_idx:03}"));
+            assert_eq!(ch.material_title, "Active.pdf");
+        }
     }
 }

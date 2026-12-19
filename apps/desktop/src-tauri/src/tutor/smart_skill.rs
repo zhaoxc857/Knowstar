@@ -433,11 +433,7 @@ pub async fn select_smart_skills(req: SmartSkillSelectRequest<'_>) -> AppResult<
     }
 
     let entries = {
-        let conn = req
-            .state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = req.state.db_read()?;
         load_catalog_entries(&conn, &normalized_manual, req.out_lang)?
     };
     if entries.is_empty() {

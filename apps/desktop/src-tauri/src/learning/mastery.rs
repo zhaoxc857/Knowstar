@@ -13,6 +13,7 @@ use crate::learning::evidence::{
 #[serde(rename_all = "camelCase")]
 pub struct KpMasteryMetric {
     pub kp_id: String,
+    pub course_id: String,
     pub title: String,
     pub summary: String,
     pub difficulty: i32,
@@ -117,6 +118,7 @@ struct CardAccumulator {
 
 struct KpRawRow {
     id: String,
+    course_id: String,
     title: String,
     summary: String,
     difficulty: i32,
@@ -145,7 +147,7 @@ fn compute_raw_kp_mastery_for_ids(
         let placeholders = vec!["?"; batch.len()].join(", ");
         let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let kp_sql = format!(
-            "SELECT kp.id, kp.title, kp.summary, kp.difficulty, kp.importance, kp.created_at
+            "SELECT kp.id, kp.course_id, kp.title, kp.summary, kp.difficulty, kp.importance, kp.created_at
              FROM knowledge_point kp
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
@@ -158,11 +160,12 @@ fn compute_raw_kp_mastery_for_ids(
         let rows = kp_stmt.query_map(params_from_iter(bind), |r| {
             Ok(KpRawRow {
                 id: r.get(0)?,
-                title: r.get(1)?,
-                summary: r.get(2)?,
-                difficulty: r.get(3)?,
-                importance: r.get(4)?,
-                created_at: r.get(5)?,
+                course_id: r.get(1)?,
+                title: r.get(2)?,
+                summary: r.get(3)?,
+                difficulty: r.get(4)?,
+                importance: r.get(5)?,
+                created_at: r.get(6)?,
             })
         })?;
         for r in rows {
@@ -507,6 +510,7 @@ fn compute_raw_kp_mastery_for_ids(
             kp.id.clone(),
             KpMasteryMetric {
                 kp_id: kp.id.clone(),
+                course_id: kp.course_id,
                 title: kp.title,
                 summary: kp.summary,
                 difficulty: kp.difficulty,

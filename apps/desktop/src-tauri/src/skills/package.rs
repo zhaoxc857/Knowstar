@@ -706,7 +706,7 @@ pub fn export_ksskill(
     validate_skill_export_output_path(out_path)?;
 
     let detail = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         skill_get(&conn, trimmed_slug)?
     };
 
@@ -945,7 +945,7 @@ pub fn export_custom_skills_bundle(
     let trimmed = output_path.trim();
     let out_path = Path::new(trimmed);
     validate_skill_export_output_path(out_path)?;
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     export_custom_skills_bundle_from_conn(&conn, out_path)
 }
 

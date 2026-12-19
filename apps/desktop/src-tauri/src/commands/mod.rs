@@ -42,8 +42,7 @@ pub(crate) fn make_task_emitter(
             TaskEvent::StepStarted { task_id, .. }
             | TaskEvent::StepCompleted { task_id, .. }
             | TaskEvent::StepFailed { task_id, .. } => state
-                .db
-                .lock()
+                .db_read()
                 .ok()
                 .and_then(|conn| tasks::repo::get_task_view(&conn, task_id).ok()),
         };
