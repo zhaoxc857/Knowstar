@@ -140,6 +140,10 @@ pub fn preprocess_knowstar_doc(
     )
 }
 
+pub fn normalize_mermaid_source(src: &str) -> String {
+    src.replace("\r\n", "\n").trim().to_string()
+}
+
 pub fn preprocess_knowstar_doc_with_bib(
     markdown: &str,
     citations: &HashMap<String, ResolvedChunk>,
@@ -149,6 +153,29 @@ pub fn preprocess_knowstar_doc_with_bib(
     target: PreprocessTarget,
     allowed_asset_root: Option<&Path>,
 ) -> PreprocessedDoc {
+    preprocess_knowstar_doc_with_options(
+        markdown,
+        citations,
+        academic_bib,
+        include_citations,
+        out_lang,
+        target,
+        allowed_asset_root,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn preprocess_knowstar_doc_with_options(
+    markdown: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    academic_bib: Option<&AcademicBibliography>,
+    include_citations: bool,
+    out_lang: &str,
+    target: PreprocessTarget,
+    allowed_asset_root: Option<&Path>,
+    mermaid_images: Option<&HashMap<String, String>>,
+) -> PreprocessedDoc {
     let mut scanner = Scanner::new(
         citations,
         academic_bib,
@@ -156,6 +183,7 @@ pub fn preprocess_knowstar_doc_with_bib(
         out_lang,
         target,
         allowed_asset_root,
+        mermaid_images,
     );
     let rendered = scanner.process(markdown);
     PreprocessedDoc {
@@ -179,6 +207,7 @@ pub(crate) fn preprocess_anki_card_pair(
         true,
         out_lang,
         PreprocessTarget::Markdown,
+        None,
         None,
     );
     let front_lines = scanner.process_body_lines(front_raw);

@@ -1,21 +1,24 @@
-# 前置知识检查与补救报告
+# 前置知识就绪度诊断
 
 {% if analyze.output.summary %}
-> [!NOTE]
-> {{ analyze.output.summary }}
+> [!IMPORTANT]
+> {{ analyze.output.summary | replace("\r", " ") | replace("\n", " ") | trim }}
 {% endif %}
 
 {% set items = analyze.output.prerequisites or analyze.output.items or analyze.output.gaps or [] %}
 {% if items | length == 0 %}
 当前范围未发现缺失的前置知识依赖，可直接进入正式学习。
 {% else %}
-## 前置知识清单
+## 前置知识诊断与补救速查表
 
-{% for item in items %}
-### {{ loop.index }}. {{ item.topic or item.kpTitle or item.title or "前置概念" }}
-- **状态**：`{{ item.status or "untested" }}`
-{% if item.reason %}- **说明与补救建议**：{{ item.reason }}{% endif %}
-{% if item.chunk_id %}- **参考出处**：[[cite:{{ item.chunk_id }}|原文位置]]{% endif %}
-
+| # | 前置概念 | 就绪状态 | 依赖风险与补救（含出处） |
+|---:|---|---|---|
+{% for item in items -%}
+{% set raw_topic = (item.topic or item.kpTitle or item.title or "前置概念") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
+{% set st = (item.status or "untested") | trim -%}
+{% if st == "mastered" %}{% set st_label = "✅ 已掌握" %}{% elif st == "needs_review" %}{% set st_label = "⚠️ 优先补齐" %}{% else %}{% set st_label = "❔ 待自测" %}{% endif -%}
+{% set raw_reason = (item.reason or "建议结合原文快速回顾核心定义") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
+{% set cid = (item.chunk_id or "") | replace("\r", "") | replace("\n", "") | replace("|", "") | trim -%}
+| {{ loop.index }} | {{ raw_topic }} | {{ st_label }} | {{ raw_reason }}{% if cid %} [[cite:{{ cid }}]]{% endif %} |
 {% endfor %}
 {% endif %}

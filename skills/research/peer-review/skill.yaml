@@ -1,11 +1,11 @@
 id: ks.research.peer-review
-version: "2.0.0"
+version: "2.1.0"
 name:
   zh-CN: 顶会风格审稿报告
   en-US: Critical Peer Review Report
 description:
-  zh-CN: 按 NeurIPS/ICLR/ACL/IEEE 顶会审稿标准输出 Summary、Strengths、Weaknesses、Questions for Authors 与 1–5 评分；深度模式启用 3 人并行审稿团（方法论与理论 / 实验严谨性与基线 / 表达与定位）+ 领域主席（Meta-Reviewer）综合裁决。
-  en-US: Generate a NeurIPS/ICLR/ACL/IEEE-style peer review with Summary, Strengths, Weaknesses, Questions for Authors, and 1–5 ratings; deep mode runs a 3-persona parallel review panel (Methodology & Theory, Empirical Rigor & Baselines, Clarity & Positioning) synthesized by an Area Chair Meta-Reviewer.
+  zh-CN: 按 NeurIPS/ICLR/ACL 顶会标准输出高密度审稿报告（[Major]/[Minor] 证据化缺陷、Rebuttal 追问与 3 列量化评分表）；深度模式启用 3 人并行审稿团 + 领域主席元审稿裁决。
+  en-US: Generate a sharp NeurIPS/ICLR/ACL-style peer review ([Major]/[Minor] evidence-cited flaws, rebuttal questions, 3-column ratings table); deep mode runs a 3-critic parallel panel synthesized by an Area Chair Meta-Reviewer.
 stage: research
 scope:
   - paper

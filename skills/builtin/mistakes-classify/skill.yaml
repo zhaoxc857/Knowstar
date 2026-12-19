@@ -1,11 +1,11 @@
 id: ks.mistakes.classify
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 错因归因分析
   en-US: Mistake Root-Cause Classification
 description:
-  zh-CN: 分析错题的错误类型、根本原因、诊断建议并关联核心知识点。
-  en-US: Analyze mistakes to classify error type, root cause, diagnostic guidance, and link relevant knowledge points.
+  zh-CN: 按 5 类标准错因与细分考场失分机制精准归因错题，输出一句话根因、不变律与 1 步纠偏动作并关联知识点。
+  en-US: Classify mistakes across 5 root-cause buckets and fine-grained exam sub-causes with concise invariant rules, 1-step fixes, and KP links.
 stage: mistakes
 scope:
   - mistake

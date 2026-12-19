@@ -35,6 +35,13 @@ import { useTranslation } from "react-i18next";
 import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
 import { api, type ResolvedChunk } from "@/lib/ipc";
 import { useDocumentDark } from "@/lib/useDocumentDark";
+import {
+  cleanupMermaidTempNodes,
+  clearMermaidSandboxContainer,
+  enqueueMermaidRender,
+  getMermaidSandboxContainer,
+  nextMermaidRenderId,
+} from "@/lib/mermaidRuntime";
 import { cn } from "@/lib/utils";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { CitationLink } from "./CitationLink";
@@ -197,39 +204,20 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({
   );
 });
 
-let mermaidSeq = 0;
-let mermaidQueue: Promise<void> = Promise.resolve();
-
-function cleanupMermaidTempNodes(renderId: string) {
-  if (typeof document === "undefined") return;
-  for (const candidateId of [renderId, `d${renderId}`]) {
-    const orphan = document.getElementById(candidateId);
-    if (orphan) {
-      orphan.remove();
-    }
-  }
-}
-
-function enqueueMermaidRender<T>(fn: () => Promise<T>): Promise<T> {
-  const next = mermaidQueue.then(fn, fn);
-  mermaidQueue = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  return next;
-}
-
 function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
   const baseId = useId().replace(/[^a-zA-Z0-9_-]/g, "_");
   const [svg, setSvg] = useState<string | null>(null);
+  const [isUpdating, setIsUpdating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
     setErrorMsg(null);
-    setSvg(null);
+    setIsUpdating(true);
 
     const renderDiagram = async () => {
       try {
@@ -241,29 +229,36 @@ function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
             startOnLoad: false,
             theme: isDark ? "dark" : "default",
             securityLevel: "strict",
+            htmlLabels: true,
+            flowchart: {
+              htmlLabels: true,
+              useMaxWidth: true,
+            },
+            class: {
+              htmlLabels: true,
+            },
           });
-          mermaidSeq += 1;
-          const renderId = `ks_mermaid_${baseId}_${mermaidSeq}`;
+          const renderId = nextMermaidRenderId(`ks_mermaid_${baseId}`);
+          const sandbox = getMermaidSandboxContainer();
           try {
-            const rendered = await mermaid.render(renderId, code);
-            if (typeof document !== "undefined") {
-              document.getElementById(`d${renderId}`)?.remove();
-            }
+            const rendered = await mermaid.render(renderId, code, sandbox);
             return rendered;
-          } catch (renderErr) {
+          } finally {
+            clearMermaidSandboxContainer();
             cleanupMermaidTempNodes(renderId);
-            throw renderErr;
           }
         });
         if (!cancelled && result) {
           setSvg(result.svg);
           setErrorMsg(null);
+          setIsUpdating(false);
         }
       } catch (err) {
         if (!cancelled) {
           const msg = err instanceof Error ? err.message : String(err);
-          setErrorMsg(msg || t("doc.mermaid.error"));
+          setErrorMsg(msg || tRef.current("doc.mermaid.error"));
           setSvg(null);
+          setIsUpdating(false);
         }
       }
     };
@@ -272,7 +267,7 @@ function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [baseId, code, isDark, t]);
+  }, [baseId, code, isDark]);
 
   if (errorMsg) {
     return (
@@ -321,7 +316,11 @@ function MermaidBlock({ code, isDark }: { code: string; isDark: boolean }) {
   return (
     <div
       data-testid="mermaid-diagram"
-      className="ks-glass-surface my-3 overflow-x-auto rounded-xl border p-3"
+      data-updating={isUpdating ? "true" : undefined}
+      className={cn(
+        "ks-glass-surface my-3 overflow-x-auto rounded-xl border p-3 transition-opacity duration-150 [&>svg]:mx-auto [&>svg]:block [&>svg]:h-auto [&>svg]:max-w-full",
+        isUpdating && "opacity-75",
+      )}
       dangerouslySetInnerHTML={{ __html: svg }}
     />
   );
@@ -860,6 +859,178 @@ function DocCiteNode(
   return <cite {...props} />;
 }
 
+interface DocRenderConfigContextValue {
+  isDark: boolean;
+  effectiveDepth: number;
+  allowQuestionDirectives: boolean;
+}
+
+const DocRenderConfigContext = createContext<DocRenderConfigContextValue>({
+  isDark: false,
+  effectiveDepth: 0,
+  allowQuestionDirectives: true,
+});
+
+function DocAnchorNode({ href, children, ...rest }: ComponentPropsWithoutRef<"a">) {
+  const trimmed = href?.trim() ?? "";
+  if (!trimmed) {
+    return (
+      <span data-testid="doc-unsafe-link" className={rest.className}>
+        {children}
+      </span>
+    );
+  }
+  if (trimmed.startsWith("#")) {
+    return (
+      <a
+        {...rest}
+        href={trimmed}
+        onClick={(e) => {
+          const rawTargetId = trimmed.slice(1);
+          if (!rawTargetId) {
+            e.preventDefault();
+            return;
+          }
+          let decodedId = rawTargetId;
+          try {
+            decodedId = decodeURIComponent(rawTargetId);
+          } catch {
+            // keep rawTargetId
+          }
+          const targetEl =
+            typeof document !== "undefined" ? document.getElementById(decodedId) : null;
+          if (targetEl) {
+            e.preventDefault();
+            targetEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
+          } else if (typeof window !== "undefined" && window.location.hash.startsWith("#/")) {
+            e.preventDefault();
+          }
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  if (isSafePaperUrl(trimmed)) {
+    return (
+      <a
+        {...rest}
+        href={trimmed}
+        target="_blank"
+        rel="noopener noreferrer"
+        data-testid="doc-external-link"
+        onClick={(e) => {
+          e.preventDefault();
+          void openExternalPaperUrl(trimmed);
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  return (
+    <span data-testid="doc-unsafe-link" className="text-muted-foreground">
+      {children}
+    </span>
+  );
+}
+
+function DocImgNode({ src, alt, ...rest }: ComponentPropsWithoutRef<"img">) {
+  const { t } = useTranslation();
+  const trimmed = typeof src === "string" ? src.trim() : "";
+  if (isAllowedDocImageSrc(trimmed)) {
+    return <img {...rest} src={trimmed} alt={alt ?? ""} loading="lazy" />;
+  }
+  const label = alt?.trim() || trimmed || t("common.untitled");
+  if (isSafePaperUrl(trimmed)) {
+    return (
+      <a
+        href={trimmed}
+        target="_blank"
+        rel="noopener noreferrer"
+        data-testid="doc-blocked-external-image"
+        onClick={(e) => {
+          e.preventDefault();
+          void openExternalPaperUrl(trimmed);
+        }}
+        className="ks-glass-surface my-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs text-primary no-underline hover:bg-accent/55 hover:underline"
+      >
+        <ExternalLink className="size-3.5 shrink-0" />
+        <span>{t("doc.externalImageBlocked", { label })}</span>
+      </a>
+    );
+  }
+  return (
+    <span
+      data-testid="doc-blocked-external-image"
+      className="ks-glass-surface my-1 inline-flex items-center rounded-lg border px-2.5 py-1 text-xs text-muted-foreground"
+    >
+      {t("doc.externalImageBlocked", { label })}
+    </span>
+  );
+}
+
+function DocBlockquoteNode(
+  props: ComponentPropsWithoutRef<"blockquote"> & {
+    "data-callout"?: string;
+    "data-callout-title"?: string;
+  },
+) {
+  const { t } = useTranslation();
+  const rawKind = props["data-callout"]?.toLowerCase() as CalloutKind | undefined;
+  if (rawKind && rawKind in CALLOUT_STYLES) {
+    const style = CALLOUT_STYLES[rawKind];
+    const Icon = style.icon;
+    const customTitle = props["data-callout-title"];
+    const title = customTitle?.trim() || t(`doc.callout.${rawKind}`);
+    return (
+      <div
+        data-testid={`doc-callout-${rawKind}`}
+        data-callout={rawKind}
+        className={cn("my-3 rounded-lg border border-l-4 px-4 py-3", style.containerClass)}
+      >
+        <div className={cn("mb-1 flex items-center gap-2 text-xs font-semibold", style.titleClass)}>
+          <Icon className="size-4 shrink-0" />
+          <span>{title}</span>
+        </div>
+        <div className="text-sm text-foreground [&>p:first-child]:mt-0 [&>p:last-child]:mb-0">
+          {props.children}
+        </div>
+      </div>
+    );
+  }
+  return <blockquote {...props} />;
+}
+
+function DocPreNode(props: ComponentPropsWithoutRef<"pre">) {
+  const { isDark, effectiveDepth, allowQuestionDirectives } = useContext(DocRenderConfigContext);
+  const childArray = Children.toArray(props.children);
+  if (
+    childArray.length === 1 &&
+    isValidElement<{ className?: string; children?: ReactNode }>(childArray[0])
+  ) {
+    const codeEl: ReactElement<{ className?: string; children?: ReactNode }> = childArray[0];
+    const codeClass = codeEl.props.className ?? "";
+    const rawCode = extractPlainTextFromReactNode(codeEl.props.children).replace(/\n$/, "");
+
+    if (/\blanguage-mermaid\b/.test(codeClass)) {
+      return <MermaidBlock code={rawCode} isDark={isDark} />;
+    }
+    if (allowQuestionDirectives && /\blanguage-ks-question\b/.test(codeClass)) {
+      return <QuestionPreviewCard raw={rawCode} depth={effectiveDepth} />;
+    }
+  }
+  return <pre {...props} />;
+}
+
+const DOC_MARKDOWN_COMPONENTS: Components = {
+  a: DocAnchorNode,
+  img: DocImgNode,
+  blockquote: DocBlockquoteNode,
+  pre: DocPreNode,
+  cite: DocCiteNode,
+};
+
 export function DocRenderer({
   content,
   citations,
@@ -872,7 +1043,7 @@ export function DocRenderer({
   selectionContext,
   depth,
 }: DocRendererProps) {
-  const { t, i18n } = useTranslation();
+  const { i18n } = useTranslation();
   const qc = useContext(QueryClientContext);
   const inheritedDepth = useContext(DocRenderDepthContext);
   const effectiveDepth = depth ?? inheritedDepth;
@@ -1030,158 +1201,14 @@ export function DocRenderer({
     return merged;
   }, [citations, fetchedMap]);
 
-  const components = useMemo<Components>(() => {
-    return {
-      a({ href, children, ...rest }: ComponentPropsWithoutRef<"a">) {
-        const trimmed = href?.trim() ?? "";
-        if (!trimmed) {
-          return (
-            <span data-testid="doc-unsafe-link" className={rest.className}>
-              {children}
-            </span>
-          );
-        }
-        if (trimmed.startsWith("#")) {
-          return (
-            <a
-              {...rest}
-              href={trimmed}
-              onClick={(e) => {
-                const rawTargetId = trimmed.slice(1);
-                if (!rawTargetId) {
-                  e.preventDefault();
-                  return;
-                }
-                let decodedId = rawTargetId;
-                try {
-                  decodedId = decodeURIComponent(rawTargetId);
-                } catch {
-                  // keep rawTargetId
-                }
-                const targetEl =
-                  typeof document !== "undefined" ? document.getElementById(decodedId) : null;
-                if (targetEl) {
-                  e.preventDefault();
-                  targetEl.scrollIntoView?.({ behavior: "smooth", block: "start" });
-                } else if (
-                  typeof window !== "undefined" &&
-                  window.location.hash.startsWith("#/")
-                ) {
-                  e.preventDefault();
-                }
-              }}
-            >
-              {children}
-            </a>
-          );
-        }
-        if (isSafePaperUrl(trimmed)) {
-          return (
-            <a
-              {...rest}
-              href={trimmed}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid="doc-external-link"
-              onClick={(e) => {
-                e.preventDefault();
-                void openExternalPaperUrl(trimmed);
-              }}
-            >
-              {children}
-            </a>
-          );
-        }
-        return (
-          <span data-testid="doc-unsafe-link" className="text-muted-foreground">
-            {children}
-          </span>
-        );
-      },
-
-      img({ src, alt, ...rest }: ComponentPropsWithoutRef<"img">) {
-        const trimmed = typeof src === "string" ? src.trim() : "";
-        if (isAllowedDocImageSrc(trimmed)) {
-          return <img {...rest} src={trimmed} alt={alt ?? ""} loading="lazy" />;
-        }
-        const label = alt?.trim() || trimmed || t("common.untitled");
-        if (isSafePaperUrl(trimmed)) {
-          return (
-            <a
-              href={trimmed}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid="doc-blocked-external-image"
-              onClick={(e) => {
-                e.preventDefault();
-                void openExternalPaperUrl(trimmed);
-              }}
-              className="ks-glass-surface my-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs text-primary no-underline hover:bg-accent/55 hover:underline"
-            >
-              <ExternalLink className="size-3.5 shrink-0" />
-              <span>{t("doc.externalImageBlocked", { label })}</span>
-            </a>
-          );
-        }
-        return (
-          <span
-            data-testid="doc-blocked-external-image"
-            className="ks-glass-surface my-1 inline-flex items-center rounded-lg border px-2.5 py-1 text-xs text-muted-foreground"
-          >
-            {t("doc.externalImageBlocked", { label })}
-          </span>
-        );
-      },
-
-      blockquote(props: ComponentPropsWithoutRef<"blockquote"> & {
-        "data-callout"?: string;
-        "data-callout-title"?: string;
-      }) {
-        const rawKind = props["data-callout"]?.toLowerCase() as CalloutKind | undefined;
-        if (rawKind && rawKind in CALLOUT_STYLES) {
-          const style = CALLOUT_STYLES[rawKind];
-          const Icon = style.icon;
-          const customTitle = props["data-callout-title"];
-          const title = customTitle?.trim() || t(`doc.callout.${rawKind}`);
-          return (
-            <div
-              data-testid={`doc-callout-${rawKind}`}
-              data-callout={rawKind}
-              className={cn("my-3 rounded-lg border border-l-4 px-4 py-3", style.containerClass)}
-            >
-              <div className={cn("mb-1 flex items-center gap-2 text-xs font-semibold", style.titleClass)}>
-                <Icon className="size-4 shrink-0" />
-                <span>{title}</span>
-              </div>
-              <div className="text-sm text-foreground [&>p:first-child]:mt-0 [&>p:last-child]:mb-0">
-                {props.children}
-              </div>
-            </div>
-          );
-        }
-        return <blockquote {...props} />;
-      },
-
-      pre(props: ComponentPropsWithoutRef<"pre">) {
-        const childArray = Children.toArray(props.children);
-        if (childArray.length === 1 && isValidElement<{ className?: string; children?: ReactNode }>(childArray[0])) {
-          const codeEl: ReactElement<{ className?: string; children?: ReactNode }> = childArray[0];
-          const codeClass = codeEl.props.className ?? "";
-          const rawCode = extractPlainTextFromReactNode(codeEl.props.children).replace(/\n$/, "");
-
-          if (/\blanguage-mermaid\b/.test(codeClass)) {
-            return <MermaidBlock code={rawCode} isDark={isDark} />;
-          }
-          if (allowQuestionDirectives && /\blanguage-ks-question\b/.test(codeClass)) {
-            return <QuestionPreviewCard raw={rawCode} depth={effectiveDepth} />;
-          }
-        }
-        return <pre {...props} />;
-      },
-
-      cite: DocCiteNode,
-    };
-  }, [allowQuestionDirectives, effectiveDepth, isDark, t]);
+  const renderConfigCtx = useMemo<DocRenderConfigContextValue>(
+    () => ({
+      isDark,
+      effectiveDepth,
+      allowQuestionDirectives,
+    }),
+    [allowQuestionDirectives, effectiveDepth, isDark],
+  );
 
   const citationCtx = useMemo<DocCitationContextValue>(
     () => ({
@@ -1320,51 +1347,53 @@ export function DocRenderer({
 
   return (
     <DocRenderDepthContext.Provider value={effectiveDepth}>
-      <DocCitationContext.Provider value={citationCtx}>
-        <div
-          ref={containerRef}
-          className={cn("ks-prose", inline && "ks-prose-inline", className)}
-          data-testid="doc-renderer"
-        >
-          <MemoizedMarkdown
-            content={normalizedContent}
-            remarkPlugins={remarkPlugins}
-            components={components}
-          />
-          {enableSelectionMenu && !inline && (
-            <>
-              <SelectionActionMenu
-                containerRef={containerRef}
-                enableResearchActions={
-                  selectionScope.type === "paper" || selectionScope.type === "research_project"
-                }
-                scopeKind={selectionScope.scopeKind}
-                scopeId={selectionScope.scopeId}
-                onAction={handleSelectionAction}
-              />
-              <FlashcardQuickModal
-                isOpen={Boolean(flashcardSeed)}
-                onClose={() => setFlashcardSeed(null)}
-                initialFront={flashcardSeed?.front ?? ""}
-                initialBack={flashcardSeed?.back ?? ""}
-                courseId={
-                  selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-                  Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
-                    ? null
-                    : (selectionContext?.courseId ?? null)
-                }
-                materialId={
-                  selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-                  Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
-                    ? null
-                    : (selectionContext?.materialId ?? null)
-                }
-                planId={selectionContext?.planId ?? null}
-              />
-            </>
-          )}
-        </div>
-      </DocCitationContext.Provider>
+      <DocRenderConfigContext.Provider value={renderConfigCtx}>
+        <DocCitationContext.Provider value={citationCtx}>
+          <div
+            ref={containerRef}
+            className={cn("ks-prose", inline && "ks-prose-inline", className)}
+            data-testid="doc-renderer"
+          >
+            <MemoizedMarkdown
+              content={normalizedContent}
+              remarkPlugins={remarkPlugins}
+              components={DOC_MARKDOWN_COMPONENTS}
+            />
+            {enableSelectionMenu && !inline && (
+              <>
+                <SelectionActionMenu
+                  containerRef={containerRef}
+                  enableResearchActions={
+                    selectionScope.type === "paper" || selectionScope.type === "research_project"
+                  }
+                  scopeKind={selectionScope.scopeKind}
+                  scopeId={selectionScope.scopeId}
+                  onAction={handleSelectionAction}
+                />
+                <FlashcardQuickModal
+                  isOpen={Boolean(flashcardSeed)}
+                  onClose={() => setFlashcardSeed(null)}
+                  initialFront={flashcardSeed?.front ?? ""}
+                  initialBack={flashcardSeed?.back ?? ""}
+                  courseId={
+                    selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+                    Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
+                      ? null
+                      : (selectionContext?.courseId ?? null)
+                  }
+                  materialId={
+                    selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
+                    Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
+                      ? null
+                      : (selectionContext?.materialId ?? null)
+                  }
+                  planId={selectionContext?.planId ?? null}
+                />
+              </>
+            )}
+          </div>
+        </DocCitationContext.Provider>
+      </DocRenderConfigContext.Provider>
     </DocRenderDepthContext.Provider>
   );
 }

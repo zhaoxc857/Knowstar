@@ -1,11 +1,11 @@
 id: ks.practice.generate
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 分层练习题生成
   en-US: Tiered Practice Question Generator
 description:
-  zh-CN: 按基础、进阶、挑战三档难度与多种题型生成绑定知识点的课后练习题。
-  en-US: Generate practice questions across basic, intermediate, and challenge tiers and multiple question formats linked to knowledge points.
+  zh-CN: 按考题原型对齐法与基础、进阶、挑战三档难度生成绑定知识点、带量化采分点的高仿真练习题。
+  en-US: Generate exam-aligned practice questions across basic, intermediate, and challenge tiers with point-allocated rubrics and concise explanations.
 stage: practice
 scope:
   - section

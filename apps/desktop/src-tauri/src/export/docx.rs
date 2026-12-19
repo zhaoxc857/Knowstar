@@ -13,7 +13,7 @@ use crate::tasks::ResolvedChunk;
 use super::discovery::{apply_no_window, resolve_pandoc};
 use super::preprocess::{
     CollectedAsset, PreprocessTarget, materialize_data_uri_images_for_pandoc,
-    preprocess_knowstar_doc_with_bib,
+    preprocess_knowstar_doc_with_bib, preprocess_knowstar_doc_with_options,
 };
 use super::{ExportFormat, ExportResult, atomic_copy_file};
 
@@ -91,11 +91,41 @@ pub async fn export_docx_with_bibliography(
     resource_dir: Option<&Path>,
     allowed_asset_root: Option<&Path>,
 ) -> AppResult<ExportResult> {
+    export_docx_with_options(
+        content_md,
+        citations,
+        bibliography,
+        include_citations,
+        out_lang,
+        output_path,
+        artifact_count,
+        settings,
+        resource_dir,
+        allowed_asset_root,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_docx_with_options(
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    bibliography: Option<&AcademicBibliography>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    allowed_asset_root: Option<&Path>,
+    mermaid_images: Option<&HashMap<String, String>>,
+) -> AppResult<ExportResult> {
     let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
 
     let try_citeproc = include_citations && bibliography.is_some_and(|b| !b.is_empty());
 
-    let mut preprocessed = preprocess_knowstar_doc_with_bib(
+    let mut preprocessed = preprocess_knowstar_doc_with_options(
         content_md,
         citations,
         if try_citeproc { bibliography } else { None },
@@ -103,6 +133,7 @@ pub async fn export_docx_with_bibliography(
         out_lang,
         PreprocessTarget::PandocDocx,
         allowed_asset_root,
+        mermaid_images,
     );
 
     let temp = tempdir()
@@ -181,7 +212,7 @@ pub async fn export_docx_with_bibliography(
                 PreprocessTarget::Markdown,
                 allowed_asset_root,
             );
-            preprocessed = preprocess_knowstar_doc_with_bib(
+            preprocessed = preprocess_knowstar_doc_with_options(
                 &md_bib_view.markdown,
                 &HashMap::new(),
                 None,
@@ -189,6 +220,7 @@ pub async fn export_docx_with_bibliography(
                 out_lang,
                 PreprocessTarget::PandocDocx,
                 allowed_asset_root,
+                mermaid_images,
             );
             preprocessed.missing_citations = md_bib_view.missing_citations;
             for w in md_bib_view.warnings {

@@ -442,8 +442,8 @@ export const TAURI_COMMAND_META = {
   export_artifact: {
     source: "apps/desktop/src-tauri/src/commands/export.rs",
     isAsync: true,
-    params: ["req"],
-    rustParams: ["req"],
+    params: ["req", "mermaidImages"],
+    rustParams: ["req", "mermaid_images"],
     rustReturnType: "AppResult<crate::export::ExportResult>",
   },
   export_check_tools: {

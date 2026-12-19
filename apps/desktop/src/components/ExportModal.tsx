@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
+import { collectArtifactMermaidImages } from "@/lib/exportMermaid";
 import {
   api,
   type AcademicVenue,
@@ -183,16 +184,26 @@ export function ExportModal({
       defaultVenue={defaultVenue ?? (isResearchContext ? "neurips" : "generic")}
       showVenueForPdf={isResearchContext}
       obsidianContext={{ artifacts, projectId }}
-      onExport={({ format, outputPath, includeCitations, venue }) =>
-        api.exportArtifact({
-          format,
-          artifactIds: artifacts.map((a) => a.id),
-          outputPath,
-          includeCitations,
-          ...(venue ? { venue } : {}),
-          ...(projectId ? { projectId } : {}),
-        })
-      }
+      onExport={async ({ format, outputPath, includeCitations, venue }) => {
+        const artifactIds = artifacts.map((a) => a.id);
+        const mermaidImages =
+          format === "pdf" || format === "docx"
+            ? await collectArtifactMermaidImages(artifactIds)
+            : undefined;
+        return api.exportArtifact(
+          {
+            format,
+            artifactIds,
+            outputPath,
+            includeCitations,
+            ...(venue ? { venue } : {}),
+            ...(projectId ? { projectId } : {}),
+          },
+          mermaidImages && Object.keys(mermaidImages).length > 0
+            ? mermaidImages
+            : undefined,
+        );
+      }}
     />
   );
 }

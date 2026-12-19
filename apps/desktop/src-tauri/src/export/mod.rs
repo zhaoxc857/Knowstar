@@ -359,6 +359,14 @@ pub async fn export_artifact(
     state: &AppState,
     req: ExportArtifactRequest,
 ) -> AppResult<ExportResult> {
+    export_artifact_with_mermaid(state, req, None).await
+}
+
+pub async fn export_artifact_with_mermaid(
+    state: &AppState,
+    req: ExportArtifactRequest,
+    mermaid_images: Option<&HashMap<String, String>>,
+) -> AppResult<ExportResult> {
     if req.artifact_ids.is_empty() {
         return Err(AppError::invalid_input("artifactIds must not be empty"));
     }
@@ -499,7 +507,7 @@ pub async fn export_artifact(
             Some(&state.data_dir),
         ),
         ExportFormat::Docx => {
-            docx::export_docx_with_bibliography(
+            docx::export_docx_with_options(
                 &combined_md,
                 &merged_citations,
                 academic_bib.as_ref(),
@@ -510,11 +518,12 @@ pub async fn export_artifact(
                 &settings,
                 state.resource_dir.as_deref(),
                 Some(&state.data_dir),
+                mermaid_images,
             )
             .await
         }
         ExportFormat::Pdf => {
-            pdf::export_pdf_with_bibliography(
+            pdf::export_pdf_with_options(
                 &doc_title,
                 &combined_md,
                 &merged_citations,
@@ -527,6 +536,7 @@ pub async fn export_artifact(
                 &settings,
                 state.resource_dir.as_deref(),
                 Some(&state.data_dir),
+                mermaid_images,
             )
             .await
         }

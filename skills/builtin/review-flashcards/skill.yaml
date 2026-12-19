@@ -1,11 +1,11 @@
 id: ks.review.flashcards
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: FSRS 记忆闪卡生成
   en-US: FSRS Flashcard Generator
 description:
-  zh-CN: 基于知识点、薄弱项与高频错题生成适合间隔重复复习的问答闪卡。
-  en-US: Generate active-recall spaced-repetition flashcards prioritizing weak knowledge points and open mistakes.
+  zh-CN: 按考点深度档位生成带严格字数上限的原子化 FSRS 主动回忆闪卡（核心公式、成立前提与易混陷阱辨析）。
+  en-US: Generate tier-targeted atomic FSRS active-recall flashcards with strict word caps covering formulas, preconditions, and trap discriminations.
 stage: review
 scope:
   - course

@@ -1343,8 +1343,8 @@
       "markdown": "Clean Markdown with readable page citations and reference table",
       "markdown_zip": "ZIP archive with Markdown and bundled images",
       "docx": "Native Word OMML equations and styled callouts via Pandoc",
-      "pdf": "Typeset PDF with CJK & math support via Pandoc + Typst",
-      "html": "Self-contained offline HTML file readable in any browser",
+      "pdf": "Minimalist academic-paper PDF with booktabs tables, TeX math, and rendered Mermaid diagrams",
+      "html": "Interactive offline HTML with KaTeX math, pan/zoom Mermaid diagrams, TOC, search, themes, and filterable tables",
       "latex_zip": "CS top-venue LaTeX bundle (NeurIPS / ICLR / ACL / IEEE) with deduplicated references.bib"
     },
     "filters": {

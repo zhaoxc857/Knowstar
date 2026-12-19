@@ -691,7 +691,7 @@ export function AppShell() {
           data-testid="app-main"
           className={cn(
             "relative min-w-0 flex-1 transition-opacity duration-300",
-            isReader ? "overflow-hidden" : "ks-scroll-stable overflow-y-auto",
+            isReader ? "overflow-hidden" : "ks-scroll-stable ks-scroll-stable-both overflow-y-auto",
             zenPeek && "pointer-events-none select-none opacity-0",
           )}
         >
@@ -700,7 +700,7 @@ export function AppShell() {
               <Outlet />
             </div>
           ) : (
-            <div className="mx-auto w-full min-w-0 max-w-6xl px-6 py-6">
+            <div className="mx-auto w-full min-w-0 max-w-6xl px-4 py-6">
               <Outlet />
             </div>
           )}

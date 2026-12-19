@@ -1,11 +1,11 @@
 id: ks.mistakes.variant
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 错题变式训练
   en-US: Mistake Variant Generator
 description:
-  zh-CN: 基于错题涉及的知识点与易错点生成同考点变式练习题，强化迁移掌握。
-  en-US: Generate targeted variant practice questions on the same knowledge point and pitfalls to reinforce mastery.
+  zh-CN: 围绕原错题陷阱按剥离单点、同构变形、边界反例三档递进生成反死记硬背变式题，附量化采分点与避坑解析。
+  en-US: Generate anti-rote trap-preserving variant questions across isolated, isomorphic, and boundary-transfer tiers with concise rubrics.
 stage: mistakes
 scope:
   - mistake

@@ -1343,8 +1343,8 @@
       "markdown": "纯文本 Markdown，引用转为可读页码与文末参考表",
       "markdown_zip": "包含 Markdown 与关联图片的压缩包",
       "docx": "通过 Pandoc 生成原生 Word 数学公式与样式提示框",
-      "pdf": "通过 Pandoc + Typst 排版引擎生成高质量中文/公式 PDF",
-      "html": "零外部依赖的单文件离线 HTML，支持直接用浏览器打开",
+      "pdf": "学术论文简约排版（三线表、智能列宽、TeX 数学公式与 Mermaid 图表矢量/高清渲染）",
+      "html": "离线交互式单文件 HTML（KaTeX 公式、Mermaid 缩放拖拽、目录导航、全文搜索、多主题与表格筛选）",
       "latex_zip": "计算机顶会 LaTeX 模板（NeurIPS / ICLR / ACL / IEEE）与去重 references.bib 压缩包"
     },
     "filters": {

@@ -1,16 +1,23 @@
 id: ks.research.repro-checklist
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 实验复现性核查清单
   en-US: Reproducibility Checklist Audit
 description:
-  zh-CN: 从代码仓库、数据集划分、预处理、超参数、算力硬件、随机种子、评测指标与缺失细节 8 个维度审计论文可复现性，并输出结构化 Checklist JSON。
-  en-US: Audit paper reproducibility across code, datasets, preprocessing, hyperparameters, hardware, random seeds, metrics, and missing details with a structured JSON checklist.
+  zh-CN: 一句话给出复现难度裁决与最大阻碍，按 8 大标准维度输出单行高密度核查项与结构化 ReproChecklistItem JSON。
+  en-US: Deliver a 1-line reproducibility tier verdict and crisp 8-category audit checklist items plus a structured ReproChecklistItem JSON array.
 stage: research
 scope:
   - paper
   - material
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"

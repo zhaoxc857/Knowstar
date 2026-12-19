@@ -368,6 +368,10 @@ describe("ReviewStudioPage", () => {
     expect(capsule).toHaveAttribute("data-collapsed", "true");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
 
+    // Cost estimate box reserves stable height so Step 3 does not jump vertically
+    const costBox = await screen.findByTestId("review-doc-cost-estimate");
+    expect(costBox.className).toContain("min-h-[66px]");
+
     // DragEnter auto-expands
     fireEvent.dragEnter(capsule);
     expect(capsule).toHaveAttribute("data-collapsed", "false");

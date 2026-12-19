@@ -1,11 +1,11 @@
 id: ks.practice.parse-exam
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 真题卷解析入库
   en-US: Exam Paper Parser
 description:
-  zh-CN: 从已导入的往年真题或试卷资料中解析题目、选项、参考答案与评分标准并入库练习题库。
-  en-US: Parse imported exam papers or worksheets into structured questions, options, answer keys, and rubrics.
+  zh-CN: 原样提取往年真题或试卷中的题干、公式与选项，自动补全精炼量化采分点与高频失分解析并入库。
+  en-US: Extract imported exam papers verbatim into structured questions and options with concise point-allocated rubrics and explanations.
 stage: practice
 scope:
   - material

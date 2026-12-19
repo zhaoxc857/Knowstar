@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use crate::research::bibtex::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
@@ -11,7 +14,7 @@ use super::images::{
 };
 use super::math::sanitize_latex_math_for_pandoc_typst;
 use super::sanitizers::{is_structural_markdown_boundary, normalize_knowstar_markdown};
-use super::{CalloutKind, CollectedAsset, PreprocessTarget, UsedCitation};
+use super::{CalloutKind, CollectedAsset, PreprocessTarget, UsedCitation, normalize_mermaid_source};
 
 pub(super) struct Scanner<'a> {
     pub(super) citations: &'a HashMap<String, ResolvedChunk>,
@@ -21,6 +24,7 @@ pub(super) struct Scanner<'a> {
     pub(super) target: PreprocessTarget,
     pub(super) has_asset_root: bool,
     pub(super) allowed_asset_root: Option<PathBuf>,
+    pub(super) mermaid_images: Option<&'a HashMap<String, String>>,
     pub(super) used_citation_map: HashMap<String, usize>,
     pub(super) used_citations: Vec<UsedCitation>,
     pub(super) used_academic_set: BTreeSet<String>,
@@ -40,6 +44,7 @@ impl<'a> Scanner<'a> {
         out_lang: &str,
         target: PreprocessTarget,
         allowed_asset_root: Option<&Path>,
+        mermaid_images: Option<&'a HashMap<String, String>>,
     ) -> Self {
         let has_asset_root = allowed_asset_root.is_some();
         let canonical_root = allowed_asset_root.and_then(|p| std::fs::canonicalize(p).ok());
@@ -51,6 +56,7 @@ impl<'a> Scanner<'a> {
             target,
             has_asset_root,
             allowed_asset_root: canonical_root,
+            mermaid_images,
             used_citation_map: HashMap::new(),
             used_citations: Vec::new(),
             used_academic_set: BTreeSet::new(),
@@ -180,19 +186,23 @@ impl<'a> Scanner<'a> {
                             }
                         }
                         PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
-                            self.add_warning("mermaid_kept_as_source");
-                            let title = if self.is_zh {
-                                "Mermaid 图表源码"
+                            if let Some(asset_rel) = self.try_stage_mermaid_image(&body_str) {
+                                out_lines.push(format!("![]({asset_rel})"));
                             } else {
-                                "Mermaid Diagram (Source)"
-                            };
-                            out_lines.push("::: {custom-style=\"CalloutNote\"}".to_string());
-                            out_lines.push(format!("**{title}**"));
-                            out_lines.push(String::new());
-                            out_lines.push("```text".to_string());
-                            out_lines.push(body_str);
-                            out_lines.push("```".to_string());
-                            out_lines.push(":::".to_string());
+                                self.add_warning("mermaid_kept_as_source");
+                                let title = if self.is_zh {
+                                    "Mermaid 图表源码"
+                                } else {
+                                    "Mermaid Diagram (Source)"
+                                };
+                                out_lines.push("::: {custom-style=\"CalloutNote\"}".to_string());
+                                out_lines.push(format!("**{title}**"));
+                                out_lines.push(String::new());
+                                out_lines.push("```text".to_string());
+                                out_lines.push(body_str);
+                                out_lines.push("```".to_string());
+                                out_lines.push(":::".to_string());
+                            }
                         }
                     }
                 } else if info_lang == "ks-question" {
@@ -391,6 +401,34 @@ impl<'a> Scanner<'a> {
         }
 
         out_lines
+    }
+
+    fn try_stage_mermaid_image(&mut self, raw_mermaid: &str) -> Option<String> {
+        let map = self.mermaid_images?;
+        let key = normalize_mermaid_source(raw_mermaid);
+        let raw_uri = map.get(&key).map(String::as_str)?;
+        let normalized_uri = crate::export::image_util::process_typst_data_uri(raw_uri).ok()?;
+        let (mime, b64) = normalized_uri
+            .strip_prefix("data:")
+            .and_then(|s| s.split_once(";base64,"))?;
+        let decoded = STANDARD.decode(b64).ok()?;
+        let ext = match mime {
+            "image/png" => "png",
+            "image/svg+xml" => "svg",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => return None,
+        };
+        let next_idx = self.assets.len() + 1;
+        let rel = format!("assets/{next_idx}_mermaid.{ext}");
+        self.assets.push(CollectedAsset {
+            original_ref: "mermaid:rendered".to_string(),
+            source_path: PathBuf::from(&rel),
+            archive_rel_path: rel.clone(),
+            transcoded_bytes: Some(decoded),
+        });
+        Some(rel)
     }
 
     fn emit_callout_block(

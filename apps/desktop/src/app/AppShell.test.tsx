@@ -402,10 +402,12 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
 
     renderWithProviders(<AppShell />, { route: "/", path: "/" });
 
-    // R1: app-main reserves scrollbar gutter via ks-scroll-stable + min-w-0
+    // R1: app-main reserves symmetric scrollbar gutters via ks-scroll-stable + ks-scroll-stable-both + min-w-0
     const main = screen.getByTestId("app-main");
     expect(main.className).toContain("ks-scroll-stable");
+    expect(main.className).toContain("ks-scroll-stable-both");
     expect(main.className).toContain("min-w-0");
+    expect(main.firstElementChild?.className).toContain("px-4");
 
     // R2: Atmospheric radial/vignette contrast scrim renders over active wallpaper
     expect(await screen.findByTestId("appearance-atmospheric-scrim")).toBeInTheDocument();

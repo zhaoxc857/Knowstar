@@ -1,16 +1,23 @@
 id: ks.research.quick-card
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 论文速读卡
   en-US: Paper Quick Card
 description:
-  zh-CN: 一键提炼单篇论文的研究问题、核心假设、方法、数据集与基线、核心结论、创新点、局限性与代码链接，并输出结构化 TL;DR JSON。
-  en-US: Distill a paper into a structured TL;DR quick card covering research question, hypothesis, methodology, datasets/baselines, findings, novelty, limitations, code links, and JSON metadata.
+  zh-CN: 极简高密度提炼单篇论文的 8 项核心要素（问题、假设、方法机制、数据集与基线、定量结论、创新点、局限性与代码链接）及结构化 TL;DR JSON。
+  en-US: Distill a paper into an ultra-concise 8-section TL;DR quick card (problem, hypothesis, mechanism bullets, datasets/baselines, quantitative findings, novelty, limitations, links) plus structured JSON.
 stage: research
 scope:
   - paper
   - material
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"

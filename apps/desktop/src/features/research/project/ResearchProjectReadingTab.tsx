@@ -126,6 +126,7 @@ export function ResearchProjectReadingTab({
                       scopeKind: "paper",
                       scopeId: readingPaper.id,
                       paperId: readingPaper.id,
+                      detail: readingDetail,
                       outLang: i18n.language,
                       addonSkillIds: readingAddons.length > 0 ? readingAddons : null,
                     })
@@ -166,6 +167,7 @@ export function ResearchProjectReadingTab({
                       scopeKind: "paper",
                       scopeId: readingPaper.id,
                       paperId: readingPaper.id,
+                      detail: readingDetail,
                       outLang: i18n.language,
                       addonSkillIds: readingAddons.length > 0 ? readingAddons : null,
                     })

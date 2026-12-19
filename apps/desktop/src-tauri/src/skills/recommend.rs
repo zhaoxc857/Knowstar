@@ -526,31 +526,31 @@ pub fn recommend_review_skills(
                 let r = if stats.material_count >= 2 {
                     if is_zh {
                         format!(
-                            "检测到 {} 份课件/资料（共 {} 页），采用分单元 Map-Reduce 全面覆盖每份课件并汇总全局知识导图、公式表与主动回忆自测。",
+                            "检测到 {} 份课件/资料（共 {} 页），采用分单元考点提炼输出考点依据说明、4 列考试地图、6 项核心考点卡片与考前速查冲刺包。",
                             stats.material_count, stats.total_pages
                         )
                     } else {
                         format!(
-                            "Covers all {} imported materials ({} pages) via unit-level Map-Reduce plus a global concept map, master formula table, and active-recall self-checks.",
+                            "Covers all {} imported materials ({} pages) via unit-level FinalSkill exam-point cards, evidence transparency, 4-column exam map, cheat sheet, and active-recall checks.",
                             stats.material_count, stats.total_pages
                         )
                     }
                 } else if stats.total_pages >= 20 || stats.section_count >= 3 {
                     if is_zh {
                         format!(
-                            "针对整本长课本（{} 页 / {} 个章节）分单元提炼复习要点、对比表、易错提醒与主动回忆题，避免单次截断遗漏。",
+                            "针对长教材/资料（{} 页 / {} 个章节）分单元构建 6 项核心考点卡片、4 列考试地图、速查冲刺表与教师评分式自测卡，精简高密且不截断。",
                             stats.total_pages, stats.section_count
                         )
                     } else {
                         format!(
-                            "Designed for full textbooks ({} pages / {} sections): builds chapter-by-chapter review units with synthesis overview, pitfalls, and recall checks without truncating content.",
+                            "Built for multi-section materials ({} pages / {} sections): distills concise 6-field exam-point cards, 4-column exam map, cheat sheet, and rubric-backed recall checks without truncation.",
                             stats.total_pages, stats.section_count
                         )
                     }
                 } else if is_zh {
-                    "按「全局导航 + 单元核心概念/公式 + 易混对比 + 主动回忆自测」结构生成直接适合复习的文档。".to_string()
+                    "按 FinalSkill 考点驱动法生成「考点依据 + 4 列考试地图 + 6 项核心考点卡片 + 速查表与自测卡」高密度复习包。".to_string()
                 } else {
-                    "Produces a structured study guide with an executive roadmap, formula tables, pitfall alerts, and interactive active-recall checks.".to_string()
+                    "Produces a concise FinalSkill exam-point review pack with evidence transparency, 4-column exam map, 6-field topic cards, cheat sheet, and rubric-backed recall checks.".to_string()
                 };
                 (s, r)
             }
@@ -567,26 +567,26 @@ pub fn recommend_review_skills(
                 }
                 let r = if wants_cram {
                     if is_zh {
-                        "契合考前速记/冲刺需求，高密度压缩核心公式、概念对比与高频避坑清单。".to_string()
+                        "契合考前极速冲刺需求，一页浓缩必背公式与成立条件、错误直觉→正确规则避坑单及 24h 抢分清单。".to_string()
                     } else {
-                        "Best match for rapid exam cramming: compresses high-yield formulas, contrasts, and traps into a dense cheat sheet.".to_string()
+                        "Best match for rapid exam cramming: condenses must-know formulas, preconditions, wrong-intuition -> correct-rule traps, and a 24h triage checklist onto one page.".to_string()
                     }
                 } else if stats.weak_kp_count > 0 || stats.open_mistake_count > 0 {
                     if is_zh {
                         format!(
-                            "检测到 {} 个薄弱知识点与 {} 道未解决错题，适合考前高密度精准提分。",
+                            "检测到 {} 个薄弱知识点与 {} 道未解决错题，输出一页高密度必背公式、易错纠偏规则与考前 24h 抢分清单。",
                             stats.weak_kp_count, stats.open_mistake_count
                         )
                     } else {
                         format!(
-                            "Prioritizes your {} weak topics and {} open mistakes for high-yield last-minute cramming.",
+                            "Prioritizes your {} weak topics and {} open mistakes into a one-page formula table, trap-correction rules, and 24h triage checklist.",
                             stats.weak_kp_count, stats.open_mistake_count
                         )
                     }
                 } else if is_zh {
-                    "高密度考前速记一页纸，适合临考快速过一遍高频公式与避坑要点。".to_string()
+                    "高密度考前速查单，一页汇总必背公式成立条件、易混判据纠偏与最后 24h 抢分清单。".to_string()
                 } else {
-                    "Ultra-dense one-page exam cram sheet for rapid pre-exam formula and pitfall review.".to_string()
+                    "Ultra-dense one-page exam cheat sheet covering formulas, preconditions, trap-correction rules, and a final 24h triage checklist.".to_string()
                 };
                 (s, r)
             }
@@ -599,9 +599,9 @@ pub fn recommend_review_skills(
                     s += 8;
                 }
                 let r = if is_zh {
-                    "逐章系统梳理完整概念讲解、例题与详细推导，适合从头重学或补齐基础。".to_string()
+                    "逐章模块化梳理核心结论、概念方法卡片、易混对比表与关键推导骨架，适合夯实基础。".to_string()
                 } else {
-                    "Thorough chapter-by-chapter lecture notes with worked examples and derivations for deep re-learning.".to_string()
+                    "Modular chapter-by-chapter concept and formula cards, comparison tables, and derivation skeletons for solid understanding.".to_string()
                 };
                 (s, r)
             }

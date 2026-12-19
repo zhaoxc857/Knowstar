@@ -1,11 +1,11 @@
 id: ks.research.literature-review
-version: "2.0.0"
+version: "2.1.0"
 name:
   zh-CN: 主题式文献综述生成
   en-US: Thematic Literature Review
 description:
-  zh-CN: 通过逐篇 Map-Reduce 提取与主题综合（深度模式附带推理模型核验），生成带 [Author, Year] 与 [[cite:chunkId|p.N]] 双重溯源的主题式文献综述与规范参考文献。
-  en-US: Run per-paper Map-Reduce extraction and thematic synthesis (with optional deep-tier reasoner fact-checking) to generate a literature review with [Author, Year] and [[cite:chunkId|p.N]] dual attribution plus a formatted bibliography.
+  zh-CN: 逐篇浓缩提取并按主题范式合成高密度文献综述（含 4 列技术范式分类表、[Author, Year] + [[cite:...]] 双重溯源、深度模式核验降噪与规范参考文献）。
+  en-US: Run compact Map-Reduce synthesis (with deep-tier fact-checking & bloat-trimming) to produce a thematic literature review featuring a 4-column taxonomy table, dual attribution, and formatted bibliography.
 stage: research
 scope:
   - research_project

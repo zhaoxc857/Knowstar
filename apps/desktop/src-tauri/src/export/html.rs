@@ -6,8 +6,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::error::AppResult;
 use crate::interactive::sandbox::{
-    SANDBOX_CSP, find_html_tag_open, inline_sandbox_libs, reescape_ks_data_scripts,
-    validate_and_sanitize_html,
+    SANDBOX_CSP, SANDBOX_KATEX_CSS, SANDBOX_KATEX_JS, SANDBOX_MERMAID_JS, find_html_tag_open,
+    inline_sandbox_libs, reescape_ks_data_scripts, validate_and_sanitize_html,
 };
 use crate::research::bibtex::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
@@ -15,6 +15,9 @@ use crate::tasks::ResolvedChunk;
 use super::image_util::{prepare_typst_local_image, process_typst_data_uri, read_bounded_local_image};
 use super::preprocess::{PreprocessTarget, preprocess_knowstar_doc_with_bib};
 use super::{ExportFormat, ExportResult, atomic_write_bytes};
+
+const READER_CSS: &str = include_str!("../../assets/html/reader.css");
+const READER_JS: &str = include_str!("../../assets/html/reader.js");
 
 fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -828,7 +831,7 @@ fn parse_list_item(line: &str) -> Option<(usize, bool, &str)> {
 fn parse_callout_first_line(
     quote_lines: &[&str],
     is_zh: bool,
-) -> Option<(&'static str, String, usize)> {
+) -> Option<(&'static str, String, usize, Option<char>)> {
     let first = quote_lines.first()?.trim();
     if !first.starts_with("[!") {
         return None;
@@ -836,25 +839,38 @@ fn parse_callout_first_line(
     let close = first.find(']')?;
     let marker = &first[2..close];
     let (cls, label) = match (marker.to_ascii_uppercase().as_str(), is_zh) {
-        ("NOTE", true) => ("note", "注记"),
-        ("TIP", true) => ("tip", "提示"),
-        ("IMPORTANT", true) => ("important", "重要"),
-        ("WARNING", true) => ("warning", "警告"),
-        ("CAUTION", true) => ("caution", "注意"),
-        ("NOTE", false) => ("note", "Note"),
-        ("TIP", false) => ("tip", "Tip"),
-        ("IMPORTANT", false) => ("important", "Important"),
-        ("WARNING", false) => ("warning", "Warning"),
-        ("CAUTION", false) => ("caution", "Caution"),
+        ("NOTE" | "ABSTRACT" | "SUMMARY" | "TLDR" | "INFO" | "TODO" | "EXAMPLE" | "QUOTE" | "CITE", true) => ("note", "注记"),
+        ("TIP" | "HINT" | "SUCCESS" | "CHECK" | "DONE", true) => ("tip", "提示"),
+        ("IMPORTANT" | "QUESTION" | "HELP" | "FAQ", true) => ("important", "重要"),
+        ("WARNING" | "ATTENTION", true) => ("warning", "警告"),
+        ("CAUTION" | "FAILURE" | "FAIL" | "MISSING" | "DANGER" | "ERROR" | "BUG", true) => ("caution", "注意"),
+        ("NOTE" | "ABSTRACT" | "SUMMARY" | "TLDR" | "INFO" | "TODO" | "EXAMPLE" | "QUOTE" | "CITE", false) => ("note", "Note"),
+        ("TIP" | "HINT" | "SUCCESS" | "CHECK" | "DONE", false) => ("tip", "Tip"),
+        ("IMPORTANT" | "QUESTION" | "HELP" | "FAQ", false) => ("important", "Important"),
+        ("WARNING" | "ATTENTION", false) => ("warning", "Warning"),
+        ("CAUTION" | "FAILURE" | "FAIL" | "MISSING" | "DANGER" | "ERROR" | "BUG", false) => ("caution", "Caution"),
         _ => return None,
     };
-    let custom = first[close + 1..].trim();
+    let mut rest = &first[close + 1..];
+    let fold_marker = if let Some(after_fold) = rest.strip_prefix('+') {
+        rest = after_fold;
+        Some('+')
+    } else if let Some(after_fold) = rest.strip_prefix('-') {
+        rest = after_fold;
+        Some('-')
+    } else {
+        None
+    };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let custom = rest.trim();
     let title = if custom.is_empty() {
         label.to_string()
     } else {
         format!("{label} — {custom}")
     };
-    Some((cls, title, 1))
+    Some((cls, title, 1, fold_marker))
 }
 
 fn extract_bib_anchor_id(item_text: &str) -> Option<&str> {
@@ -882,12 +898,12 @@ fn render_list_item_html(
         .or_else(|| item_text.strip_prefix("[X] "))
     {
         format!(
-            "<input type=\"checkbox\" disabled checked /> {}",
+            "<input type=\"checkbox\" class=\"ks-task-cb\" checked /> {}",
             render_inline_markdown_ctx(rest, asset_data_uris, warnings, true)
         )
     } else if let Some(rest) = item_text.strip_prefix("[ ] ") {
         format!(
-            "<input type=\"checkbox\" disabled /> {}",
+            "<input type=\"checkbox\" class=\"ks-task-cb\" /> {}",
             render_inline_markdown_ctx(rest, asset_data_uris, warnings, true)
         )
     } else {
@@ -1114,7 +1130,7 @@ fn markdown_to_html_body_with_assets(
                 bq_lines.push(stripped);
                 i += 1;
             }
-            if let Some((cls, callout_title, body_start)) =
+            if let Some((cls, callout_title, body_start, fold_marker)) =
                 parse_callout_first_line(&bq_lines, is_zh)
             {
                 let title_html =
@@ -1126,8 +1142,13 @@ fn markdown_to_html_body_with_assets(
                     asset_data_uris,
                     warnings,
                 );
+                let fold_attr = if fold_marker == Some('-') {
+                    " data-fold=\"closed\""
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "<blockquote class=\"callout callout-{cls}\"><div class=\"callout-title\">{title_html}</div>\n{inner_html}</blockquote>\n"
+                    "<blockquote class=\"callout callout-{cls}\"{fold_attr}><div class=\"callout-title\">{title_html}</div>\n{inner_html}</blockquote>\n"
                 ));
             } else {
                 let inner_md = bq_lines.join("\n");
@@ -1418,82 +1439,240 @@ pub fn export_markdown_html_with_bibliography(
     let html_lang = if is_zh { "zh-CN" } else { "en" };
     let escaped_title = escape_html(title);
 
+    let has_math =
+        body_html.contains("class=\"math-inline") || body_html.contains("class=\"math-block\"");
+    let has_mermaid = body_html.contains("class=\"language-mermaid\"");
+
+    let (
+        lbl_toc,
+        lbl_expand_all,
+        lbl_collapse_all,
+        lbl_search_ph,
+        lbl_theme,
+        lbl_light,
+        lbl_sepia,
+        lbl_dark,
+        lbl_font_size,
+        lbl_font_family,
+        lbl_sans,
+        lbl_serif,
+        lbl_width,
+        lbl_compact,
+        lbl_standard,
+        lbl_wide,
+        lbl_focus,
+        lbl_print,
+        lbl_back_pos,
+        lbl_top,
+        lbl_reset,
+        lbl_close,
+    ) = if is_zh {
+        (
+            "目录",
+            "展开",
+            "折叠",
+            "搜索文档… (Ctrl+K)",
+            "主题",
+            "浅色",
+            "护眼",
+            "深色",
+            "字号",
+            "字体",
+            "黑体",
+            "宋体",
+            "版面宽度",
+            "窄",
+            "适中",
+            "宽",
+            "专注",
+            "打印",
+            "返回阅读位置",
+            "顶部",
+            "重置",
+            "关闭",
+        )
+    } else {
+        (
+            "Contents",
+            "Expand",
+            "Collapse",
+            "Search… (Ctrl+K)",
+            "Theme",
+            "Light",
+            "Sepia",
+            "Dark",
+            "Font size",
+            "Typeface",
+            "Sans",
+            "Serif",
+            "Reading width",
+            "Compact",
+            "Standard",
+            "Wide",
+            "Focus",
+            "Print",
+            "Back to reading",
+            "Top",
+            "Reset",
+            "Close",
+        )
+    };
+
+    let katex_css_tag = if has_math {
+        format!("  <style data-ks-lib=\"katex\">{SANDBOX_KATEX_CSS}</style>\n")
+    } else {
+        String::new()
+    };
+
+    let mut lib_scripts = String::new();
+    if has_math {
+        lib_scripts.push_str("  <script data-ks-lib=\"katex\">");
+        lib_scripts.push_str(SANDBOX_KATEX_JS);
+        lib_scripts.push_str("</script>\n");
+    }
+    if has_mermaid {
+        lib_scripts.push_str("  <script data-ks-lib=\"mermaid\">");
+        lib_scripts.push_str(SANDBOX_MERMAID_JS);
+        lib_scripts.push_str("</script>\n");
+    }
+
     let full_html = format!(
         r#"<!doctype html>
-<html lang="{html_lang}">
+<html lang="{html_lang}" data-theme="light" data-font="sans" data-width="standard">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{escaped_title}</title>
-  <style>
-    :root {{ color-scheme: light dark; }}
-    body {{
-      font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
-      max-width: 860px;
-      margin: 2rem auto;
-      padding: 0 1.25rem;
-      line-height: 1.7;
-      color: #1e293b;
-      background: #ffffff;
-    }}
-    @media (prefers-color-scheme: dark) {{
-      body {{ color: #e2e8f0; background: #0f172a; }}
-      blockquote {{ background: #1e293b; border-left-color: #60a5fa; }}
-      pre, code, th {{ background: #1e293b; }}
-      table, th, td, hr {{ border-color: #334155; }}
-      a {{ color: #93c5fd; }}
-    }}
-    h1, h2, h3, h4 {{ line-height: 1.35; margin-top: 1.5em; }}
-    a {{ color: #2563eb; text-decoration: underline; }}
-    blockquote {{
-      margin: 1rem 0;
-      padding: 0.75rem 1rem;
-      border-left: 4px solid #3b82f6;
-      background: #f8fafc;
-      border-radius: 0 6px 6px 0;
-    }}
-    blockquote.callout-tip {{ border-left-color: #10b981; }}
-    blockquote.callout-important {{ border-left-color: #8b5cf6; }}
-    blockquote.callout-warning {{ border-left-color: #f59e0b; }}
-    blockquote.callout-caution {{ border-left-color: #ef4444; }}
-    .callout-title {{ font-weight: 600; margin-bottom: 0.35rem; }}
-    .table-wrap {{ overflow-x: auto; margin: 1rem 0; }}
-    table {{ border-collapse: collapse; width: 100%; font-size: 0.95em; }}
-    th, td {{ border: 1px solid #cbd5e1; padding: 0.45rem 0.7rem; vertical-align: top; }}
-    th {{ background: #f1f5f9; font-weight: 600; }}
-    figure {{ margin: 1.25rem 0; text-align: center; }}
-    img {{ max-width: 100%; height: auto; border-radius: 4px; }}
-    figcaption {{ font-size: 0.88em; color: #64748b; margin-top: 0.4rem; }}
-    .math-block {{
-      margin: 1rem 0;
-      padding: 0.6rem 0.75rem;
-      overflow-x: auto;
-      text-align: center;
-      white-space: pre-wrap;
-      font-family: "Cambria Math", "Latin Modern Math", ui-monospace, serif;
-    }}
-    .math-inline {{
-      font-family: "Cambria Math", "Latin Modern Math", ui-monospace, serif;
-    }}
-    pre {{
-      padding: 0.9rem 1rem;
-      background: #f1f5f9;
-      border-radius: 6px;
-      overflow-x: auto;
-    }}
-    code {{
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.9em;
-      padding: 0.1em 0.3em;
-      background: #f1f5f9;
-      border-radius: 4px;
-    }}
-    pre code {{ padding: 0; background: transparent; }}
-    hr {{ border: none; border-top: 1px solid #e2e8f0; margin: 1.5rem 0; }}
+{katex_css_tag}  <style data-ks-reader="1">
+{READER_CSS}
   </style>
 </head>
 <body>
+  <div id="ks-progress-track" aria-hidden="true"><div id="ks-progress-bar"></div></div>
+
+  <header class="ks-topbar">
+    <div class="ks-topbar-left">
+      <button type="button" id="ks-sidebar-toggle" class="ks-icon-btn" title="{lbl_toc} ([)">
+        <svg viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>
+        <span>{lbl_toc}</span>
+      </button>
+      <span class="ks-doc-title" title="{escaped_title}">{escaped_title}</span>
+      <span id="ks-stats-pill" class="ks-meta-pill is-hidden"></span>
+      <span id="ks-checklist-pill" class="ks-meta-pill ks-meta-pill-accent is-hidden"></span>
+    </div>
+
+    <div class="ks-topbar-right">
+      <div class="ks-search-box">
+        <input id="ks-search-input" type="search" placeholder="{lbl_search_ph}" autocomplete="off" />
+        <span id="ks-search-count" class="ks-search-count"></span>
+        <button type="button" id="ks-search-prev" class="ks-search-nav" disabled aria-label="Previous">&#9650;</button>
+        <button type="button" id="ks-search-next" class="ks-search-nav" disabled aria-label="Next">&#9660;</button>
+      </div>
+
+      <button type="button" id="ks-theme-cycle-btn" class="ks-icon-btn" title="{lbl_theme}">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+
+      <div class="ks-popover-anchor">
+        <button type="button" id="ks-settings-btn" class="ks-icon-btn" aria-expanded="false" aria-haspopup="true">
+          <span>Aa</span>
+        </button>
+        <div id="ks-settings-popover" class="ks-settings-popover" role="dialog" aria-label="Reading Settings">
+          <div class="ks-setting-row">
+            <div class="ks-setting-label"><span>{lbl_theme}</span></div>
+            <div class="ks-seg-group">
+              <button type="button" class="ks-seg-btn" data-set-theme="light">{lbl_light}</button>
+              <button type="button" class="ks-seg-btn" data-set-theme="sepia">{lbl_sepia}</button>
+              <button type="button" class="ks-seg-btn" data-set-theme="dark">{lbl_dark}</button>
+            </div>
+          </div>
+          <div class="ks-setting-row">
+            <div class="ks-setting-label"><span>{lbl_font_size}</span><span id="ks-fontsize-val">16px</span></div>
+            <div class="ks-seg-group">
+              <button type="button" id="ks-font-dec" class="ks-seg-btn">A-</button>
+              <button type="button" id="ks-font-reset" class="ks-seg-btn">{lbl_reset}</button>
+              <button type="button" id="ks-font-inc" class="ks-seg-btn">A+</button>
+            </div>
+          </div>
+          <div class="ks-setting-row">
+            <div class="ks-setting-label"><span>{lbl_font_family}</span></div>
+            <div class="ks-seg-group cols-2">
+              <button type="button" class="ks-seg-btn" data-set-font="sans">{lbl_sans}</button>
+              <button type="button" class="ks-seg-btn" data-set-font="serif">{lbl_serif}</button>
+            </div>
+          </div>
+          <div class="ks-setting-row">
+            <div class="ks-setting-label"><span>{lbl_width}</span></div>
+            <div class="ks-seg-group">
+              <button type="button" class="ks-seg-btn" data-set-width="compact">{lbl_compact}</button>
+              <button type="button" class="ks-seg-btn" data-set-width="standard">{lbl_standard}</button>
+              <button type="button" class="ks-seg-btn" data-set-width="wide">{lbl_wide}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <button type="button" id="ks-focus-btn" class="ks-icon-btn" aria-pressed="false" title="{lbl_focus} (F)">
+        <svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+        <span>{lbl_focus}</span>
+      </button>
+
+      <button type="button" id="ks-print-btn" class="ks-icon-btn" title="{lbl_print}">
+        <svg viewBox="0 0 24 24"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="ks-shell">
+    <aside id="ks-sidebar" class="ks-sidebar" aria-label="{lbl_toc}">
+      <div class="ks-sidebar-header">
+        <span class="ks-sidebar-title">{lbl_toc}</span>
+        <div class="ks-sidebar-actions">
+          <button type="button" id="ks-expand-all" class="ks-mini-btn">{lbl_expand_all}</button>
+          <button type="button" id="ks-collapse-all" class="ks-mini-btn">{lbl_collapse_all}</button>
+        </div>
+      </div>
+      <nav class="ks-toc-nav">
+        <ul id="ks-toc-list" class="ks-toc-list"></ul>
+      </nav>
+    </aside>
+    <div id="ks-sidebar-backdrop" class="ks-sidebar-backdrop"></div>
+
+    <main class="ks-main">
+      <article id="ks-article" class="ks-article">
 {body_html}
+      </article>
+    </main>
+  </div>
+
+  <div id="ks-cite-popover" role="tooltip"></div>
+
+  <div id="ks-lightbox" role="dialog" aria-modal="true">
+    <div class="ks-lightbox-bar">
+      <span id="ks-lightbox-title"></span>
+      <div class="ks-lightbox-tools">
+        <button type="button" id="ks-lb-zoom-out" class="ks-lightbox-btn">−</button>
+        <span id="ks-lightbox-zoom" class="ks-zoom-readout" style="color:#e2e8f0">100%</span>
+        <button type="button" id="ks-lb-zoom-in" class="ks-lightbox-btn">+</button>
+        <button type="button" id="ks-lb-reset" class="ks-lightbox-btn">{lbl_reset}</button>
+        <button type="button" id="ks-lb-close" class="ks-lightbox-btn">{lbl_close}</button>
+      </div>
+    </div>
+    <div id="ks-lightbox-canvas" class="ks-lightbox-canvas">
+      <div id="ks-lightbox-stage" class="ks-lightbox-stage"></div>
+    </div>
+  </div>
+
+  <div class="ks-floating-stack">
+    <button type="button" id="ks-jump-back-fab" class="ks-fab">&#8617; {lbl_back_pos}</button>
+    <button type="button" id="ks-top-fab" class="ks-fab">&#8593; {lbl_top}</button>
+  </div>
+
+  <div id="ks-toast" role="status" aria-live="polite"></div>
+
+{lib_scripts}  <script data-ks-reader="1">
+{READER_JS}
+  </script>
 </body>
 </html>
 "#
@@ -1809,5 +1988,64 @@ mod tests {
         let html = std::fs::read_to_string(&out_html).unwrap();
         assert!(html.contains("<td>成本 $100美元</td><td><span class=\"math-inline\">$E=mc^2$</span></td>"));
         assert!(html.contains("<td>预算 $100</td><td><span class=\"math-inline math-display\">$$|X - \\mu| &lt; \\varepsilon$$</span></td>"));
+    }
+
+    #[test]
+    fn export_markdown_html_embeds_offline_katex_mermaid_and_interactive_reader_conditionally() {
+        let dir = tempdir().unwrap();
+
+        // 1. Plain doc without math or mermaid: interactive reader shell included, heavy libs omitted
+        let plain_out = dir.path().join("plain.html");
+        export_markdown_html(
+            "Plain Study Guide",
+            "# Plain Study Guide\n\n- [ ] Task one\n- [x] Task two\n\n> [!TIP]- Collapsed Hint\n> Hidden by default.\n",
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            &plain_out,
+            1,
+            None,
+        )
+        .unwrap();
+        let plain_html = std::fs::read_to_string(&plain_out).unwrap();
+        assert!(plain_html.contains("data-ks-reader=\"1\""));
+        assert!(plain_html.contains("id=\"ks-sidebar\""));
+        assert!(plain_html.contains("id=\"ks-search-input\""));
+        assert!(plain_html.contains("class=\"ks-task-cb\""));
+        assert!(!plain_html.contains("disabled checked"));
+        assert!(plain_html.contains("data-fold=\"closed\""));
+        assert!(!plain_html.contains("data-ks-lib=\"katex\""));
+        assert!(!plain_html.contains("data-ks-lib=\"mermaid\""));
+        assert!(!plain_html.contains("http://"));
+        assert!(!plain_html.contains("https://"));
+
+        // 2. Rich doc with LaTeX math + Mermaid: both offline libs embedded
+        let rich_out = dir.path().join("rich.html");
+        let rich_md = concat!(
+            "# 概率论交互讲义\n\n",
+            "## 正态分布 $N(\\mu, \\sigma^2)$\n\n",
+            "$$f(x) = \\frac{1}{\\sqrt{2\\pi}\\sigma} e^{-\\frac{(x-\\mu)^2}{2\\sigma^2}}$$\n\n",
+            "```mermaid\n",
+            "flowchart TD\n",
+            "  A[\"概率论\"] --> B[\"数理统计\"]\n",
+            "```\n",
+        );
+        export_markdown_html(
+            "概率论交互讲义",
+            rich_md,
+            &HashMap::new(),
+            false,
+            "zh-CN",
+            &rich_out,
+            1,
+            None,
+        )
+        .unwrap();
+        let rich_html = std::fs::read_to_string(&rich_out).unwrap();
+        assert!(rich_html.contains("<style data-ks-lib=\"katex\">"));
+        assert!(rich_html.contains("<script data-ks-lib=\"katex\">"));
+        assert!(rich_html.contains("<script data-ks-lib=\"mermaid\">"));
+        assert!(rich_html.contains("class=\"language-mermaid\""));
+        assert!(rich_html.contains("data-ks-reader=\"1\""));
     }
 }

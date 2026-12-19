@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tauri::State;
@@ -12,8 +13,9 @@ use crate::state::AppState;
 pub async fn export_artifact(
     state: State<'_, Arc<AppState>>,
     req: crate::export::ExportArtifactRequest,
+    mermaid_images: Option<HashMap<String, String>>,
 ) -> AppResult<crate::export::ExportResult> {
-    crate::export::export_artifact(state.inner(), req).await
+    crate::export::export_artifact_with_mermaid(state.inner(), req, mermaid_images.as_ref()).await
 }
 
 #[tauri::command]

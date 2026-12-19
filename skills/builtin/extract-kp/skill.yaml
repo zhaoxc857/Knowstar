@@ -1,11 +1,11 @@
 id: ks.learn.extract-kp
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 知识点与前置关系抽取
   en-US: Knowledge Point & Prerequisite Extraction
 description:
-  zh-CN: 从已解析的教材或课件分块中提取结构化知识点、前置依赖关系及原文证据分块。
-  en-US: Extract structured knowledge points, prerequisite edges, and source chunk evidence from indexed material chunks.
+  zh-CN: 从教材或课件分块中抽取高密度单句摘要知识点、考频权重、前置依赖关系与原文分块证据。
+  en-US: Extract exam-weighted knowledge points with single-sentence summaries, prerequisite edges, and source chunk evidence.
 stage: learn
 scope:
   - section

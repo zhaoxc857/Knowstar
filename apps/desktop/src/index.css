@@ -224,7 +224,10 @@ html,
 body,
 #root {
   height: 100%;
-  overflow-x: hidden;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
 }
 
 body {
@@ -238,13 +241,19 @@ body {
   overflow-x: hidden;
 }
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: oklch(0.45 0.02 270 / 0.28) transparent;
+.ks-scroll-stable-both {
+  scrollbar-gutter: stable both-edges;
 }
 
-.dark * {
-  scrollbar-color: oklch(0.82 0.015 270 / 0.26) transparent;
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.45 0.02 270 / 0.28) transparent;
+  }
+
+  .dark * {
+    scrollbar-color: oklch(0.82 0.015 270 / 0.26) transparent;
+  }
 }
 
 ::-webkit-scrollbar {

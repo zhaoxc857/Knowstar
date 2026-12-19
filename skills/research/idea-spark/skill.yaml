@@ -1,16 +1,23 @@
 id: ks.research.idea-spark
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 研究空白与 Idea 衍生
   en-US: Research Gap & Idea Spark
 description:
-  zh-CN: 从单篇或多篇论文的局限性与研究空白出发，推导 3–5 个可验证的后续研究 Idea 与最小可行验证实验方案。
-  en-US: Derive 3-5 concrete follow-up research ideas and minimal validation experiments grounded in paper limitations and cross-paper gaps.
+  zh-CN: 从论文局限与跨文献空白出发，按档位生成 2～5 张 6 要素可证伪 Idea 卡片（含最小验证实验）与 4 列优先级评估矩阵。
+  en-US: Derive 2-5 falsifiable 6-bullet follow-up Idea Cards with minimal validation experiments and a 4-column prioritization matrix grounded in paper gaps.
 stage: research
 scope:
   - research_project
   - paper
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"

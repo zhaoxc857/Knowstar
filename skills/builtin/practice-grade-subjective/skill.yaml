@@ -1,11 +1,11 @@
 id: ks.practice.grade-subjective
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 主观题智能批改与申诉复评
   en-US: Subjective Rubric Grader & Appeal Reviewer
 description:
-  zh-CN: 依据题目评分细则与参考答案，对简答、计算、证明等主观题作答进行分步批改与申诉复评。
-  en-US: Grade subjective responses (short answer, calculation, proof) and re-evaluate grading appeals against rubrics.
+  zh-CN: 依据量化采分点批改简答、计算、证明题并支持申诉复评，输出精炼得分点、失分根因与提分修正。
+  en-US: Grade subjective responses and re-evaluate appeals against point rubrics with concise earned-point, root-cause, and fix feedback.
 stage: practice
 scope:
   - course

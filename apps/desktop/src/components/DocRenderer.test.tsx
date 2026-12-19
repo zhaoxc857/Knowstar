@@ -13,9 +13,11 @@ import {
 } from "./docPlugins";
 
 const mockMermaidInitialize = vi.fn();
-const mockMermaidRender = vi.fn(async (_id: string, code: string) => ({
-  svg: `<svg data-testid="mock-mermaid-svg"><text>${code}</text></svg>`,
-}));
+const mockMermaidRender = vi.fn(
+  async (_id: string, code: string, _container?: HTMLElement) => ({
+    svg: `<svg data-testid="mock-mermaid-svg"><text>${code}</text></svg>`,
+  }),
+);
 
 vi.mock("mermaid", () => ({
   default: {
@@ -111,14 +113,46 @@ describe("DocRenderer", () => {
 
     await screen.findByTestId("mermaid-diagram");
     expect(mockMermaidInitialize).toHaveBeenCalledWith(
-      expect.objectContaining({ theme: "default", securityLevel: "strict", startOnLoad: false }),
+      expect.objectContaining({
+        theme: "default",
+        securityLevel: "strict",
+        startOnLoad: false,
+        htmlLabels: true,
+        flowchart: { htmlLabels: true, useMaxWidth: true },
+      }),
     );
-    expect(mockMermaidRender).toHaveBeenCalledWith(expect.any(String), "graph TD;\n  A-->B;");
+    expect(mockMermaidRender).toHaveBeenCalledWith(
+      expect.any(String),
+      "graph TD;\n  A-->B;",
+      expect.any(HTMLElement),
+    );
+    const sandboxEl = mockMermaidRender.mock.calls[0]?.[2] as HTMLElement;
+    expect(sandboxEl.getAttribute("data-ks-mermaid-sandbox")).toBe("true");
+    expect(sandboxEl.style.position).toBe("fixed");
+    expect(sandboxEl.innerHTML).toBe("");
 
     // Toggle dark class on documentElement -> MutationObserver triggers dark re-render
-    await act(async () => {
-      document.documentElement.classList.add("dark");
-    });
+    // without unmounting or collapsing the mounted diagram back to mermaid-loading
+    let resolveDarkRender: ((value: { svg: string }) => void) | null = null;
+    mockMermaidRender.mockImplementationOnce(
+      () =>
+        new Promise<{ svg: string }>((resolve) => {
+          resolveDarkRender = resolve;
+        }),
+    );
+    try {
+      await act(async () => {
+        document.documentElement.classList.add("dark");
+      });
+      expect(screen.getByTestId("mermaid-diagram")).toBeInTheDocument();
+      expect(screen.queryByTestId("mermaid-loading")).toBeNull();
+    } finally {
+      await act(async () => {
+        resolveDarkRender?.({
+          svg: '<svg data-testid="mock-mermaid-svg-dark"><text>dark</text></svg>',
+        });
+      });
+    }
     await waitFor(() =>
       expect(mockMermaidInitialize).toHaveBeenCalledWith(
         expect.objectContaining({ theme: "dark" }),

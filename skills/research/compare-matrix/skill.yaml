@@ -1,15 +1,22 @@
 id: ks.research.compare-matrix
-version: "2.0.0"
+version: "2.1.0"
 name:
   zh-CN: 多篇论文横向对比矩阵
   en-US: Multi-Paper Comparison Matrix
 description:
-  zh-CN: 通过逐篇 Map-Reduce 深度提取与综合，对 2–50 篇选定论文的方法、假设、数据集、核心指标、算力开销、优势与局限性生成结构化 Markdown 横向对比表与综合分析。
-  en-US: Run per-paper Map-Reduce extraction and synthesis across 2–50 selected papers to produce a structured Markdown comparison matrix covering methods, assumptions, datasets, metrics, compute cost, strengths, and limitations with inline citations.
+  zh-CN: 逐篇电报式提取证据并横向合成全篇唯一 7 列单行对比矩阵（方法、数据集、指标、算力、优势与局限）与精炼跨文献洞察要点。
+  en-US: Run telegraphic per-paper Map-Reduce extraction to synthesize a single 7-column comparison matrix and crisp cross-paper trade-off bullets across 2-50 papers.
 stage: research
 scope:
   - research_project
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"

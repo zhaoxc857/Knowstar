@@ -1,11 +1,11 @@
 id: ks.preview.diagnostic-quiz
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 预习诊断自测
   en-US: Preview Diagnostic Quiz
 description:
-  zh-CN: 在正式学习前生成 5-10 道基础诊断客观题，快速评估当前基础与薄弱知识点。
-  en-US: Generate 5-10 foundational diagnostic questions before deep study to gauge baseline readiness.
+  zh-CN: 课前生成 5–8 道精炼基础诊断客观题，快速定位概念直觉与前置盲区。
+  en-US: Generate 5–8 concise pre-class diagnostic objective questions to rapidly gauge baseline readiness and concept intuition.
 stage: preview
 scope:
   - section

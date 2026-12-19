@@ -1,11 +1,11 @@
 id: ks.review.cram-sheet
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 考前速记一页纸
   en-US: Exam Cram Sheet
 description:
-  zh-CN: 结合掌握度薄弱点与高频错题提炼高密度核心公式、概念对比、易错清单与原文引用。
-  en-US: Synthesize high-yield formulas, concept comparisons, common pitfalls, and source citations prioritized by mastery gaps and open mistakes.
+  zh-CN: 按 FinalSkill 一页速查法浓缩必背公式与成立条件、错误直觉→正确规则避坑单及最后 24h 抢分清单。
+  en-US: Condense FinalSkill one-page must-know formulas, preconditions, wrong-intuition to correct-rule traps, and a final 24h triage checklist.
 stage: review
 scope:
   - course

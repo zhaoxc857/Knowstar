@@ -1,11 +1,11 @@
 id: ks.review.study-guide
-version: "1.0.0"
+version: "1.1.0"
 name:
-  zh-CN: 全套资料系统复习文档
-  en-US: Comprehensive Review Study Guide
+  zh-CN: 复习讲义
+  en-US: Review Study Guide
 description:
-  zh-CN: 面向导入的整本课本或全部课件，通过分单元提炼与全局综合生成带知识脉络图、公式对比表、易错避坑与主动回忆自测的系统复习文档。
-  en-US: Synthesize an imported textbook or complete slide deck collection via unit-level Map-Reduce into a structured review study guide with concept maps, formula tables, pitfall alerts, active-recall checks, and source citations.
+  zh-CN: 按 FinalSkill 考点驱动法生成证据透明、考试地图、6 项核心考点卡片与考前速查冲刺包。
+  en-US: Generate a FinalSkill exam-point review pack with evidence transparency, exam map, 6-field topic cards, cheat sheet, and active-recall checks.
 stage: review
 scope:
   - course

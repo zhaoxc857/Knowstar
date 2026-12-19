@@ -603,4 +603,82 @@ describe("ExportModal", () => {
     expect(screen.getByTestId("export-cancel-btn")).not.toBeDisabled();
     expect(screen.getByTestId("export-submit-btn")).not.toBeDisabled();
   });
+
+  it("pre-renders Mermaid diagrams and forwards mermaidImages during PDF export", async () => {
+    vi.mocked(save).mockResolvedValue("C:\\exports\\paper.pdf");
+    const mermaidMod = await import("mermaid");
+    const renderSpy = vi.spyOn(mermaidMod.default, "render").mockResolvedValue({
+      svg: '<svg viewBox="0 0 180 80"><rect width="180" height="80"/><text x="10" y="40">Diagram</text></svg>',
+      diagramType: "flowchart-v2",
+    });
+    const initSpy = vi.spyOn(mermaidMod.default, "initialize").mockImplementation(() => undefined);
+
+    const origImage = globalThis.Image;
+    class FailingImage {
+      onerror: (() => void) | null = null;
+      onload: (() => void) | null = null;
+      set src(_v: string) {
+        queueMicrotask(() => this.onerror?.());
+      }
+    }
+    vi.stubGlobal("Image", FailingImage);
+
+    const receivedPayloads: Array<{
+      req: ExportArtifactRequest;
+      mermaidImages?: Record<string, string>;
+    }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") return ALL_TOOLS_READY;
+      if (cmd === "artifact_get") {
+        return {
+          summary: SAMPLE_ARTIFACT,
+          contentMd: "# Notes\n\n```mermaid\nflowchart TD\n  A --> B\n```\n",
+          metadataJson: "{}",
+          citations: {},
+        };
+      }
+      if (cmd === "export_artifact") {
+        const payload = args as {
+          req: ExportArtifactRequest;
+          mermaidImages?: Record<string, string>;
+        };
+        receivedPayloads.push(payload);
+        return {
+          outputPath: payload.req.outputPath,
+          format: payload.req.format,
+          bytesWritten: 8192,
+          artifactCount: 1,
+          missingCitations: 0,
+          warnings: [],
+        };
+      }
+      return undefined;
+    });
+
+    try {
+      renderWithProviders(
+        <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />,
+      );
+
+      await screen.findByText("Pandoc 就绪");
+      fireEvent.click(screen.getByTestId("export-format-pdf"));
+      fireEvent.click(screen.getByTestId("export-submit-btn"));
+
+      await waitFor(() =>
+        expect(screen.getByTestId("export-success")).toBeInTheDocument(),
+      );
+
+      expect(receivedPayloads).toHaveLength(1);
+      expect(receivedPayloads[0].req.format).toBe("pdf");
+      expect(receivedPayloads[0].mermaidImages).toBeDefined();
+      expect(receivedPayloads[0].mermaidImages?.["flowchart TD\n  A --> B"]).toMatch(
+        /^data:image\/svg\+xml;base64,/,
+      );
+    } finally {
+      renderSpy.mockRestore();
+      initSpy.mockRestore();
+      vi.stubGlobal("Image", origImage);
+    }
+  });
 });

@@ -1,11 +1,11 @@
 id: ks.preview.prereq-check
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 前置知识检查与补救
   en-US: Prerequisite Readiness Check
 description:
-  zh-CN: 诊断目标内容的前置知识依赖与薄弱环节，生成可跳转原文的补救指南。
-  en-US: Diagnose prerequisite dependencies and weak concepts, and render a remediation guide with source citations.
+  zh-CN: 按三档粒度诊断目标内容的前置知识瓶颈，生成 4 列紧凑就绪度与补救速查表（含原文跳转）。
+  en-US: Diagnose prerequisite bottlenecks across brief, standard, or deep detail and render a compact 4-column readiness and remediation table.
 stage: preview
 scope:
   - section
@@ -13,6 +13,13 @@ scope:
   - course
   - plan
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"

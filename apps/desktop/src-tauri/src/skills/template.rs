@@ -5,7 +5,7 @@ use minijinja::{Environment, UndefinedBehavior};
 use crate::error::{AppError, AppResult};
 use crate::llm::{ChatMessage, ChatRole};
 use crate::settings::AppSettings;
-use crate::skills::registry::SHARED_DETAIL_PARTIALS;
+use crate::skills::registry::{SHARED_DETAIL_PARTIALS, SHARED_FORMAT_PARTIALS};
 
 pub fn resolve_out_lang(param_lang: Option<&str>, settings: &AppSettings) -> AppResult<String> {
     let candidate = match param_lang.map(str::trim).filter(|s| !s.is_empty()) {
@@ -37,6 +37,20 @@ pub fn resolve_detail_instructions(detail: &str, out_lang: &str) -> &'static str
     };
     let key = format!("_shared/detail/{tier}.{lang}.md");
     SHARED_DETAIL_PARTIALS
+        .iter()
+        .find(|&&(name, _)| name == key)
+        .map(|&(_, src)| src.trim())
+        .unwrap_or("")
+}
+
+pub fn resolve_format_instructions(out_lang: &str) -> &'static str {
+    let lang = if out_lang.trim().to_ascii_lowercase().starts_with("zh") {
+        "zh-CN"
+    } else {
+        "en-US"
+    };
+    let key = format!("_shared/format/ks-doc.{lang}.md");
+    SHARED_FORMAT_PARTIALS
         .iter()
         .find(|&&(name, _)| name == key)
         .map(|&(_, src)| src.trim())
@@ -105,24 +119,49 @@ fn sanitize_context_value_excluding(
                 }
             }
             if is_root {
-                let needs_detail = out
-                    .get("detail_instructions")
+                let detail = out
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("standard")
+                    .to_string();
+                let out_lang = out
+                    .get("out_lang")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("en-US")
+                    .to_string();
+                let resolved_detail = resolve_detail_instructions(&detail, &out_lang);
+                let resolved_fmt = resolve_format_instructions(&out_lang);
+
+                let needs_format = out
+                    .get("format_instructions")
                     .and_then(|v| v.as_str())
                     .is_none_or(|s| s.trim().is_empty());
-                if needs_detail {
-                    let detail = out
-                        .get("detail")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("standard");
-                    let out_lang = out
-                        .get("out_lang")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("en-US");
-                    let resolved = resolve_detail_instructions(detail, out_lang);
-                    if !resolved.is_empty() {
+                if needs_format && !resolved_fmt.is_empty() {
+                    out.insert(
+                        "format_instructions".to_string(),
+                        serde_json::Value::String(resolved_fmt.to_string()),
+                    );
+                }
+
+                let existing_detail = out
+                    .get("detail_instructions")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim);
+                let should_auto_inject_detail = match existing_detail {
+                    None | Some("") => true,
+                    Some(s) => !resolved_detail.is_empty() && s == resolved_detail,
+                };
+                if should_auto_inject_detail {
+                    let combined = match (resolved_detail.is_empty(), resolved_fmt.is_empty()) {
+                        (false, false) => format!("{resolved_detail}\n\n{resolved_fmt}"),
+                        (false, true) => resolved_detail.to_string(),
+                        (true, false) => resolved_fmt.to_string(),
+                        (true, true) => String::new(),
+                    };
+                    if !combined.is_empty() {
                         out.insert(
                             "detail_instructions".to_string(),
-                            serde_json::Value::String(resolved.to_string()),
+                            serde_json::Value::String(combined),
                         );
                     }
                 }
@@ -134,7 +173,7 @@ fn sanitize_context_value_excluding(
 }
 
 pub fn prepare_template_context(ctx: &serde_json::Value) -> serde_json::Value {
-    sanitize_context_value_excluding(ctx, &["detail_instructions"], true)
+    sanitize_context_value_excluding(ctx, &["detail_instructions", "format_instructions"], true)
 }
 
 pub fn build_jinja_env(templates: &HashMap<String, String>) -> AppResult<Environment<'static>> {
@@ -142,6 +181,13 @@ pub fn build_jinja_env(templates: &HashMap<String, String>) -> AppResult<Environ
     env.set_undefined_behavior(UndefinedBehavior::Lenient);
 
     for &(name, src) in SHARED_DETAIL_PARTIALS {
+        env.add_template_owned(name.to_string(), src.to_string())
+            .map_err(|e| {
+                AppError::skill_invalid(format!("Invalid shared partial '{name}': {e}"))
+            })?;
+    }
+
+    for &(name, src) in SHARED_FORMAT_PARTIALS {
         env.add_template_owned(name.to_string(), src.to_string())
             .map_err(|e| {
                 AppError::skill_invalid(format!("Invalid shared partial '{name}': {e}"))
@@ -388,5 +434,53 @@ mod tests {
         let msgs_user_only = split_system_user_messages(raw_untrusted);
         assert_eq!(msgs_user_only.len(), 1);
         assert_eq!(msgs_user_only[0].role, ChatRole::User);
+    }
+
+    #[test]
+    fn prepare_template_context_combines_detail_and_format_while_respecting_custom_overrides() {
+        let auto_zh = prepare_template_context(&json!({
+            "detail": "standard",
+            "out_lang": "zh-CN"
+        }));
+        let expected_detail_zh = resolve_detail_instructions("standard", "zh-CN");
+        let expected_fmt_zh = resolve_format_instructions("zh-CN");
+        assert!(!expected_detail_zh.is_empty());
+        assert!(!expected_fmt_zh.is_empty());
+        assert_eq!(
+            auto_zh["detail_instructions"].as_str().unwrap(),
+            format!("{expected_detail_zh}\n\n{expected_fmt_zh}")
+        );
+        assert_eq!(
+            auto_zh["format_instructions"].as_str().unwrap(),
+            expected_fmt_zh
+        );
+
+        // Idempotent when called on runner.rs pre-resolved detail_instructions or twice
+        let runner_ctx = prepare_template_context(&json!({
+            "detail": "brief",
+            "out_lang": "en-US",
+            "detail_instructions": resolve_detail_instructions("brief", "en-US")
+        }));
+        let runner_twice = prepare_template_context(&runner_ctx);
+        assert_eq!(runner_ctx["detail_instructions"], runner_twice["detail_instructions"]);
+        assert!(runner_ctx["detail_instructions"].as_str().unwrap().contains("Detail Tier: Brief"));
+        assert!(
+            runner_ctx["detail_instructions"]
+                .as_str()
+                .unwrap()
+                .contains("KnowStar Concise Formatting & Export Rules")
+        );
+
+        // Custom caller override is preserved verbatim
+        let custom = prepare_template_context(&json!({
+            "detail_instructions": "Standard depth"
+        }));
+        assert_eq!(custom["detail_instructions"].as_str().unwrap(), "Standard depth");
+        assert!(
+            custom["format_instructions"]
+                .as_str()
+                .unwrap()
+                .contains("KnowStar Concise Formatting & Export Rules")
+        );
     }
 }

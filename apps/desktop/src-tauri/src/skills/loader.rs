@@ -1594,7 +1594,12 @@ fn extract_clean_skill_md_body(raw: &str) -> String {
 
     let filtered_lines: Vec<&str> = before_output_rules
         .lines()
-        .filter(|line| !line.trim_start().starts_with("{% include \"_shared/detail/"))
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with("{% include \"_shared/")
+                && trimmed != "{{ detail_instructions }}"
+                && trimmed != "{{ format_instructions }}"
+        })
         .collect();
     let joined = filtered_lines.join("\n");
     let trimmed = joined.trim();
@@ -3410,6 +3415,13 @@ mod tests {
         assert!(!builtin.skill_md.contains("<!-- SYSTEM -->"));
         assert!(!builtin.skill_md.contains("<!-- USER -->"));
         assert!(!builtin.skill_md.contains("{{ ctx.output.formattedContext }}"));
+        assert!(!builtin.skill_md.contains("{{ detail_instructions }}"));
+        assert!(!builtin.skill_md.contains("{{ format_instructions }}"));
+        assert!(!builtin.skill_md.contains("{% include \"_shared/"));
+
+        let sg_export = skill_get(&conn, "ks.review.study-guide").unwrap();
+        assert!(!sg_export.skill_md.contains("{{ detail_instructions }}"));
+        assert!(!sg_export.skill_md.contains("{{ format_instructions }}"));
 
         let reimported_builtin = skill_import_md(&conn, &builtin.skill_md, None).unwrap();
         assert_eq!(reimported_builtin.id, "custom.learn.lecture-notes");

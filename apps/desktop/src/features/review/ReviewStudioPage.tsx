@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
@@ -32,7 +32,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
-import { api, type Material } from "@/lib/ipc";
+import { api, type Material, type ResolvedChunk } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 function deriveWorkspaceTitle(
@@ -145,7 +145,15 @@ export function ReviewStudioPage() {
     queryKey: ["artifact", activeArtifactId],
     queryFn: () => api.artifactGet(activeArtifactId!),
     enabled: Boolean(activeArtifactId),
+    placeholderData: (prev) => (activeArtifactId ? prev : undefined),
   });
+
+  const handleNavigateCitation = useCallback(
+    (chunk: ResolvedChunk) => {
+      void navigate(`/reader/${chunk.materialId}?page=${chunk.pageStart}`);
+    },
+    [navigate],
+  );
 
   const deleteMaterialMut = useMutation({
     mutationFn: (materialId: string) => api.materialDelete(materialId),
@@ -607,16 +615,17 @@ export function ReviewStudioPage() {
               ) : artifactDetailQuery.data ? (
                 <div
                   data-testid="review-studio-artifact-preview"
-                  className="min-w-0 overflow-hidden rounded-xl border border-border bg-background/70 p-4"
+                  className={cn(
+                    "min-w-0 overflow-hidden rounded-xl border border-border bg-background/70 p-4 transition-opacity duration-150",
+                    artifactDetailQuery.isPlaceholderData && "opacity-75",
+                  )}
                 >
                   <DocRenderer
                     content={artifactDetailQuery.data.contentMd}
                     citations={artifactDetailQuery.data.citations}
                     autoResolveCitations
                     theme={resolvedTheme}
-                    onNavigateCitation={(chunk) =>
-                      void navigate(`/reader/${chunk.materialId}?page=${chunk.pageStart}`)
-                    }
+                    onNavigateCitation={handleNavigateCitation}
                   />
                 </div>
               ) : null}

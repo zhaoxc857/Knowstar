@@ -1,21 +1,24 @@
-# Prerequisite Readiness & Remediation Report
+# Prerequisite Readiness Report
 
 {% if analyze.output.summary %}
-> [!NOTE]
-> {{ analyze.output.summary }}
+> [!IMPORTANT]
+> {{ analyze.output.summary | replace("\r", " ") | replace("\n", " ") | trim }}
 {% endif %}
 
 {% set items = analyze.output.prerequisites or analyze.output.items or analyze.output.gaps or [] %}
 {% if items | length == 0 %}
 No prerequisite gaps detected for this scope. You are ready to begin studying.
 {% else %}
-## Prerequisite Checklist
+## Prerequisite Readiness & Remediation Table
 
-{% for item in items %}
-### {{ loop.index }}. {{ item.topic or item.kpTitle or item.title or "Prerequisite Concept" }}
-- **Status**: `{{ item.status or "untested" }}`
-{% if item.reason %}- **Why & Remediation**: {{ item.reason }}{% endif %}
-{% if item.chunk_id %}- **Source Reference**: [[cite:{{ item.chunk_id }}|Source]]{% endif %}
-
+| # | Prerequisite Concept | Status | Dependency Risk & Remediation (with Source) |
+|---:|---|---|---|
+{% for item in items -%}
+{% set raw_topic = (item.topic or item.kpTitle or item.title or "Prerequisite Concept") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
+{% set st = (item.status or "untested") | trim -%}
+{% if st == "mastered" %}{% set st_label = "✅ Mastered" %}{% elif st == "needs_review" %}{% set st_label = "⚠️ Needs Review" %}{% else %}{% set st_label = "❔ Untested" %}{% endif -%}
+{% set raw_reason = (item.reason or "Review the foundational definition before proceeding.") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
+{% set cid = (item.chunk_id or "") | replace("\r", "") | replace("\n", "") | replace("|", "") | trim -%}
+| {{ loop.index }} | {{ raw_topic }} | {{ st_label }} | {{ raw_reason }}{% if cid %} [[cite:{{ cid }}]]{% endif %} |
 {% endfor %}
 {% endif %}

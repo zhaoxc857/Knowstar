@@ -1,16 +1,23 @@
 id: ks.research.bilingual-digest
-version: "1.0.0"
+version: "1.1.0"
 name:
   zh-CN: 双语精读与公式术语拆解
   en-US: Bilingual Digest & Equation Glossary
 description:
-  zh-CN: 生成论文分节双语精读、核心数学公式逐符号拆解与中英专业术语对照表，附原文页码引用。
-  en-US: Produce a bilingual section-by-section digest, symbol-by-symbol equation breakdown, and EN-ZH terminology glossary with page citations.
+  zh-CN: 生成高密度中英核心结论对照卡、4 列核心公式符号速查表与中英规范术语表，拒绝逐段长文翻译。
+  en-US: Generate high-density EN-claim/ZH-logic pairs, 4-column equation symbol tables, and a 4-column EN-ZH terminology glossary without verbose paragraph translation.
 stage: research
 scope:
   - paper
   - material
 params:
+  detail:
+    type: enum
+    values:
+      - brief
+      - standard
+      - deep
+    default: standard
   out_lang:
     type: lang
     default: "@ui"

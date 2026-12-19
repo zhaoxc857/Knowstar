@@ -403,8 +403,16 @@ export const api = {
   chunksResolve: (chunkIds: string[]) => invoke<ResolvedChunk[]>("chunks_resolve", { chunkIds }),
 
   // M2-D: Export Pipelines
-  exportArtifact: (req: ExportArtifactRequest) =>
-    invoke<ExportResult>("export_artifact", { req }),
+  exportArtifact: (
+    req: ExportArtifactRequest,
+    mermaidImages?: Record<string, string>,
+  ) =>
+    invoke<ExportResult>(
+      "export_artifact",
+      mermaidImages && Object.keys(mermaidImages).length > 0
+        ? { req, mermaidImages }
+        : { req },
+    ),
   exportCheckTools: () => invoke<ExportToolsStatus>("export_check_tools"),
   obsidianPushArtifacts: (req: ObsidianPushRequest) =>
     invoke<ObsidianPushResult>("obsidian_push_artifacts", { req }),

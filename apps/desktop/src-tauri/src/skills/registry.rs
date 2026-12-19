@@ -51,6 +51,23 @@ pub const SHARED_DETAIL_PARTIALS: &[(&str, &str)] = &[
     ),
 ];
 
+pub const SHARED_FORMAT_PARTIALS: &[(&str, &str)] = &[
+    (
+        "_shared/format/ks-doc.zh-CN.md",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../skills/_shared/format/ks-doc.zh-CN.md"
+        )),
+    ),
+    (
+        "_shared/format/ks-doc.en-US.md",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../skills/_shared/format/ks-doc.en-US.md"
+        )),
+    ),
+];
+
 pub const BUILTIN_SKILLS: &[BuiltinSkillAsset] = &[
     BuiltinSkillAsset {
         slug: "ks.learn.extract-kp",
@@ -629,11 +646,85 @@ mod tests {
             }
         }
 
+        // Verify FinalSkill 5-pillar markers in zh-CN & en-US
+        let ov_zh = render_named_template(&env, "prompts/overview.zh-CN.md.j2", &overview_ctx).unwrap();
+        assert!(ov_zh.contains("我是如何判断考点的"));
+        assert!(ov_zh.contains("暂无明确材料支持"));
+        assert!(ov_zh.contains("考试地图"));
+        assert!(ov_zh.contains("1/3/7"));
+
+        let ov_en = render_named_template(&env, "prompts/overview.en-US.md.j2", &overview_ctx).unwrap();
+        assert!(ov_en.contains("How Exam Points Were Identified"));
+        assert!(ov_en.contains("No explicit material support"));
+        assert!(ov_en.contains("Exam Map"));
+        assert!(ov_en.contains("1/3/7"));
+
+        let unit_zh = render_named_template(&env, "prompts/unit.zh-CN.md.j2", &unit_ctx).unwrap();
+        for field in ["考试作用", "定义与直觉", "公式与方法", "典型问法", "易错点", "来源"] {
+            assert!(unit_zh.contains(field), "missing zh-CN 6-field marker: {field}");
+        }
+        for marker in [":::question", "stem: |", "answer: |", "explanation: |", "【评分点】", "【来源模式】", "【常见错误】"] {
+            assert!(unit_zh.contains(marker), "missing zh-CN question marker: {marker}");
+        }
+
+        let unit_en = render_named_template(&env, "prompts/unit.en-US.md.j2", &unit_ctx).unwrap();
+        for field in ["Exam Role", "Definition & Intuition", "Formula & Method", "Typical Prompt", "Common Traps", "Source"] {
+            assert!(unit_en.contains(field), "missing en-US 6-field marker: {field}");
+        }
+        for marker in [":::question", "stem: |", "answer: |", "explanation: |", "[Grading Points]", "[Source Pattern]", "[Common Error]"] {
+            assert!(unit_en.contains(marker), "missing en-US question marker: {marker}");
+        }
+
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
         let bundle = get_skill_bundle(&conn, "ks.review.study-guide").unwrap();
         assert_eq!(bundle.source, "builtin");
         assert_eq!(bundle.definition.id, "ks.review.study-guide");
         assert_eq!(bundle.templates.len(), 6);
+    }
+
+    #[test]
+    fn shared_partials_and_review_cram_flashcards_render_all_tiers() {
+        assert_eq!(SHARED_DETAIL_PARTIALS.len(), 6);
+        assert_eq!(SHARED_FORMAT_PARTIALS.len(), 2);
+
+        for slug in ["ks.review.cram-sheet", "ks.review.flashcards"] {
+            let asset = BUILTIN_SKILLS
+                .iter()
+                .find(|s| s.slug == slug)
+                .expect("review skill must be registered");
+            let def = parse_and_validate_skill_yaml(asset.yaml).expect("yaml must validate");
+            assert!(def.params.contains_key("detail"), "{slug} must declare params.detail");
+            let templates = builtin_templates_map(slug);
+            validate_skill_templates(&def, &templates).expect("templates must validate");
+            let env = build_jinja_env(&templates).unwrap();
+
+            for lang in ["zh-CN", "en-US"] {
+                for tier in ["brief", "standard", "deep"] {
+                    let tmpl_name = if slug == "ks.review.cram-sheet" {
+                        format!("prompts/cram.{lang}.md.j2")
+                    } else {
+                        format!("prompts/flashcards.{lang}.md.j2")
+                    };
+                    let rendered = render_named_template(
+                        &env,
+                        &tmpl_name,
+                        &json!({
+                            "detail": tier,
+                            "out_lang": lang,
+                            "count": 15,
+                            "scope_title": "Linear Algebra",
+                            "ctx": { "output": { "formattedContext": "[chunk:c1|p.2] Eigenvalues." } },
+                            "custom_prompt": "Focus on symmetric matrices"
+                        }),
+                    )
+                    .unwrap();
+                    let msgs = split_system_user_messages(&rendered);
+                    assert_eq!(msgs.len(), 2, "expected system+user for {slug} {lang} {tier}");
+                    assert!(!msgs[0].content.is_empty());
+                    assert!(!msgs[1].content.is_empty());
+                }
+            }
+        }
     }
 }

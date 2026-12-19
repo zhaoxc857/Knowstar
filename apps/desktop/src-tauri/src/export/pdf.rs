@@ -12,7 +12,8 @@ use crate::tasks::ResolvedChunk;
 
 use super::discovery::{apply_no_window, bundled_font_dirs, resolve_pandoc, resolve_typst};
 use super::preprocess::{
-    PreprocessTarget, materialize_data_uri_images_for_pandoc, preprocess_knowstar_doc_with_bib,
+    PreprocessTarget, materialize_data_uri_images_for_pandoc,
+    preprocess_knowstar_doc_with_options,
 };
 use super::{AcademicVenue, ExportFormat, ExportResult, atomic_copy_file};
 
@@ -486,10 +487,44 @@ pub async fn export_pdf_with_bibliography(
     resource_dir: Option<&Path>,
     allowed_asset_root: Option<&Path>,
 ) -> AppResult<ExportResult> {
+    export_pdf_with_options(
+        doc_title,
+        content_md,
+        citations,
+        bibliography,
+        venue,
+        include_citations,
+        out_lang,
+        output_path,
+        artifact_count,
+        settings,
+        resource_dir,
+        allowed_asset_root,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_pdf_with_options(
+    doc_title: &str,
+    content_md: &str,
+    citations: &HashMap<String, ResolvedChunk>,
+    bibliography: Option<&AcademicBibliography>,
+    venue: Option<AcademicVenue>,
+    include_citations: bool,
+    out_lang: &str,
+    output_path: &Path,
+    artifact_count: usize,
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    allowed_asset_root: Option<&Path>,
+    mermaid_images: Option<&HashMap<String, String>>,
+) -> AppResult<ExportResult> {
     let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
     let typst_bin = resolve_typst(settings, resource_dir)?;
 
-    let preprocessed = preprocess_knowstar_doc_with_bib(
+    let preprocessed = preprocess_knowstar_doc_with_options(
         content_md,
         citations,
         bibliography,
@@ -497,6 +532,7 @@ pub async fn export_pdf_with_bibliography(
         out_lang,
         PreprocessTarget::PandocTypst,
         allowed_asset_root,
+        mermaid_images,
     );
 
     let use_academic_bib = include_citations
@@ -1643,6 +1679,110 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"));
         assert!(
             String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]).contains("%%EOF")
+        );
+    }
+
+    #[tokio::test]
+    async fn export_pdf_breaks_long_booktabs_tables_across_pages_and_embeds_rendered_mermaid() {
+        let settings = AppSettings::default();
+        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
+            if std::env::var_os("CI").is_some() {
+                return;
+            }
+            panic!("both pandoc and typst must be available locally to run real PDF export test");
+        }
+
+        const VALID_1X1_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+        let dir = tempdir().unwrap();
+        let out_pdf = dir.path().join("paper_tables_and_mermaid.pdf");
+
+        let mermaid_ok = "flowchart TD\n  A[\"概率论\"] --> B[\"数理统计\"]";
+        let mermaid_bad_img = "flowchart LR\n  X --> Y";
+
+        let mut rows = String::new();
+        for idx in 1..=40 {
+            rows.push_str(&format!(
+                "| 定理 {idx} | $P(B_i \\mid A) = \\frac{{P(A \\mid B_i)P(B_i)}}{{\\sum_j P(A \\mid B_j)P(B_j)}}$ | 有限测度区域、均匀分布；第 {idx} 条划分条件须满足 $P(A)>0$ 且分母全概率展开 | [p.{idx}] |\n"
+            ));
+        }
+
+        let md = format!(
+            "# 概率论学术笔记\n\n## 全局知识脉络\n\n```mermaid\n{mermaid_ok}\n```\n\n## 恶意图表回退测试\n\n```mermaid\n{mermaid_bad_img}\n```\n\n## 核心公式汇总表\n\n| 概念 | 核心公式 | 使用条件 | 页码 |\n| --- | --- | --- | --- |\n{rows}"
+        );
+
+        let mut mermaid_images = HashMap::new();
+        mermaid_images.insert(
+            mermaid_ok.to_string(),
+            format!("data:image/png;base64,{VALID_1X1_PNG_B64}"),
+        );
+        // Unsafe SVG with <script> must be rejected and gracefully fall back to source
+        mermaid_images.insert(
+            mermaid_bad_img.to_string(),
+            "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjxzY3JpcHQ+YWxlcnQoMSk8L3NjcmlwdD48L3N2Zz4=".to_string(),
+        );
+
+        let res = export_pdf_with_options(
+            "概率论学术笔记",
+            &md,
+            &HashMap::new(),
+            None,
+            None,
+            false,
+            "zh-CN",
+            &out_pdf,
+            1,
+            &settings,
+            None,
+            None,
+            Some(&mermaid_images),
+        )
+        .await
+        .expect("export_pdf_with_options must compile multi-page table and staged mermaid diagram");
+
+        // Unsafe SVG triggered fallback warning for the second diagram, while the first compiled cleanly
+        assert!(
+            res.warnings.iter().any(|w| w == "mermaid_kept_as_source"),
+            "expected fallback warning for rejected unsafe mermaid SVG: {:?}",
+            res.warnings
+        );
+        let bytes = std::fs::read(&out_pdf).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+
+        // Verify multi-page table actually spanned >= 2 pages instead of crushing onto 1 page
+        let pdf_lossy = String::from_utf8_lossy(&bytes);
+        let page_count = pdf_lossy.matches("/Type /Page\n").count()
+            + pdf_lossy.matches("/Type /Page ").count()
+            + pdf_lossy.matches("/Type/Page").count();
+        assert!(
+            page_count >= 2,
+            "expected 40-row table PDF to span at least 2 pages, detected {page_count} page objects"
+        );
+
+        // Also verify zero warnings when all mermaid diagrams have valid pre-rendered PNGs
+        let out_clean = dir.path().join("clean_mermaid.pdf");
+        let md_clean = format!("# 脉络图\n\n```mermaid\n{mermaid_ok}\n```\n");
+        let res_clean = export_pdf_with_options(
+            "脉络图",
+            &md_clean,
+            &HashMap::new(),
+            None,
+            None,
+            false,
+            "zh-CN",
+            &out_clean,
+            1,
+            &settings,
+            None,
+            None,
+            Some(&mermaid_images),
+        )
+        .await
+        .expect("clean mermaid PDF export must succeed");
+        assert!(
+            res_clean.warnings.is_empty(),
+            "expected zero warnings when mermaid diagram is validly pre-rendered, got: {:?}",
+            res_clean.warnings
         );
     }
 }

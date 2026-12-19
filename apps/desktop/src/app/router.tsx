@@ -46,7 +46,7 @@ export function RouteErrorBoundary() {
     <div
       role="alert"
       data-testid="route-error-boundary"
-      className="flex min-h-full items-center justify-center p-6"
+      className="flex h-full min-h-full items-center justify-center overflow-y-auto p-6"
     >
       <div className="ks-glass-dense w-full max-w-lg space-y-4 rounded-2xl border p-6 text-center">
         <div className="mx-auto flex size-11 items-center justify-center rounded-full bg-destructive/12 text-destructive">

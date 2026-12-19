@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -274,9 +274,12 @@ export function ReviewDocGeneratorForm({
     });
   }, [materialDetailQueries, readyMaterials]);
 
+  const allSectionIdsKey = materialGroups
+    .flatMap((g) => g.allSections.map((s) => s.id))
+    .join("\u0000");
   const allSectionIds = useMemo(
-    () => materialGroups.flatMap((g) => g.allSections.map((s) => s.id)),
-    [materialGroups],
+    () => (allSectionIdsKey ? allSectionIdsKey.split("\u0000") : []),
+    [allSectionIdsKey],
   );
   const allSectionIdSet = useMemo(() => new Set(allSectionIds), [allSectionIds]);
   const effectiveSelectedSectionIds = useMemo(
@@ -342,20 +345,32 @@ export function ReviewDocGeneratorForm({
     selectedSkillId,
   ]);
 
+  const estimatePayloadKey = useMemo(
+    () => (estimatePayload ? JSON.stringify(estimatePayload) : ""),
+    [estimatePayload],
+  );
+  const estimatePayloadRef = useRef(estimatePayload);
+  estimatePayloadRef.current = estimatePayload;
+
   const [debouncedEstimatePayload, setDebouncedEstimatePayload] =
     useState<RunSkillCommandArgs | null>(estimatePayload);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setDebouncedEstimatePayload(estimatePayload);
+      const nextPayload = estimatePayloadRef.current;
+      setDebouncedEstimatePayload((prev) => {
+        const prevKey = prev ? JSON.stringify(prev) : "";
+        return prevKey === estimatePayloadKey ? prev : nextPayload;
+      });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [estimatePayload]);
+  }, [estimatePayloadKey]);
 
   const costQuery = useQuery({
     queryKey: ["cost-estimate", "review-doc", debouncedEstimatePayload],
     queryFn: () => api.skillEstimateCost(debouncedEstimatePayload!),
     enabled: Boolean(active && debouncedEstimatePayload),
+    placeholderData: (prev) => (debouncedEstimatePayload ? prev : undefined),
     retry: false,
   });
 
@@ -923,7 +938,10 @@ export function ReviewDocGeneratorForm({
       {estimatePayload && (
         <div
           data-testid="review-doc-cost-estimate"
-          className="ks-glass-surface rounded-xl border p-3 text-xs"
+          className={cn(
+            "ks-glass-surface min-h-[66px] rounded-xl border p-3 text-xs transition-opacity duration-150",
+            costQuery.isPlaceholderData && "opacity-75",
+          )}
         >
           <div className="flex items-center gap-1.5 font-medium text-foreground">
             <Coins className="size-3.5 text-primary" />
