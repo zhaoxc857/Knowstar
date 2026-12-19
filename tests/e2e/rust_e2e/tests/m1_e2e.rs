@@ -2303,24 +2303,175 @@ async fn t5_g02_metalless_imports_preserve_file_stem_and_vision_upgrade_cleans_o
 
     let docx_path = dir.path().join("seminar_syllabus_notes.docx");
     let pptx_path = dir.path().join("vision_upgrade_deck.pptx");
-    let sidecar_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sidecar");
-    let py_script = format!(
-        "import io\nfrom PIL import Image\nfrom docx import Document\nfrom pptx import Presentation\nfrom pptx.util import Inches\n\
-         d = Document(); d.add_paragraph('Metadata-less docx body'); d.save({:?})\n\
-         buf = io.BytesIO(); Image.new('RGB', (64, 64), (10, 20, 30)).save(buf, format='PNG'); buf.seek(0)\n\
-         p = Presentation(); s = p.slides.add_slide(p.slide_layouts[6]); s.shapes.add_picture(buf, Inches(1), Inches(1)); p.save({:?})",
-        docx_path.to_string_lossy().as_ref(),
-        pptx_path.to_string_lossy().as_ref(),
-    );
-    let gen_out = std::process::Command::new("uv")
-        .args(["--directory", sidecar_dir.to_str().unwrap(), "run", "python", "-c", &py_script])
-        .output()
-        .unwrap();
-    assert!(
-        gen_out.status.success(),
-        "failed to generate test docx/pptx: {}",
-        String::from_utf8_lossy(&gen_out.stderr)
-    );
+    {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        fn crc32_ieee(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+
+        fn adler32(data: &[u8]) -> u32 {
+            let mut s1 = 1_u32;
+            let mut s2 = 0_u32;
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % 65_521;
+                s2 = (s2 + s1) % 65_521;
+            }
+            (s2 << 16) | s1
+        }
+
+        fn make_varied_rgb_png_64x64() -> Vec<u8> {
+            let (w, h) = (64_u32, 64_u32);
+            let mut raw = Vec::with_capacity(((w * 3 + 1) * h) as usize);
+            for y in 0..h {
+                raw.push(0); // PNG filter type 0 (None)
+                for x in 0..w {
+                    raw.push(((x * 37 + y * 13) % 251) as u8);
+                    raw.push(((x * 19 + y * 43 + 70) % 241) as u8);
+                    raw.push((((x ^ (y * 29)) + 140) % 239) as u8);
+                }
+            }
+            assert!(raw.len() <= u16::MAX as usize);
+            let len_u16 = raw.len() as u16;
+            let nlen_u16 = !len_u16;
+            let mut zlib_stream = Vec::with_capacity(raw.len() + 11);
+            zlib_stream.extend_from_slice(&[0x78, 0x01, 0x01]);
+            zlib_stream.extend_from_slice(&len_u16.to_le_bytes());
+            zlib_stream.extend_from_slice(&nlen_u16.to_le_bytes());
+            zlib_stream.extend_from_slice(&raw);
+            zlib_stream.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+            let append_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                let crc_start = out.len();
+                out.extend_from_slice(tag);
+                out.extend_from_slice(payload);
+                let crc = crc32_ieee(&out[crc_start..]);
+                out.extend_from_slice(&crc.to_be_bytes());
+            };
+
+            let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+            append_chunk(&mut png, b"IHDR", &ihdr);
+            append_chunk(&mut png, b"IDAT", &zlib_stream);
+            append_chunk(&mut png, b"IEND", &[]);
+            png
+        }
+
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        // 1. Metadata-less .docx (no docProps/core.xml dc:title so file stem is preserved)
+        {
+            let f = std::fs::File::create(&docx_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            zw.start_file("[Content_Types].xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zw.start_file("_rels/.rels", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Metadata-less docx body</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 2. Metadata-less .pptx with 1 slide and an embedded varied-pixel 64x64 PNG
+        {
+            let f = std::fs::File::create(&pptx_path).unwrap();
+            let mut zw = ZipWriter::new(f);
+            zw.start_file("[Content_Types].xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+</Types>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/presentation.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+</p:presentation>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/_rels/presentation.xml.rels", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+       xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+       xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:pic><p:blipFill><a:blip r:embed="rIdImg1"/></p:blipFill></p:pic>
+    </p:spTree>
+  </p:cSld>
+</p:sld>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/slides/_rels/slide1.xml.rels", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+</Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/media/image1.png", opts).unwrap();
+            zw.write_all(&make_varied_rgb_png_64x64()).unwrap();
+            zw.finish().unwrap();
+        }
+    }
 
     for (path, expected_stem) in [
         (&txt_path, "my_lecture_notes"),
