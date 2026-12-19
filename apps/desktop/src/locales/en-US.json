@@ -125,7 +125,13 @@
       "resultKindCourse": "Course",
       "resultKindMaterial": "Material",
       "resultKindPlan": "Plan",
-      "resultKindArtifact": "Artifact"
+      "resultKindArtifact": "Artifact",
+      "quickTabs": {
+        "practice": "Practice",
+        "mistakes": "Mistakes",
+        "review": "Review",
+        "schedule": "Schedule"
+      }
     },
     "bento": {
       "toolbarModeBento": "Bento Widgets",
@@ -135,6 +141,8 @@
       "todayPulseTitle": "Today's Study Pulse",
       "todayPulseSub": "{{done}} of {{total}} scheduled tasks done",
       "todayPulseIdle": "No tasks scheduled today",
+      "dueReviewsAction": "{{count}} due flashcard(s) · Review",
+      "dueReviewsClear": "No flashcards due",
       "pomodoroTitle": "Focus Pomodoro",
       "pomodoroStart": "Start",
       "pomodoroPause": "Pause",
@@ -1612,6 +1620,30 @@
       "appealReasonPlaceholder": "Explain why your derivation or answer should receive credit…",
       "appealSubmit": "Submit Appeal",
       "appealing": "Re-evaluating…"
+    },
+    "transferChallenge": {
+      "title": "Cross-KP Transfer & Spot-the-Flaw Challenge",
+      "desc": "Synthesize an unlabeled multi-KP transfer case, a 4–6 step \"Spot-the-Flaw\" derivation targeting weak KPs, and an oral defense rubric.",
+      "detailLabel": "Challenge depth",
+      "promptLabel": "Custom focus (optional)",
+      "promptPlaceholder": "e.g., Connect eigenvalues with SVD and plant an orthogonality assumption trap…",
+      "weakContextHint": "Automatically prioritizes weak knowledge points and open mistakes in scope",
+      "noReadyMaterialsHint": "Import and finish indexing at least one material to generate a transfer challenge.",
+      "startAction": "Generate Transfer Challenge",
+      "starting": "Starting…",
+      "recentTitle": "Generated Transfer Challenges ({{count}})",
+      "emptyRecent": "No transfer challenge documents generated yet.",
+      "openAction": "Open Challenge",
+      "defendAction": "Transfer Defense",
+      "defendArtifactAction": "Start Transfer Defense"
+    },
+    "shortcuts": {
+      "barHint": "Shortcuts: 1–9 / A–F select · Enter submit/next · ←/→ navigate",
+      "textSubmitHint": "Press Ctrl+Enter to submit answer",
+      "prevHint": "Previous question (← or [)",
+      "nextHint": "Next question (→ or ])",
+      "submitHint": "Submit answer (Enter)",
+      "submitTextKeyHint": "Submit answer (Ctrl+Enter)"
     }
   },
   "mistakes": {
@@ -1716,6 +1748,11 @@
         "3": "Good",
         "4": "Easy"
       }
+    },
+    "shortcuts": {
+      "flipHint": "Press Space to flip and reveal answer",
+      "rateHint": "Press 1–4 to rate recall",
+      "quickSaveHint": "Press Ctrl+Enter to save flashcard"
     },
     "anki": {
       "title": "Anki Export",

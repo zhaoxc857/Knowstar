@@ -125,7 +125,13 @@
       "resultKindCourse": "课程",
       "resultKindMaterial": "资料",
       "resultKindPlan": "计划",
-      "resultKindArtifact": "文档"
+      "resultKindArtifact": "文档",
+      "quickTabs": {
+        "practice": "练习",
+        "mistakes": "错题",
+        "review": "复习",
+        "schedule": "排程"
+      }
     },
     "bento": {
       "toolbarModeBento": "Bento 小组件",
@@ -135,6 +141,8 @@
       "todayPulseTitle": "今日学习脉搏",
       "todayPulseSub": "已完成 {{done}} / {{total}} 项排程",
       "todayPulseIdle": "今日暂无排程任务",
+      "dueReviewsAction": "{{count}} 张到期闪卡 · 去复习",
+      "dueReviewsClear": "到期闪卡已清空",
       "pomodoroTitle": "专注番茄钟",
       "pomodoroStart": "开始专注",
       "pomodoroPause": "暂停",
@@ -1612,6 +1620,30 @@
       "appealReasonPlaceholder": "说明你的等价推导过程或认为应得分的依据…",
       "appealSubmit": "提交申诉",
       "appealing": "正在复评…"
+    },
+    "transferChallenge": {
+      "title": "跨知识点迁移与找错挑战",
+      "desc": "结合当前薄弱知识点与未解决错题，生成无标签跨节综合案例、4–6 步隐蔽陷阱推导与口头答辩量规。",
+      "detailLabel": "挑战深度",
+      "promptLabel": "自定义聚焦方向（可选）",
+      "promptPlaceholder": "例如：串联特征值与奇异值分解，重点考查正交假设失效陷阱…",
+      "weakContextHint": "将自动优先覆盖当前范围薄弱知识点与近期未解决错题",
+      "noReadyMaterialsHint": "请先导入并解析至少 1 份资料后再生成迁移挑战。",
+      "startAction": "生成迁移与找错挑战",
+      "starting": "正在启动…",
+      "recentTitle": "已生成的迁移挑战 ({{count}})",
+      "emptyRecent": "尚未生成跨知识点迁移挑战文档。",
+      "openAction": "打开挑战",
+      "defendAction": "费曼迁移答辩",
+      "defendArtifactAction": "开启费曼迁移答辩"
+    },
+    "shortcuts": {
+      "barHint": "快捷键：数字/字母选项 · Enter 提交或下一题 · ←/→ 切题",
+      "textSubmitHint": "按 Ctrl+Enter 快速提交作答",
+      "prevHint": "上一题 (← 或 [)",
+      "nextHint": "下一题 (→ 或 ])",
+      "submitHint": "提交作答 (Enter)",
+      "submitTextKeyHint": "提交作答 (Ctrl+Enter)"
     }
   },
   "mistakes": {
@@ -1716,6 +1748,11 @@
         "3": "良好",
         "4": "简单"
       }
+    },
+    "shortcuts": {
+      "flipHint": "按 Space 翻转卡片查看答案",
+      "rateHint": "按数字键 1–4 完成记忆评分",
+      "quickSaveHint": "按 Ctrl+Enter 快速保存闪卡"
     },
     "anki": {
       "title": "导出 Anki",
