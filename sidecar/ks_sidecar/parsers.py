@@ -2,17 +2,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
-import functools
 import gc
 import hashlib
-import io
 import logging
-import os
 import re
-import shutil
-import signal
-import subprocess
-import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -24,18 +17,29 @@ logger = logging.getLogger(__name__)
 
 PARSE_CACHE_MAX_ENTRIES = 64
 PARSE_CACHE_MAX_BYTES = 16 * 1024 * 1024
-VISION_CACHE_MAX_ENTRIES = 128
-VISION_CACHE_MAX_BYTES = 16 * 1024 * 1024
+MAX_STAGED_OCR_DIM = 1800
 
 _parse_cache_lock = threading.Lock()
 _PARSE_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _PARSE_CACHE_SIZES: dict[tuple[Any, ...], int] = {}
 _PARSE_CACHE_TOTAL_BYTES = 0
 
-_vision_cache_lock = threading.Lock()
-_VISION_IMAGE_CACHE: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
-_VISION_CACHE_SIZES: dict[tuple[str, int], int] = {}
-_VISION_CACHE_TOTAL_BYTES = 0
+SUPPORTED_KINDS = {"pdf"}
+EXTENSION_TO_KIND = {
+    ".pdf": "pdf",
+}
+
+SAFE_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
+)
+_UNSAFE_PAYLOAD_PREFIXES = (
+    b"<svg",
+    b"<?xml",
+    b"<!doctype",
+    b"<html",
+    b"<script",
+    b"mz",
+)
 
 
 def _estimate_doctree_bytes(doctree: dict[str, Any]) -> int:
@@ -57,21 +61,12 @@ def _estimate_doctree_bytes(doctree: dict[str, Any]) -> int:
 
 
 def clear_parse_cache() -> None:
-    """Clear the LRU SHA-256 content-hash document parse cache."""
+    """Clear the LRU SHA-256 content-hash PDF document parse cache."""
     global _PARSE_CACHE_TOTAL_BYTES
     with _parse_cache_lock:
         _PARSE_CACHE.clear()
         _PARSE_CACHE_SIZES.clear()
         _PARSE_CACHE_TOTAL_BYTES = 0
-
-
-def clear_vision_cache() -> None:
-    """Clear the LRU SHA-256 content-hash vision image preparation cache."""
-    global _VISION_CACHE_TOTAL_BYTES
-    with _vision_cache_lock:
-        _VISION_IMAGE_CACHE.clear()
-        _VISION_CACHE_SIZES.clear()
-        _VISION_CACHE_TOTAL_BYTES = 0
 
 
 def _sha256_file(path: Path) -> str:
@@ -85,7 +80,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _cached_doctree_outputs_exist(doctree: dict[str, Any]) -> bool:
-    """Verify all slide_image_path / image_path artifacts referenced by a cached doctree exist."""
+    """Verify all extracted image_path and pending_ocr_pages artifacts referenced by a cached doctree exist."""
 
     def _sections_ok(sections: list[dict[str, Any]]) -> bool:
         for sec in sections:
@@ -98,172 +93,12 @@ def _cached_doctree_outputs_exist(doctree: dict[str, Any]) -> bool:
                 return False
         return True
 
+    for pending in doctree.get("pending_ocr_pages", ()):
+        staged_img = pending.get("image_path") if isinstance(pending, dict) else None
+        if staged_img and not Path(staged_img).is_file():
+            return False
+
     return _sections_ok(doctree.get("sections", ()))
-
-SUPPORTED_KINDS = {"pdf", "pptx", "docx", "epub", "md", "txt", "ppt", "doc"}
-EXTENSION_TO_KIND = {
-    ".pdf": "pdf",
-    ".pptx": "pptx",
-    ".docx": "docx",
-    ".epub": "epub",
-    ".md": "md",
-    ".markdown": "md",
-    ".txt": "txt",
-    ".ppt": "ppt",
-    ".doc": "doc",
-}
-
-SAFE_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
-    {"png", "jpg", "jpeg", "webp", "gif", "bmp"}
-)
-_PIL_FORMAT_TO_SAFE_EXT: dict[str, str] = {
-    "PNG": "png",
-    "JPEG": "jpg",
-    "WEBP": "webp",
-    "GIF": "gif",
-    "BMP": "bmp",
-}
-_MIME_TO_SAFE_EXT: dict[str, str] = {
-    "image/png": "png",
-    "image/jpeg": "jpg",
-    "image/jpg": "jpg",
-    "image/webp": "webp",
-    "image/gif": "gif",
-    "image/bmp": "bmp",
-    "image/x-ms-bmp": "bmp",
-}
-
-
-def find_soffice() -> str | None:
-    if os.environ.get("KS_DISABLE_SOFFICE", "").strip().lower() in ("1", "true", "yes"):
-        return None
-    for name in ("soffice", "libreoffice"):
-        found = shutil.which(name)
-        if found:
-            return found
-
-    candidates: list[Path] = []
-    if os.name == "nt":
-        for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-            base = os.environ.get(env_key)
-            if base:
-                candidates.append(Path(base) / "LibreOffice" / "program" / "soffice.exe")
-                candidates.append(Path(base) / "Programs" / "LibreOffice" / "program" / "soffice.exe")
-    else:
-        candidates.extend(
-            [
-                Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
-                Path.home() / "Applications" / "LibreOffice.app" / "Contents" / "MacOS" / "soffice",
-                Path("/usr/bin/soffice"),
-                Path("/usr/local/bin/soffice"),
-                Path("/snap/bin/libreoffice"),
-            ]
-        )
-
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    return None
-
-
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            check=False,
-        )
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        if proc.poll() is None:
-            proc.kill()
-    except OSError:
-        pass
-    try:
-        proc.communicate(timeout=5)
-    except (subprocess.TimeoutExpired, OSError, ValueError):
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-        try:
-            proc.wait(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-
-
-def _run_soffice_subprocess(
-    cmd: list[str],
-    *,
-    timeout: float = 120.0,
-    isolate_profile: bool = False,
-) -> subprocess.CompletedProcess[str]:
-    use_profile = isolate_profile or (
-        bool(cmd)
-        and any(k in Path(cmd[0]).name.lower() for k in ("soffice", "libreoffice"))
-        and not any(arg.startswith("-env:UserInstallation=") for arg in cmd[1:])
-    )
-    profile_dir: Path | None = None
-    effective_cmd = list(cmd)
-    if use_profile and effective_cmd:
-        profile_dir = Path(tempfile.mkdtemp(prefix="ks_lo_profile_"))
-        profile_uri = profile_dir.resolve().as_uri()
-        effective_cmd = [
-            effective_cmd[0],
-            f"-env:UserInstallation={profile_uri}",
-            *effective_cmd[1:],
-        ]
-
-    popen_kwargs: dict[str, Any] = {}
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = (
-            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    try:
-        proc = subprocess.Popen(
-            effective_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **popen_kwargs,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            _kill_process_tree(proc)
-            raise RpcException(
-                -32015,
-                f"LibreOffice subprocess timed out after {timeout:g}s",
-                {"error_code": "parse_failed"},
-            ) from exc
-        except BaseException:
-            if proc.poll() is None:
-                _kill_process_tree(proc)
-            raise
-
-        return subprocess.CompletedProcess(
-            args=effective_cmd,
-            returncode=proc.returncode if proc.returncode is not None else -1,
-            stdout=stdout or "",
-            stderr=stderr or "",
-        )
-    finally:
-        if profile_dir is not None:
-            shutil.rmtree(profile_dir, ignore_errors=True)
 
 
 def detect_lang(text: str) -> str | None:
@@ -390,7 +225,7 @@ def _build_nested_sections(
 
 
 # ---------------------------------------------------------------------------
-# PDF Parser (PyMuPDF + two-column layout + booktabs tables + RapidOCR)
+# PDF Parser (PyMuPDF + two-column layout + booktabs tables + 150-DPI OCR staging)
 # ---------------------------------------------------------------------------
 
 _PDF_PUA_BULLETS = str.maketrans({
@@ -403,9 +238,6 @@ _PDF_PUA_BULLETS = str.maketrans({
 })
 _PDF_PUA_STRIP_RE = re.compile(
     r"[\ue000-\uf8ff\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufeff\u200b-\u200f\u202a-\u202e\u2060-\u206f]"
-)
-_TEXT_CONTROL_STRIP_RE = re.compile(
-    r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f]"
 )
 _EXT_LATIN_MOJIBAKE_CLUSTER_RE = re.compile(r"[\u00a1-\u00ff]{2,}")
 _GARBLED_TEXT_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3400-\u4dbf]")
@@ -445,7 +277,6 @@ def _is_garbled_pdf_text(raw_text: str, cleaned_text: str) -> bool:
         return False
 
     # Classic GBK / UTF-8 decoded as Latin-1 in broken Chinese PDF fonts (e.g., "ÐÅÏ¢ÂÛ", "Ãû³Æ").
-    # Real European languages have single accented letters surrounded by ASCII, not multi-char Latin-1 runs.
     ext_latin = sum(1 for ch in cleaned_non_ws if 0x00A1 <= ord(ch) <= 0x00FF)
     ext_clusters = _EXT_LATIN_MOJIBAKE_CLUSTER_RE.findall(cleaned_non_ws)
     cjk_count = sum(1 for ch in cleaned_non_ws if "\u4e00" <= ch <= "\u9fff")
@@ -539,7 +370,6 @@ def _order_pdf_blocks_two_column_aware(
         else:
             full_blocks.append(blk)
 
-    # Promote isolated centered single-line header/page-number blocks strictly above/below columns
     all_col = raw_left + raw_right
     left_blocks: list[_PdfTextBlockMeta] = []
     right_blocks: list[_PdfTextBlockMeta] = []
@@ -772,7 +602,6 @@ def _inspect_pdf_table_candidates(
             ):
                 has_grid = True
 
-        # Merge nearly co-linear horizontal rule segments and cluster >= 3 aligned rules (booktabs)
         merged_rules: list[tuple[float, float, float]] = []
         for y_mid, x0, x1 in sorted(raw_h_rules, key=lambda r: (r[0], r[1])):
             if (
@@ -799,7 +628,6 @@ def _inspect_pdf_table_candidates(
                     placed = True
                     break
                 if abs(ry - cy) < 6.0 and x_overlap >= 0.5 * min(rw, cw):
-                    # Duplicate double-rule (e.g. \hline\hline) at same y
                     placed = True
                     break
             if not placed:
@@ -1016,7 +844,6 @@ def _infer_pdf_heading_on_page(
             import pymupdf  # noqa: PLC0415
 
             text_dict = page.get_text("dict", flags=_pdf_dict_flags(pymupdf))
-        # Collect (y_center, x0, font_size, text) for each span-group line, then merge same visual row.
         raw_lines: list[tuple[float, float, float, str]] = []
         sizes: list[float] = []
         for block in text_dict.get("blocks", []):
@@ -1039,7 +866,6 @@ def _infer_pdf_heading_on_page(
                     raw_lines.append((y_mid, x0, max(line_sizes), " ".join(line_parts)))
 
         if raw_lines and sizes:
-            # Group segments sharing the same horizontal row (e.g. "1.1" + "大数定律的产生").
             raw_lines.sort(key=lambda item: (item[0], item[1]))
             rows: list[list[tuple[float, float, float, str]]] = []
             for item in raw_lines:
@@ -1063,7 +889,6 @@ def _infer_pdf_heading_on_page(
             sorted_sizes = sorted(sizes)
             median_size = sorted_sizes[len(sorted_sizes) // 2]
 
-            # 1. Prefer distinctly larger heading text in top 55% of the page (merge consecutive same-size cover lines).
             top_large = [
                 (idx, y_rel, sz, txt)
                 for idx, (y_rel, sz, txt) in enumerate(merged_rows)
@@ -1085,21 +910,18 @@ def _infer_pdf_heading_on_page(
                         break
                 return " ".join(parts)
 
-            # 2. Slide-style uniform font: pick topmost short clean heading in top 32% of page.
             for y_rel, _, txt in merged_rows:
                 if y_rel > 0.32:
                     break
                 if _is_valid_heading_candidate(txt) and len(txt) <= 45 and not txt.endswith(("。", ".", ",", "，")):
                     return txt
 
-            # 3. Fallback: any larger heading anywhere on the page.
             for _, sz, txt in merged_rows:
                 if sz >= median_size * 1.18 and _is_valid_heading_candidate(txt):
                     return txt
     except Exception:  # noqa: BLE001
         pass
 
-    # 4. OCR fallback for scanned pages without native text.
     if ocr_text:
         for raw_ln in ocr_text.splitlines():
             ln = re.sub(r"\s+", " ", raw_ln).strip()
@@ -1110,18 +932,24 @@ def _infer_pdf_heading_on_page(
 
 
 def _is_decorative_pdf_image(img_bytes: bytes, width: int, height: int) -> bool:
-    """Skip tiny icons and low-variance solid-color decorative shapes in slide PDFs."""
+    """Skip tiny icons and low-variance solid-color decorative shapes in slide PDFs using PyMuPDF Pixmap."""
     if width < 100 or height < 100:
         return True
     if len(img_bytes) < 2048:
         try:
-            from PIL import Image, ImageStat  # noqa: PLC0415
+            import numpy as np  # noqa: PLC0415
+            import pymupdf  # noqa: PLC0415
 
-            with Image.open(io.BytesIO(img_bytes)) as img:
-                gray = img.convert("L")
-                stat = ImageStat.Stat(gray)
-                if stat.stddev and stat.stddev[0] < 10.0:
-                    return True
+            pix = pymupdf.Pixmap(img_bytes)
+            base_pix = pymupdf.Pixmap(pix, 0) if pix.alpha else pix
+            gray_pix = (
+                base_pix
+                if base_pix.n == 1
+                else pymupdf.Pixmap(pymupdf.csGRAY, base_pix)
+            )
+            arr = np.frombuffer(gray_pix.samples, dtype=np.uint8)
+            if arr.size == 0 or float(np.std(arr)) < 10.0:
+                return True
         except Exception:  # noqa: BLE001
             return True
     return False
@@ -1143,14 +971,25 @@ def _has_safe_raster_magic(data: bytes) -> bool:
     return False
 
 
+def _pixmap_to_rgb_no_alpha(pymupdf_mod: Any, pix: Any) -> Any:
+    no_alpha = pymupdf_mod.Pixmap(pix, 0) if pix.alpha else pix
+    if no_alpha.n != 3:
+        return pymupdf_mod.Pixmap(pymupdf_mod.csRGB, no_alpha)
+    return no_alpha
+
+
 def _sanitize_extracted_image(
     img_bytes: bytes,
     raw_ext: str | None,
     max_dim: int = 1280,
 ) -> tuple[bytes, str] | None:
-    """Enforce strict safe image extension whitelist and transcode/reject non-whitelisted formats."""
-    if not img_bytes:
+    """Enforce strict safe image extension whitelist and transcode/reject non-whitelisted formats via PyMuPDF."""
+    if not img_bytes or len(img_bytes) > 32 * 1024 * 1024:
         return None
+    head = img_bytes[:64].lstrip().lower()
+    if head.startswith(_UNSAFE_PAYLOAD_PREFIXES):
+        return None
+
     clean_ext = re.sub(r"[^a-z0-9]", "", (raw_ext or "").strip().lstrip(".").lower())
     if clean_ext in SAFE_IMAGE_EXTENSIONS and _has_safe_raster_magic(img_bytes):
         out_bytes, out_ext = _maybe_downscale_image_bytes(img_bytes, clean_ext, max_dim=max_dim)
@@ -1158,21 +997,21 @@ def _sanitize_extracted_image(
             return out_bytes, out_ext
 
     try:
-        from PIL import Image  # noqa: PLC0415
+        import pymupdf  # noqa: PLC0415
 
-        with Image.open(io.BytesIO(img_bytes)) as img:
-            fmt = str(img.format or "").upper()
-            mapped = _PIL_FORMAT_TO_SAFE_EXT.get(fmt)
-            if mapped is not None:
-                out_bytes, out_ext = _maybe_downscale_image_bytes(
-                    img_bytes, mapped, max_dim=max_dim
-                )
-                return out_bytes, (out_ext if out_ext in SAFE_IMAGE_EXTENSIONS else mapped)
-            img.thumbnail((max_dim, max_dim))
-            out_img = img if img.mode in ("RGB", "RGBA", "L") else img.convert("RGBA")
-            buf = io.BytesIO()
-            out_img.save(buf, format="PNG")
-            return buf.getvalue(), "png"
+        pix = pymupdf.Pixmap(img_bytes)
+        if pix.width <= 0 or pix.height <= 0 or (pix.width * pix.height) > 36_000_000:
+            return None
+        base_channels = pix.n - pix.alpha
+        if base_channels not in (1, 3):
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+        if max(pix.width, pix.height) > max_dim:
+            scale = max_dim / float(max(pix.width, pix.height))
+            nw = max(1, min(max_dim, round(pix.width * scale)))
+            nh = max(1, min(max_dim, round(pix.height * scale)))
+            no_alpha = _pixmap_to_rgb_no_alpha(pymupdf, pix)
+            pix = pymupdf.Pixmap(no_alpha, nw, nh)
+        return pix.tobytes("png"), "png"
     except Exception:  # noqa: BLE001
         return None
 
@@ -1180,22 +1019,28 @@ def _sanitize_extracted_image(
 def _maybe_downscale_image_bytes(
     img_bytes: bytes, ext: str, max_dim: int = 1280
 ) -> tuple[bytes, str]:
-    """Resize large images before sending to Vision models to cut upload latency and tokens."""
+    """Resize large extracted PDF figure images using native PyMuPDF Pixmap scaling."""
     if len(img_bytes) < 120_000:
         return img_bytes, ext
     try:
-        from PIL import Image  # noqa: PLC0415
+        import pymupdf  # noqa: PLC0415
 
-        with Image.open(io.BytesIO(img_bytes)) as img:
-            if max(img.width, img.height) <= max_dim and len(img_bytes) < 250_000:
-                return img_bytes, ext
-            img.thumbnail((max_dim, max_dim))
-            rgb = img.convert("RGB")
-            buf = io.BytesIO()
-            rgb.save(buf, format="JPEG", quality=84, optimize=True)
-            resized = buf.getvalue()
-            if len(resized) < len(img_bytes):
-                return resized, "jpg"
+        pix = pymupdf.Pixmap(img_bytes)
+        if pix.width <= 0 or pix.height <= 0:
+            return img_bytes, ext
+        if max(pix.width, pix.height) <= max_dim and len(img_bytes) < 250_000:
+            return img_bytes, ext
+
+        rgb_pix = _pixmap_to_rgb_no_alpha(pymupdf, pix)
+        if max(rgb_pix.width, rgb_pix.height) > max_dim:
+            scale = max_dim / float(max(rgb_pix.width, rgb_pix.height))
+            nw = max(1, min(max_dim, round(rgb_pix.width * scale)))
+            nh = max(1, min(max_dim, round(rgb_pix.height * scale)))
+            rgb_pix = pymupdf.Pixmap(rgb_pix, nw, nh)
+
+        resized = rgb_pix.tobytes("jpeg", jpg_quality=84)
+        if len(resized) < len(img_bytes) or max(pix.width, pix.height) > max_dim:
+            return resized, "jpg"
     except Exception:  # noqa: BLE001
         pass
     return img_bytes, ext
@@ -1234,7 +1079,6 @@ def _build_pdf_sections_from_toc(
         else:
             end_pg = page_count
 
-        # Collect pages belonging exclusively to this TOC entry before the next entry starts.
         next_start = normalized[idx + 1][2] if idx + 1 < len(normalized) else page_count + 1
         blks: list[dict[str, Any]] = []
         if start_pg < next_start:
@@ -1245,17 +1089,45 @@ def _build_pdf_sections_from_toc(
     return _build_nested_sections(flat_items, doc_title)
 
 
+def _render_ocr_staging_pixmap(pymupdf_mod: Any, page: Any) -> Any:
+    max_pt_dim = max(float(page.rect.width), float(page.rect.height))
+    if max_pt_dim > 0:
+        scale = min(150.0 / 72.0, float(MAX_STAGED_OCR_DIM) / max_pt_dim)
+        pix = page.get_pixmap(
+            matrix=pymupdf_mod.Matrix(scale, scale),
+            colorspace=pymupdf_mod.csRGB,
+            alpha=False,
+        )
+        if pix.width > MAX_STAGED_OCR_DIM or pix.height > MAX_STAGED_OCR_DIM:
+            scale *= (
+                min(
+                    float(MAX_STAGED_OCR_DIM) / pix.width,
+                    float(MAX_STAGED_OCR_DIM) / pix.height,
+                )
+                * 0.999
+            )
+            pix = page.get_pixmap(
+                matrix=pymupdf_mod.Matrix(scale, scale),
+                colorspace=pymupdf_mod.csRGB,
+                alpha=False,
+            )
+        return pix
+    return page.get_pixmap(dpi=150, colorspace=pymupdf_mod.csRGB, alpha=False)
+
+
 def _parse_pdf(
     path: Path,
     ocr_mode: str,
     images_out_dir: Path | None,
     emit_progress: ProgressFn | None,
     *,
+    ocr_staging_dir: Path | None = None,
     title_hint: str | None = None,
 ) -> dict[str, Any]:
     import pymupdf  # noqa: PLC0415
 
     warnings: list[str] = []
+    pending_ocr_pages: list[dict[str, Any]] = []
     page_blocks: dict[int, list[dict[str, Any]]] = {}
     page_headings: dict[int, str] = {}
     fallback_stem = (title_hint or "").strip() or path.stem
@@ -1271,8 +1143,9 @@ def _parse_pdf(
 
         if images_out_dir is not None:
             images_out_dir.mkdir(parents=True, exist_ok=True)
+        if ocr_staging_dir is not None:
+            ocr_staging_dir.mkdir(parents=True, exist_ok=True)
 
-        # Count xref frequency across the document to skip repeated slide master/template graphics.
         xref_page_counts: dict[int, int] = {}
         cached_page_images: dict[int, list[Any]] = {}
         if images_out_dir is not None and page_count >= 4:
@@ -1285,8 +1158,9 @@ def _parse_pdf(
         seen_doc_img_hashes: set[str] = set()
 
         dict_flags = _pdf_dict_flags(pymupdf)
-        ocr_warned_missing = False
+        ocr_staging_warned = False
         garbled_warned = False
+
         for i in range(page_count):
             page_num = i + 1
             page = doc[i]
@@ -1372,7 +1246,6 @@ def _parse_pdf(
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Failed extracting PDF image xref=%d: %s", xref, exc)
 
-            page_ocr_text: str | None = None
             should_ocr = False
             if ocr_mode == "force":
                 should_ocr = True
@@ -1406,97 +1279,37 @@ def _parse_pdf(
                             if max_img_coverage >= 0.45 or meaningful_chars < 60:
                                 should_ocr = True
 
-            if should_ocr:
-                import numpy as np  # noqa: PLC0415
-                from ks_sidecar.ocr import ocr_image  # noqa: PLC0415
-
-                max_pt_dim = max(float(page.rect.width), float(page.rect.height))
-                if max_pt_dim > 0:
-                    scale = min(150.0 / 72.0, 1800.0 / max_pt_dim)
-                    pix = page.get_pixmap(
-                        matrix=pymupdf.Matrix(scale, scale),
-                        colorspace=pymupdf.csRGB,
-                        alpha=False,
-                    )
-                    if pix.width > 1800 or pix.height > 1800:
-                        scale *= min(1800.0 / pix.width, 1800.0 / pix.height) * 0.999
-                        pix = page.get_pixmap(
-                            matrix=pymupdf.Matrix(scale, scale),
-                            colorspace=pymupdf.csRGB,
-                            alpha=False,
+            if should_ocr and ocr_mode != "off":
+                if ocr_staging_dir is not None:
+                    pix = _render_ocr_staging_pixmap(pymupdf, page)
+                    try:
+                        staged_png = ocr_staging_dir / f"ocr_page_{page_num}.png"
+                        staged_png.write_bytes(pix.tobytes("png"))
+                        pending_ocr_pages.append(
+                            {
+                                "page": page_num,
+                                "image_path": str(staged_png),
+                                "page_width_pt": round(float(page.rect.width), 2),
+                                "page_height_pt": round(float(page.rect.height), 2),
+                                "pix_width": int(pix.width),
+                                "pix_height": int(pix.height),
+                                "replace_native_garbled": bool(
+                                    native_garbled
+                                    or (native_block_idx is not None and len(native_plain) < 30)
+                                ),
+                            }
                         )
-                else:
-                    pix = page.get_pixmap(dpi=150, colorspace=pymupdf.csRGB, alpha=False)
-
-                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-                if pix.n == 4:
-                    rgb = np.ascontiguousarray(arr[:, :, :3])
-                elif pix.n == 1:
-                    rgb = np.repeat(arr, 3, axis=2)
-                else:
-                    rgb = arr
-
-                try:
-                    ocr_res = ocr_image(rgb)
-                    page_ocr_text = ocr_res.get("text") or None
-                    scale_x = float(page.rect.width) / max(1, pix.width)
-                    scale_y = float(page.rect.height) / max(1, pix.height)
-                    ocr_blocks = ocr_res.get("blocks", [])
-                    has_ocr_content = bool(ocr_blocks) or bool(ocr_res.get("text"))
-                    # When native text layer was garbled (broken PDF CMap) or near-empty,
-                    # replace it with clean OCR text instead of keeping garbage alongside OCR.
-                    if has_ocr_content and native_block_idx is not None and (
-                        native_garbled or len(native_plain) < 30
-                    ):
-                        blocks.pop(native_block_idx)
-                        native_block_idx = None
-                    if ocr_blocks:
-                        for ob in ocr_blocks:
-                            bx = ob.get("bbox")
-                            scaled_bbox = (
-                                [
-                                    round(bx[0] * scale_x, 2),
-                                    round(bx[1] * scale_y, 2),
-                                    round(bx[2] * scale_x, 2),
-                                    round(bx[3] * scale_y, 2),
-                                ]
-                                if bx and len(bx) == 4
-                                else None
-                            )
-                            blocks.append(
-                                _make_block(
-                                    "text",
-                                    page_num,
-                                    text=ob.get("text", ""),
-                                    bbox=scaled_bbox,
-                                    source="ocr",
-                                )
-                            )
-                    elif ocr_res.get("text"):
-                        blocks.append(
-                            _make_block(
-                                "text",
-                                page_num,
-                                text=ocr_res["text"],
-                                source="ocr",
-                            )
-                        )
-                    if emit_progress is not None:
-                        emit_progress("ocr", page_num, max(1, page_count))
-                except RpcException as exc:
-                    if ocr_mode == "force":
-                        raise
-                    if not ocr_warned_missing:
-                        warnings.append(f"ocr_skipped: {exc.message}")
-                        ocr_warned_missing = True
-                finally:
-                    del rgb, arr, pix
+                    finally:
+                        del pix
+                elif not ocr_staging_warned:
+                    warnings.append("scanned_page_needs_host_ocr")
+                    ocr_staging_warned = True
 
             page_blocks[page_num] = blocks
             page_headings[page_num] = _infer_pdf_heading_on_page(
                 page,
                 f"Page {page_num}",
-                ocr_text=page_ocr_text,
+                ocr_text=None,
                 text_dict=None if native_garbled else text_dict,
             )
             del text_dict
@@ -1537,931 +1350,8 @@ def _parse_pdf(
         "page_count": max(1, page_count),
         "sections": sections,
         "warnings": warnings,
+        "pending_ocr_pages": pending_ocr_pages,
     }
-
-
-# ---------------------------------------------------------------------------
-# PPTX Parser (python-pptx + soffice or Pillow slide preview fallback)
-# ---------------------------------------------------------------------------
-
-@functools.lru_cache(maxsize=1)
-def _find_cjk_font_path() -> str | None:
-    candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-        r"C:\Windows\Fonts\arial.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/Library/Fonts/Arial Unicode.ttf",
-    ]
-    for path_str in candidates:
-        if Path(path_str).is_file():
-            return path_str
-    return None
-
-
-@functools.lru_cache(maxsize=32)
-def _load_cjk_font(size: int) -> Any:
-    from PIL import ImageFont  # noqa: PLC0415
-
-    font_path = _find_cjk_font_path()
-    if font_path is not None:
-        try:
-            return ImageFont.truetype(font_path, size=size)
-        except Exception:  # noqa: BLE001
-            pass
-    return ImageFont.load_default()
-
-
-def _wrap_text(draw: Any, text: str, font: Any, max_width: int) -> list[str]:
-    lines: list[str] = []
-    for raw_line in text.splitlines():
-        if not raw_line.strip():
-            lines.append("")
-            continue
-        current = ""
-        for ch in raw_line:
-            candidate = current + ch
-            bbox = draw.textbbox((0, 0), candidate, font=font)
-            if bbox[2] - bbox[0] > max_width and current:
-                lines.append(current)
-                current = ch
-            else:
-                current = candidate
-        if current:
-            lines.append(current)
-    return lines
-
-
-def _render_slide_pillow(
-    out_path: Path,
-    slide_idx: int,
-    total_slides: int,
-    title: str,
-    body_lines: list[str],
-    image_paths: list[Path],
-) -> None:
-    from PIL import Image, ImageDraw  # noqa: PLC0415
-
-    width, height = 1280, 720
-    img = Image.new("RGB", (width, height), color=(248, 250, 252))
-    draw = ImageDraw.Draw(img)
-
-    # Header bar
-    draw.rectangle([0, 0, width, 96], fill=(30, 58, 138))
-    badge_font = _load_cjk_font(22)
-    title_font = _load_cjk_font(34)
-    body_font = _load_cjk_font(24)
-
-    draw.text((48, 30), f"Slide {slide_idx} / {total_slides}", fill=(191, 219, 254), font=badge_font)
-    title_wrapped = _wrap_text(draw, title, title_font, width - 300)
-    draw.text((220, 24), title_wrapped[0] if title_wrapped else title, fill=(255, 255, 255), font=title_font)
-
-    text_max_w = width - 110 if not image_paths else int(width * 0.56)
-    y = 130
-    for item in body_lines:
-        for wrapped in _wrap_text(draw, item, body_font, text_max_w):
-            if y > height - 60:
-                break
-            draw.text((52, y), wrapped, fill=(30, 41, 59), font=body_font)
-            y += 34
-        if y > height - 60:
-            break
-
-    if image_paths:
-        try:
-            with Image.open(image_paths[0]) as embedded:
-                embedded_rgb = embedded.convert("RGB")
-                embedded_rgb.thumbnail((460, 480))
-                paste_x = width - embedded_rgb.width - 52
-                paste_y = 140
-                img.paste(embedded_rgb, (paste_x, paste_y))
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Pillow thumbnail paste skipped: %s", exc)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path, format="PNG")
-
-
-def _render_pptx_via_soffice(
-    pptx_path: Path,
-    slides_dir: Path,
-    expected_slides: int,
-    soffice: str,
-    *,
-    visible_slide_indices: list[int] | None = None,
-) -> dict[int, Path] | None:
-    import pymupdf  # noqa: PLC0415
-
-    with tempfile.TemporaryDirectory(prefix="ks_soffice_pdf_") as tmp:
-        tmp_dir = Path(tmp)
-        proc = _run_soffice_subprocess(
-            [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(tmp_dir), str(pptx_path)],
-            timeout=120.0,
-            isolate_profile=True,
-        )
-        if proc.returncode != 0:
-            return None
-        pdf_candidates = list(tmp_dir.glob("*.pdf"))
-        if not pdf_candidates:
-            return None
-        slides_dir.mkdir(parents=True, exist_ok=True)
-        rendered: dict[int, Path] = {}
-        with pymupdf.open(str(pdf_candidates[0])) as pdf_doc:
-            pdf_pages = len(pdf_doc)
-            if pdf_pages == 0:
-                return None
-            if pdf_pages == expected_slides:
-                target_indices = list(range(1, expected_slides + 1))
-            elif visible_slide_indices and pdf_pages == len(visible_slide_indices):
-                target_indices = list(visible_slide_indices)
-            elif pdf_pages <= expected_slides:
-                target_indices = list(range(1, pdf_pages + 1))
-            elif pdf_pages <= expected_slides + max(2, expected_slides // 2):
-                target_indices = list(range(1, expected_slides + 1))
-            else:
-                return None
-
-            for page_zero_idx, slide_num in enumerate(target_indices):
-                out_png = slides_dir / f"slide_{slide_num}.png"
-                pdf_doc[page_zero_idx].get_pixmap(dpi=150).save(str(out_png))
-                rendered[slide_num] = out_png
-        return rendered
-
-
-def _iter_pptx_shapes(shapes: Any) -> Any:
-    for shape in shapes:
-        yield shape
-        nested = getattr(shape, "shapes", None)
-        if nested is not None:
-            yield from _iter_pptx_shapes(nested)
-
-
-def _parse_pptx(
-    path: Path,
-    render_slides: bool,
-    slides_out_dir: Path | None,
-    images_out_dir: Path | None,
-    emit_progress: ProgressFn | None,
-    *,
-    title_hint: str | None = None,
-) -> dict[str, Any]:
-    from pptx import Presentation  # noqa: PLC0415
-
-    fallback_stem = (title_hint or "").strip() or path.stem
-    prs = Presentation(str(path))
-    total_slides = len(prs.slides)
-    warnings: list[str] = []
-
-    if emit_progress is not None:
-        emit_progress("parse", 0, max(1, total_slides))
-
-    slides_dir: Path | None = None
-    owned_temp_slides_dir: Path | None = None
-    soffice_rendered: dict[int, Path] | None = None
-    sections: list[dict[str, Any]] = []
-
-    visible_slide_indices = [
-        idx
-        for idx, sld in enumerate(prs.slides, start=1)
-        if str(sld._element.get("show", "1")).strip().lower() not in ("0", "false")
-    ]
-
-    try:
-        if render_slides:
-            if slides_out_dir is not None:
-                slides_dir = slides_out_dir
-            else:
-                owned_temp_slides_dir = Path(tempfile.mkdtemp(prefix="ks_slides_"))
-                slides_dir = owned_temp_slides_dir
-            slides_dir.mkdir(parents=True, exist_ok=True)
-            soffice = find_soffice()
-            if soffice is not None and total_slides > 0:
-                try:
-                    soffice_rendered = _render_pptx_via_soffice(
-                        path,
-                        slides_dir,
-                        total_slides,
-                        soffice,
-                        visible_slide_indices=visible_slide_indices,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("soffice PPTX render failed, falling back to Pillow: %s", exc)
-                    soffice_rendered = None
-
-        if images_out_dir is not None:
-            images_out_dir.mkdir(parents=True, exist_ok=True)
-
-        used_pillow_fallback = False
-
-        for idx, slide in enumerate(prs.slides, start=1):
-            title = ""
-            if slide.shapes.title is not None and slide.shapes.title.has_text_frame:
-                title = slide.shapes.title.text_frame.text.strip()
-
-            blocks: list[dict[str, Any]] = []
-            preview_lines: list[str] = []
-            slide_img_files: list[Path] = []
-            text_parts: list[str] = []
-
-            img_counter = 0
-            for shape in _iter_pptx_shapes(slide.shapes):
-                if getattr(shape, "has_text_frame", False):
-                    txt = shape.text_frame.text.strip()
-                    if txt:
-                        if not title:
-                            title = txt.splitlines()[0].strip()
-                        text_parts.append(txt)
-                        if txt != title:
-                            preview_lines.append(txt)
-
-                if getattr(shape, "has_table", False):
-                    rows = [
-                        [cell.text.strip() for cell in row.cells]
-                        for row in shape.table.rows
-                    ]
-                    md_tbl = _rows_to_markdown_table(rows)
-                    if md_tbl:
-                        blocks.append(_make_block("table", idx, text=md_tbl, source="native"))
-                        preview_lines.append(md_tbl)
-
-                if hasattr(shape, "image") and getattr(shape, "shape_type", None) == 13:
-                    try:
-                        image = shape.image
-                        ext = image.ext or "png"
-                        target_dir = images_out_dir or (slides_dir / "_embedded" if slides_dir else None)
-                        if target_dir is not None:
-                            sanitized = _sanitize_extracted_image(image.blob, ext)
-                            if sanitized is None:
-                                continue
-                            out_bytes, out_ext = sanitized
-                            img_counter += 1
-                            target_dir.mkdir(parents=True, exist_ok=True)
-                            img_out = target_dir / f"slide_{idx}_img_{img_counter}.{out_ext}"
-                            img_out.write_bytes(out_bytes)
-                            slide_img_files.append(img_out)
-                            if images_out_dir is not None:
-                                blocks.append(
-                                    _make_block(
-                                        "image",
-                                        idx,
-                                        source="native",
-                                        image_path=str(img_out),
-                                    )
-                                )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("Skipping PPTX shape image on slide %d: %s", idx, exc)
-
-            if not title:
-                title = f"Slide {idx}"
-
-            combined_text = "\n\n".join(text_parts).strip()
-            if combined_text:
-                blocks.insert(0, _make_block("text", idx, text=combined_text, source="native"))
-
-            if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
-                notes_txt = slide.notes_slide.notes_text_frame.text.strip()
-                if notes_txt:
-                    blocks.append(_make_block("notes", idx, text=notes_txt, source="native"))
-
-            if render_slides and slides_dir is not None:
-                if soffice_rendered is not None and idx in soffice_rendered:
-                    slide_png = soffice_rendered[idx]
-                else:
-                    slide_png = slides_dir / f"slide_{idx}.png"
-                    _render_slide_pillow(
-                        slide_png,
-                        idx,
-                        total_slides,
-                        title,
-                        preview_lines or ([combined_text] if combined_text else []),
-                        slide_img_files,
-                    )
-                    used_pillow_fallback = True
-
-                if owned_temp_slides_dir is None:
-                    if blocks:
-                        blocks[0]["slide_image_path"] = str(slide_png)
-                    else:
-                        blocks.append(
-                            _make_block(
-                                "image",
-                                idx,
-                                source="native",
-                                slide_image_path=str(slide_png),
-                            )
-                        )
-
-            sections.append(_make_section(title, 1, idx, idx, blocks=blocks))
-            if emit_progress is not None:
-                emit_progress("parse", idx, max(1, total_slides))
-    finally:
-        if owned_temp_slides_dir is not None:
-            shutil.rmtree(owned_temp_slides_dir, ignore_errors=True)
-
-    if total_slides == 0 and emit_progress is not None:
-        emit_progress("parse", 1, 1)
-
-    if used_pillow_fallback:
-        warnings.append("ppt_rendered_via_python_fallback")
-
-    if not sections:
-        sections = [_make_section(fallback_stem, 1, 1, 1, blocks=[])]
-
-    doc_title = prs.core_properties.title.strip() if prs.core_properties.title else ""
-    if not doc_title:
-        doc_title = sections[0]["title"] if sections else fallback_stem
-
-    full_text = _gather_text_from_sections(sections)
-    return {
-        "title": doc_title,
-        "kind": "pptx",
-        "lang": detect_lang(full_text),
-        "page_count": max(1, total_slides),
-        "sections": sections,
-        "warnings": warnings,
-    }
-
-
-# ---------------------------------------------------------------------------
-# DOCX Parser (python-docx)
-# ---------------------------------------------------------------------------
-
-def _docx_heading_level(paragraph: Any) -> int | None:
-    style_name = (paragraph.style.name if paragraph.style else "") or ""
-    m = re.match(r"heading\s+(\d+)", style_name.strip(), re.IGNORECASE)
-    if m:
-        return max(1, min(6, int(m.group(1))))
-    if style_name.strip().lower() == "title":
-        return 1
-    p_pr = getattr(paragraph._p, "pPr", None)
-    if p_pr is not None:
-        outline = p_pr.find("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}outlineLvl")
-        if outline is not None:
-            val = outline.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
-            if val is not None and val.isdigit():
-                lvl = int(val) + 1
-                if 1 <= lvl <= 6:
-                    return lvl
-    return None
-
-
-def _docx_has_page_break(paragraph: Any) -> bool:
-    xml_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    for br in paragraph._p.iter(f"{xml_ns}br"):
-        if br.get(f"{xml_ns}type") == "page":
-            return True
-    if paragraph._p.find(f".//{xml_ns}lastRenderedPageBreak") is not None:
-        return True
-    p_pr = getattr(paragraph._p, "pPr", None)
-    if p_pr is not None and p_pr.find(f"{xml_ns}pageBreakBefore") is not None:
-        return True
-    return False
-
-
-def _extract_docx_element_rids(xml_elem: Any) -> list[str]:
-    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-    blip_tag = "{http://schemas.openxmlformats.org/drawingml/2006/main}blip"
-    rids: list[str] = []
-    for node in xml_elem.iter():
-        if node.tag == blip_tag:
-            rid = node.get(f"{rel_ns}embed") or node.get(f"{rel_ns}link")
-            if rid:
-                rids.append(str(rid))
-        elif str(node.tag).endswith("imagedata"):
-            rid = node.get(f"{rel_ns}id")
-            if rid:
-                rids.append(str(rid))
-    return rids
-
-
-def _parse_docx(
-    path: Path,
-    emit_progress: ProgressFn | None,
-    *,
-    images_out_dir: Path | None = None,
-    title_hint: str | None = None,
-) -> dict[str, Any]:
-    from docx import Document  # noqa: PLC0415
-    from docx.oxml.table import CT_Tbl  # noqa: PLC0415
-    from docx.oxml.text.paragraph import CT_P  # noqa: PLC0415
-    from docx.table import Table  # noqa: PLC0415
-    from docx.text.paragraph import Paragraph  # noqa: PLC0415
-
-    fallback_stem = (title_hint or "").strip() or path.stem
-    doc = Document(str(path))
-    body_children = list(doc.element.body.iterchildren())
-    total_elems = max(1, len(body_children))
-    if emit_progress is not None:
-        emit_progress("parse", 0, total_elems)
-
-    if images_out_dir is not None:
-        images_out_dir.mkdir(parents=True, exist_ok=True)
-
-    related_parts = getattr(doc.part, "related_parts", {}) or {}
-    img_counter = 0
-    seen_img_hashes: set[str] = set()
-
-    doc_title = (doc.core_properties.title or "").strip() or fallback_stem
-    flat_items: list[tuple[int, str, int, int, list[dict[str, Any]]]] = []
-    cur_level = 1
-    cur_title = doc_title
-    cur_page_start = 1
-    cur_blocks: list[dict[str, Any]] = []
-    has_active_section = False
-    current_page = 1
-    chars_on_page = 0
-
-    def flush_current() -> None:
-        if has_active_section or cur_blocks:
-            flat_items.append((cur_level, cur_title, cur_page_start, current_page, list(cur_blocks)))
-            cur_blocks.clear()
-
-    def extract_element_images(xml_elem: Any) -> None:
-        nonlocal img_counter, has_active_section
-        if images_out_dir is None:
-            return
-        for rid in _extract_docx_element_rids(xml_elem):
-            part = related_parts.get(rid)
-            if part is None:
-                continue
-            content_type = str(getattr(part, "content_type", "") or "").lower()
-            blob = getattr(part, "blob", None)
-            if not isinstance(blob, (bytes, bytearray)) or not blob:
-                continue
-            if content_type and not content_type.startswith("image/"):
-                continue
-            digest = hashlib.sha256(blob).hexdigest()
-            if digest in seen_img_hashes:
-                continue
-            partname = str(getattr(part, "partname", "") or "")
-            raw_ext = Path(partname).suffix.lstrip(".") or _MIME_TO_SAFE_EXT.get(content_type, "png")
-            sanitized = _sanitize_extracted_image(bytes(blob), raw_ext)
-            if sanitized is None:
-                continue
-            seen_img_hashes.add(digest)
-            out_bytes, out_ext = sanitized
-            img_counter += 1
-            out_file = images_out_dir / f"docx_p{current_page}_img_{img_counter}.{out_ext}"
-            out_file.write_bytes(out_bytes)
-            cur_blocks.append(
-                _make_block(
-                    "image",
-                    current_page,
-                    source="native",
-                    image_path=str(out_file),
-                )
-            )
-            has_active_section = True
-
-    for idx, child in enumerate(body_children, start=1):
-        if isinstance(child, CT_P):
-            para = Paragraph(child, doc)
-            if _docx_has_page_break(para) and chars_on_page > 0:
-                current_page += 1
-                chars_on_page = 0
-            text = para.text.strip()
-            if text:
-                lvl = _docx_heading_level(para)
-                if lvl is not None:
-                    flush_current()
-                    cur_level = lvl
-                    cur_title = text
-                    cur_page_start = current_page
-                    has_active_section = True
-                else:
-                    cur_blocks.append(_make_block("text", current_page, text=text, source="native"))
-                    has_active_section = True
-                chars_on_page += len(text)
-                if chars_on_page >= 1800:
-                    current_page += 1
-                    chars_on_page = 0
-            extract_element_images(child)
-        elif isinstance(child, CT_Tbl):
-            tbl = Table(child, doc)
-            rows = [[cell.text.strip() for cell in row.cells] for row in tbl.rows]
-            md_tbl = _rows_to_markdown_table(rows)
-            if md_tbl:
-                cur_blocks.append(_make_block("table", current_page, text=md_tbl, source="native"))
-                has_active_section = True
-                chars_on_page += len(md_tbl)
-            extract_element_images(child)
-
-        if emit_progress is not None and (idx % 20 == 0 or idx == total_elems):
-            emit_progress("parse", idx, total_elems)
-
-    if not body_children and emit_progress is not None:
-        emit_progress("parse", 1, 1)
-
-    flush_current()
-    sections = _build_nested_sections(flat_items, doc_title)
-    full_text = _gather_text_from_sections(sections)
-    return {
-        "title": doc_title,
-        "kind": "docx",
-        "lang": detect_lang(full_text),
-        "page_count": max(1, current_page),
-        "sections": sections,
-        "warnings": [],
-    }
-
-
-# ---------------------------------------------------------------------------
-# EPUB Parser (ebooklib + BeautifulSoup)
-# ---------------------------------------------------------------------------
-
-def _parse_epub(
-    path: Path,
-    emit_progress: ProgressFn | None,
-    *,
-    title_hint: str | None = None,
-) -> dict[str, Any]:
-    import ebooklib  # noqa: PLC0415
-    from bs4 import BeautifulSoup  # noqa: PLC0415
-    from ebooklib import epub  # noqa: PLC0415
-
-    fallback_stem = (title_hint or "").strip() or path.stem
-    book = epub.read_epub(str(path), options={"ignore_ncx": False})
-    title_meta = book.get_metadata("DC", "title")
-    doc_title = title_meta[0][0].strip() if title_meta and title_meta[0][0] else fallback_stem
-
-    items_by_id = {item.get_id(): item for item in book.get_items_of_type(ebooklib.ITEM_DOCUMENT)}
-    spine_items: list[Any] = []
-    for spine_entry in book.spine:
-        item_id = spine_entry[0] if isinstance(spine_entry, tuple) else spine_entry
-        item = items_by_id.get(item_id)
-        if item is not None:
-            spine_items.append(item)
-    if not spine_items:
-        spine_items = list(items_by_id.values())
-
-    total = max(1, len(spine_items))
-    if emit_progress is not None:
-        emit_progress("parse", 0, total)
-
-    sections: list[dict[str, Any]] = []
-    for page_idx, item in enumerate(spine_items, start=1):
-        raw_html = item.get_content().decode("utf-8", errors="replace")
-        soup = BeautifulSoup(raw_html, "html.parser")
-
-        for tag in soup(["script", "style"]):
-            tag.decompose()
-
-        heading_tag = soup.find(["h1", "h2", "h3"])
-        sec_title = heading_tag.get_text(" ", strip=True) if heading_tag else f"Chapter {page_idx}"
-        if not sec_title:
-            sec_title = f"Chapter {page_idx}"
-
-        blocks: list[dict[str, Any]] = []
-        body = soup.body or soup
-        text_chunks: list[str] = []
-        for elem in body.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote", "pre", "table"]):
-            if elem.name == "table":
-                if text_chunks:
-                    blocks.append(
-                        _make_block("text", page_idx, text="\n\n".join(text_chunks), source="native")
-                    )
-                    text_chunks.clear()
-                rows = [
-                    [td.get_text(" ", strip=True) for td in tr.find_all(["th", "td"])]
-                    for tr in elem.find_all("tr")
-                ]
-                rows = [r for r in rows if r]
-                md_tbl = _rows_to_markdown_table(rows)
-                if md_tbl:
-                    blocks.append(_make_block("table", page_idx, text=md_tbl, source="native"))
-            elif elem.find_parent(["table", "li", "blockquote", "pre", "h1", "h2", "h3", "h4"]) is None:
-                txt = elem.get_text(" ", strip=True)
-                if txt:
-                    text_chunks.append(txt)
-
-        if text_chunks:
-            blocks.append(_make_block("text", page_idx, text="\n\n".join(text_chunks), source="native"))
-
-        if not blocks:
-            fallback_txt = body.get_text("\n", strip=True)
-            if fallback_txt:
-                blocks.append(_make_block("text", page_idx, text=fallback_txt, source="native"))
-
-        if blocks:
-            sections.append(_make_section(sec_title, 1, page_idx, page_idx, blocks=blocks))
-
-        if emit_progress is not None:
-            emit_progress("parse", page_idx, total)
-
-    if not spine_items and emit_progress is not None:
-        emit_progress("parse", 1, 1)
-
-    if not sections:
-        sections = [_make_section(doc_title, 1, 1, 1, blocks=[])]
-
-    full_text = _gather_text_from_sections(sections)
-    return {
-        "title": doc_title,
-        "kind": "epub",
-        "lang": detect_lang(full_text),
-        "page_count": max(1, len(sections)),
-        "sections": sections,
-        "warnings": [],
-    }
-
-
-# ---------------------------------------------------------------------------
-# Markdown Parser (markdown-it-py)
-# ---------------------------------------------------------------------------
-
-def _read_text_with_fallback(path: Path) -> str:
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return _TEXT_CONTROL_STRIP_RE.sub("", raw.decode("utf-16"))
-        except UnicodeDecodeError:
-            pass
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
-        try:
-            return _TEXT_CONTROL_STRIP_RE.sub("", raw.decode(enc))
-        except UnicodeDecodeError:
-            continue
-    return _TEXT_CONTROL_STRIP_RE.sub("", raw.decode("utf-8", errors="replace"))
-
-
-@functools.lru_cache(maxsize=1)
-def _get_markdown_parser() -> Any:
-    from markdown_it import MarkdownIt  # noqa: PLC0415
-
-    return MarkdownIt("commonmark").enable("table")
-
-
-def _parse_md(
-    path: Path,
-    emit_progress: ProgressFn | None,
-    *,
-    title_hint: str | None = None,
-) -> dict[str, Any]:
-    fallback_stem = (title_hint or "").strip() or path.stem
-    content = _read_text_with_fallback(path)
-    lines = content.splitlines()
-    if emit_progress is not None:
-        emit_progress("parse", 0, 1)
-
-    md = _get_markdown_parser()
-    tokens = md.parse(content)
-
-    flat_items: list[tuple[int, str, int, int, list[dict[str, Any]]]] = []
-    cur_level = 1
-    cur_title = fallback_stem
-    cur_page_start = 1
-    cur_blocks: list[dict[str, Any]] = []
-    has_active_section = False
-    chars_seen = 0
-
-    def page_for_offset(char_count: int) -> int:
-        return max(1, (char_count // 2000) + 1)
-
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok.type == "heading_open":
-            lvl = int(tok.tag[1]) if len(tok.tag) == 2 and tok.tag[1].isdigit() else 1
-            heading_txt = ""
-            if i + 1 < len(tokens) and tokens[i + 1].type == "inline":
-                heading_txt = tokens[i + 1].content.strip()
-            if cur_blocks or has_active_section:
-                end_pg = page_for_offset(chars_seen)
-                flat_items.append((cur_level, cur_title, cur_page_start, end_pg, list(cur_blocks)))
-                cur_blocks.clear()
-            cur_level = lvl
-            cur_title = heading_txt or fallback_stem
-            cur_page_start = page_for_offset(chars_seen)
-            has_active_section = True
-            chars_seen += len(heading_txt)
-            i += 3
-            continue
-
-        if tok.type == "table_open":
-            table_rows: list[list[str]] = []
-            current_row: list[str] = []
-            j = i + 1
-            while j < len(tokens) and tokens[j].type != "table_close":
-                sub = tokens[j]
-                if sub.type == "tr_open":
-                    current_row = []
-                elif sub.type == "tr_close":
-                    table_rows.append(current_row)
-                elif sub.type == "inline":
-                    current_row.append(sub.content.strip())
-                j += 1
-            md_tbl = _rows_to_markdown_table(table_rows)
-            if md_tbl:
-                pg = page_for_offset(chars_seen)
-                cur_blocks.append(_make_block("table", pg, text=md_tbl, source="native"))
-                has_active_section = True
-                chars_seen += len(md_tbl)
-            i = j + 1
-            continue
-
-        if tok.type in ("fence", "code_block"):
-            code_txt = tok.content.rstrip()
-            if code_txt:
-                pg = page_for_offset(chars_seen)
-                cur_blocks.append(_make_block("text", pg, text=code_txt, source="native"))
-                has_active_section = True
-                chars_seen += len(code_txt)
-            i += 1
-            continue
-
-        if tok.type in ("paragraph_open", "blockquote_open", "bullet_list_open", "ordered_list_open"):
-            open_type = tok.type
-            close_type = open_type.replace("_open", "_close")
-            start_line, end_line = tok.map if tok.map else (None, None)
-            depth = 1
-            j = i + 1
-            inline_texts: list[str] = []
-            while j < len(tokens) and depth > 0:
-                sub_type = tokens[j].type
-                if sub_type == open_type:
-                    depth += 1
-                elif sub_type == close_type:
-                    depth -= 1
-                    if depth == 0:
-                        break
-                elif sub_type == "inline" and tokens[j].content.strip():
-                    inline_texts.append(tokens[j].content.strip())
-                j += 1
-            if start_line is not None and end_line is not None and end_line <= len(lines):
-                chunk_txt = "\n".join(lines[start_line:end_line]).strip()
-            else:
-                chunk_txt = "\n".join(inline_texts).strip()
-            if chunk_txt:
-                pg = page_for_offset(chars_seen)
-                cur_blocks.append(_make_block("text", pg, text=chunk_txt, source="native"))
-                has_active_section = True
-                chars_seen += len(chunk_txt)
-            i = j + 1
-            continue
-
-        i += 1
-
-    end_pg = page_for_offset(chars_seen)
-    if cur_blocks or has_active_section or not flat_items:
-        flat_items.append((cur_level, cur_title, cur_page_start, end_pg, list(cur_blocks)))
-
-    sections = _build_nested_sections(flat_items, fallback_stem)
-    doc_title = sections[0]["title"] if sections else fallback_stem
-    if emit_progress is not None:
-        emit_progress("parse", 1, 1)
-
-    full_text = _gather_text_from_sections(sections)
-    return {
-        "title": doc_title,
-        "kind": "md",
-        "lang": detect_lang(full_text),
-        "page_count": max(1, end_pg),
-        "sections": sections,
-        "warnings": [],
-    }
-
-
-# ---------------------------------------------------------------------------
-# TXT Parser (heading & blank-line heuristics)
-# ---------------------------------------------------------------------------
-
-_TXT_HEADING_RE = re.compile(
-    r"^(#{1,6}\s+.+|第[一二三四五六七八九十百千0-9]+[章节回部篇]\s*.*|Chapter\s+\d+.*|\d+(?:\.\d+)*\.?\s+\S.*)$",
-    re.IGNORECASE,
-)
-
-
-def _parse_txt(
-    path: Path,
-    emit_progress: ProgressFn | None,
-    *,
-    title_hint: str | None = None,
-) -> dict[str, Any]:
-    fallback_stem = (title_hint or "").strip() or path.stem
-    content = _read_text_with_fallback(path)
-    if emit_progress is not None:
-        emit_progress("parse", 0, 1)
-
-    paragraphs = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", content) if p.strip()]
-    flat_items: list[tuple[int, str, int, int, list[dict[str, Any]]]] = []
-    cur_title = fallback_stem
-    cur_page_start = 1
-    cur_blocks: list[dict[str, Any]] = []
-    has_active_section = False
-    chars_seen = 0
-
-    def page_for_offset(char_count: int) -> int:
-        return max(1, (char_count // 2000) + 1)
-
-    for para in paragraphs:
-        first_line = para.splitlines()[0].strip()
-        rest_lines = "\n".join(para.splitlines()[1:]).strip()
-        is_heading = (
-            len(para.splitlines()) == 1
-            and len(first_line) <= 100
-            and bool(_TXT_HEADING_RE.match(first_line))
-        ) or (
-            len(first_line) <= 80
-            and bool(_TXT_HEADING_RE.match(first_line))
-            and not first_line.endswith((".", "。", "!", "！", "?", "？", ";", "；"))
-        )
-
-        if is_heading:
-            if cur_blocks or has_active_section:
-                flat_items.append(
-                    (1, cur_title, cur_page_start, page_for_offset(chars_seen), list(cur_blocks))
-                )
-                cur_blocks.clear()
-            cur_title = first_line.lstrip("#").strip() or fallback_stem
-            cur_page_start = page_for_offset(chars_seen)
-            has_active_section = True
-            chars_seen += len(first_line)
-            if rest_lines:
-                pg = page_for_offset(chars_seen)
-                cur_blocks.append(_make_block("text", pg, text=rest_lines, source="native"))
-                chars_seen += len(rest_lines)
-        else:
-            pg = page_for_offset(chars_seen)
-            cur_blocks.append(_make_block("text", pg, text=para, source="native"))
-            has_active_section = True
-            chars_seen += len(para)
-
-    end_pg = page_for_offset(chars_seen)
-    if cur_blocks or has_active_section or not flat_items:
-        flat_items.append((1, cur_title, cur_page_start, end_pg, list(cur_blocks)))
-
-    sections = _build_nested_sections(flat_items, fallback_stem)
-    doc_title = sections[0]["title"] if sections else fallback_stem
-    if emit_progress is not None:
-        emit_progress("parse", 1, 1)
-
-    full_text = _gather_text_from_sections(sections)
-    return {
-        "title": doc_title,
-        "kind": "txt",
-        "lang": detect_lang(full_text),
-        "page_count": max(1, end_pg),
-        "sections": sections,
-        "warnings": [],
-    }
-
-
-# ---------------------------------------------------------------------------
-# Legacy .ppt / .doc conversion + Unified Dispatcher
-# ---------------------------------------------------------------------------
-
-def _convert_legacy_with_soffice(path: Path, target_ext: str, tmp_dir: Path) -> Path:
-    soffice = find_soffice()
-    if soffice is None:
-        raise RpcException(
-            -32010,
-            f"LibreOffice (soffice) is required to parse legacy .{path.suffix.lstrip('.')} files.",
-            {"error_code": "legacy_format_needs_libreoffice"},
-        )
-
-    try:
-        proc = _run_soffice_subprocess(
-            [
-                soffice,
-                "--headless",
-                "--convert-to",
-                target_ext,
-                "--outdir",
-                str(tmp_dir),
-                str(path),
-            ],
-            timeout=120.0,
-            isolate_profile=True,
-        )
-    except RpcException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise RpcException(
-            -32015,
-            f"LibreOffice conversion failed: {exc}",
-            {"error_code": "parse_failed"},
-        ) from exc
-
-    if proc.returncode != 0:
-        raise RpcException(
-            -32015,
-            f"LibreOffice exited with code {proc.returncode}: {proc.stderr.strip()}",
-            {"error_code": "parse_failed"},
-        )
-
-    converted = list(tmp_dir.glob(f"*.{target_ext}"))
-    if not converted:
-        raise RpcException(
-            -32015,
-            f"LibreOffice did not produce a .{target_ext} output file",
-            {"error_code": "parse_failed"},
-        )
-    return converted[0]
 
 
 def parse_document(
@@ -2472,9 +1362,11 @@ def parse_document(
     render_slides: bool = False,
     slides_out_dir: str | Path | None = None,
     images_out_dir: str | Path | None = None,
+    ocr_staging_dir: str | Path | None = None,
     title_hint: str | None = None,
     emit_progress: ProgressFn | None = None,
 ) -> dict[str, Any]:
+    _ = (render_slides, slides_out_dir)
     file_path = Path(path).expanduser()
     if not file_path.is_file():
         raise RpcException(
@@ -2500,37 +1392,28 @@ def parse_document(
             {"error_code": "invalid_input"},
         )
 
-    slides_dir = Path(slides_out_dir).expanduser() if slides_out_dir else None
     images_dir = Path(images_out_dir).expanduser() if images_out_dir else None
+    staging_dir = Path(ocr_staging_dir).expanduser() if ocr_staging_dir else None
     resolved_title_hint = (title_hint or "").strip() or None
 
     file_sha256 = _sha256_file(file_path)
-    slides_dir_key = (
-        str(slides_dir.resolve())
-        if (slides_dir is not None and render_slides and resolved_kind in ("pptx", "ppt"))
-        else None
-    )
-    images_dir_key = (
-        str(images_dir.resolve())
-        if (images_dir is not None and resolved_kind in ("pdf", "pptx", "ppt", "docx", "doc"))
-        else None
-    )
+    images_dir_key = str(images_dir.resolve()) if images_dir is not None else None
+    staging_dir_key = str(staging_dir.resolve()) if staging_dir is not None else None
     cache_key: tuple[Any, ...] = (
         file_sha256,
         resolved_kind,
         ocr,
-        bool(render_slides),
         resolved_title_hint,
-        slides_dir_key,
         images_dir_key,
+        staging_dir_key,
     )
 
     def _has_degraded_ocr_warning(doctree: dict[str, Any]) -> bool:
         for warning in doctree.get("warnings", ()):
             if isinstance(warning, str) and (
-                warning.startswith("ocr_skipped")
+                warning == "scanned_page_needs_host_ocr"
+                or warning.startswith("ocr_skipped")
                 or "ocr_skipped" in warning
-                or "models not found" in warning.lower()
             ):
                 return True
         return False
@@ -2585,82 +1468,25 @@ def parse_document(
             touch_activity("caches")
         return result_doctree
 
-    if resolved_kind in ("ppt", "doc"):
-        target_ext = "pptx" if resolved_kind == "ppt" else "docx"
-        with tempfile.TemporaryDirectory(prefix="ks_legacy_conv_") as tmp:
-            converted_path = _convert_legacy_with_soffice(file_path, target_ext, Path(tmp))
-            doctree = parse_document(
-                converted_path,
-                kind=target_ext,
-                ocr=ocr,
-                render_slides=render_slides,
-                slides_out_dir=slides_dir,
-                images_out_dir=images_dir,
-                title_hint=resolved_title_hint or file_path.stem,
-                emit_progress=emit_progress,
-            )
-            doctree["warnings"] = list(doctree.get("warnings", [])) + [
-                f"converted_from_legacy_{resolved_kind}"
-            ]
-            return _store_and_return(doctree)
-
     try:
-        if resolved_kind == "pdf":
-            return _store_and_return(
-                _parse_pdf(
-                    file_path,
-                    ocr,
-                    images_dir,
-                    emit_progress,
-                    title_hint=resolved_title_hint,
-                )
+        return _store_and_return(
+            _parse_pdf(
+                file_path,
+                ocr,
+                images_dir,
+                emit_progress,
+                ocr_staging_dir=staging_dir,
+                title_hint=resolved_title_hint,
             )
-        if resolved_kind == "pptx":
-            return _store_and_return(
-                _parse_pptx(
-                    file_path,
-                    render_slides,
-                    slides_dir,
-                    images_dir,
-                    emit_progress,
-                    title_hint=resolved_title_hint,
-                )
-            )
-        if resolved_kind == "docx":
-            return _store_and_return(
-                _parse_docx(
-                    file_path,
-                    emit_progress,
-                    images_out_dir=images_dir,
-                    title_hint=resolved_title_hint,
-                )
-            )
-        if resolved_kind == "epub":
-            return _store_and_return(
-                _parse_epub(file_path, emit_progress, title_hint=resolved_title_hint)
-            )
-        if resolved_kind == "md":
-            return _store_and_return(
-                _parse_md(file_path, emit_progress, title_hint=resolved_title_hint)
-            )
-        if resolved_kind == "txt":
-            return _store_and_return(
-                _parse_txt(file_path, emit_progress, title_hint=resolved_title_hint)
-            )
+        )
     except RpcException:
         raise
     except Exception as exc:  # noqa: BLE001
         raise RpcException(
             -32015,
-            f"Failed to parse {resolved_kind} document '{file_path.name}': {exc}",
+            f"Failed to parse pdf document '{file_path.name}': {exc}",
             {"error_code": "parse_failed"},
         ) from exc
-
-    raise RpcException(
-        -32014,
-        f"Unsupported file format: {resolved_kind}",
-        {"error_code": "unsupported_format"},
-    )
 
 
 def handle_parse(
@@ -2708,6 +1534,14 @@ def handle_parse(
             {"error_code": "invalid_input"},
         )
 
+    ocr_staging_dir = params.get("ocr_staging_dir")
+    if ocr_staging_dir is not None and not isinstance(ocr_staging_dir, str):
+        raise RpcException(
+            -32602,
+            "Invalid params: 'ocr_staging_dir' must be a string",
+            {"error_code": "invalid_input"},
+        )
+
     title_hint = params.get("title_hint")
     if title_hint is not None and not isinstance(title_hint, str):
         raise RpcException(
@@ -2723,206 +1557,11 @@ def handle_parse(
         render_slides=render_slides,
         slides_out_dir=slides_out_dir,
         images_out_dir=images_out_dir,
+        ocr_staging_dir=ocr_staging_dir,
         title_hint=title_hint,
         emit_progress=emit_progress,
     )
-    return {"doctree": doctree}
-
-
-def prepare_vision_image(path: str | Path, max_dim: int = 1280) -> dict[str, Any]:
-    import base64  # noqa: PLC0415
-    from PIL import Image, ImageOps  # noqa: PLC0415
-
-    img_path = Path(path).expanduser()
-    if not img_path.is_file():
-        raise RpcException(
-            -32011,
-            f"Image file not found: {img_path}",
-            {"error_code": "file_not_found"},
-        )
-
-    raw_bytes = img_path.read_bytes()
-    content_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-    vision_key = (content_sha256, int(max_dim))
-    with _vision_cache_lock:
-        cached_vision = _VISION_IMAGE_CACHE.get(vision_key)
-        if cached_vision is not None:
-            _VISION_IMAGE_CACHE.move_to_end(vision_key)
-            touch_activity("caches")
-            return copy.deepcopy(cached_vision)
-
-    def _cache_vision(payload: dict[str, Any]) -> dict[str, Any]:
-        global _VISION_CACHE_TOTAL_BYTES
-        entry_bytes = len(str(payload.get("data_base64") or "")) + 256
-        if entry_bytes <= VISION_CACHE_MAX_BYTES:
-            with _vision_cache_lock:
-                if vision_key in _VISION_IMAGE_CACHE:
-                    _VISION_CACHE_TOTAL_BYTES = max(
-                        0, _VISION_CACHE_TOTAL_BYTES - _VISION_CACHE_SIZES.pop(vision_key, 0)
-                    )
-                _VISION_IMAGE_CACHE[vision_key] = copy.deepcopy(payload)
-                _VISION_CACHE_SIZES[vision_key] = entry_bytes
-                _VISION_CACHE_TOTAL_BYTES += entry_bytes
-                _VISION_IMAGE_CACHE.move_to_end(vision_key)
-                while _VISION_IMAGE_CACHE and (
-                    len(_VISION_IMAGE_CACHE) > VISION_CACHE_MAX_ENTRIES
-                    or _VISION_CACHE_TOTAL_BYTES > VISION_CACHE_MAX_BYTES
-                ):
-                    evicted_key, _ = _VISION_IMAGE_CACHE.popitem(last=False)
-                    _VISION_CACHE_TOTAL_BYTES = max(
-                        0, _VISION_CACHE_TOTAL_BYTES - _VISION_CACHE_SIZES.pop(evicted_key, 0)
-                    )
-            touch_activity("caches")
-        return payload
-
-    ext = img_path.suffix.lstrip(".").lower() or "png"
-    mime_map = {
-        "jpg": "image/jpeg",
-        "jpeg": "image/jpeg",
-        "webp": "image/webp",
-        "gif": "image/gif",
-        "bmp": "image/bmp",
-        "png": "image/png",
+    return {
+        "doctree": doctree,
+        "pending_ocr_pages": list(doctree.get("pending_ocr_pages", ())),
     }
-    orig_mime = mime_map.get(ext, "image/png")
-
-    def _encode_pil_image(pil_img: Any, target_ext: str) -> tuple[bytes, str]:
-        if target_ext in ("jpg", "jpeg"):
-            rgb_img = pil_img.convert("RGB")
-            out_buf = io.BytesIO()
-            rgb_img.save(out_buf, format="JPEG", quality=88, optimize=True)
-            return out_buf.getvalue(), "image/jpeg"
-        if target_ext == "webp":
-            out_buf = io.BytesIO()
-            pil_img.save(out_buf, format="WEBP", quality=88)
-            return out_buf.getvalue(), "image/webp"
-        if target_ext == "bmp":
-            rgb_img = pil_img.convert("RGB")
-            out_buf = io.BytesIO()
-            rgb_img.save(out_buf, format="BMP")
-            return out_buf.getvalue(), "image/bmp"
-        out_img = pil_img if pil_img.mode in ("RGB", "RGBA", "L") else pil_img.convert("RGBA")
-        out_buf = io.BytesIO()
-        out_img.save(out_buf, format="PNG")
-        return out_buf.getvalue(), "image/png"
-
-    def _persist_transposed_to_disk(transposed_bytes: bytes) -> None:
-        fd: int | None = None
-        tmp_p: Path | None = None
-        try:
-            fd, raw_tmp = tempfile.mkstemp(
-                prefix=f".{img_path.name}.",
-                suffix=".exif.tmp",
-                dir=str(img_path.parent),
-            )
-            os.close(fd)
-            fd = None
-            tmp_p = Path(raw_tmp)
-            tmp_p.write_bytes(transposed_bytes)
-            os.replace(tmp_p, img_path)
-        except OSError:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if tmp_p is not None:
-                tmp_p.unlink(missing_ok=True)
-
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as opened:
-            exif_orientation = opened.getexif().get(0x0112, 1)
-            has_exif_rotation = exif_orientation not in (None, 1)
-            img = ImageOps.exif_transpose(opened)
-            w, h = img.size
-
-            if has_exif_rotation:
-                full_transposed_bytes, full_mime = _encode_pil_image(
-                    img, ext if ext in ("jpg", "jpeg", "webp", "bmp", "png") else "jpg"
-                )
-                _persist_transposed_to_disk(full_transposed_bytes)
-                new_sha = hashlib.sha256(full_transposed_bytes).hexdigest()
-                if max(w, h) <= max_dim and len(full_transposed_bytes) <= 250_000:
-                    payload = {
-                        "data_base64": base64.b64encode(full_transposed_bytes).decode("ascii"),
-                        "mime": full_mime,
-                        "width": w,
-                        "height": h,
-                        "downscaled": False,
-                    }
-                    with _vision_cache_lock:
-                        _VISION_IMAGE_CACHE[(new_sha, int(max_dim))] = copy.deepcopy(payload)
-                    return _cache_vision(payload)
-
-            if not has_exif_rotation and max(w, h) <= max_dim and len(raw_bytes) <= 250_000:
-                return _cache_vision(
-                    {
-                        "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
-                        "mime": orig_mime,
-                        "width": w,
-                        "height": h,
-                        "downscaled": False,
-                    }
-                )
-
-            was_resized = max(w, h) > max_dim
-            img.thumbnail((max_dim, max_dim))
-            new_w, new_h = img.size
-            rgb = img.convert("RGB")
-            buf = io.BytesIO()
-            rgb.save(buf, format="JPEG", quality=84, optimize=True)
-            resized = buf.getvalue()
-            if has_exif_rotation or len(resized) < len(raw_bytes) or was_resized:
-                return _cache_vision(
-                    {
-                        "data_base64": base64.b64encode(resized).decode("ascii"),
-                        "mime": "image/jpeg",
-                        "width": new_w,
-                        "height": new_h,
-                        "downscaled": was_resized or len(resized) < len(raw_bytes),
-                    }
-                )
-            return _cache_vision(
-                {
-                    "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
-                    "mime": orig_mime,
-                    "width": w,
-                    "height": h,
-                    "downscaled": False,
-                }
-            )
-    except Exception:  # noqa: BLE001
-        return _cache_vision(
-            {
-                "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
-                "mime": orig_mime,
-                "width": 0,
-                "height": 0,
-                "downscaled": False,
-            }
-        )
-
-
-def handle_prepare_image(params: dict[str, Any]) -> dict[str, Any]:
-    raw_path = params.get("path")
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        raise RpcException(
-            -32602,
-            "Invalid params: 'path' must be a non-empty string",
-            {"error_code": "invalid_input"},
-        )
-
-    max_dim_raw = params.get("max_dim", 1280)
-    if (
-        max_dim_raw is None
-        or isinstance(max_dim_raw, bool)
-        or not isinstance(max_dim_raw, int)
-        or max_dim_raw < 64
-    ):
-        raise RpcException(
-            -32602,
-            "Invalid params: 'max_dim' must be an integer >= 64",
-            {"error_code": "invalid_input"},
-        )
-
-    return prepare_vision_image(raw_path, max_dim=max_dim_raw)

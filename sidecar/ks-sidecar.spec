@@ -2,102 +2,88 @@
 
 from pathlib import Path
 from PyInstaller.utils.hooks import (
-    collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
 )
 
-EXCLUDED_RAPIDOCR_ENGINES = (
-    'rapidocr.inference_engine.pytorch',
-    'rapidocr.inference_engine.paddle',
-    'rapidocr.inference_engine.openvino',
-    'rapidocr.inference_engine.tensorrt',
-    'rapidocr.inference_engine.mnn',
-)
-
 EXCLUDED_MODULES = [
+    'cv2',
+    'PIL',
+    'rapidocr',
+    'lxml',
+    'docx',
+    'pptx',
+    'xlsxwriter',
+    'ebooklib',
+    'bs4',
+    'soupsieve',
+    'genanki',
+    'chevron',
+    'frozendict',
+    'cached_property',
+    'markdown_it',
+    'yaml',
+    'omegaconf',
+    'shapely',
+    'pyclipper',
+    'requests',
+    'urllib3',
+    'tqdm',
+    'sqlite3',
+    '_sqlite3',
+    'ssl',
+    '_ssl',
+    '_hashlib',
+    'asyncio',
+    '_asyncio',
+    '_overlapped',
+    '_bz2',
+    '_lzma',
     'tkinter',
-    'matplotlib',
+    '_tkinter',
+    'unittest',
+    'pydoc',
+    'doctest',
     'pytest',
+    'matplotlib',
+    'scipy',
     'torch',
     'IPython',
     'huggingface_hub',
     'hf_xet',
-    'PIL._avif',
-    'PIL.AvifImagePlugin',
-    'PIL._imagingtk',
-    'PIL.ImageTk',
-    'PIL.ImageQt',
+    'numpy.f2py',
+    'numpy.fft',
+    'numpy.random',
+    'numpy.testing',
+    'numpy.distutils',
+    'numpy._core._multiarray_tests',
     'onnxruntime.transformers',
     'onnxruntime.quantization',
     'onnxruntime.tools',
     'onnxruntime.datasets',
     'onnxruntime.training',
-    'lxml.objectify',
-    'lxml.isoschematron',
-    'shapely.tests',
-    *EXCLUDED_RAPIDOCR_ENGINES,
 ]
-
-
-def _is_excluded_submodule(name: str, prefixes: tuple[str, ...]) -> bool:
-    return any(name == p or name.startswith(p + '.') for p in prefixes)
-
 
 datas = []
 binaries = []
 hiddenimports = [
     'ks_sidecar',
     'ks_sidecar.paths',
-    'ks_sidecar.model_downloader',
     'ks_sidecar.rpc',
     'ks_sidecar.memory',
     'ks_sidecar.parsers',
-    'ks_sidecar.ocr',
     'ks_sidecar.embed',
-    'ks_sidecar.rerank',
-    'ks_sidecar.anki',
-    'lxml.etree',
-    'lxml._elementpath',
-    'lxml.html',
-    'pyclipper',
     'tokenizers',
-    'chevron',
-    'frozendict',
-    'cached_property',
 ]
 
-# Runtime data files only (avoids blanket collect_all dumping loose .py/.pyi/.h/.lib/.onnx).
-# RapidOCR ONNX weights are excluded from Lite dist/ and downloaded on demand (or bundled in
-# dist/ks-sidecar/models/ for Full builds).
-datas += collect_data_files('rapidocr', includes=['config.yaml', 'default_models.yaml'])
-datas += collect_data_files('docx', includes=['templates/**'])
-datas += collect_data_files('pptx', includes=['templates/**'])
-
-# Explicit native libraries not always traced purely through Python imports.
+# Explicit native libraries for PyMuPDF and ONNX Runtime ONLY.
 binaries += collect_dynamic_libs('pymupdf')
 binaries += collect_dynamic_libs('onnxruntime')
 
-# Targeted submodules for packages that load plugins/builders/engines dynamically.
 hiddenimports += collect_submodules(
     'pymupdf',
-    filter=lambda name: name != 'pymupdf._build',
+    filter=lambda name: name not in ('pymupdf._build', 'pymupdf.__main__'),
 )
-hiddenimports += collect_submodules(
-    'rapidocr',
-    filter=lambda name: not _is_excluded_submodule(name, EXCLUDED_RAPIDOCR_ENGINES),
-)
-for pkg in (
-    'docx',
-    'pptx',
-    'ebooklib',
-    'bs4',
-    'markdown_it',
-    'yaml',
-    'omegaconf',
-    'genanki',
-):
-    hiddenimports += collect_submodules(pkg)
 
 a = Analysis(
     ['ks_sidecar/__main__.py'],
@@ -114,18 +100,32 @@ a = Analysis(
 )
 
 _EXCLUDED_BINARY_PATTERNS = (
-    'opencv_videoio_ffmpeg',
-    '_avif',
-    '_imagingtk',
     'mupdf-devel',
+    'opencv',
+    'cv2',
+    'pil',
+    'pillow',
+    'lxml',
+    'sqlite3',
+    'libcrypto-',
+    'libssl-',
+    '_multiarray_tests',
+    'tcl8',
+    'tk8',
+    'onnxruntime_providers_cuda',
+    'onnxruntime_providers_tensorrt',
+    'onnxruntime_providers_openvino',
+    'onnxruntime_training',
 )
 
 _EXCLUDED_DATA_SUFFIXES = frozenset({
     '.pyi',
+    '.pdb',
     '.h',
     '.hpp',
     '.lib',
     '.a',
+    '.exp',
     '.pyx',
     '.pxi',
     '.pxd',
@@ -135,19 +135,21 @@ _EXCLUDED_DATA_SUFFIXES = frozenset({
 
 _EXCLUDED_DATA_DIR_PREFIXES = (
     'pymupdf/mupdf-devel/',
-    'rapidocr/models/',
-    'rapidocr/inference_engine/pytorch/',
-    'rapidocr/inference_engine/paddle/',
-    'rapidocr/inference_engine/openvino/',
-    'rapidocr/inference_engine/tensorrt/',
-    'rapidocr/inference_engine/mnn/',
     'onnxruntime/transformers/',
     'onnxruntime/quantization/',
     'onnxruntime/tools/',
     'onnxruntime/datasets/',
-    'shapely/tests/',
-    'lxml/includes/',
-    'lxml/isoschematron/',
+    'onnxruntime/training/',
+    'numpy/f2py/',
+    'numpy/testing/',
+    'numpy/_core/tests/',
+    'numpy/lib/tests/',
+    'numpy/linalg/tests/',
+    'numpy/ma/tests/',
+    'numpy/random/tests/',
+    'numpy/fft/tests/',
+    'numpy/polynomial/tests/',
+    'numpy/typing/tests/',
 )
 
 
@@ -159,7 +161,7 @@ def _keep_binary(entry: tuple[str, str, str]) -> bool:
     dest = _norm_dest(entry[0])
     if any(pat in dest for pat in _EXCLUDED_BINARY_PATTERNS):
         return False
-    if Path(dest).suffix in _EXCLUDED_DATA_SUFFIXES:
+    if Path(dest).suffix.lower() in _EXCLUDED_DATA_SUFFIXES:
         return False
     return True
 
@@ -170,12 +172,10 @@ def _keep_data(entry: tuple[str, str, str]) -> bool:
         return False
     if any(pat in dest for pat in _EXCLUDED_BINARY_PATTERNS):
         return False
-    suffix = Path(dest).suffix
-    if suffix in _EXCLUDED_DATA_SUFFIXES or suffix == '.onnx':
+    if '/tests/' in dest:
         return False
-    # Disallow loose .py files outside PYZ except cv2/, whose hook sets
-    # module_collection_mode='py' so OpenCV's bootstrapper can exec config*.py.
-    if suffix == '.py' and not dest.startswith('cv2/'):
+    suffix = Path(dest).suffix.lower()
+    if suffix in _EXCLUDED_DATA_SUFFIXES or suffix == '.onnx' or suffix == '.py':
         return False
     return True
 

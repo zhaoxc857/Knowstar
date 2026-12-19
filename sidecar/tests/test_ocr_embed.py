@@ -11,11 +11,8 @@ from typing import Any
 import pytest
 
 from ks_sidecar.embed import embed_texts
-from ks_sidecar.ocr import ocr_image
-from ks_sidecar.paths import has_bge_m3_weights, has_rapidocr_weights
+from ks_sidecar.paths import has_bge_m3_weights
 from ks_sidecar.rpc import RpcException
-
-FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 def _require_models_flag() -> bool:
@@ -28,7 +25,7 @@ def _ensure_weights_or_skip(available: bool, name: str) -> None:
     if _require_models_flag():
         pytest.fail(
             f"KNOWSTAR_REQUIRE_MODELS=1 is set, but {name} weights are missing. "
-            "Run `uv run python scripts/download_models.py`."
+            "Run `uv run python scripts/download_models.py --only bge-m3`."
         )
     pytest.skip(f"{name} weights not downloaded (set KNOWSTAR_REQUIRE_MODELS=1 to enforce)")
 
@@ -78,59 +75,6 @@ def _rpc_call(method: str, params: dict[str, Any]) -> tuple[dict[str, Any], list
             proc.wait(timeout=5)
 
 
-def test_real_rapidocr_on_bilingual_image() -> None:
-    _ensure_weights_or_skip(has_rapidocr_weights(), "RapidOCR")
-
-    resp, progress = _rpc_call(
-        "ocr",
-        {"images": [{"path": str(FIXTURES_DIR / "ocr_sample.png"), "page": 1}]},
-    )
-    assert "result" in resp, resp
-    results = resp["result"]["results"]
-    assert len(results) == 1
-    page_res = results[0]
-    assert page_res["page"] == 1
-    text = page_res["text"]
-    assert "KnowStar" in text or "OCR" in text
-    assert "机器学习" in text or "向量" in text
-    assert len(page_res["blocks"]) >= 2
-    for blk in page_res["blocks"]:
-        assert len(blk["bbox"]) == 4
-        assert blk["bbox"][2] > blk["bbox"][0]
-        assert blk["bbox"][3] > blk["bbox"][1]
-        assert 0.0 < blk["confidence"] <= 1.0
-
-    assert len(progress) >= 2
-    assert progress[-1]["params"]["stage"] == "ocr"
-    assert progress[-1]["params"]["done"] == 1
-
-
-def test_real_rapidocr_on_scanned_pdf_via_parse() -> None:
-    _ensure_weights_or_skip(has_rapidocr_weights(), "RapidOCR")
-
-    resp, progress = _rpc_call(
-        "parse",
-        {"path": str(FIXTURES_DIR / "scanned.pdf"), "ocr": "auto"},
-    )
-    assert "result" in resp, resp
-    doctree = resp["result"]["doctree"]
-    assert doctree["kind"] == "pdf"
-    assert doctree["page_count"] == 2
-
-    ocr_blocks = [
-        blk
-        for sec in doctree["sections"]
-        for blk in sec["blocks"]
-        if blk.get("source") == "ocr"
-    ]
-    assert len(ocr_blocks) >= 2
-    combined = "\n".join(blk.get("text") or "" for blk in ocr_blocks)
-    assert "Gradient" in combined or "Scanned" in combined
-    assert "机器学习" in combined or "梯度下降" in combined
-    assert any(blk.get("bbox") is not None and len(blk["bbox"]) == 4 for blk in ocr_blocks)
-    assert any(evt["params"]["stage"] == "ocr" for evt in progress)
-
-
 def test_real_bge_m3_int8_embeddings_and_bilingual_similarity() -> None:
     _ensure_weights_or_skip(has_bge_m3_weights(), "bge-m3 INT8")
 
@@ -170,7 +114,7 @@ def test_real_bge_m3_int8_embeddings_and_bilingual_similarity() -> None:
     assert progress[-1]["params"]["done"] == len(texts)
 
 
-def test_missing_weights_raise_structured_errors(
+def test_missing_weights_raise_structured_embed_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -180,12 +124,7 @@ def test_missing_weights_raise_structured_errors(
         embed_texts(["hello"])
     assert embed_exc.value.code == -32013
     assert embed_exc.value.data == {"error_code": "embed_failed"}
-
-    with pytest.raises(RpcException) as ocr_exc:
-        ocr_image(FIXTURES_DIR / "ocr_sample.png")
-    assert ocr_exc.value.code == -32012
-    assert ocr_exc.value.data == {"error_code": "ocr_failed"}
-    assert "KNOWSTAR_MODELS_DIR" in ocr_exc.value.message
+    assert "KNOWSTAR_MODELS_DIR" in embed_exc.value.message
 
 
 def test_embed_emits_zero_progress_before_model_load(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -224,39 +163,6 @@ def test_embed_emits_zero_progress_before_model_load(monkeypatch: pytest.MonkeyP
     assert events[-1] == ("progress", ("embed", 2, 2))
 
 
-def test_ocr_image_converts_rgb_ndarray_to_bgr(monkeypatch: pytest.MonkeyPatch) -> None:
-    import numpy as np  # noqa: PLC0415
-
-    captured: list[np.ndarray] = []
-
-    def fake_engine(arr: np.ndarray) -> tuple[list[Any], float]:
-        captured.append(arr.copy())
-        return ([[[[0, 0], [10, 0], [10, 10], [0, 10]], "hello", 0.99]], 0.01)
-
-    monkeypatch.setattr("ks_sidecar.ocr._get_engine", lambda: fake_engine)
-    rgb = np.array([[[10, 20, 30], [40, 50, 60]]], dtype=np.uint8)
-    out = ocr_image(rgb, color_format="rgb")
-    assert out["text"] == "hello"
-    assert len(captured) == 1
-    assert captured[0][0, 0].tolist() == [30, 20, 10]
-    assert captured[0][0, 1].tolist() == [60, 50, 40]
-
-
-def test_ocr_image_accepts_rgb_ndarray_and_matches_bytes() -> None:
-    _ensure_weights_or_skip(has_rapidocr_weights(), "RapidOCR")
-    import numpy as np  # noqa: PLC0415
-    from PIL import Image  # noqa: PLC0415
-
-    sample_path = FIXTURES_DIR / "ocr_sample.png"
-    res_bytes = ocr_image(sample_path.read_bytes())
-    with Image.open(sample_path) as img:
-        rgb = np.asarray(img.convert("RGB"))
-    res_ndarray = ocr_image(rgb)
-    assert res_bytes["text"]
-    assert res_ndarray["text"] == res_bytes["text"]
-    assert len(res_ndarray["blocks"]) == len(res_bytes["blocks"])
-
-
 def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -280,3 +186,4 @@ def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
     assert len(diag["searched_paths"]) >= 2
     assert diag["bge_m3_ready"] is False
     assert diag["rapidocr_ready"] is False
+    assert diag["reranker_ready"] is False

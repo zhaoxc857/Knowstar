@@ -53,8 +53,8 @@ def _handle_ping(
         "python": platform.python_version(),
         "models_dir": diag["models_dir"],
         "bge_m3_ready": diag["bge_m3_ready"],
-        "rapidocr_ready": diag["rapidocr_ready"],
-        "reranker_ready": diag["reranker_ready"],
+        "rapidocr_ready": False,
+        "reranker_ready": False,
         "execution_provider": get_execution_provider(),
         "searched_model_paths": diag["searched_paths"],
     }
@@ -76,15 +76,6 @@ def _handle_parse(
     return handle_parse(params, emit_progress)
 
 
-def _handle_ocr(
-    params: dict[str, Any],
-    emit_progress: ProgressFn | None = None,
-) -> dict[str, Any]:
-    from ks_sidecar.ocr import handle_ocr  # noqa: PLC0415
-
-    return handle_ocr(params, emit_progress)
-
-
 def _handle_embed(
     params: dict[str, Any],
     emit_progress: ProgressFn | None = None,
@@ -94,90 +85,11 @@ def _handle_embed(
     return handle_embed(params, emit_progress)
 
 
-def _handle_rerank(
-    params: dict[str, Any],
-    emit_progress: ProgressFn | None = None,
-) -> dict[str, Any]:
-    from ks_sidecar.rerank import handle_rerank  # noqa: PLC0415
-
-    return handle_rerank(params, emit_progress)
-
-
-def _handle_export_anki(
-    params: dict[str, Any],
-    emit_progress: ProgressFn | None = None,
-) -> dict[str, Any]:
-    from ks_sidecar.anki import handle_export_anki  # noqa: PLC0415
-
-    return handle_export_anki(params, emit_progress)
-
-
-def _handle_prepare_image(
-    params: dict[str, Any],
-    _emit_progress: ProgressFn | None = None,
-) -> dict[str, Any]:
-    from ks_sidecar.parsers import handle_prepare_image  # noqa: PLC0415
-
-    return handle_prepare_image(params)
-
-
-def handle_download_models(
-    params: dict[str, Any],
-    emit_progress: ProgressFn | None = None,
-) -> dict[str, Any]:
-    from ks_sidecar.model_downloader import download_models_bundle  # noqa: PLC0415
-
-    models_dir = params.get("models_dir")
-    if models_dir is not None and not isinstance(models_dir, str):
-        raise RpcException(
-            -32602,
-            "Invalid params: 'models_dir' must be a string or null",
-            {"error_code": "invalid_input"},
-        )
-
-    only = params.get("only", "all")
-    if not isinstance(only, str) or only not in ("all", "bge-m3", "rapidocr"):
-        raise RpcException(
-            -32602,
-            "Invalid params: 'only' must be 'all', 'bge-m3', or 'rapidocr'",
-            {"error_code": "invalid_input"},
-        )
-
-    force = params.get("force", False)
-    if not isinstance(force, bool):
-        raise RpcException(
-            -32602,
-            "Invalid params: 'force' must be a boolean",
-            {"error_code": "invalid_input"},
-        )
-
-    try:
-        return download_models_bundle(
-            models_dir=models_dir,
-            only=only,
-            force=force,
-            emit_progress=emit_progress,
-        )
-    except RpcException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise RpcException(
-            -32017,
-            f"Model download failed: {exc}",
-            {"error_code": "model_download_failed"},
-        ) from exc
-
-
 METHODS: dict[str, RpcHandler] = {
     "ping": _handle_ping,
     "shutdown": _handle_shutdown,
     "parse": _handle_parse,
-    "ocr": _handle_ocr,
     "embed": _handle_embed,
-    "rerank": _handle_rerank,
-    "export_anki": _handle_export_anki,
-    "prepare_image": _handle_prepare_image,
-    "download_models": handle_download_models,
 }
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import importlib.util
 import socketserver
 import threading
 from pathlib import Path
@@ -9,7 +10,11 @@ from typing import Any
 
 import pytest
 
-from ks_sidecar import model_downloader as md
+_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "download_models.py"
+_SPEC = importlib.util.spec_from_file_location("download_models_script", _SCRIPT_PATH)
+assert _SPEC is not None and _SPEC.loader is not None
+md = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(md)
 
 
 class _RangeFixtureHandler(http.server.BaseHTTPRequestHandler):
@@ -95,6 +100,34 @@ def _make_valid_onnx(size: int = 2048) -> bytes:
     return header + (b"\xab" * max(64, size - len(header)))
 
 
+def test_onnx_and_json_artifact_validation(tmp_path: Path) -> None:
+    bad_html = tmp_path / "error.onnx"
+    bad_html.write_bytes(b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>" * 4)
+    with pytest.raises(ValueError, match="text/HTML/LFS"):
+        md.validate_onnx_file(bad_html, min_bytes=16)
+
+    bad_lfs = tmp_path / "lfs.onnx"
+    bad_lfs.write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:1234\nsize 999999\n")
+    with pytest.raises(ValueError, match="text/HTML/LFS"):
+        md.validate_onnx_file(bad_lfs, min_bytes=16)
+
+    valid_onnx = tmp_path / "valid.onnx"
+    onnx_payload = _make_valid_onnx(512)
+    valid_onnx.write_bytes(onnx_payload)
+    expected_sha = hashlib.sha256(onnx_payload).hexdigest()
+    md.validate_onnx_file(valid_onnx, min_bytes=64, expected_sha256=expected_sha)
+
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        md.validate_onnx_file(valid_onnx, min_bytes=64, expected_sha256="0" * 64)
+
+    tok_json = tmp_path / "tokenizer.json"
+    tok_json.write_text('{"version": "1.0"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required 'model'"):
+        md.validate_json_model_file(tok_json, min_bytes=10)
+    tok_json.write_text('{"version": "1.0", "model": {"type": "Unigram"}}', encoding="utf-8")
+    md.validate_json_model_file(tok_json, min_bytes=10)
+
+
 def test_download_url_atomic_resumes_partial_and_handles_416(tmp_path: Path) -> None:
     payload = _make_valid_onnx(4096)
     expected_sha = hashlib.sha256(payload).hexdigest()
@@ -110,7 +143,6 @@ def test_download_url_atomic_resumes_partial_and_handles_416(tmp_path: Path) -> 
         dest = tmp_path / "model.onnx"
         part = tmp_path / ".model.onnx.part"
 
-        # 1. First attempt drops mid-stream -> raises OSError and keeps .part for resume
         with pytest.raises(OSError, match="Incomplete download"):
             md.download_url_atomic(
                 f"{base}/model.onnx",
@@ -123,7 +155,6 @@ def test_download_url_atomic_resumes_partial_and_handles_416(tmp_path: Path) -> 
         assert not dest.exists()
         assert part.is_file() and part.stat().st_size == 1500
 
-        # 2. Retry resumes from byte 1500 using Range header and swaps atomically
         progress_events: list[tuple[int, int | None]] = []
         md.download_url_atomic(
             f"{base}/model.onnx",
@@ -139,7 +170,6 @@ def test_download_url_atomic_resumes_partial_and_handles_416(tmp_path: Path) -> 
         assert any(hdr == "bytes=1500-" for _, hdr in _RangeFixtureHandler.requests_seen)
         assert progress_events and progress_events[-1] == (len(payload), len(payload))
 
-        # 3. Pre-existing complete .part receiving 416 validates and promotes immediately
         dest2 = tmp_path / "already_full.onnx"
         part2 = tmp_path / ".already_full.onnx.part"
         part2.write_bytes(payload)
@@ -158,55 +188,28 @@ def test_download_url_atomic_resumes_partial_and_handles_416(tmp_path: Path) -> 
         server.server_close()
 
 
-def test_download_models_bundle_mirror_fallback_and_monotonic_progress(
+def test_download_bge_m3_bundle_mirror_fallback_and_cli_only_bge_m3(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    det_bytes = _make_valid_onnx(1024)
-    rec_bytes = _make_valid_onnx(2048)
     bge_onnx = _make_valid_onnx(4096)
     tok_json = b'{"version":"1.0","model":{"type":"Unigram","vocab":[]}}'
 
     _RangeFixtureHandler.routes = {
-        "/mirror/det.onnx": det_bytes,
-        "/mirror/rec.onnx": rec_bytes,
         f"/mirror/{md.BGE_M3_REPO}/resolve/main/onnx/model_int8.onnx": bge_onnx,
         f"/mirror/{md.BGE_M3_REPO}/resolve/main/tokenizer.json": tok_json,
     }
     _RangeFixtureHandler.fail_paths = {
-        "/primary/det.onnx",
         f"/primary/{md.BGE_M3_REPO}/resolve/main/onnx/model_int8.onnx",
     }
     _RangeFixtureHandler.corrupt_paths = {
-        "/primary/rec.onnx",
+        f"/primary/{md.BGE_M3_REPO}/resolve/main/tokenizer.json",
     }
     _RangeFixtureHandler.truncate_once_paths = {}
     _RangeFixtureHandler.requests_seen = []
 
     server, base = _start_server()
     try:
-        monkeypatch.setattr(
-            md,
-            "RAPIDOCR_MODELS",
-            [
-                {
-                    "filename": "ch_PP-OCRv4_det_mobile.onnx",
-                    "sha256": hashlib.sha256(det_bytes).hexdigest(),
-                    "min_bytes": 512,
-                    "urls": f"{base}/primary/det.onnx",
-                    "fallback_urls": f"{base}/mirror/det.onnx",
-                    "mirror_urls": f"{base}/mirror/det.onnx",
-                },
-                {
-                    "filename": "ch_PP-OCRv4_rec_mobile.onnx",
-                    "sha256": hashlib.sha256(rec_bytes).hexdigest(),
-                    "min_bytes": 512,
-                    "urls": f"{base}/primary/rec.onnx",
-                    "fallback_urls": f"{base}/mirror/rec.onnx",
-                    "mirror_urls": f"{base}/mirror/rec.onnx",
-                },
-            ],
-        )
         monkeypatch.setattr(
             md,
             "BGE_M3_FILES",
@@ -228,32 +231,33 @@ def test_download_models_bundle_mirror_fallback_and_monotonic_progress(
             "_ordered_bge_endpoints",
             lambda: [f"{base}/primary", f"{base}/mirror"],
         )
-        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
 
         progress: list[tuple[str, int, int]] = []
         result = md.download_models_bundle(
             models_dir=tmp_path,
-            only="all",
+            only="bge-m3",
             force=False,
             emit_progress=lambda stage, done, total: progress.append((stage, done, total)),
         )
 
         assert result["bge_m3_ready"] is True
-        assert result["rapidocr_ready"] is True
-        assert len(result["files"]) == 4
-        assert (tmp_path / "rapidocr" / "ch_PP-OCRv4_det_mobile.onnx").read_bytes() == det_bytes
-        assert (tmp_path / "rapidocr" / "ch_PP-OCRv4_rec_mobile.onnx").read_bytes() == rec_bytes
+        assert result["rapidocr_ready"] is False
+        assert not (tmp_path / "rapidocr").exists()
+        assert len(result["files"]) == 2
         assert (tmp_path / "bge-m3" / "model_int8.onnx").read_bytes() == bge_onnx
         assert (tmp_path / "bge-m3" / "tokenizer.json").read_bytes() == tok_json
+        assert not (tmp_path / "bge-m3" / ".tokenizer.json.part").exists()
 
-        # Corrupt primary response for rec.onnx must not leave a stale .part file behind
-        assert not (tmp_path / "rapidocr" / ".ch_PP-OCRv4_rec_mobile.onnx.part").exists()
-
-        # Progress must start at 0/100, be monotonically non-decreasing, and finish at 100/100
         assert progress[0] == ("download_models", 0, 100)
         assert progress[-1] == ("download_models", 100, 100)
         pcts = [done for _, done, total in progress if total == 100]
         assert pcts == sorted(pcts)
+
+        cli_dir = tmp_path / "cli_models"
+        rc = md.main(["--only", "bge-m3", "--models-dir", str(cli_dir)])
+        assert rc == 0
+        assert (cli_dir / "bge-m3" / "model_int8.onnx").is_file()
+        assert (cli_dir / "bge-m3" / "tokenizer.json").is_file()
     finally:
         server.shutdown()
         server.server_close()

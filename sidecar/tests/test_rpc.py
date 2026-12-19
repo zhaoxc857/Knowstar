@@ -6,9 +6,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
-import pytest
+from ks_sidecar.rpc import METHODS
 
 
 def _spawn_sidecar() -> subprocess.Popen[str]:
@@ -35,18 +34,34 @@ def _send(proc: subprocess.Popen[str], payload: str) -> dict:
             return msg
 
 
+def test_only_minimal_pdf_and_bge_m3_rpc_methods_registered() -> None:
+    assert set(METHODS.keys()) == {"ping", "shutdown", "parse", "embed"}
+
+
 def test_ping_unknown_invalid_and_shutdown() -> None:
     proc = _spawn_sidecar()
     try:
         ping_resp = _send(proc, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
         assert ping_resp["jsonrpc"] == "2.0"
         assert ping_resp["id"] == 1
-        assert ping_resp["result"]["version"] == "0.1.0"
-        assert ping_resp["result"]["python"] == platform.python_version()
+        res = ping_resp["result"]
+        assert res["version"] == "0.1.0"
+        assert res["python"] == platform.python_version()
+        assert res["rapidocr_ready"] is False
+        assert res["reranker_ready"] is False
+        assert isinstance(res["bge_m3_ready"], bool)
+        assert isinstance(res["execution_provider"], str) and res["execution_provider"]
 
-        unknown_resp = _send(proc, json.dumps({"jsonrpc": "2.0", "id": 2, "method": "does_not_exist"}))
-        assert unknown_resp["id"] == 2
-        assert unknown_resp["error"]["code"] == -32601
+        for idx, removed_method in enumerate(
+            ("does_not_exist", "ocr", "rerank", "export_anki", "prepare_image", "download_models"),
+            start=20,
+        ):
+            unknown_resp = _send(
+                proc,
+                json.dumps({"jsonrpc": "2.0", "id": idx, "method": removed_method}),
+            )
+            assert unknown_resp["id"] == idx
+            assert unknown_resp["error"]["code"] == -32601
 
         invalid_resp = _send(proc, "{not-valid-json")
         assert invalid_resp["id"] is None
@@ -82,22 +97,23 @@ def test_rpc_error_data_for_missing_and_unsupported(tmp_path: Path) -> None:
         assert missing_resp["error"]["code"] == -32011
         assert missing_resp["error"]["data"]["error_code"] == "file_not_found"
 
-        unknown_ext = tmp_path / "notes.xyz"
-        unknown_ext.write_text("hello", encoding="utf-8")
-        unsupported_resp = _send(
-            proc,
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 11,
-                    "method": "parse",
-                    "params": {"path": str(unknown_ext)},
-                }
-            ),
-        )
-        assert unsupported_resp["id"] == 11
-        assert unsupported_resp["error"]["code"] == -32014
-        assert unsupported_resp["error"]["data"]["error_code"] == "unsupported_format"
+        for req_id, ext in ((11, ".xyz"), (14, ".md"), (15, ".docx")):
+            non_pdf = tmp_path / f"notes{ext}"
+            non_pdf.write_text("hello", encoding="utf-8")
+            unsupported_resp = _send(
+                proc,
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "parse",
+                        "params": {"path": str(non_pdf)},
+                    }
+                ),
+            )
+            assert unsupported_resp["id"] == req_id
+            assert unsupported_resp["error"]["code"] == -32014
+            assert unsupported_resp["error"]["data"]["error_code"] == "unsupported_format"
 
         bad_embed = _send(
             proc,
@@ -139,8 +155,6 @@ def test_ping_responds_immediately_while_parse_is_blocked() -> None:
     try:
         assert proc.stdin is not None
         assert proc.stdout is not None
-        # Complete an initial ping handshake so _prewarm_sidecar_modules() startup latency
-        # is excluded before timing concurrent RPC dispatch.
         warmup_resp = _send(proc, json.dumps({"jsonrpc": "2.0", "id": 0, "method": "ping"}))
         assert warmup_resp["id"] == 0
         assert warmup_resp["result"]["version"] == "0.1.0"
@@ -174,92 +188,3 @@ def test_ping_responds_immediately_while_parse_is_blocked() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-
-
-def test_download_models_integrity_validation_and_jsonrpc_method(
-    tmp_path: Path,
-    monkeypatch: Any,
-) -> None:
-    import hashlib  # noqa: PLC0415
-    import pytest  # noqa: PLC0415
-    import ks_sidecar.__main__ as sidecar_main  # noqa: PLC0415
-    from ks_sidecar.model_downloader import (  # noqa: PLC0415
-        validate_json_model_file,
-        validate_onnx_file,
-    )
-    from ks_sidecar.rpc import METHODS, handle_line  # noqa: PLC0415
-
-    assert "download_models" in METHODS
-    assert callable(getattr(sidecar_main, "download_models", None))
-
-    # 1. HTML / LFS pointer / tiny / bad magic / SHA mismatch must all be rejected
-    bad_html = tmp_path / "error.onnx"
-    bad_html.write_bytes(b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>" * 4)
-    with pytest.raises(ValueError, match="text/HTML/LFS"):
-        validate_onnx_file(bad_html, min_bytes=16)
-
-    bad_lfs = tmp_path / "lfs.onnx"
-    bad_lfs.write_bytes(b"version https://git-lfs.github.com/spec/v1\noid sha256:1234\nsize 999999\n")
-    with pytest.raises(ValueError, match="text/HTML/LFS"):
-        validate_onnx_file(bad_lfs, min_bytes=16)
-
-    valid_onnx = tmp_path / "valid.onnx"
-    onnx_payload = b"\x08\x09\x12\x0cbackend-test" + (b"\x00" * 128)
-    valid_onnx.write_bytes(onnx_payload)
-    expected_sha = hashlib.sha256(onnx_payload).hexdigest()
-    validate_onnx_file(valid_onnx, min_bytes=64, expected_sha256=expected_sha)
-
-    with pytest.raises(ValueError, match="SHA256 mismatch"):
-        validate_onnx_file(valid_onnx, min_bytes=64, expected_sha256="0" * 64)
-
-    tok_json = tmp_path / "tokenizer.json"
-    tok_json.write_text('{"version": "1.0"}', encoding="utf-8")
-    with pytest.raises(ValueError, match="missing required 'model'"):
-        validate_json_model_file(tok_json, min_bytes=10)
-    tok_json.write_text('{"version": "1.0", "model": {"type": "Unigram"}}', encoding="utf-8")
-    validate_json_model_file(tok_json, min_bytes=10)
-
-    # 2. JSON-RPC download_models validates params and delegates with progress
-    bad_group_resp, _ = handle_line(
-        json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 91,
-                "method": "download_models",
-                "params": {"only": "unknown_model"},
-            }
-        )
-    )
-    assert bad_group_resp is not None
-    assert bad_group_resp["error"]["code"] == -32602
-    assert bad_group_resp["error"]["data"]["error_code"] == "invalid_input"
-
-    monkeypatch.setattr(
-        "ks_sidecar.model_downloader.download_models_bundle",
-        lambda models_dir=None, only="all", force=False, emit_progress=None: (
-            emit_progress("download_models", 1, 1) if emit_progress else None,
-            {
-                "models_dir": str(models_dir or tmp_path),
-                "only": only,
-                "bge_m3_ready": True,
-                "rapidocr_ready": True,
-                "files": [str(valid_onnx)],
-            },
-        )[1],
-    )
-    notifications: list[dict[str, Any]] = []
-    ok_resp, should_exit = handle_line(
-        json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "id": 92,
-                "method": "download_models",
-                "params": {"models_dir": str(tmp_path), "only": "rapidocr", "force": False},
-            }
-        ),
-        notify=notifications.append,
-    )
-    assert not should_exit
-    assert ok_resp is not None
-    assert ok_resp["result"]["rapidocr_ready"] is True
-    assert notifications and notifications[0]["params"]["stage"] == "download_models"

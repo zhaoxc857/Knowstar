@@ -64,7 +64,6 @@ def trim_process_memory() -> None:
     gc.collect()
     try:
         if sys.platform == "win32":
-            # Best-effort CRT heap minimization followed by working set trim.
             for crt_name in ("ucrtbase", "msvcrt"):
                 try:
                     crt = ctypes.CDLL(crt_name)
@@ -104,18 +103,14 @@ def release_idle_resources(
     force: bool = False,
     idle_secs: float | None = None,
 ) -> dict[str, bool]:
-    """Unload heavy ONNX sessions and large parse/vision caches when idle (or forced)."""
+    """Unload heavy bge-m3 ONNX session and PDF parse caches when idle (or forced)."""
     from ks_sidecar.embed import unload_embed_model  # noqa: PLC0415
-    from ks_sidecar.ocr import unload_ocr_engine  # noqa: PLC0415
-    from ks_sidecar.parsers import clear_parse_cache, clear_vision_cache  # noqa: PLC0415
-    from ks_sidecar.rerank import unload_rerank_model  # noqa: PLC0415
+    from ks_sidecar.parsers import clear_parse_cache  # noqa: PLC0415
 
     timeout = DEFAULT_IDLE_UNLOAD_SECS if idle_secs is None else idle_secs
     now = time.monotonic()
 
     unloaded_embed = False
-    unloaded_ocr = False
-    unloaded_rerank = False
     cleared_caches = False
 
     def _is_stale(component: str) -> bool:
@@ -130,36 +125,23 @@ def release_idle_resources(
         unloaded_embed = unload_embed_model()
         reset_activity("embed")
 
-    if _is_stale("ocr"):
-        unloaded_ocr = unload_ocr_engine()
-        reset_activity("ocr")
-
-    if _is_stale("rerank"):
-        unloaded_rerank = unload_rerank_model()
-        reset_activity("rerank")
-
     if _is_stale("caches"):
         clear_parse_cache()
-        clear_vision_cache()
         reset_activity("caches")
         cleared_caches = True
 
-    if force or unloaded_embed or unloaded_ocr or unloaded_rerank or cleared_caches:
+    if force or unloaded_embed or cleared_caches:
         trim_process_memory()
-        if unloaded_embed or unloaded_ocr or unloaded_rerank:
+        if unloaded_embed:
             logger.info(
-                "Released sidecar memory (embed=%s, ocr=%s, rerank=%s, caches=%s, force=%s)",
+                "Released sidecar memory (embed=%s, caches=%s, force=%s)",
                 unloaded_embed,
-                unloaded_ocr,
-                unloaded_rerank,
                 cleared_caches,
                 force,
             )
 
     return {
         "unloaded_embed": unloaded_embed,
-        "unloaded_ocr": unloaded_ocr,
-        "unloaded_rerank": unloaded_rerank,
         "cleared_caches": cleared_caches,
     }
 
@@ -198,23 +180,15 @@ class IdleMemoryReaper:
         idle_poll = max(0.5, min(5.0, self._idle_secs / 2.0))
         retry_poll = max(0.2, min(1.0, self._idle_secs / 4.0))
         while not self._stop.is_set():
-            remaining = seconds_until_next_idle_deadline(self._idle_secs)
-            if remaining is None:
-                wait_secs = idle_poll
-            elif remaining <= 0.0:
-                wait_secs = retry_poll
-            else:
-                # Sleep to just past the earliest idle deadline so unloading triggers
-                # promptly (~idle_secs + 50ms) rather than overshooting by up to 10s.
-                wait_secs = min(idle_poll, remaining + 0.05)
-
-            if self._stop.wait(wait_secs):
+            deadline = seconds_until_next_idle_deadline(self._idle_secs)
+            wait_secs = idle_poll if deadline is None else max(0.01, min(idle_poll, deadline))
+            if self._stop.wait(timeout=wait_secs):
                 break
-
             if self._is_busy is not None and self._is_busy():
+                if self._stop.wait(timeout=retry_poll):
+                    break
                 continue
-
             try:
                 release_idle_resources(force=False, idle_secs=self._idle_secs)
             except Exception:  # noqa: BLE001
-                logger.debug("Idle memory reaper sweep failed", exc_info=True)
+                logger.debug("Idle memory reaper pass skipped", exc_info=True)

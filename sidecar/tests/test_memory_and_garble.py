@@ -29,12 +29,10 @@ from ks_sidecar.memory import (
     seconds_until_next_idle_deadline,
     touch_activity,
 )
-from ks_sidecar.ocr import unload_ocr_engine
 from ks_sidecar.parsers import (
     _PARSE_CACHE,
     _is_garbled_pdf_text,
     clear_parse_cache,
-    clear_vision_cache,
     parse_document,
 )
 from ks_sidecar.rpc import METHODS, handle_line
@@ -65,8 +63,7 @@ def test_garbled_pdf_text_detection_and_clean_text_exclusion() -> None:
     assert _is_garbled_pdf_text(clean_eu, clean_eu) is False
 
 
-def test_garbled_pdf_triggers_ocr_and_replaces_native_garbage(
-    monkeypatch: pytest.MonkeyPatch,
+def test_garbled_pdf_triggers_ocr_staging_with_replace_native_garbled_flag(
     tmp_path: Path,
 ) -> None:
     import pymupdf  # noqa: PLC0415
@@ -81,49 +78,22 @@ def test_garbled_pdf_triggers_ocr_and_replaces_native_garbage(
     doc.save(str(pdf_path))
     doc.close()
 
-    ocr_calls = 0
-
-    def fake_ocr(_img: Any) -> dict[str, Any]:
-        nonlocal ocr_calls
-        ocr_calls += 1
-        return {
-            "text": "第一章 操作系统进程调度与死锁避免",
-            "blocks": [
-                {
-                    "text": "第一章 操作系统进程调度与死锁避免",
-                    "bbox": [40.0, 60.0, 420.0, 95.0],
-                    "confidence": 0.98,
-                }
-            ],
-        }
-
-    monkeypatch.setattr("ks_sidecar.ocr.ocr_image", fake_ocr)
-
-    tree = parse_document(pdf_path, ocr="auto")
-    assert ocr_calls == 1
+    staging_dir = tmp_path / "ocr_staging"
+    tree = parse_document(pdf_path, ocr="auto", ocr_staging_dir=staging_dir)
     assert "garbled_pdf_text_ocr_fallback" in tree["warnings"]
 
-    all_block_texts = [
-        blk.get("text", "")
-        for sec in tree["sections"]
-        for blk in sec.get("blocks", [])
-    ]
-    joined = "\n".join(all_block_texts)
-    assert "操作系统进程调度与死锁避免" in joined
-    assert "ÐÅÏ¢ÂÛ" not in joined
-
-
-def test_utf16_bom_text_file_decodes_cleanly(tmp_path: Path) -> None:
-    clear_parse_cache()
-    txt_path = tmp_path / "notes_utf16.txt"
-    txt_path.write_bytes("第一章 离散数学\n\n命题逻辑与谓词逻辑核心定理。".encode("utf-16"))
-
-    tree = parse_document(txt_path)
-    joined = "\n".join(
-        blk.get("text", "") for sec in tree["sections"] for blk in sec.get("blocks", [])
-    )
-    assert "命题逻辑与谓词逻辑核心定理" in joined
-    assert tree["lang"] == "zh"
+    pending = tree["pending_ocr_pages"]
+    assert len(pending) == 1
+    entry = pending[0]
+    assert entry["page"] == 1
+    assert entry["replace_native_garbled"] is True
+    assert entry["page_width_pt"] == 595.0
+    assert entry["page_height_pt"] == 842.0
+    staged_png = Path(entry["image_path"])
+    assert staged_png.is_file()
+    pix = pymupdf.Pixmap(str(staged_png))
+    assert (pix.width, pix.height) == (entry["pix_width"], entry["pix_height"])
+    assert max(pix.width, pix.height) <= 1800
 
 
 def test_embed_token_budget_microbatching_and_compact_float32_cache(
@@ -154,7 +124,6 @@ def test_embed_token_budget_microbatching_and_compact_float32_cache(
         lambda: (FakeSession(), FakeTokenizer(), ["input_ids", "attention_mask"], ["dense_vecs"]),
     )
 
-    # Caller requests batch_size=32 on 16 long 450-char chunks -> must split into <= 3-item micro-batches!
     texts = [f"chunk_{i:02d}_" + ("x" * 440) for i in range(16)]
     res = embed_texts(texts, batch_size=32)
 
@@ -162,7 +131,6 @@ def test_embed_token_budget_microbatching_and_compact_float32_cache(
     assert len(observed_batch_sizes) > 2
     assert all(b <= MAX_EFFECTIVE_BATCH_SIZE for b in observed_batch_sizes)
     assert all(tok <= MAX_BATCH_TOKEN_BUDGET for tok in observed_token_budgets)
-    # Cache entries must be compact float32 numpy arrays (4 KB) rather than boxed Python lists (32 KB)
     assert len(_embed_cache) == 16
     assert all(
         isinstance(vec, np.ndarray) and vec.dtype == np.float32 for vec in _embed_cache.values()
@@ -173,35 +141,31 @@ def test_idle_memory_release_and_force_eviction(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    import pymupdf  # noqa: PLC0415
     import ks_sidecar.embed as embed_mod  # noqa: PLC0415
-    import ks_sidecar.ocr as ocr_mod  # noqa: PLC0415
 
     assert "release_memory" not in METHODS
     clear_parse_cache()
-    clear_vision_cache()
     reset_activity()
 
-    # Seed fake resident models & parse cache
     monkeypatch.setattr(embed_mod, "_cached_session", object())
     monkeypatch.setattr(embed_mod, "_cached_tokenizer", object())
-    monkeypatch.setattr(ocr_mod, "_engine", object())
 
-    md_file = tmp_path / "cached_note.md"
-    md_file.write_text("# Memory Test\n\nContent", encoding="utf-8")
-    parse_document(md_file)
+    pdf_file = tmp_path / "cached_note.pdf"
+    with pymupdf.open() as doc:
+        p = doc.new_page()
+        p.insert_text((50, 72), "Memory Test Content for PDF Parse Cache", fontsize=12)
+        doc.save(str(pdf_file))
+
+    parse_document(pdf_file, ocr="off")
     assert len(_PARSE_CACHE) == 1
 
     touch_activity("embed")
-    touch_activity("ocr")
 
-    # Freshly touched -> idle release with 60s timeout must NOT unload yet
     fresh_res = release_idle_resources(force=False, idle_secs=60.0)
     assert fresh_res["unloaded_embed"] is False
-    assert fresh_res["unloaded_ocr"] is False
     assert embed_mod._cached_session is not None
-    assert ocr_mod._engine is not None
 
-    # Unused release_memory RPC method is no longer exposed
     unknown_resp, should_exit = handle_line(
         json.dumps({"jsonrpc": "2.0", "id": 77, "method": "release_memory"})
     )
@@ -209,18 +173,13 @@ def test_idle_memory_release_and_force_eviction(
     assert unknown_resp is not None
     assert unknown_resp["error"]["code"] == -32601
 
-    # Forced idle release immediately unloads resident models & evicts caches
     forced_res = release_idle_resources(force=True)
     assert forced_res["unloaded_embed"] is True
-    assert forced_res["unloaded_ocr"] is True
     assert forced_res["cleared_caches"] is True
     assert embed_mod._cached_session is None
-    assert ocr_mod._engine is None
     assert len(_PARSE_CACHE) == 0
 
-    # Re-calling unload when already empty is a safe no-op returning False
     assert unload_embed_model() is False
-    assert unload_ocr_engine() is False
 
 
 def test_unload_embed_model_releases_last_session_ref_and_keeps_epoch_monotonic(
@@ -292,7 +251,6 @@ def test_unload_embed_model_releases_sessions_after_accelerated_ep_fallback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Regression: CoreML/DML smoke-test failure logging must not retain traceback frame refs."""
     import onnxruntime as ort  # noqa: PLC0415
     from tokenizers import Tokenizer  # noqa: PLC0415
 
@@ -356,55 +314,6 @@ def test_unload_embed_model_releases_sessions_after_accelerated_ep_fallback(
     assert cpu_ref() is None
 
 
-def test_unload_ocr_engine_releases_last_engine_ref_and_keeps_epoch_monotonic(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    import rapidocr  # noqa: PLC0415
-
-    import ks_sidecar.ocr as ocr_mod  # noqa: PLC0415
-
-    unload_ocr_engine()
-
-    det_path = tmp_path / "det.onnx"
-    rec_path = tmp_path / "rec.onnx"
-    det_path.write_bytes(b"fake-det")
-    rec_path.write_bytes(b"fake-rec")
-
-    class FakeRapidOCR:
-        def __init__(self, params: dict[str, Any] | None = None) -> None:
-            self.params = params
-
-    monkeypatch.setattr(
-        ocr_mod,
-        "find_rapidocr_files",
-        lambda: {"det": det_path, "rec": rec_path},
-    )
-    monkeypatch.setattr(rapidocr, "RapidOCR", FakeRapidOCR)
-
-    def _load_once() -> tuple[weakref.ref[Any], int]:
-        eng = ocr_mod._get_engine()
-        epoch = ocr_mod._resolve_engine_epoch(eng)
-        assert epoch == ocr_mod.get_ocr_engine_epoch()
-        return weakref.ref(eng), epoch
-
-    eng1_ref, epoch1 = _load_once()
-    assert eng1_ref() is not None
-
-    assert unload_ocr_engine() is True
-    gc.collect()
-    assert ocr_mod._last_engine_ref is None
-    assert eng1_ref() is None
-    assert unload_ocr_engine() is False
-
-    eng2_ref, epoch2 = _load_once()
-    assert eng2_ref() is not None
-    assert epoch2 > epoch1
-    assert unload_ocr_engine() is True
-    gc.collect()
-    assert eng2_ref() is None
-
-
 def test_idle_memory_reaper_fires_near_exact_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -417,13 +326,14 @@ def test_idle_memory_reaper_fires_near_exact_deadline(
     fired_at: list[float] = []
 
     def fake_release(*, force: bool = False, idle_secs: float | None = None) -> dict[str, bool]:
+        _ = force
         if mem_mod.get_last_activity("embed") is not None:
             rem = seconds_until_next_idle_deadline(idle_secs or 0.0)
             if rem is not None and rem <= 0.0:
                 reset_activity("embed")
                 fired_at.append(time.monotonic())
                 fired.set()
-        return {"unloaded_embed": True, "unloaded_ocr": False, "cleared_caches": False}
+        return {"unloaded_embed": True, "cleared_caches": False}
 
     monkeypatch.setattr(mem_mod, "release_idle_resources", fake_release)
 
@@ -434,7 +344,6 @@ def test_idle_memory_reaper_fires_near_exact_deadline(
     try:
         assert fired.wait(timeout=2.0), "reaper did not fire near deadline"
         elapsed = fired_at[0] - start
-        # Must fire promptly after 0.35s without coarse multi-second overshoot
         assert 0.30 <= elapsed < 1.2, f"unexpected reaper firing latency: {elapsed:.3f}s"
     finally:
         reaper.stop()

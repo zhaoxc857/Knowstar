@@ -1,22 +1,13 @@
 [project]
 name = "ks-sidecar"
 version = "0.1.0"
-description = "KnowStar Python sidecar for document parsing, OCR, and embeddings"
+description = "KnowStar Python sidecar for PDF layout parsing and bge-m3 embeddings"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "PyMuPDF>=1.25,<2",
-  "python-pptx>=1.0.2",
-  "python-docx>=1.2.0",
-  "EbookLib>=0.21",
-  "beautifulsoup4>=4.12.0",
-  "lxml>=5.0.0",
-  "markdown-it-py>=3.0.0",
-  "Pillow>=11.0.0",
-  "rapidocr>=3.0.0",
   "onnxruntime>=1.20.0",
   "tokenizers>=0.20.0",
   "numpy>=1.26.0,<3.0.0",
-  "genanki>=0.13.0",
 ]
 
 [build-system]

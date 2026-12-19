@@ -14,21 +14,16 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 from ks_sidecar.memory import IdleMemoryReaper
 from ks_sidecar.rpc import (
     execute_parsed_request,
-    handle_download_models as download_models,
     is_inline_method,
     parse_rpc_line,
 )
 
 
 def _prewarm_sidecar_modules() -> None:
-    # Import numpy-backed modules on the main thread before entering the stdin
+    # Import numpy/PyMuPDF-backed modules on the main thread before entering the stdin
     # read loop to avoid Windows import/stdio deadlocks inside worker threads.
-    import ks_sidecar.anki  # noqa: F401, PLC0415
     import ks_sidecar.embed  # noqa: F401, PLC0415
-    import ks_sidecar.model_downloader  # noqa: F401, PLC0415
-    import ks_sidecar.ocr  # noqa: F401, PLC0415
     import ks_sidecar.parsers  # noqa: F401, PLC0415
-    import ks_sidecar.rerank  # noqa: F401, PLC0415
 
 
 def main() -> int:
@@ -54,7 +49,7 @@ def main() -> int:
     emit_lock = threading.Lock()
     futures_lock = threading.Lock()
     active_futures: set[Future[None]] = set()
-    # Cap worker concurrency to 2 so heavy PDF/OCR jobs never multiply peak RAM 4x.
+    # Cap worker concurrency to 2 so heavy PDF/embedding jobs never multiply peak RAM 4x.
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ks-rpc")
     explicit_shutdown = False
 
