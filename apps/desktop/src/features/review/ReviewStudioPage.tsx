@@ -33,6 +33,7 @@ import {
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
 import { api, type Material, type ResolvedChunk } from "@/lib/ipc";
+import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 
 function deriveWorkspaceTitle(
@@ -158,10 +159,7 @@ export function ReviewStudioPage() {
   const deleteMaterialMut = useMutation({
     mutationFn: (materialId: string) => api.materialDelete(materialId),
     onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-      ]);
+      await invalidateAfterMaterialOrCourseMutation(qc);
     },
   });
 
@@ -181,7 +179,7 @@ export function ReviewStudioPage() {
       t("reviewStudio.defaultTopicName"),
     );
     const created = await api.courseCreate(title, null);
-    await qc.invalidateQueries({ queryKey: ["courses"] });
+    await invalidateAfterMaterialOrCourseMutation(qc);
     setModeExplicit(true);
     setMode("existing");
     setSelectedCourseId(created.id);
@@ -192,10 +190,7 @@ export function ReviewStudioPage() {
   const handleBatchComplete = (_imported: Material[]) => {
     setHasImportedInSession(true);
     setUserExpanded((prev) => (prev === false ? true : prev));
-    void Promise.all([
-      qc.invalidateQueries({ queryKey: ["materials"] }),
-      qc.invalidateQueries({ queryKey: ["courses"] }),
-    ]);
+    void invalidateAfterMaterialOrCourseMutation(qc);
   };
 
   const activeArtifactSummary = reviewArtifacts.find((a) => a.id === activeArtifactId) ?? null;

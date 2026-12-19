@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookmarkPlus, CheckCircle2, X } from "lucide-react";
@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type FlashcardView } from "@/lib/ipc";
+import { invalidateAfterFlashcardCreate } from "@/lib/learningCacheSync";
 
 export interface FlashcardQuickModalProps {
   isOpen: boolean;
@@ -114,11 +115,7 @@ function FlashcardQuickModalInner({
     },
     onSuccess: async (card) => {
       setSavedCard(card);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["flashcards"] }),
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-      ]);
+      await invalidateAfterFlashcardCreate(qc);
       onSaved?.(card);
     },
     onError: (err) => setErrorMsg(errorText(err)),
@@ -138,6 +135,27 @@ function FlashcardQuickModalInner({
     front.trim().length > 0 &&
     back.trim().length > 0 &&
     (!needsCourseSelector || selectedCourseId.trim().length > 0);
+  const submitDisabled = !canSubmit || createMutation.isPending || Boolean(savedCard);
+
+  const handleSubmit = () => {
+    if (submitDisabled) return;
+    createMutation.mutate();
+  };
+
+  const handleTextareaKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      e.key === "Enter" &&
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      !e.nativeEvent.isComposing &&
+      e.keyCode !== 229
+    ) {
+      e.preventDefault();
+      if (!submitDisabled) {
+        handleSubmit();
+      }
+    }
+  };
 
   return (
     <div
@@ -215,6 +233,7 @@ function FlashcardQuickModalInner({
               rows={3}
               value={front}
               disabled={createMutation.isPending}
+              onKeyDown={handleTextareaKeyDown}
               onChange={(e) => {
                 setFront(e.target.value);
                 setSavedCard(null);
@@ -230,6 +249,7 @@ function FlashcardQuickModalInner({
               rows={4}
               value={back}
               disabled={createMutation.isPending}
+              onKeyDown={handleTextareaKeyDown}
               onChange={(e) => {
                 setBack(e.target.value);
                 setSavedCard(null);
@@ -287,11 +307,23 @@ function FlashcardQuickModalInner({
           <Button
             type="button"
             data-testid="flashcard-save-btn"
-            disabled={!canSubmit || createMutation.isPending || Boolean(savedCard)}
-            onClick={() => createMutation.mutate()}
+            title={t("review.shortcuts.quickSaveHint")}
+            disabled={submitDisabled}
+            onClick={handleSubmit}
           >
             <BookmarkPlus className="size-4" />
-            {createMutation.isPending ? t("interactive.saving") : t("reader.selection.save")}
+            <span>
+              {createMutation.isPending ? t("interactive.saving") : t("reader.selection.save")}
+            </span>
+            {!createMutation.isPending && (
+              <kbd
+                aria-hidden="true"
+                data-testid="flashcard-quick-save-kbd"
+                className="ml-1 rounded border border-current/25 bg-background/20 px-1.5 py-0.5 font-mono text-[10px] leading-none"
+              >
+                Ctrl+Enter
+              </kbd>
+            )}
           </Button>
         </div>
       </div>

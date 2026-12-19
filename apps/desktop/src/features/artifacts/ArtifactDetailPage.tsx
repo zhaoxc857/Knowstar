@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, BookmarkPlus, CheckCircle2, Download, Sparkles, Trash2, Wrench, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, BookmarkPlus, CheckCircle2, Download, GraduationCap, Sparkles, Trash2, Wrench, X } from "lucide-react";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -10,8 +10,10 @@ import { SandboxFrame } from "@/components/SandboxFrame";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/form";
+import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { useErrorText } from "@/lib/errors";
 import { api, type SandboxRuntimeError } from "@/lib/ipc";
+import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const MAX_REPAIR_ROUNDS = 2;
@@ -90,6 +92,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   const [tplNameEn, setTplNameEn] = useState("");
   const [tplCategory, setTplCategory] = useState("custom");
   const [tplSavedMsg, setTplSavedMsg] = useState<string | null>(null);
+  const [defenseOpen, setDefenseOpen] = useState(false);
 
   const canGoBack =
     location.key !== "default" ||
@@ -115,10 +118,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
     mutationFn: () => api.artifactDelete(artifactId!),
     onMutate: () => setActionError(null),
     onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["researchArtifacts"] }),
-      ]);
+      await invalidateAfterArtifactMutation(qc, { includeResearch: true });
       const data = artifactQuery.data;
       const meta = parseArtifactMetadata(data?.metadataJson ?? "{}");
       handleBack(resolveArtifactFallbackRoute(data?.summary, meta));
@@ -204,6 +204,19 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
 
   const { summary, contentMd, citations } = artifactQuery.data;
   const isInteractive = summary.outputType === "interactive_html";
+  const isTransferChallenge = summary.skillId === "ks.practice.transfer-challenge";
+  const defenseScopeKind = summary.planId
+    ? "plan"
+    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
+      ? "course"
+      : summary.materialId
+        ? "material"
+        : "global";
+  const defenseScopeId = summary.planId
+    ? summary.planId
+    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
+      ? summary.courseId
+      : (summary.materialId ?? null);
   const repairRound = repairRoundOverride ?? parsedMeta.repairRounds;
   const repairExhausted = repairRound >= MAX_REPAIR_ROUNDS;
   const fallbackRoute = resolveArtifactFallbackRoute(summary, parsedMeta);
@@ -228,7 +241,19 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
           <ArrowLeft className="size-4" />
           {t("common.back")}
         </Button>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isTransferChallenge && (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="artifact-transfer-defense-btn"
+              onClick={() => setDefenseOpen(true)}
+            >
+              <GraduationCap className="size-3.5 text-primary" />
+              {t("practice.transferChallenge.defendArtifactAction")}
+            </Button>
+          )}
           {isInteractive && (
             <Button
               type="button"
@@ -552,6 +577,19 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
           })
         }
       />
+
+      {isTransferChallenge && defenseOpen && (
+        <SpecializedAgentModal
+          isOpen
+          onClose={() => setDefenseOpen(false)}
+          agentId="feynman-examiner"
+          title={summary.title}
+          scopeKind={defenseScopeKind}
+          scopeId={defenseScopeId}
+          defenseMode
+          transferContext={contentMd.slice(0, 2400)}
+        />
+      )}
     </div>
   );
 }

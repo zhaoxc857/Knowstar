@@ -11,6 +11,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
 import { api, type ArtifactSummary } from "@/lib/ipc";
+import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 
 export interface ArtifactsPanelProps {
   courseId?: string;
@@ -52,7 +53,7 @@ export function ArtifactsPanel({
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setActionError(null);
-      await qc.invalidateQueries({ queryKey: ["artifacts"] });
+      await invalidateAfterArtifactMutation(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });

@@ -580,4 +580,111 @@ describe("TaskDrawer", () => {
       expect(screen.queryByTestId("task-live-agent-stream")).not.toBeInTheDocument(),
     );
   });
+
+  it("invalidates homeDashboardSummary across lifecycle events and closes 6-stage learning skill cache gaps while keeping lecture-notes strictly scoped", () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
+
+    // 1. started / failed / cancelled lifecycle events always refresh homeDashboardSummary
+    for (const evType of ["started", "failed", "cancelled"] as const) {
+      spy.mockClear();
+      if (evType === "started") {
+        applyTaskEventToCache(qc, {
+          type: "started",
+          task: { ...TASKS[1], status: "running" },
+        });
+      } else if (evType === "failed") {
+        applyTaskEventToCache(qc, {
+          type: "failed",
+          task: { ...TASKS[2], status: "failed" },
+          code: "http",
+          message: "timeout",
+        });
+      } else {
+        applyTaskEventToCache(qc, {
+          type: "cancelled",
+          task: { ...TASKS[1], status: "cancelled" },
+        });
+      }
+      const lifecycleKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+      expect(lifecycleKeys).toContainEqual(["homeDashboardSummary"]);
+    }
+
+    // 2. ks.learn.extract-kp adds prereqCheck + homeDashboardSummary
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[3],
+        id: "t_kp",
+        skillId: "ks.learn.extract-kp",
+        status: "completed",
+      },
+      artifactId: null,
+    });
+    const kpKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(kpKeys).toContainEqual(["knowledgePoints"]);
+    expect(kpKeys).toContainEqual(["knowledgeGraph"]);
+    expect(kpKeys).toContainEqual(["prereqCheck"]);
+    expect(kpKeys).toContainEqual(["artifacts"]);
+    expect(kpKeys).toContainEqual(["homeDashboardSummary"]);
+
+    // 3. ks.review.flashcards adds knowledgeGraph + homeDashboardSummary
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[3],
+        id: "t_fc",
+        skillId: "ks.review.flashcards",
+        status: "completed",
+      },
+      artifactId: null,
+    });
+    const fcKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(fcKeys).toContainEqual(["flashcards"]);
+    expect(fcKeys).toContainEqual(["reviewDueCards"]);
+    expect(fcKeys).toContainEqual(["knowledgeGraph"]);
+    expect(fcKeys).toContainEqual(["artifacts"]);
+    expect(fcKeys).toContainEqual(["homeDashboardSummary"]);
+
+    // 4. ks.mistakes.classify adds knowledgeGraph + prereqCheck + homeDashboardSummary
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[3],
+        id: "t_cls",
+        skillId: "ks.mistakes.classify",
+        status: "completed",
+      },
+      artifactId: null,
+    });
+    const clsKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(clsKeys).toContainEqual(["mistakes"]);
+    expect(clsKeys).toContainEqual(["knowledgeGraph"]);
+    expect(clsKeys).toContainEqual(["prereqCheck"]);
+    expect(clsKeys).toContainEqual(["artifacts"]);
+    expect(clsKeys).toContainEqual(["homeDashboardSummary"]);
+
+    // 5. ks.learn.lecture-notes remains strictly scoped (never invalidates questions, flashcards, knowledgePoints, or researchPapers)
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: {
+        ...TASKS[3],
+        id: "t_notes_strict",
+        skillId: "ks.learn.lecture-notes",
+        status: "completed",
+      },
+      artifactId: "art_notes_strict",
+    });
+    const strictNotesKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(strictNotesKeys).toContainEqual(["artifacts"]);
+    expect(strictNotesKeys).toContainEqual(["homeDashboardSummary"]);
+    expect(strictNotesKeys).not.toContainEqual(["researchPapers"]);
+    expect(strictNotesKeys).not.toContainEqual(["questions"]);
+    expect(strictNotesKeys).not.toContainEqual(["flashcards"]);
+    expect(strictNotesKeys).not.toContainEqual(["knowledgePoints"]);
+  });
 });

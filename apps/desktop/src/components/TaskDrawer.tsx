@@ -37,6 +37,10 @@ import {
   type TaskStepStatus,
   type TaskView,
 } from "@/lib/ipc";
+import {
+  invalidateHomeDashboard,
+  invalidateLearningSkillTaskOutputs,
+} from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
@@ -147,6 +151,7 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
 
   if (RESEARCH_LIFECYCLE_AGENTS.has(skillId) || RESEARCH_LIFECYCLE_AGENTS.has(normalizedAgentId)) {
     invalidateResearchLifecycleCaches(qc);
+    void invalidateHomeDashboard(qc);
     return;
   }
 
@@ -154,60 +159,12 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
     invalidate("researchArtifacts");
     invalidate("researchCharter");
     invalidate("researchProjects");
+    void invalidateHomeDashboard(qc);
     return;
   }
 
-  switch (skillId) {
-    case "ks.learn.extract-kp":
-      invalidate("knowledgePoints");
-      invalidate("knowledgeGraph");
-      invalidate("artifacts");
-      return;
-    case "ks.learn.lecture-notes":
-    case "ks.preview.guide":
-    case "ks.review.cram-sheet":
-    case "ks.review.study-guide":
-      invalidate("artifacts");
-      return;
-    case "ks.preview.prereq-check":
-      invalidate("prereqCheck");
-      invalidate("artifacts");
-      return;
-    case "ks.preview.diagnostic-quiz":
-    case "ks.practice.generate":
-    case "ks.practice.parse-exam":
-      invalidate("questions");
-      invalidate("artifacts");
-      return;
-    case "ks.practice.grade-subjective":
-      invalidate("attempts");
-      invalidate("mistakes");
-      invalidate("knowledgeGraph");
-      invalidate("todayTasks");
-      invalidate("artifacts");
-      return;
-    case "ks.practice.transfer-challenge":
-      invalidate("questions");
-      invalidate("attempts");
-      invalidate("artifacts");
-      return;
-    case "ks.mistakes.classify":
-      invalidate("mistakes");
-      invalidate("knowledgeGraph");
-      invalidate("artifacts");
-      return;
-    case "ks.mistakes.variant":
-      invalidate("questions");
-      invalidate("mistakes");
-      invalidate("artifacts");
-      return;
-    case "ks.review.flashcards":
-      invalidate("flashcards");
-      invalidate("reviewDueCards");
-      invalidate("artifacts");
-      return;
-    default:
-      break;
+  if (invalidateLearningSkillTaskOutputs(qc, skillId)) {
+    return;
   }
 
   if (skillId.startsWith("ks.research.") || scopeKind === "paper" || scopeKind === "research_project") {
@@ -227,6 +184,7 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
     if (scopeKind === "research_project") {
       invalidate("researchCharter");
     }
+    void invalidateHomeDashboard(qc);
     return;
   }
 
@@ -242,6 +200,7 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   invalidate("knowledgeGraph");
   invalidate("planSchedule");
   invalidate("todayTasks");
+  void invalidateHomeDashboard(qc);
 }
 
 /**
@@ -253,6 +212,7 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
     qc.setQueryData<TaskDetailView>(["task", ev.task.id], (old) =>
       old ? { ...old, task: ev.task } : old,
     );
+    void invalidateHomeDashboard(qc);
     return;
   }
 
@@ -265,6 +225,8 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
     void qc.invalidateQueries({ queryKey: ["task", ev.task.id] });
     if (ev.type === "completed") {
       invalidateOutputsForTask(qc, ev.task);
+    } else {
+      void invalidateHomeDashboard(qc);
     }
     return;
   }
@@ -369,6 +331,8 @@ function useTaskEventsListener(): void {
       void qc.invalidateQueries({ queryKey: ["task", task.id] });
       if (task.status === "completed") {
         invalidateOutputsForTask(qc, task);
+      } else {
+        void invalidateHomeDashboard(qc);
       }
     })
       .then((fn) => {
@@ -497,6 +461,7 @@ export function TaskDrawer() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["tasks"] }),
         qc.invalidateQueries({ queryKey: ["task", taskId] }),
+        invalidateHomeDashboard(qc),
       ]);
     } catch (err) {
       setActionError(errorText(err));
@@ -518,6 +483,7 @@ export function TaskDrawer() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["tasks"] }),
         qc.invalidateQueries({ queryKey: ["task", taskId] }),
+        invalidateHomeDashboard(qc),
       ]);
     } catch (err) {
       setActionError(errorText(err));
@@ -537,6 +503,7 @@ export function TaskDrawer() {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ["tasks"] }),
         qc.invalidateQueries({ queryKey: ["task", taskId] }),
+        invalidateHomeDashboard(qc),
       ]);
     } catch (err) {
       setActionError(errorText(err));

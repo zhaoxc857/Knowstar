@@ -1,11 +1,13 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
 import type { Material, MistakeView, TaskView } from "@/lib/ipc";
-import { renderWithProviders } from "@/test/testUtils";
+import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 
 const MATERIALS: Material[] = [
   {
@@ -751,5 +753,83 @@ describe("MistakesPanel", () => {
         "Canonical backend saved note",
       );
     });
+  });
+
+  it("invalidates prereqCheck, todayTasks, planSchedule, homeDashboardSummary, and usage meters on update and photo OCR mutations", async () => {
+    let mistakes: MistakeView[] = [BASE_MISTAKE];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "mistakes_list") return [...mistakes];
+      if (cmd === "knowledge_points_list") return [];
+      if (cmd === "mistake_update_status") {
+        const { req } = args as { req: { mistakeId: string; status?: MistakeView["status"] } };
+        mistakes = mistakes.map((m) =>
+          m.id === req.mistakeId ? { ...m, status: req.status ?? m.status } : m,
+        );
+        return mistakes[0];
+      }
+      if (cmd === "mistake_create_from_image") {
+        const created: MistakeView = {
+          ...BASE_MISTAKE,
+          id: "mis_ocr_sync",
+          stem: "OCR captured mistake",
+        };
+        mistakes = [created, ...mistakes];
+        return {
+          mistake: created,
+          ocrText: "OCR captured mistake",
+          visionUsed: true,
+          warnings: [],
+        };
+      }
+      return undefined;
+    });
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <MistakesPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("mistake-card-mis1");
+
+    // 1. Status update invalidates mistakes, knowledgeGraph, prereqCheck, todayTasks, planSchedule, homeDashboardSummary
+    invalidateSpy.mockClear();
+    fireEvent.change(screen.getByTestId("mistake-status-select-mis1"), {
+      target: { value: "resolved" },
+    });
+    await waitFor(() => {
+      const updateKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey);
+      expect(updateKeys).toContainEqual(["mistakes"]);
+      expect(updateKeys).toContainEqual(["knowledgeGraph"]);
+      expect(updateKeys).toContainEqual(["prereqCheck"]);
+      expect(updateKeys).toContainEqual(["todayTasks"]);
+      expect(updateKeys).toContainEqual(["planSchedule"]);
+      expect(updateKeys).toContainEqual(["homeDashboardSummary"]);
+    });
+
+    // 2. Photo OCR creation also invalidates usageSummary, providerBalance, and questions
+    invalidateSpy.mockClear();
+    fireEvent.change(screen.getByTestId("mistake-photo-path-input"), {
+      target: { value: "C:\\tmp\\sync_check.png" },
+    });
+    fireEvent.click(screen.getByTestId("mistake-photo-submit-btn"));
+    await screen.findByTestId("mistake-card-mis_ocr_sync");
+
+    const photoKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(photoKeys).toContainEqual(["mistakes"]);
+    expect(photoKeys).toContainEqual(["knowledgeGraph"]);
+    expect(photoKeys).toContainEqual(["prereqCheck"]);
+    expect(photoKeys).toContainEqual(["todayTasks"]);
+    expect(photoKeys).toContainEqual(["planSchedule"]);
+    expect(photoKeys).toContainEqual(["homeDashboardSummary"]);
+    expect(photoKeys).toContainEqual(["usageSummary"]);
+    expect(photoKeys).toContainEqual(["providerBalance"]);
+    expect(photoKeys).toContainEqual(["questions"]);
   });
 });

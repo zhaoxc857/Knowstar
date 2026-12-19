@@ -17,6 +17,10 @@ import {
   type QuestionKind,
   type SubjectProfileId,
 } from "@/lib/ipc";
+import {
+  invalidateAfterExamImport,
+  invalidateHomeDashboard,
+} from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
@@ -284,7 +288,10 @@ export function QuestionGeneratorCard({
         },
         (ev) => applyTaskEventToCache(qc, ev),
       );
-      await qc.invalidateQueries({ queryKey: ["tasks"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["tasks"] }),
+        invalidateHomeDashboard(qc),
+      ]);
       openDrawer(task.id);
     } catch (err) {
       setGenError(errorText(err));
@@ -327,11 +334,7 @@ export function QuestionGeneratorCard({
         outLang,
       });
       setImportSuccess(t("practice.examImport.success", { count: res.importedCount }));
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["questions"] }),
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["tasks"] }),
-      ]);
+      await invalidateAfterExamImport(qc);
     } catch (err) {
       setImportError(errorText(err));
     } finally {

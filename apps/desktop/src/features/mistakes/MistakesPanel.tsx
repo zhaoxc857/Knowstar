@@ -35,6 +35,10 @@ import {
   type MistakeView,
   type QuestionSource,
 } from "@/lib/ipc";
+import {
+  invalidateAfterMistakeMutation,
+  invalidateHomeDashboard,
+} from "@/lib/learningCacheSync";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
@@ -212,8 +216,7 @@ export function MistakesPanel({
       setPhotoNotes("");
       setPhotoWarnings(res.warnings ?? []);
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
+        invalidateAfterMistakeMutation(qc, { includeUsage: true }),
         qc.invalidateQueries({ queryKey: ["questions"] }),
       ]);
     },
@@ -235,11 +238,7 @@ export function MistakesPanel({
       }
     },
     onSuccess: async (_saved, req) => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-      ]);
+      await invalidateAfterMistakeMutation(qc);
       if (req.notes !== undefined) {
         setNoteDrafts((prev) => {
           if (!(req.mistakeId in prev)) return prev;
@@ -272,6 +271,8 @@ export function MistakesPanel({
       ),
     onMutate: () => setActionError(null),
     onSuccess: (task) => {
+      void qc.invalidateQueries({ queryKey: ["tasks"] });
+      void invalidateHomeDashboard(qc);
       openDrawer(task.id);
     },
     onError: (err) => setActionError(errorText(err)),
@@ -292,6 +293,8 @@ export function MistakesPanel({
       incPending(setClassifyingById, mistakeId);
     },
     onSuccess: (task) => {
+      void qc.invalidateQueries({ queryKey: ["tasks"] });
+      void invalidateHomeDashboard(qc);
       openDrawer(task.id);
     },
     onError: (err) => setActionError(errorText(err)),
@@ -317,6 +320,8 @@ export function MistakesPanel({
       incPending(setGeneratingVariantById, mistakeId);
     },
     onSuccess: (task) => {
+      void qc.invalidateQueries({ queryKey: ["tasks"] });
+      void invalidateHomeDashboard(qc);
       openDrawer(task.id);
     },
     onError: (err) => setActionError(errorText(err)),

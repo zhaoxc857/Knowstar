@@ -17,6 +17,7 @@ import {
   type QuestionSource,
   type QuestionView,
 } from "@/lib/ipc";
+import { invalidateAfterQuestionBankMutation } from "@/lib/learningCacheSync";
 
 export interface QuestionBankProps {
   questions: QuestionView[];
@@ -62,9 +63,9 @@ export function QuestionBank({
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.questionDelete(id),
     onMutate: () => setDeleteError(null),
-    onSuccess: async () => {
+    onSuccess: async (_data, deletedId) => {
       setDeleteError(null);
-      await qc.invalidateQueries({ queryKey: ["questions"] });
+      await invalidateAfterQuestionBankMutation(qc, deletedId);
     },
     onError: (err) => setDeleteError(errorText(err)),
   });

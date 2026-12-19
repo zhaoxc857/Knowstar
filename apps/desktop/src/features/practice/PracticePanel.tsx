@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { QuestionBank } from "@/features/practice/QuestionBank";
 import { QuestionGeneratorCard } from "@/features/practice/QuestionGeneratorCard";
 import { QuizRunner } from "@/features/practice/QuizRunner";
+import { TransferChallengeCard } from "@/features/practice/TransferChallengeCard";
 import {
   api,
   type KnowledgePointView,
@@ -229,6 +230,14 @@ export function PracticePanel({
             planId={planId}
             materials={materials}
             knowledgePoints={knowledgePoints}
+          />
+          <TransferChallengeCard
+            scopeKind={scopeKind}
+            scopeId={scopeId}
+            courseId={courseId}
+            materialId={materialId}
+            planId={planId}
+            materials={materials}
           />
           <QuestionBank
             questions={questions}
