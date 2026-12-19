@@ -115,8 +115,58 @@ def _encode_png_rgb(width: int, height: int, rgb_bytes: bytes) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
+def _try_render_pymupdf_pixmap(lines: List[str], width: int = 900, height: int = 260):
+    """Render crisp TrueType vector text via PyMuPDF (retained in slimmed sidecar without Pillow)."""
+    try:
+        import pymupdf  # type: ignore
+    except ImportError:
+        return None
+
+    needs_cjk = any("\u4e00" <= ch <= "\u9fff" for line in lines for ch in line)
+    font_candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyh.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+    ]
+    fontfile = next((p for p in font_candidates if os.path.isfile(p) and (not needs_cjk or "arial" not in p.lower() and "dejavu" not in p.lower())), None)
+
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page(width=float(width), height=float(height))
+        fontname = "china-ss" if needs_cjk else "helv"
+        kwargs = {}
+        if fontfile is not None:
+            fontname = "ksfont"
+            kwargs["fontfile"] = fontfile
+        y = 52.0
+        for line in lines:
+            page.insert_text(
+                (30.0, y),
+                line,
+                fontsize=26.0,
+                fontname=fontname,
+                color=(0.04, 0.04, 0.04),
+                **kwargs,
+            )
+            y += 48.0
+        return page.get_pixmap(colorspace=pymupdf.csRGB, alpha=False)
+    finally:
+        doc.close()
+
+
 def _try_render_pillow_png(lines: List[str], width: int = 900, height: int = 260) -> bytes | None:
-    """Use Pillow + system font if available so CJK OCR fixtures are crisp."""
+    """Use PyMuPDF or Pillow + system font so CJK & equation OCR fixtures are crisp."""
+    pix = _try_render_pymupdf_pixmap(lines, width=width, height=height)
+    if pix is not None:
+        return bytes(pix.tobytes("png"))
+
     try:
         from PIL import Image, ImageDraw, ImageFont  # type: ignore
     except ImportError:
@@ -168,7 +218,11 @@ def _try_render_pillow_png(lines: List[str], width: int = 900, height: int = 260
 
 
 def _render_rgb_for_pdf(lines: List[str], width: int = 840, height: int = 240) -> Tuple[int, int, bytes]:
-    """Render crisp Pillow RGB bytes when Pillow is available, falling back to 5x7 bitmap."""
+    """Render crisp PyMuPDF / Pillow RGB bytes when available, falling back to 5x7 bitmap."""
+    pix = _try_render_pymupdf_pixmap(lines, width=width, height=height)
+    if pix is not None:
+        return int(pix.width), int(pix.height), bytes(pix.samples)
+
     png_bytes = _try_render_pillow_png(lines, width=width, height=height)
     if png_bytes is not None:
         from PIL import Image  # type: ignore

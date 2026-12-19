@@ -125,6 +125,32 @@ fn create_preferred_ocr_engine() -> Result<OcrEngine, NativeOcrError> {
     ))
 }
 
+fn try_create_english_ocr_engine() -> Option<OcrEngine> {
+    let available = collect_available_languages().ok()?;
+    for (tag, lang) in &available {
+        let lower = tag.trim().to_ascii_lowercase();
+        if (lower == "en" || lower.starts_with("en-"))
+            && let Ok(engine) = OcrEngine::TryCreateFromLanguage(lang)
+        {
+            return Some(engine);
+        }
+    }
+    None
+}
+
+fn count_cjk_and_ascii(text: &str) -> (usize, usize) {
+    let mut cjk = 0usize;
+    let mut ascii_alnum = 0usize;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphanumeric() {
+            ascii_alnum += 1;
+        }
+    }
+    (cjk, ascii_alnum)
+}
+
 pub(super) fn is_native_ocr_available() -> bool {
     match collect_available_languages() {
         Ok(langs) if !langs.is_empty() => true,
@@ -191,7 +217,32 @@ pub(super) fn recognize_image_native(
         ))
     })?;
 
-    let async_op = engine.RecognizeAsync(&bgra_bitmap).map_err(|e| {
+    let primary_out = run_winrt_engine(&engine, &bgra_bitmap, &decoded, page)?;
+    let (primary_cjk, primary_ascii) = count_cjk_and_ascii(&primary_out.text);
+
+    // When the image contains no real CJK words (<= 1 isolated CJK glyph hallucinated from
+    // thin Latin/math strokes), re-run with the dedicated English WinRT recognizer if available
+    // so Latin words, digits, and equations (`2x + 5 = 17`) are recognized with native precision.
+    if primary_cjk <= 1
+        && let Some(en_engine) = try_create_english_ocr_engine()
+        && let Ok(en_out) = run_winrt_engine(&en_engine, &bgra_bitmap, &decoded, page)
+    {
+        let (_, en_ascii) = count_cjk_and_ascii(&en_out.text);
+        if en_ascii >= primary_ascii && !en_out.text.trim().is_empty() {
+            return Ok(en_out);
+        }
+    }
+
+    Ok(primary_out)
+}
+
+fn run_winrt_engine(
+    engine: &OcrEngine,
+    bgra_bitmap: &SoftwareBitmap,
+    decoded: &super::DecodedOcrImage,
+    page: u32,
+) -> Result<OcrPageOutput, NativeOcrError> {
+    let async_op = engine.RecognizeAsync(bgra_bitmap).map_err(|e| {
         NativeOcrError::EngineFailed(format!("WinRT OcrEngine::RecognizeAsync failed: {e}"))
     })?;
     let ocr_result = async_op.join().map_err(|e| {

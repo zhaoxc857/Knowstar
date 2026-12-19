@@ -495,8 +495,8 @@ mod tests {
     use crate::llm::gateway::LlmGateway;
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
-        DocTree, EmbedParams, EmbedResponse, OcrParams, OcrResponse, ParseParams, SidecarClient,
-        SidecarInfo, SidecarProgress,
+        DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient, SidecarInfo,
+        SidecarProgress,
     };
     use crate::state::AppState;
     use futures_util::future::BoxFuture;
@@ -513,16 +513,7 @@ mod tests {
         ) -> BoxFuture<'_, AppResult<DocTree>> {
             Box::pin(async { unreachable!() })
         }
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            Box::pin(async { unreachable!() })
-        }
         fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
-            Box::pin(async { unreachable!() })
-        }
-        fn export_anki(
-            &self,
-            _params: crate::sidecar::ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
             Box::pin(async { unreachable!() })
         }
     }

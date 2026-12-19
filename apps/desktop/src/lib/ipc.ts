@@ -4,7 +4,20 @@
 import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { TauriCommandName } from "@/lib/generated/commandRegistry";
+import {
+  exportCancelDownload,
+  exportDownloadTools,
+  type ExportToolDownloadProgress,
+  type ExportToolName,
+} from "@/lib/exportToolsIpc";
 import type { Lang } from "@/i18n";
+
+export {
+  exportCancelDownload,
+  exportDownloadTools,
+  type ExportToolDownloadProgress,
+  type ExportToolName,
+};
 
 export function invokeCommand<T>(
   cmd: TauriCommandName,
@@ -414,6 +427,11 @@ export const api = {
         : { req },
     ),
   exportCheckTools: () => invoke<ExportToolsStatus>("export_check_tools"),
+  exportDownloadTools: (
+    params?: { tools?: ExportToolName[]; force?: boolean },
+    onProgress?: (ev: ExportToolDownloadProgress) => void,
+  ) => exportDownloadTools(params, onProgress),
+  exportCancelDownload: () => exportCancelDownload(),
   obsidianPushArtifacts: (req: ObsidianPushRequest) =>
     invoke<ObsidianPushResult>("obsidian_push_artifacts", { req }),
   obsidianVaultListNotes: (params?: { vaultPath?: string | null; courseId?: string | null }) =>

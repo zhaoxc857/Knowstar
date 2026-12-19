@@ -26,7 +26,6 @@ use crate::error::{AppError, AppResult};
 
 pub(crate) const MISSING_WINDOWS_OCR_PACK_MESSAGE: &str = "Windows OCR language pack is not installed. Install Chinese/English OCR under Windows Settings → Time & language → Language & region (or configure a Vision LLM in Settings → Models).";
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OcrLineBlock {
     pub text: String,
@@ -35,7 +34,6 @@ pub struct OcrLineBlock {
     pub confidence: f64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OcrPageOutput {
     pub page: u32,
@@ -47,7 +45,6 @@ pub struct OcrPageOutput {
 
 impl OcrPageOutput {
     /// Builds a structured `OcrPageOutput` from verbatim Vision LLM transcription text.
-    #[allow(dead_code)]
     pub fn from_vision_text(
         page: u32,
         text: String,
@@ -93,7 +90,6 @@ impl OcrPageOutput {
 
 /// Metadata emitted by `sidecar/ks_sidecar/parsers.py` in `pending_ocr_pages`
 /// for scanned or garbled PDF pages staged as 150-DPI PNGs.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingOcrPage {
     pub page: u32,
@@ -106,7 +102,6 @@ pub struct PendingOcrPage {
     pub replace_native_garbled: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeOcrError {
     FileNotFound(String),
@@ -119,7 +114,6 @@ pub enum NativeOcrError {
 impl NativeOcrError {
     /// Returns `true` when OS native OCR cannot run due to missing language packs
     /// or absent OS OCR runtime (triggering Vision LLM fallback when configured).
-    #[allow(dead_code)]
     pub fn is_unavailable(&self) -> bool {
         matches!(
             self,
@@ -127,7 +121,6 @@ impl NativeOcrError {
         )
     }
 
-    #[allow(dead_code)]
     pub fn into_app_error(self) -> AppError {
         match self {
             Self::FileNotFound(path) => AppError::file_not_found(&path),
@@ -203,6 +196,12 @@ pub(crate) fn decode_image_rgba_for_ocr(
                 (orig_width as f64) / (new_w as f64),
                 (orig_height as f64) / (new_h as f64),
             )
+        }
+        _ if orig_width.min(orig_height) < 300 && orig_width.max(orig_height) <= 1200 => {
+            let new_w = orig_width.saturating_mul(2);
+            let new_h = orig_height.saturating_mul(2);
+            let upscaled = dyn_img.resize_exact(new_w, new_h, FilterType::Triangle);
+            (upscaled, 0.5, 0.5)
         }
         _ => (dyn_img, 1.0, 1.0),
     };
@@ -440,7 +439,6 @@ pub(crate) fn parse_tesseract_tsv(
 
 /// Returns `true` when the current OS has a ready native local OCR engine
 /// (Windows WinRT OCR pack installed, macOS Vision framework, or Linux `tesseract` on `PATH`).
-#[allow(dead_code)]
 pub fn is_native_ocr_available() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -462,7 +460,6 @@ pub fn is_native_ocr_available() -> bool {
 
 /// Runs synchronous OS native OCR on `path` (call directly on a blocking worker or via
 /// [`recognize_image_native_async`] / [`recognize_image_with_vision_fallback`]).
-#[allow(dead_code)]
 pub fn recognize_image_native(path: &Path, page: u32) -> Result<OcrPageOutput, NativeOcrError> {
     #[cfg(target_os = "windows")]
     {
@@ -511,7 +508,6 @@ pub async fn recognize_image_native_async(
 ///     `AppError::ocr_failed`.
 /// - When native OCR fails due to missing/corrupt input (`FileNotFound`, `DecodeFailed`), returns
 ///   the structured `AppError` immediately without invoking `vision_fallback`.
-#[allow(dead_code)]
 pub async fn recognize_image_with_vision_fallback<F, Fut>(
     path: &Path,
     page: u32,
@@ -527,7 +523,6 @@ where
 
 /// Testable coordinator accepting a custom synchronous native OCR function alongside the async
 /// Vision LLM fallback closure.
-#[allow(dead_code)]
 pub async fn recognize_with_native_and_vision_fallback<N, F, Fut>(
     path: &Path,
     page: u32,
@@ -563,6 +558,31 @@ where
         },
         Err(other_err) => Err(other_err.into_app_error()),
     }
+}
+
+/// Returns `true` when either OS native OCR or a configured multimodal Vision LLM is ready.
+pub fn is_ocr_ready(state: &crate::state::AppState) -> bool {
+    is_native_ocr_available()
+        || crate::llm::vision_bridge::has_configured_vision_model(&state.db, state.secrets.as_ref())
+}
+
+/// Recognizes text on `path` for `state` using OS native OCR first and seamlessly falling back
+/// to the configured multimodal Vision LLM when native OS OCR is unavailable.
+pub async fn recognize_image_for_state(
+    state: &crate::state::AppState,
+    path: &Path,
+    page: u32,
+) -> AppResult<OcrPageOutput> {
+    recognize_image_with_vision_fallback(path, page, || {
+        crate::llm::vision_bridge::transcribe_image_ocr(
+            &state.llm,
+            &state.db,
+            state.secrets.as_ref(),
+            path,
+            page,
+        )
+    })
+    .await
 }
 
 fn round2(val: f64) -> f64 {
@@ -765,7 +785,6 @@ fn detect_pdf_doctree_lang(text: &str) -> Option<&'static str> {
 /// value, scaling pixel bounding boxes back to PDF point coordinates, replacing garbled native
 /// text layers when `replace_native_garbled` is set, and promoting generic `"Page N"` section
 /// titles to the first clean `< 80` character OCR heading line.
-#[allow(dead_code)]
 pub fn inject_pdf_ocr_pages(doctree: &mut Value, pages: &[(PendingOcrPage, OcrPageOutput)]) {
     if pages.is_empty() {
         return;

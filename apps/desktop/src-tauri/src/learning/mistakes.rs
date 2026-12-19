@@ -16,7 +16,6 @@ use crate::export::{ExportFormat, ExportResult, docx, html, markdown, pdf};
 use crate::learning::practice::{QuestionView, question_get};
 use crate::llm::vision_bridge::analyze_mistake_image_with_sidecar;
 use crate::settings::get_settings;
-use crate::sidecar::{OcrImageInput, OcrParams};
 use crate::state::AppState;
 use crate::tasks::chunks_resolve;
 use crate::tasks::runner::start_skill_task_bg_with_params;
@@ -776,23 +775,10 @@ pub async fn mistake_create_from_image(
     let dest_str = canonical_dest.to_string_lossy().into_owned();
     let mut warnings: Vec<String> = Vec::new();
 
-    let ocr_text = match state
-        .sidecar
-        .ocr(OcrParams {
-            images: vec![OcrImageInput {
-                path: dest_str.clone(),
-                page: Some(1),
-            }],
-        })
-        .await
-    {
-        Ok(resp) => resp
-            .results
-            .first()
-            .map(|r| r.text.trim().to_string())
-            .unwrap_or_default(),
+    let ocr_text = match crate::ocr::recognize_image_for_state(state, &canonical_dest, 1).await {
+        Ok(out) => out.text.trim().to_string(),
         Err(err) => {
-            log::warn!("Sidecar OCR failed for mistake image: {}", err.message);
+            log::warn!("Native/Vision OCR failed for mistake image: {}", err.message);
             warnings.push("ocr_failed_fallback".to_string());
             String::new()
         }

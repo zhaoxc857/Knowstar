@@ -20,8 +20,7 @@ use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provi
 use crate::secrets::MemoryStore;
 use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
 use crate::sidecar::{
-    DocTree, EmbedParams, EmbedResponse, OcrParams, OcrResponse, ParseParams, SidecarClient,
-    SidecarInfo, SidecarProgress,
+    DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
 };
 use crate::state::AppState;
 use crate::tutor::citations::{
@@ -75,10 +74,6 @@ impl SidecarClient for MockTutorSidecar {
         unreachable!()
     }
 
-    fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, crate::error::AppResult<OcrResponse>> {
-        unreachable!()
-    }
-
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, crate::error::AppResult<EmbedResponse>> {
         let fail = self.fail_embed;
         Box::pin(async move {
@@ -91,13 +86,6 @@ impl SidecarClient for MockTutorSidecar {
                 dim: EMBEDDING_DIM,
             })
         })
-    }
-
-    fn export_anki(
-        &self,
-        _params: crate::sidecar::ExportAnkiParams,
-    ) -> BoxFuture<'_, crate::error::AppResult<crate::sidecar::ExportAnkiResponse>> {
-        Box::pin(async { unreachable!() })
     }
 }
 

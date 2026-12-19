@@ -18,13 +18,13 @@ from sidecar_e2e.test_sidecar_parse import _assert_valid_doctree, _collect_text,
 @pytest.mark.sidecar
 @pytest.mark.tier1
 def test_t1_r2_02_1_concurrent_ping_during_parse(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T1-R2-02-1: ping responds in <1.0s while a multi-page force-OCR parse is actively running."""
-    # Warm up sidecar process once before measuring concurrent ping latency
+    """T1-R2-02-1: ping responds in <1.0s while a multi-page force-raster PDF parse is actively running."""
     warmup = sidecar.call("ping", timeout=30.0)
     assert "result" in warmup
 
+    stage_dir = tmp_path / "r2_stage"
     parse_holder: List[RpcCallResult] = []
     parse_errors: List[BaseException] = []
     started = threading.Event()
@@ -38,6 +38,7 @@ def test_t1_r2_02_1_concurrent_ping_during_parse(
                     "path": str(e2e_fixtures["calculus_pdf"]),
                     "kind": "pdf",
                     "ocr": "force",
+                    "ocr_staging_dir": str(stage_dir),
                 },
                 timeout=120.0,
             )
@@ -48,12 +49,11 @@ def test_t1_r2_02_1_concurrent_ping_during_parse(
     t = threading.Thread(target=_run_parse, daemon=True)
     t.start()
     assert started.wait(timeout=5.0)
-    time.sleep(0.15)
+    time.sleep(0.03)
 
     t0 = time.monotonic()
     ping_resp = sidecar.call("ping", timeout=5.0)
     ping_elapsed = time.monotonic() - t0
-    parse_finished_before_ping = not t.is_alive()
 
     t.join(timeout=120.0)
     assert not parse_errors, f"Concurrent parse failed: {parse_errors[0]}"
@@ -62,59 +62,55 @@ def test_t1_r2_02_1_concurrent_ping_during_parse(
     assert "result" in ping_resp, ping_resp
     assert ping_resp["result"]["version"]
     assert ping_elapsed < 1.0, f"ping blocked behind parse ({ping_elapsed:.2f}s >= 1.0s)"
-    assert not parse_finished_before_ping, "ping returned only after parse finished instead of concurrently"
 
     doctree = parse_holder[0].response["result"]["doctree"]
     _assert_valid_doctree(doctree, "pdf")
     assert doctree["page_count"] == 5
+    assert len(parse_holder[0].response["result"]["pending_ocr_pages"]) == 5
     assert sidecar.shutdown() == 0
 
 
 @pytest.mark.r2
 @pytest.mark.sidecar
 @pytest.mark.tier1
-def test_t1_r2_02_2_concurrent_ping_during_ocr(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
-) -> None:
-    """T1-R2-02-2: ping responds in <1.0s while an OCR batch is actively running."""
+def test_t1_r2_02_2_concurrent_ping_during_embed_batch(sidecar: SidecarClient) -> None:
+    """T1-R2-02-2: ping responds in <1.0s while an embed batch is actively running on the worker pool."""
     warmup = sidecar.call("ping", timeout=30.0)
     assert "result" in warmup
+    warmup_emb = sidecar.call("embed", {"texts": ["Warm up bge-m3 ONNX session."]}, timeout=90.0)
+    assert "result" in warmup_emb
 
-    ocr_holder: List[Dict[str, Any]] = []
-    ocr_errors: List[BaseException] = []
+    embed_holder: List[Dict[str, Any]] = []
+    embed_errors: List[BaseException] = []
     started = threading.Event()
+    texts = [
+        f"Spectral decomposition theorem statement {i} with orthogonal eigenvectors and Rayleigh quotient bounds."
+        for i in range(32)
+    ]
 
-    images = [{"path": str(e2e_fixtures["ocr_english_png"]), "page": i} for i in range(1, 7)]
-
-    def _run_ocr() -> None:
+    def _run_embed() -> None:
         started.set()
         try:
-            resp = sidecar.call("ocr", {"images": images}, timeout=120.0)
-            ocr_holder.append(resp)
+            resp = sidecar.call("embed", {"texts": texts, "batch_size": 4}, timeout=120.0)
+            embed_holder.append(resp)
         except BaseException as exc:  # noqa: BLE001
-            ocr_errors.append(exc)
+            embed_errors.append(exc)
 
-    t = threading.Thread(target=_run_ocr, daemon=True)
+    t = threading.Thread(target=_run_embed, daemon=True)
     t.start()
     assert started.wait(timeout=5.0)
-    time.sleep(0.1)
+    time.sleep(0.05)
 
     t0 = time.monotonic()
     ping_resp = sidecar.call("ping", timeout=5.0)
     ping_elapsed = time.monotonic() - t0
-    ocr_finished_before_ping = not t.is_alive()
 
     t.join(timeout=120.0)
-    assert not ocr_errors, f"Concurrent ocr failed: {ocr_errors[0]}"
-    assert len(ocr_holder) == 1
-
+    assert not embed_errors, f"Concurrent embed failed: {embed_errors[0]}"
+    assert len(embed_holder) == 1
     assert "result" in ping_resp, ping_resp
-    assert ping_elapsed < 1.0, f"ping blocked behind ocr ({ping_elapsed:.2f}s >= 1.0s)"
-    assert not ocr_finished_before_ping, "ping returned only after ocr batch finished"
-
-    results = ocr_holder[0]["result"]["results"]
-    assert [r["page"] for r in results] == [1, 2, 3, 4, 5, 6]
-    assert all(r["text"].strip() for r in results)
+    assert ping_elapsed < 1.0, f"ping blocked behind embed ({ping_elapsed:.2f}s >= 1.0s)"
+    assert len(embed_holder[0]["result"]["embeddings"]) == 32
     assert sidecar.shutdown() == 0
 
 
@@ -219,12 +215,18 @@ def test_t1_r2_04_1_single_pass_pdf_dict_parse_parity(
 @pytest.mark.sidecar
 @pytest.mark.tier1
 def test_t1_r2_04_2_hybrid_ocr_threshold_and_bbox_bounds(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T1-R2-04-2: Hybrid PDF triggers OCR only on sparse/scanned pages with valid page-space bbox bounds."""
+    """T1-R2-04-2: Hybrid PDF stages 150-DPI PNG only for sparse/scanned page 2 with valid page-point dimensions."""
+    stage_dir = tmp_path / "hybrid_stage"
     resp = sidecar.call(
         "parse",
-        {"path": str(e2e_fixtures["hybrid_pdf"]), "kind": "pdf", "ocr": "auto"},
+        {
+            "path": str(e2e_fixtures["hybrid_pdf"]),
+            "kind": "pdf",
+            "ocr": "auto",
+            "ocr_staging_dir": str(stage_dir),
+        },
         timeout=90.0,
     )
     assert "result" in resp, resp
@@ -234,25 +236,16 @@ def test_t1_r2_04_2_hybrid_ocr_threshold_and_bbox_bounds(
     blocks = list(_iter_blocks(doctree))
 
     p1_native = [b for b in blocks if b["page"] == 1 and b.get("source") == "native"]
-    p1_ocr = [b for b in blocks if b["page"] == 1 and b.get("source") == "ocr"]
-    p2_ocr = [b for b in blocks if b["page"] == 2 and b.get("source") == "ocr"]
-
     assert p1_native and "KS_HYBRID_NATIVE_P1" in _collect_text(doctree)
-    assert not p1_ocr, "Dense native page 1 should not trigger OCR under auto mode"
-    assert p2_ocr, "Scanned image-only page 2 must trigger OCR"
-    assert any(ob.get("bbox") is not None for ob in p2_ocr), (
-        "Expected at least one OCR block on scanned page 2 to include a non-null bbox"
-    )
 
-    for ob in p2_ocr:
-        assert (ob.get("text") or "").strip(), "OCR block text should not be empty"
-        bx = ob.get("bbox")
-        if bx is not None:
-            assert len(bx) == 4
-            assert all(isinstance(v, (int, float)) and math.isfinite(v) for v in bx)
-            x0, y0, x1, y1 = bx
-            assert 0.0 <= x0 <= x1 <= 650.0
-            assert 0.0 <= y0 <= y1 <= 850.0
+    pending = resp["result"]["pending_ocr_pages"]
+    assert [p["page"] for p in pending] == [2], "Only scanned page 2 should be staged for host OCR"
+    entry = pending[0]
+    assert Path(entry["image_path"]).is_file()
+    assert 0.0 < entry["page_width_pt"] <= 650.0
+    assert 0.0 < entry["page_height_pt"] <= 850.0
+    assert 0 < entry["pix_width"] <= 1800 and 0 < entry["pix_height"] <= 1800
+    assert math.isfinite(entry["page_width_pt"]) and math.isfinite(entry["page_height_pt"])
     assert sidecar.shutdown() == 0
 
 

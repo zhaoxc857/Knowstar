@@ -50,18 +50,6 @@ pub struct ModelDownloadResult {
     pub files: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreparedVisionImage {
-    pub data_base64: String,
-    pub mime: String,
-    #[serde(default)]
-    pub width: u32,
-    #[serde(default)]
-    pub height: u32,
-    #[serde(default)]
-    pub downscaled: bool,
-}
-
 fn deserialize_rpc_id<'de, D>(deserializer: D) -> Result<u64, D::Error>
 where
     D: Deserializer<'de>,
@@ -106,6 +94,8 @@ pub struct ParseParams {
     pub slides_out_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images_out_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ocr_staging_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_hint: Option<String>,
 }
@@ -159,39 +149,8 @@ pub struct DocTree {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParseResponse {
     pub doctree: DocTree,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OcrImageInput {
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub page: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OcrParams {
-    pub images: Vec<OcrImageInput>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OcrBlock {
-    pub text: String,
-    pub bbox: [f64; 4],
-    pub confidence: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OcrPageResult {
     #[serde(default)]
-    pub page: Option<i32>,
-    pub text: String,
-    #[serde(default)]
-    pub blocks: Vec<OcrBlock>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OcrResponse {
-    pub results: Vec<OcrPageResult>,
+    pub pending_ocr_pages: Vec<crate::ocr::PendingOcrPage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,42 +166,6 @@ pub struct EmbedResponse {
     pub dim: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RerankParams {
-    pub query: String,
-    pub documents: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RerankResponse {
-    pub scores: Vec<f64>,
-    #[serde(default)]
-    pub used_model: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportAnkiCard {
-    pub front: String,
-    pub back: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deck: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExportAnkiParams {
-    pub title: String,
-    pub cards: Vec<ExportAnkiCard>,
-    pub output_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportAnkiResponse {
-    pub path: String,
-    pub card_count: usize,
-}
-
 pub trait SidecarClient: Send + Sync {
     fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>>;
 
@@ -252,48 +175,28 @@ pub trait SidecarClient: Send + Sync {
         progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
     ) -> BoxFuture<'_, AppResult<DocTree>>;
 
-    fn ocr(&self, params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>>;
-
-    fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>>;
-
-    fn rerank(&self, _params: RerankParams) -> BoxFuture<'_, AppResult<RerankResponse>> {
-        Box::pin(async {
-            Ok(RerankResponse {
-                scores: Vec::new(),
-                used_model: false,
+    fn parse_with_pending_ocr(
+        &self,
+        params: ParseParams,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<ParseResponse>> {
+        Box::pin(async move {
+            let doctree = self.parse(params, progress_tx).await?;
+            Ok(ParseResponse {
+                doctree,
+                pending_ocr_pages: Vec::new(),
             })
         })
     }
 
-    fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>>;
+    fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>>;
 
     fn embed_cache_epoch(&self) -> u64 {
         0
     }
 
-    fn prepare_vision_image(
-        &self,
-        _path: String,
-        _max_dim: u32,
-    ) -> BoxFuture<'_, AppResult<Option<PreparedVisionImage>>> {
-        Box::pin(async { Ok(None) })
-    }
-
     fn shutdown(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async { Ok(()) })
-    }
-
-    fn download_models(
-        &self,
-        _only: Option<String>,
-        _force: bool,
-        _progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
-    ) -> BoxFuture<'_, AppResult<ModelDownloadResult>> {
-        Box::pin(async {
-            Err(AppError::sidecar_unavailable(
-                "download_models is not supported by mock SidecarClient",
-            ))
-        })
     }
 }
 
@@ -547,39 +450,6 @@ impl SidecarManager {
         let val = self.call("ping", Value::Object(Default::default())).await?;
         serde_json::from_value(val).map_err(|e| {
             AppError::sidecar_unavailable(format!("Invalid sidecar ping response: {e}"))
-        })
-    }
-
-    pub async fn download_models(
-        &self,
-        only: Option<String>,
-        force: bool,
-        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
-    ) -> AppResult<ModelDownloadResult> {
-        let target_only = only
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "all".to_string());
-        if !matches!(target_only.as_str(), "all" | "bge-m3" | "rapidocr") {
-            return Err(AppError::invalid_input(format!(
-                "Invalid model target '{target_only}': expected 'all', 'bge-m3', or 'rapidocr'"
-            )));
-        }
-        let models_dir = self
-            .data_dir
-            .as_ref()
-            .map(|d| d.join("models").to_string_lossy().to_string());
-        let params = serde_json::json!({
-            "models_dir": models_dir,
-            "only": target_only,
-            "force": force,
-        });
-        let val = self
-            .call_with_options("download_models", params, LONG_RPC_IDLE_TIMEOUT, progress_tx)
-            .await?;
-        self.embed_epoch.fetch_add(1, Ordering::Relaxed);
-        serde_json::from_value(val).map_err(|e| {
-            AppError::sidecar_unavailable(format!("Invalid sidecar download_models response: {e}"))
         })
     }
 
@@ -1050,40 +920,29 @@ impl SidecarClient for SidecarManager {
         Box::pin(async move { SidecarManager::shutdown(self).await })
     }
 
-    fn download_models(
-        &self,
-        only: Option<String>,
-        force: bool,
-        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
-    ) -> BoxFuture<'_, AppResult<ModelDownloadResult>> {
-        Box::pin(async move { SidecarManager::download_models(self, only, force, progress_tx).await })
-    }
-
     fn parse(
         &self,
         params: ParseParams,
         progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
     ) -> BoxFuture<'_, AppResult<DocTree>> {
         Box::pin(async move {
-            let val = serde_json::to_value(params)?;
-            let res = self
-                .call_with_options("parse", val, LONG_RPC_IDLE_TIMEOUT, progress_tx)
-                .await?;
-            let parsed: ParseResponse = serde_json::from_value(res).map_err(|e| {
-                AppError::parse_failed(format!("Invalid sidecar parse response: {e}"))
-            })?;
+            let parsed = self.parse_with_pending_ocr(params, progress_tx).await?;
             Ok(parsed.doctree)
         })
     }
 
-    fn ocr(&self, params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
+    fn parse_with_pending_ocr(
+        &self,
+        params: ParseParams,
+        progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
+    ) -> BoxFuture<'_, AppResult<ParseResponse>> {
         Box::pin(async move {
             let val = serde_json::to_value(params)?;
             let res = self
-                .call_with_options("ocr", val, LONG_RPC_IDLE_TIMEOUT, None)
+                .call_with_options("parse", val, LONG_RPC_IDLE_TIMEOUT, progress_tx)
                 .await?;
             serde_json::from_value(res)
-                .map_err(|e| AppError::ocr_failed(format!("Invalid sidecar ocr response: {e}")))
+                .map_err(|e| AppError::parse_failed(format!("Invalid sidecar parse response: {e}")))
         })
     }
 
@@ -1098,50 +957,8 @@ impl SidecarClient for SidecarManager {
         })
     }
 
-    fn rerank(&self, params: RerankParams) -> BoxFuture<'_, AppResult<RerankResponse>> {
-        Box::pin(async move {
-            let val = serde_json::to_value(params)?;
-            let res = self
-                .call_with_options("rerank", val, Duration::from_secs(60), None)
-                .await?;
-            serde_json::from_value(res).map_err(|e| {
-                AppError::sidecar_unavailable(format!("Invalid sidecar rerank response: {e}"))
-            })
-        })
-    }
-
-    fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
-        Box::pin(async move {
-            let val = serde_json::to_value(params)?;
-            let res = self
-                .call_with_options("export_anki", val, LONG_RPC_IDLE_TIMEOUT, None)
-                .await?;
-            serde_json::from_value(res).map_err(|e| {
-                AppError::export_failed(format!("Invalid sidecar export_anki response: {e}"))
-            })
-        })
-    }
-
     fn embed_cache_epoch(&self) -> u64 {
         self.embed_epoch.load(Ordering::Relaxed)
-    }
-
-    fn prepare_vision_image(
-        &self,
-        path: String,
-        max_dim: u32,
-    ) -> BoxFuture<'_, AppResult<Option<PreparedVisionImage>>> {
-        Box::pin(async move {
-            let val = serde_json::json!({
-                "path": path,
-                "max_dim": max_dim,
-            });
-            let res = self.call("prepare_image", val).await?;
-            let parsed: PreparedVisionImage = serde_json::from_value(res).map_err(|e| {
-                AppError::sidecar_unavailable(format!("Invalid sidecar prepare_image response: {e}"))
-            })?;
-            Ok(Some(parsed))
-        })
     }
 }
 
@@ -1583,7 +1400,7 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn ping_parses_execution_provider_and_rerank_rpc_roundtrips() {
+    async fn ping_parses_execution_provider_and_parse_pending_ocr_pages_roundtrips() {
         let script = r#"
 import sys, json
 for line in sys.stdin:
@@ -1598,10 +1415,20 @@ for line in sys.stdin:
             "reranker_ready": True
         }
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
-    elif m == "rerank":
-        docs = req["params"]["documents"]
-        scores = [0.95 if "eigen" in d else 0.12 for d in docs]
-        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"scores": scores, "used_model": True}}), flush=True)
+    elif m == "parse":
+        res = {
+            "doctree": {"title": "ScanDoc", "kind": "pdf", "page_count": 1, "sections": [], "warnings": []},
+            "pending_ocr_pages": [{
+                "page": 1,
+                "image_path": req["params"].get("ocr_staging_dir", "") + "/ocr_page_1.png",
+                "page_width_pt": 595.0,
+                "page_height_pt": 842.0,
+                "pix_width": 1240,
+                "pix_height": 1754,
+                "replace_native_garbled": False
+            }]
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
 "#;
         let script_owned = script.to_string();
         let mgr = SidecarManager::with_command_builder(Box::new(move || {
@@ -1612,16 +1439,19 @@ for line in sys.stdin:
         assert_eq!(info.execution_provider.as_deref(), Some("DmlExecutionProvider"));
         assert_eq!(info.reranker_ready, Some(true));
 
-        let rr = SidecarClient::rerank(
+        let parsed = SidecarClient::parse_with_pending_ocr(
             &mgr,
-            RerankParams {
-                query: "eigenvalue".to_string(),
-                documents: vec!["unrelated".to_string(), "eigenvalue proof".to_string()],
+            ParseParams {
+                path: "scan.pdf".to_string(),
+                ocr_staging_dir: Some("/tmp/stage".to_string()),
+                ..Default::default()
             },
+            None,
         )
         .await
         .unwrap();
-        assert!(rr.used_model);
-        assert_eq!(rr.scores, vec![0.12, 0.95]);
+        assert_eq!(parsed.doctree.title, "ScanDoc");
+        assert_eq!(parsed.pending_ocr_pages.len(), 1);
+        assert_eq!(parsed.pending_ocr_pages[0].page, 1);
     }
 }

@@ -245,8 +245,8 @@ mod tests {
     use crate::llm::gateway::LlmGateway;
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
-        DocTree, EmbedParams, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrParams,
-        OcrResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+        DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient, SidecarInfo,
+        SidecarProgress,
     };
 
     struct DummySidecar;
@@ -264,18 +264,7 @@ mod tests {
             Box::pin(async { Err(AppError::sidecar_unavailable("not used in unit test")) })
         }
 
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            Box::pin(async { Err(AppError::sidecar_unavailable("not used in unit test")) })
-        }
-
         fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
-            Box::pin(async { Err(AppError::sidecar_unavailable("not used in unit test")) })
-        }
-
-        fn export_anki(
-            &self,
-            _params: ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
             Box::pin(async { Err(AppError::sidecar_unavailable("not used in unit test")) })
         }
     }

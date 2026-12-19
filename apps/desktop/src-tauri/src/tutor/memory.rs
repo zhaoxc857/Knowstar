@@ -1766,8 +1766,7 @@ mod tests {
         use crate::llm::gateway::LlmGateway;
         use crate::secrets::MemoryStore;
         use crate::sidecar::{
-            DocTree, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrParams, OcrResponse,
-            ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+            DocTree, EmbedResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
         };
 
         struct MemoryEmbedSidecar {
@@ -1798,9 +1797,6 @@ mod tests {
             ) -> BoxFuture<'_, AppResult<DocTree>> {
                 unreachable!()
             }
-            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-                unreachable!()
-            }
             fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
                 let fail = self.fail;
                 Box::pin(async move {
@@ -1812,12 +1808,6 @@ mod tests {
                         dim: EMBEDDING_DIM,
                     })
                 })
-            }
-            fn export_anki(
-                &self,
-                _params: ExportAnkiParams,
-            ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
-                unreachable!()
             }
         }
 

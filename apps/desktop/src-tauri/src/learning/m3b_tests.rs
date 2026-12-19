@@ -13,7 +13,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::ZipArchive;
 
 use crate::db::{now_millis, open_db};
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::export::ExportFormat;
 use crate::export::anki::{AnkiExportFormat, ExportAnkiRequest, export_anki};
 use crate::export::mindmap::{ExportMindmapRequest, MindmapFormat, export_mindmap};
@@ -33,17 +33,14 @@ use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provi
 use crate::secrets::MemoryStore;
 use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
 use crate::sidecar::{
-    DocTree, EmbedParams, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrPageResult,
-    OcrParams, OcrResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+    DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
 };
 use crate::skills::seed_builtin_skills;
 use crate::state::AppState;
 use crate::tasks::{RunSkillRequest, TaskStatus, noop_emitter, run_skill_task_to_completion};
 
-struct M3bMockSidecar {
-    ocr_text: String,
-    fail_ocr: bool,
-}
+#[derive(Default)]
+struct M3bMockSidecar;
 
 impl SidecarClient for M3bMockSidecar {
     fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
@@ -64,39 +61,12 @@ impl SidecarClient for M3bMockSidecar {
         Box::pin(async { unreachable!() })
     }
 
-    fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-        let fail = self.fail_ocr;
-        let txt = self.ocr_text.clone();
-        Box::pin(async move {
-            if fail {
-                return Err(AppError::ocr_failed("mock ocr failed"));
-            }
-            Ok(OcrResponse {
-                results: vec![OcrPageResult {
-                    page: Some(1),
-                    text: txt,
-                    blocks: vec![],
-                }],
-            })
-        })
-    }
-
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
         Box::pin(async move {
             let embeddings = params.texts.iter().map(|_| vec![0.0_f32; 1024]).collect();
             Ok(EmbedResponse {
                 embeddings,
                 dim: 1024,
-            })
-        })
-    }
-
-    fn export_anki(&self, params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
-        Box::pin(async move {
-            std::fs::write(&params.output_path, b"PK\x03\x04mock-apkg").unwrap();
-            Ok(ExportAnkiResponse {
-                path: params.output_path,
-                card_count: params.cards.len(),
             })
         })
     }
@@ -245,18 +215,13 @@ async fn photo_ocr_vision_bridge_and_ocr_only_fallback_work_safely() {
     seed_builtin_skills(&conn).unwrap();
     let (course_id, _, _, _, kp2_id) = seed_course_with_kps_and_chunks(&conn);
 
+    let ocr_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../sidecar/tests/fixtures/ocr_sample.png");
     let img_path = dir.path().join("sample_mistake.png");
-    std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+    std::fs::copy(&ocr_fixture, &img_path).unwrap();
 
-    // 1. OCR-only fallback when no vision model is configured
-    let state_ocr_only = build_state_with_sidecar(
-        conn,
-        dir.path(),
-        Arc::new(M3bMockSidecar {
-            ocr_text: "Find d/dx (x^3)".to_string(),
-            fail_ocr: false,
-        }),
-    );
+    // 1. OS Native OCR fallback when no vision model is configured
+    let state_ocr_only = build_state_with_sidecar(conn, dir.path(), Arc::new(M3bMockSidecar));
 
     let res_ocr = mistake_create_from_image(
         &state_ocr_only,
@@ -272,7 +237,13 @@ async fn photo_ocr_vision_bridge_and_ocr_only_fallback_work_safely() {
 
     assert!(!res_ocr.vision_used);
     assert_eq!(res_ocr.warnings, vec!["vision_skipped_ocr_only".to_string()]);
-    assert_eq!(res_ocr.mistake.stem, "Find d/dx (x^3)");
+    assert!(
+        res_ocr.mistake.stem.to_ascii_uppercase().contains("KNOWSTAR")
+            || res_ocr.mistake.stem.to_ascii_uppercase().contains("OCR")
+            || res_ocr.mistake.stem.contains("机器学习"),
+        "Expected OS Native OCR stem from ocr_sample.png, got: {:?}",
+        res_ocr.mistake.stem
+    );
     assert_eq!(res_ocr.mistake.kp_id.as_deref(), Some(kp2_id.as_str()));
 
     // Verify image was confined under data_dir/mistakes and readable as data URI
@@ -376,10 +347,7 @@ async fn mistakes_classify_variants_update_and_export_flow() {
     let state = build_state_with_sidecar(
         conn,
         dir.path(),
-        Arc::new(M3bMockSidecar {
-            ocr_text: String::new(),
-            fail_ocr: false,
-        }),
+        Arc::new(M3bMockSidecar),
     );
 
     let server = MockServer::start().await;
@@ -591,10 +559,7 @@ async fn mastery_knowledge_graph_fsrs_and_flashcard_generation() {
     let state = build_state_with_sidecar(
         conn,
         dir.path(),
-        Arc::new(M3bMockSidecar {
-            ocr_text: String::new(),
-            fail_ocr: false,
-        }),
+        Arc::new(M3bMockSidecar),
     );
 
     let server = MockServer::start().await;
@@ -778,10 +743,7 @@ async fn scheduler_anki_and_mindmap_exports_work_end_to_end() {
     let state = build_state_with_sidecar(
         conn,
         dir.path(),
-        Arc::new(M3bMockSidecar {
-            ocr_text: String::new(),
-            fail_ocr: false,
-        }),
+        Arc::new(M3bMockSidecar),
     );
 
     {
@@ -1053,10 +1015,7 @@ async fn mistakes_classify_and_variant_work_on_course_and_cross_course_plan_scop
     let state = build_state_with_sidecar(
         conn,
         dir.path(),
-        Arc::new(M3bMockSidecar {
-            ocr_text: String::new(),
-            fail_ocr: false,
-        }),
+        Arc::new(M3bMockSidecar),
     );
 
     let server = MockServer::start().await;
@@ -1442,23 +1401,17 @@ async fn photo_ocr_vision_fallbacks_confinement_and_whitespace_export() {
         0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
         0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
-    let img_path = space_data_dir.join("photo sample.png");
-    std::fs::write(&img_path, VALID_1X1_PNG).unwrap();
+    let corrupt_img_path = space_data_dir.join("photo sample.png");
+    std::fs::write(&corrupt_img_path, b"\x89PNG\r\n\x1a\ntruncated-corrupt-idat").unwrap();
 
-    // 1. OCR fails + notes fallback succeeds with ocr_failed_fallback
-    let state_fail_ocr = build_state_with_sidecar(
-        conn,
-        &space_data_dir,
-        Arc::new(M3bMockSidecar {
-            ocr_text: String::new(),
-            fail_ocr: true,
-        }),
-    );
+    // 1. OCR decode fails + notes fallback succeeds with ocr_failed_fallback
+    let state_fail_ocr =
+        build_state_with_sidecar(conn, &space_data_dir, Arc::new(M3bMockSidecar));
     let res_notes = mistake_create_from_image(
         &state_fail_ocr,
         MistakeCreateFromImageRequest {
             course_id: course_id.clone(),
-            image_path: img_path.to_string_lossy().into_owned(),
+            image_path: corrupt_img_path.to_string_lossy().into_owned(),
             kp_id: Some(kp2_id.clone()),
             notes: Some("Handwritten fallback note".to_string()),
         },
@@ -1468,7 +1421,7 @@ async fn photo_ocr_vision_fallbacks_confinement_and_whitespace_export() {
     assert!(res_notes.warnings.contains(&"ocr_failed_fallback".to_string()));
     assert_eq!(res_notes.mistake.stem, "Handwritten fallback note");
 
-    // 2. OCR fails + empty notes => ocr_failed AND cleans up copied image file
+    // 2. OCR decode fails + empty notes => ocr_failed AND cleans up copied image file
     let before_count = std::fs::read_dir(space_data_dir.join("mistakes"))
         .unwrap()
         .count();
@@ -1476,7 +1429,7 @@ async fn photo_ocr_vision_fallbacks_confinement_and_whitespace_export() {
         &state_fail_ocr,
         MistakeCreateFromImageRequest {
             course_id: course_id.clone(),
-            image_path: img_path.to_string_lossy().into_owned(),
+            image_path: corrupt_img_path.to_string_lossy().into_owned(),
             kp_id: None,
             notes: Some("   ".to_string()),
         },
@@ -1489,18 +1442,18 @@ async fn photo_ocr_vision_fallbacks_confinement_and_whitespace_export() {
         .count();
     assert_eq!(after_count, before_count);
 
-    // 3. Vision HTTP 500 fallback => vision_failed_ocr_only with OCR stem
+    // 3. Vision HTTP 500 fallback => vision_failed_ocr_only with real OS Native OCR stem
+    let real_ocr_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../sidecar/tests/fixtures/ocr_sample.png");
+    let valid_ocr_img = space_data_dir.join("real ocr sample.png");
+    std::fs::copy(&real_ocr_fixture, &valid_ocr_img).unwrap();
+    let _ = VALID_1X1_PNG;
+
     let conn2 = open_db(&dir.path().join("ks2.db")).unwrap();
     seed_builtin_skills(&conn2).unwrap();
     let (course2_id, _, _, _, _) = seed_course_with_kps_and_chunks(&conn2);
-    let state_vision_500 = build_state_with_sidecar(
-        conn2,
-        &space_data_dir,
-        Arc::new(M3bMockSidecar {
-            ocr_text: "OCR survived vision 500".to_string(),
-            fail_ocr: false,
-        }),
-    );
+    let state_vision_500 =
+        build_state_with_sidecar(conn2, &space_data_dir, Arc::new(M3bMockSidecar));
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -1513,7 +1466,7 @@ async fn photo_ocr_vision_fallbacks_confinement_and_whitespace_export() {
         &state_vision_500,
         MistakeCreateFromImageRequest {
             course_id: course2_id.clone(),
-            image_path: img_path.to_string_lossy().into_owned(),
+            image_path: valid_ocr_img.to_string_lossy().into_owned(),
             kp_id: None,
             notes: None,
         },
@@ -1522,7 +1475,13 @@ async fn photo_ocr_vision_fallbacks_confinement_and_whitespace_export() {
     .unwrap();
     assert!(!res_v500.vision_used);
     assert_eq!(res_v500.warnings, vec!["vision_failed_ocr_only".to_string()]);
-    assert_eq!(res_v500.mistake.stem, "OCR survived vision 500");
+    assert!(
+        res_v500.mistake.stem.to_ascii_uppercase().contains("KNOWSTAR")
+            || res_v500.mistake.stem.to_ascii_uppercase().contains("OCR")
+            || res_v500.mistake.stem.contains("机器学习"),
+        "Expected OS Native OCR stem to survive Vision 500, got: {:?}",
+        res_v500.mistake.stem
+    );
 
     // 4. mistake_read_image rejects path outside <data_dir>/mistakes
     let outside_img = dir.path().join("outside_secret.png");

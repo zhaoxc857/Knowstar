@@ -22,156 +22,120 @@ def _cosine(a: List[float], b: List[float]) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Tier 1 & Tier 2: M1-04 RapidOCR
+# Tier 1 & Tier 2: M1-04 Scanned PDF 150-DPI Staging (Host OS Native OCR Cutover)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.m1_sidecar
 @pytest.mark.tier1
-def test_t1_m1_04_1_ocr_english_image(sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]) -> None:
-    """T1-M1-04-1: Sidecar ocr RPC recognizes English raster text with valid bbox and confidence."""
-    resp = sidecar.call("ocr", {"images": [{"path": str(e2e_fixtures["ocr_english_png"]), "page": 1}]}, timeout=90.0)
-    assert "result" in resp, resp
-    results = resp["result"]["results"]
-    assert len(results) == 1
-    item = results[0]
-    assert item["page"] == 1
-    assert "KNOWSTAR" in item["text"].upper() or "EIGENVALUE" in item["text"].upper()
-    assert len(item["blocks"]) >= 1
-    blk = item["blocks"][0]
-    assert len(blk["bbox"]) == 4 and all(isinstance(v, (int, float)) for v in blk["bbox"])
-    assert 0.0 < blk["confidence"] <= 1.0
-
-
-@pytest.mark.m1_sidecar
-@pytest.mark.tier1
-def test_t1_m1_04_2_ocr_chinese_image(sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]) -> None:
-    """T1-M1-04-2: Sidecar ocr RPC recognizes Chinese CJK text accurately with valid bbox."""
-    resp = sidecar.call("ocr", {"images": [{"path": str(e2e_fixtures["ocr_chinese_png"]), "page": 1}]}, timeout=90.0)
-    assert "result" in resp, resp
-    item = resp["result"]["results"][0]
-    text = item["text"]
-    assert text.strip() != ""
-    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in text)
-    if not has_cjk and ("FALLBACK" in text.upper() or "EIGENVALUE" in text.upper()):
-        pytest.skip("CJK font unavailable in environment; fixture used ASCII fallback")
-    assert has_cjk, f"Expected recognized Chinese CJK characters, got: {text!r}"
-    assert len(item["blocks"]) >= 1
-
-
-@pytest.mark.m1_sidecar
-@pytest.mark.tier1
-def test_t1_m1_04_3_ocr_batch_preserves_page_indices(
+def test_t1_m1_04_1_ocr_rpc_removed_from_slimmed_sidecar(
     sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
 ) -> None:
-    """T1-M1-04-3: Batch ocr preserves page association across multiple images."""
+    """Direct `ocr` RPC is pruned from slimmed sidecar (handled natively by `knowstar_lib::ocr`) and returns -32601 cleanly."""
+    resp = sidecar.call("ocr", {"images": [{"path": str(e2e_fixtures["ocr_english_png"]), "page": 1}]})
+    assert "error" in resp
+    assert resp["error"]["code"] == -32601
+    assert "result" in sidecar.call("ping")
+
+
+@pytest.mark.m1_sidecar
+@pytest.mark.tier1
+def test_t1_m1_04_4_parse_scanned_pdf_stages_150dpi_pending_ocr_pages(
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
+) -> None:
+    """T1-M1-04-4: Scanned image-only PDF with ocr='auto' and ocr_staging_dir stages 150-DPI PNGs in pending_ocr_pages."""
+    stage_dir = tmp_path / "ocr_stage_scanned"
     resp = sidecar.call(
-        "ocr",
+        "parse",
         {
-            "images": [
-                {"path": str(e2e_fixtures["ocr_english_png"]), "page": 2},
-                {"path": str(e2e_fixtures["ocr_chinese_png"]), "page": 5},
-            ]
+            "path": str(e2e_fixtures["scanned_pdf"]),
+            "kind": "pdf",
+            "ocr": "auto",
+            "ocr_staging_dir": str(stage_dir),
         },
         timeout=90.0,
     )
     assert "result" in resp, resp
-    assert [r["page"] for r in resp["result"]["results"]] == [2, 5]
+    pending = resp["result"]["pending_ocr_pages"]
+    assert len(pending) >= 1, f"Expected staged pending_ocr_pages for scanned PDF, got: {resp['result']}"
+    first = pending[0]
+    assert first["page"] == 1
+    staged_png = Path(first["image_path"])
+    assert staged_png.is_file() and staged_png.stat().st_size > 100
+    assert 0 < first["pix_width"] <= 1800 and 0 < first["pix_height"] <= 1800
+    assert first["page_width_pt"] > 0 and first["page_height_pt"] > 0
 
 
 @pytest.mark.m1_sidecar
 @pytest.mark.tier1
-def test_t1_m1_04_4_parse_scanned_pdf_triggers_ocr_auto(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
+def test_t1_m1_04_5_parse_hybrid_pdf_preserves_native_and_stages_scan(
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T1-M1-04-4: Scanned image-only PDF with ocr='auto' triggers RapidOCR and sets source='ocr' + bbox."""
-    resp = sidecar.call("parse", {"path": str(e2e_fixtures["scanned_pdf"]), "kind": "pdf", "ocr": "auto"}, timeout=90.0)
-    assert "result" in resp, resp
-    doctree = resp["result"]["doctree"]
-    ocr_blocks = [b for b in _iter_blocks(doctree) if b.get("source") == "ocr"]
-    assert ocr_blocks, "Expected OCR blocks in scanned PDF"
-    assert "EIGENVALUE" in _collect_text(doctree).upper() or "SCANNED" in _collect_text(doctree).upper()
-
-
-@pytest.mark.m1_sidecar
-@pytest.mark.tier1
-def test_t1_m1_04_5_parse_hybrid_pdf_preserves_native_and_ocrs_scan(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
-) -> None:
-    """T1-M1-04-5: Hybrid PDF keeps page 1 native and runs OCR on scanned page 2."""
-    resp = sidecar.call("parse", {"path": str(e2e_fixtures["hybrid_pdf"]), "kind": "pdf", "ocr": "auto"}, timeout=90.0)
+    """T1-M1-04-5: Hybrid PDF keeps page 1 native and stages only scanned page 2 for host OS OCR."""
+    stage_dir = tmp_path / "ocr_stage_hybrid"
+    resp = sidecar.call(
+        "parse",
+        {
+            "path": str(e2e_fixtures["hybrid_pdf"]),
+            "kind": "pdf",
+            "ocr": "auto",
+            "ocr_staging_dir": str(stage_dir),
+        },
+        timeout=90.0,
+    )
     assert "result" in resp, resp
     blocks = list(_iter_blocks(resp["result"]["doctree"]))
     assert any(b["page"] == 1 and b.get("source") == "native" for b in blocks)
-    assert any(b["page"] == 2 and b.get("source") == "ocr" for b in blocks)
+    pending = resp["result"]["pending_ocr_pages"]
+    assert [p["page"] for p in pending] == [2]
+    assert Path(pending[0]["image_path"]).is_file()
 
 
 @pytest.mark.m1_sidecar
 @pytest.mark.tier2
-def test_t2_m1_04_1_ocr_blank_image_returns_empty(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
+def test_t2_m1_04_4_parse_ocr_off_skips_staging_on_scanned_pdf(
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T2-M1-04-1: Blank white image returns empty text and empty blocks without error."""
-    resp = sidecar.call("ocr", {"images": [{"path": str(e2e_fixtures["ocr_blank_png"]), "page": 1}]})
+    """T2-M1-04-4: ocr='off' skips raster staging on scanned PDF and produces 0 pending_ocr_pages."""
+    stage_dir = tmp_path / "ocr_stage_off"
+    resp = sidecar.call(
+        "parse",
+        {
+            "path": str(e2e_fixtures["scanned_pdf"]),
+            "kind": "pdf",
+            "ocr": "off",
+            "ocr_staging_dir": str(stage_dir),
+        },
+    )
     assert "result" in resp, resp
-    item = resp["result"]["results"][0]
-    assert item["text"].strip() == ""
-    assert item["blocks"] == []
+    assert resp["result"]["pending_ocr_pages"] == []
 
 
 @pytest.mark.m1_sidecar
 @pytest.mark.tier2
-def test_t2_m1_04_2_ocr_missing_image_path_returns_error(
-    sidecar: SidecarClient, tmp_path: Path
+def test_t2_m1_04_5_parse_ocr_force_stages_all_digital_pdf_pages(
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T2-M1-04-2: Missing image path in ocr RPC returns structured error and keeps worker alive."""
-    resp = sidecar.call("ocr", {"images": [{"path": str(tmp_path / "missing.png"), "page": 1}]})
-    assert "error" in resp
-    assert "result" in sidecar.call("ping")
-
-
-@pytest.mark.m1_sidecar
-@pytest.mark.tier2
-def test_t2_m1_04_3_ocr_corrupt_png_returns_error(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
-) -> None:
-    """T2-M1-04-3: Corrupt PNG bytes in ocr RPC return structured error without crashing worker."""
-    resp = sidecar.call("ocr", {"images": [{"path": str(e2e_fixtures["corrupt_png"]), "page": 1}]})
-    assert "error" in resp
-    assert "result" in sidecar.call("ping")
-
-
-@pytest.mark.m1_sidecar
-@pytest.mark.tier2
-def test_t2_m1_04_4_parse_ocr_off_skips_ocr_on_scanned_pdf(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
-) -> None:
-    """T2-M1-04-4: ocr='off' skips RapidOCR on scanned PDF and produces 0 OCR blocks."""
-    resp = sidecar.call("parse", {"path": str(e2e_fixtures["scanned_pdf"]), "kind": "pdf", "ocr": "off"})
-    assert "result" in resp, resp
-    assert not [b for b in _iter_blocks(resp["result"]["doctree"]) if b.get("source") == "ocr"]
-
-
-@pytest.mark.m1_sidecar
-@pytest.mark.tier2
-def test_t2_m1_04_5_parse_ocr_force_runs_ocr_on_digital_pdf(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
-) -> None:
-    """T2-M1-04-5: ocr='force' executes OCR pass even on digital PDF pages."""
+    """T2-M1-04-5: ocr='force' stages 150-DPI PNGs for every page even on digital PDFs."""
+    stage_dir = tmp_path / "ocr_stage_force"
     res = sidecar.call_with_notifications(
-        "parse", {"path": str(e2e_fixtures["digital_pdf"]), "kind": "pdf", "ocr": "force"}, timeout=120.0
+        "parse",
+        {
+            "path": str(e2e_fixtures["digital_pdf"]),
+            "kind": "pdf",
+            "ocr": "force",
+            "ocr_staging_dir": str(stage_dir),
+        },
+        timeout=120.0,
     )
     assert "result" in res.response, res.response
     doctree = res.response["result"]["doctree"]
     assert doctree["page_count"] == 4
+    pending = res.response["result"]["pending_ocr_pages"]
+    assert [p["page"] for p in pending] == [1, 2, 3, 4]
+    assert all(Path(p["image_path"]).is_file() for p in pending)
     blocks = list(_iter_blocks(doctree))
-    ocr_blocks = [b for b in blocks if b.get("source") == "ocr"]
-    assert ocr_blocks, "Expected OCR blocks when ocr='force'"
-    assert {b["page"] for b in ocr_blocks} == {1, 2, 3, 4}
-    assert any("BELLMAN" in (b.get("text") or "").upper() or "EIGEN" in (b.get("text") or "").upper() for b in ocr_blocks)
     assert any(b.get("source") == "native" for b in blocks)
-    ocr_notes = [n for n in res.notifications if n.get("method") == "progress" and n["params"].get("stage") == "ocr"]
-    assert len(ocr_notes) == 4
 
 
 # ---------------------------------------------------------------------------

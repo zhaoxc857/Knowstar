@@ -2321,8 +2321,7 @@ mod tests {
     use crate::materials::{StudyPlanInput, course_create, plan_upsert};
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
-        DocTree, EmbedResponse, OcrParams, OcrResponse, ParseParams, SidecarClient, SidecarInfo,
-        SidecarProgress,
+        DocTree, EmbedResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
     };
 
     struct SearchTestSidecar;
@@ -2360,10 +2359,6 @@ mod tests {
             unreachable!()
         }
 
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            unreachable!()
-        }
-
         fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
             Box::pin(async move {
                 let embeddings = params.texts.iter().map(|t| mock_vec_for_text(t)).collect();
@@ -2372,13 +2367,6 @@ mod tests {
                     dim: EMBEDDING_DIM,
                 })
             })
-        }
-
-        fn export_anki(
-            &self,
-            _params: crate::sidecar::ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-            Box::pin(async { unreachable!() })
         }
     }
 
@@ -2945,9 +2933,6 @@ mod tests {
             ) -> BoxFuture<'_, AppResult<DocTree>> {
                 unreachable!()
             }
-            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-                unreachable!()
-            }
             fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
                 self.embed_calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
@@ -2956,12 +2941,6 @@ mod tests {
                         dim: EMBEDDING_DIM,
                     })
                 })
-            }
-            fn export_anki(
-                &self,
-                _params: crate::sidecar::ExportAnkiParams,
-            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-                unreachable!()
             }
             fn embed_cache_epoch(&self) -> u64 {
                 self.epoch.load(Ordering::SeqCst)
@@ -3311,9 +3290,6 @@ mod tests {
             ) -> BoxFuture<'_, AppResult<DocTree>> {
                 unreachable!()
             }
-            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-                unreachable!()
-            }
             fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
                 let should_fail = self.fail_embed.load(Ordering::SeqCst);
                 Box::pin(async move {
@@ -3325,12 +3301,6 @@ mod tests {
                         dim: EMBEDDING_DIM,
                     })
                 })
-            }
-            fn export_anki(
-                &self,
-                _params: crate::sidecar::ExportAnkiParams,
-            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-                unreachable!()
             }
         }
 

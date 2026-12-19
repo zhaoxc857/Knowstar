@@ -198,15 +198,21 @@ def test_m3b_fsrs_dep_skills_and_ipc_parity() -> None:
 
 @pytest.mark.m3b
 @pytest.mark.m3
+@pytest.mark.rust
 @pytest.mark.sidecar
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_m3b_sidecar_anki_rpc_and_genanki_dep() -> None:
-    """M3-07 (Sidecar): Verify genanki dependency, export_anki RPC handler, and anki.py module."""
+    """M3-07 (Pure-Rust Cutover): Verify genanki/anki.py are pruned from sidecar and export/anki.rs builds collection.anki2 in Rust."""
     pyproject = tomllib.loads((SIDECAR_DIR / "pyproject.toml").read_text(encoding="utf-8"))
-    deps = " ".join(pyproject["project"].get("dependencies", []))
-    assert "genanki" in deps.lower(), "sidecar/pyproject.toml missing genanki dependency"
+    deps = " ".join(pyproject["project"].get("dependencies", [])).lower()
+    assert "genanki" not in deps, "sidecar/pyproject.toml must not retain genanki after pure-Rust Anki cutover"
 
     rpc_py = (SIDECAR_DIR / "ks_sidecar" / "rpc.py").read_text(encoding="utf-8")
-    assert '"export_anki"' in rpc_py, "sidecar rpc.py missing export_anki method"
-    assert (SIDECAR_DIR / "ks_sidecar" / "anki.py").is_file(), "Missing sidecar/ks_sidecar/anki.py"
+    assert '"export_anki"' not in rpc_py, "sidecar rpc.py must not retain export_anki RPC"
+    assert not (SIDECAR_DIR / "ks_sidecar" / "anki.py").exists(), "sidecar/ks_sidecar/anki.py must be deleted"
+
+    anki_rs = (SRC_TAURI / "src" / "export" / "anki.rs").read_text(encoding="utf-8")
+    assert "collection.anki2" in anki_rs and "KnowStar Basic" in anki_rs, (
+        "src-tauri/src/export/anki.rs must build collection.anki2 Anki v2 packages directly in Rust"
+    )

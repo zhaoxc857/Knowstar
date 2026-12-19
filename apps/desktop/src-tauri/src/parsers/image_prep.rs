@@ -247,7 +247,6 @@ fn persist_upright_image_atomically(target_path: &Path, upright_bytes: &[u8]) {
 /// - Uses a zero-recompression base64 fast path for upright PNG/JPEG/WEBP `<= max_dim` and `<= 250 KB`
 /// - Resizes larger images with `FilterType::Lanczos3` and encodes RGB JPEG (`quality = 84`)
 /// - Caches results in a bounded 32-entry content-SHA256 LRU cache
-#[allow(dead_code)]
 pub fn prepare_vision_image(path: &Path, max_dim: u32) -> AppResult<PreparedVisionImage> {
     if max_dim < 64 {
         return Err(AppError::invalid_input(
@@ -453,8 +452,11 @@ mod tests {
         out
     }
 
+    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn prepare_vision_image_downscales_large_photo_with_lanczos3_and_jpeg_q84() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_vision_image_cache();
         let dir = tempdir().unwrap();
         let large_path = dir.path().join("large.png");
@@ -478,6 +480,7 @@ mod tests {
 
     #[test]
     fn prepare_vision_image_fast_path_preserves_small_png_without_recompression() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_vision_image_cache();
         let dir = tempdir().unwrap();
         let small_path = dir.path().join("small.png");
@@ -495,6 +498,7 @@ mod tests {
 
     #[test]
     fn prepare_vision_image_transposes_exif_orientations_and_persists_upright_on_disk() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_vision_image_cache();
         let dir = tempdir().unwrap();
 
@@ -535,6 +539,7 @@ mod tests {
 
     #[test]
     fn prepare_vision_image_enforces_25_mib_cap_and_32_entry_lru_bound() {
+        let _guard = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_vision_image_cache();
         let dir = tempdir().unwrap();
 

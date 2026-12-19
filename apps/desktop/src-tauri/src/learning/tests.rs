@@ -27,9 +27,8 @@ use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provi
 use crate::secrets::MemoryStore;
 use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
 use crate::sidecar::{
-    DocBlock, DocSection, DocTree, EmbedParams, EmbedResponse, ExportAnkiParams,
-    ExportAnkiResponse, OcrParams, OcrResponse, ParseParams, SidecarClient, SidecarInfo,
-    SidecarManager, SidecarProgress,
+    DocBlock, DocSection, DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient,
+    SidecarInfo, SidecarManager, SidecarProgress,
 };
 use crate::skills::seed_builtin_skills;
 use crate::state::AppState;
@@ -89,10 +88,6 @@ impl SidecarClient for StubExamSidecar {
         })
     }
 
-    fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-        Box::pin(async { Ok(OcrResponse { results: vec![] }) })
-    }
-
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
         Box::pin(async move {
             let embeddings = params
@@ -109,10 +104,6 @@ impl SidecarClient for StubExamSidecar {
                 dim: EMBEDDING_DIM,
             })
         })
-    }
-
-    fn export_anki(&self, _params: ExportAnkiParams) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
-        Box::pin(async { unreachable!() })
     }
 }
 

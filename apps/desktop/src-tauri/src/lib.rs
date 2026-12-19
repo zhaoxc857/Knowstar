@@ -137,6 +137,14 @@ pub fn run() {
             state.init_read_pool(&db_path)?;
 
             app.manage(state);
+            if let Some(asset) = app
+                .asset_resolver()
+                .get("sandbox-libs/mermaid.js".to_string())
+            {
+                interactive::sandbox::init_embedded_mermaid_js(
+                    String::from_utf8_lossy(asset.bytes()).into_owned(),
+                );
+            }
             updater::register_updater_if_configured(app.handle())?;
             Ok(())
         })
@@ -212,6 +220,8 @@ pub fn run() {
             commands::chunks_resolve,
             commands::export_artifact,
             commands::export_check_tools,
+            commands::export_download_tools,
+            commands::export_cancel_download,
             commands::obsidian_push_artifacts,
             commands::obsidian_vault_list_notes,
             commands::obsidian_vault_sync_notes,

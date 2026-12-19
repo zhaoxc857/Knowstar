@@ -2130,6 +2130,12 @@ where
         }
     });
 
+    let ocr_staging_temp = if kind == MaterialKind::Pdf {
+        tempfile::tempdir().ok()
+    } else {
+        None
+    };
+
     let parse_params = ParseParams {
         path: dest_file.to_string_lossy().into_owned(),
         kind: Some(kind.as_str().to_string()),
@@ -2145,16 +2151,43 @@ where
         } else {
             None
         },
+        ocr_staging_dir: ocr_staging_temp
+            .as_ref()
+            .map(|d| d.path().to_string_lossy().into_owned()),
         title_hint: Some(file_stem.clone()),
     };
 
-    let parse_res = state.sidecar.parse(parse_params, Some(prog_tx)).await;
+    let parse_res: AppResult<crate::sidecar::ParseResponse> = if kind == MaterialKind::Pdf {
+        state
+            .sidecar
+            .parse_with_pending_ocr(parse_params, Some(prog_tx))
+            .await
+    } else {
+        let pp = parse_params;
+        let ptx = prog_tx;
+        tokio::task::spawn_blocking(move || {
+            crate::parsers::parse_non_pdf_document(&pp, |stage, done, total| {
+                let _ = ptx.send(SidecarProgress {
+                    id: 0,
+                    stage: stage.to_string(),
+                    done,
+                    total,
+                });
+            })
+            .map(|doctree| crate::sidecar::ParseResponse {
+                doctree,
+                pending_ocr_pages: Vec::new(),
+            })
+        })
+        .await
+        .map_err(|e| AppError::parse_failed(format!("Non-PDF parser worker failed: {e}")))?
+    };
     let _ = prog_task.await;
 
-    let mut doctree = match parse_res {
-        Ok(mut dt) => {
-            normalize_doctree_run_id_titles(&mut dt, &run_id, &file_stem);
-            dt
+    let (mut doctree, pending_ocr_pages) = match parse_res {
+        Ok(mut parsed) => {
+            normalize_doctree_run_id_titles(&mut parsed.doctree, &run_id, &file_stem);
+            (parsed.doctree, parsed.pending_ocr_pages)
         }
         Err(err) => {
             if let Ok(mut conn) = state.db.lock() {
@@ -2171,6 +2204,61 @@ where
             return Err(err);
         }
     };
+
+    if !pending_ocr_pages.is_empty() {
+        if upgrading_existing.is_none()
+            && let Ok(conn) = state.db.lock()
+        {
+            let _ = conn.execute(
+                "UPDATE material SET parse_status = 'ocr', updated_at = ?2 WHERE id = ?1",
+                params![target_material_id, now_millis()],
+            );
+        }
+        let ocr_total = pending_ocr_pages.len() as u64;
+        emit(ImportEvent::Progress {
+            stage: "ocr".to_string(),
+            done: 0,
+            total: ocr_total,
+        });
+        let mut recognized_pages = Vec::with_capacity(pending_ocr_pages.len());
+        let mut ocr_unavailable_logged = false;
+        for (idx, pending) in pending_ocr_pages.into_iter().enumerate() {
+            let img_path = PathBuf::from(&pending.image_path);
+            match crate::ocr::recognize_image_for_state(state, &img_path, pending.page).await {
+                Ok(ocr_out) => {
+                    recognized_pages.push((pending, ocr_out));
+                }
+                Err(err) => {
+                    if !ocr_unavailable_logged {
+                        log::warn!(
+                            "Host OCR skipped scanned PDF page {} ({}): {}",
+                            pending.page,
+                            img_path.display(),
+                            err.message
+                        );
+                        doctree
+                            .warnings
+                            .push("ocr_unavailable_skipped_scanned_pages".to_string());
+                        ocr_unavailable_logged = true;
+                    }
+                }
+            }
+            emit(ImportEvent::Progress {
+                stage: "ocr".to_string(),
+                done: (idx + 1) as u64,
+                total: ocr_total,
+            });
+        }
+        if !recognized_pages.is_empty()
+            && let Ok(mut dt_val) = serde_json::to_value(&doctree)
+        {
+            crate::ocr::inject_pdf_ocr_pages(&mut dt_val, &recognized_pages);
+            if let Ok(updated_dt) = serde_json::from_value::<DocTree>(dt_val) {
+                doctree = updated_dt;
+            }
+        }
+    }
+    drop(ocr_staging_temp);
 
     // Vision bridge
     let vision_outcome = vision_bridge::enrich_doctree_with_vision(
@@ -2569,8 +2657,7 @@ mod tests {
     use crate::materials::{course_create, course_list, material_delete, material_get};
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
-        DocBlock, DocSection, DocTree, EmbedResponse, OcrParams, OcrResponse, SidecarClient,
-        SidecarInfo,
+        DocBlock, DocSection, DocTree, EmbedResponse, SidecarClient, SidecarInfo,
     };
 
     struct MockSidecar {
@@ -2647,10 +2734,6 @@ mod tests {
             })
         }
 
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
-        }
-
         fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
             self.embed_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -2668,13 +2751,6 @@ mod tests {
                     dim: EMBEDDING_DIM,
                 })
             })
-        }
-
-        fn export_anki(
-            &self,
-            _params: crate::sidecar::ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-            Box::pin(async { unreachable!() })
         }
     }
 
@@ -2805,6 +2881,12 @@ mod tests {
         let src_ppt = dir.path().join("legacy_deck.ppt");
         std::fs::write(&src_ppt, b"legacy ppt bytes").unwrap();
 
+        let prev_disable = std::env::var("KS_DISABLE_SOFFICE").ok();
+        // SAFETY: test-local override disabling local LibreOffice so missing-soffice path is deterministic.
+        unsafe {
+            std::env::set_var("KS_DISABLE_SOFFICE", "1");
+        }
+
         let mock = Arc::new(MockSidecar::new(true));
         let state = make_test_state(dir.path(), mock);
 
@@ -2821,6 +2903,13 @@ mod tests {
         )
         .await
         .unwrap_err();
+
+        unsafe {
+            match prev_disable {
+                Some(v) => std::env::set_var("KS_DISABLE_SOFFICE", v),
+                None => std::env::remove_var("KS_DISABLE_SOFFICE"),
+            }
+        }
 
         assert_eq!(err.code, "legacy_format_needs_libreoffice");
         assert!(events
@@ -2949,10 +3038,6 @@ mod tests {
             })
         }
 
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
-        }
-
         fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
             let fail = self.fail_embed;
             Box::pin(async move {
@@ -2977,13 +3062,6 @@ mod tests {
                     dim: EMBEDDING_DIM,
                 })
             })
-        }
-
-        fn export_anki(
-            &self,
-            _params: crate::sidecar::ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-            Box::pin(async { unreachable!() })
         }
     }
 
@@ -3330,16 +3408,16 @@ mod tests {
         }
 
         // Successful cache hit uses a single unified UUID across material.id, file_path, and slide image_path
-        let slide_src = dir.path().join("src_slide.png");
-        std::fs::write(&slide_src, b"\x89PNG\r\n\x1a\n").unwrap();
+        let pptx_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../sidecar/tests/fixtures/sample.pptx");
         let pptx_ok = dir.path().join("deck.pptx");
-        std::fs::write(&pptx_ok, b"PK-pptx-bytes").unwrap();
+        std::fs::copy(&pptx_fixture, &pptx_ok).unwrap();
 
         let dir_ok = tempdir().unwrap();
         let mock_ok = Arc::new(ConfigurableMockSidecar {
             parse_calls: AtomicUsize::new(0),
             image_path: None,
-            slide_path: Some(slide_src),
+            slide_path: None,
             fail_parse: false,
             fail_embed: false,
         });
@@ -3354,7 +3432,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(mock_ok.parse_calls.load(Ordering::SeqCst), 1);
+        // Pure-Rust PPTX parser runs without spawning or calling the Python sidecar
+        assert_eq!(mock_ok.parse_calls.load(Ordering::SeqCst), 0);
 
         let c2 = {
             let conn = state_ok.db.lock().unwrap();
@@ -3369,13 +3448,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(mock_ok.parse_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_ok.parse_calls.load(Ordering::SeqCst), 0);
         assert_ne!(m2.id, m1.id);
         assert!(m2.file_path.contains(&m2.id), "file_path={} id={}", m2.file_path, m2.id);
 
         let conn = state_ok.db.lock().unwrap();
         let detail = material_get(&conn, &m2.id).unwrap();
-        assert_eq!(detail.slide_images.len(), 1);
+        assert!(!detail.slide_images.is_empty());
         assert!(
             detail.slide_images[0].image_path.contains(&m2.id),
             "slide_path={} id={}",
@@ -3899,10 +3978,6 @@ mod tests {
             })
         }
 
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
-        }
-
         fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
             self.embed_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
@@ -3920,13 +3995,6 @@ mod tests {
                     dim: EMBEDDING_DIM,
                 })
             })
-        }
-
-        fn export_anki(
-            &self,
-            _params: crate::sidecar::ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-            Box::pin(async { unreachable!() })
         }
     }
 
@@ -4097,9 +4165,6 @@ mod tests {
                     })
                 })
             }
-            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-                Box::pin(async { Ok(OcrResponse { results: vec![] }) })
-            }
             fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
                 Box::pin(async move {
                     let embeddings = params
@@ -4116,12 +4181,6 @@ mod tests {
                         dim: EMBEDDING_DIM,
                     })
                 })
-            }
-            fn export_anki(
-                &self,
-                _params: crate::sidecar::ExportAnkiParams,
-            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-                Box::pin(async { unreachable!() })
             }
         }
 

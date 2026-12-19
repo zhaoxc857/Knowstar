@@ -2109,6 +2109,26 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     }
 
     // M2-D IPC handlers
+    case "export_download_tools": {
+      mockState.exportToolsStatus.pandocAvailable = true;
+      mockState.exportToolsStatus.pandocPath = "/mock/data/binaries/pandoc";
+      mockState.exportToolsStatus.pandocVersion = "3.10.1";
+      mockState.exportToolsStatus.typstAvailable = true;
+      mockState.exportToolsStatus.typstPath = "/mock/data/binaries/typst";
+      mockState.exportToolsStatus.typstVersion = "0.15.1";
+      return structuredClone({
+        pandocAvailable: true,
+        pandocPath: "/mock/data/binaries/pandoc",
+        pandocVersion: "3.10.1",
+        typstAvailable: true,
+        typstPath: "/mock/data/binaries/typst",
+        typstVersion: "0.15.1",
+        fontsAvailable: mockState.exportToolsStatus.fontsAvailable,
+        cjkFonts: mockState.exportToolsStatus.cjkFonts ?? ["Noto Sans CJK SC"],
+      });
+    }
+    case "export_cancel_download":
+      return false;
     case "export_check_tools": {
       const status = mockState.exportToolsStatus;
       return structuredClone({

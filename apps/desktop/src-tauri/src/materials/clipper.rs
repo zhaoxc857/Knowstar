@@ -922,9 +922,8 @@ mod tests {
     use crate::materials::{ParseStatus, course_create, material_get};
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
-        DocBlock, DocSection, DocTree, EmbedParams, EmbedResponse, ExportAnkiParams,
-        ExportAnkiResponse, OcrParams, OcrResponse, ParseParams, SidecarClient, SidecarInfo,
-        SidecarProgress,
+        DocBlock, DocSection, DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient,
+        SidecarInfo, SidecarProgress,
     };
 
     use super::*;
@@ -978,10 +977,6 @@ mod tests {
             })
         }
 
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            Box::pin(async { Ok(OcrResponse { results: vec![] }) })
-        }
-
         fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
             Box::pin(async move {
                 let embeddings = params
@@ -998,13 +993,6 @@ mod tests {
                     dim: EMBEDDING_DIM,
                 })
             })
-        }
-
-        fn export_anki(
-            &self,
-            _params: ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<ExportAnkiResponse>> {
-            Box::pin(async { unreachable!() })
         }
     }
 

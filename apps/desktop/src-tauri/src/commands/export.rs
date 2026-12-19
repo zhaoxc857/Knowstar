@@ -34,7 +34,6 @@ pub async fn export_check_tools(
     crate::export::export_check_tools(state.inner()).await
 }
 
-#[allow(dead_code)]
 #[tauri::command]
 pub async fn export_download_tools(
     state: State<'_, Arc<AppState>>,
@@ -48,7 +47,6 @@ pub async fn export_download_tools(
     .await
 }
 
-#[allow(dead_code)]
 pub async fn export_download_tools_inner(
     state: &AppState,
     tools: Option<Vec<String>>,
@@ -122,7 +120,6 @@ fn parse_requested_export_tools(tools: Option<Vec<String>>) -> AppResult<Vec<Exp
     }
 }
 
-#[allow(dead_code)]
 #[tauri::command]
 pub async fn export_cancel_download(
     _state: State<'_, Arc<AppState>>,

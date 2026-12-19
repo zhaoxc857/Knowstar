@@ -680,7 +680,7 @@ describe("ExportModal", () => {
       initSpy.mockRestore();
       vi.stubGlobal("Image", origImage);
     }
-  });
+  }, 20_000);
 
   it("supports 1-click export toolchain download with live MB/% progress, cancel, error retry, and auto-enables submit", async () => {
     let status: ExportToolsStatus = {

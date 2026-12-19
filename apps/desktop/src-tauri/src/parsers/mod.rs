@@ -24,7 +24,6 @@ use zip::ZipArchive;
 use crate::error::{AppError, AppResult};
 use crate::sidecar::{DocBlock, DocSection, DocTree, ParseParams};
 
-#[allow(dead_code)]
 pub use image_prep::{PreparedVisionImage, clear_vision_image_cache, prepare_vision_image};
 #[allow(dead_code)]
 pub use legacy::find_soffice;
@@ -36,7 +35,6 @@ const MAX_EXTRACTED_IMAGE_PIXELS: u64 = 36_000_000;
 const MIN_EXTRACTED_IMAGE_DIM: u32 = 32;
 const MAX_EXTRACTED_IMAGE_DIM: u32 = 2048;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct NonPdfParseOptions {
     pub path: PathBuf,
@@ -47,7 +45,6 @@ pub struct NonPdfParseOptions {
     pub title_hint: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractedImageMeta {
     pub path: String,
@@ -58,7 +55,6 @@ pub struct ExtractedImageMeta {
     pub index: usize,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlideMeta {
     pub page: i32,
@@ -66,7 +62,6 @@ pub struct SlideMeta {
     pub title: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RichSection {
     pub title: String,
@@ -109,7 +104,6 @@ pub(crate) struct RawParsedDocument {
     pub warnings: Vec<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct NonPdfParseOutput {
     pub doctree: DocTree,
@@ -767,7 +761,6 @@ fn infer_non_pdf_kind(path: &Path, explicit_kind: Option<&str>) -> AppResult<Str
 
 /// Parses a non-PDF document (`txt`, `md`, `docx`, `pptx`, `epub`, legacy `doc`/`ppt`) into both
 /// a typed `DocTree` (for `materials/import.rs`) and a full `DocTree` JSON `Value` (`sections[*].images`, `slides`, `warnings`).
-#[allow(dead_code)]
 pub fn parse_non_pdf_with_options<F>(
     opts: &NonPdfParseOptions,
     mut on_progress: F,
@@ -846,7 +839,6 @@ where
 }
 
 /// Drop-in pure-Rust parser entrypoint taking `ParseParams` and returning `DocTree` for `materials/import.rs`.
-#[allow(dead_code)]
 pub fn parse_non_pdf_document<F>(params: &ParseParams, on_progress: F) -> AppResult<DocTree>
 where
     F: FnMut(&str, u64, u64),

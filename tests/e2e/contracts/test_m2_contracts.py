@@ -58,6 +58,8 @@ M2B_COMMANDS = [
 M2D_COMMANDS = [
     "export_artifact",
     "export_check_tools",
+    "export_download_tools",
+    "export_cancel_download",
 ]
 
 M2B_STRUCTS = [
@@ -287,18 +289,22 @@ def test_m2c_doc_renderer_and_citation_jump_contract() -> None:
 def test_m2d_export_ipc_assets_and_license_compliance() -> None:
     """M2-12..M2-15: Verify export IPC commands/structs, error code, assets, fetch script, and license notice."""
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
+    export_tools_ipc_ts = (DESKTOP_DIR / "src" / "lib" / "exportToolsIpc.ts").read_text(encoding="utf-8")
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
     src_dir = SRC_TAURI / "src"
     error_rs = (src_dir / "error.rs").read_text(encoding="utf-8")
 
-    ts_cmds = _extract_ts_invoked_commands(ipc_ts)
+    ts_cmds = _extract_ts_invoked_commands(ipc_ts + "\n" + export_tools_ipc_ts)
     rust_registered = _extract_rust_registered_commands(lib_rs)
     rust_declared = _extract_rust_tauri_commands(src_dir)
 
     for cmd in M2D_COMMANDS:
-        assert cmd in ts_cmds, f"M2-D command missing in ipc.ts: {cmd}"
+        assert cmd in ts_cmds, f"M2-D command missing in ipc.ts/exportToolsIpc.ts: {cmd}"
         assert cmd in rust_registered, f"M2-D command missing in lib.rs: {cmd}"
         assert cmd in rust_declared, f"M2-D command missing #[tauri::command] fn: {cmd}"
+
+    discovery_rs = (src_dir / "export" / "discovery.rs").read_text(encoding="utf-8")
+    assert "resolve_pandoc_with_data_dir" in discovery_rs and "resolve_typst_with_data_dir" in discovery_rs
 
     for struct_name in M2D_STRUCTS:
         ts_fields = _extract_ts_interface_fields(ipc_ts, struct_name)

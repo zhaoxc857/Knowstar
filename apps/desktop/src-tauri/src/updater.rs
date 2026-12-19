@@ -1014,28 +1014,48 @@ mod tests {
 
     #[test]
     fn merged_release_config_eliminates_duplicate_sidecar_resource_mapping() {
-        let mut base: serde_json::Value =
+        let mut lite_cfg: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let release_patch: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.release.conf.json")).unwrap();
-        rfc7396_merge(&mut base, &release_patch);
+        rfc7396_merge(&mut lite_cfg, &release_patch);
 
-        let res_obj = base["bundle"]["resources"]
+        let lite_res = lite_cfg["bundle"]["resources"]
             .as_object()
-            .expect("merged bundle.resources must be a map");
-        assert!(!res_obj.contains_key("sidecar"));
+            .expect("merged Lite bundle.resources must be a map");
+        assert!(!lite_res.contains_key("sidecar"));
+        assert!(
+            !lite_res.contains_key("binaries/*"),
+            "Lite release config must exclude 272 MiB bundled binaries/*"
+        );
         assert_eq!(
-            res_obj
+            lite_res
                 .get("../../../sidecar/dist/ks-sidecar/")
                 .and_then(|v| v.as_str()),
             Some("sidecar/")
         );
+
+        let mut full_cfg = lite_cfg.clone();
+        let _parsed_lite: tauri::Config = serde_json::from_value(lite_cfg)
+            .expect("merged Lite release config must deserialize cleanly as tauri::Config");
+
+        let full_patch: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.full.conf.json")).unwrap();
+        rfc7396_merge(&mut full_cfg, &full_patch);
+        let full_res = full_cfg["bundle"]["resources"]
+            .as_object()
+            .expect("merged Full bundle.resources must be a map");
         assert_eq!(
-            res_obj.get("binaries/*").and_then(|v| v.as_str()),
+            full_res.get("binaries/*").and_then(|v| v.as_str()),
             Some("binaries/")
         );
-
-        let _parsed_cfg: tauri::Config = serde_json::from_value(base)
-            .expect("merged release config must deserialize cleanly as tauri::Config");
+        assert_eq!(
+            full_res
+                .get("../../../sidecar/dist/ks-sidecar/")
+                .and_then(|v| v.as_str()),
+            Some("sidecar/")
+        );
+        let _parsed_full: tauri::Config = serde_json::from_value(full_cfg)
+            .expect("merged Full release config must deserialize cleanly as tauri::Config");
     }
 }

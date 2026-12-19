@@ -23,8 +23,7 @@ use knowstar_lib::providers::{
 use knowstar_lib::secrets::MemoryStore;
 use knowstar_lib::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
 use knowstar_lib::sidecar::{
-    DocTree, EmbedParams, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrParams,
-    OcrResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
+    DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient, SidecarInfo, SidecarProgress,
 };
 use knowstar_lib::state::AppState;
 use knowstar_lib::tutor::citations::{
@@ -85,10 +84,6 @@ impl SidecarClient for MockTutorSidecar {
         Box::pin(async { Err(AppError::sidecar_unavailable("not used in mock")) })
     }
 
-    fn ocr(&self, _params: OcrParams) -> BoxFut<'_, AppResult<OcrResponse>> {
-        Box::pin(async { Err(AppError::sidecar_unavailable("not used in mock")) })
-    }
-
     fn embed(&self, params: EmbedParams) -> BoxFut<'_, AppResult<EmbedResponse>> {
         let fail = self.fail_embed;
         Box::pin(async move {
@@ -101,10 +96,6 @@ impl SidecarClient for MockTutorSidecar {
                 dim: EMBEDDING_DIM,
             })
         })
-    }
-
-    fn export_anki(&self, _params: ExportAnkiParams) -> BoxFut<'_, AppResult<ExportAnkiResponse>> {
-        Box::pin(async { Err(AppError::sidecar_unavailable("not used in mock")) })
     }
 }
 

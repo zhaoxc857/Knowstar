@@ -182,7 +182,12 @@ pub fn provider_set_model_caps(
 
 #[tauri::command]
 pub async fn sidecar_ping(state: State<'_, Arc<AppState>>) -> AppResult<SidecarInfo> {
-    state.sidecar.ping().await
+    let mut info = state.sidecar.ping().await?;
+    let rust_bge_ready =
+        crate::binaries::models::bge_m3_ready(&state.data_dir, state.resource_dir.as_deref());
+    info.bge_m3_ready = Some(info.bge_m3_ready.unwrap_or(false) || rust_bge_ready);
+    info.rapidocr_ready = Some(crate::ocr::is_ocr_ready(state.inner()));
+    Ok(info)
 }
 
 #[tauri::command]
@@ -192,16 +197,19 @@ pub async fn sidecar_download_models(
     force: Option<bool>,
     on_event: Channel<SidecarProgress>,
 ) -> AppResult<ModelDownloadResult> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
+    let job = crate::binaries::register_download_job(crate::binaries::JOB_MODELS);
+    let ocr_ready = crate::ocr::is_ocr_ready(state.inner());
+    crate::binaries::models::download_bge_m3_models(
+        &state.data_dir,
+        only.as_deref(),
+        force.unwrap_or(false),
+        ocr_ready,
+        job.token(),
+        move |ev| {
             let _ = on_event.send(ev);
-        }
-    });
-    state
-        .sidecar
-        .download_models(only, force.unwrap_or(false), Some(tx))
-        .await
+        },
+    )
+    .await
 }
 
 #[tauri::command]

@@ -101,6 +101,94 @@ fn get_block_mut<'a>(doctree: &'a mut DocTree, coord: &[usize]) -> Option<&'a mu
     section.blocks.get_mut(block_idx)
 }
 
+/// Returns `true` when a vision-capable provider/model (`Vision` or `Main`) with a valid API key
+/// is configured in `db` + `secrets`.
+pub fn has_configured_vision_model(db: &Mutex<Connection>, secrets: &dyn SecretStore) -> bool {
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    matches!(resolve_vision_target(&conn, secrets), TargetResolution::Ready(_))
+}
+
+/// Performs verbatim multimodal OCR transcription via the configured `Vision` or `Main` model
+/// when OS native OCR is unavailable (e.g., Linux without `tesseract` or missing OS language packs).
+pub async fn transcribe_image_ocr(
+    llm: &LlmGateway,
+    db: &Mutex<Connection>,
+    secrets: &dyn SecretStore,
+    image_path: &Path,
+    page: u32,
+) -> crate::error::AppResult<Option<crate::ocr::OcrPageOutput>> {
+    let target = {
+        let Ok(conn) = db.lock() else {
+            return Ok(None);
+        };
+        match resolve_vision_target(&conn, secrets) {
+            TargetResolution::Ready(t) => t,
+            TargetResolution::Skipped { .. } => return Ok(None),
+        }
+    };
+
+    let path_buf = image_path.to_path_buf();
+    let prepared = tokio::task::spawn_blocking(move || {
+        crate::parsers::prepare_vision_image(&path_buf, 1800)
+    })
+    .await
+    .map_err(|e| crate::error::AppError::ocr_failed(format!("Vision image prep task failed: {e}")))??;
+
+    let data_uri = format!("data:{};base64,{}", prepared.mime, prepared.data_base64);
+    let provider = llm.provider_for(&target.config, target.model_caps.clone());
+    let messages = vec![
+        MultimodalMessage {
+            role: ChatRole::System,
+            content: MultimodalContent::Text(
+                "You are an exact document OCR engine. Transcribe all visible text, headings, tables, and mathematical formulas (in $...$ LaTeX) from the image verbatim, preserving line breaks. Output ONLY the transcribed text with zero commentary or code fences."
+                    .to_string(),
+            ),
+        },
+        MultimodalMessage {
+            role: ChatRole::User,
+            content: MultimodalContent::Parts(vec![
+                VisionContentPart::Text {
+                    text: "Transcribe all visible text on this page verbatim.".to_string(),
+                },
+                VisionContentPart::ImageUrl {
+                    image_url: ImageUrlDetail { url: data_uri },
+                },
+            ]),
+        },
+    ];
+
+    let resp = provider
+        .complete_multimodal(
+            MultimodalCompletionRequest {
+                model: target.model.clone(),
+                messages,
+                temperature: Some(0.0),
+                max_tokens: None,
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+
+    if let Some(ref u) = resp.usage
+        && let Ok(conn) = db.lock()
+        && let Err(e) =
+            providers::record_usage(&conn, &target.config.id, &target.model, target.role, u)
+    {
+        log::warn!("Failed to record vision OCR fallback usage: {e}");
+    }
+
+    let width = if prepared.width > 0 { prepared.width } else { 1200 };
+    let height = if prepared.height > 0 { prepared.height } else { 1600 };
+    Ok(Some(crate::ocr::OcrPageOutput::from_vision_text(
+        page,
+        resp.content,
+        width,
+        height,
+    )))
+}
+
 fn resolve_vision_target(conn: &Connection, secrets: &dyn SecretStore) -> TargetResolution {
     let settings = match settings::get_settings(conn) {
         Ok(s) => s,
@@ -246,7 +334,7 @@ pub async fn enrich_doctree_with_vision_with_sidecar<F>(
     llm: &LlmGateway,
     db: &Mutex<Connection>,
     secrets: &dyn SecretStore,
-    sidecar: Option<&dyn SidecarClient>,
+    _sidecar: Option<&dyn SidecarClient>,
     doctree: &mut DocTree,
     enable_vision: bool,
     cancel: CancellationToken,
@@ -349,18 +437,17 @@ where
                 };
 
                 let data_uri = if meta.len() > MAX_VISION_IMAGE_BYTES as u64 {
-                    let prepared = if let Some(sc) = sidecar {
-                        sc.prepare_vision_image(image_path.clone(), 1280)
-                            .await
-                            .ok()
-                            .flatten()
-                            .filter(|p| {
-                                !p.data_base64.is_empty()
-                                    && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
-                            })
-                    } else {
-                        None
-                    };
+                    let prep_path = image_path.clone();
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        crate::parsers::prepare_vision_image(Path::new(&prep_path), 1280).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|p| {
+                        !p.data_base64.is_empty()
+                            && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
+                    });
                     if let Some(prep) = prepared {
                         format!("data:{};base64,{}", prep.mime, prep.data_base64)
                     } else {
@@ -394,18 +481,17 @@ where
                         }
                     };
                     if bytes.len() > MAX_VISION_IMAGE_BYTES {
-                        let prepared = if let Some(sc) = sidecar {
-                            sc.prepare_vision_image(image_path.clone(), 1280)
-                                .await
-                                .ok()
-                                .flatten()
-                                .filter(|p| {
-                                    !p.data_base64.is_empty()
-                                        && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
-                                })
-                        } else {
-                            None
-                        };
+                        let prep_path = image_path.clone();
+                        let prepared = tokio::task::spawn_blocking(move || {
+                            crate::parsers::prepare_vision_image(Path::new(&prep_path), 1280).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|p| {
+                            !p.data_base64.is_empty()
+                                && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
+                        });
                         if let Some(prep) = prepared {
                             format!("data:{};base64,{}", prep.mime, prep.data_base64)
                         } else {
@@ -625,6 +711,7 @@ pub async fn analyze_mistake_image_with_sidecar(
     ocr_text: &str,
     cancel: CancellationToken,
 ) -> MistakeVisionOutcome {
+    let _ = sidecar;
     let target = {
         let Ok(conn) = db.lock() else {
             return MistakeVisionOutcome {
@@ -657,19 +744,16 @@ pub async fn analyze_mistake_image_with_sidecar(
         }
     };
 
-    let prepared = if let Some(sc) = sidecar {
-        if meta.len() > 250_000 {
-            sc.prepare_vision_image(image_path.to_string_lossy().into_owned(), 1280)
-                .await
-                .ok()
-                .flatten()
-                .filter(|p| {
-                    !p.data_base64.is_empty()
-                        && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
-                })
-        } else {
-            None
-        }
+    let prepared = if meta.len() > 250_000 {
+        let prep_path = image_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::parsers::prepare_vision_image(&prep_path, 1280).ok())
+            .await
+            .ok()
+            .flatten()
+            .filter(|p| {
+                !p.data_base64.is_empty()
+                    && (p.data_base64.len() * 3) / 4 <= MAX_VISION_IMAGE_BYTES
+            })
     } else {
         None
     };
@@ -1707,57 +1791,8 @@ mod tests {
     #[tokio::test]
     async fn prefers_vision_role_over_main_ignores_400_in_circuit_breaker_and_repairs_mistake_latex()
     {
-        use crate::sidecar::{
-            EmbedParams, EmbedResponse, ExportAnkiParams, ExportAnkiResponse, OcrParams,
-            OcrResponse, ParseParams, PreparedVisionImage, SidecarInfo, SidecarProgress,
-        };
-        use futures_util::future::BoxFuture;
         use std::sync::atomic::AtomicUsize;
         use wiremock::{Request, Respond};
-
-        struct CompressingSidecar;
-        impl SidecarClient for CompressingSidecar {
-            fn ping(&self) -> BoxFuture<'_, crate::error::AppResult<SidecarInfo>> {
-                unreachable!()
-            }
-            fn parse(
-                &self,
-                _p: ParseParams,
-                _tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
-            ) -> BoxFuture<'_, crate::error::AppResult<DocTree>> {
-                unreachable!()
-            }
-            fn ocr(&self, _p: OcrParams) -> BoxFuture<'_, crate::error::AppResult<OcrResponse>> {
-                unreachable!()
-            }
-            fn embed(
-                &self,
-                _p: EmbedParams,
-            ) -> BoxFuture<'_, crate::error::AppResult<EmbedResponse>> {
-                unreachable!()
-            }
-            fn export_anki(
-                &self,
-                _p: ExportAnkiParams,
-            ) -> BoxFuture<'_, crate::error::AppResult<ExportAnkiResponse>> {
-                unreachable!()
-            }
-            fn prepare_vision_image(
-                &self,
-                _path: String,
-                _max_dim: u32,
-            ) -> BoxFuture<'_, crate::error::AppResult<Option<PreparedVisionImage>>> {
-                Box::pin(async {
-                    Ok(Some(PreparedVisionImage {
-                        mime: "image/jpeg".to_string(),
-                        data_base64: "QUJD".to_string(),
-                        width: 100,
-                        height: 100,
-                        downscaled: true,
-                    }))
-                })
-            }
-        }
 
         let dir = tempdir().unwrap();
         let server_main = MockServer::start().await;
@@ -1822,10 +1857,23 @@ mod tests {
         assert_eq!(resolved.role, ModelRole::Vision);
         assert_eq!(resolved.model, "custom-vision-v1");
 
-        // 2. Oversized >4MiB doc chart compresses via Sidecar instead of skipping,
-        //    and 4 consecutive HTTP 400 bad-image responses do NOT trip circuit breaker!
-        let big_img = dir.path().join("oversized.png");
-        std::fs::write(&big_img, vec![0u8; MAX_VISION_IMAGE_BYTES + 1024]).unwrap();
+        // 2. Oversized >4MiB doc chart compresses in pure Rust via `prepare_vision_image`
+        //    instead of skipping, and 4 consecutive HTTP 400 bad-image responses do NOT trip circuit breaker!
+        let big_img = dir.path().join("oversized.bmp");
+        {
+            let img = image::RgbImage::from_fn(1600, 1000, |x, y| {
+                image::Rgb([
+                    ((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 0xFF) as u8,
+                    ((x.wrapping_mul(73).wrapping_add(y * 19)) & 0xFF) as u8,
+                    ((x ^ y.wrapping_mul(53)) & 0xFF) as u8,
+                ])
+            });
+            img.save_with_format(&big_img, image::ImageFormat::Bmp).unwrap();
+            assert!(
+                std::fs::metadata(&big_img).unwrap().len() > MAX_VISION_IMAGE_BYTES as u64,
+                "Expected >4 MiB uncompressed BMP fixture"
+            );
+        }
         let mut blocks = Vec::new();
         for i in 0..5 {
             let p = if i == 4 {
@@ -1865,7 +1913,7 @@ mod tests {
         impl Respond for BadThenGoodResponder {
             fn respond(&self, req: &Request) -> ResponseTemplate {
                 let body = String::from_utf8_lossy(&req.body);
-                if body.contains("data:image/jpeg;base64,QUJD") {
+                if body.contains("data:image/jpeg;base64,") {
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({
                         "choices": [{"message": {"content": "Compressed chart parsed!"}}],
                         "usage": {"prompt_tokens": 20, "completion_tokens": 5}
@@ -1888,7 +1936,7 @@ mod tests {
             &llm,
             &db,
             &secrets,
-            Some(&CompressingSidecar),
+            None,
             &mut dt,
             true,
             CancellationToken::new(),

@@ -608,8 +608,8 @@ mod tests {
     use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
-        DocTree, EmbedParams, EmbedResponse, OcrParams, OcrResponse, ParseParams, SidecarClient,
-        SidecarInfo, SidecarProgress,
+        DocTree, EmbedParams, EmbedResponse, ParseParams, SidecarClient, SidecarInfo,
+        SidecarProgress,
     };
     use crate::skills::{
         SaveCustomSkillInput, seed_builtin_skills, seed_community_skills, skill_import_md,
@@ -633,16 +633,7 @@ mod tests {
         ) -> BoxFuture<'_, AppResult<DocTree>> {
             unreachable!()
         }
-        fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-            unreachable!()
-        }
         fn embed(&self, _params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
-            unreachable!()
-        }
-        fn export_anki(
-            &self,
-            _params: crate::sidecar::ExportAnkiParams,
-        ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
             unreachable!()
         }
     }

@@ -89,7 +89,6 @@ fn load_fallback_mermaid_js() -> String {
 /// Initializes the shared single-copy Mermaid runtime from Tauri's embedded `frontendDist`
 /// (`app.asset_resolver().get("sandbox-libs/mermaid.js")`) so `knowstar.exe` `.rodata`
 /// does not embed a second `include_str!` copy.
-#[allow(dead_code)]
 pub fn init_embedded_mermaid_js(js: String) {
     if js.trim().is_empty() {
         return;

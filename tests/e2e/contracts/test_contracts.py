@@ -469,11 +469,25 @@ def test_m1_07_gitignore_excludes_model_weights() -> None:
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_m1_02_04_07_sidecar_rpc_exports_m1_methods() -> None:
-    """Verify sidecar rpc.py registers parse, ocr, and embed methods and data error payload."""
+    """Verify slimmed sidecar rpc.py registers PDF parse + embed while OCR, non-PDF parsers, and model downloader live in pure Rust."""
     rpc_py = (SIDECAR_DIR / "ks_sidecar" / "rpc.py").read_text(encoding="utf-8")
-    for method in ('"parse"', '"ocr"', '"embed"'):
-        assert method in rpc_py, f"Sidecar RPC missing M1 method: {method}"
-    assert "data" in rpc_py, "Sidecar _error_response must support optional `data` field for -32010"
+    for method in ('"ping"', '"shutdown"', '"parse"', '"embed"'):
+        assert method in rpc_py, f"Sidecar RPC missing retained method: {method}"
+    for migrated in ('"ocr"', '"rerank"', '"export_anki"', '"download_models"', '"prepare_image"'):
+        assert migrated not in rpc_py, f"Migrated method {migrated} must not remain in sidecar rpc.py"
+    assert "data" in rpc_py, "Sidecar _error_response must support optional `data` field for structured errors"
+
+    ocr_rs = (SRC_TAURI / "src" / "ocr" / "mod.rs").read_text(encoding="utf-8")
+    assert "recognize_image_for_state" in ocr_rs and "inject_pdf_ocr_pages" in ocr_rs
+    parsers_rs = (SRC_TAURI / "src" / "parsers" / "mod.rs").read_text(encoding="utf-8")
+    assert "parse_non_pdf_document" in parsers_rs and "prepare_vision_image" in parsers_rs
+
+    tauri_conf = json.loads((SRC_TAURI / "tauri.conf.json").read_text(encoding="utf-8"))
+    assert tauri_conf["bundle"]["windows"]["nsis"]["compression"] == "lzma"
+    rel_conf = json.loads((SRC_TAURI / "tauri.release.conf.json").read_text(encoding="utf-8"))
+    assert rel_conf["bundle"]["resources"]["binaries/*"] is None
+    full_conf = json.loads((SRC_TAURI / "tauri.full.conf.json").read_text(encoding="utf-8"))
+    assert full_conf["bundle"]["resources"]["binaries/*"] == "binaries/"
 
 
 @pytest.mark.m1_rust
