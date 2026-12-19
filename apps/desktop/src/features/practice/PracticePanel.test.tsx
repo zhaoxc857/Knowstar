@@ -16,6 +16,11 @@ import type {
   TaskView,
 } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import {
+  isEditableTarget,
+  isInteractiveControlTarget,
+  isShortcutBlocked,
+} from "@/lib/learningShortcuts";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { PracticePanel } from "./PracticePanel";
 import { QuizRunner, stripRedundantOptionPrefix } from "./QuizRunner";
@@ -800,5 +805,416 @@ describe("PracticePanel", () => {
     expect(within(card).getByText("C. elegans")).toBeInTheDocument();
     expect(within(card).getByText("H.264")).toBeInTheDocument();
     expect(within(card).getByText("A.I.")).toBeInTheDocument();
+  });
+
+  it("enforces conflict-free learningShortcuts guardrails for modifiers, IME, editable elements, interactive controls, and open modals", () => {
+    const plainEvent = new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true });
+    expect(isShortcutBlocked(plainEvent)).toBe(false);
+
+    const prevented = new KeyboardEvent("keydown", { key: "1", cancelable: true });
+    prevented.preventDefault();
+    expect(isShortcutBlocked(prevented)).toBe(true);
+
+    expect(isShortcutBlocked(new KeyboardEvent("keydown", { key: "1", ctrlKey: true }))).toBe(true);
+    expect(isShortcutBlocked(new KeyboardEvent("keydown", { key: "1", metaKey: true }))).toBe(true);
+    expect(isShortcutBlocked(new KeyboardEvent("keydown", { key: "1", altKey: true }))).toBe(true);
+    expect(
+      isShortcutBlocked(new KeyboardEvent("keydown", { key: "Enter", isComposing: true })),
+    ).toBe(true);
+    const ime229 = new KeyboardEvent("keydown", { key: "Process" });
+    Object.defineProperty(ime229, "keyCode", { value: 229 });
+    expect(isShortcutBlocked(ime229)).toBe(true);
+
+    const selectEl = document.createElement("select");
+    const editableDiv = document.createElement("div");
+    editableDiv.setAttribute("contenteditable", "true");
+    document.body.append(selectEl, editableDiv);
+    expect(isEditableTarget(selectEl)).toBe(true);
+    expect(isEditableTarget(editableDiv)).toBe(true);
+
+    const summaryEl = document.createElement("summary");
+    const roleBtn = document.createElement("div");
+    roleBtn.setAttribute("role", "button");
+    document.body.append(summaryEl, roleBtn);
+    expect(isInteractiveControlTarget(summaryEl)).toBe(true);
+    expect(isInteractiveControlTarget(roleBtn)).toBe(true);
+    expect(isInteractiveControlTarget(document.createElement("div"))).toBe(false);
+
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    expect(isShortcutBlocked(new KeyboardEvent("keydown", { key: "1" }))).toBe(true);
+    expect(
+      isShortcutBlocked(new KeyboardEvent("keydown", { key: "1" }), { allowInModal: true }),
+    ).toBe(false);
+
+    selectEl.remove();
+    editableDiv.remove();
+    summaryEl.remove();
+    roleBtn.remove();
+    modal.remove();
+  });
+
+  it("supports single-choice, multi-choice, and TF keyboard selection, Enter submit-then-advance, bracket/arrow navigation, and <kbd> hints", async () => {
+    const qSingle: QuestionView = {
+      ...Q_OBJ,
+      id: "q-kb-single",
+      kind: "single_choice",
+      stem: "Single choice shortcut stem",
+      options: ["Alpha", "Beta", "Gamma", "Delta"],
+      answerKey: "Beta",
+    };
+    const qMulti: QuestionView = {
+      ...Q_OBJ,
+      id: "q-kb-multi",
+      kind: "multi_choice",
+      stem: "Multi choice shortcut stem",
+      options: ["OptOne", "OptTwo", "OptThree"],
+      answerKey: "OptOne,OptThree",
+    };
+    const qTf: QuestionView = {
+      ...Q_OBJ,
+      id: "q-kb-tf",
+      kind: "tf",
+      stem: "True/False shortcut stem",
+      options: [],
+      answerKey: "False",
+    };
+    const allQuestions = [qSingle, qMulti, qTf];
+    const submissions: Array<{ questionId: string; parsed: unknown }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "question_get") {
+        const { questionId } = args as { questionId: string };
+        return allQuestions.find((q) => q.id === questionId) ?? null;
+      }
+      if (cmd === "attempts_list") return [];
+      if (cmd === "question_submit_attempt") {
+        const { questionId, answerJson } = args as { questionId: string; answerJson: string };
+        submissions.push({ questionId, parsed: JSON.parse(answerJson) });
+        return {
+          id: `att-${submissions.length}`,
+          questionId,
+          answerJson,
+          isCorrect: true,
+          score: 1,
+          maxScore: 1,
+          feedback: "Correct",
+          gradingMode: "objective",
+          rubricBreakdown: [],
+          mistakeId: null,
+          originalScore: null,
+          originalFeedback: null,
+          appealed: false,
+          appealReason: null,
+          appealedScore: null,
+          appealedFeedback: null,
+          appealedAt: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        } satisfies AttemptView;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <QuizRunner
+        questionIds={["q-kb-single", "q-kb-multi", "q-kb-tf"]}
+        kpById={new Map()}
+        onBackToBank={() => {}}
+      />,
+    );
+
+    const singleCard = await screen.findByTestId("quiz-question-q-kb-single");
+    // Verify <kbd aria-hidden="true"> keycaps on prev, next, submit, and options
+    const prevBtn = screen.getByTestId("quiz-prev-btn");
+    const nextBtn = screen.getByTestId("quiz-next-btn");
+    const submitBtn = screen.getByTestId("quiz-submit-btn");
+    expect(within(prevBtn).getByText("←")).toHaveAttribute("aria-hidden", "true");
+    expect(within(nextBtn).getByText("→")).toHaveAttribute("aria-hidden", "true");
+    expect(within(submitBtn).getByText("Enter")).toHaveAttribute("aria-hidden", "true");
+    expect(singleCard.querySelectorAll('kbd[aria-hidden="true"]').length).toBeGreaterThanOrEqual(4);
+
+    // Enter before selecting an answer does nothing
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(submissions).toHaveLength(0);
+
+    // Press "1" -> selects Alpha, then "b" -> switches to Beta; out-of-range "9" is ignored
+    fireEvent.keyDown(window, { key: "1" });
+    const radios = within(singleCard).getAllByRole("radio") as HTMLInputElement[];
+    expect(radios[0].checked).toBe(true);
+    fireEvent.keyDown(window, { key: "b" });
+    expect(radios[1].checked).toBe(true);
+    fireEvent.keyDown(window, { key: "9" });
+    expect(radios[1].checked).toBe(true);
+
+    // First Enter submits Beta; second Enter advances to q-kb-multi without re-submitting
+    fireEvent.keyDown(window, { key: "Enter" });
+    await screen.findByTestId("quiz-latest-result");
+    expect(submissions).toEqual([{ questionId: "q-kb-single", parsed: { selected: "Beta" } }]);
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    const multiCard = await screen.findByTestId("quiz-question-q-kb-multi");
+    expect(submissions).toHaveLength(1);
+
+    // Multi-choice toggle via "1", "2", "C", then untoggle "2" via "B"
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "2" });
+    fireEvent.keyDown(window, { key: "C" });
+    fireEvent.keyDown(window, { key: "B" });
+    const checkboxes = within(multiCard).getAllByRole("checkbox") as HTMLInputElement[];
+    expect(checkboxes[0].checked).toBe(true);
+    expect(checkboxes[1].checked).toBe(false);
+    expect(checkboxes[2].checked).toBe(true);
+
+    // Submit multi-choice via Enter, then advance via "]" (and test "[" / ArrowLeft / ArrowRight)
+    fireEvent.keyDown(window, { key: "Enter" });
+    await screen.findByTestId("quiz-latest-result");
+    expect(submissions[1]).toEqual({
+      questionId: "q-kb-multi",
+      parsed: { selected: ["OptOne", "OptThree"] },
+    });
+
+    fireEvent.keyDown(window, { key: "[" });
+    await screen.findByTestId("quiz-question-q-kb-single");
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    await screen.findByTestId("quiz-question-q-kb-multi");
+    fireEvent.keyDown(window, { key: "]" });
+    const tfCard = await screen.findByTestId("quiz-question-q-kb-tf");
+
+    // TF shortcuts: "t" selects True, "F" selects False (not option index 5!)
+    const tfRadios = within(tfCard).getAllByRole("radio") as HTMLInputElement[];
+    fireEvent.keyDown(window, { key: "t" });
+    expect(tfRadios[0].checked).toBe(true);
+    fireEvent.keyDown(window, { key: "F" });
+    expect(tfRadios[1].checked).toBe(true);
+
+    fireEvent.keyDown(window, { key: "Enter" });
+    await screen.findByTestId("quiz-latest-result");
+    expect(submissions[2]).toEqual({ questionId: "q-kb-tf", parsed: { selected: "False" } });
+
+    // ArrowLeft returns to q-kb-multi
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    await screen.findByTestId("quiz-question-q-kb-multi");
+  });
+
+  it("supports Ctrl/Cmd+Enter on subjective & fill-blank inputs, blocks appeal textarea & modal focus, and invalidates planSchedule + homeDashboardSummary", async () => {
+    const qFill: QuestionView = {
+      ...Q_OBJ,
+      id: "q-kb-fill",
+      kind: "fill_blank",
+      stem: "Rank of identity matrix I_4 is ___.",
+      options: [],
+      answerKey: "4",
+    };
+    const qSubj: QuestionView = {
+      ...Q_SUBJ,
+      id: "q-kb-subj",
+    };
+    const allQuestions = [qFill, qSubj];
+    const attemptsByQ: Record<string, AttemptView[]> = { "q-kb-fill": [], "q-kb-subj": [] };
+    const submittedPayloads: Array<{ questionId: string; answerJson: string }> = [];
+    const appealedPayloads: Array<{ attemptId: string; reason: string }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "question_get") {
+        const { questionId } = args as { questionId: string };
+        return allQuestions.find((q) => q.id === questionId) ?? null;
+      }
+      if (cmd === "attempts_list") {
+        const { questionId } = args as { questionId: string };
+        return attemptsByQ[questionId] ?? [];
+      }
+      if (cmd === "question_submit_attempt") {
+        const payload = args as { questionId: string; answerJson: string };
+        submittedPayloads.push(payload);
+        const att: AttemptView = {
+          id: `att-${submittedPayloads.length}`,
+          questionId: payload.questionId,
+          answerJson: payload.answerJson,
+          isCorrect: false,
+          score: 0.5,
+          maxScore: 1,
+          feedback: "Partial credit",
+          gradingMode: payload.questionId === "q-kb-fill" ? "objective" : "rubric",
+          rubricBreakdown: [],
+          mistakeId: "m-kb-1",
+          originalScore: null,
+          originalFeedback: null,
+          appealed: false,
+          appealReason: null,
+          appealedScore: null,
+          appealedFeedback: null,
+          appealedAt: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        };
+        attemptsByQ[payload.questionId] = [att];
+        return att;
+      }
+      if (cmd === "attempt_appeal") {
+        const payload = args as { attemptId: string; reason: string };
+        appealedPayloads.push(payload);
+        const existing = attemptsByQ["q-kb-subj"][0]!;
+        const updated: AttemptView = {
+          ...existing,
+          appealed: true,
+          appealReason: payload.reason,
+          appealedScore: 1,
+          appealedFeedback: "Accepted",
+          score: 1,
+          isCorrect: true,
+          updatedAt: 2000,
+        };
+        attemptsByQ["q-kb-subj"] = [updated];
+        return updated;
+      }
+      return undefined;
+    });
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    const { rerender } = render(
+      <div>
+        <QuizRunner
+          key="runner"
+          questionIds={["q-kb-fill", "q-kb-subj"]}
+          kpById={new Map()}
+          onBackToBank={() => {}}
+        />
+      </div>,
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={qc}>
+            <MemoryRouter>{children}</MemoryRouter>
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    await screen.findByTestId("quiz-question-q-kb-fill");
+    expect(within(screen.getByTestId("quiz-submit-btn")).getByText("Ctrl+Enter")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    );
+
+    const fillInput = screen.getByPlaceholderText(/请输入你的答案/);
+    fillInput.focus();
+    fireEvent.change(fillInput, { target: { value: "4" } });
+
+    // Bracket/arrow navigation must NOT fire while fill_blank input is focused
+    fireEvent.keyDown(fillInput, { key: "]" });
+    fireEvent.keyDown(fillInput, { key: "ArrowRight" });
+    expect(screen.getByTestId("quiz-question-q-kb-fill")).toBeInTheDocument();
+
+    // IME composition Enter must NOT submit fill_blank
+    fireEvent.keyDown(fillInput, { key: "Enter", isComposing: true });
+    expect(submittedPayloads).toHaveLength(0);
+
+    // Non-IME plain Enter submits fill_blank and invalidates closed-loop caches
+    invalidateSpy.mockClear();
+    fireEvent.keyDown(fillInput, { key: "Enter" });
+    await screen.findByTestId("quiz-latest-result");
+    expect(submittedPayloads).toHaveLength(1);
+    expect(JSON.parse(submittedPayloads[0].answerJson)).toEqual({ text: "4" });
+
+    let invalidatedRoots = invalidateSpy.mock.calls.map(
+      ([opts]) => (opts as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedRoots).toEqual(
+      expect.arrayContaining([
+        "attempts",
+        "prereqCheck",
+        "mistakes",
+        "knowledgeGraph",
+        "todayTasks",
+        "planSchedule",
+        "homeDashboardSummary",
+      ]),
+    );
+
+    // Blur input and advance to subjective question via "]"
+    fillInput.blur();
+    fireEvent.keyDown(window, { key: "]" });
+    await screen.findByTestId("quiz-question-q-kb-subj");
+
+    const subjTextarea = screen.getByPlaceholderText(/请输入你的答案/);
+    subjTextarea.focus();
+    fireEvent.change(subjTextarea, { target: { value: "Spectral theorem proof" } });
+
+    // Plain Enter inside subjective Textarea must NOT submit
+    fireEvent.keyDown(subjTextarea, { key: "Enter" });
+    expect(submittedPayloads).toHaveLength(1);
+
+    // Open modal blocks Ctrl+Enter & global navigation
+    rerender(
+      <div>
+        <div role="dialog" aria-modal="true" data-testid="quiz-blocking-modal" />
+        <QuizRunner
+          key="runner"
+          questionIds={["q-kb-fill", "q-kb-subj"]}
+          kpById={new Map()}
+          onBackToBank={() => {}}
+        />
+      </div>,
+    );
+    fireEvent.keyDown(subjTextarea, { key: "Enter", ctrlKey: true });
+    subjTextarea.blur();
+    fireEvent.keyDown(window, { key: "[" });
+    expect(submittedPayloads).toHaveLength(1);
+    expect(screen.getByTestId("quiz-question-q-kb-subj")).toBeInTheDocument();
+
+    // Close modal -> Ctrl+Enter inside subjective Textarea submits!
+    rerender(
+      <div>
+        <QuizRunner
+          key="runner"
+          questionIds={["q-kb-fill", "q-kb-subj"]}
+          kpById={new Map()}
+          onBackToBank={() => {}}
+        />
+      </div>,
+    );
+    const activeSubjTextarea = screen.getByPlaceholderText(/请输入你的答案/);
+    fireEvent.keyDown(activeSubjTextarea, { key: "Enter", ctrlKey: true });
+    await screen.findByTestId("quiz-latest-result");
+    expect(submittedPayloads).toHaveLength(2);
+    expect(JSON.parse(submittedPayloads[1].answerJson)).toEqual({
+      text: "Spectral theorem proof",
+    });
+
+    // Open appeal box -> pressing Enter or Ctrl+Enter inside appeal Textarea must NOT submit a 3rd quiz attempt!
+    fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-2"));
+    const appealTextarea = screen.getByPlaceholderText(/说明你的等价推导过程/);
+    appealTextarea.focus();
+    fireEvent.change(appealTextarea, { target: { value: "Appeal via conjugate transpose" } });
+    fireEvent.keyDown(appealTextarea, { key: "Enter" });
+    fireEvent.keyDown(appealTextarea, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(appealTextarea, { key: "[" });
+    expect(submittedPayloads).toHaveLength(2);
+    expect(screen.getByTestId("quiz-question-q-kb-subj")).toBeInTheDocument();
+
+    // Submitting appeal invalidates planSchedule + homeDashboardSummary as well
+    invalidateSpy.mockClear();
+    fireEvent.click(screen.getByTestId("attempt-appeal-submit-att-2"));
+    await waitFor(() => expect(appealedPayloads).toHaveLength(1));
+    await screen.findByTestId("attempt-appeal-result-att-2");
+
+    invalidatedRoots = invalidateSpy.mock.calls.map(
+      ([opts]) => (opts as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedRoots).toEqual(
+      expect.arrayContaining([
+        "attempts",
+        "prereqCheck",
+        "mistakes",
+        "knowledgeGraph",
+        "todayTasks",
+        "planSchedule",
+        "homeDashboardSummary",
+      ]),
+    );
   });
 });

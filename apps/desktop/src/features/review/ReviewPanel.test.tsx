@@ -1,12 +1,13 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { Route } from "react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { ReviewPanel } from "@/features/review/ReviewPanel";
 import type { KnowledgeGraph, Material, ReviewCardView } from "@/lib/ipc";
-import { renderWithProviders } from "@/test/testUtils";
+import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 
 const MATERIALS: Material[] = [
   {
@@ -414,5 +415,145 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
     expect(svg).not.toHaveClass("min-w-full");
     expect(svg.querySelector("clipPath")).not.toBeNull();
     expect(longNode.innerHTML).toContain("ks-kg-clip-");
+  });
+
+  it("renders accessible <kbd> keycaps, supports Enter flip, suppresses shortcuts in inputs/textareas/modals/buttons, and invalidates closed-loop caches", async () => {
+    const card2: ReviewCardView = {
+      ...CARD_1,
+      id: "rc_next",
+      flashcardId: "fc_next",
+      front: "Integral of $\\cos x$?",
+      back: "$\\sin x + C$",
+    };
+    let dueCards: ReviewCardView[] = [CARD_1, card2];
+    const submittedRatings: Array<{ cardId: string; rating: number }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "review_due_cards") return [...dueCards];
+      if (cmd === "flashcards_list") return [];
+      if (cmd === "artifacts_list") return [];
+      if (cmd === "review_submit_rating") {
+        const payload = args as { cardId: string; rating: 1 | 2 | 3 | 4 };
+        submittedRatings.push(payload);
+        dueCards = dueCards.filter((c) => c.id !== payload.cardId);
+        return {
+          card: { ...CARD_1, reps: 1, state: "review" },
+          logId: "log_modal_guard",
+          rating: payload.rating,
+          elapsedDays: 0,
+          scheduledDays: 3,
+          nextDueAt: 99999999,
+          stateBefore: "new",
+          stateAfter: "review",
+        };
+      }
+      return undefined;
+    });
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    const { rerender } = render(
+      <div>
+        <textarea data-testid="external-focus-textarea" />
+        <ReviewPanel key="review" scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+      </div>,
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={qc}>
+            <MemoryRouter>{children}</MemoryRouter>
+          </QueryClientProvider>
+        ),
+      },
+    );
+
+    await screen.findByTestId("review-card-rc1");
+
+    // 1. Keycap hint on Show Answer button is aria-hidden="true"
+    const showAnswerBtn = screen.getByTestId("review-show-answer-btn");
+    const spaceKbd = within(showAnswerBtn).getByText("Space");
+    expect(spaceKbd.tagName).toBe("KBD");
+    expect(spaceKbd).toHaveAttribute("aria-hidden", "true");
+
+    // 2. Focused interactive button must NOT double-fire Enter/Space flip
+    const genBtn = screen.getByTestId("review-generate-flashcards-btn");
+    genBtn.focus();
+    fireEvent.keyDown(genBtn, { key: "Enter" });
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    expect(screen.queryByTestId("review-card-back")).not.toBeInTheDocument();
+    genBtn.blur();
+
+    // 3. Focused textarea must suppress Space/Enter flip
+    const extTextarea = screen.getByTestId("external-focus-textarea");
+    extTextarea.focus();
+    fireEvent.keyDown(extTextarea, { key: "Enter" });
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    expect(screen.queryByTestId("review-card-back")).not.toBeInTheDocument();
+    extTextarea.blur();
+
+    // 4. Open modal dialog (role="dialog" aria-modal="true") suppresses flip & rating
+    rerender(
+      <div>
+        <textarea data-testid="external-focus-textarea" />
+        <div role="dialog" aria-modal="true" data-testid="mock-open-modal">
+          Modal Overlay
+        </div>
+        <ReviewPanel key="review" scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(screen.queryByTestId("review-card-back")).not.toBeInTheDocument();
+
+    // 5. Removing modal restores non-button Enter flip and 1-4 rating + <kbd> badges
+    rerender(
+      <div>
+        <textarea data-testid="external-focus-textarea" />
+        <ReviewPanel key="review" scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(await screen.findByTestId("review-card-back")).toBeInTheDocument();
+
+    for (const r of [1, 2, 3, 4] as const) {
+      const rateBtn = screen.getByTestId(`review-rate-${r}`);
+      const kbd = within(rateBtn).getByText(String(r));
+      expect(kbd.tagName).toBe("KBD");
+      expect(kbd).toHaveAttribute("aria-hidden", "true");
+    }
+
+    // While flipped, mounting a modal blocks 1-4 rating
+    rerender(
+      <div>
+        <div role="dialog" aria-modal="true" data-testid="mock-open-modal-2" />
+        <ReviewPanel key="review" scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+      </div>,
+    );
+    fireEvent.keyDown(window, { key: "2" });
+    expect(submittedRatings).toHaveLength(0);
+
+    // Unmount modal and submit rating "2" via keyboard -> verifies all 6 closed-loop cache keys invalidated
+    rerender(
+      <div>
+        <ReviewPanel key="review" scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />
+      </div>,
+    );
+    invalidateSpy.mockClear();
+    fireEvent.keyDown(window, { key: "2" });
+    await waitFor(() => expect(submittedRatings).toEqual([{ cardId: "rc1", rating: 2 }]));
+
+    const invalidatedRoots = invalidateSpy.mock.calls.map(
+      ([opts]) => (opts as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedRoots).toEqual(
+      expect.arrayContaining([
+        "reviewDueCards",
+        "knowledgeGraph",
+        "prereqCheck",
+        "todayTasks",
+        "planSchedule",
+        "homeDashboardSummary",
+      ]),
+    );
   });
 });

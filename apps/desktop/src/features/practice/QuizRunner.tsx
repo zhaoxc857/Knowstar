@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -20,6 +27,13 @@ import { Button } from "@/components/ui/button";
 import { Input, Label, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type AttemptView, type KnowledgePointView } from "@/lib/ipc";
+import { invalidateAfterPracticeAttempt } from "@/lib/learningCacheSync";
+import {
+  hasOpenModalDialog,
+  isImeComposing,
+  isInteractiveControlTarget,
+  isShortcutBlocked,
+} from "@/lib/learningShortcuts";
 import { cn } from "@/lib/utils";
 
 export interface QuizRunnerProps {
@@ -63,6 +77,20 @@ export function stripRedundantOptionPrefix(
 
   const stripped = trimmed.replace(re, "").trim();
   return stripped.length > 0 ? stripped : trimmed;
+}
+
+function resolveTfOption(choiceOptions: readonly string[], targetBool: boolean): string {
+  const matcher = targetBool ? /^(true|t|正确|对|是|1)$/ : /^(false|f|错误|错|否|0)$/;
+  for (let i = 0; i < choiceOptions.length; i += 1) {
+    const letter = String.fromCharCode(65 + i);
+    const stripped = stripRedundantOptionPrefix(choiceOptions[i], letter, choiceOptions)
+      .trim()
+      .toLowerCase();
+    if (matcher.test(stripped)) {
+      return choiceOptions[i];
+    }
+  }
+  return targetBool ? (choiceOptions[0] ?? "True") : (choiceOptions[1] ?? "False");
 }
 
 function localizeObjectiveFeedback(raw: string, t: TFunction): string {
@@ -172,11 +200,8 @@ export function QuizRunner({
         setLatestAttempt(attempt);
       }
       await Promise.all([
+        invalidateAfterPracticeAttempt(qc, variables.questionId),
         qc.invalidateQueries({ queryKey: ["attempts", { questionId: variables.questionId }] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
       ]);
     },
     onError: (err, variables) => {
@@ -203,11 +228,8 @@ export function QuizRunner({
         setLatestAttempt((prev) => (prev?.id === updated.id ? updated : prev));
       }
       await Promise.all([
+        invalidateAfterPracticeAttempt(qc, variables.questionId),
         qc.invalidateQueries({ queryKey: ["attempts", { questionId: variables.questionId }] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
       ]);
     },
     onError: (err, variables) => {
@@ -220,6 +242,188 @@ export function QuizRunner({
   const q = questionQuery.data;
   const attempts = attemptsQuery.data ?? [];
 
+  const isSubjective =
+    q?.kind === "short_answer" || q?.kind === "calculation" || q?.kind === "proof";
+  const isSingleChoice = q?.kind === "single_choice" || q?.kind === "mcq" || q?.kind === "tf";
+  const isMultiChoice = q?.kind === "multi_choice";
+  const isTextEntryKind = q?.kind === "fill_blank" || isSubjective;
+
+  const choiceOptions = useMemo(() => {
+    if (!q) return [];
+    if (q.options.length > 0) return q.options;
+    return q.kind === "tf" ? ["True", "False"] : [];
+  }, [q]);
+
+  const isSubmittingCurrentQuestion =
+    submitMutation.isPending && submitMutation.variables?.questionId === q?.id;
+  const isAppealingCurrentQuestion =
+    appealMutation.isPending && appealMutation.variables?.questionId === q?.id;
+
+  const hasAnswer = isSingleChoice
+    ? Boolean(selectedSingle.trim())
+    : isMultiChoice
+      ? selectedMulti.length > 0
+      : Boolean(textAnswer.trim());
+
+  const hasLatestResult = Boolean(q && latestAttempt && latestAttempt.questionId === q.id);
+
+  const currentLearnerDraft = isSingleChoice
+    ? selectedSingle.trim() || null
+    : isMultiChoice
+      ? selectedMulti.length > 0
+        ? selectedMulti.join(", ")
+        : null
+      : textAnswer.trim() || null;
+
+  const { mutate: mutateSubmitAttempt } = submitMutation;
+
+  const handleSubmit = useCallback(() => {
+    if (!q || !hasAnswer) return;
+    const answerJson = isSingleChoice
+      ? JSON.stringify({ selected: selectedSingle })
+      : isMultiChoice
+        ? JSON.stringify({ selected: [...selectedMulti].sort() })
+        : JSON.stringify({ text: textAnswer });
+    mutateSubmitAttempt({ questionId: q.id, answerJson });
+  }, [
+    hasAnswer,
+    isMultiChoice,
+    isSingleChoice,
+    mutateSubmitAttempt,
+    q,
+    selectedMulti,
+    selectedSingle,
+    textAnswer,
+  ]);
+
+  const toggleMultiOption = useCallback((opt: string) => {
+    setSelectedMulti((prev) =>
+      prev.includes(opt) ? prev.filter((item) => item !== opt) : [...prev, opt],
+    );
+  }, []);
+
+  const handleChoiceShortcutKey = useCallback(
+    (key: string): boolean => {
+      if (!q) return false;
+      if (q.kind === "tf") {
+        if (key === "1") {
+          setSelectedSingle(choiceOptions[0] ?? resolveTfOption(choiceOptions, true));
+          return true;
+        }
+        if (key === "2") {
+          setSelectedSingle(choiceOptions[1] ?? resolveTfOption(choiceOptions, false));
+          return true;
+        }
+        if (key === "t" || key === "T") {
+          setSelectedSingle(resolveTfOption(choiceOptions, true));
+          return true;
+        }
+        if (key === "f" || key === "F") {
+          setSelectedSingle(resolveTfOption(choiceOptions, false));
+          return true;
+        }
+        return false;
+      }
+
+      if (!isSingleChoice && !isMultiChoice) {
+        return false;
+      }
+
+      let optionIdx = -1;
+      if (/^[1-9]$/.test(key)) {
+        optionIdx = Number(key) - 1;
+      } else if (/^[a-fA-F]$/.test(key)) {
+        optionIdx = key.toUpperCase().charCodeAt(0) - 65;
+      }
+
+      if (optionIdx < 0 || optionIdx >= choiceOptions.length) {
+        return false;
+      }
+
+      const targetOpt = choiceOptions[optionIdx];
+      if (isMultiChoice) {
+        toggleMultiOption(targetOpt);
+      } else {
+        setSelectedSingle(targetOpt);
+      }
+      return true;
+    },
+    [choiceOptions, isMultiChoice, isSingleChoice, q, toggleMultiOption],
+  );
+
+  const handleSubmitOrAdvanceOnEnter = useCallback((): boolean => {
+    if (!hasLatestResult && hasAnswer && !isSubmittingCurrentQuestion) {
+      handleSubmit();
+      return true;
+    }
+    if (hasLatestResult && index < questionIds.length - 1) {
+      setActiveQuestionId(questionIds[index + 1] ?? null);
+      return true;
+    }
+    return false;
+  }, [
+    handleSubmit,
+    hasAnswer,
+    hasLatestResult,
+    index,
+    isSubmittingCurrentQuestion,
+    questionIds,
+  ]);
+
+  useEffect(() => {
+    if (!currentQuestionId || questionIds.length === 0 || !q || socraticOpen) {
+      return;
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isShortcutBlocked(e)) {
+        return;
+      }
+
+      if (e.key === "[" || e.key === "ArrowLeft") {
+        if (index > 0) {
+          e.preventDefault();
+          setActiveQuestionId(questionIds[index - 1] ?? null);
+        }
+        return;
+      }
+
+      if (e.key === "]" || e.key === "ArrowRight") {
+        if (index < questionIds.length - 1) {
+          e.preventDefault();
+          setActiveQuestionId(questionIds[index + 1] ?? null);
+        }
+        return;
+      }
+
+      if (e.key === "Enter") {
+        const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+        if (isInteractiveControlTarget(e.target) || isInteractiveControlTarget(activeEl)) {
+          return;
+        }
+        if (handleSubmitOrAdvanceOnEnter()) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      if (handleChoiceShortcutKey(e.key)) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    currentQuestionId,
+    handleChoiceShortcutKey,
+    handleSubmitOrAdvanceOnEnter,
+    index,
+    q,
+    questionIds,
+    socraticOpen,
+  ]);
+
   if (!currentQuestionId || questionIds.length === 0) {
     return (
       <div className="space-y-3">
@@ -230,17 +434,6 @@ export function QuizRunner({
       </div>
     );
   }
-
-  const isSubjective =
-    q?.kind === "short_answer" || q?.kind === "calculation" || q?.kind === "proof";
-  const isSingleChoice = q?.kind === "single_choice" || q?.kind === "mcq" || q?.kind === "tf";
-  const isMultiChoice = q?.kind === "multi_choice";
-  const choiceOptions =
-    q && q.options.length > 0
-      ? q.options
-      : q?.kind === "tf"
-        ? ["True", "False"]
-        : [];
 
   const formatChoiceDisplay = (opt: string, letter: string): string => {
     const stripped = stripRedundantOptionPrefix(opt, letter, choiceOptions);
@@ -254,39 +447,67 @@ export function QuizRunner({
     }
     return stripped;
   };
-  const isSubmittingCurrentQuestion =
-    submitMutation.isPending && submitMutation.variables?.questionId === q?.id;
-  const isAppealingCurrentQuestion =
-    appealMutation.isPending && appealMutation.variables?.questionId === q?.id;
 
-  const hasAnswer = isSingleChoice
-    ? Boolean(selectedSingle.trim())
-    : isMultiChoice
-      ? selectedMulti.length > 0
-      : Boolean(textAnswer.trim());
-
-  const currentLearnerDraft = isSingleChoice
-    ? selectedSingle.trim() || null
-    : isMultiChoice
-      ? selectedMulti.length > 0
-        ? selectedMulti.join(", ")
-        : null
-      : textAnswer.trim() || null;
-
-  const handleSubmit = () => {
-    if (!q || !hasAnswer) return;
-    const answerJson = isSingleChoice
-      ? JSON.stringify({ selected: selectedSingle })
-      : isMultiChoice
-        ? JSON.stringify({ selected: [...selectedMulti].sort() })
-        : JSON.stringify({ text: textAnswer });
-    submitMutation.mutate({ questionId: q.id, answerJson });
+  const handleChoiceInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (
+      e.defaultPrevented ||
+      isImeComposing(e.nativeEvent) ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey ||
+      socraticOpen ||
+      hasOpenModalDialog()
+    ) {
+      return;
+    }
+    if (e.key === "[") {
+      if (index > 0) {
+        e.preventDefault();
+        setActiveQuestionId(questionIds[index - 1] ?? null);
+      }
+      return;
+    }
+    if (e.key === "]") {
+      if (index < questionIds.length - 1) {
+        e.preventDefault();
+        setActiveQuestionId(questionIds[index + 1] ?? null);
+      }
+      return;
+    }
+    if (e.key === "Enter") {
+      if (handleSubmitOrAdvanceOnEnter()) {
+        e.preventDefault();
+      }
+      return;
+    }
+    if (handleChoiceShortcutKey(e.key)) {
+      e.preventDefault();
+    }
   };
 
-  const toggleMultiOption = (opt: string) => {
-    setSelectedMulti((prev) =>
-      prev.includes(opt) ? prev.filter((item) => item !== opt) : [...prev, opt],
-    );
+  const handleFillBlankKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.defaultPrevented || isImeComposing(e.nativeEvent) || socraticOpen || hasOpenModalDialog()) {
+      return;
+    }
+    const isModEnter = e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.altKey;
+    const isPlainEnter =
+      e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+    if ((isModEnter || isPlainEnter) && hasAnswer && !isSubmittingCurrentQuestion) {
+      e.preventDefault();
+      handleSubmit();
+    }
+  };
+
+  const handleSubjectiveKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.defaultPrevented || isImeComposing(e.nativeEvent) || socraticOpen || hasOpenModalDialog()) {
+      return;
+    }
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (hasAnswer && !isSubmittingCurrentQuestion) {
+        e.preventDefault();
+        handleSubmit();
+      }
+    }
   };
 
   return (
@@ -297,12 +518,15 @@ export function QuizRunner({
           {t("practice.runner.backToBank")}
         </Button>
 
-        <div className="flex items-center gap-2 text-xs font-medium">
+        <div className="flex flex-col items-center gap-0.5 text-xs font-medium">
           <span>
             {t("practice.runner.progress", {
               current: index + 1,
               total: questionIds.length,
             })}
+          </span>
+          <span className="hidden text-[11px] font-normal text-muted-foreground sm:inline">
+            {t("practice.shortcuts.barHint")}
           </span>
         </div>
 
@@ -311,23 +535,39 @@ export function QuizRunner({
             type="button"
             variant="outline"
             size="sm"
+            data-testid="quiz-prev-btn"
+            title={t("practice.shortcuts.prevHint")}
             disabled={index <= 0}
             onClick={() => setActiveQuestionId(questionIds[Math.max(0, index - 1)] ?? null)}
           >
             <ChevronLeft className="size-4" />
-            {t("practice.runner.prev")}
+            <span>{t("practice.runner.prev")}</span>
+            <kbd
+              aria-hidden="true"
+              className="rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+            >
+              ←
+            </kbd>
           </Button>
           <Button
             type="button"
             variant="outline"
             size="sm"
+            data-testid="quiz-next-btn"
+            title={t("practice.shortcuts.nextHint")}
             disabled={index >= questionIds.length - 1}
             onClick={() =>
               setActiveQuestionId(questionIds[Math.min(questionIds.length - 1, index + 1)] ?? null)
             }
           >
-            {t("practice.runner.next")}
+            <span>{t("practice.runner.next")}</span>
             <ChevronRight className="size-4" />
+            <kbd
+              aria-hidden="true"
+              className="rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+            >
+              →
+            </kbd>
           </Button>
         </div>
       </div>
@@ -383,6 +623,7 @@ export function QuizRunner({
                             name={`q-${q.id}`}
                             checked={checked}
                             onChange={() => setSelectedSingle(opt)}
+                            onKeyDown={handleChoiceInputKeyDown}
                             className="mt-1 shrink-0"
                           />
                           <span className="mt-0.5 shrink-0 font-semibold text-muted-foreground">
@@ -391,6 +632,14 @@ export function QuizRunner({
                           <div className="min-w-0 flex-1">
                             <DocRenderer content={displayOpt} autoResolveCitations={false} inline />
                           </div>
+                          {idx < 9 && (
+                            <kbd
+                              aria-hidden="true"
+                              className="mt-0.5 shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+                            >
+                              {idx + 1}
+                            </kbd>
+                          )}
                         </label>
                       );
                     })}
@@ -415,6 +664,7 @@ export function QuizRunner({
                             type="checkbox"
                             checked={checked}
                             onChange={() => toggleMultiOption(opt)}
+                            onKeyDown={handleChoiceInputKeyDown}
                             className="mt-1 shrink-0"
                           />
                           <span className="mt-0.5 shrink-0 font-semibold text-muted-foreground">
@@ -423,6 +673,14 @@ export function QuizRunner({
                           <div className="min-w-0 flex-1">
                             <DocRenderer content={displayOpt} autoResolveCitations={false} inline />
                           </div>
+                          {idx < 9 && (
+                            <kbd
+                              aria-hidden="true"
+                              className="mt-0.5 shrink-0 rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+                            >
+                              {idx + 1}
+                            </kbd>
+                          )}
                         </label>
                       );
                     })}
@@ -430,11 +688,17 @@ export function QuizRunner({
                 )}
 
                 {q.kind === "fill_blank" && (
-                  <Input
-                    value={textAnswer}
-                    onChange={(e) => setTextAnswer(e.target.value)}
-                    placeholder={t("practice.runner.answerPlaceholder")}
-                  />
+                  <div className="space-y-1.5">
+                    <Input
+                      value={textAnswer}
+                      onChange={(e) => setTextAnswer(e.target.value)}
+                      onKeyDown={handleFillBlankKeyDown}
+                      placeholder={t("practice.runner.answerPlaceholder")}
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      {t("practice.shortcuts.textSubmitHint")}
+                    </p>
+                  </div>
                 )}
 
                 {isSubjective && (
@@ -443,9 +707,10 @@ export function QuizRunner({
                       rows={5}
                       value={textAnswer}
                       onChange={(e) => setTextAnswer(e.target.value)}
+                      onKeyDown={handleSubjectiveKeyDown}
                       placeholder={t("practice.runner.answerPlaceholder")}
                     />
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <Button
                         type="button"
                         variant="ghost"
@@ -455,6 +720,9 @@ export function QuizRunner({
                         <Eye className="size-3.5" />
                         {t("practice.runner.mathPreviewToggle")}
                       </Button>
+                      <span className="text-[11px] text-muted-foreground">
+                        {t("practice.shortcuts.textSubmitHint")}
+                      </span>
                     </div>
                     {showMathPreview && textAnswer.trim() && (
                       <div className="rounded-lg border border-border bg-muted/30 p-3">
@@ -478,13 +746,26 @@ export function QuizRunner({
                 <Button
                   type="button"
                   data-testid="quiz-submit-btn"
+                  title={
+                    isTextEntryKind
+                      ? t("practice.shortcuts.submitTextKeyHint")
+                      : t("practice.shortcuts.submitHint")
+                  }
                   disabled={!hasAnswer || isSubmittingCurrentQuestion}
                   onClick={handleSubmit}
                 >
                   <Send className="size-4" />
-                  {isSubmittingCurrentQuestion
-                    ? t("practice.runner.submitting")
-                    : t("practice.runner.submit")}
+                  <span>
+                    {isSubmittingCurrentQuestion
+                      ? t("practice.runner.submitting")
+                      : t("practice.runner.submit")}
+                  </span>
+                  <kbd
+                    aria-hidden="true"
+                    className="rounded border border-primary-foreground/30 bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] leading-none"
+                  >
+                    {isTextEntryKind ? "Ctrl+Enter" : "Enter"}
+                  </kbd>
                 </Button>
                 {!(latestAttempt && latestAttempt.questionId === q.id) && (
                   <Button

@@ -32,6 +32,11 @@ import {
   type FsrsRating,
   type Material,
 } from "@/lib/ipc";
+import { invalidateAfterReviewRating } from "@/lib/learningCacheSync";
+import {
+  isInteractiveControlTarget,
+  isShortcutBlocked,
+} from "@/lib/learningShortcuts";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
@@ -198,11 +203,7 @@ export function ReviewPanel({
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setShowBack(false);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-      ]);
+      await invalidateAfterReviewRating(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -246,33 +247,18 @@ export function ReviewPanel({
   }, [activeCardId]);
 
   useEffect(() => {
-    if (subTab !== "flashcards" || !activeCardId || cramExportOpen) return;
-
-    const isEditableTarget = (el: EventTarget | null): boolean => {
-      if (!(el instanceof HTMLElement)) return false;
-      if (el.isContentEditable) return true;
-      return Boolean(el.closest("input, textarea, select, [contenteditable='true']"));
-    };
-
-    const isInteractiveTarget = (el: EventTarget | null): boolean => {
-      if (!(el instanceof HTMLElement)) return false;
-      return Boolean(el.closest("button, a, [role='button']"));
-    };
+    if (subTab !== "flashcards" || !activeCardId || cramExportOpen || studyGuideModalOpen) {
+      return;
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) {
-        return;
-      }
-      const target = e.target ?? document.activeElement;
-      if (isEditableTarget(target) || isEditableTarget(document.activeElement)) {
+      if (isShortcutBlocked(e)) {
         return;
       }
 
-      if (e.key === " " || e.code === "Space") {
-        if (
-          isInteractiveTarget(target) ||
-          isInteractiveTarget(document.activeElement)
-        ) {
+      if (e.key === " " || e.code === "Space" || e.key === "Enter") {
+        const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+        if (isInteractiveControlTarget(e.target) || isInteractiveControlTarget(activeEl)) {
           return;
         }
         if (!showBack) {
@@ -297,7 +283,15 @@ export function ReviewPanel({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeCardId, cramExportOpen, isRatingCard, showBack, subTab, submitCardRating]);
+  }, [
+    activeCardId,
+    cramExportOpen,
+    isRatingCard,
+    showBack,
+    studyGuideModalOpen,
+    subTab,
+    submitCardRating,
+  ]);
 
   return (
     <div className="space-y-6" data-testid="review-panel">
@@ -486,14 +480,26 @@ export function ReviewPanel({
                 </div>
 
                 {!showBack ? (
-                  <Button
-                    type="button"
-                    size="sm"
-                    data-testid="review-show-answer-btn"
-                    onClick={() => setShowBack(true)}
-                  >
-                    {t("review.flashcards.showAnswer")}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid="review-show-answer-btn"
+                      title={t("review.shortcuts.flipHint")}
+                      onClick={() => setShowBack(true)}
+                    >
+                      <span>{t("review.flashcards.showAnswer")}</span>
+                      <kbd
+                        aria-hidden="true"
+                        className="rounded border border-primary-foreground/30 bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] leading-none"
+                      >
+                        Space
+                      </kbd>
+                    </Button>
+                    <span className="text-xs text-muted-foreground">
+                      {t("review.shortcuts.flipHint")}
+                    </span>
+                  </div>
                 ) : (
                   <div className="space-y-4">
                     <div
@@ -503,34 +509,51 @@ export function ReviewPanel({
                       <DocRenderer content={activeCard.back} />
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                      {([1, 2, 3, 4] as const).map((rating) => {
-                        const interval = formatIntervalLabel(
-                          activeCard.nextIntervalsDays?.[rating],
-                          t,
-                        );
-                        return (
-                          <Button
-                            key={rating}
-                            type="button"
-                            variant={rating === 3 ? "default" : "outline"}
-                            size="sm"
-                            data-testid={`review-rate-${rating}`}
-                            disabled={rateMutation.isPending}
-                            onClick={() =>
-                              rateMutation.mutate({ cardId: activeCard.id, rating })
-                            }
-                            className="flex h-auto flex-col gap-0.5 py-2"
-                          >
-                            <span className="font-medium">
-                              {t(`review.flashcards.ratings.${rating}`)}
-                            </span>
-                            {interval && (
-                              <span className="text-[11px] opacity-80">{interval}</span>
-                            )}
-                          </Button>
-                        );
-                      })}
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                        {([1, 2, 3, 4] as const).map((rating) => {
+                          const interval = formatIntervalLabel(
+                            activeCard.nextIntervalsDays?.[rating],
+                            t,
+                          );
+                          return (
+                            <Button
+                              key={rating}
+                              type="button"
+                              variant={rating === 3 ? "default" : "outline"}
+                              size="sm"
+                              data-testid={`review-rate-${rating}`}
+                              title={t("review.shortcuts.rateHint")}
+                              disabled={rateMutation.isPending}
+                              onClick={() =>
+                                rateMutation.mutate({ cardId: activeCard.id, rating })
+                              }
+                              className="flex h-auto flex-col gap-0.5 py-2"
+                            >
+                              <span className="inline-flex items-center gap-1.5 font-medium">
+                                <kbd
+                                  aria-hidden="true"
+                                  className={cn(
+                                    "rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none",
+                                    rating === 3
+                                      ? "border-primary-foreground/30 bg-primary-foreground/15"
+                                      : "border-border/70 bg-muted/60 text-muted-foreground",
+                                  )}
+                                >
+                                  {rating}
+                                </kbd>
+                                <span>{t(`review.flashcards.ratings.${rating}`)}</span>
+                              </span>
+                              {interval && (
+                                <span className="text-[11px] opacity-80">{interval}</span>
+                              )}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {t("review.shortcuts.rateHint")}
+                      </p>
                     </div>
                   </div>
                 )}
