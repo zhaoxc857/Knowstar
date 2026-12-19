@@ -2844,5 +2844,44 @@
     "toolDenied": "已拦截",
     "liveOutputLabel": "实时输出",
     "waitingForTokens": "正在等待模型响应…"
+  },
+  "researchFlow": {
+    "shortcuts": {
+      "importSubmitHint": "Ctrl/⌘+Enter 快速导入",
+      "importKeyBadge": "Ctrl/⌘+Enter",
+      "scoutLegendLabel": "键盘速筛",
+      "scoutNavigate": "↑/↓ 或 J/K 切换条目",
+      "scoutTaIn": "1 / I 题摘纳入",
+      "scoutTaOut": "2 / E 题摘排除",
+      "scoutFtIn": "3 / F 全文纳入",
+      "scoutFtOut": "4 / X 全文排除",
+      "manuscriptSaveHint": "保存章节 (Ctrl/⌘+S)",
+      "manuscriptSaveKeyBadge": "Ctrl/⌘+S",
+      "manuscriptLintHint": "运行确定性检查 (Ctrl/⌘+Shift+L)",
+      "manuscriptLintKeyBadge": "Ctrl/⌘+Shift+L"
+    },
+    "handoffs": {
+      "deepReadInProject": "进入精读",
+      "peerReviewInProject": "同行审稿",
+      "viewInPapersPool": "课题文献池",
+      "openProjectWorkspace": "在课题中打开",
+      "jumpToSection": "定位到章节",
+      "jumpToSectionLine": "跳至第 {{line}} 行",
+      "locateClaimInDraft": "在草稿中定位",
+      "openFactInResults": "核查事实 {{code}}",
+      "openResultsLedger": "打开事实台账",
+      "openCharterInScout": "打开研究章程",
+      "bindInExperiments": "绑定到实验方案",
+      "focusedFactBanner": "已通过跨阶段深链聚焦事实 {{code}}",
+      "clearFocus": "取消高亮"
+    },
+    "stepper": {
+      "synthesisDocsBadge": "综述/矩阵 {{count}}",
+      "reviewDocsBadge": "审稿/灵感 {{count}}",
+      "awaitingTriageBadge": "待筛 {{count}}",
+      "evidenceRowsBadge": "证据卡 {{count}}",
+      "frozenDatasetsBadge": "已冻结 {{count}}",
+      "manuscriptSectionsBadge": "章节 {{count}}"
+    }
   }
 }

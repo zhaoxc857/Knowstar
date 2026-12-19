@@ -2844,5 +2844,44 @@
     "toolDenied": "Denied",
     "liveOutputLabel": "Live output",
     "waitingForTokens": "Waiting for model response…"
+  },
+  "researchFlow": {
+    "shortcuts": {
+      "importSubmitHint": "Ctrl/⌘+Enter Quick Import",
+      "importKeyBadge": "Ctrl/⌘+Enter",
+      "scoutLegendLabel": "Quick Triage",
+      "scoutNavigate": "↑/↓ or J/K Select",
+      "scoutTaIn": "1 / I TA In",
+      "scoutTaOut": "2 / E TA Out",
+      "scoutFtIn": "3 / F FT In",
+      "scoutFtOut": "4 / X FT Out",
+      "manuscriptSaveHint": "Save Section (Ctrl/⌘+S)",
+      "manuscriptSaveKeyBadge": "Ctrl/⌘+S",
+      "manuscriptLintHint": "Run Rust Linter (Ctrl/⌘+Shift+L)",
+      "manuscriptLintKeyBadge": "Ctrl/⌘+Shift+L"
+    },
+    "handoffs": {
+      "deepReadInProject": "Deep Read",
+      "peerReviewInProject": "Peer Review",
+      "viewInPapersPool": "Papers Pool",
+      "openProjectWorkspace": "Open in Project",
+      "jumpToSection": "Locate in Section",
+      "jumpToSectionLine": "Jump to Line {{line}}",
+      "locateClaimInDraft": "Locate Claim",
+      "openFactInResults": "Inspect Fact {{code}}",
+      "openResultsLedger": "Open Fact Ledger",
+      "openCharterInScout": "Open Charter",
+      "bindInExperiments": "Bind in Experiments",
+      "focusedFactBanner": "Focused on fact {{code}} from cross-stage link",
+      "clearFocus": "Clear Focus"
+    },
+    "stepper": {
+      "synthesisDocsBadge": "Synthesis {{count}}",
+      "reviewDocsBadge": "Reviews {{count}}",
+      "awaitingTriageBadge": "Triage {{count}}",
+      "evidenceRowsBadge": "Evidence {{count}}",
+      "frozenDatasetsBadge": "Frozen {{count}}",
+      "manuscriptSectionsBadge": "Sections {{count}}"
+    }
   }
 }
