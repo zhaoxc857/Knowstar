@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 use crate::materials::import::{EMBEDDING_DIM, f32_slice_to_le_bytes};
-use crate::sidecar::{EmbedParams, RerankParams};
+use crate::sidecar::EmbedParams;
 use crate::state::AppState;
 
 const RRF_K: f64 = 60.0;
@@ -459,6 +459,113 @@ fn extract_ascii_words(lower: &str) -> HashSet<String> {
         words.insert(lower[s..].to_string());
     }
     words
+}
+
+fn is_rerank_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7af}'
+    )
+}
+
+fn extract_rerank_lexical_units(text: &str) -> HashSet<String> {
+    let lower = text.to_lowercase();
+    let mut units = extract_ascii_words(&lower);
+    let mut cjk_run: Vec<char> = Vec::new();
+    let flush_cjk = |run: &mut Vec<char>, out: &mut HashSet<String>| {
+        if run.len() == 1 {
+            out.insert(run[0].to_string());
+        } else if run.len() >= 2 {
+            for &ch in run.iter() {
+                out.insert(ch.to_string());
+            }
+            for pair in run.windows(2) {
+                let mut bi = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
+                bi.push(pair[0]);
+                bi.push(pair[1]);
+                out.insert(bi);
+            }
+        }
+        run.clear();
+    };
+
+    for ch in lower.chars() {
+        if is_rerank_cjk_char(ch) {
+            cjk_run.push(ch);
+        } else if !cjk_run.is_empty() {
+            flush_cjk(&mut cjk_run, &mut units);
+        }
+    }
+    if !cjk_run.is_empty() {
+        flush_cjk(&mut cjk_run, &mut units);
+    }
+    units
+}
+
+fn compact_rerank_lower(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Deterministic pure-Rust lexical-overlap + exact-phrase scorer with 100% mathematical parity
+/// to the former Python `ks_sidecar.rerank.lexical_fallback_scores`.
+pub fn lexical_rerank_scores(query: &str, documents: &[String]) -> Vec<f64> {
+    let trimmed_q = query.trim();
+    if trimmed_q.is_empty() {
+        return vec![0.0; documents.len()];
+    }
+
+    let q_lower = trimmed_q.to_lowercase();
+    let q_compact = compact_rerank_lower(trimmed_q);
+    let q_compact_chars = q_compact.chars().count();
+    let q_units = extract_rerank_lexical_units(trimmed_q);
+
+    let mut scores = Vec::with_capacity(documents.len());
+    for doc in documents {
+        if doc.trim().is_empty() {
+            scores.push(0.0);
+            continue;
+        }
+        let d_lower = doc.to_lowercase();
+        let d_compact = compact_rerank_lower(doc);
+        let d_units = extract_rerank_lexical_units(doc);
+
+        let overlap = if q_units.is_empty() {
+            0
+        } else {
+            q_units.intersection(&d_units).count()
+        };
+        let recall = if q_units.is_empty() {
+            0.0
+        } else {
+            overlap as f64 / q_units.len() as f64
+        };
+        let union_len = q_units.union(&d_units).count();
+        let jaccard = if union_len == 0 {
+            0.0
+        } else {
+            overlap as f64 / union_len as f64
+        };
+
+        let exact_bonus = if d_lower.contains(&q_lower) {
+            0.30
+        } else if q_compact_chars >= 2 && d_compact.contains(&q_compact) {
+            0.22
+        } else {
+            0.0
+        };
+
+        let raw_score = (0.55 * recall + 0.15 * jaccard + exact_bonus).clamp(0.0, 1.0);
+        let rounded = (raw_score * 1_000_000.0).round() / 1_000_000.0;
+        scores.push(rounded);
+    }
+    scores
 }
 
 fn contains_ascii_word(lower: &str, word: &str) -> bool {
@@ -2096,9 +2203,7 @@ pub async fn rag_search_materials(
         }
     }
 
-    // Optional cross-encoder reranking stage on top RRF candidates.
-    // Only blends scores when sidecar reports `used_model == true`; pure RRF order & scores
-    // remain 100% deterministic when reranker weights are absent or unavailable.
+    // Inline pure-Rust lexical reranking stage on top RRF candidates (zero Python RPC roundtrip).
     let rerank_count = ranked.len().min(RERANK_CANDIDATE_CAP);
     if rerank_count > 1 {
         let mut rerank_docs = Vec::with_capacity(rerank_count);
@@ -2122,42 +2227,16 @@ pub async fn rag_search_materials(
         }
 
         if all_present {
-            match state
-                .sidecar
-                .rerank(RerankParams {
-                    query: trimmed.clone(),
-                    documents: rerank_docs,
-                })
-                .await
-            {
-                Ok(resp)
-                    if resp.used_model
-                        && resp.scores.len() == rerank_count
-                        && resp.scores.iter().all(|s| s.is_finite()) =>
+            let lex_scores = lexical_rerank_scores(&trimmed, &rerank_docs);
+            if lex_scores.len() == rerank_count && lex_scores.iter().all(|s| s.is_finite()) {
+                for ((_, rrf_score), lex_score) in
+                    ranked[..rerank_count].iter_mut().zip(lex_scores.iter())
                 {
-                    let max_rrf = ranked[..rerank_count]
-                        .iter()
-                        .map(|(_, s)| *s)
-                        .fold(0.0_f64, f64::max)
-                        .max(1e-9);
-                    for ((_, rrf_score), ce_score) in
-                        ranked[..rerank_count].iter_mut().zip(resp.scores.iter())
-                    {
-                        let norm_rrf = (*rrf_score / max_rrf).clamp(0.0, 1.0);
-                        let ce = ce_score.clamp(0.0, 1.0);
-                        *rrf_score = 0.35 * norm_rrf + 0.65 * ce;
-                    }
-                    ranked[..rerank_count]
-                        .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let lex = lex_score.clamp(0.0, 1.0);
+                    *rrf_score *= 1.0 + 0.15 * lex;
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    log::debug!(
-                        "Optional sidecar rerank unavailable ({}: {}); keeping pure RRF order",
-                        err.code,
-                        err.message
-                    );
-                }
+                ranked[..rerank_count]
+                    .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             }
         }
     }
@@ -3477,69 +3556,67 @@ mod tests {
         assert!(!ctx.contains("Lebesgue outer measure"), "must not leak different section: {ctx}");
     }
 
+    #[test]
+    fn lexical_rerank_scores_matches_python_rerank_parity_across_cjk_ascii_and_edge_cases() {
+        // 1. Direct port of `test_rerank_rpc_fallback_when_model_absent` from `test_rerank_and_ep.py`
+        let docs = vec![
+            "Cooking recipe for tomato soup.".to_string(),
+            "矩阵的特征值分解与特征向量定理说明".to_string(),
+            "Linear algebra eigenvalue decomposition theorem".to_string(),
+        ];
+        let scores = lexical_rerank_scores("特征值分解", &docs);
+        assert_eq!(scores.len(), 3);
+        assert!(scores.iter().all(|&s| (0.0..=1.0).contains(&s)));
+        assert!(scores[1] > scores[0]);
+        assert!(scores[1] > scores[2]);
+        assert_eq!(scores[0], 0.0);
+        assert_eq!(scores[2], 0.0);
+        // 9/9 recall (0.55) + 9/30 jaccard (0.045) + 0.30 exact substring bonus = 0.895
+        assert!((scores[1] - 0.895).abs() < 1e-6, "got {}", scores[1]);
+        // Deterministic repeat
+        assert_eq!(lexical_rerank_scores("特征值分解", &docs), scores);
+
+        // 2. Empty query / blank documents / empty document slice
+        assert_eq!(lexical_rerank_scores("   ", &docs), vec![0.0, 0.0, 0.0]);
+        assert!(lexical_rerank_scores("eigenvalue", &[]).is_empty());
+        assert_eq!(
+            lexical_rerank_scores(
+                "eigenvalue decomposition",
+                &["".to_string(), "   ".to_string(), "Eigenvalue Decomposition".to_string()]
+            ),
+            vec![0.0, 0.0, 1.0]
+        );
+
+        // 3. Exact phrase bonus (0.30) > compact phrase bonus (0.22) > scattered overlap (0.0)
+        let bonus_docs = vec![
+            "Matrix eigenvalue: decomposition proof".to_string(), // same tokens + compact match "eigenvaluedecomposition" -> +0.22
+            "Matrix eigenvalue decomposition proof".to_string(),  // same tokens + exact match "eigenvalue decomposition" -> +0.30
+            "Decomposition of matrix proof via eigenvalue".to_string(), // same tokens scattered, neither exact nor compact -> +0.0
+        ];
+        let bonus_scores = lexical_rerank_scores("eigenvalue decomposition", &bonus_docs);
+        assert!(
+            bonus_scores[1] > bonus_scores[0],
+            "exact bonus should beat compact bonus: {:?}",
+            bonus_scores
+        );
+        assert!(
+            bonus_scores[0] > bonus_scores[2],
+            "compact bonus should beat scattered overlap: {:?}",
+            bonus_scores
+        );
+
+        // 4. Single-char CJK query must check Unicode char length (< 2), never byte length (3 >= 2)
+        let single_cjk = lexical_rerank_scores("树", &["二叉树与红黑树".to_string()]);
+        assert!(single_cjk[0] > 0.30 && single_cjk[0] <= 1.0);
+    }
+
     #[tokio::test]
-    async fn rag_search_blends_rerank_scores_when_used_model_is_true_and_preserves_rrf_when_false() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct RerankTestSidecar {
-            use_model: AtomicBool,
-        }
-
-        impl SidecarClient for RerankTestSidecar {
-            fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
-                Box::pin(async {
-                    Ok(SidecarInfo {
-                        version: "0.1.0".into(),
-                        python: "3.12.0".into(),
-                        ..Default::default()
-                    })
-                })
-            }
-            fn parse(
-                &self,
-                _params: ParseParams,
-                _progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SidecarProgress>>,
-            ) -> BoxFuture<'_, AppResult<DocTree>> {
-                unreachable!()
-            }
-            fn ocr(&self, _params: OcrParams) -> BoxFuture<'_, AppResult<OcrResponse>> {
-                unreachable!()
-            }
-            fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
-                Box::pin(async move {
-                    Ok(EmbedResponse {
-                        embeddings: params.texts.iter().map(|t| mock_vec_for_text(t)).collect(),
-                        dim: EMBEDDING_DIM,
-                    })
-                })
-            }
-            fn rerank(&self, params: RerankParams) -> BoxFuture<'_, AppResult<crate::sidecar::RerankResponse>> {
-                let use_model = self.use_model.load(Ordering::SeqCst);
-                Box::pin(async move {
-                    let scores = params
-                        .documents
-                        .iter()
-                        .map(|d| if d.contains("CROSS_ENCODER_BEST") { 0.99 } else { 0.05 })
-                        .collect();
-                    Ok(crate::sidecar::RerankResponse {
-                        scores,
-                        used_model: use_model,
-                    })
-                })
-            }
-            fn export_anki(
-                &self,
-                _params: crate::sidecar::ExportAnkiParams,
-            ) -> BoxFuture<'_, AppResult<crate::sidecar::ExportAnkiResponse>> {
-                unreachable!()
-            }
-        }
-
+    async fn rag_search_fuses_inline_lexical_rerank_without_sidecar_rerank_rpc() {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
         let now = now_millis();
 
-        let course = course_create(&conn, "Rerank Course", None).unwrap();
+        let course = course_create(&conn, "Inline Rerank Course", None).unwrap();
         conn.execute(
             "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
              VALUES ('m_rr', ?1, 'pdf', 'ML Book', '/tmp/ml.pdf', 'sha-rr', 5, 'ready', ?2, ?2)",
@@ -3552,21 +3629,16 @@ mod tests {
             [],
         )
         .unwrap();
-
-        // c_rr_1 has exact phrase match so pure RRF ranks it #1; c_rr_2 gets 0.99 from cross-encoder
         conn.execute(
             "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
              VALUES ('c_rr_1', 'sec_rr', 'm_rr', 0, 'gradient descent convergence proof overview', 1, 1, NULL, 10),
-                    ('c_rr_2', 'sec_rr', 'm_rr', 1, 'CROSS_ENCODER_BEST: deep analysis of gradient descent step size and convergence bounds', 2, 2, NULL, 15)",
+                    ('c_rr_2', 'sec_rr', 'm_rr', 1, 'general notes on step size and optimization bounds', 2, 2, NULL, 15)",
             [],
         )
         .unwrap();
 
-        let sidecar_fallback = Arc::new(RerankTestSidecar {
-            use_model: AtomicBool::new(false),
-        });
         let http = crate::http_client();
-        let state_fallback = Arc::new(AppState {
+        let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
             http: http.clone(),
@@ -3574,15 +3646,14 @@ mod tests {
             streams: Arc::new(Mutex::new(HashMap::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             import_locks: Arc::new(Mutex::new(HashMap::new())),
-            sidecar: sidecar_fallback,
+            sidecar: Arc::new(SearchTestSidecar),
             data_dir: dir.path().to_path_buf(),
             resource_dir: None,
-            app_version: "0.3.0".to_string(),
+            app_version: "0.4.0".to_string(),
         });
 
-        // With used_model == false, pure RRF keeps exact-phrase c_rr_1 on top
-        let hits_no_model = rag_search(
-            &state_fallback,
+        let hits = rag_search(
+            &state,
             "gradient descent convergence".to_string(),
             None,
             None,
@@ -3591,62 +3662,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(hits_no_model.len(), 2);
-        assert_eq!(hits_no_model[0].chunk_id, "c_rr_1");
-
-        // Build second state with used_model == true (distinct sidecar_ptr avoids hybrid cache collision)
-        let conn2 = open_memory().unwrap();
-        let course2 = course_create(&conn2, "Rerank Course 2", None).unwrap();
-        conn2.execute(
-            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
-             VALUES ('m_rr', ?1, 'pdf', 'ML Book', '/tmp/ml.pdf', 'sha-rr', 5, 'ready', ?2, ?2)",
-            rusqlite::params![course2.id, now],
-        )
-        .unwrap();
-        conn2.execute(
-            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
-             VALUES ('sec_rr', 'm_rr', NULL, 0, 1, 'Optimization', 1, 5)",
-            [],
-        )
-        .unwrap();
-        conn2.execute(
-            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
-             VALUES ('c_rr_1', 'sec_rr', 'm_rr', 0, 'gradient descent convergence proof overview', 1, 1, NULL, 10),
-                    ('c_rr_2', 'sec_rr', 'm_rr', 1, 'CROSS_ENCODER_BEST: deep analysis of gradient descent step size and convergence bounds', 2, 2, NULL, 15)",
-            [],
-        )
-        .unwrap();
-
-        let sidecar_model = Arc::new(RerankTestSidecar {
-            use_model: AtomicBool::new(true),
-        });
-        let http2 = crate::http_client();
-        let state_model = Arc::new(AppState {
-            db: Mutex::new(conn2),
-            secrets: Arc::new(MemoryStore::new()),
-            http: http2.clone(),
-            llm: Arc::new(LlmGateway::new(http2)),
-            streams: Arc::new(Mutex::new(HashMap::new())),
-            tasks: Arc::new(Mutex::new(HashMap::new())),
-            import_locks: Arc::new(Mutex::new(HashMap::new())),
-            sidecar: sidecar_model,
-            data_dir: dir.path().to_path_buf(),
-            resource_dir: None,
-            app_version: "0.3.0".to_string(),
-        });
-
-        let hits_with_model = rag_search(
-            &state_model,
-            "gradient descent convergence".to_string(),
-            None,
-            None,
-            None,
-            Some(5),
-        )
-        .await
-        .unwrap();
-        assert_eq!(hits_with_model.len(), 2);
-        assert_eq!(hits_with_model[0].chunk_id, "c_rr_2");
-        assert!(hits_with_model[0].score > hits_with_model[1].score);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].chunk_id, "c_rr_1");
+        if hits.len() > 1 {
+            assert!(hits[0].score > hits[1].score);
+        }
     }
 }
