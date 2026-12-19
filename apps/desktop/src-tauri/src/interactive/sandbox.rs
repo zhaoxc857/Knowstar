@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rusqlite::OptionalExtension;
 
@@ -24,12 +26,82 @@ pub const SANDBOX_KATEX_JS: &str = include_str!("../../assets/sandbox-libs/katex
 pub const SANDBOX_KATEX_CSS: &str = include_str!("../../assets/sandbox-libs/katex.css");
 pub const SANDBOX_CHART_JS: &str = include_str!("../../assets/sandbox-libs/chart.js");
 pub const SANDBOX_D3_JS: &str = include_str!("../../assets/sandbox-libs/d3.js");
-pub const SANDBOX_MERMAID_JS: &str = include_str!("../../assets/sandbox-libs/mermaid.js");
 pub const SANDBOX_MATTER_JS: &str = include_str!("../../assets/sandbox-libs/matter.js");
 pub const INTERACTIVE_RUNTIME_JS: &str =
     include_str!("../../assets/interactive-templates/runtime.js");
 pub const INTERACTIVE_RUNTIME_CSS: &str =
     include_str!("../../assets/interactive-templates/runtime.css");
+
+static EMBEDDED_MERMAID_JS: OnceLock<String> = OnceLock::new();
+
+fn sanitize_inline_mermaid_script(raw: String) -> String {
+    let trimmed = raw
+        .strip_prefix('\u{feff}')
+        .map(str::to_owned)
+        .unwrap_or(raw);
+    if find_ascii_ci(&trimmed, "</script", 0).is_none() {
+        return trimmed;
+    }
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    let mut cursor = 0usize;
+    while let Some(pos) = find_ascii_ci(&trimmed, "</script", cursor) {
+        out.push_str(&trimmed[cursor..pos]);
+        out.push_str("<\\/");
+        out.push_str(&trimmed[pos + 2..pos + "</script".len()]);
+        cursor = pos + "</script".len();
+    }
+    out.push_str(&trimmed[cursor..]);
+    out
+}
+
+fn load_fallback_mermaid_js() -> String {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(8);
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        candidates.push(exe_dir.join("sandbox-libs").join("mermaid.js"));
+        candidates.push(exe_dir.join("assets").join("sandbox-libs").join("mermaid.js"));
+        candidates.push(exe_dir.join("resources").join("sandbox-libs").join("mermaid.js"));
+        candidates.push(
+            exe_dir
+                .join("resources")
+                .join("assets")
+                .join("sandbox-libs")
+                .join("mermaid.js"),
+        );
+        candidates.push(exe_dir.join("../Resources/sandbox-libs/mermaid.js"));
+        candidates.push(exe_dir.join("../Resources/assets/sandbox-libs/mermaid.js"));
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_dir.join("assets").join("sandbox-libs").join("mermaid.js"));
+    candidates.push(manifest_dir.join("../dist/sandbox-libs/mermaid.js"));
+
+    for candidate in candidates {
+        if let Ok(contents) = std::fs::read_to_string(&candidate)
+            && !contents.trim().is_empty()
+        {
+            return sanitize_inline_mermaid_script(contents);
+        }
+    }
+    String::new()
+}
+
+/// Initializes the shared single-copy Mermaid runtime from Tauri's embedded `frontendDist`
+/// (`app.asset_resolver().get("sandbox-libs/mermaid.js")`) so `knowstar.exe` `.rodata`
+/// does not embed a second `include_str!` copy.
+#[allow(dead_code)]
+pub fn init_embedded_mermaid_js(js: String) {
+    if js.trim().is_empty() {
+        return;
+    }
+    let _ = EMBEDDED_MERMAID_JS.set(sanitize_inline_mermaid_script(js));
+}
+
+pub(crate) fn sandbox_mermaid_js() -> &'static str {
+    EMBEDDED_MERMAID_JS
+        .get_or_init(load_fallback_mermaid_js)
+        .as_str()
+}
 
 pub fn escape_json_for_script_tag(json_str: &str) -> String {
     let mut out = String::with_capacity(json_str.len() + 16);
@@ -1607,7 +1679,7 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
                     }
                     "mermaid" => {
                         out.push_str("<script data-ks-lib=\"mermaid\">");
-                        out.push_str(SANDBOX_MERMAID_JS);
+                        out.push_str(sandbox_mermaid_js());
                         out.push_str("</script>");
                     }
                     "matter" => {
@@ -2352,9 +2424,30 @@ mod tests {
         assert!(prepared.contains("data-ks-lib=\"chart\""));
         assert!(prepared.contains("data-ks-lib=\"d3\""));
         assert!(prepared.contains("data-ks-lib=\"mermaid\""));
+        assert!(!prepared.contains("<script data-ks-lib=\"mermaid\"></script>"));
         assert!(prepared.contains("data-ks-lib=\"matter\""));
         assert!(prepared.contains("data-theme=\"dark\""));
         assert!(prepared.contains("knowstar-sandbox"));
+    }
+
+    #[test]
+    fn sandbox_mermaid_js_loads_slimmed_single_copy_safely() {
+        let js = sandbox_mermaid_js();
+        assert!(!js.is_empty(), "sandbox_mermaid_js() fallback must load slimmed mermaid.js");
+        assert!(
+            js.len() < 2 * 1024 * 1024,
+            "slimmed mermaid.js must stay below 2.0 MiB, got {} bytes",
+            js.len()
+        );
+        assert!(js.contains("mermaid"));
+        assert!(
+            !js.to_ascii_lowercase().contains("</script"),
+            "inlined mermaid.js must never contain an unescaped </script sequence"
+        );
+        assert_eq!(
+            sanitize_inline_mermaid_script("const x = '</ScRiPt>';".to_string()),
+            "const x = '<\\/ScRiPt>';"
+        );
     }
 
     #[test]

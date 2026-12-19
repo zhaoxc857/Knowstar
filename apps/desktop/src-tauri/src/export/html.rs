@@ -6,8 +6,8 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::error::AppResult;
 use crate::interactive::sandbox::{
-    SANDBOX_CSP, SANDBOX_KATEX_CSS, SANDBOX_KATEX_JS, SANDBOX_MERMAID_JS, find_html_tag_open,
-    inline_sandbox_libs, reescape_ks_data_scripts, validate_and_sanitize_html,
+    SANDBOX_CSP, SANDBOX_KATEX_CSS, SANDBOX_KATEX_JS, find_html_tag_open, inline_sandbox_libs,
+    reescape_ks_data_scripts, sandbox_mermaid_js, validate_and_sanitize_html,
 };
 use crate::research::bibtex::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
@@ -1532,7 +1532,7 @@ pub fn export_markdown_html_with_bibliography(
     }
     if has_mermaid {
         lib_scripts.push_str("  <script data-ks-lib=\"mermaid\">");
-        lib_scripts.push_str(SANDBOX_MERMAID_JS);
+        lib_scripts.push_str(sandbox_mermaid_js());
         lib_scripts.push_str("</script>\n");
     }
 
@@ -2045,6 +2045,7 @@ mod tests {
         assert!(rich_html.contains("<style data-ks-lib=\"katex\">"));
         assert!(rich_html.contains("<script data-ks-lib=\"katex\">"));
         assert!(rich_html.contains("<script data-ks-lib=\"mermaid\">"));
+        assert!(!rich_html.contains("<script data-ks-lib=\"mermaid\"></script>"));
         assert!(rich_html.contains("class=\"language-mermaid\""));
         assert!(rich_html.contains("data-ks-reader=\"1\""));
     }
