@@ -19,7 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
-import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
+import { openExternalPaperUrl } from "@/lib/external";
 import {
   api,
   type CitationEdgeKind,
@@ -29,6 +29,11 @@ import {
   type PaperListResponse,
   type PaperView,
 } from "@/lib/ipc";
+import {
+  buildResearchProjectUrl,
+  invalidateResearchCitationGraphMutation,
+} from "@/lib/researchCacheSync";
+import { formatPaperByline, sanitizeHttpPaperUrl } from "@/lib/researchFormatters";
 import { useDocumentDark } from "@/lib/useDocumentDark";
 
 export interface CitationGraphViewProps {
@@ -194,12 +199,14 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
         ["citationGraph", { projectId: projectId ?? null, paperId: paperId ?? null }],
         data,
       );
+      void qc.invalidateQueries({ queryKey: ["citationGraph"], refetchType: "none" });
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
   const bookmarkMutation = useMutation({
     mutationFn: async (node: CitationGraphNode) => {
+      const safePdfUrl = sanitizeHttpPaperUrl(node.pdfUrl);
       const created = await api.researchPaperCreate({
         projectId: projectId ?? null,
         role: "related",
@@ -209,26 +216,27 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
         year: node.year,
         doi: node.doi,
         arxivId: node.arxivId,
-        url: node.url,
-        pdfUrl: node.pdfUrl,
-        isOpenAccess: Boolean(node.pdfUrl),
+        url: sanitizeHttpPaperUrl(node.url),
+        pdfUrl: safePdfUrl,
+        isOpenAccess: Boolean(safePdfUrl),
         citationCount: node.citationCount,
       });
       return created;
     },
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      ]);
+    onSuccess: async (created) => {
+      await invalidateResearchCitationGraphMutation(qc, {
+        projectId,
+        paperId: created.id,
+        paperAddedOrIngested: true,
+      });
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
   const ingestRecommendedMutation = useMutation({
     mutationFn: async (node: CitationGraphNode) => {
+      const safePdfUrl = sanitizeHttpPaperUrl(node.pdfUrl);
       let targetPaperId = node.paperId;
       if (!targetPaperId) {
         const created = await api.researchPaperCreate({
@@ -240,15 +248,15 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
           year: node.year,
           doi: node.doi,
           arxivId: node.arxivId,
-          url: node.url,
-          pdfUrl: node.pdfUrl,
-          isOpenAccess: Boolean(node.pdfUrl),
+          url: sanitizeHttpPaperUrl(node.url),
+          pdfUrl: safePdfUrl,
+          isOpenAccess: Boolean(safePdfUrl),
           citationCount: node.citationCount,
         });
         targetPaperId = created.id;
       }
       return api.researchPaperIngestPdf(
-        { paperId: targetPaperId, pdfUrl: node.pdfUrl ?? null },
+        { paperId: targetPaperId, pdfUrl: safePdfUrl },
         (ev: PaperIngestEvent) => {
           if (ev.type === "downloading") {
             if (ev.totalBytes && ev.totalBytes > 0) {
@@ -277,13 +285,14 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
       setActionError(null);
       setIngestProgress(null);
     },
-    onSuccess: async () => {
+    onSuccess: async (ingested) => {
       setIngestProgress(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      ]);
+      await invalidateResearchCitationGraphMutation(qc, {
+        projectId,
+        paperId: ingested.id,
+        paperAddedOrIngested: true,
+        includeMaterials: true,
+      });
     },
     onError: (err) => {
       setIngestProgress(null);
@@ -737,12 +746,10 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
                   </Badge>
                 </div>
                 <CardDescription className="text-xs">
-                  {[
-                    selectedNode.authors.slice(0, 3).join(", "),
-                    selectedNode.year ? String(selectedNode.year) : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
+                  {formatPaperByline(
+                    { authors: selectedNode.authors, year: selectedNode.year },
+                    3,
+                  )}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 text-xs">
@@ -780,7 +787,7 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
                     </Button>
                   )}
 
-                  {selectedNode.pdfUrl &&
+                  {sanitizeHttpPaperUrl(selectedNode.pdfUrl) &&
                     (selectedNode.status === "recommended" ||
                       selectedNode.status === "metadata_only") && (
                       <Button
@@ -799,7 +806,7 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
                       </Button>
                     )}
 
-                  {isSafePaperUrl(selectedNode.url) && (
+                  {sanitizeHttpPaperUrl(selectedNode.url) && (
                     <Button
                       type="button"
                       size="sm"
@@ -822,6 +829,49 @@ export function CitationGraphView({ projectId, paperId, papers }: CitationGraphV
                       {t("research.search.openReader")}
                     </Button>
                   )}
+
+                  {projectId &&
+                    selectedNode.paperId &&
+                    selectedNode.status !== "recommended" &&
+                    (!papers ||
+                      papers.some((p) => p.id === selectedNode.paperId) ||
+                      selectedLibraryPaper?.projectIds.includes(projectId)) && (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          data-testid="cg-deep-read-project-btn"
+                          onClick={() =>
+                            navigate(
+                              buildResearchProjectUrl(projectId, {
+                                tab: "reading",
+                                paperId: selectedNode.paperId!,
+                              }),
+                            )
+                          }
+                        >
+                          <BookOpen className="size-3.5" />
+                          {t("researchFlow.handoffs.deepReadInProject")}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          data-testid="cg-peer-review-project-btn"
+                          onClick={() =>
+                            navigate(
+                              buildResearchProjectUrl(projectId, {
+                                tab: "review",
+                                paperId: selectedNode.paperId!,
+                              }),
+                            )
+                          }
+                        >
+                          {t("researchFlow.handoffs.peerReviewInProject")}
+                        </Button>
+                      </>
+                    )}
 
                   {selectedNode.paperId && selectedNode.status !== "recommended" && (
                     <Button

@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -41,6 +41,13 @@ import {
   invalidateHomeDashboard,
   invalidateLearningSkillTaskOutputs,
 } from "@/lib/learningCacheSync";
+import {
+  buildResearchProjectUrl,
+  invalidateResearchTaskOutput,
+  isResearchAgentId,
+  isResearchSkillId,
+  isResearchTaskActionableStatus,
+} from "@/lib/researchCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
@@ -104,35 +111,62 @@ function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskVie
   return copy;
 }
 
-const RESEARCH_LIFECYCLE_AGENTS = new Set([
-  "literature-scout",
-  "research-design-advisor",
-  "dataset-architect",
-  "experiment-analyst",
-  "manuscript-drafter",
-  "claim-citation-auditor",
-]);
+const notifiedResearchTaskStatusByClient = new WeakMap<QueryClient, Map<string, string>>();
 
-function invalidateResearchLifecycleCaches(qc: QueryClient) {
-  for (const key of [
-    "researchArtifacts",
-    "researchCharter",
-    "researchScreening",
-    "researchEvidence",
-    "researchPapers",
-    "researchProjects",
-    "researchScoutTasks",
-    "researchResultFacts",
-    "researchDatasetSpecs",
-    "researchExperimentPlans",
-    "researchManuscript",
-    "researchClaimAudits",
-  ]) {
-    void qc.invalidateQueries({ queryKey: [key] });
+function getNotifiedResearchTaskMap(qc: QueryClient): Map<string, string> {
+  let map = notifiedResearchTaskStatusByClient.get(qc);
+  if (!map) {
+    map = new Map<string, string>();
+    notifiedResearchTaskStatusByClient.set(qc, map);
   }
+  return map;
+}
+
+function clearNotifiedResearchTaskStatus(qc: QueryClient, taskId: string): void {
+  notifiedResearchTaskStatusByClient.get(qc)?.delete(taskId);
+}
+
+function normalizeResearchSkillOrAgentId(skillId: string | null | undefined): string | null {
+  const trimmed = skillId?.trim() ?? "";
+  if (!trimmed) return null;
+  if (isResearchAgentId(trimmed)) return trimmed;
+  const stripped = trimmed.replace(/^ks\.research\./, "");
+  if (isResearchAgentId(stripped)) return stripped;
+  if (isResearchSkillId(trimmed)) return trimmed;
+  return null;
+}
+
+function maybeInvalidateResearchTaskOnce(
+  qc: QueryClient,
+  task: Pick<TaskView, "id" | "skillId" | "scopeKind" | "scopeId" | "status" | "artifactId">,
+  effectiveStatus?: TaskStatus | string,
+  artifactIdOverride?: string | null,
+): boolean {
+  const normalizedId = normalizeResearchSkillOrAgentId(task.skillId);
+  const status = effectiveStatus ?? task.status;
+  if (!normalizedId || !isResearchTaskActionableStatus(normalizedId, status)) {
+    return false;
+  }
+  const notifiedMap = getNotifiedResearchTaskMap(qc);
+  if (notifiedMap.get(task.id) === status) {
+    return true;
+  }
+  notifiedMap.set(task.id, status);
+  void invalidateResearchTaskOutput(qc, {
+    skillId: normalizedId,
+    status,
+    scopeKind: task.scopeKind,
+    scopeId: task.scopeId,
+    artifactId: artifactIdOverride ?? task.artifactId,
+  });
+  return true;
 }
 
 function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
+  if (maybeInvalidateResearchTaskOnce(qc, task, "completed")) {
+    return;
+  }
+
   const invalidate = (key: string) => {
     void qc.invalidateQueries({ queryKey: [key] });
   };
@@ -142,17 +176,10 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   invalidate("providerBalance");
 
   const skillId = task.skillId?.trim() ?? "";
-  const normalizedAgentId = skillId.replace(/^ks\.research\./, "");
   const scopeKind = task.scopeKind.trim();
 
   if (task.kind === "agent") {
     invalidate("agentMemories");
-  }
-
-  if (RESEARCH_LIFECYCLE_AGENTS.has(skillId) || RESEARCH_LIFECYCLE_AGENTS.has(normalizedAgentId)) {
-    invalidateResearchLifecycleCaches(qc);
-    void invalidateHomeDashboard(qc);
-    return;
   }
 
   if (task.kind === "agent" && scopeKind === "research_project") {
@@ -167,16 +194,9 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
     return;
   }
 
-  if (skillId.startsWith("ks.research.") || scopeKind === "paper" || scopeKind === "research_project") {
+  if (scopeKind === "paper" || scopeKind === "research_project") {
     invalidate("researchArtifacts");
-    if (
-      scopeKind === "paper" ||
-      skillId === "ks.research.quick-card" ||
-      skillId === "ks.research.three-pass" ||
-      skillId === "ks.research.peer-review" ||
-      skillId === "ks.research.bilingual-digest" ||
-      skillId === "ks.research.repro-checklist"
-    ) {
+    if (scopeKind === "paper") {
       invalidate("researchPapers");
       invalidate("researchPaper");
       invalidate("researchPaperByMaterial");
@@ -208,11 +228,16 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
  */
 export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   if (ev.type === "started") {
+    if (ev.task.status === "running" || ev.task.status === "queued") {
+      clearNotifiedResearchTaskStatus(qc, ev.task.id);
+    }
     qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, ev.task));
     qc.setQueryData<TaskDetailView>(["task", ev.task.id], (old) =>
       old ? { ...old, task: ev.task } : old,
     );
-    void invalidateHomeDashboard(qc);
+    if (!maybeInvalidateResearchTaskOnce(qc, ev.task)) {
+      void invalidateHomeDashboard(qc);
+    }
     return;
   }
 
@@ -224,8 +249,12 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
     );
     void qc.invalidateQueries({ queryKey: ["task", ev.task.id] });
     if (ev.type === "completed") {
-      invalidateOutputsForTask(qc, ev.task);
-    } else {
+      const effectiveStatus =
+        ev.task.status === "awaiting_approval" ? "awaiting_approval" : "completed";
+      if (!maybeInvalidateResearchTaskOnce(qc, ev.task, effectiveStatus, ev.artifactId)) {
+        invalidateOutputsForTask(qc, ev.task);
+      }
+    } else if (!maybeInvalidateResearchTaskOnce(qc, ev.task)) {
       void invalidateHomeDashboard(qc);
     }
     return;
@@ -234,6 +263,12 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   if (ev.type === "step_started" || ev.type === "step_completed") {
     const pct =
       ev.totalSteps > 0 ? Math.round((ev.completedSteps / ev.totalSteps) * 100) : 0;
+    const isHitlApprovalStep =
+      ev.type === "step_started" && ev.stepKey === "hitl_screening_approval";
+    const nextTaskStatus: TaskStatus = isHitlApprovalStep ? "awaiting_approval" : "running";
+    if (isHitlApprovalStep) {
+      clearTaskAgentStream(ev.taskId);
+    }
 
     qc.setQueryData<TaskView[]>(["tasks"], (old) => {
       if (!old) return old;
@@ -241,7 +276,7 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
         t.id === ev.taskId
           ? {
               ...t,
-              status: "running",
+              status: nextTaskStatus,
               completedSteps: ev.completedSteps,
               totalSteps: ev.totalSteps,
               progressPct: pct,
@@ -252,13 +287,16 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
 
     qc.setQueryData<TaskDetailView>(["task", ev.taskId], (old) => {
       if (!old) return old;
-      const stepStatus: TaskStepStatus =
-        ev.type === "step_started" ? "running" : "completed";
+      const stepStatus: TaskStepStatus = isHitlApprovalStep
+        ? "paused"
+        : ev.type === "step_started"
+          ? "running"
+          : "completed";
       const nowMs = Date.now();
       return {
         task: {
           ...old.task,
-          status: "running",
+          status: nextTaskStatus,
           completedSteps: ev.completedSteps,
           totalSteps: ev.totalSteps,
           progressPct: pct,
@@ -270,6 +308,23 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
       };
     });
     void qc.invalidateQueries({ queryKey: ["task", ev.taskId] });
+    if (isHitlApprovalStep) {
+      const cachedTask =
+        qc.getQueryData<TaskDetailView>(["task", ev.taskId])?.task ??
+        qc.getQueryData<TaskView[]>(["tasks"])?.find((t) => t.id === ev.taskId);
+      maybeInvalidateResearchTaskOnce(
+        qc,
+        cachedTask ?? {
+          id: ev.taskId,
+          skillId: "literature-scout",
+          scopeKind: "research_project",
+          scopeId: "",
+          status: "awaiting_approval",
+          artifactId: null,
+        },
+        "awaiting_approval",
+      );
+    }
     if (ev.type === "step_completed") {
       void qc.invalidateQueries({ queryKey: ["tasks"] });
       void qc.invalidateQueries({ queryKey: ["usageSummary"] });
@@ -321,6 +376,9 @@ function useTaskEventsListener(): void {
     listen<TaskView>("task://updated", (event) => {
       const task = event.payload;
       if (!task) return;
+      if (task.status === "running" || task.status === "queued") {
+        clearNotifiedResearchTaskStatus(qc, task.id);
+      }
       if (task.status !== "running") {
         clearTaskAgentStream(task.id);
       }
@@ -329,6 +387,9 @@ function useTaskEventsListener(): void {
         old ? { ...old, task } : old,
       );
       void qc.invalidateQueries({ queryKey: ["task", task.id] });
+      if (maybeInvalidateResearchTaskOnce(qc, task)) {
+        return;
+      }
       if (task.status === "completed") {
         invalidateOutputsForTask(qc, task);
       } else {
@@ -409,6 +470,25 @@ export function TaskDrawer() {
   });
 
   const tasks = tasksQuery.data ?? [];
+  const prevTaskStatusesRef = useRef<Map<string, TaskStatus>>(new Map());
+
+  useEffect(() => {
+    const prevMap = prevTaskStatusesRef.current;
+    for (const task of tasksQuery.data ?? []) {
+      const prevStatus = prevMap.get(task.id);
+      prevMap.set(task.id, task.status);
+      if (task.status === "running" || task.status === "queued") {
+        clearNotifiedResearchTaskStatus(qc, task.id);
+        continue;
+      }
+      if (
+        task.status === "awaiting_approval" ||
+        (prevStatus !== undefined && prevStatus !== task.status && task.status === "completed")
+      ) {
+        maybeInvalidateResearchTaskOnce(qc, task);
+      }
+    }
+  }, [qc, tasksQuery.data]);
   const activeTaskId =
     selectedTaskId && tasks.some((item) => item.id === selectedTaskId)
       ? selectedTaskId
@@ -520,7 +600,7 @@ export function TaskDrawer() {
   const handleOpenApprovalProject = (task: TaskView) => {
     const targetPath =
       task.scopeKind === "research_project" && task.scopeId.trim()
-        ? `/research/${task.scopeId.trim()}`
+        ? buildResearchProjectUrl(task.scopeId.trim(), { tab: "scout" })
         : "/research";
     closeDrawer();
     navigate(targetPath);

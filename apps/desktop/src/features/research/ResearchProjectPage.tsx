@@ -122,6 +122,7 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
         epistemicQuickText={ws.epistemicQuickText}
         lastEpistemicReport={ws.lastEpistemicReport}
         isValidatingEpistemic={ws.isValidatingEpistemic}
+        liveCounts={ws.stepperLiveCounts}
         onSelectStage={ws.handleSelectStage}
         onSelectTab={ws.setActiveTab}
         onSwitchEpistemicMode={(mode) => void ws.handleSwitchEpistemicMode(mode)}
@@ -152,11 +153,18 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
           paperRoles={ws.paperRoles}
           isAddingPaper={ws.isAddingPaper}
           ingestingPaperId={ws.ingestingPaperId}
+          focusedPaperId={ws.focusedPaperId}
           onAddLibraryPaperIdChange={ws.setAddLibraryPaperId}
           onAddRoleChange={ws.setAddRole}
           onAddPaper={ws.handleAddPaper}
           onRemovePaper={ws.handleRemovePaper}
           onIngestPaperPdf={(paperId, pdfUrl) => void ws.handleIngestPaperPdf(paperId, pdfUrl)}
+          onOpenDeepRead={(paperId) =>
+            ws.navigateToProjectTarget({ tab: "reading", paperId })
+          }
+          onOpenPeerReview={(paperId) =>
+            ws.navigateToProjectTarget({ tab: "review", paperId })
+          }
         />
       )}
 
@@ -177,6 +185,12 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
           onSelectArtifact={(id) => ws.selectArtifactForTab("reading", id)}
           onRunSkill={(req) => void ws.runResearchSkill(req)}
           onOpenExportModal={(art) => ws.handleOpenExportModal(art)}
+          onOpenPeerReview={(paperId) =>
+            ws.navigateToProjectTarget({ tab: "review", paperId })
+          }
+          onOpenPapersPool={(paperId) =>
+            ws.navigateToProjectTarget({ tab: "papers", paperId })
+          }
         />
       )}
 
@@ -201,6 +215,9 @@ function ResearchProjectPageBody({ projectId }: { projectId: string | undefined 
           onSelectArtifact={(id) => ws.selectArtifactForTab("synthesis", id)}
           onRunSkill={(req) => void ws.runResearchSkill(req)}
           onOpenExportModal={(art) => ws.handleOpenExportModal(art)}
+          onOpenDeepRead={(paperId) =>
+            ws.navigateToProjectTarget({ tab: "reading", paperId })
+          }
         />
       )}
 

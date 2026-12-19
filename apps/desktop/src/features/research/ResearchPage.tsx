@@ -35,7 +35,7 @@ import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { PaperImportModal } from "@/features/research/PaperImportModal";
 import { useErrorText } from "@/lib/errors";
-import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
+import { openExternalPaperUrl } from "@/lib/external";
 import {
   api,
   type AcademicProviderId,
@@ -49,6 +49,16 @@ import {
   type ResearchProjectView,
   type ZoteroPushResult,
 } from "@/lib/ipc";
+import {
+  invalidateResearchImportMutation,
+  invalidateResearchPaperMutation,
+  invalidateResearchProjectMutation,
+} from "@/lib/researchCacheSync";
+import {
+  formatPaperByline,
+  getPaperPdfBadgeState,
+  sanitizeHttpPaperUrl,
+} from "@/lib/researchFormatters";
 import { cn } from "@/lib/utils";
 
 type ResearchTab = "search" | "library" | "projects";
@@ -89,23 +99,6 @@ const CITATION_FORMATS: readonly CitationExportFormat[] = [
 ] as const;
 
 const LIBRARY_PAGE_SIZE = 20;
-
-function sanitizeHttpPaperUrl(url: string | null | undefined): string | null {
-  if (!isSafePaperUrl(url)) return null;
-  const trimmed = url.trim();
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    if (parsed.username || parsed.password || !parsed.hostname) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
 
 function parseTabParam(raw: string | null): ResearchTab {
   if (raw === "library" || raw === "projects" || raw === "search") return raw;
@@ -394,11 +387,7 @@ export function ResearchPage() {
             }
           : prev,
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-      ]);
+      await invalidateResearchPaperMutation(qc, { paperId: created.id });
     },
     onError: (err) => setSearchActionError(errorText(err)),
   });
@@ -471,12 +460,11 @@ export function ResearchPage() {
             }
           : prev,
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-      ]);
+      await invalidateResearchPaperMutation(qc, {
+        paperId: updated.id,
+        materialId: updated.materialId,
+        includeMaterials: true,
+      });
     } catch (err) {
       setSearchActionError(errorText(err));
     } finally {
@@ -489,11 +477,11 @@ export function ResearchPage() {
     mutationFn: (input: { id: string; readStatus?: PaperReadStatus; rating?: number }) =>
       api.researchPaperUpdate(input),
     onMutate: () => setLibraryError(null),
-    onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      ]);
+    onSuccess: async (updated) => {
+      await invalidateResearchPaperMutation(qc, {
+        paperId: updated.id,
+        materialId: updated.materialId,
+      });
     },
     onError: (err) => setLibraryError(errorText(err)),
   });
@@ -502,12 +490,17 @@ export function ResearchPage() {
     mutationFn: (id: string) => api.researchPaperDelete(id),
     onMutate: () => setLibraryError(null),
     onSuccess: async (_res, id) => {
+      const deletedMatId =
+        deletePaperTarget?.materialId ?? libraryPaperById.get(id)?.materialId ?? null;
       setDeletePaperTarget(null);
       setSelectedPaperIds((prev) => prev.filter((x) => x !== id));
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      ]);
+      await invalidateResearchPaperMutation(qc, {
+        paperId: id,
+        materialId: deletedMatId,
+        includeMaterials: Boolean(deletedMatId),
+        includeNotes: true,
+        deleted: true,
+      });
     },
     onError: (err) => {
       setLibraryError(errorText(err));
@@ -525,16 +518,15 @@ export function ResearchPage() {
         filters: [{ name: "PDF", extensions: ["pdf"] }],
       });
       if (typeof picked !== "string" || !picked.trim()) return;
-      await api.researchPaperImportLocalPdf({
+      const updated = await api.researchPaperImportLocalPdf({
         path: picked.trim(),
         paperId: paper.id,
       });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-      ]);
+      await invalidateResearchPaperMutation(qc, {
+        paperId: updated.id,
+        materialId: updated.materialId,
+        includeMaterials: true,
+      });
     } catch (err) {
       setLibraryError(errorText(err));
     } finally {
@@ -572,9 +564,9 @@ export function ResearchPage() {
         status: projStatus,
       }),
     onMutate: () => setProjectError(null),
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
       setProjectModal(null);
-      await qc.invalidateQueries({ queryKey: ["researchProjects"] });
+      await invalidateResearchProjectMutation(qc, { projectId: saved.id });
     },
     onError: (err) => setProjectError(errorText(err)),
   });
@@ -599,7 +591,7 @@ export function ResearchPage() {
         setLibProjectId("");
         setLibPage(0);
       }
-      await qc.invalidateQueries({ queryKey: ["researchProjects"] });
+      await invalidateResearchProjectMutation(qc, { projectId: id, deleted: true });
     },
     onError: (err) => {
       setProjectError(errorText(err));
@@ -1107,13 +1099,14 @@ export function ResearchPage() {
                         <div className="min-w-0 space-y-1">
                           <CardTitle className="text-base leading-snug">{item.title}</CardTitle>
                           <CardDescription className="text-xs">
-                            {[
-                              item.authors.slice(0, 5).join(", "),
-                              item.venue,
-                              item.year ? String(item.year) : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
+                            {formatPaperByline(
+                              {
+                                authors: item.authors,
+                                venue: item.venue,
+                                year: item.year,
+                              },
+                              5,
+                            )}
                           </CardDescription>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -1425,13 +1418,7 @@ export function ResearchPage() {
                               {paper.title}
                             </div>
                             <div className="truncate text-muted-foreground">
-                              {[
-                                paper.authors.slice(0, 4).join(", "),
-                                paper.venue,
-                                paper.year ? String(paper.year) : null,
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
+                              {formatPaperByline(paper, 4)}
                             </div>
                           </div>
                         </label>
@@ -1449,9 +1436,9 @@ export function ResearchPage() {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {paper.materialId ? (
+                        {getPaperPdfBadgeState(paper) !== "metadata_only" ? (
                           <Badge className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
-                            {paper.materialParseStatus === "ready"
+                            {getPaperPdfBadgeState(paper) === "ready"
                               ? t("research.library.hasPdfBadge")
                               : t("research.library.parseStatusBadge", {
                                   status: paper.materialParseStatus ?? "pending",
@@ -1736,12 +1723,7 @@ export function ResearchPage() {
         onClose={() => setImportModalOpen(false)}
         onImported={() => {
           setLibPage(0);
-          void Promise.all([
-            qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-            qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-            qc.invalidateQueries({ queryKey: ["materials"] }),
-            qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-          ]);
+          void invalidateResearchImportMutation(qc);
         }}
       />
 

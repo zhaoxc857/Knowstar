@@ -1,4 +1,4 @@
-import { ChevronDown, Download, GitCompare, Sparkles } from "lucide-react";
+import { BookOpen, ChevronDown, Download, GitCompare, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { DocRenderer } from "@/components/DocRenderer";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
@@ -14,6 +14,7 @@ import type {
   PaperView,
   RunSkillCommandArgs,
 } from "@/lib/ipc";
+import { formatPaperByline } from "@/lib/researchFormatters";
 import { MAX_COMPARE_MATRIX_PAPERS } from "./types";
 
 interface ResearchProjectSynthesisTabProps {
@@ -36,6 +37,7 @@ interface ResearchProjectSynthesisTabProps {
   onSelectArtifact: (artifactId: string) => void;
   onRunSkill: (req: RunSkillCommandArgs) => void;
   onOpenExportModal: (artifact: ArtifactSummary) => void;
+  onOpenDeepRead?: (paperId: string) => void;
 }
 
 export function ResearchProjectSynthesisTab({
@@ -58,6 +60,7 @@ export function ResearchProjectSynthesisTab({
   onSelectArtifact,
   onRunSkill,
   onOpenExportModal,
+  onOpenDeepRead,
 }: ResearchProjectSynthesisTabProps) {
   const { t, i18n } = useTranslation();
 
@@ -82,21 +85,43 @@ export function ResearchProjectSynthesisTab({
           </div>
 
           <div className="grid gap-1.5 sm:grid-cols-2">
-            {projectPapers.map((p) => (
-              <label
-                key={p.id}
-                className="flex cursor-pointer items-center gap-2 rounded-md border border-border px-2.5 py-1.5 hover:bg-accent/40"
-              >
-                <input
-                  type="checkbox"
-                  data-testid={`synthesis-select-${p.id}`}
-                  checked={synthesisPaperIds.includes(p.id)}
-                  onChange={() => onTogglePaper(p.id)}
-                  className="size-4 shrink-0 accent-primary"
-                />
-                <span className="truncate">{p.title}</span>
-              </label>
-            ))}
+            {projectPapers.map((p) => {
+              const byline = formatPaperByline(p, 2);
+              return (
+                <div
+                  key={p.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 hover:bg-accent/40"
+                >
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      data-testid={`synthesis-select-${p.id}`}
+                      checked={synthesisPaperIds.includes(p.id)}
+                      onChange={() => onTogglePaper(p.id)}
+                      className="size-4 shrink-0 accent-primary"
+                    />
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-foreground">{p.title}</div>
+                      {byline && (
+                        <div className="truncate text-[11px] text-muted-foreground">{byline}</div>
+                      )}
+                    </div>
+                  </label>
+                  {onOpenDeepRead && (
+                    <button
+                      type="button"
+                      data-testid={`synthesis-deep-read-${p.id}`}
+                      title={t("researchFlow.handoffs.deepReadInProject")}
+                      onClick={() => onOpenDeepRead(p.id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <BookOpen className="size-3" />
+                      <span>{t("researchFlow.handoffs.deepReadInProject")}</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           <SkillAddonSelector
@@ -206,6 +231,7 @@ export function ResearchProjectSynthesisTab({
             key={art.id}
             type="button"
             size="sm"
+            data-testid={`synthesis-artifact-btn-${art.id}`}
             variant={effectiveSelectedArtifactId === art.id ? "default" : "outline"}
             onClick={() => onSelectArtifact(art.id)}
           >

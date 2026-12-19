@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, FileUp, FolderOpen, Info, Loader2, Plus, Search, X } from "lucide-react";
@@ -17,6 +17,13 @@ import {
   type PaperSearchResult,
   type PaperView,
 } from "@/lib/ipc";
+import { invalidateResearchImportMutation } from "@/lib/researchCacheSync";
+import { formatPaperByline, sanitizeHttpPaperUrl } from "@/lib/researchFormatters";
+import {
+  isModKey,
+  isResearchImeComposing,
+  type ResearchKeyEventLike,
+} from "@/lib/researchShortcuts";
 import { cn } from "@/lib/utils";
 
 type ImportTab = "identifier" | "search" | "bib" | "zotero" | "localPdf";
@@ -40,24 +47,6 @@ const DEFAULT_CS_IMPORT_PROVIDERS: readonly AcademicProviderId[] = [
 ] as const;
 
 const BIOMED_IMPORT_PROVIDERS: readonly AcademicProviderId[] = ["pubmed", "biorxiv"] as const;
-
-function sanitizeHttpPaperUrl(url: string | null | undefined): string | null {
-  if (!url) return null;
-  const trimmed = url.trim();
-  if (!trimmed) return null;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const code = trimmed.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) return null;
-  }
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    if (parsed.username || parsed.password || !parsed.hostname) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
 
 export interface PaperImportModalProps {
   isOpen: boolean;
@@ -126,6 +115,7 @@ function PaperImportModalBody({
   const [localPdfPath, setLocalPdfPath] = useState("");
 
   const [busy, setBusy] = useState(false);
+  const submittingRef = useRef(false);
   const [ingestEvent, setIngestEvent] = useState<PaperIngestEvent | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [batchResult, setBatchResult] = useState<BatchPaperImportResult | null>(null);
@@ -182,27 +172,15 @@ function PaperImportModalBody({
     }
   };
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [busy, onClose]);
-
   const projectIdOrNull = targetProjectId.trim() || null;
 
-  const invalidateResearch = async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-      qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      qc.invalidateQueries({ queryKey: ["researchProject"] }),
-      qc.invalidateQueries({ queryKey: ["materials"] }),
-      qc.invalidateQueries({ queryKey: ["citationGraph"] }),
-    ]);
-  };
+  const invalidateResearch = useCallback(async () => {
+    await invalidateResearchImportMutation(qc, {
+      projectId: projectIdOrNull,
+      includeMaterials: true,
+      includeNotes: true,
+    });
+  }, [projectIdOrNull, qc]);
 
   const toggleSearchProvider = (provider: AcademicProviderId) => {
     setSearchProviders((prev) =>
@@ -221,9 +199,10 @@ function PaperImportModalBody({
     });
   };
 
-  const handleSearchProvidersSubmit = async () => {
+  const handleSearchProvidersSubmit = useCallback(async () => {
     const trimmed = searchQuery.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed || busy || submittingRef.current) return;
+    submittingRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setBatchResult(null);
@@ -242,9 +221,10 @@ function PaperImportModalBody({
     } catch (err) {
       setErrorMsg(errorText(err));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
-  };
+  }, [busy, errorText, searchProviders, searchQuery, searchYearFrom, searchYearTo]);
 
   const handleImportSearchHit = async (item: PaperSearchResult) => {
     if (busy || importingExternalId) return;
@@ -293,9 +273,10 @@ function PaperImportModalBody({
     }
   };
 
-  const handleIdentifierSubmit = async () => {
+  const handleIdentifierSubmit = useCallback(async () => {
     const trimmed = identifier.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed || busy || submittingRef.current) return;
+    submittingRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setBatchResult(null);
@@ -317,12 +298,14 @@ function PaperImportModalBody({
     } catch (err) {
       setErrorMsg(errorText(err));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
-  };
+  }, [busy, downloadPdf, errorText, identifier, invalidateResearch, onImported, projectIdOrNull]);
 
-  const handleBibSubmit = async () => {
-    if (!bibContent.trim() || busy) return;
+  const handleBibSubmit = useCallback(async () => {
+    if (!bibContent.trim() || busy || submittingRef.current) return;
+    submittingRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setBatchResult(null);
@@ -341,13 +324,25 @@ function PaperImportModalBody({
     } catch (err) {
       setErrorMsg(errorText(err));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
-  };
+  }, [
+    bibBaseDir,
+    bibContent,
+    bibFormatHint,
+    bibImportPdfs,
+    busy,
+    errorText,
+    invalidateResearch,
+    onImported,
+    projectIdOrNull,
+  ]);
 
-  const handleZoteroSubmit = async () => {
+  const handleZoteroSubmit = useCallback(async () => {
     const targetDir = effectiveZoteroDir.trim();
-    if (!targetDir || busy) return;
+    if (!targetDir || busy || submittingRef.current) return;
+    submittingRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setBatchResult(null);
@@ -368,12 +363,26 @@ function PaperImportModalBody({
     } catch (err) {
       setErrorMsg(errorText(err));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    busy,
+    effectiveZoteroDir,
+    errorText,
+    invalidateResearch,
+    onImported,
+    projectIdOrNull,
+    zoteroCollection,
+    zoteroCollectionId,
+    zoteroImportNotes,
+    zoteroImportPdfs,
+  ]);
 
-  const handleLocalPdfSubmit = async () => {
-    if (!localPdfPath.trim() || busy) return;
+  const handleLocalPdfSubmit = useCallback(async () => {
+    if (!localPdfPath.trim() || busy || submittingRef.current) return;
+    submittingRef.current = true;
     setBusy(true);
     setErrorMsg(null);
     setBatchResult(null);
@@ -394,9 +403,73 @@ function PaperImportModalBody({
     } catch (err) {
       setErrorMsg(errorText(err));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
-  };
+  }, [busy, errorText, invalidateResearch, localPdfPath, onImported, projectIdOrNull]);
+
+  const dispatchActiveTabQuickSubmit = useCallback(
+    (e: ResearchKeyEventLike & { preventDefault: () => void }): boolean => {
+      if (e.defaultPrevented || isResearchImeComposing(e)) return false;
+      if (!isModKey(e) || e.key !== "Enter") return false;
+      if (busy || Boolean(importingExternalId) || submittingRef.current) return false;
+
+      if (tab === "identifier" && identifier.trim()) {
+        e.preventDefault();
+        void handleIdentifierSubmit();
+        return true;
+      }
+      if (tab === "search" && searchQuery.trim()) {
+        e.preventDefault();
+        void handleSearchProvidersSubmit();
+        return true;
+      }
+      if (tab === "bib" && bibContent.trim()) {
+        e.preventDefault();
+        void handleBibSubmit();
+        return true;
+      }
+      if (tab === "zotero" && effectiveZoteroDir.trim()) {
+        e.preventDefault();
+        void handleZoteroSubmit();
+        return true;
+      }
+      if (tab === "localPdf" && localPdfPath.trim()) {
+        e.preventDefault();
+        void handleLocalPdfSubmit();
+        return true;
+      }
+      return false;
+    },
+    [
+      bibContent,
+      busy,
+      effectiveZoteroDir,
+      handleBibSubmit,
+      handleIdentifierSubmit,
+      handleLocalPdfSubmit,
+      handleSearchProvidersSubmit,
+      handleZoteroSubmit,
+      identifier,
+      importingExternalId,
+      localPdfPath,
+      searchQuery,
+      tab,
+    ],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.key === "Escape" && !busy) {
+        onClose();
+        return;
+      }
+      dispatchActiveTabQuickSubmit(e);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [busy, dispatchActiveTabQuickSubmit, onClose]);
 
   const pickDirectory = async (setter: (dir: string) => void) => {
     try {
@@ -460,20 +533,31 @@ function PaperImportModalBody({
         role="dialog"
         aria-modal="true"
         data-testid="paper-import-modal"
+        onKeyDown={(e) => {
+          dispatchActiveTabQuickSubmit(e);
+        }}
         className="ks-glass-dense flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--ks-glass-border)] shadow-xl"
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
           <h2 className="text-base font-semibold">{t("research.importModal.title")}</h2>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={t("common.close")}
-            disabled={busy}
-            onClick={onClose}
-          >
-            <X className="size-4" />
-          </Button>
+          <div className="flex items-center gap-2">
+            <span
+              data-testid="paper-import-shortcut-hint"
+              className="hidden text-[11px] text-muted-foreground sm:inline"
+            >
+              {t("researchFlow.shortcuts.importSubmitHint")}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t("common.close")}
+              disabled={busy}
+              onClick={onClose}
+            >
+              <X className="size-4" />
+            </Button>
+          </div>
         </div>
 
         <div className="space-y-4 overflow-y-auto p-5 text-sm">
@@ -535,7 +619,7 @@ function PaperImportModalBody({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (!isModKey(e) && !isResearchImeComposing(e) && e.key === "Enter") {
                       e.preventDefault();
                       void handleSearchProvidersSubmit();
                     }
@@ -562,6 +646,7 @@ function PaperImportModalBody({
                 <Button
                   type="button"
                   data-testid="paper-import-search-submit"
+                  title={t("researchFlow.shortcuts.importSubmitHint")}
                   disabled={!searchQuery.trim() || busy}
                   onClick={() => void handleSearchProvidersSubmit()}
                 >
@@ -573,6 +658,14 @@ function PaperImportModalBody({
                   {busy
                     ? t("p2Providers.importModal.searching")
                     : t("p2Providers.importModal.searchBtn")}
+                  {!busy && (
+                    <kbd
+                      data-testid="paper-import-shortcut-kbd"
+                      className="ml-1 rounded border border-current/25 bg-background/20 px-1 py-0.5 font-mono text-[10px] leading-none opacity-85"
+                    >
+                      {t("researchFlow.shortcuts.importKeyBadge")}
+                    </kbd>
+                  )}
                 </Button>
               </div>
 
@@ -668,13 +761,14 @@ function PaperImportModalBody({
                             {item.title}
                           </div>
                           <div className="text-[11px] text-muted-foreground">
-                            {[
-                              item.authors.slice(0, 3).join(", "),
-                              item.venue,
-                              item.year ? String(item.year) : null,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
+                            {formatPaperByline(
+                              {
+                                authors: item.authors,
+                                venue: item.venue,
+                                year: item.year,
+                              },
+                              3,
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1">
                             {item.sources.map((src) => (
@@ -745,11 +839,20 @@ function PaperImportModalBody({
                 <Button
                   type="button"
                   data-testid="paper-import-identifier-submit"
+                  title={t("researchFlow.shortcuts.importSubmitHint")}
                   disabled={!identifier.trim() || busy}
                   onClick={() => void handleIdentifierSubmit()}
                 >
                   {busy ? <Loader2 className="size-4 animate-spin" /> : null}
                   {busy ? t("research.importModal.importing") : t("research.importModal.identifierSubmit")}
+                  {!busy && (
+                    <kbd
+                      data-testid="paper-import-shortcut-kbd"
+                      className="ml-1 rounded border border-current/25 bg-background/20 px-1 py-0.5 font-mono text-[10px] leading-none opacity-85"
+                    >
+                      {t("researchFlow.shortcuts.importKeyBadge")}
+                    </kbd>
+                  )}
                 </Button>
               </div>
             </div>
@@ -845,11 +948,20 @@ function PaperImportModalBody({
                 <Button
                   type="button"
                   data-testid="paper-import-bib-submit"
+                  title={t("researchFlow.shortcuts.importSubmitHint")}
                   disabled={!bibContent.trim() || busy}
                   onClick={() => void handleBibSubmit()}
                 >
                   {busy ? <Loader2 className="size-4 animate-spin" /> : null}
                   {busy ? t("research.importModal.importing") : t("research.importModal.bibSubmit")}
+                  {!busy && (
+                    <kbd
+                      data-testid="paper-import-shortcut-kbd"
+                      className="ml-1 rounded border border-current/25 bg-background/20 px-1 py-0.5 font-mono text-[10px] leading-none opacity-85"
+                    >
+                      {t("researchFlow.shortcuts.importKeyBadge")}
+                    </kbd>
+                  )}
                 </Button>
               </div>
             </div>
@@ -966,6 +1078,7 @@ function PaperImportModalBody({
                 <Button
                   type="button"
                   data-testid="paper-import-zotero-submit"
+                  title={t("researchFlow.shortcuts.importSubmitHint")}
                   disabled={!effectiveZoteroDir.trim() || busy}
                   onClick={() => void handleZoteroSubmit()}
                 >
@@ -973,6 +1086,14 @@ function PaperImportModalBody({
                   {busy
                     ? t("research.importModal.importing")
                     : t("research.importModal.zoteroSubmit")}
+                  {!busy && (
+                    <kbd
+                      data-testid="paper-import-shortcut-kbd"
+                      className="ml-1 rounded border border-current/25 bg-background/20 px-1 py-0.5 font-mono text-[10px] leading-none opacity-85"
+                    >
+                      {t("researchFlow.shortcuts.importKeyBadge")}
+                    </kbd>
+                  )}
                 </Button>
               </div>
             </div>
@@ -1000,6 +1121,7 @@ function PaperImportModalBody({
                 <Button
                   type="button"
                   data-testid="paper-import-local-pdf-submit"
+                  title={t("researchFlow.shortcuts.importSubmitHint")}
                   disabled={!localPdfPath.trim() || busy}
                   onClick={() => void handleLocalPdfSubmit()}
                 >
@@ -1007,6 +1129,14 @@ function PaperImportModalBody({
                   {busy
                     ? t("research.importModal.importing")
                     : t("research.importModal.localPdfSubmit")}
+                  {!busy && (
+                    <kbd
+                      data-testid="paper-import-shortcut-kbd"
+                      className="ml-1 rounded border border-current/25 bg-background/20 px-1 py-0.5 font-mono text-[10px] leading-none opacity-85"
+                    >
+                      {t("researchFlow.shortcuts.importKeyBadge")}
+                    </kbd>
+                  )}
                 </Button>
               </div>
             </div>

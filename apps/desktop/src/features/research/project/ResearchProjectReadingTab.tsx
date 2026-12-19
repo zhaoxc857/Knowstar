@@ -1,11 +1,12 @@
 import { useMemo } from "react";
-import { BookOpen, Download, Sparkles } from "lucide-react";
+import { BookOpen, Download, ShieldCheck, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import { DocRenderer } from "@/components/DocRenderer";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { EmptyState } from "@/components/common";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
 import { parsePaperTldrJson } from "@/features/reader/PaperNotesPanel";
 import type {
@@ -14,6 +15,7 @@ import type {
   PaperView,
   RunSkillCommandArgs,
 } from "@/lib/ipc";
+import { formatPaperByline, getPaperPdfBadgeState } from "@/lib/researchFormatters";
 
 interface ResearchProjectReadingTabProps {
   projectId: string;
@@ -31,6 +33,8 @@ interface ResearchProjectReadingTabProps {
   onSelectArtifact: (artifactId: string) => void;
   onRunSkill: (req: RunSkillCommandArgs) => void;
   onOpenExportModal: (artifact: ArtifactSummary) => void;
+  onOpenPeerReview?: (paperId: string) => void;
+  onOpenPapersPool?: (paperId: string) => void;
 }
 
 export function ResearchProjectReadingTab({
@@ -49,6 +53,8 @@ export function ResearchProjectReadingTab({
   onSelectArtifact,
   onRunSkill,
   onOpenExportModal,
+  onOpenPeerReview,
+  onOpenPapersPool,
 }: ResearchProjectReadingTabProps) {
   const { t, i18n } = useTranslation();
 
@@ -103,6 +109,62 @@ export function ResearchProjectReadingTab({
                       </option>
                     ))}
                   </Select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/25 px-3 py-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="truncate text-muted-foreground">
+                    {formatPaperByline(readingPaper, 4)}
+                  </span>
+                  {getPaperPdfBadgeState(readingPaper) !== "metadata_only" ? (
+                    <Badge className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
+                      {getPaperPdfBadgeState(readingPaper) === "ready"
+                        ? t("research.library.hasPdfBadge")
+                        : t("research.library.parseStatusBadge", {
+                            status: readingPaper.materialParseStatus ?? "pending",
+                          })}
+                    </Badge>
+                  ) : (
+                    <Badge className="bg-muted text-[10px] text-muted-foreground">
+                      {t("research.library.metadataOnlyBadge")}
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {readingPaper.materialId && (
+                    <Link
+                      to={`/reader/${readingPaper.materialId}`}
+                      data-testid="reading-open-reader-link"
+                      className={buttonVariants({ variant: "outline", size: "sm" })}
+                    >
+                      <BookOpen className="size-3.5" />
+                      {t("research.search.openReader")}
+                    </Link>
+                  )}
+                  {onOpenPeerReview && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid="reading-handoff-peer-review"
+                      onClick={() => onOpenPeerReview(readingPaper.id)}
+                    >
+                      <ShieldCheck className="size-3.5" />
+                      {t("researchFlow.handoffs.peerReviewInProject")}
+                    </Button>
+                  )}
+                  {onOpenPapersPool && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      data-testid="reading-handoff-papers-pool"
+                      onClick={() => onOpenPapersPool(readingPaper.id)}
+                    >
+                      {t("researchFlow.handoffs.viewInPapersPool")}
+                    </Button>
+                  )}
                 </div>
               </div>
 
@@ -264,6 +326,7 @@ export function ResearchProjectReadingTab({
                     key={art.id}
                     type="button"
                     size="sm"
+                    data-testid={`reading-artifact-btn-${art.id}`}
                     variant={effectiveSelectedArtifactId === art.id ? "default" : "outline"}
                     onClick={() => onSelectArtifact(art.id)}
                   >

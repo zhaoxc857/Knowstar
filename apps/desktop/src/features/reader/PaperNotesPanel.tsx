@@ -4,6 +4,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
   Download,
+  ExternalLink,
   FileText,
   Loader2,
   Pencil,
@@ -12,10 +13,11 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { DocRenderer } from "@/components/DocRenderer";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
@@ -26,6 +28,11 @@ import {
   type PaperTldrCard,
   type PaperView,
 } from "@/lib/ipc";
+import {
+  buildResearchProjectUrl,
+  invalidateResearchNotesMutation,
+  invalidateResearchTaskOutput,
+} from "@/lib/researchCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
@@ -128,11 +135,10 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
       setEditingNote(null);
       setDraftQuote("");
       setDraftContent("");
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["paperNotes", paper.id] }),
-        qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] }),
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-      ]);
+      await invalidateResearchNotesMutation(qc, {
+        paperId: paper.id,
+        materialId: paper.materialId,
+      });
     },
     onError: (err) => setPanelError(errorText(err)),
   });
@@ -142,11 +148,10 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
     onMutate: () => setPanelError(null),
     onSuccess: async () => {
       setConfirmDelete(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["paperNotes", paper.id] }),
-        qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] }),
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-      ]);
+      await invalidateResearchNotesMutation(qc, {
+        paperId: paper.id,
+        materialId: paper.materialId,
+      });
     },
     onError: (err) => {
       setPanelError(errorText(err));
@@ -196,10 +201,13 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
         (ev) => {
           applyTaskEventToCache(qc, ev);
           if (ev.type === "completed") {
-            void qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] });
-            void qc.invalidateQueries({ queryKey: ["researchPaper", paper.id] });
-            void qc.invalidateQueries({ queryKey: ["researchPapers"] });
-            void qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
+            void invalidateResearchTaskOutput(qc, {
+              skillId: "ks.research.quick-card",
+              status: "completed",
+              scopeKind: "paper",
+              scopeId: paper.id,
+              artifactId: ev.artifactId,
+            });
           }
         },
       );
@@ -337,16 +345,31 @@ export function PaperNotesPanel({ paper, currentPage, onJumpToPage }: PaperNotes
 
       {/* Actions Row */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <Button
-          type="button"
-          size="sm"
-          data-testid="paper-notes-add-btn"
-          onClick={openCreateForm}
-          className="h-7 px-2.5 text-xs"
-        >
-          <Plus className="size-3.5" />
-          {t("research.notes.addBtn")}
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            data-testid="paper-notes-add-btn"
+            onClick={openCreateForm}
+            className="h-7 px-2.5 text-xs"
+          >
+            <Plus className="size-3.5" />
+            {t("research.notes.addBtn")}
+          </Button>
+          {paper.projectIds.length > 0 && (
+            <Link
+              to={buildResearchProjectUrl(paper.projectIds[0], {
+                tab: "reading",
+                paperId: paper.id,
+              })}
+              data-testid="paper-notes-open-project-reading-link"
+              className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-7 px-2 text-xs")}
+            >
+              <ExternalLink className="size-3" />
+              {t("researchFlow.handoffs.openProjectWorkspace")}
+            </Link>
+          )}
+        </div>
         <Button
           type="button"
           variant="outline"

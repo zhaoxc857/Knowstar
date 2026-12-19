@@ -15,6 +15,14 @@ import {
   type RunSkillCommandArgs,
 } from "@/lib/ipc";
 import {
+  buildResearchProjectSearchParams,
+  invalidateResearchCharterMutation,
+  invalidateResearchPaperMutation,
+  invalidateResearchProjectMutation,
+  invalidateResearchTaskOutput,
+  type ResearchProjectDeepLinkTarget,
+} from "@/lib/researchCacheSync";
+import {
   normalizeAcademicVenue,
   researchWorkbenchApi,
   type EpistemicMode,
@@ -22,6 +30,7 @@ import {
 } from "@/lib/researchWorkbenchIpc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import type { ResearchStepperLiveCounts } from "./ResearchStageStepper";
 import {
   MAX_COMPARE_MATRIX_PAPERS,
   RECOMMENDED_REVIEW_ADDONS,
@@ -46,6 +55,8 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
 
   const activeTab = parseProjectTab(searchParams.get("tab"));
   const activeStage = getStageForTab(activeTab);
+  const urlPaperId = searchParams.get("paperId")?.trim() || null;
+  const urlArtifactId = searchParams.get("artifact")?.trim() || null;
 
   // 5-Stage Epistemic Track, Memory Modal & 1-Click Agent Launchers
   const [epistemicOverride, setEpistemicOverride] = useState<EpistemicMode | null>(null);
@@ -67,16 +78,23 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
   const consumeAutoRunExperiment = useCallback(() => setAutoRunExperimentToken(0), []);
   const consumeAutoRunAuditor = useCallback(() => setAutoRunAuditorToken(0), []);
 
-  const setActiveTab = (tab: ProjectTab) => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.set("tab", tab);
-        return next;
-      },
-      { replace: true },
-    );
-  };
+  const navigateToProjectTarget = useCallback(
+    (target: ResearchProjectDeepLinkTarget) => {
+      setSearchParams((prev) => buildResearchProjectSearchParams(prev, target), {
+        replace: true,
+      });
+    },
+    [setSearchParams],
+  );
+
+  const setActiveTab = useCallback(
+    (tab: ProjectTab) => {
+      setSearchParams((prev) => buildResearchProjectSearchParams(prev, { tab }), {
+        replace: true,
+      });
+    },
+    [setSearchParams],
+  );
 
   const handleSelectStage = (stage: ResearchStageId) => {
     if (STAGE_TABS[stage].includes(activeTab)) return;
@@ -172,6 +190,24 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     enabled: Boolean(projectId),
     retry: false,
   });
+  const screeningSummaryQuery = useQuery({
+    queryKey: ["researchScreening", projectId],
+    queryFn: async () => (await researchWorkbenchApi.screeningList(projectId!)) ?? [],
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+  const evidenceSummaryQuery = useQuery({
+    queryKey: ["researchEvidence", projectId],
+    queryFn: async () => (await researchWorkbenchApi.evidenceList(projectId!)) ?? [],
+    enabled: Boolean(projectId),
+    retry: false,
+  });
+  const manuscriptSummaryQuery = useQuery({
+    queryKey: ["researchManuscript", projectId],
+    queryFn: async () => (await researchWorkbenchApi.manuscriptList(projectId!)) ?? [],
+    enabled: Boolean(projectId),
+    retry: false,
+  });
 
   const epistemicMode: EpistemicMode =
     epistemicOverride ?? getDefaultEpistemicModeForStage(activeStage);
@@ -181,7 +217,7 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     if (!projectId) return;
     try {
       await researchWorkbenchApi.charterUpsert({ projectId, epistemicMode: nextMode });
-      await qc.invalidateQueries({ queryKey: ["researchCharter", projectId] });
+      await invalidateResearchCharterMutation(qc, projectId);
     } catch {
       // Local state already reflects override even when charter row is not initialized yet
     }
@@ -212,19 +248,61 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     return (allPapersQuery.data?.items ?? []).filter((p) => !inProj.has(p.id));
   }, [allPapersQuery.data, projectPapers]);
 
+  const lastAppliedPaperDeepLinkRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (projectPapers.length === 0) {
       setReadingPaperId("");
       setReviewPaperId("");
       return;
     }
+
+    const deepLinkToken = urlPaperId ? `${activeTab}:${urlPaperId}` : null;
+    if (
+      urlPaperId &&
+      deepLinkToken !== lastAppliedPaperDeepLinkRef.current &&
+      projectPapers.some((p) => p.id === urlPaperId)
+    ) {
+      lastAppliedPaperDeepLinkRef.current = deepLinkToken;
+      if (activeTab === "reading" || activeTab === "papers") {
+        setReadingPaperId(urlPaperId);
+      }
+      if (activeTab === "review") {
+        setReviewPaperId(urlPaperId);
+      }
+    } else if (!urlPaperId) {
+      lastAppliedPaperDeepLinkRef.current = null;
+    }
+
     if (!readingPaperId || !projectPapers.some((p) => p.id === readingPaperId)) {
-      setReadingPaperId(projectPapers[0].id);
+      const preferredReading =
+        (activeTab === "reading" || activeTab === "papers") &&
+        urlPaperId &&
+        projectPapers.some((p) => p.id === urlPaperId)
+          ? urlPaperId
+          : projectPapers[0].id;
+      setReadingPaperId(preferredReading);
     }
     if (!reviewPaperId || !projectPapers.some((p) => p.id === reviewPaperId)) {
-      setReviewPaperId(projectPapers[0].id);
+      const preferredReview =
+        activeTab === "review" && urlPaperId && projectPapers.some((p) => p.id === urlPaperId)
+          ? urlPaperId
+          : projectPapers[0].id;
+      setReviewPaperId(preferredReview);
     }
-  }, [projectPapers, readingPaperId, reviewPaperId]);
+  }, [activeTab, projectPapers, readingPaperId, reviewPaperId, urlPaperId]);
+
+  useEffect(() => {
+    if (
+      !urlArtifactId ||
+      (activeTab !== "reading" && activeTab !== "synthesis" && activeTab !== "review")
+    ) {
+      return;
+    }
+    setSelectedArtifactByTab((prev) =>
+      prev[activeTab] === urlArtifactId ? prev : { ...prev, [activeTab]: urlArtifactId },
+    );
+  }, [activeTab, urlArtifactId]);
 
   useEffect(() => {
     if (projectPapers.length === 0) {
@@ -255,14 +333,28 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     setReviewAddonsInitialized(true);
   }, [reviewAddonsInitialized, skillsQuery.data]);
 
-  const readingPaper = useMemo(
-    () => projectPapers.find((p) => p.id === readingPaperId) ?? projectPapers[0] ?? null,
-    [projectPapers, readingPaperId],
-  );
-  const reviewPaper = useMemo(
-    () => projectPapers.find((p) => p.id === reviewPaperId) ?? projectPapers[0] ?? null,
-    [projectPapers, reviewPaperId],
-  );
+  const readingPaper = useMemo(() => {
+    if (
+      activeTab === "reading" &&
+      urlPaperId &&
+      projectPapers.some((p) => p.id === urlPaperId) &&
+      (!readingPaperId || lastAppliedPaperDeepLinkRef.current !== `reading:${urlPaperId}`)
+    ) {
+      return projectPapers.find((p) => p.id === urlPaperId) ?? projectPapers[0] ?? null;
+    }
+    return projectPapers.find((p) => p.id === readingPaperId) ?? projectPapers[0] ?? null;
+  }, [activeTab, projectPapers, readingPaperId, urlPaperId]);
+  const reviewPaper = useMemo(() => {
+    if (
+      activeTab === "review" &&
+      urlPaperId &&
+      projectPapers.some((p) => p.id === urlPaperId) &&
+      (!reviewPaperId || lastAppliedPaperDeepLinkRef.current !== `review:${urlPaperId}`)
+    ) {
+      return projectPapers.find((p) => p.id === urlPaperId) ?? projectPapers[0] ?? null;
+    }
+    return projectPapers.find((p) => p.id === reviewPaperId) ?? projectPapers[0] ?? null;
+  }, [activeTab, projectPapers, reviewPaperId, urlPaperId]);
 
   const paperArtifactsQuery = useQuery({
     queryKey: ["researchArtifacts", { projectId, paperId: readingPaper?.id ?? null }],
@@ -317,10 +409,20 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
       return null;
     }
     const list = lookup[activeTab];
+    if (urlArtifactId && list.some((a) => a.id === urlArtifactId)) {
+      return urlArtifactId;
+    }
     const chosen = selectedArtifactByTab[activeTab];
     if (chosen && list.some((a) => a.id === chosen)) return chosen;
     return list[0]?.id ?? null;
-  }, [activeTab, readingArtifacts, reviewArtifacts, selectedArtifactByTab, synthesisArtifacts]);
+  }, [
+    activeTab,
+    readingArtifacts,
+    reviewArtifacts,
+    selectedArtifactByTab,
+    synthesisArtifacts,
+    urlArtifactId,
+  ]);
 
   const artifactDetailQuery = useQuery({
     queryKey: ["artifact", effectiveSelectedArtifactId],
@@ -328,7 +430,7 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     enabled: Boolean(effectiveSelectedArtifactId),
   });
   const bibPreviewQuery = useQuery({
-    queryKey: ["synthesisBibPreview", synthesisPaperIds, bibStyle],
+    queryKey: ["synthesisBibPreview", projectId, synthesisPaperIds, bibStyle],
     queryFn: () =>
       api.researchCitationsExport({ paperIds: synthesisPaperIds, format: bibStyle }),
     enabled: activeTab === "synthesis" && synthesisPaperIds.length > 0,
@@ -341,10 +443,7 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     onSuccess: async (_res, vars) => {
       setAddLibraryPaperId("");
       setPaperRoles((prev) => ({ ...prev, [vars.paperId]: vars.role }));
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      ]);
+      await invalidateResearchProjectMutation(qc, { projectId, membershipChanged: true });
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -353,10 +452,7 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     mutationFn: (paperId: string) => api.researchProjectRemovePaper(projectId!, paperId),
     onMutate: () => setActionError(null),
     onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-      ]);
+      await invalidateResearchProjectMutation(qc, { projectId, membershipChanged: true });
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -366,8 +462,13 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     setIngestingPaperId(paperId);
     setActionError(null);
     try {
-      await api.researchPaperIngestPdf({ paperId, pdfUrl });
-      await qc.invalidateQueries({ queryKey: ["researchPapers"] });
+      const updated = await api.researchPaperIngestPdf({ paperId, pdfUrl });
+      await invalidateResearchPaperMutation(qc, {
+        paperId: updated.id,
+        materialId: updated.materialId,
+        projectId,
+        includeMaterials: true,
+      });
     } catch (err) {
       setActionError(errorText(err));
     } finally {
@@ -395,12 +496,13 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
                   : "reading";
             setSelectedArtifactByTab((prev) => ({ ...prev, [bucket]: completedId }));
           }
-          void Promise.all([
-            qc.invalidateQueries({ queryKey: ["researchArtifacts"] }),
-            qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-            qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] }),
-            qc.invalidateQueries({ queryKey: ["researchProjects"] }),
-          ]);
+          void invalidateResearchTaskOutput(qc, {
+            skillId: req.skillId,
+            status: "completed",
+            scopeKind: req.scopeKind,
+            scopeId: req.scopeId,
+            artifactId: ev.artifactId,
+          });
         }
       });
       openDrawer(task.id);
@@ -429,6 +531,55 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
   const supportedClaimsCount = claimAuditsSummary.filter(
     (c) => c.auditStatus === "supported",
   ).length;
+  const frozenDatasetsCount = datasetSpecsSummary.filter((d) => d.status === "frozen").length;
+  const awaitingTriageCount = (screeningSummaryQuery.data ?? []).filter(
+    (s) => s.stage === "candidate" || s.decidedBy === "agent",
+  ).length;
+  const evidenceRowsCount = (evidenceSummaryQuery.data ?? []).length;
+  const manuscriptSectionsCount = (manuscriptSummaryQuery.data ?? []).length;
+
+  const stepperLiveCounts = useMemo<ResearchStepperLiveCounts>(
+    () => ({
+      synthesisDocsCount: synthesisArtifacts.length,
+      reviewDocsCount: reviewArtifacts.length,
+      awaitingTriageCount,
+      evidenceRowsCount,
+      frozenDatasetsCount,
+      manuscriptSectionsCount,
+    }),
+    [
+      awaitingTriageCount,
+      evidenceRowsCount,
+      frozenDatasetsCount,
+      manuscriptSectionsCount,
+      reviewArtifacts.length,
+      synthesisArtifacts.length,
+    ],
+  );
+
+  const handleReadingPaperIdChange = useCallback(
+    (nextPaperId: string) => {
+      lastAppliedPaperDeepLinkRef.current = `reading:${nextPaperId}`;
+      setReadingPaperId(nextPaperId);
+      setSearchParams(
+        (prev) => buildResearchProjectSearchParams(prev, { tab: "reading", paperId: nextPaperId }),
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const handleReviewPaperIdChange = useCallback(
+    (nextPaperId: string) => {
+      lastAppliedPaperDeepLinkRef.current = `review:${nextPaperId}`;
+      setReviewPaperId(nextPaperId);
+      setSearchParams(
+        (prev) => buildResearchProjectSearchParams(prev, { tab: "review", paperId: nextPaperId }),
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
 
   const stagesMeta: readonly ResearchStageMeta[] = [
     {
@@ -571,7 +722,9 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     pdfReadyCount,
     activeTab,
     activeStage,
+    focusedPaperId: urlPaperId,
     stagesMeta,
+    stepperLiveCounts,
     epistemicMode,
     epistemicInspectorOpen,
     epistemicQuickText,
@@ -610,6 +763,7 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     autoRunExperimentToken,
     autoRunAuditorToken,
     setActiveTab,
+    navigateToProjectTarget,
     handleSelectStage,
     setEpistemicInspectorOpen,
     setEpistemicQuickText,
@@ -618,17 +772,32 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
     setImportModalOpen,
     setAddLibraryPaperId,
     setAddRole,
-    setReadingPaperId,
+    setReadingPaperId: handleReadingPaperIdChange,
     setReadingDetail,
     setReadingAddons,
     setBibStyle,
     setSynthesisAddons,
-    setReviewPaperId,
+    setReviewPaperId: handleReviewPaperIdChange,
     setIdeaScope,
     setReviewAddons,
     setExportModalArtifact,
-    selectArtifactForTab: (tab: "reading" | "synthesis" | "review", id: string) =>
-      setSelectedArtifactByTab((prev) => ({ ...prev, [tab]: id })),
+    selectArtifactForTab: (tab: "reading" | "synthesis" | "review", id: string) => {
+      setSelectedArtifactByTab((prev) => ({ ...prev, [tab]: id }));
+      setSearchParams(
+        (prev) =>
+          buildResearchProjectSearchParams(prev, {
+            tab,
+            paperId:
+              tab === "reading"
+                ? readingPaper?.id ?? null
+                : tab === "review"
+                  ? reviewPaper?.id ?? null
+                  : null,
+            artifactId: id,
+          }),
+        { replace: true },
+      );
+    },
     selectAllSynthesisPapers: () =>
       setSynthesisPaperIds(projectPapers.slice(0, MAX_COMPARE_MATRIX_PAPERS).map((p) => p.id)),
     clearSynthesisPapers: () => setSynthesisPaperIds([]),

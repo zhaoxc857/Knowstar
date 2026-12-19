@@ -27,6 +27,15 @@ import {
   type ResearchStageMeta,
 } from "./types";
 
+export interface ResearchStepperLiveCounts {
+  synthesisDocsCount?: number;
+  reviewDocsCount?: number;
+  awaitingTriageCount?: number;
+  evidenceRowsCount?: number;
+  frozenDatasetsCount?: number;
+  manuscriptSectionsCount?: number;
+}
+
 interface ResearchStageStepperProps {
   stages: readonly ResearchStageMeta[];
   activeStage: ResearchStageId;
@@ -36,6 +45,8 @@ interface ResearchStageStepperProps {
   epistemicQuickText: string;
   lastEpistemicReport: EpistemicValidationReport | null;
   isValidatingEpistemic: boolean;
+  liveCounts?: ResearchStepperLiveCounts;
+  stageSecondaryMeta?: Partial<Record<ResearchStageId, string>>;
   onSelectStage: (stage: ResearchStageId) => void;
   onSelectTab: (tab: ProjectTab) => void;
   onSwitchEpistemicMode: (mode: EpistemicMode) => void;
@@ -65,6 +76,8 @@ export function ResearchStageStepper({
   epistemicQuickText,
   lastEpistemicReport,
   isValidatingEpistemic,
+  liveCounts,
+  stageSecondaryMeta,
   onSelectStage,
   onSelectTab,
   onSwitchEpistemicMode,
@@ -84,8 +97,43 @@ export function ResearchStageStepper({
   const activeStageTabs = STAGE_TABS[activeStage];
   const secondaryTabs = ALL_PROJECT_TABS.filter((tabKey) => !activeStageTabs.includes(tabKey));
 
+  const getTabSubBadge = (tabKey: ProjectTab): string | null => {
+    if (!liveCounts) return null;
+    switch (tabKey) {
+      case "reading":
+        return (liveCounts.evidenceRowsCount ?? 0) > 0
+          ? t("researchFlow.stepper.evidenceRowsBadge", { count: liveCounts.evidenceRowsCount })
+          : null;
+      case "synthesis":
+        return (liveCounts.synthesisDocsCount ?? 0) > 0
+          ? t("researchFlow.stepper.synthesisDocsBadge", { count: liveCounts.synthesisDocsCount })
+          : null;
+      case "scout":
+        return (liveCounts.awaitingTriageCount ?? 0) > 0
+          ? t("researchFlow.stepper.awaitingTriageBadge", { count: liveCounts.awaitingTriageCount })
+          : null;
+      case "review":
+        return (liveCounts.reviewDocsCount ?? 0) > 0
+          ? t("researchFlow.stepper.reviewDocsBadge", { count: liveCounts.reviewDocsCount })
+          : null;
+      case "datasets":
+        return (liveCounts.frozenDatasetsCount ?? 0) > 0
+          ? t("researchFlow.stepper.frozenDatasetsBadge", { count: liveCounts.frozenDatasetsCount })
+          : null;
+      case "manuscript":
+        return (liveCounts.manuscriptSectionsCount ?? 0) > 0
+          ? t("researchFlow.stepper.manuscriptSectionsBadge", {
+              count: liveCounts.manuscriptSectionsCount,
+            })
+          : null;
+      default:
+        return null;
+    }
+  };
+
   const renderTabButton = (tabKey: ProjectTab, isPrimary: boolean) => {
     const isSelected = activeTab === tabKey;
+    const subBadge = getTabSubBadge(tabKey);
     return (
       <button
         key={tabKey}
@@ -95,7 +143,7 @@ export function ResearchStageStepper({
         data-testid={`project-tab-${tabKey}`}
         onClick={() => onSelectTab(tabKey)}
         className={cn(
-          "rounded-lg px-2.5 py-1.5 font-medium transition-colors",
+          "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium transition-colors",
           isSelected
             ? "ks-glass-pill bg-primary/15 text-primary shadow-xs"
             : isPrimary
@@ -103,7 +151,22 @@ export function ResearchStageStepper({
               : "text-muted-foreground/80 hover:bg-accent/40 hover:text-foreground",
         )}
       >
-        {t(getTabLabelKey(tabKey))}
+        <span>{t(getTabLabelKey(tabKey))}</span>
+        {subBadge && (
+          <span
+            data-testid={`project-tab-badge-${tabKey}`}
+            className={cn(
+              "rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none",
+              tabKey === "scout"
+                ? "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                : isSelected
+                  ? "bg-primary/20 text-primary"
+                  : "bg-muted text-muted-foreground",
+            )}
+          >
+            {subBadge}
+          </span>
+        )}
       </button>
     );
   };
@@ -199,6 +262,14 @@ export function ResearchStageStepper({
                 </span>
               </div>
               <span className="text-[11px] opacity-85">{meta.kpi}</span>
+              {stageSecondaryMeta?.[meta.id] && (
+                <span
+                  data-testid={`research-stage-secondary-${meta.id}`}
+                  className="text-[10px] font-medium text-primary/90"
+                >
+                  {stageSecondaryMeta[meta.id]}
+                </span>
+              )}
             </button>
           );
         })}

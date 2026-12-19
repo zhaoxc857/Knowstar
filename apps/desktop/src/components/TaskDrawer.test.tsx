@@ -366,18 +366,42 @@ describe("TaskDrawer", () => {
     expect(called.some((c) => c.cmd === "task_resume")).toBe(false);
   });
 
-  it("sets aria-modal=true, navigates to research project for awaiting_approval tasks, and invalidates all 9+ research lifecycle caches", async () => {
+  it("sets aria-modal=true, navigates to research project for awaiting_approval tasks, and invalidates scoped research agent caches", async () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
 
-    for (const agentId of [
-      "literature-scout",
-      "research-design-advisor",
-      "dataset-architect",
-      "experiment-analyst",
-      "manuscript-drafter",
-      "claim-citation-auditor",
-    ]) {
+    const expectedByAgent: Record<string, ReadonlyArray<readonly unknown[]>> = {
+      "literature-scout": [
+        ["researchScreening", "proj_9"],
+        ["researchScoutTasks", "proj_9"],
+        ["researchEvidence", "proj_9"],
+        ["researchPapers"],
+        ["researchProjects"],
+        ["citationGraph"],
+        ["synthesisBibPreview"],
+      ],
+      "research-design-advisor": [
+        ["researchCharter", "proj_9"],
+        ["researchManuscriptLint", "proj_9"],
+      ],
+      "dataset-architect": [["researchDatasetSpecs", "proj_9"]],
+      "experiment-analyst": [
+        ["researchExperimentPlans", "proj_9"],
+        ["researchResultFacts", "proj_9"],
+      ],
+      "manuscript-drafter": [
+        ["researchManuscript", "proj_9"],
+        ["researchClaimAudits", "proj_9"],
+        ["researchManuscriptLint", "proj_9"],
+      ],
+      "claim-citation-auditor": [
+        ["researchClaimAudits", "proj_9"],
+        ["researchManuscript", "proj_9"],
+        ["researchManuscriptLint", "proj_9"],
+      ],
+    };
+
+    for (const [agentId, expectedKeys] of Object.entries(expectedByAgent)) {
       spy.mockClear();
       applyTaskEventToCache(qc, {
         type: "completed",
@@ -394,19 +418,14 @@ describe("TaskDrawer", () => {
       });
 
       const keys = spy.mock.calls.map((c) => c[0]?.queryKey);
-      for (const expectedKey of [
-        "researchEvidence",
-        "researchPapers",
-        "researchProjects",
-        "researchScoutTasks",
-        "researchResultFacts",
-        "researchDatasetSpecs",
-        "researchExperimentPlans",
-        "researchManuscript",
-        "researchClaimAudits",
-      ]) {
-        expect(keys).toContainEqual([expectedKey]);
+      for (const expectedKey of expectedKeys) {
+        expect(keys).toContainEqual(expectedKey);
       }
+      expect(keys).toContainEqual(["homeDashboardSummary"]);
+      expect(keys).toContainEqual(["usageSummary"]);
+      expect(keys).toContainEqual(["providerBalance"]);
+      expect(keys).not.toContainEqual(["knowledgePoints"]);
+      expect(keys).not.toContainEqual(["flashcards"]);
     }
 
     const awaitingTask: TaskView = {
@@ -686,5 +705,141 @@ describe("TaskDrawer", () => {
     expect(strictNotesKeys).not.toContainEqual(["questions"]);
     expect(strictNotesKeys).not.toContainEqual(["flashcards"]);
     expect(strictNotesKeys).not.toContainEqual(["knowledgePoints"]);
+  });
+
+  it("invalidates literature-scout awaiting_approval HITL checkpoint once per (taskId, status) and syncs claim-citation-auditor, manuscript-drafter, and ks.research.* skills", async () => {
+    const qc = new QueryClient();
+    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
+
+    const scoutTask: TaskView = {
+      ...TASKS[1],
+      id: "t_scout_hitl_dedup",
+      kind: "agent",
+      skillId: "literature-scout",
+      scopeKind: "research_project",
+      scopeId: "proj_hitl",
+      title: "Literature Scout Run",
+      status: "running",
+    };
+
+    // 1. Start running task -> seeds ["tasks"] cache
+    applyTaskEventToCache(qc, {
+      type: "started",
+      task: scoutTask,
+    });
+    spy.mockClear();
+
+    // 2. HITL checkpoint step_started transitions task to awaiting_approval and invalidates screening + citationGraph
+    applyTaskEventToCache(qc, {
+      type: "step_started",
+      taskId: scoutTask.id,
+      stepId: "step_hitl",
+      stepKey: "hitl_screening_approval",
+      title: "PRISMA Screening Approval",
+      completedSteps: 1,
+      totalSteps: 2,
+    });
+
+    const hitlKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(hitlKeys).toContainEqual(["researchScreening", "proj_hitl"]);
+    expect(hitlKeys).toContainEqual(["researchScoutTasks", "proj_hitl"]);
+    expect(hitlKeys).toContainEqual(["researchEvidence", "proj_hitl"]);
+    expect(hitlKeys).toContainEqual(["citationGraph"]);
+    expect(hitlKeys).toContainEqual(["researchProjects"]);
+    expect(
+      qc.getQueryData<TaskView[]>(["tasks"])?.find((t) => t.id === scoutTask.id)?.status,
+    ).toBe("awaiting_approval");
+
+    // 3. Duplicate (taskId, "awaiting_approval") notification MUST NOT double-fire research invalidations
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "step_started",
+      taskId: scoutTask.id,
+      stepId: "step_hitl",
+      stepKey: "hitl_screening_approval",
+      title: "PRISMA Screening Approval",
+      completedSteps: 1,
+      totalSteps: 2,
+    });
+    const dupHitlKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(dupHitlKeys).not.toContainEqual(["researchScreening", "proj_hitl"]);
+    expect(dupHitlKeys).not.toContainEqual(["citationGraph"]);
+
+    // 4. Transitioning (taskId, "awaiting_approval") -> (taskId, "completed") fires once for completed, then deduplicates
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: { ...scoutTask, status: "completed" },
+      artifactId: null,
+    });
+    const completedScoutKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(completedScoutKeys).toContainEqual(["researchScreening", "proj_hitl"]);
+    expect(completedScoutKeys).toContainEqual(["citationGraph"]);
+
+    spy.mockClear();
+    applyTaskEventToCache(qc, {
+      type: "completed",
+      task: { ...scoutTask, status: "completed" },
+      artifactId: null,
+    });
+    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).not.toContainEqual([
+      "researchScreening",
+      "proj_hitl",
+    ]);
+
+    // 5. claim-citation-auditor & manuscript-drafter invalidate claim audits, manuscript, and manuscript lint
+    for (const agentId of ["claim-citation-auditor", "manuscript-drafter"] as const) {
+      spy.mockClear();
+      applyTaskEventToCache(qc, {
+        type: "completed",
+        task: {
+          ...TASKS[3],
+          id: `t_verify_${agentId}`,
+          kind: "agent",
+          skillId: agentId,
+          scopeKind: "research_project",
+          scopeId: "proj_ms_1",
+          status: "completed",
+        },
+        artifactId: null,
+      });
+      const agentKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+      expect(agentKeys).toContainEqual(["researchClaimAudits", "proj_ms_1"]);
+      expect(agentKeys).toContainEqual(["researchManuscript", "proj_ms_1"]);
+      expect(agentKeys).toContainEqual(["researchManuscriptLint", "proj_ms_1"]);
+      expect(agentKeys).not.toContainEqual(["flashcards"]);
+    }
+
+    // 6. ks.research.* skills invalidate synthesisBibPreview, researchProjects, artifact detail, and paper caches
+    for (const skillId of [
+      "ks.research.compare-matrix",
+      "ks.research.literature-review",
+      "ks.research.peer-review",
+      "ks.research.repro-checklist",
+    ] as const) {
+      spy.mockClear();
+      applyTaskEventToCache(qc, {
+        type: "completed",
+        task: {
+          ...TASKS[3],
+          id: `t_skill_${skillId}`,
+          kind: "skill",
+          skillId,
+          scopeKind: "paper",
+          scopeId: "paper_77",
+          status: "completed",
+          artifactId: "art_77",
+        },
+        artifactId: "art_77",
+      });
+      const skillKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
+      expect(skillKeys).toContainEqual(["researchArtifacts"]);
+      expect(skillKeys).toContainEqual(["artifacts"]);
+      expect(skillKeys).toContainEqual(["artifact", "art_77"]);
+      expect(skillKeys).toContainEqual(["researchPaper", "paper_77"]);
+      expect(skillKeys).toContainEqual(["researchProjects"]);
+      expect(skillKeys).toContainEqual(["synthesisBibPreview"]);
+      expect(skillKeys).not.toContainEqual(["questions"]);
+    }
   });
 });
