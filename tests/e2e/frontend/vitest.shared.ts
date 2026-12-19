@@ -14,7 +14,10 @@ const { defineConfig } = desktopRequire("vite");
 const react = desktopRequire("@vitejs/plugin-react").default ?? desktopRequire("@vitejs/plugin-react");
 const tailwindcss = desktopRequire("@tailwindcss/vite").default ?? desktopRequire("@tailwindcss/vite");
 
-export function createE2EVitestConfig(relativeIncludes: string[]) {
+export function createE2EVitestConfig(
+  relativeIncludes: string[],
+  relativeExcludes: string[] = [],
+) {
   return defineConfig({
     root: desktopRoot,
     plugins: [react(), tailwindcss()],
@@ -46,6 +49,7 @@ export function createE2EVitestConfig(relativeIncludes: string[]) {
       globals: true,
       setupFiles: ["../../tests/e2e/frontend/setup.ts"],
       include: relativeIncludes,
+      ...(relativeExcludes.length > 0 ? { exclude: relativeExcludes } : {}),
     },
   });
 }

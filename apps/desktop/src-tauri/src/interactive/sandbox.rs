@@ -11,7 +11,14 @@ pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; s
 
 const MAX_SRCDOC_DEPTH: usize = 8;
 
-pub const WHITELISTED_SANDBOX_LIBS: &[&str] = &["katex", "chart", "d3", "mermaid", "matter"];
+pub const WHITELISTED_SANDBOX_LIBS: &[&str] = &[
+    "katex",
+    "chart",
+    "d3",
+    "mermaid",
+    "matter",
+    "interactive-runtime",
+];
 
 pub const SANDBOX_KATEX_JS: &str = include_str!("../../assets/sandbox-libs/katex.js");
 pub const SANDBOX_KATEX_CSS: &str = include_str!("../../assets/sandbox-libs/katex.css");
@@ -19,6 +26,10 @@ pub const SANDBOX_CHART_JS: &str = include_str!("../../assets/sandbox-libs/chart
 pub const SANDBOX_D3_JS: &str = include_str!("../../assets/sandbox-libs/d3.js");
 pub const SANDBOX_MERMAID_JS: &str = include_str!("../../assets/sandbox-libs/mermaid.js");
 pub const SANDBOX_MATTER_JS: &str = include_str!("../../assets/sandbox-libs/matter.js");
+pub const INTERACTIVE_RUNTIME_JS: &str =
+    include_str!("../../assets/interactive-templates/runtime.js");
+pub const INTERACTIVE_RUNTIME_CSS: &str =
+    include_str!("../../assets/interactive-templates/runtime.css");
 
 pub fn escape_json_for_script_tag(json_str: &str) -> String {
     let mut out = String::with_capacity(json_str.len() + 16);
@@ -1463,6 +1474,7 @@ fn parse_ks_lib_name(url: &str) -> Option<&'static str> {
         "d3" => Some("d3"),
         "mermaid" => Some("mermaid"),
         "matter" => Some("matter"),
+        "interactive-runtime" => Some("interactive-runtime"),
         _ => None,
     }
 }
@@ -1472,6 +1484,8 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
 
     let mut out = String::with_capacity(html.len());
     let mut katex_css_injected = false;
+    let mut interactive_runtime_css_injected = false;
+    let mut interactive_runtime_js_injected = false;
     let mut i = 0usize;
 
     while i < html.len() {
@@ -1525,6 +1539,11 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
                     out.push_str(SANDBOX_KATEX_CSS);
                     out.push_str("</style>");
                     katex_css_injected = true;
+                } else if lib_name == "interactive-runtime" && !interactive_runtime_css_injected {
+                    out.push_str("<style data-ks-lib=\"interactive-runtime\">");
+                    out.push_str(INTERACTIVE_RUNTIME_CSS);
+                    out.push_str("</style>");
+                    interactive_runtime_css_injected = true;
                 }
                 i = gt_pos + 1;
                 continue;
@@ -1595,6 +1614,20 @@ pub fn inline_sandbox_libs(html: &str) -> AppResult<String> {
                         out.push_str("<script data-ks-lib=\"matter\">");
                         out.push_str(SANDBOX_MATTER_JS);
                         out.push_str("</script>");
+                    }
+                    "interactive-runtime" => {
+                        if !interactive_runtime_css_injected {
+                            out.push_str("<style data-ks-lib=\"interactive-runtime\">");
+                            out.push_str(INTERACTIVE_RUNTIME_CSS);
+                            out.push_str("</style>\n");
+                            interactive_runtime_css_injected = true;
+                        }
+                        if !interactive_runtime_js_injected {
+                            out.push_str("<script data-ks-lib=\"interactive-runtime\">");
+                            out.push_str(INTERACTIVE_RUNTIME_JS);
+                            out.push_str("</script>");
+                            interactive_runtime_js_injected = true;
+                        }
                     }
                     _ => {}
                 }
@@ -2653,5 +2686,32 @@ mod tests {
             "http://ks-sandbox.localhost/artifact/..%2Fart_1",
         );
         assert_eq!(trav_resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn builtin_template_shells_inline_unified_runtime_for_sandbox_and_export() {
+        for tpl in crate::interactive::templates::BUILTIN_TEMPLATES {
+            assert!(
+                tpl.html_template.len() < 2048,
+                "builtin shell '{}' should be lightweight, got {} bytes",
+                tpl.slug,
+                tpl.html_template.len()
+            );
+            let injected = inject_ks_data(tpl.html_template, r#"{"title":"Runtime Check"}"#)
+                .expect("inject_ks_data");
+            let prepared = prepare_sandbox_html(&injected, "art_runtime_check", true)
+                .expect("prepare_sandbox_html");
+            assert!(
+                !prepared.contains("ks-lib://"),
+                "prepared '{}' still contains ks-lib://",
+                tpl.slug
+            );
+            assert!(prepared.contains(&format!("data-ks-template=\"{}\"", tpl.slug)));
+            assert!(prepared.contains("<style data-ks-lib=\"interactive-runtime\">"));
+            assert!(prepared.contains("<script data-ks-lib=\"interactive-runtime\">"));
+            assert!(prepared.contains("data:font/woff2;base64,"));
+            assert!(prepared.contains("data-theme=\"dark\""));
+            assert!(prepared.contains("Runtime Check"));
+        }
     }
 }

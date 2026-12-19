@@ -65,12 +65,6 @@ pub struct AgentPhaseSpec {
     pub id: String,
     pub title: LocalizedText,
     #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub allowed_transitions: Vec<String>,
-    #[serde(default)]
-    pub requires_hitl_checkpoint: bool,
-    #[serde(default)]
     pub terminal: bool,
 }
 
@@ -92,8 +86,6 @@ pub struct AgentManifest {
     pub default_role: ModelRole,
     #[serde(default)]
     pub escalation_role: Option<ModelRole>,
-    #[serde(default)]
-    pub pre_hydrators: Vec<String>,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
     #[serde(default)]
@@ -257,10 +249,10 @@ impl AgentManifest {
             ));
         }
 
-        if self.state_machine.is_empty() {
+        if self.mode == AgentMode::Interactive && self.state_machine.is_empty() {
             return Err(AppError::new(
                 "agent_manifest_invalid",
-                format!("Agent '{id}' must define at least one state_machine phase"),
+                format!("Interactive agent '{id}' must define at least one state_machine phase"),
             ));
         }
 
@@ -291,25 +283,11 @@ impl AgentManifest {
             }
         }
 
-        if !has_terminal {
+        if !self.state_machine.is_empty() && !has_terminal {
             return Err(AppError::new(
                 "agent_manifest_invalid",
                 format!("Agent '{id}' must declare at least one terminal phase"),
             ));
-        }
-
-        for phase in &self.state_machine {
-            for target in &phase.allowed_transitions {
-                if !phase_ids.contains(target.as_str()) {
-                    return Err(AppError::new(
-                        "agent_manifest_invalid",
-                        format!(
-                            "Agent '{id}' phase '{}' references unknown transition target '{target}'",
-                            phase.id
-                        ),
-                    ));
-                }
-            }
         }
 
         for required_locale in ["zh-CN", "en-US"] {

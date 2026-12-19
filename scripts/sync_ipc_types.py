@@ -403,36 +403,6 @@ def render_command_registry_ts(commands: dict[str, CommandSignature]) -> str:
             "",
             "export type TauriCommandName = (typeof TAURI_COMMANDS)[number];",
             "",
-            "export interface TauriCommandMetaEntry {",
-            "  readonly source: string;",
-            "  readonly isAsync: boolean;",
-            "  readonly params: readonly string[];",
-            "  readonly rustParams: readonly string[];",
-            "  readonly rustReturnType: string;",
-            "}",
-            "",
-            "export const TAURI_COMMAND_META = {",
-        ]
-    )
-    for name in ordered_names:
-        sig = commands[name]
-        params_json = ", ".join(json.dumps(p) for p in sig.ipc_params)
-        rust_params_json = ", ".join(json.dumps(p) for p in sig.rust_params)
-        lines.extend(
-            [
-                f"  {name}: {{",
-                f"    source: {json.dumps(sig.source)},",
-                f"    isAsync: {'true' if sig.is_async else 'false'},",
-                f"    params: [{params_json}],",
-                f"    rustParams: [{rust_params_json}],",
-                f"    rustReturnType: {json.dumps(sig.rust_return_type)},",
-                "  },",
-            ]
-        )
-    lines.extend(
-        [
-            "} as const satisfies Record<TauriCommandName, TauriCommandMetaEntry>;",
-            "",
         ]
     )
     return "\n".join(lines)

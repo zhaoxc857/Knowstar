@@ -3,7 +3,7 @@
  * and Personal WebDAV / S3-Compatible Remote Sync.
  * Keep in sync with `src-tauri/src/backup/`.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { invokeCommand as invoke } from "@/lib/ipc";
 
 export interface BackupFileEntry {
   relPath: string;

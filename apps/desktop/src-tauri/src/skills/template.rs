@@ -132,17 +132,6 @@ fn sanitize_context_value_excluding(
                 let resolved_detail = resolve_detail_instructions(&detail, &out_lang);
                 let resolved_fmt = resolve_format_instructions(&out_lang);
 
-                let needs_format = out
-                    .get("format_instructions")
-                    .and_then(|v| v.as_str())
-                    .is_none_or(|s| s.trim().is_empty());
-                if needs_format && !resolved_fmt.is_empty() {
-                    out.insert(
-                        "format_instructions".to_string(),
-                        serde_json::Value::String(resolved_fmt.to_string()),
-                    );
-                }
-
                 let existing_detail = out
                     .get("detail_instructions")
                     .and_then(|v| v.as_str())
@@ -173,7 +162,7 @@ fn sanitize_context_value_excluding(
 }
 
 pub fn prepare_template_context(ctx: &serde_json::Value) -> serde_json::Value {
-    sanitize_context_value_excluding(ctx, &["detail_instructions", "format_instructions"], true)
+    sanitize_context_value_excluding(ctx, &["detail_instructions"], true)
 }
 
 pub fn build_jinja_env(templates: &HashMap<String, String>) -> AppResult<Environment<'static>> {
@@ -450,10 +439,7 @@ mod tests {
             auto_zh["detail_instructions"].as_str().unwrap(),
             format!("{expected_detail_zh}\n\n{expected_fmt_zh}")
         );
-        assert_eq!(
-            auto_zh["format_instructions"].as_str().unwrap(),
-            expected_fmt_zh
-        );
+        assert!(auto_zh.get("format_instructions").is_none());
 
         // Idempotent when called on runner.rs pre-resolved detail_instructions or twice
         let runner_ctx = prepare_template_context(&json!({
@@ -476,11 +462,6 @@ mod tests {
             "detail_instructions": "Standard depth"
         }));
         assert_eq!(custom["detail_instructions"].as_str().unwrap(), "Standard depth");
-        assert!(
-            custom["format_instructions"]
-                .as_str()
-                .unwrap()
-                .contains("KnowStar Concise Formatting & Export Rules")
-        );
+        assert!(custom.get("format_instructions").is_none());
     }
 }

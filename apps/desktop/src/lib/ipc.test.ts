@@ -7,12 +7,15 @@ import i18n from "@/i18n";
 import { isLegacyFormatError, useErrorText } from "@/lib/errors";
 import {
   api,
+  buildKsProtocolUrl,
   getKsMediaUrl,
+  getSandboxArtifactUrl,
   type Course,
   type ImportEvent,
   type Material,
   type StudyPlan,
 } from "@/lib/ipc";
+import { getKsMaterialUrl } from "@/lib/materialAnnotationsIpc";
 import { loadPdfDocument, toUint8Array } from "@/lib/pdf";
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
@@ -274,11 +277,14 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     expect(calls[4]).toEqual({ cmd: "skill_delete_custom", args: { slug: "custom.demo" } });
   });
 
-  it("builds ks-media streaming URLs and invokes wallpaper_engine_scan", async () => {
+  it("builds ks-media, ks-material, and ks-sandbox URLs consistently via buildKsProtocolUrl", async () => {
+    expect(buildKsProtocolUrl("ks-media", "local/wp-123")).toBe(getKsMediaUrl("local", "wp-123"));
     expect(getKsMediaUrl("local", "wp-123")).toMatch(/\/local\/wp-123$/);
     expect(getKsMediaUrl("workshop", "998877", "preview")).toMatch(
       /\/workshop\/998877\/preview$/,
     );
+    expect(getKsMaterialUrl("mat/1")).toMatch(/\/file\/mat%2F1$/);
+    expect(getSandboxArtifactUrl("art-9", "dark")).toMatch(/\/artifact\/art-9\?theme=dark$/);
 
     let capturedArgs: unknown = null;
     mockIPC((cmd, args) => {

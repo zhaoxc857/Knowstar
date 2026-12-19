@@ -186,45 +186,17 @@ pub const RESEARCH_SKILLS: &[ResearchSkillAsset] = &[
                 )),
             ),
             (
-                "prompts/critic-methodology-zh-CN.md.j2",
+                "prompts/critic-zh-CN.md.j2",
                 include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../../skills/research/peer-review/prompts/critic-methodology-zh-CN.md.j2"
+                    "/../../../skills/research/peer-review/prompts/critic-zh-CN.md.j2"
                 )),
             ),
             (
-                "prompts/critic-methodology-en-US.md.j2",
+                "prompts/critic-en-US.md.j2",
                 include_str!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/../../../skills/research/peer-review/prompts/critic-methodology-en-US.md.j2"
-                )),
-            ),
-            (
-                "prompts/critic-empirical-zh-CN.md.j2",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../skills/research/peer-review/prompts/critic-empirical-zh-CN.md.j2"
-                )),
-            ),
-            (
-                "prompts/critic-empirical-en-US.md.j2",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../skills/research/peer-review/prompts/critic-empirical-en-US.md.j2"
-                )),
-            ),
-            (
-                "prompts/critic-clarity-zh-CN.md.j2",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../skills/research/peer-review/prompts/critic-clarity-zh-CN.md.j2"
-                )),
-            ),
-            (
-                "prompts/critic-clarity-en-US.md.j2",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../skills/research/peer-review/prompts/critic-clarity-en-US.md.j2"
+                    "/../../../skills/research/peer-review/prompts/critic-en-US.md.j2"
                 )),
             ),
             (
@@ -680,7 +652,7 @@ mod contract_tests {
         }
 
         assert_eq!(seen_slugs.len(), 22, "expected 22 unique skills");
-        assert_eq!(total_templates, 68, "expected 68 total .j2 templates across 22 skills");
+        assert_eq!(total_templates, 64, "expected 64 total .j2 templates across 22 skills");
         assert_eq!(
             detail_enabled_count, 17,
             "expected 17 / 22 skills (14 document + flashcards, practice-generate, mistakes-variant) to declare params.detail"
@@ -769,9 +741,9 @@ mod contract_tests {
                     combined.contains(expected_fmt),
                     "detail_instructions missing auto-appended format partial for {tier}.{lang}"
                 );
-                assert_eq!(
-                    prepared["format_instructions"].as_str(),
-                    Some(expected_fmt)
+                assert!(
+                    prepared.get("format_instructions").is_none(),
+                    "unused standalone format_instructions key should not be injected"
                 );
             }
         }
@@ -1065,10 +1037,15 @@ mod contract_tests {
     }
 
     #[test]
-    fn all_68_templates_compile_render_cleanly_and_forbid_positive_backslash_math_delimiters() {
+    fn all_64_templates_compile_render_cleanly_and_forbid_positive_backslash_math_delimiters() {
+        type SkillTemplatesEntry = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            HashMap<String, String>,
+        );
         let mut rendered_count = 0usize;
 
-        let all_skill_maps: Vec<(&str, &[(&str, &str)], HashMap<String, String>)> = BUILTIN_SKILLS
+        let all_skill_maps: Vec<SkillTemplatesEntry> = BUILTIN_SKILLS
             .iter()
             .map(|a| (a.slug, a.templates, builtin_templates_map(a.slug)))
             .chain(
@@ -1145,13 +1122,45 @@ mod contract_tests {
                     );
                 }
 
+                if *slug == "ks.research.peer-review"
+                    && (tmpl_name == "prompts/critic-zh-CN.md.j2"
+                        || tmpl_name == "prompts/critic-en-US.md.j2")
+                {
+                    let mut role_outputs = Vec::new();
+                    for (role, marker) in [
+                        ("methodology", "Methodology & Theory Critic"),
+                        ("empirical", "Empirical Rigor & Baselines Critic"),
+                        ("clarity", "Clarity & Positioning Critic"),
+                    ] {
+                        let mut role_ctx = representative_render_context("deep", lang);
+                        role_ctx
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("critic_role".to_string(), json!(role));
+                        let role_rendered = render_named_template(&env, tmpl_name, &role_ctx)
+                            .unwrap_or_else(|e| {
+                                panic!("failed rendering {label} for critic_role={role}: {e}")
+                            });
+                        let msgs = split_system_user_messages(&role_rendered);
+                        assert_eq!(msgs.len(), 2);
+                        assert!(
+                            msgs[0].content.contains(marker),
+                            "{label} ({role}) must contain '{marker}'"
+                        );
+                        role_outputs.push(role_rendered);
+                    }
+                    assert_ne!(role_outputs[0], role_outputs[1]);
+                    assert_ne!(role_outputs[1], role_outputs[2]);
+                    assert_ne!(role_outputs[0], role_outputs[2]);
+                }
+
                 rendered_count += 1;
             }
         }
 
         assert_eq!(
-            rendered_count, 68,
-            "expected all 68 .j2 templates across 22 skills to compile and render"
+            rendered_count, 64,
+            "expected all 64 .j2 templates across 22 skills to compile and render"
         );
     }
 }

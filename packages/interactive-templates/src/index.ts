@@ -40,3 +40,4 @@ export { readKsData } from "./shared/ksData";
 export { useKnowStarTheme, resolveInitialTheme, applyThemeToDocument } from "./shared/theme";
 export { getTemplateUi, resolveTemplateLang, type TemplateLang } from "./shared/i18n";
 export { MathText, splitMathSegments } from "./shared/MathText";
+export { InteractiveRuntimeRoot, resolveTemplateSlugFromDocument } from "./InteractiveRuntimeRoot";

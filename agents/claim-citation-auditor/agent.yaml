@@ -16,24 +16,6 @@ allowed_tools:
   - list_dataset_specs
   - verify_doi_metadata
   - record_claim_audit
-state_machine:
-  - id: deterministic_lint
-    title:
-      zh-CN: 确定性手稿规则扫描
-      en-US: Deterministic Manuscript Linting
-  - id: evidence_verification
-    title:
-      zh-CN: 逐条论断与证据交叉核验
-      en-US: Cross-Check Claims Against Evidence
-  - id: adversarial_verdict
-    title:
-      zh-CN: 对抗式裁决与审计入库
-      en-US: Adversarial Verdict & Audit Logging
-  - id: audit_report
-    title:
-      zh-CN: 输出结构化核验报告
-      en-US: Emit Structured Audit Report
-    terminal: true
 budgets:
   max_turns: 18
   max_tool_calls: 36

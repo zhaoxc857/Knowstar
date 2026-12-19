@@ -16,29 +16,6 @@ allowed_tools:
   - record_screening_candidate
   - recall_agent_memories
   - save_agent_memory
-state_machine:
-  - id: query_formulation
-    title:
-      zh-CN: 检索式规划与范围对齐
-      en-US: Query Formulation & Scope Alignment
-  - id: broad_search
-    title:
-      zh-CN: 多源自适应检索
-      en-US: Adaptive Multi-Provider Search
-  - id: snowball_citations
-    title:
-      zh-CN: 引文网络滚雪球
-      en-US: Citation Snowballing
-  - id: prisma_screen
-    title:
-      zh-CN: PRISMA 标题摘要初筛提案
-      en-US: PRISMA Title/Abstract Screening Proposal
-  - id: hitl_screening_approval
-    title:
-      zh-CN: 人工初筛审批检查点
-      en-US: HITL Screening Approval Checkpoint
-    requires_hitl_checkpoint: true
-    terminal: true
 budgets:
   max_turns: 20
   max_tool_calls: 30

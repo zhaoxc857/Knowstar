@@ -4,7 +4,7 @@
  * plus `ks-material://` HTTP 206 Range streaming URL helpers.
  * Keep in sync with `src-tauri/src/materials/annotations.rs`.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { buildKsProtocolUrl, invokeCommand as invoke } from "@/lib/ipc";
 
 export type AnnotationKind = "highlight" | "note" | "bookmark";
 
@@ -145,15 +145,7 @@ export function parseAnnotationRects(rectsJson: string | null | undefined): Norm
  */
 export function getKsMaterialUrl(materialId: string): string {
   const encodedId = encodeURIComponent(materialId);
-  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-  const isHttpTauriLocalhost =
-    typeof window !== "undefined" &&
-    window.location?.protocol === "http:" &&
-    window.location?.hostname === "tauri.localhost";
-  if (isWindows || isHttpTauriLocalhost) {
-    return `http://ks-material.localhost/file/${encodedId}`;
-  }
-  return `ks-material://localhost/file/${encodedId}`;
+  return buildKsProtocolUrl("ks-material", `/file/${encodedId}`);
 }
 
 /**

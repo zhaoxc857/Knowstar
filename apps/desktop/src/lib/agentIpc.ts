@@ -3,9 +3,8 @@
  * and Scoped Cross-Session Agent Memory (`global` | `course` | `research_project`).
  * Keep in sync with `src-tauri/src/tutor/agent_commands.rs`, `agent_session.rs`, and `memory.rs`.
  */
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { TutorMessage, TutorSession } from "@/lib/ipc";
+import { invokeCommand as invoke, type TutorMessage, type TutorSession } from "@/lib/ipc";
 
 export const AGENT_STREAM_EVENT_NAME = "ks:agent-stream";
 
@@ -296,21 +295,6 @@ export interface AgentMemoryUpsertInput {
   pinned?: boolean | null;
 }
 
-export interface AgentLocalizedText {
-  "zh-CN": string;
-  "en-US": string;
-}
-
-export interface AgentManifestSummary {
-  id: string;
-  version: string;
-  domain: AgentDomain;
-  mode: AgentMode;
-  name: AgentLocalizedText;
-  description: AgentLocalizedText;
-  allowedTools: string[];
-}
-
 export interface AgentToolEvent {
   toolName: string;
   summary: string;
@@ -372,13 +356,8 @@ export interface AgentSessionSendInput {
 }
 
 export const agentApi = {
-  listManifests: () => invoke<AgentManifestSummary[]>("agent_list_manifests"),
-
   sessionStart: (input: AgentSessionStartInput) =>
     invoke<AgentSessionSnapshot>("agent_session_start", { input }),
-
-  sessionGet: (sessionId: string) =>
-    invoke<AgentSessionSnapshot>("agent_session_get", { sessionId }),
 
   sessionSend: (input: AgentSessionSendInput) =>
     invoke<AgentSessionSnapshot>("agent_session_send", { input }),

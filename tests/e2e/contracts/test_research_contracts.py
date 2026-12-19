@@ -59,7 +59,6 @@ RESEARCH_COMMANDS = (
     "research_paper_create",
     "research_paper_update",
     "research_paper_delete",
-    "research_paper_link_material",
     "research_paper_search",
     "research_paper_ingest_pdf",
     "research_paper_import_local_pdf",

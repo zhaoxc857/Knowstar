@@ -441,7 +441,8 @@ def main() -> int:
                         "vitest",
                         "run",
                         "--config",
-                        "../../tests/e2e/vitest.e2e.config.ts",
+                        "../../tests/e2e/vitest.config.ts",
+                        "../../tests/e2e/frontend/m0_baseline.test.tsx",
                         *vitest_filter,
                     ],
                     extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
@@ -484,7 +485,9 @@ def main() -> int:
                             "vitest",
                             "run",
                             "--config",
-                            "../../tests/e2e/vitest.m1.config.ts",
+                            "../../tests/e2e/vitest.config.ts",
+                            "../../tests/e2e/frontend/m0_baseline.test.tsx",
+                            "../../tests/e2e/frontend/m1_views.test.tsx",
                             *vitest_filter,
                         ],
                         extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
@@ -514,7 +517,7 @@ def main() -> int:
                     cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", suite_filter]
                     results.append(_run_step(f"rust_e2e_{ms}", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
-            if (milestones & {"m2a", "m2c", "m2d", "m2"}) and (E2E_ROOT / "vitest.m2.config.ts").is_file() and (E2E_ROOT / "frontend" / "m2_views.test.tsx").is_file():
+            if (milestones & {"m2a", "m2c", "m2d", "m2"}) and (E2E_ROOT / "frontend" / "m2_views.test.tsx").is_file():
                 m2_vitest_args = _vitest_m2_args(milestones, args.tier)
                 results.append(
                     _run_step(
@@ -527,13 +530,14 @@ def main() -> int:
                             "vitest",
                             "run",
                             "--config",
-                            "../../tests/e2e/vitest.m2.config.ts",
+                            "../../tests/e2e/vitest.config.ts",
+                            "../../tests/e2e/frontend/m2_views.test.tsx",
                             *m2_vitest_args,
                         ],
                         extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
                     )
                 )
-            if (milestones & M3_MILESTONES) and (E2E_ROOT / "vitest.m3.config.ts").is_file() and (E2E_ROOT / "frontend" / "m3_views.test.tsx").is_file():
+            if (milestones & M3_MILESTONES) and (E2E_ROOT / "frontend" / "m3_views.test.tsx").is_file():
                 results.append(
                     _run_step(
                         "frontend_e2e_m3",
@@ -545,7 +549,8 @@ def main() -> int:
                             "vitest",
                             "run",
                             "--config",
-                            "../../tests/e2e/vitest.m3.config.ts",
+                            "../../tests/e2e/vitest.config.ts",
+                            "../../tests/e2e/frontend/m3_views.test.tsx",
                             *vitest_filter,
                         ],
                         extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
@@ -618,7 +623,7 @@ def main() -> int:
                 r2_filter = "r2_backend_opt_e2e::t1_" if args.tier == "1" else ("r2_backend_opt_e2e::t2_" if args.tier == "2" else "r2_backend_opt_e2e::")
                 cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", r2_filter]
                 results.append(_run_step("rust_e2e_r2", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
-            if (E2E_ROOT / "vitest.r2.config.ts").is_file() and (E2E_ROOT / "frontend" / "r2_polish.test.tsx").is_file():
+            if (E2E_ROOT / "frontend" / "r2_polish.test.tsx").is_file():
                 results.append(
                     _run_step(
                         "frontend_e2e_r2",
@@ -630,16 +635,17 @@ def main() -> int:
                             "vitest",
                             "run",
                             "--config",
-                            "../../tests/e2e/vitest.r2.config.ts",
+                            "../../tests/e2e/vitest.config.ts",
+                            "../../tests/e2e/frontend/r2_polish.test.tsx",
                             *vitest_filter,
                         ],
                         extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
                     )
                 )
 
-        for ms, rs_file, vitest_cfg, fe_file, integ_file in (
-            ("m4", "m4_tutor_e2e", "vitest.m4.config.ts", "m4_views.test.tsx", "test_m4_workflows.py"),
-            ("m5", "m5_skills_e2e", "vitest.m5.config.ts", "m5_views.test.tsx", "test_m5_workflows.py"),
+        for ms, rs_file, fe_file, integ_file in (
+            ("m4", "m4_tutor_e2e", "m4_views.test.tsx", "test_m4_workflows.py"),
+            ("m5", "m5_skills_e2e", "m5_views.test.tsx", "test_m5_workflows.py"),
         ):
             if ms in milestones:
                 if args.tier in ("1", "2", "all"):
@@ -647,7 +653,7 @@ def main() -> int:
                         suite_filter = f"{rs_file}::t1_" if args.tier == "1" else (f"{rs_file}::t2_" if args.tier == "2" else f"{rs_file}::")
                         cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", suite_filter]
                         results.append(_run_step(f"rust_e2e_{ms}", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
-                    if (E2E_ROOT / vitest_cfg).is_file() and (E2E_ROOT / "frontend" / fe_file).is_file():
+                    if (E2E_ROOT / "frontend" / fe_file).is_file():
                         results.append(
                             _run_step(
                                 f"frontend_e2e_{ms}",
@@ -659,7 +665,8 @@ def main() -> int:
                                     "vitest",
                                     "run",
                                     "--config",
-                                    f"../../tests/e2e/{vitest_cfg}",
+                                    "../../tests/e2e/vitest.config.ts",
+                                    f"../../tests/e2e/frontend/{fe_file}",
                                     *vitest_filter,
                                 ],
                                 extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
@@ -693,7 +700,8 @@ def main() -> int:
                             "vitest",
                             "run",
                             "--config",
-                            "../../tests/e2e/vitest.e2e.config.ts",
+                            "../../tests/e2e/vitest.config.ts",
+                            "../../tests/e2e/frontend/m0_baseline.test.tsx",
                             "-t",
                             "T1-M6-",
                         ],
@@ -738,7 +746,7 @@ def main() -> int:
                 res_filter = "research_e2e::t1_" if args.tier == "1" else ("research_e2e::t2_" if args.tier == "2" else "research_e2e::")
                 cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", res_filter]
                 results.append(_run_step("rust_e2e_research", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
-            if (E2E_ROOT / "vitest.research.config.ts").is_file() and (E2E_ROOT / "frontend" / "research_views.test.tsx").is_file():
+            if (E2E_ROOT / "frontend" / "research_views.test.tsx").is_file():
                 results.append(
                     _run_step(
                         "frontend_e2e_research",
@@ -750,7 +758,8 @@ def main() -> int:
                             "vitest",
                             "run",
                             "--config",
-                            "../../tests/e2e/vitest.research.config.ts",
+                            "../../tests/e2e/vitest.config.ts",
+                            "../../tests/e2e/frontend/research_views.test.tsx",
                             *vitest_filter,
                         ],
                         extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},

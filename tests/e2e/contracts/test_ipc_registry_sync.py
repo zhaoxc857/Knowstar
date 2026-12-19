@@ -54,7 +54,12 @@ def test_ipc_registry_sync_check() -> None:
     registry_text = GENERATED_REGISTRY.read_text(encoding="utf-8")
     assert "export const TAURI_COMMANDS = [" in registry_text
     assert "export type TauriCommandName = (typeof TAURI_COMMANDS)[number];" in registry_text
-    assert "export const TAURI_COMMAND_META = {" in registry_text
+    assert "TAURI_COMMAND_META" not in registry_text
+
+    ipc_ts_text = (REPO_ROOT / "apps" / "desktop" / "src" / "lib" / "ipc.ts").read_text(
+        encoding="utf-8"
+    )
+    assert "TauriCommandName" in ipc_ts_text
 
 
 @pytest.mark.baseline

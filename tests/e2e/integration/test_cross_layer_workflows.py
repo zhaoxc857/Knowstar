@@ -2,7 +2,7 @@
 
 These tests orchestrate genuine multi-step sidecar JSON-RPC pipelines, dedicated Rust
 `cross_layer_e2e` integration tests, and full-stack Rust (`ks_e2e_driver`) -> Sidecar ->
-Frontend (`vitest.cross.config.ts`) workflows against real generated fixtures.
+Frontend (`vitest.config.ts`) workflows against real generated fixtures.
 """
 
 from __future__ import annotations
@@ -126,7 +126,8 @@ def _run_vitest_cross(scenario_filter: str, bridge_path: Path) -> None:
             "vitest",
             "run",
             "--config",
-            "../../tests/e2e/vitest.cross.config.ts",
+            "../../tests/e2e/vitest.config.ts",
+            "../../tests/e2e/frontend/cross_layer.test.tsx",
             "-t",
             scenario_filter,
         ],
@@ -296,7 +297,8 @@ def test_t3_11_bilingual_and_dark_theme_persistence_across_m1_views() -> None:
             "vitest",
             "run",
             "--config",
-            "../../tests/e2e/vitest.m1.config.ts",
+            "../../tests/e2e/vitest.config.ts",
+            "../../tests/e2e/frontend/m1_views.test.tsx",
             "-t",
             "T3-11",
         ],

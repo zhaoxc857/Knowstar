@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import * as d3 from "d3";
+import { hierarchy, tree, type HierarchyPointNode } from "d3";
 import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
 import { MathText } from "../../shared/MathText";
@@ -65,11 +65,11 @@ function estimateLabelPx(label: string): number {
 }
 
 function resolveBranchColor(
-  node: d3.HierarchyPointNode<IndexedNode>,
+  node: HierarchyPointNode<IndexedNode>,
   fallbackIdx: number,
 ): string {
   if (node.data.color) return node.data.color;
-  let anc: d3.HierarchyPointNode<IndexedNode> = node;
+  let anc: HierarchyPointNode<IndexedNode> = node;
   while (anc.depth > 1 && anc.parent) {
     anc = anc.parent;
   }
@@ -172,8 +172,8 @@ export const MindmapApp: React.FC<MindmapAppProps> = ({ initialData }) => {
 
   const layout = useMemo(() => {
     const pruned = pruneTree(data.root, "root", collapsed);
-    const rootHierarchy = d3.hierarchy<IndexedNode>(pruned, (d) => d.children);
-    const treeLayout = d3.tree<IndexedNode>().nodeSize([58, 210]);
+    const rootHierarchy = hierarchy<IndexedNode>(pruned, (d) => d.children);
+    const treeLayout = tree<IndexedNode>().nodeSize([58, 210]);
     const laidOut = treeLayout(rootHierarchy);
 
     const nodes = laidOut.descendants();

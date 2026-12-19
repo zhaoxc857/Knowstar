@@ -4,13 +4,16 @@ import {
   ComparisonTableApp,
   ConceptMapApp,
   FlashcardsApp,
+  InteractiveRuntimeRoot,
   MathText,
   MindmapApp,
   ParamExplorerApp,
   QUIZ_SAMPLE,
   QuizApp,
   StepDerivationApp,
+  TEMPLATE_SLUGS,
   TimelineApp,
+  resolveTemplateSlugFromDocument,
 } from "../index";
 
 function mountKsData(payload: unknown) {
@@ -426,5 +429,27 @@ describe("Interactive templates UI & theme contract", () => {
     expect(d0).toContain("Q ");
     expect(d1).toContain("Q ");
     expect(d0).not.toBe(d1);
+  });
+
+  it("unified runtime dispatches all 8 template slugs via data-ks-template", () => {
+    const expectedTestIds: Record<(typeof TEMPLATE_SLUGS)[number], string> = {
+      flashcards: "fc-front-text",
+      quiz: "quiz-grade-all",
+      "concept-map": "cmap-svg",
+      timeline: "tl-container",
+      "step-derivation": "sd-step-0",
+      "param-explorer": "pe-reset",
+      "comparison-table": "ct-search",
+      mindmap: "mm-svg",
+    };
+
+    for (const slug of TEMPLATE_SLUGS) {
+      document.documentElement.setAttribute("data-ks-template", slug);
+      expect(resolveTemplateSlugFromDocument(document)).toBe(slug);
+      const { unmount } = render(<InteractiveRuntimeRoot />);
+      expect(screen.getByTestId(expectedTestIds[slug])).toBeInTheDocument();
+      unmount();
+    }
+    document.documentElement.removeAttribute("data-ks-template");
   });
 });

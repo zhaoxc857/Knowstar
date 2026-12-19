@@ -163,12 +163,6 @@ pub fn mistakes_list(
 }
 
 #[tauri::command]
-pub fn mistake_get(state: State<'_, Arc<AppState>>, mistake_id: String) -> AppResult<MistakeView> {
-    let conn = state.db_read()?;
-    learning::mistake_get(&conn, &mistake_id)
-}
-
-#[tauri::command]
 pub async fn mistake_create_from_image(
     state: State<'_, Arc<AppState>>,
     req: MistakeCreateFromImageRequest,
@@ -231,15 +225,6 @@ pub async fn mistake_read_image(
     })
     .await
     .map_err(|e| AppError::unknown(format!("Mistake image read task failed: {e}")))?
-}
-
-#[tauri::command]
-pub fn mistake_variants_list(
-    state: State<'_, Arc<AppState>>,
-    mistake_id: String,
-) -> AppResult<Vec<QuestionView>> {
-    let conn = state.db_read()?;
-    learning::mistake_variants_list(&conn, &mistake_id)
 }
 
 #[tauri::command]
@@ -461,15 +446,6 @@ pub fn interactive_template_list(
 ) -> AppResult<Vec<InteractiveTemplateView>> {
     let conn = state.db_read()?;
     interactive::list_templates(&conn)
-}
-
-#[tauri::command]
-pub fn interactive_template_get(
-    state: State<'_, Arc<AppState>>,
-    id_or_slug: String,
-) -> AppResult<InteractiveTemplateDetail> {
-    let conn = state.db_read()?;
-    interactive::get_template(&conn, &id_or_slug)
 }
 
 #[tauri::command]

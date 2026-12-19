@@ -46,19 +46,25 @@ steps:
       - id: methodology_critic
         use: llm
         role: main
-        prompt: "prompts/critic-methodology-{{ out_lang }}.md.j2"
+        with:
+          critic_role: methodology
+        prompt: "prompts/critic-{{ out_lang }}.md.j2"
         output:
           format: ks-markdown
       - id: empirical_critic
         use: llm
         role: main
-        prompt: "prompts/critic-empirical-{{ out_lang }}.md.j2"
+        with:
+          critic_role: empirical
+        prompt: "prompts/critic-{{ out_lang }}.md.j2"
         output:
           format: ks-markdown
       - id: clarity_critic
         use: llm
         role: main
-        prompt: "prompts/critic-clarity-{{ out_lang }}.md.j2"
+        with:
+          critic_role: clarity
+        prompt: "prompts/critic-{{ out_lang }}.md.j2"
         output:
           format: ks-markdown
   - id: meta_review

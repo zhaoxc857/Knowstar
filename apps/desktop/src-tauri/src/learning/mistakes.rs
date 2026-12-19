@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::export::{ExportFormat, ExportResult, docx, html, markdown, pdf};
+#[cfg(test)]
 use crate::learning::practice::{QuestionView, question_get};
 use crate::llm::vision_bridge::analyze_mistake_image_with_sidecar;
 use crate::settings::get_settings;
@@ -1134,7 +1135,11 @@ pub fn mistake_read_image(
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(&bytes)))
 }
 
-pub fn mistake_variants_list(conn: &Connection, mistake_id: &str) -> AppResult<Vec<QuestionView>> {
+#[cfg(test)]
+pub(crate) fn mistake_variants_list(
+    conn: &Connection,
+    mistake_id: &str,
+) -> AppResult<Vec<QuestionView>> {
     let view = mistake_get(conn, mistake_id)?;
     let mut out = Vec::with_capacity(view.variant_question_ids.len());
     for qid in &view.variant_question_ids {

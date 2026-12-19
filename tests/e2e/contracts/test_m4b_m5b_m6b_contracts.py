@@ -59,7 +59,6 @@ ALLOWED_XML_NAMESPACES = {
 
 M4B_COMMANDS = (
     "interactive_template_list",
-    "interactive_template_get",
     "interactive_template_save",
     "interactive_template_delete",
     "interactive_artifact_create",
@@ -94,6 +93,26 @@ def test_m4b_interactive_templates_staged_assets_and_parity() -> None:
     expected_htmls = sorted(f"{slug}.html" for slug in TEMPLATE_SLUGS)
     assert staged_htmls == expected_htmls, f"Staged HTML mismatch: {staged_htmls} vs {expected_htmls}"
 
+    for runtime_asset in ("runtime.js", "runtime.css"):
+        runtime_path = assets_dir / runtime_asset
+        assert runtime_path.is_file() and runtime_path.stat().st_size > 0, (
+            f"Missing staged unified runtime asset: {runtime_path}"
+        )
+        runtime_text = runtime_path.read_text(encoding="utf-8")
+        urls = re.findall(r"https?://[^\s\"'`<>\\)]+", runtime_text, flags=re.IGNORECASE)
+        disallowed = [u for u in urls if u not in ALLOWED_XML_NAMESPACES]
+        assert disallowed == [], f"{runtime_asset} contains external URLs: {disallowed}"
+        if runtime_asset == "runtime.js":
+            assert "</script" not in runtime_text.lower(), "runtime.js must escape </script"
+        else:
+            assert "data:font/woff2;base64," in runtime_text, "runtime.css must inline KaTeX woff2 fonts"
+            assert "</style" not in runtime_text.lower(), "runtime.css must escape </style"
+        dist_runtime = dist_dir / runtime_asset
+        if dist_runtime.is_file():
+            assert dist_runtime.read_text(encoding="utf-8") == runtime_text, (
+                f"Staged {runtime_asset} is out of sync with packages/interactive-templates/dist/{runtime_asset}"
+            )
+
     for slug in TEMPLATE_SLUGS:
         schema_path = schemas_dir / f"{slug}.schema.json"
         assert schema_path.is_file(), f"Missing schema file: {schema_path}"
@@ -103,6 +122,12 @@ def test_m4b_interactive_templates_staged_assets_and_parity() -> None:
         html = html_path.read_text(encoding="utf-8")
         assert '<script type="application/json" id="ks-data">' in html, (
             f"{slug}.html must contain #ks-data JSON script mount"
+        )
+        assert f'data-ks-template="{slug}"' in html, (
+            f"{slug}.html must declare data-ks-template=\"{slug}\""
+        )
+        assert 'ks-lib://interactive-runtime' in html, (
+            f"{slug}.html must reference shared ks-lib://interactive-runtime"
         )
         urls = re.findall(r"https?://[^\s\"'`<>\\)]+", html, flags=re.IGNORECASE)
         disallowed = [u for u in urls if u not in ALLOWED_XML_NAMESPACES]

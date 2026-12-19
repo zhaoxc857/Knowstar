@@ -7,7 +7,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agents::{AgentDomain, AgentManifest, AgentMode, AgentRegistry, LocalizedText};
+use crate::agents::{AgentManifest, AgentRegistry};
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::learning::mastery::compute_kp_mastery_for_ids;
@@ -283,41 +283,6 @@ fn apply_epistemic_guard_to_output(
             Ok(scrubbed)
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentManifestSummary {
-    pub id: String,
-    pub version: String,
-    pub domain: AgentDomain,
-    pub mode: AgentMode,
-    pub name: LocalizedText,
-    pub description: LocalizedText,
-    pub allowed_tools: Vec<String>,
-}
-
-impl From<&AgentManifest> for AgentManifestSummary {
-    fn from(m: &AgentManifest) -> Self {
-        Self {
-            id: m.id.clone(),
-            version: m.version.clone(),
-            domain: m.domain,
-            mode: m.mode,
-            name: m.name.clone(),
-            description: m.description.clone(),
-            allowed_tools: m.allowed_tools.clone(),
-        }
-    }
-}
-
-pub fn list_builtin_agent_manifests() -> Vec<AgentManifestSummary> {
-    let registry = AgentRegistry::builtin();
-    registry
-        .list()
-        .into_iter()
-        .map(AgentManifestSummary::from)
-        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3020,7 +2985,8 @@ pub async fn agent_session_start_with_events(
     }
 }
 
-pub fn agent_session_get(state: &AppState, session_id: &str) -> AppResult<AgentSessionSnapshot> {
+#[cfg(test)]
+fn agent_session_get(state: &AppState, session_id: &str) -> AppResult<AgentSessionSnapshot> {
     let conn = state
         .db
         .lock()
@@ -3688,9 +3654,9 @@ mod tests {
 
     #[tokio::test]
     async fn socratic_hint_ladder_unlocks_reveal_only_after_three_tiers_and_manifests_list() {
-        let manifests = list_builtin_agent_manifests();
-        assert!(manifests.iter().any(|m| m.id == "socratic-coach"));
-        assert!(manifests.iter().any(|m| m.id == "feynman-examiner"));
+        let registry = AgentRegistry::builtin();
+        assert!(registry.get("socratic-coach").is_some());
+        assert!(registry.get("feynman-examiner").is_some());
 
         let dir = tempdir().unwrap();
         let conn = open_db(&dir.path().join("ladder.db")).unwrap();

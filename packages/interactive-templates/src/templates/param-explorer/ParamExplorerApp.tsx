@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Chart, registerables } from "chart.js";
+import {
+  CategoryScale,
+  Chart,
+  Legend,
+  LinearScale,
+  LineController,
+  LineElement,
+  PointElement,
+  Tooltip,
+} from "chart.js";
 import { getTemplateUi, resolveTemplateLang } from "../../shared/i18n";
 import { readKsData } from "../../shared/ksData";
 import { MathText } from "../../shared/MathText";
@@ -8,7 +17,15 @@ import { TemplateShell } from "../../shared/TemplateShell";
 import { useKnowStarTheme } from "../../shared/theme";
 import { PARAM_EXPLORER_SAMPLE, type ParamExplorerData } from "./sampleData";
 
-Chart.register(...registerables);
+Chart.register(
+  LineController,
+  LineElement,
+  PointElement,
+  CategoryScale,
+  LinearScale,
+  Legend,
+  Tooltip,
+);
 
 const PALETTE = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed"];
 const MAX_SAMPLE_POINTS = 240;

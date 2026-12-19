@@ -1,8 +1,34 @@
 /**
  * Typed wrappers around Tauri commands. Keep in sync with `src-tauri/src/commands`.
  */
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { TauriCommandName } from "@/lib/generated/commandRegistry";
+import type { Lang } from "@/i18n";
+
+export function invokeCommand<T>(
+  cmd: TauriCommandName,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  return args === undefined ? tauriInvoke<T>(cmd) : tauriInvoke<T>(cmd, args);
+}
+
+function invoke<T>(cmd: TauriCommandName, args?: Record<string, unknown>): Promise<T> {
+  return invokeCommand<T>(cmd, args);
+}
+
+export function buildKsProtocolUrl(scheme: string, path: string): string {
+  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  const isHttpTauriLocalhost =
+    typeof window !== "undefined" &&
+    window.location?.protocol === "http:" &&
+    window.location?.hostname === "tauri.localhost";
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  if (isWindows || isHttpTauriLocalhost) {
+    return `http://${scheme}.localhost${normalizedPath}`;
+  }
+  return `${scheme}://localhost${normalizedPath}`;
+}
 
 export type RawBinaryBytes = ArrayBuffer | Uint8Array | number[];
 
@@ -11,7 +37,6 @@ function toBinaryUint8Array(raw: RawBinaryBytes): Uint8Array {
   if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
   return new Uint8Array(raw);
 }
-import type { Lang } from "@/i18n";
 
 export type Theme = "light" | "dark" | "system";
 export type ThemePresetId =
@@ -85,15 +110,7 @@ export function getKsMediaUrl(
 ): string {
   const encodedId = encodeURIComponent(id);
   const suffix = source === "workshop" ? `/${asset}` : "";
-  const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-  const isHttpTauriLocalhost =
-    typeof window !== "undefined" &&
-    window.location?.protocol === "http:" &&
-    window.location?.hostname === "tauri.localhost";
-  if (isWindows || isHttpTauriLocalhost) {
-    return `http://ks-media.localhost/${source}/${encodedId}${suffix}`;
-  }
-  return `ks-media://localhost/${source}/${encodedId}${suffix}`;
+  return buildKsProtocolUrl("ks-media", `/${source}/${encodedId}${suffix}`);
 }
 
 export type ModelRole = "main" | "reasoner" | "vision" | "fast";
@@ -189,21 +206,10 @@ export interface ModelDownloadResult {
   files: string[];
 }
 
-export interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
-
 export interface Usage {
   promptTokens: number;
   completionTokens: number;
 }
-
-export type ChatEvent =
-  | { type: "delta"; content: string }
-  | { type: "reasoning"; content: string }
-  | { type: "done"; usage: Usage | null }
-  | { type: "error"; code: string; message: string };
 
 export interface AppError {
   code: string;
@@ -241,12 +247,6 @@ export const api = {
   providerFetchModels: (id: string) => invoke<ModelInfo[]>("provider_fetch_models", { id }),
   providerSetModelCaps: (providerId: string, modelId: string, caps: ModelCaps) =>
     invoke<void>("provider_set_model_caps", { providerId, modelId, caps }),
-  chatStart: (role: ModelRole, messages: ChatMessage[], onEvent: (e: ChatEvent) => void) => {
-    const channel = new Channel<ChatEvent>();
-    channel.onmessage = onEvent;
-    return invoke<string>("chat_start", { role, messages, onEvent: channel });
-  },
-  chatCancel: (streamId: string) => invoke<void>("chat_cancel", { streamId }),
   sidecarPing: () => invoke<SidecarInfo>("sidecar_ping"),
   sidecarDownloadModels: (
     params?: { only?: "all" | "bge-m3" | "rapidocr"; force?: boolean },
@@ -491,15 +491,12 @@ export const api = {
       status: params?.status ?? null,
       errorType: params?.errorType ?? null,
     }),
-  mistakeGet: (mistakeId: string) => invoke<MistakeView>("mistake_get", { mistakeId }),
   mistakeCreateFromImage: (req: MistakeCreateFromImageRequest) =>
     invoke<MistakeCreateFromImageResult>("mistake_create_from_image", { req }),
   mistakeUpdateStatus: (req: MistakeUpdateStatusRequest) =>
     invoke<MistakeView>("mistake_update_status", { req }),
   mistakeReadImage: (mistakeId: string) =>
     invoke<string>("mistake_read_image", { mistakeId }),
-  mistakeVariantsList: (mistakeId: string) =>
-    invoke<QuestionView[]>("mistake_variants_list", { mistakeId }),
   mistakeClassify: (
     params: {
       mistakeId: string;
@@ -626,8 +623,6 @@ export const api = {
   // M4-B: Interactive Templates, Sandbox Repair, Tutor Notes & Quick Flashcards
   interactiveTemplateList: () =>
     invoke<InteractiveTemplateView[]>("interactive_template_list"),
-  interactiveTemplateGet: (idOrSlug: string) =>
-    invoke<InteractiveTemplateDetail>("interactive_template_get", { idOrSlug }),
   interactiveTemplateSave: (input: SaveInteractiveTemplateInput) =>
     invoke<InteractiveTemplateDetail>("interactive_template_save", { input }),
   interactiveTemplateDelete: (id: string) =>
@@ -702,8 +697,6 @@ export const api = {
   researchPaperUpdate: (input: PaperUpdateInput) =>
     invoke<PaperView>("research_paper_update", { input }),
   researchPaperDelete: (id: string) => invoke<void>("research_paper_delete", { id }),
-  researchPaperLinkMaterial: (paperId: string, materialId: string) =>
-    invoke<PaperView>("research_paper_link_material", { paperId, materialId }),
   researchPaperSearch: (input: PaperSearchInput) =>
     invoke<PaperSearchResponse>("research_paper_search", { input }),
   researchPaperIngestPdf: (
@@ -799,16 +792,7 @@ export const api = {
 export function getSandboxArtifactUrl(artifactId: string, theme?: "light" | "dark"): string {
   const encodedId = encodeURIComponent(artifactId);
   const query = theme ? `?theme=${encodeURIComponent(theme)}` : "";
-  const isWindows =
-    typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
-  const isHttpTauriLocalhost =
-    typeof window !== "undefined" &&
-    window.location?.protocol === "http:" &&
-    window.location?.hostname === "tauri.localhost";
-  if (isWindows || isHttpTauriLocalhost) {
-    return `http://ks-sandbox.localhost/artifact/${encodedId}${query}`;
-  }
-  return `ks-sandbox://localhost/artifact/${encodedId}${query}`;
+  return buildKsProtocolUrl("ks-sandbox", `/artifact/${encodedId}${query}`);
 }
 
 export async function listenLlmEvents(handlers: {

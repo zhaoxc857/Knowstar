@@ -151,7 +151,14 @@ pub fn seed_builtin_templates(conn: &Connection) -> AppResult<usize> {
                 json_schema = excluded.json_schema,
                 source = 'builtin',
                 updated_at = excluded.updated_at,
-                deleted_at = NULL",
+                deleted_at = NULL
+             WHERE interactive_template.name_json != excluded.name_json
+                OR interactive_template.description_json != excluded.description_json
+                OR interactive_template.category != excluded.category
+                OR interactive_template.html_template != excluded.html_template
+                OR interactive_template.json_schema != excluded.json_schema
+                OR interactive_template.source != 'builtin'
+                OR interactive_template.deleted_at IS NOT NULL",
             params![
                 id,
                 tpl.slug,
@@ -167,4 +174,63 @@ pub fn seed_builtin_templates(conn: &Connection) -> AppResult<usize> {
     }
 
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::open_memory;
+
+    #[test]
+    fn seed_builtin_templates_skips_unchanged_rows_and_restores_modified_rows() {
+        let conn = open_memory().unwrap();
+        assert_eq!(seed_builtin_templates(&conn).unwrap(), 8);
+
+        // Pin updated_at to an older sentinel timestamp
+        conn.execute("UPDATE interactive_template SET updated_at = 12345", [])
+            .unwrap();
+
+        // Re-seeding identical builtin templates must perform 0 SQLite rewrites
+        assert_eq!(seed_builtin_templates(&conn).unwrap(), 8);
+        let max_updated: i64 = conn
+            .query_row(
+                "SELECT MAX(updated_at) FROM interactive_template WHERE source = 'builtin'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            max_updated, 12345,
+            "unchanged builtin templates should not be rewritten on startup"
+        );
+
+        // Soft-deleting or mutating one builtin template must trigger targeted restoration
+        conn.execute(
+            "UPDATE interactive_template SET deleted_at = 99999, html_template = 'stale' WHERE slug = 'flashcards'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(seed_builtin_templates(&conn).unwrap(), 8);
+
+        let (fc_html, fc_deleted, fc_updated): (String, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT html_template, deleted_at, updated_at FROM interactive_template WHERE slug = 'flashcards'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(fc_html.contains("data-ks-template=\"flashcards\""));
+        assert!(fc_deleted.is_none());
+        assert!(fc_updated > 12345);
+
+        // Untouched sibling template still preserves its sentinel updated_at
+        let quiz_updated: i64 = conn
+            .query_row(
+                "SELECT updated_at FROM interactive_template WHERE slug = 'quiz'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(quiz_updated, 12345);
+    }
 }

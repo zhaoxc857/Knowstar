@@ -157,9 +157,11 @@ def test_m3a_skills_and_ipc_parity() -> None:
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_m3b_fsrs_dep_skills_and_ipc_parity() -> None:
-    """M3-04..M3-07: Verify fsrs Cargo dep, M3-B skills, 10 M3-B IPC commands, and locale parity."""
-    cargo = tomllib.loads((SRC_TAURI / "Cargo.toml").read_text(encoding="utf-8"))
-    assert "fsrs" in cargo.get("dependencies", {}), "Cargo.toml missing fsrs dependency"
+    """M3-04..M3-07: Verify FSRS-7 scheduler implementation, M3-B skills, 10 M3-B IPC commands, and locale parity."""
+    review_rs = (SRC_TAURI / "src" / "learning" / "review.rs").read_text(encoding="utf-8")
+    assert "mod fsrs7" in review_rs and "pub struct Fsrs" in review_rs, (
+        "src/learning/review.rs missing built-in FSRS-7 inference engine"
+    )
 
     skills = _find_builtin_skills()
     for skill_id in (

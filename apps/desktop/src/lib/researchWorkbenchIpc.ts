@@ -2,7 +2,7 @@
  * Typed Tauri IPC wrappers for the P1 Research Workbench & Agent commands.
  * Matches `src-tauri/src/research/workbench_commands.rs`.
  */
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel } from "@tauri-apps/api/core";
 import {
   AGENT_STREAM_EVENT_NAME,
   dispatchAgentStreamEvent,
@@ -14,7 +14,13 @@ import {
   type LiveAgentStreamState,
   type LiveToolCallItem,
 } from "@/lib/agentIpc";
-import type { AcademicVenue, ArtifactDetail, TaskEvent, TaskView } from "@/lib/ipc";
+import {
+  invokeCommand as invoke,
+  type AcademicVenue,
+  type ArtifactDetail,
+  type TaskEvent,
+  type TaskView,
+} from "@/lib/ipc";
 
 export {
   AGENT_STREAM_EVENT_NAME,

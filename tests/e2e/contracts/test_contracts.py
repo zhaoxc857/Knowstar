@@ -29,8 +29,6 @@ M0_COMMANDS = [
     "provider_test",
     "provider_fetch_models",
     "provider_set_model_caps",
-    "chat_start",
-    "chat_cancel",
     "sidecar_ping",
 ]
 
@@ -1154,7 +1152,7 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
     agent_ts = _strip_ts_comments((DESKTOP_DIR / "src" / "lib" / "agentIpc.ts").read_text(encoding="utf-8"))
     agent_ts_cmds = _extract_ts_invoked_commands(agent_ts)
     agent_rs_cmds = _extract_rust_tauri_commands(SRC_TAURI / "src" / "tutor" / "agent_commands.rs")
-    assert len(agent_rs_cmds) >= 8
+    assert len(agent_rs_cmds) >= 6
     for expected_agent_cmd in (
         "agent_memories_list",
         "agent_memory_upsert",

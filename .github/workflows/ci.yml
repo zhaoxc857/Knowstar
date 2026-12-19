@@ -36,21 +36,7 @@ jobs:
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
       - name: Run offline frontend E2E suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          for cfg in \
-            ../../tests/e2e/vitest.m1.config.ts \
-            ../../tests/e2e/vitest.m2.config.ts \
-            ../../tests/e2e/vitest.m3.config.ts \
-            ../../tests/e2e/vitest.m4.config.ts \
-            ../../tests/e2e/vitest.m5.config.ts \
-            ../../tests/e2e/vitest.r2.config.ts \
-            ../../tests/e2e/vitest.research.config.ts; do
-            echo "::group::Frontend E2E ($cfg)"
-            pnpm --dir apps/desktop exec vitest run --config "$cfg" --testTimeout 20000
-            echo "::endgroup::"
-          done
+        run: pnpm --dir apps/desktop exec vitest run --config ../../tests/e2e/vitest.config.ts --testTimeout 20000
 
   contracts:
     name: Cross-Stack Contracts & Icon Verification

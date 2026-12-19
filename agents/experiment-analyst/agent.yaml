@@ -18,24 +18,6 @@ allowed_tools:
   - upsert_experiment_plan
   - recall_agent_memories
   - save_agent_memory
-state_machine:
-  - id: matrix_alignment
-    title:
-      zh-CN: 假设-基线-消融矩阵对齐
-      en-US: Hypothesis, Baseline & Ablation Matrix Alignment
-  - id: fact_ledger_verification
-    title:
-      zh-CN: SHA-256 事实台账交叉核验
-      en-US: SHA-256 Result-Fact Ledger Verification
-  - id: statistical_and_anomaly_analysis
-    title:
-      zh-CN: 统计显著性与异常失败归因
-      en-US: Statistical Protocol & Anomaly Attribution
-  - id: plan_commit
-    title:
-      zh-CN: 实证计划与归因分析入库
-      en-US: Grounded Experiment Plan Commit
-    terminal: true
 budgets:
   max_turns: 14
   max_tool_calls: 24

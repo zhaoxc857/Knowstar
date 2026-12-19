@@ -12,9 +12,8 @@ pub mod types;
 mod tests;
 
 pub use agent_session::{
-    AgentManifestSummary, AgentSessionSendInput, AgentSessionSnapshot, AgentSessionStartInput,
-    AgentSessionState, AgentToolEvent, agent_session_get, agent_session_send_turn,
-    agent_session_start, list_builtin_agent_manifests,
+    AgentSessionSendInput, AgentSessionSnapshot, AgentSessionStartInput, AgentSessionState,
+    AgentToolEvent, agent_session_send_turn, agent_session_start,
 };
 pub use memory::{
     AgentMemoryCategory, AgentMemoryListFilter, AgentMemoryRecord, AgentMemoryScope,

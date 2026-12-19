@@ -4,11 +4,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import { viteSingleFile } from "vite-plugin-singlefile";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
-const slug = process.env.TEMPLATE_SLUG || "flashcards";
 
 export function inlineKatexFontsCss(code: string, katexFontsDir: string): string {
   const hasWoff2FontFace = /@font-face[\s\S]*?\.woff2/i.test(code);
@@ -55,17 +53,23 @@ function inlineKatexFontsPlugin(): Plugin {
   };
 }
 
-function stripExternalDocUrlsPlugin(): Plugin {
+function sanitizeInlineBundlePlugin(): Plugin {
   return {
-    name: "knowstar-strip-external-doc-urls",
+    name: "knowstar-sanitize-inline-bundle",
     enforce: "post",
     generateBundle(_options, bundle) {
       for (const chunk of Object.values(bundle)) {
-        if (chunk.type === "asset" && typeof chunk.source === "string" && chunk.fileName.endsWith(".html")) {
-          chunk.source = chunk.source.replaceAll("https://react.dev/errors/", "react-error://");
+        if (chunk.type === "asset" && typeof chunk.source === "string") {
+          let src = chunk.source.replaceAll("https://react.dev/errors/", "react-error://");
+          if (chunk.fileName.endsWith(".css")) {
+            src = src.replace(/<\/style/gi, "<\\/style");
+          }
+          chunk.source = src;
         }
         if (chunk.type === "chunk" && typeof chunk.code === "string") {
-          chunk.code = chunk.code.replaceAll("https://react.dev/errors/", "react-error://");
+          chunk.code = chunk.code
+            .replaceAll("https://react.dev/errors/", "react-error://")
+            .replace(/<\/script/gi, "<\\/script");
         }
       }
     },
@@ -73,18 +77,30 @@ function stripExternalDocUrlsPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), inlineKatexFontsPlugin(), viteSingleFile(), stripExternalDocUrlsPlugin()],
+  plugins: [react(), inlineKatexFontsPlugin(), sanitizeInlineBundlePlugin()],
+  define: {
+    "process.env.NODE_ENV": JSON.stringify("production"),
+  },
   build: {
     outDir: resolve(__dirname, "dist"),
     emptyOutDir: false,
     assetsInlineLimit: 1024 * 1024,
     cssCodeSplit: false,
+    chunkSizeWarningLimit: 1024,
     minify: true,
     rollupOptions: {
-      input: resolve(__dirname, `templates/${slug}.html`),
+      input: resolve(__dirname, "src/runtime.tsx"),
       output: {
-        entryFileNames: `${slug}.js`,
-        assetFileNames: `${slug}.[ext]`,
+        format: "iife",
+        name: "KnowStarInteractiveRuntime",
+        entryFileNames: "runtime.js",
+        assetFileNames: (assetInfo) => {
+          const names = assetInfo.names ?? [];
+          if (names.some((n) => n.endsWith(".css")) || assetInfo.name?.endsWith(".css")) {
+            return "runtime.css";
+          }
+          return "runtime.[ext]";
+        },
       },
     },
   },

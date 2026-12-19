@@ -4,8 +4,6 @@ use std::time::Instant;
 use serde::Serialize;
 use tauri::State;
 use tauri::ipc::Channel;
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::appearance::{
     self, AppearanceSettings, WallpaperEngineScanResult, WallpaperRecord,
@@ -14,9 +12,9 @@ use crate::diagnostics::{self, DiagnosticsExportResult};
 use crate::error::{AppError, AppResult};
 use crate::home_summary::{self, HomeDashboardSummary};
 use crate::llm::openai_compat::{self, DeepSeekBalance};
-use crate::llm::{ChatEvent, ChatMessage, ChatStreamRequest, ModelCaps, ModelInfo};
+use crate::llm::{ModelCaps, ModelInfo};
 use crate::providers::{self, ProviderInput, ProviderKind, ProviderView, TestResult, UsageSummary};
-use crate::settings::{self, AppSettings, ModelRole};
+use crate::settings::{self, AppSettings};
 use crate::sidecar::{ModelDownloadResult, SidecarInfo, SidecarProgress};
 use crate::state::AppState;
 use crate::updater::{self, UpdateCheckResult};
@@ -180,215 +178,6 @@ pub fn provider_set_model_caps(
 ) -> AppResult<()> {
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     providers::set_model_caps(&conn, &provider_id, &model_id, &caps)
-}
-
-#[tauri::command]
-pub async fn chat_start(
-    state: State<'_, Arc<AppState>>,
-    role: ModelRole,
-    messages: Vec<ChatMessage>,
-    on_event: Channel<ChatEvent>,
-) -> AppResult<String> {
-    if messages.is_empty() {
-        return Err(AppError::invalid_input("Messages cannot be empty"));
-    }
-
-    let (provider_id, model, cfg, caps) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        let app_settings = settings::get_settings(&conn)?;
-        let model_ref = app_settings
-            .roles
-            .get(&role)
-            .ok_or_else(|| AppError::role_not_configured(role.as_str()))?
-            .clone();
-        let cfg = providers::get_provider_config(
-            &conn,
-            state.secrets.as_ref(),
-            &model_ref.provider_id,
-        )?;
-        let caps = providers::load_model_caps_map(&conn, &model_ref.provider_id)?;
-        (model_ref.provider_id, model_ref.model, cfg, caps)
-    };
-
-    let stream_id = Uuid::now_v7().to_string();
-    let cancel = CancellationToken::new();
-    {
-        let mut streams = state
-            .streams
-            .lock()
-            .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
-        streams.insert(stream_id.clone(), cancel.clone());
-    }
-
-    let state_clone = Arc::clone(&state);
-    let stream_id_clone = stream_id.clone();
-    let provider = state.llm.provider_for(&cfg, caps);
-    tokio::spawn(async move {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let on_event_forward = on_event.clone();
-        let forward_task = tokio::spawn(async move {
-            const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
-            const FLUSH_BYTES_THRESHOLD: usize = 256;
-
-            let mut emitted_first = false;
-            let mut pending_delta = String::new();
-            let mut pending_reasoning = String::new();
-            let mut flush_deadline: Option<tokio::time::Instant> = None;
-
-            let flush_pending = |on_ev: &Channel<ChatEvent>,
-                                 p_reasoning: &mut String,
-                                 p_delta: &mut String,
-                                 deadline: &mut Option<tokio::time::Instant>| {
-                if !p_reasoning.is_empty() {
-                    let _ = on_ev.send(ChatEvent::Reasoning {
-                        content: std::mem::take(p_reasoning),
-                    });
-                }
-                if !p_delta.is_empty() {
-                    let _ = on_ev.send(ChatEvent::Delta {
-                        content: std::mem::take(p_delta),
-                    });
-                }
-                *deadline = None;
-            };
-
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = async {
-                        if let Some(dl) = flush_deadline {
-                            tokio::time::sleep_until(dl).await;
-                        }
-                    }, if flush_deadline.is_some() => {
-                        flush_pending(
-                            &on_event_forward,
-                            &mut pending_reasoning,
-                            &mut pending_delta,
-                            &mut flush_deadline,
-                        );
-                    }
-                    maybe_ev = rx.recv() => {
-                        match maybe_ev {
-                            Some(ChatEvent::Delta { content }) => {
-                                if content.is_empty() {
-                                    continue;
-                                }
-                                if !emitted_first {
-                                    emitted_first = true;
-                                    let _ = on_event_forward.send(ChatEvent::Delta { content });
-                                } else {
-                                    pending_delta.push_str(&content);
-                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
-                                        flush_pending(
-                                            &on_event_forward,
-                                            &mut pending_reasoning,
-                                            &mut pending_delta,
-                                            &mut flush_deadline,
-                                        );
-                                    } else if flush_deadline.is_none() {
-                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
-                                    }
-                                }
-                            }
-                            Some(ChatEvent::Reasoning { content }) => {
-                                if content.is_empty() {
-                                    continue;
-                                }
-                                if !emitted_first {
-                                    emitted_first = true;
-                                    let _ = on_event_forward.send(ChatEvent::Reasoning { content });
-                                } else {
-                                    pending_reasoning.push_str(&content);
-                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
-                                        flush_pending(
-                                            &on_event_forward,
-                                            &mut pending_reasoning,
-                                            &mut pending_delta,
-                                            &mut flush_deadline,
-                                        );
-                                    } else if flush_deadline.is_none() {
-                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
-                                    }
-                                }
-                            }
-                            Some(terminal @ (ChatEvent::Done { .. } | ChatEvent::Error { .. })) => {
-                                flush_pending(
-                                    &on_event_forward,
-                                    &mut pending_reasoning,
-                                    &mut pending_delta,
-                                    &mut flush_deadline,
-                                );
-                                let _ = on_event_forward.send(terminal);
-                            }
-                            None => {
-                                flush_pending(
-                                    &on_event_forward,
-                                    &mut pending_reasoning,
-                                    &mut pending_delta,
-                                    &mut flush_deadline,
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let result = provider
-            .chat_stream(
-                ChatStreamRequest {
-                    model: model.clone(),
-                    messages,
-                    temperature: None,
-                    max_tokens: None,
-                },
-                cancel,
-                tx,
-            )
-            .await;
-
-        let _ = forward_task.await;
-
-        match result {
-            Ok(Some(usage)) => {
-                if let Ok(conn) = state_clone.db.lock()
-                    && let Err(err) =
-                        providers::record_usage(&conn, &provider_id, &model, role, &usage)
-                {
-                    log::warn!("Failed to record LLM usage: {err}");
-                }
-            }
-            Ok(None) => {}
-            Err(err) => {
-                let _ = on_event.send(ChatEvent::Error {
-                    code: err.code.to_string(),
-                    message: err.message,
-                });
-            }
-        }
-
-        if let Ok(mut streams) = state_clone.streams.lock() {
-            streams.remove(&stream_id_clone);
-        }
-    });
-
-    Ok(stream_id)
-}
-
-#[tauri::command]
-pub fn chat_cancel(state: State<'_, Arc<AppState>>, stream_id: String) -> AppResult<()> {
-    let token = {
-        let mut streams = state
-            .streams
-            .lock()
-            .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
-        streams.remove(&stream_id)
-    };
-    if let Some(cancel) = token {
-        cancel.cancel();
-    }
-    Ok(())
 }
 
 #[tauri::command]

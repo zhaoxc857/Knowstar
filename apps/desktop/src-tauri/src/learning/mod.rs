@@ -26,8 +26,10 @@ pub use mistakes::{
     MistakeCreateFromImageRequest, MistakeCreateFromImageResult, MistakeExportRequest,
     MistakeListFilter, MistakeUpdateStatusRequest, MistakeView, mistake_classify,
     mistake_create_from_image, mistake_export, mistake_generate_variants, mistake_get,
-    mistake_read_image, mistake_update_status, mistake_variants_list, mistakes_list,
+    mistake_read_image, mistake_update_status, mistakes_list,
 };
+#[cfg(test)]
+pub(crate) use mistakes::mistake_variants_list;
 pub use practice::{
     ExamImportResult, PracticeGenerateRequest, PracticeImportExamRequest, QuestionListFilter,
     QuestionView, attempts_list, practice_generate, practice_import_exam, question_delete,

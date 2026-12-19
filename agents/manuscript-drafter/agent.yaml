@@ -17,24 +17,6 @@ allowed_tools:
   - list_experiment_plans
   - propose_section_draft
   - recall_agent_memories
-state_machine:
-  - id: context_grounding
-    title:
-      zh-CN: 预水合上下文对齐
-      en-US: Grounding Against Pre-Hydrated Context
-  - id: evidence_inspection
-    title:
-      zh-CN: 按需原文与事实深挖
-      en-US: On-Demand Evidence Inspection
-  - id: section_drafting
-    title:
-      zh-CN: 顶会规范实证撰写
-      en-US: Venue-Grade Grounded Drafting
-  - id: draft_proposal
-    title:
-      zh-CN: 提交草稿提案并重置待审论断
-      en-US: Propose Section Draft & Reset Claims
-    terminal: true
 budgets:
   max_turns: 14
   max_tool_calls: 20

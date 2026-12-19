@@ -71,7 +71,7 @@ def _run_m4_driver(
 def _run_vitest_m4(
     scenario_filter: str,
     *,
-    config_rel: str = "../../tests/e2e/vitest.cross.m4.config.ts",
+    test_file_rel: str = "../../tests/e2e/frontend/cross_layer_m4.test.tsx",
     bridge_path: Optional[Path] = None,
 ) -> None:
     pnpm_bin = shutil.which("pnpm") or "pnpm"
@@ -89,7 +89,8 @@ def _run_vitest_m4(
             "vitest",
             "run",
             "--config",
-            config_rel,
+            "../../tests/e2e/vitest.config.ts",
+            test_file_rel,
             "-t",
             scenario_filter,
         ],
@@ -102,7 +103,7 @@ def _run_vitest_m4(
         check=False,
     )
     assert proc.returncode == 0, (
-        f"Vitest M4 `{scenario_filter}` ({config_rel}) failed:\n{proc.stdout}\n{proc.stderr}"
+        f"Vitest M4 `{scenario_filter}` ({test_file_rel}) failed:\n{proc.stdout}\n{proc.stderr}"
     )
 
 
@@ -143,7 +144,7 @@ def test_t3_m4_02_tutor_cancel_and_multi_turn_history_persistence(tmp_path: Path
 @pytest.mark.frontend
 def test_t3_m4_03_bilingual_and_theme_persistence_across_tutor_views() -> None:
     """T3-M4-03: zh-CN <-> en-US and light <-> dark persistence across TutorDrawer and PlaygroundPage."""
-    _run_vitest_m4("T3-M4-03:", config_rel="../../tests/e2e/vitest.m4.config.ts")
+    _run_vitest_m4("T3-M4-03:", test_file_rel="../../tests/e2e/frontend/m4_views.test.tsx")
 
 
 @pytest.mark.m4

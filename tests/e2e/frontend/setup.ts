@@ -1250,19 +1250,6 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
       if (model) model.caps = structuredClone(args.caps as typeof model.caps);
       return undefined;
     }
-    case "chat_start": {
-      const streamId = nextId("stream");
-      const ch = args.onEvent as MockChannel<unknown> | undefined;
-      queueMicrotask(() => {
-        ch?.onmessage?.({ type: "reasoning", content: "Mock thinking" });
-        ch?.onmessage?.({ type: "delta", content: "Mock response " });
-        ch?.onmessage?.({ type: "delta", content: "ready." });
-        ch?.onmessage?.({ type: "done", usage: { promptTokens: 5, completionTokens: 4 } });
-      });
-      return streamId;
-    }
-    case "chat_cancel":
-      return undefined;
     case "sidecar_ping":
       return {
         version: "0.1.0",
@@ -2565,32 +2552,11 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
           .map(normalizeMistake),
       );
     }
-    case "mistake_get": {
-      const mistakeId = String(args.mistakeId ?? args.id);
-      const m = mockState.mistakes.find((item) => item.id === mistakeId);
-      if (!m) throw { code: "mistake_not_found", message: mistakeId };
-      return structuredClone({
-        ...m,
-        attemptId: m.attemptId ?? null,
-        errorType: m.errorType ?? "knowledge_gap",
-        diagnosis: m.diagnosis ?? null,
-        notes: m.notes ?? null,
-        variantQuestionIds: m.variantQuestionIds ?? [],
-        variantCount: m.variantCount ?? (m.variantQuestionIds?.length ?? 0),
-      });
-    }
     case "mistake_read_image": {
       const mistakeId = String(args.mistakeId ?? args.id);
       const m = mockState.mistakes.find((item) => item.id === mistakeId);
       if (!m) throw { code: "mistake_not_found", message: mistakeId };
       return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-    }
-    case "mistake_variants_list": {
-      const mistakeId = String(args.mistakeId ?? args.id);
-      const m = mockState.mistakes.find((item) => item.id === mistakeId);
-      if (!m) return [];
-      const ids = new Set(m.variantQuestionIds ?? []);
-      return structuredClone(mockState.questions.filter((q) => ids.has(q.id)));
     }
     case "mistake_create_from_image": {
       const req = (args.req ?? args) as {
@@ -3178,14 +3144,6 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
           updatedAt: tpl.updatedAt,
         })),
       );
-    case "interactive_template_get": {
-      const idOrSlug = String(args.idOrSlug ?? "");
-      const found = mockState.interactiveTemplates.find(
-        (tpl) => tpl.id === idOrSlug || tpl.slug === idOrSlug,
-      );
-      if (!found) throw { code: "template_not_found", message: idOrSlug };
-      return structuredClone(found);
-    }
     case "interactive_template_save": {
       const input = (args.input ?? {}) as {
         id?: string | null;

@@ -101,7 +101,7 @@ def _run_m3_driver(
 def _run_vitest_m3(
     scenario_filter: str,
     *,
-    config_rel: str = "../../tests/e2e/vitest.cross.m3.config.ts",
+    test_file_rel: str = "../../tests/e2e/frontend/cross_layer_m3.test.tsx",
     bridge_path: Optional[Path] = None,
 ) -> None:
     pnpm_bin = shutil.which("pnpm") or "pnpm"
@@ -119,7 +119,8 @@ def _run_vitest_m3(
             "vitest",
             "run",
             "--config",
-            config_rel,
+            "../../tests/e2e/vitest.config.ts",
+            test_file_rel,
             "-t",
             scenario_filter,
         ],
@@ -132,7 +133,7 @@ def _run_vitest_m3(
         check=False,
     )
     assert proc.returncode == 0, (
-        f"Vitest M3 `{scenario_filter}` ({config_rel}) failed:\n{proc.stdout}\n{proc.stderr}"
+        f"Vitest M3 `{scenario_filter}` ({test_file_rel}) failed:\n{proc.stdout}\n{proc.stderr}"
     )
 
 
@@ -328,7 +329,7 @@ def test_t3_m3_09_knowledge_graph_to_mindmap_exports() -> None:
 @pytest.mark.frontend
 def test_t3_m3_10_bilingual_and_theme_persistence_across_m3_views() -> None:
     """T3-M3-10: zh-CN <-> en-US localization and light <-> dark theme switching across M3 views."""
-    _run_vitest_m3("T3-M3-10:", config_rel="../../tests/e2e/vitest.m3.config.ts")
+    _run_vitest_m3("T3-M3-10:", test_file_rel="../../tests/e2e/frontend/m3_views.test.tsx")
 
 
 # ---------------------------------------------------------------------------

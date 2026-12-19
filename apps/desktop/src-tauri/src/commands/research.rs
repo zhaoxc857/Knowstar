@@ -107,16 +107,6 @@ pub fn research_paper_delete(state: State<'_, Arc<AppState>>, id: String) -> App
 }
 
 #[tauri::command]
-pub fn research_paper_link_material(
-    state: State<'_, Arc<AppState>>,
-    paper_id: String,
-    material_id: String,
-) -> AppResult<PaperView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    research::research_paper_link_material(&conn, &paper_id, &material_id)
-}
-
-#[tauri::command]
 pub async fn research_paper_search(
     state: State<'_, Arc<AppState>>,
     input: PaperSearchInput,

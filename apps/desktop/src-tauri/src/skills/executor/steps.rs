@@ -137,8 +137,21 @@ pub async fn execute_llm_step(
         .prompt
         .as_deref()
         .ok_or_else(|| AppError::skill_invalid(format!("Step '{}' missing prompt", step.id)))?;
-    let template_name = render_inline_template(env, prompt_tmpl_raw, ctx_val)?;
-    let rendered = render_named_template(env, &template_name, ctx_val)?;
+    let step_ctx_owned;
+    let render_ctx = if let Some(with_obj) = step.with.as_object().filter(|m| !m.is_empty()) {
+        let mut cloned = ctx_val.clone();
+        if let Some(base_obj) = cloned.as_object_mut() {
+            for (k, v) in with_obj {
+                base_obj.insert(k.clone(), v.clone());
+            }
+        }
+        step_ctx_owned = cloned;
+        &step_ctx_owned
+    } else {
+        ctx_val
+    };
+    let template_name = render_inline_template(env, prompt_tmpl_raw, render_ctx)?;
+    let rendered = render_named_template(env, &template_name, render_ctx)?;
     let out_fmt = step
         .output
         .as_ref()

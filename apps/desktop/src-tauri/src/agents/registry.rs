@@ -519,12 +519,8 @@ mod tests {
                 "save_agent_memory",
             ]
         );
-        assert!(
-            scout
-                .state_machine
-                .iter()
-                .any(|p| p.requires_hitl_checkpoint && p.terminal)
-        );
+        assert!(scout.state_machine.is_empty());
+        assert!(scout.escalation_role.is_none());
 
         let auditor = registry.get("claim-citation-auditor").unwrap();
         assert_eq!(auditor.domain, AgentDomain::Research);
@@ -601,14 +597,12 @@ mod tests {
     }
 
     #[test]
-    fn manifest_validation_rejects_invalid_transition_and_zero_budget() {
+    fn manifest_validation_rejects_empty_interactive_state_machine_and_zero_budget() {
         let mut manifest = AgentRegistry::builtin()
             .get("socratic-coach")
             .unwrap()
             .clone();
-        manifest.state_machine[0]
-            .allowed_transitions
-            .push("nonexistent_phase".to_string());
+        manifest.state_machine.clear();
         assert_eq!(
             manifest.validate().unwrap_err().code,
             "agent_manifest_invalid"
@@ -696,7 +690,8 @@ mod tests {
         assert_eq!(advisor.domain, AgentDomain::Research);
         assert_eq!(advisor.mode, AgentMode::Background);
         assert_eq!(advisor.default_role, ModelRole::Main);
-        assert_eq!(advisor.escalation_role, Some(ModelRole::Reasoner));
+        assert!(advisor.escalation_role.is_none());
+        assert!(advisor.state_machine.is_empty());
         assert_eq!(
             advisor.allowed_tools,
             vec![
@@ -712,7 +707,8 @@ mod tests {
         assert_eq!(dataset_arch.domain, AgentDomain::Research);
         assert_eq!(dataset_arch.mode, AgentMode::Background);
         assert_eq!(dataset_arch.default_role, ModelRole::Main);
-        assert_eq!(dataset_arch.escalation_role, Some(ModelRole::Reasoner));
+        assert!(dataset_arch.escalation_role.is_none());
+        assert!(dataset_arch.state_machine.is_empty());
         assert_eq!(
             dataset_arch.allowed_tools,
             vec![
@@ -725,12 +721,13 @@ mod tests {
                 "save_agent_memory",
             ]
         );
-        assert!(dataset_arch.state_machine.last().unwrap().terminal);
 
         let exp_analyst = registry.get("experiment-analyst").unwrap();
         assert_eq!(exp_analyst.domain, AgentDomain::Research);
         assert_eq!(exp_analyst.mode, AgentMode::Background);
         assert_eq!(exp_analyst.default_role, ModelRole::Reasoner);
+        assert!(exp_analyst.escalation_role.is_none());
+        assert!(exp_analyst.state_machine.is_empty());
         assert_eq!(
             exp_analyst.allowed_tools,
             vec![
@@ -744,7 +741,6 @@ mod tests {
                 "save_agent_memory",
             ]
         );
-        assert!(exp_analyst.state_machine.last().unwrap().terminal);
 
         for mode in ["scoping", "red_team"] {
             let ctx = json!({
