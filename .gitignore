@@ -46,3 +46,17 @@ apps/desktop/src-tauri/binaries/*
 apps/desktop/src-tauri/sidecar/*
 !apps/desktop/src-tauri/sidecar/.gitkeep
 apps/desktop/src-tauri/gen/
+
+# Secrets, backups, coverage, test caches & debug symbols
+.env
+.env.*
+*.ksbackup
+coverage/
+htmlcov/
+.coverage
+test-results/
+playwright-report/
+.vitest-cache/
+*.pdb
+tests/e2e/tmp/
+tests/e2e/artifacts/
