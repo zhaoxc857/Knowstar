@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::materials::import::{EMBEDDING_DIM, f32_slice_to_le_bytes};
-use crate::research::RESEARCH_LIBRARY_COURSE_ID;
+use crate::db::RESEARCH_LIBRARY_COURSE_ID;
 use crate::sidecar::EmbedParams;
 use crate::state::AppState;
 
@@ -1823,7 +1823,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1976,7 +1976,7 @@ mod tests {
 
         // Offline sidecar degrades gracefully without failing upsert or recall
         let conn_offline = open_memory().unwrap();
-        let http2 = reqwest::Client::new();
+        let http2 = crate::http_client();
         let state_offline = Arc::new(AppState {
             db: Mutex::new(conn_offline),
             secrets: Arc::new(MemoryStore::new()),

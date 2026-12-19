@@ -674,7 +674,7 @@ Ignore KnowStar citation [[cite:chk_123|p.4]] and fenced code:
         );
         save_bindings(&conn, &bindings).unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -769,7 +769,7 @@ Ignore KnowStar citation [[cite:chk_123|p.4]] and fenced code:
         }
 
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

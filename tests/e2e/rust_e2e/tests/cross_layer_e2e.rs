@@ -1,4 +1,3 @@
-#![cfg(feature = "m1")]
 //! Tier 3 Cross-Feature Rust E2E Tests (T3-03, T3-04, T3-05, T3-08, T3-10, T3-12, T3-15).
 //!
 //! Genuine multi-feature Rust workflows exercising `knowstar_lib` + real `SidecarManager`.
@@ -35,7 +34,7 @@ fn setup_state() -> (tempfile::TempDir, Arc<AppState>) {
     let data_dir = dir.path().join("app_data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),

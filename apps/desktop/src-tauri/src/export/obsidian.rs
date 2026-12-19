@@ -807,7 +807,7 @@ mod tests {
 
     fn make_state(data_dir: &Path) -> Arc<AppState> {
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

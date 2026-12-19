@@ -4,25 +4,11 @@
 //! for full-stack scenarios (`T3-01`, `T3-06`, `T3-09`, `T4-01`..`T4-06`, plus M2/M3 scenarios).
 //! Runs real `knowstar_lib` operations and writes serialized IPC payloads to `--out <bridge.json>`.
 
-#[cfg(any(feature = "m2_b", feature = "m2"))]
 mod driver_m2;
-
-#[cfg(feature = "m3")]
 mod driver_m3;
-
-#[cfg(feature = "m4")]
 mod driver_m4;
-
-#[cfg(feature = "m5")]
 mod driver_m5;
 
-#[cfg(not(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5")))]
-fn main() {
-    eprintln!("ks_e2e_driver requires `--features m1`, `m2_b`, `m2`, `m3`, `m4`, or `m5`");
-    std::process::exit(2);
-}
-
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ErrorPayload {
@@ -30,7 +16,6 @@ pub(crate) struct ErrorPayload {
     pub(crate) message: String,
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[derive(Default)]
 #[allow(dead_code)]
 pub(crate) struct BridgePatch {
@@ -54,10 +39,8 @@ pub(crate) struct BridgePatch {
     pub(crate) skill_details: Option<HashMap<String, serde_json::Value>>,
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 use std::collections::HashMap;
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[allow(dead_code)]
 pub(crate) fn fixture_str(
     fixtures: &HashMap<String, std::path::PathBuf>,
@@ -69,7 +52,6 @@ pub(crate) fn fixture_str(
         .ok_or_else(|| format!("Missing required --fixture {key}=..."))
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 #[tokio::main]
 async fn main() {
     if let Err(err) = driver_impl::run().await {
@@ -78,7 +60,6 @@ async fn main() {
     }
 }
 
-#[cfg(any(feature = "m1", feature = "m2_b", feature = "m2", feature = "m3", feature = "m4", feature = "m5"))]
 mod driver_impl {
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -275,7 +256,7 @@ mod driver_impl {
         let cli = parse_args()?;
         std::fs::create_dir_all(&cli.data_dir).map_err(|e| e.to_string())?;
         let conn = open_db(&cli.data_dir.join("knowstar.db")).map_err(|e| e.to_string())?;
-        let http = reqwest::Client::new();
+        let http = knowstar_lib::http_client();
         let llm = Arc::new(LlmGateway::new(http.clone()));
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
@@ -860,83 +841,47 @@ mod driver_impl {
                 );
             }
             s if s.starts_with("T3-M2-") || s.starts_with("T4-M2-") => {
-                #[cfg(any(feature = "m2_b", feature = "m2"))]
-                {
-                    let handled =
-                        super::driver_m2::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
-                    if !handled {
-                        return Err(format!("Unsupported M2 scenario: {s}"));
-                    }
-                }
-                #[cfg(not(any(feature = "m2_b", feature = "m2")))]
-                {
-                    return Err(format!("Scenario {s} requires `--features m2_b` or `m2`"));
+                let handled =
+                    super::driver_m2::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                if !handled {
+                    return Err(format!("Unsupported M2 scenario: {s}"));
                 }
             }
             s if s.starts_with("T3-M3-") || s.starts_with("T4-M3-") => {
-                #[cfg(feature = "m3")]
-                {
-                    let handled =
-                        super::driver_m3::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
-                    if !handled {
-                        return Err(format!("Unsupported M3 scenario: {s}"));
-                    }
-                }
-                #[cfg(not(feature = "m3"))]
-                {
-                    return Err(format!("Scenario {s} requires `--features m3`"));
+                let handled =
+                    super::driver_m3::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                if !handled {
+                    return Err(format!("Unsupported M3 scenario: {s}"));
                 }
             }
             s if s.starts_with("T3-M4-") || s.starts_with("T4-M4-") => {
-                #[cfg(feature = "m4")]
-                {
-                    let handled =
-                        super::driver_m4::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
-                    if !handled {
-                        return Err(format!("Unsupported M4 scenario: {s}"));
-                    }
-                }
-                #[cfg(not(feature = "m4"))]
-                {
-                    return Err(format!("Scenario {s} requires `--features m4`"));
+                let handled =
+                    super::driver_m4::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                if !handled {
+                    return Err(format!("Unsupported M4 scenario: {s}"));
                 }
             }
             s if s.starts_with("T3-M5-") || s.starts_with("T4-M5-") => {
-                #[cfg(feature = "m5")]
-                {
-                    let handled =
-                        super::driver_m5::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
-                    if !handled {
-                        return Err(format!("Unsupported M5 scenario: {s}"));
-                    }
-                }
-                #[cfg(not(feature = "m5"))]
-                {
-                    return Err(format!("Scenario {s} requires `--features m5`"));
+                let handled =
+                    super::driver_m5::run_scenario(s, &state, &cli.fixtures, &mut patch).await?;
+                if !handled {
+                    return Err(format!("Unsupported M5 scenario: {s}"));
                 }
             }
             other => {
-                #[allow(unused_mut)]
-                let mut handled = false;
-                #[cfg(any(feature = "m2_b", feature = "m2"))]
-                if !handled {
-                    handled =
-                        super::driver_m2::run_scenario(other, &state, &cli.fixtures, &mut patch)
-                            .await?;
-                }
-                #[cfg(feature = "m3")]
+                let mut handled =
+                    super::driver_m2::run_scenario(other, &state, &cli.fixtures, &mut patch)
+                        .await?;
                 if !handled {
                     handled =
                         super::driver_m3::run_scenario(other, &state, &cli.fixtures, &mut patch)
                             .await?;
                 }
-                #[cfg(feature = "m4")]
                 if !handled {
                     handled =
                         super::driver_m4::run_scenario(other, &state, &cli.fixtures, &mut patch)
                             .await?;
                 }
-                #[cfg(feature = "m5")]
                 if !handled {
                     handled =
                         super::driver_m5::run_scenario(other, &state, &cli.fixtures, &mut patch)

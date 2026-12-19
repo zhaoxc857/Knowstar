@@ -2,7 +2,7 @@ pub mod agents_runner;
 pub mod bibtex;
 pub mod citations;
 pub mod download;
-pub mod epistemic;
+pub use crate::epistemic;
 pub mod export;
 pub mod library;
 pub mod linter;

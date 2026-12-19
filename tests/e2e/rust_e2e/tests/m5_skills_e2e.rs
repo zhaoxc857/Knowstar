@@ -1,4 +1,3 @@
-#![cfg(feature = "m5")]
 //! M5 Skills Manager, Custom Skills & SKILL.md Import/Export E2E Tests (Tiers 1 & 2).
 
 use std::collections::HashMap;
@@ -43,7 +42,7 @@ fn setup_m5_state() -> (tempfile::TempDir, Arc<AppState>) {
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
 
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig::no_retry(),

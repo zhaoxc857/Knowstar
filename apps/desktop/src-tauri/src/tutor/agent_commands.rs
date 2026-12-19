@@ -1,22 +1,16 @@
 use std::sync::Arc;
 
-use tauri::{Emitter, State};
+use tauri::State;
 
+use crate::commands::make_agent_stream_emitter;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use crate::tasks::types::{AGENT_STREAM_EVENT_NAME, AgentStreamEmitter, AgentStreamPayload};
 use crate::tutor::agent_session::{
     self, AgentManifestSummary, AgentSessionSendInput, AgentSessionSnapshot, AgentSessionStartInput,
 };
 use crate::tutor::memory::{
     self, AgentMemoryListFilter, AgentMemoryRecord, AgentMemoryUpsertInput,
 };
-
-fn make_learning_agent_stream_emitter(app: tauri::AppHandle) -> AgentStreamEmitter {
-    Arc::new(move |payload: AgentStreamPayload| {
-        let _ = app.emit(AGENT_STREAM_EVENT_NAME, &payload);
-    })
-}
 
 #[tauri::command]
 pub fn agent_list_manifests() -> AppResult<Vec<AgentManifestSummary>> {
@@ -29,7 +23,7 @@ pub async fn agent_session_start(
     state: State<'_, Arc<AppState>>,
     input: AgentSessionStartInput,
 ) -> AppResult<AgentSessionSnapshot> {
-    let stream_emit = make_learning_agent_stream_emitter(app);
+    let stream_emit = make_agent_stream_emitter(app);
     agent_session::agent_session_start_with_events(
         Arc::clone(state.inner()),
         input,
@@ -52,7 +46,7 @@ pub async fn agent_session_send(
     state: State<'_, Arc<AppState>>,
     input: AgentSessionSendInput,
 ) -> AppResult<AgentSessionSnapshot> {
-    let stream_emit = make_learning_agent_stream_emitter(app);
+    let stream_emit = make_agent_stream_emitter(app);
     agent_session::agent_session_send_turn_with_events(
         Arc::clone(state.inner()),
         input,
@@ -66,7 +60,7 @@ pub fn agent_memories_list(
     state: State<'_, Arc<AppState>>,
     filter: Option<AgentMemoryListFilter>,
 ) -> AppResult<Vec<AgentMemoryRecord>> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     memory::list_agent_memories(&conn, filter)
 }
 

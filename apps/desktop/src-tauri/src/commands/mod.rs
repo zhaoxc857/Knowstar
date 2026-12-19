@@ -11,6 +11,7 @@ use tauri::Emitter;
 use tauri::ipc::Channel;
 
 use crate::state::AppState;
+use crate::tasks::types::{AGENT_STREAM_EVENT_NAME, AgentStreamEmitter, AgentStreamPayload};
 use crate::tasks::{self, TaskEmitter, TaskEvent};
 
 pub use export::*;
@@ -20,7 +21,13 @@ pub use research::*;
 pub use skills_tasks::*;
 pub use system::*;
 
-pub(super) fn make_task_emitter(
+pub(crate) fn make_agent_stream_emitter(app: tauri::AppHandle) -> AgentStreamEmitter {
+    Arc::new(move |payload: AgentStreamPayload| {
+        let _ = app.emit(AGENT_STREAM_EVENT_NAME, &payload);
+    })
+}
+
+pub(crate) fn make_task_emitter(
     app: tauri::AppHandle,
     state: Arc<AppState>,
     on_event: Channel<TaskEvent>,

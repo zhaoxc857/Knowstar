@@ -425,7 +425,7 @@ mod tests {
     fn make_file_backed_state(data_dir: &Path) -> Arc<AppState> {
         let db_path = data_dir.join("knowstar.db");
         let conn = open_db(&db_path).unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

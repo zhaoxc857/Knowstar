@@ -8,8 +8,15 @@ use crate::research::bibtex::{build_academic_bibliography, extract_raw_bibtex_ci
 use crate::research::library::{
     extract_arxiv_id_from_url, list_papers_unbounded, normalize_arxiv_id, normalize_doi,
 };
-use crate::research::linter::LintSeverity;
 use crate::research::workbench::{ResultFact, ResultFactStatus, list_result_facts, list_screening};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LintSeverity {
+    Error,
+    Warning,
+    Info,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

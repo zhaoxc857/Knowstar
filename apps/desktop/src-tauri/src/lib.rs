@@ -5,6 +5,9 @@ pub mod commands;
 pub mod db;
 pub mod db_pool;
 pub mod diagnostics;
+#[cfg(test)]
+mod domain_isolation_test;
+pub mod epistemic;
 pub mod error;
 pub mod export;
 pub mod home_summary;
@@ -36,8 +39,26 @@ use crate::secrets::KeyringStore;
 use crate::sidecar::SidecarManager;
 use crate::state::AppState;
 
+/// Installs the `ring` rustls crypto provider idempotently for `reqwest` 0.13 (`rustls-no-provider`).
+pub fn init_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Builds a default `reqwest::Client` after ensuring the rustls `ring` provider is installed.
+pub fn http_client() -> reqwest::Client {
+    init_tls_provider();
+    reqwest::Client::new()
+}
+
+/// Returns a `reqwest::ClientBuilder` after ensuring the rustls `ring` provider is installed.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    init_tls_provider();
+    reqwest::Client::builder()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_tls_provider();
     let disable_single_instance = std::env::var("KNOWSTAR_DISABLE_SINGLE_INSTANCE")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
@@ -89,7 +110,7 @@ pub fn run() {
             skills::seed_research_skills(&conn)?;
 
             let resource_dir = app.path().resource_dir().ok();
-            let http = reqwest::Client::builder()
+            let http = http_client_builder()
                 .connect_timeout(Duration::from_secs(15))
                 .build()?;
             let llm = Arc::new(LlmGateway::new(http.clone()));

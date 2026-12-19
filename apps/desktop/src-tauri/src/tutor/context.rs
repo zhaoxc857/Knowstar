@@ -4,17 +4,138 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 
-use crate::db::now_millis;
+use crate::db::{RESEARCH_LIBRARY_COURSE_ID, now_millis};
 use crate::error::{AppError, AppResult};
 use crate::learning;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::rag::chunker::estimate_tokens;
 use crate::rag::search;
-use crate::research::{PaperTldrCard, RESEARCH_LIBRARY_COURSE_ID, ReproChecklistItem};
 use crate::state::AppState;
 use crate::tasks;
 use crate::tutor::repo::{load_prior_messages, normalize_opt};
 use crate::tutor::types::TutorSession;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaperTldrCardDoc {
+    #[serde(default)]
+    research_question: String,
+    #[serde(default)]
+    core_hypothesis: String,
+    #[serde(default)]
+    methodology: String,
+    #[serde(default)]
+    datasets_and_baselines: Vec<String>,
+    #[serde(default)]
+    key_findings: Vec<String>,
+    #[serde(default)]
+    novelty: Vec<String>,
+    #[serde(default)]
+    limitations: Vec<String>,
+    #[serde(default)]
+    code_and_data_links: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproChecklistItemDoc {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    item: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    checked: bool,
+    #[serde(default)]
+    evidence_citation: Option<String>,
+}
+
+struct PaperRowMeta {
+    title: String,
+    authors: Vec<String>,
+    year: Option<i32>,
+    venue: Option<String>,
+    doi: Option<String>,
+    abstract_text: Option<String>,
+    material_id: Option<String>,
+    tldr_json: Option<String>,
+    repro_checklist_json: Option<String>,
+}
+
+fn load_paper_row_meta(conn: &Connection, paper_id: &str) -> AppResult<Option<PaperRowMeta>> {
+    let row = conn
+        .query_row(
+            "SELECT title, authors_json, year, venue, doi, abstract_text, material_id, tldr_json, repro_checklist_json
+             FROM paper
+             WHERE id = ?1 AND deleted_at IS NULL",
+            [paper_id],
+            |r| {
+                let authors_json: String = r.get(1)?;
+                let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
+                Ok(PaperRowMeta {
+                    title: r.get(0)?,
+                    authors,
+                    year: r.get(2)?,
+                    venue: r.get(3)?,
+                    doi: r.get(4)?,
+                    abstract_text: r.get(5)?,
+                    material_id: r.get(6)?,
+                    tldr_json: r.get(7)?,
+                    repro_checklist_json: r.get(8)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+fn load_paper_notes_entries(conn: &Connection, paper_id: &str) -> AppResult<Vec<NoteEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT page_number, note_kind, quote_text, content_md
+         FROM paper_note
+         WHERE paper_id = ?1 AND deleted_at IS NULL
+         ORDER BY page_number ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([paper_id], |r| {
+        Ok(NoteEntry {
+            paper_title: None,
+            page_number: r.get(0)?,
+            note_kind: r.get(1)?,
+            quote_text: r.get(2)?,
+            content_md: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+struct ResearchProjectMeta {
+    title: String,
+    field: Option<String>,
+    description: Option<String>,
+}
+
+fn load_research_project_meta(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<Option<ResearchProjectMeta>> {
+    let row = conn
+        .query_row(
+            "SELECT title, field, description
+             FROM research_project
+             WHERE id = ?1 AND deleted_at IS NULL",
+            [project_id],
+            |r| {
+                Ok(ResearchProjectMeta {
+                    title: r.get(0)?,
+                    field: r.get(1)?,
+                    description: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
 
 #[derive(Debug, Clone)]
 pub struct HydratedChunk {
@@ -562,7 +683,7 @@ fn format_tldr_summary(raw_json: &str, max_tokens: usize) -> Option<String> {
     }
 
     let mut parts: Vec<String> = Vec::new();
-    if let Ok(card) = serde_json::from_str::<PaperTldrCard>(trimmed) {
+    if let Ok(card) = serde_json::from_str::<PaperTldrCardDoc>(trimmed) {
         if !card.research_question.trim().is_empty() {
             parts.push(format!(
                 "- Research question: {}",
@@ -639,7 +760,7 @@ fn format_repro_checklist_summary(raw_json: &str, max_tokens: usize) -> Option<S
         return None;
     }
 
-    let items: Option<Vec<ReproChecklistItem>> = serde_json::from_str(trimmed).ok().or_else(|| {
+    let items: Option<Vec<ReproChecklistItemDoc>> = serde_json::from_str(trimmed).ok().or_else(|| {
         serde_json::from_str::<serde_json::Value>(trimmed)
             .ok()
             .and_then(|v| v.get("items").cloned())
@@ -914,7 +1035,7 @@ pub async fn build_tutor_context_with_addons(
 
         if session.scope_type == "paper"
             && let Some(ref pid) = session.scope_id
-            && let Ok(paper) = crate::research::research_paper_get(&conn, pid)
+            && let Ok(Some(paper)) = load_paper_row_meta(&conn, pid)
         {
             if rag_material_id.is_none() {
                 rag_material_id = paper.material_id.clone();
@@ -954,28 +1075,18 @@ pub async fn build_tutor_context_with_addons(
                 ));
             }
 
-            if let Ok(notes) = crate::research::research_note_list(&conn, pid, None) {
-                let entries: Vec<NoteEntry> = notes
-                    .into_iter()
-                    .map(|n| NoteEntry {
-                        paper_title: None,
-                        page_number: n.page_number,
-                        note_kind: n.note_kind.as_str().to_string(),
-                        quote_text: n.quote_text,
-                        content_md: n.content_md,
-                    })
-                    .collect();
-                if let Some(notes_block) =
+            if let Ok(entries) = load_paper_notes_entries(&conn, pid)
+                && let Some(notes_block) =
                     format_paper_notes_budgeted(&entries, research_notes_budget)
-                {
-                    entity_sections.push(format!("### [Saved Paper Notes]\n{notes_block}"));
-                }
+            {
+                entity_sections.push(format!("### [Saved Paper Notes]\n{notes_block}"));
             }
         } else if session.scope_type == "research_project"
             && let Some(ref proj_id) = session.scope_id
         {
-            if let Ok(proj) = crate::research::research_project_get(&conn, proj_id) {
-                let mut proj_lines = vec![format!("### [Research Project]\n- Title: {}", proj.title)];
+            if let Ok(Some(proj)) = load_research_project_meta(&conn, proj_id) {
+                let mut proj_lines =
+                    vec![format!("### [Research Project]\n- Title: {}", proj.title)];
                 if let Some(ref field) = proj.field {
                     proj_lines.push(format!("- Field: {field}"));
                 }
@@ -1431,7 +1542,7 @@ fn resolve_artifact_rag_scope(
         return Ok((None, None, Some(pid.clone()), None));
     }
     let is_research_artifact = art.summary.stage == "research"
-        || art.summary.course_id.as_deref() == Some(crate::research::RESEARCH_LIBRARY_COURSE_ID);
+        || art.summary.course_id.as_deref() == Some(RESEARCH_LIBRARY_COURSE_ID);
     if is_research_artifact {
         let mut mat_ids: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -1455,7 +1566,7 @@ fn resolve_artifact_rag_scope(
             }
         }
         for pid in paper_ids {
-            if let Ok(paper) = crate::research::research_paper_get(conn, &pid)
+            if let Ok(Some(paper)) = load_paper_row_meta(conn, &pid)
                 && let Some(mid) = paper.material_id
                 && is_material_ready(conn, &mid)
                 && seen.insert(mid.clone())
@@ -1490,17 +1601,15 @@ fn resolve_artifact_rag_scope(
         .summary
         .course_id
         .clone()
-        .filter(|cid| cid != crate::research::RESEARCH_LIBRARY_COURSE_ID);
+        .filter(|cid| cid != RESEARCH_LIBRARY_COURSE_ID);
     Ok((safe_course_id, None, None, None))
 }
 
 #[cfg(test)]
 mod addon_tests {
     use super::{build_system_prompt, resolve_artifact_rag_scope};
-    use crate::db::{now_millis, open_memory};
-    use crate::research::{
-        PaperCreateInput, RESEARCH_LIBRARY_COURSE_ID, ResearchProjectInput,
-        ensure_research_library_course, research_paper_create, research_project_upsert,
+    use crate::db::{
+        RESEARCH_LIBRARY_COURSE_ID, ensure_research_library_course, now_millis, open_memory,
     };
     use crate::tasks;
     use rusqlite::params;
@@ -1511,30 +1620,25 @@ mod addon_tests {
         ensure_research_library_course(&conn).unwrap();
         let now = now_millis();
 
-        let proj = research_project_upsert(
-            &conn,
-            ResearchProjectInput {
-                id: None,
-                title: "NLP Project".to_string(),
-                ..Default::default()
-            },
+        let proj_id = "proj_rag_scope_1".to_string();
+        let p_in_proj_id = "paper_rag_a".to_string();
+        let p_other_id = "paper_rag_b".to_string();
+        conn.execute(
+            "INSERT INTO research_project (id, title, tags_json, status, created_at, updated_at)
+             VALUES (?1, 'NLP Project', '[]', 'active', ?2, ?2)",
+            params![&proj_id, now],
         )
         .unwrap();
-        let p_in_proj = research_paper_create(
-            &conn,
-            PaperCreateInput {
-                project_id: Some(proj.id.clone()),
-                title: "Paper A".to_string(),
-                ..Default::default()
-            },
+        conn.execute(
+            "INSERT INTO paper (id, title, authors_json, created_at, updated_at)
+             VALUES (?1, 'Paper A', '[]', ?3, ?3), (?2, 'Unrelated Paper B', '[]', ?3, ?3)",
+            params![&p_in_proj_id, &p_other_id, now],
         )
         .unwrap();
-        let p_other = research_paper_create(
-            &conn,
-            PaperCreateInput {
-                title: "Unrelated Paper B".to_string(),
-                ..Default::default()
-            },
+        conn.execute(
+            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+             VALUES (?1, ?2, 'related', ?3)",
+            params![&proj_id, &p_in_proj_id, now],
         )
         .unwrap();
 
@@ -1547,17 +1651,17 @@ mod addon_tests {
         .unwrap();
         conn.execute(
             "UPDATE paper SET material_id = 'mat_a' WHERE id = ?1",
-            [&p_in_proj.id],
+            [&p_in_proj_id],
         )
         .unwrap();
         conn.execute(
             "UPDATE paper SET material_id = 'mat_b' WHERE id = ?1",
-            [&p_other.id],
+            [&p_other_id],
         )
         .unwrap();
 
         // Artifact scoped to project (course_id = __research_library__, material_id = NULL)
-        let meta = serde_json::json!({ "researchProjectId": proj.id }).to_string();
+        let meta = serde_json::json!({ "researchProjectId": proj_id }).to_string();
         conn.execute(
             "INSERT INTO artifact (id, course_id, material_id, plan_id, task_id, skill_id, stage, output_type, title, content_md, out_lang, detail_tier, metadata_json, created_at, updated_at)
              VALUES ('art_proj_1', ?1, NULL, NULL, NULL, 'ks.research.literature-review', 'research', 'document', 'Review', '# Review', 'en-US', NULL, ?2, ?3, ?3)",
@@ -1611,7 +1715,7 @@ mod addon_tests {
     fn build_test_state(conn: rusqlite::Connection, data_dir: std::path::PathBuf) -> std::sync::Arc<crate::state::AppState> {
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         Arc::new(crate::state::AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(crate::secrets::MemoryStore::new()),
@@ -1876,92 +1980,71 @@ mod addon_tests {
     #[tokio::test]
     async fn research_scopes_inject_paper_notes_tldr_and_repro_checklist() {
         use super::{BuildTutorContextParams, build_tutor_context};
-        use crate::research::{
-            PaperNoteKind, PaperNoteUpsertInput, PaperTldrCard, PaperUpdateInput,
-            ReproChecklistItem, research_note_upsert, research_paper_update,
-        };
         use crate::tutor::repo::tutor_session_create;
         use crate::tutor::types::CreateTutorSessionInput;
 
         let tmp = tempfile::tempdir().unwrap();
         let conn = open_memory().unwrap();
         ensure_research_library_course(&conn).unwrap();
+        let now = now_millis();
 
-        let proj = research_project_upsert(
-            &conn,
-            ResearchProjectInput {
-                id: None,
-                title: "Transformer Scaling Project".to_string(),
-                field: Some("NLP".to_string()),
-                description: Some("Study attention efficiency".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let paper = research_paper_create(
-            &conn,
-            PaperCreateInput {
-                project_id: Some(proj.id.clone()),
-                title: "FlashAttention-2".to_string(),
-                year: Some(2023),
-                venue: Some("ICLR".to_string()),
-                ..Default::default()
-            },
+        let proj_id = "proj_tldr_1".to_string();
+        let paper_id = "paper_tldr_1".to_string();
+        conn.execute(
+            "INSERT INTO research_project (id, title, field, description, tags_json, status, created_at, updated_at)
+             VALUES (?1, 'Transformer Scaling Project', 'NLP', 'Study attention efficiency', '[]', 'active', ?2, ?2)",
+            params![&proj_id, now],
         )
         .unwrap();
 
-        let tldr = PaperTldrCard {
-            research_question: "How to improve GPU occupancy of IO-aware attention?".to_string(),
-            core_hypothesis: "Parallelizing over sequence length reduces non-matmul FLOPs."
-                .to_string(),
-            methodology: "Work partitioning across thread blocks and warps.".to_string(),
-            datasets_and_baselines: vec!["GPT-3 1.3B vs FlashAttention-1".to_string()],
-            key_findings: vec!["2x speedup over FlashAttention-1 on A100.".to_string()],
-            novelty: vec!["Split-Q warp partitioning".to_string()],
-            limitations: vec!["Hardware-specific SRAM sizing".to_string()],
-            code_and_data_links: vec!["https://github.com/Dao-AILab/flash-attention".to_string()],
-            generated_at: now_millis(),
-        };
-        let repro = vec![
-            ReproChecklistItem {
-                id: "r1".to_string(),
-                category: "Code".to_string(),
-                item: "Official CUDA kernel repository linked".to_string(),
-                status: "verified".to_string(),
-                checked: true,
-                evidence_citation: Some("p.2".to_string()),
+        let tldr_json = serde_json::json!({
+            "researchQuestion": "How to improve GPU occupancy of IO-aware attention?",
+            "coreHypothesis": "Parallelizing over sequence length reduces non-matmul FLOPs.",
+            "methodology": "Work partitioning across thread blocks and warps.",
+            "datasetsAndBaselines": ["GPT-3 1.3B vs FlashAttention-1"],
+            "keyFindings": ["2x speedup over FlashAttention-1 on A100."],
+            "novelty": ["Split-Q warp partitioning"],
+            "limitations": ["Hardware-specific SRAM sizing"],
+            "codeAndDataLinks": ["https://github.com/Dao-AILab/flash-attention"],
+            "generatedAt": now,
+        })
+        .to_string();
+        let repro_json = serde_json::json!([
+            {
+                "id": "r1",
+                "category": "Code",
+                "item": "Official CUDA kernel repository linked",
+                "status": "verified",
+                "checked": true,
+                "evidenceCitation": "p.2"
             },
-            ReproChecklistItem {
-                id: "r2".to_string(),
-                category: "Hardware".to_string(),
-                item: "A100 80GB benchmark specs reported".to_string(),
-                status: "missing".to_string(),
-                checked: false,
-                evidence_citation: None,
-            },
-        ];
+            {
+                "id": "r2",
+                "category": "Hardware",
+                "item": "A100 80GB benchmark specs reported",
+                "status": "missing",
+                "checked": false,
+                "evidenceCitation": null
+            }
+        ])
+        .to_string();
 
-        research_paper_update(
-            &conn,
-            PaperUpdateInput {
-                id: paper.id.clone(),
-                tldr_json: Some(serde_json::to_string(&tldr).unwrap()),
-                repro_checklist_json: Some(serde_json::to_string(&repro).unwrap()),
-                ..Default::default()
-            },
+        conn.execute(
+            "INSERT INTO paper (id, title, authors_json, year, venue, tldr_json, repro_checklist_json, created_at, updated_at)
+             VALUES (?1, 'FlashAttention-2', '[]', 2023, 'ICLR', ?2, ?3, ?4, ?4)",
+            params![&paper_id, &tldr_json, &repro_json, now],
         )
         .unwrap();
-
-        research_note_upsert(
-            &conn,
-            PaperNoteUpsertInput {
-                id: None,
-                paper_id: paper.id.clone(),
-                page_number: Some(4),
-                quote_text: Some("Reduce shared memory reads/writes".to_string()),
-                content_md: "KEY_INSIGHT_WARP_SPLIT avoids inter-warp communication.".to_string(),
-                note_kind: Some(PaperNoteKind::Method),
-            },
+        conn.execute(
+            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+             VALUES (?1, ?2, 'related', ?3)",
+            params![&proj_id, &paper_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO paper_note (id, paper_id, page_number, quote_text, content_md, note_kind, created_at, updated_at)
+             VALUES ('note_tldr_1', ?1, 4, 'Reduce shared memory reads/writes', 'KEY_INSIGHT_WARP_SPLIT avoids inter-warp communication.', 'method', ?2, ?2)",
+            params![&paper_id, now],
         )
         .unwrap();
 
@@ -1969,7 +2052,7 @@ mod addon_tests {
             &conn,
             CreateTutorSessionInput {
                 scope_type: Some("paper".to_string()),
-                scope_id: Some(paper.id.clone()),
+                scope_id: Some(paper_id.clone()),
                 ..Default::default()
             },
         )
@@ -1978,7 +2061,7 @@ mod addon_tests {
             &conn,
             CreateTutorSessionInput {
                 scope_type: Some("research_project".to_string()),
-                scope_id: Some(proj.id.clone()),
+                scope_id: Some(proj_id.clone()),
                 ..Default::default()
             },
         )
@@ -2059,19 +2142,15 @@ mod addon_tests {
         {
             let conn = state.db.lock().unwrap();
             for i in 0..25 {
-                research_note_upsert(
-                    &conn,
-                    PaperNoteUpsertInput {
-                        id: None,
-                        paper_id: paper.id.clone(),
-                        page_number: Some(i + 5),
-                        quote_text: None,
-                        content_md: format!(
-                            "VERBOSE_NOTE_{i:02}: {}",
-                            "detailed analysis of memory hierarchy and warp scheduling ".repeat(6)
-                        ),
-                        note_kind: Some(PaperNoteKind::Insight),
-                    },
+                let note_id = format!("verbose_note_{i:02}");
+                let body = format!(
+                    "VERBOSE_NOTE_{i:02}: {}",
+                    "detailed analysis of memory hierarchy and warp scheduling ".repeat(6)
+                );
+                conn.execute(
+                    "INSERT INTO paper_note (id, paper_id, page_number, quote_text, content_md, note_kind, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, NULL, ?4, 'insight', ?5, ?5)",
+                    params![note_id, &paper_id, i + 5, body, now + i as i64 + 1],
                 )
                 .unwrap();
             }
@@ -2128,7 +2207,7 @@ mod addon_tests {
                 crate::tutor::memory::AgentMemoryUpsertInput {
                     id: None,
                     scope_kind: "research_project".to_string(),
-                    scope_id: Some(proj.id.clone()),
+                    scope_id: Some(proj_id.clone()),
                     category: Some("hypothesis".to_string()),
                     memory_key: Some("warp_hypothesis".to_string()),
                     content: "PROJECT_MEM_WARP_HYPOTHESIS_ACTIVE".to_string(),

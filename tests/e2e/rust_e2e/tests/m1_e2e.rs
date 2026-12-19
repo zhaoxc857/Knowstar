@@ -1,4 +1,3 @@
-#![cfg(feature = "m1")]
 //! M1 Rust Backend E2E Tests (M1-01, M1-03-4, M1-05, M1-06, M1-08, M1-09, M1-10).
 //!
 //! Activated under `--mode m1_rust` or `--mode full` against the live M3 backend.
@@ -49,7 +48,7 @@ fn setup_m1_state() -> (tempfile::TempDir, Arc<AppState>) {
     let data_dir = dir.path().join("app_data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),

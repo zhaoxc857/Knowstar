@@ -27,10 +27,8 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::BridgePatch;
 
-#[cfg(any(feature = "m2_b", feature = "m2"))]
 mod m2_impl {
     use super::*;
-    #[cfg(feature = "m2_d")]
     use knowstar_lib::export::{
         ExportArtifactRequest, ExportFormat, export_artifact, export_check_tools,
     };
@@ -275,7 +273,6 @@ mod m2_impl {
         Ok(img_path)
     }
 
-    #[cfg(feature = "m2_d")]
     async fn write_exports(
         state: &Arc<AppState>,
         out_dir: &Path,
@@ -870,7 +867,6 @@ mod m2_impl {
                     }),
                 );
             }
-            #[cfg(feature = "m2_d")]
             "T3-M2-12" => {
                 Mock::given(method("POST"))
                     .and(path("/chat/completions"))
@@ -961,10 +957,6 @@ mod m2_impl {
                     serde_json::json!(missing_err.code),
                 );
             }
-            #[cfg(not(feature = "m2_d"))]
-            "T3-M2-12" => {
-                return Err("Scenario T3-M2-12 requires `--features m2_d`".to_string());
-            }
             _ => {
                 let png_path = write_sample_png(&state.data_dir)?;
                 let doc = format!(
@@ -1041,22 +1033,14 @@ mod m2_impl {
                 }
 
                 if matches!(scenario, "T3-M2-09" | "T3-M2-10" | "T3-M2-11") {
-                    #[cfg(feature = "m2_d")]
-                    {
-                        let exports = write_exports(
-                            state,
-                            &state.data_dir.join("exports"),
-                            scenario,
-                            &[aid],
-                        )
-                        .await?;
-                        patch.export_paths = Some(exports);
-                    }
-                    #[cfg(not(feature = "m2_d"))]
-                    {
-                        let _ = aid;
-                        return Err(format!("Scenario {scenario} requires `--features m2_d`"));
-                    }
+                    let exports = write_exports(
+                        state,
+                        &state.data_dir.join("exports"),
+                        scenario,
+                        &[aid],
+                    )
+                    .await?;
+                    patch.export_paths = Some(exports);
                 }
             }
         }
@@ -1239,7 +1223,6 @@ mod m2_impl {
                     }),
                 );
             }
-            #[cfg(feature = "m2_d")]
             "T4-M2-03" | "T4-M2-06" => {
                 let png_path = write_sample_png(&state.data_dir)?;
                 let bilingual_md = format!(
@@ -1307,10 +1290,6 @@ mod m2_impl {
                 )
                 .await?;
                 patch.export_paths = Some(exports);
-            }
-            #[cfg(not(feature = "m2_d"))]
-            "T4-M2-03" | "T4-M2-06" => {
-                return Err(format!("Scenario {scenario} requires `--features m2_d`"));
             }
             "T4-M2-04" => {
                 let kp_json = serde_json::json!({
@@ -1471,16 +1450,5 @@ pub(crate) async fn run_scenario(
     fixtures: &HashMap<String, PathBuf>,
     patch: &mut BridgePatch,
 ) -> Result<bool, String> {
-    #[cfg(any(feature = "m2_b", feature = "m2"))]
-    {
-        m2_impl::run(scenario, state, fixtures, patch).await
-    }
-    #[cfg(not(any(feature = "m2_b", feature = "m2")))]
-    {
-        let _ = (state, fixtures, patch);
-        if scenario.starts_with("T3-M2-") || scenario.starts_with("T4-M2-") {
-            return Err(format!("Scenario {scenario} requires `--features m2_b` or `m2`"));
-        }
-        Ok(false)
-    }
+    m2_impl::run(scenario, state, fixtures, patch).await
 }

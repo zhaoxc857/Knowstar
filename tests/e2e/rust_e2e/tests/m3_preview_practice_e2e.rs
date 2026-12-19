@@ -1,4 +1,3 @@
-#![cfg(feature = "m3_a")]
 //! M3-A Rust Backend E2E Tests: M3-01 (0004_m3.sql), M3-02 (Stage 1 Preview), M3-03 (Stage 3 Practice).
 //!
 //! Activated under `--features m3_a`. Uses `PROJECT.md § Interface Contracts` public APIs:
@@ -44,7 +43,7 @@ fn setup_m3a_state() -> (tempfile::TempDir, Arc<AppState>) {
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),

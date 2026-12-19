@@ -1,4 +1,3 @@
-#![cfg(feature = "m4")]
 //! M4 Contextual AI Tutor E2E Tests (Tiers 1 & 2).
 //!
 //! Covers migrations, session CRUD/cascade, auto-titling, multi-turn history,
@@ -129,7 +128,7 @@ fn setup_m4_state(fail_embed: bool) -> (tempfile::TempDir, Arc<AppState>, Seeded
     let mut conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     let fx = seed_fixtures(&mut conn);
 
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig::no_retry(),

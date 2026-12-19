@@ -147,7 +147,7 @@ async fn execute_retrieve_step_prioritizes_kp_ids_honors_sections_and_caps_conte
     )
     .unwrap();
 
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let state = Arc::new(AppState {
         db: std::sync::Mutex::new(conn),
         secrets: Arc::new(secrets),
@@ -258,7 +258,7 @@ async fn execute_retrieve_step_interleaves_multi_material_under_small_context_wi
         .unwrap();
     }
 
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let state = Arc::new(AppState {
         db: std::sync::Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),
@@ -378,7 +378,7 @@ async fn execute_retrieve_step_with_query_interleaves_multi_material_under_small
         .unwrap();
     }
 
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let state = Arc::new(AppState {
         db: std::sync::Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),
@@ -588,7 +588,7 @@ async fn execute_retrieve_step_plan_scope_with_query_hits_cross_course_and_exclu
     )
     .unwrap();
 
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let state = Arc::new(AppState {
         db: std::sync::Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),
@@ -1133,7 +1133,7 @@ async fn retrieve_query_honors_section_subtree_and_persistence_enforces_scope_bo
     assert_eq!(updated_mis, 0);
 
     // 3. execute_retrieve_step with query + scope.sections=['sec_1'] + include_neighbors=true
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let state = Arc::new(AppState {
         db: std::sync::Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),

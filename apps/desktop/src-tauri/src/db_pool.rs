@@ -644,7 +644,7 @@ mod tests {
             )
             .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let file_state = Arc::new(AppState {
             db: Mutex::new(file_conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -765,7 +765,7 @@ mod tests {
         drop(read_pool);
 
         // 2. Lazy auto-detection on file-backed AppState without explicit init_read_pool
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

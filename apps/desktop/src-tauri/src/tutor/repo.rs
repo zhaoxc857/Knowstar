@@ -197,20 +197,34 @@ pub fn validate_session_scope_and_refs(
             let pid = scope_id
                 .as_deref()
                 .ok_or_else(|| AppError::invalid_input("scopeId is required for paper scope"))?;
-            let paper = crate::research::research_paper_get(conn, pid)?;
-            scope_id = Some(paper.id.clone());
+            let (paper_id, paper_title, paper_material_id): (String, String, Option<String>) = conn
+                .query_row(
+                    "SELECT id, title, material_id FROM paper WHERE id = ?1 AND deleted_at IS NULL",
+                    [pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or_else(|| AppError::paper_not_found(pid))?;
+            scope_id = Some(paper_id);
             if material_id.is_none() {
-                material_id = paper.material_id.clone();
+                material_id = paper_material_id;
             }
-            derived_title = Some(paper.title);
+            derived_title = Some(paper_title);
         }
         "research_project" => {
             let proj_id = scope_id.as_deref().ok_or_else(|| {
                 AppError::invalid_input("scopeId is required for research_project scope")
             })?;
-            let proj = crate::research::research_project_get(conn, proj_id)?;
-            scope_id = Some(proj.id.clone());
-            derived_title = Some(proj.title);
+            let (rp_id, rp_title): (String, String) = conn
+                .query_row(
+                    "SELECT id, title FROM research_project WHERE id = ?1 AND deleted_at IS NULL",
+                    [proj_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| AppError::research_project_not_found(proj_id))?;
+            scope_id = Some(rp_id);
+            derived_title = Some(rp_title);
         }
         _ => {}
     }
@@ -1275,25 +1289,25 @@ mod tests {
     #[test]
     fn save_tutor_to_note_preserves_research_scope_metadata_and_stage() {
         let conn = open_memory().unwrap();
-        let proj = crate::research::research_project_upsert(
-            &conn,
-            crate::research::ResearchProjectInput {
-                id: None,
-                title: "LLM Agents".to_string(),
-                description: None,
-                field: None,
-                tags: None,
-                status: None,
-            },
+        let now = now_millis();
+        let proj_id = "proj_tutor_note_1".to_string();
+        let paper_id = "paper_tutor_note_1".to_string();
+        conn.execute(
+            "INSERT INTO research_project (id, title, tags_json, status, created_at, updated_at)
+             VALUES (?1, 'LLM Agents', '[]', 'active', ?2, ?2)",
+            params![&proj_id, now],
         )
         .unwrap();
-        let paper = crate::research::research_paper_create(
-            &conn,
-            crate::research::PaperCreateInput {
-                project_id: Some(proj.id.clone()),
-                title: "ReAct".to_string(),
-                ..Default::default()
-            },
+        conn.execute(
+            "INSERT INTO paper (id, title, authors_json, created_at, updated_at)
+             VALUES (?1, 'ReAct', '[]', ?2, ?2)",
+            params![&paper_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+             VALUES (?1, ?2, 'related', ?3)",
+            params![&proj_id, &paper_id, now],
         )
         .unwrap();
 
@@ -1301,7 +1315,7 @@ mod tests {
             &conn,
             CreateTutorSessionInput {
                 scope_type: Some("paper".to_string()),
-                scope_id: Some(paper.id.clone()),
+                scope_id: Some(paper_id.clone()),
                 material_id: None,
                 kp_id: None,
                 mistake_id: None,
@@ -1337,13 +1351,13 @@ mod tests {
         .unwrap();
         assert_eq!(paper_note.summary.stage, "research");
         let meta: serde_json::Value = serde_json::from_str(&paper_note.metadata_json).unwrap();
-        assert_eq!(meta["paperId"].as_str(), Some(paper.id.as_str()));
+        assert_eq!(meta["paperId"].as_str(), Some(paper_id.as_str()));
 
         let proj_sess = tutor_session_create(
             &conn,
             CreateTutorSessionInput {
                 scope_type: Some("research_project".to_string()),
-                scope_id: Some(proj.id.clone()),
+                scope_id: Some(proj_id.clone()),
                 material_id: None,
                 kp_id: None,
                 mistake_id: None,
@@ -1379,10 +1393,10 @@ mod tests {
         .unwrap();
         assert_eq!(proj_note.summary.stage, "research");
         let proj_meta: serde_json::Value = serde_json::from_str(&proj_note.metadata_json).unwrap();
-        assert_eq!(proj_meta["researchProjectId"].as_str(), Some(proj.id.as_str()));
+        assert_eq!(proj_meta["researchProjectId"].as_str(), Some(proj_id.as_str()));
 
         // Research artifacts list surfaces saved research tutor notes cleanly
-        let listed = crate::tasks::research_artifacts_list(&conn, Some(&proj.id), None).unwrap();
+        let listed = crate::tasks::research_artifacts_list(&conn, Some(&proj_id), None).unwrap();
         assert!(listed.iter().any(|a| a.id == paper_note.summary.id));
         assert!(listed.iter().any(|a| a.id == proj_note.summary.id));
     }

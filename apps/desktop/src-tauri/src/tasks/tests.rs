@@ -41,7 +41,7 @@ use crate::tasks::{
 };
 
 fn build_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let gateway = LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig {

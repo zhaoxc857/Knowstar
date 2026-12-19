@@ -36,8 +36,6 @@ def _run_m4_driver(
         "run",
         "--manifest-path",
         str(RUST_MANIFEST),
-        "--features",
-        "m4",
         "--bin",
         "ks_e2e_driver",
         "--",

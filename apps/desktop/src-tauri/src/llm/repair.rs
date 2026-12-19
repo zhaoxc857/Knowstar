@@ -939,7 +939,7 @@ mod tests {
 
     fn make_provider(uri: &str) -> Arc<dyn ChatProvider> {
         let gateway = LlmGateway::with_transport(
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             RetryConfig::no_retry(),
             5,
         );
@@ -1199,7 +1199,7 @@ Trailing {extra} note."#;
             .await;
 
         let gateway = LlmGateway::with_transport(
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             RetryConfig::no_retry(),
             5,
         );

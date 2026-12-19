@@ -273,7 +273,7 @@ pub async fn validate_and_resolve_url(
 }
 
 pub(crate) fn build_pinned_client(host: &str, addrs: &[SocketAddr]) -> AppResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(15))
@@ -896,7 +896,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

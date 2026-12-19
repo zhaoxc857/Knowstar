@@ -1,4 +1,3 @@
-#![cfg(feature = "m2_d")]
 //! M2-D Rust E2E Tests: Markdown Export (M2-12), DOCX Export (M2-13),
 //! PDF Export via Pandoc + Typst (M2-14), and Binary Discovery & IPC Contracts (M2-15).
 //!
@@ -52,7 +51,7 @@ fn setup_m2d_state() -> (tempfile::TempDir, Arc<AppState>) {
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig::no_retry(),

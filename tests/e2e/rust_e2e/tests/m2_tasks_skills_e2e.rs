@@ -1,4 +1,3 @@
-#![cfg(feature = "m2_b")]
 //! M2-B Rust E2E Tests: M2 DB Schema (M2-03), Skill YAML & MiniJinja Templates (M2-04),
 //! Skill Step Executor & `when` Conditions (M2-05), Built-in Skills (M2-06),
 //! Persistent Task Engine & Breakpoint Resume (M2-07), Cost Estimator & Usage (M2-08),
@@ -53,7 +52,7 @@ fn setup_m2b_state() -> (tempfile::TempDir, Arc<AppState>) {
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig::no_retry(),

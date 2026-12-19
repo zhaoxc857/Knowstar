@@ -1954,7 +1954,7 @@ pub(crate) async fn research_zotero_push_papers_to_endpoint(
     };
     let fallback_ris = ris_res.content;
 
-    let client = reqwest::Client::builder()
+    let client = crate::http_client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(2500))
@@ -2096,7 +2096,7 @@ mod tests {
 
         let data_dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2286,7 +2286,7 @@ mod tests {
         let data_dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
         seed_zotero_pdf_cache(&conn, live_bytes, "Live Zotero PDF");
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2385,7 +2385,7 @@ mod tests {
         let data_dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
         seed_zotero_pdf_cache(&conn, pdf_bytes, "Paywalled Bib Paper");
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2492,7 +2492,7 @@ mod tests {
         .unwrap();
         assert!(existing.is_open_access);
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2633,7 +2633,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2765,7 +2765,7 @@ mod tests {
 
         let data_dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3156,7 +3156,7 @@ mod tests {
             },
         )
         .unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

@@ -2679,7 +2679,7 @@ mod tests {
     }
 
     fn make_test_state(data_dir: &Path, sidecar: Arc<dyn SidecarClient>) -> Arc<AppState> {
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         Arc::new(AppState {
             db: Mutex::new(open_memory().unwrap()),
             secrets: Arc::new(MemoryStore::new()),

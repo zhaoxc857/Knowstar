@@ -2236,7 +2236,7 @@ mod tests {
     use crate::sidecar::SidecarManager;
 
     fn make_state(conn: rusqlite::Connection, data_dir: &std::path::Path) -> Arc<AppState> {
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

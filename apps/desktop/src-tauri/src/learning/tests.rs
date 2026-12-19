@@ -121,7 +121,7 @@ fn build_state_with_sidecar(
     data_dir: &Path,
     sidecar: Arc<dyn SidecarClient>,
 ) -> Arc<AppState> {
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let gateway = LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig {
@@ -1264,7 +1264,7 @@ async fn multi_kp_wrong_attempt_updates_all_linked_kp_open_mistake_counts() {
     )
     .unwrap();
 
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
         secrets: Arc::new(MemoryStore::new()),

@@ -2188,7 +2188,7 @@ mod tests {
     }
 
     fn build_test_app_state(conn: Connection, data_dir: PathBuf) -> AppState {
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let llm = std::sync::Arc::new(crate::llm::gateway::LlmGateway::new(http.clone()));
         AppState {
             db: std::sync::Mutex::new(conn),

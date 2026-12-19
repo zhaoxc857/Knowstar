@@ -1,4 +1,3 @@
-#![cfg(feature = "m2_a")]
 //! M2-A Rust E2E Tests: LLM Gateway (`Transport`, `ChatProvider`, retry/rate-limit, JSON repair)
 //! and `AnthropicProvider` / `GeminiProvider` + `ProviderKind` DB/usage integration.
 
@@ -58,7 +57,7 @@ impl Respond for SequenceResponder {
 
 fn fast_gateway() -> LlmGateway {
     LlmGateway::with_transport(
-        Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+        Arc::new(DirectHttpTransport::new(knowstar_lib::http_client())),
         RetryConfig {
             max_retries: 3,
             base_delay: Duration::from_millis(10),
@@ -84,7 +83,7 @@ fn make_anthropic(uri: &str, retry: RetryConfig) -> AnthropicProvider {
         uri.to_string(),
         "sk-ant-e2e".to_string(),
         HashMap::new(),
-        Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+        Arc::new(DirectHttpTransport::new(knowstar_lib::http_client())),
         Arc::new(Semaphore::new(4)),
         retry,
     )
@@ -96,7 +95,7 @@ fn make_gemini(uri: &str, retry: RetryConfig) -> GeminiProvider {
         uri.to_string(),
         "AIza-e2e".to_string(),
         HashMap::new(),
-        Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+        Arc::new(DirectHttpTransport::new(knowstar_lib::http_client())),
         Arc::new(Semaphore::new(4)),
         retry,
     )
@@ -255,7 +254,7 @@ async fn t1_m2_01_3_per_provider_semaphore_concurrency_limit() {
         .await;
 
     let gw = LlmGateway::with_transport(
-        Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+        Arc::new(DirectHttpTransport::new(knowstar_lib::http_client())),
         RetryConfig::no_retry(),
         2,
     );
@@ -510,7 +509,7 @@ async fn t2_m2_01_1_cancel_mid_backoff_returns_cancelled() {
         .await;
 
     let gw = LlmGateway::with_transport(
-        Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+        Arc::new(DirectHttpTransport::new(knowstar_lib::http_client())),
         RetryConfig {
             max_retries: 3,
             base_delay: Duration::from_secs(5),
@@ -680,7 +679,7 @@ fn t2_m2_01_4_extract_json_str_fenced_with_braces_and_backticks_in_strings() {
 #[tokio::test]
 async fn t2_m2_01_5_semaphore_cancellation_while_waiting_for_permit() {
     let gw = LlmGateway::with_transport(
-        Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+        Arc::new(DirectHttpTransport::new(knowstar_lib::http_client())),
         RetryConfig::no_retry(),
         1,
     );

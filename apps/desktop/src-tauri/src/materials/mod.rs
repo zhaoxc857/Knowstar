@@ -2710,7 +2710,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

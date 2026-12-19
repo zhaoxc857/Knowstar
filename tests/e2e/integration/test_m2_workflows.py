@@ -39,8 +39,6 @@ def _run_m2_driver(
         "run",
         "--manifest-path",
         str(RUST_MANIFEST),
-        "--features",
-        features,
         "--bin",
         "ks_e2e_driver",
         "--",

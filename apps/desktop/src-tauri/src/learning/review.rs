@@ -1,14 +1,277 @@
 use std::collections::BTreeMap;
 
-use fsrs::{FSRS, MemoryState};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::now_millis;
+use crate::db::{RESEARCH_LIBRARY_COURSE_ID, now_millis};
 use crate::error::{AppError, AppResult};
 
 const DESIRED_RETENTION: f32 = 0.9;
+
+/// Pure-Rust FSRS-7 default-parameter inference engine (exact numerical parity with `fsrs` 7.0.0).
+mod fsrs7 {
+    const S_MIN: f32 = 0.0001;
+    const S_MAX: f32 = 36_500.0;
+    const D_MIN: f32 = 1.0;
+    const D_MAX: f32 = 10.0;
+    const DR_MIN: f32 = 0.0001;
+    const DR_MAX: f32 = 0.9999;
+    const MIN_T: f32 = 1.0 / 86_400.0;
+    const INTERVAL_NEWTON_ITERS: usize = 7;
+    const BISECTION_ITERS: usize = 50;
+
+    const W: [f32; 34] = [
+        0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024,
+        0.5999, 0.8146, 0.6398, 1.0, 1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162,
+        1.0869, 0.1567, 0.0801, 0.2421, 0.9464, 0.1433, 0.7145, 0.0, 0.5667, 0.3734, 0.5333,
+        0.3048,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct MemoryState {
+        pub stability: f32,
+        pub difficulty: f32,
+        pub stability_fast: f32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ItemState {
+        pub memory: MemoryState,
+        pub interval: f32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct NextStates {
+        pub again: ItemState,
+        pub hard: ItemState,
+        pub good: ItemState,
+        pub easy: ItemState,
+    }
+
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Fsrs;
+
+    fn init_difficulty(rating: usize) -> f32 {
+        W[4] - (W[5] * (rating - 1) as f32).exp() + 1.0
+    }
+
+    fn next_difficulty(d: f32, rating: usize, retention: f32) -> f32 {
+        let rating = rating.clamp(1, 4);
+        let mut delta_d = -W[6] * (rating as f32 - 3.0);
+        if rating == 1 {
+            delta_d *= retention + 0.1;
+        }
+        let new_d = d + (10.0 - d) * delta_d / 9.0;
+        (init_difficulty(4) * 0.01 + new_d * 0.99).clamp(D_MIN, D_MAX)
+    }
+
+    fn stability_for_set(
+        last_s: f32,
+        last_d: f32,
+        retrievability: f32,
+        rating: usize,
+        start: usize,
+    ) -> f32 {
+        let rating = rating.clamp(1, 4);
+        let hard_penalty = if rating == 2 { W[start + 6] } else { 1.0 };
+        let easy_bonus = if rating == 4 { W[start + 7] } else { 1.0 };
+        let new_s_fail = W[start + 3]
+            * ((last_s + 1.0).powf(W[start + 4]) - 1.0)
+            * ((1.0 - retrievability) * W[start + 5]).exp();
+        let pls = last_s.min(new_s_fail);
+        let sinc = (W[start] - 1.5).exp()
+            * (11.0 - last_d)
+            * last_s.powf(-W[start + 1])
+            * (((1.0 - retrievability) * W[start + 2]).exp() - 1.0)
+            * hard_penalty
+            * easy_bonus
+            + 1.0;
+        let new_s_success = pls.max(last_s * sinc);
+        if rating > 1 { new_s_success } else { pls }.clamp(S_MIN, S_MAX)
+    }
+
+    fn fast_component_recall(t: f32, s_fast: f32) -> f32 {
+        let t = t.max(0.0);
+        let s_fast = s_fast.clamp(S_MIN, S_MAX);
+        let decay1 = -(W[23] * s_fast.powf(W[33] - 0.3)).clamp(0.01, 0.95);
+        let factor1 = ((W[25].ln() / decay1).min(60.0)).exp() - 1.0;
+        (1.0 + factor1 * (t / s_fast)).powf(decay1)
+    }
+
+    fn forgetting_curve(t: f32, state: MemoryState) -> f32 {
+        let t = t.max(0.0);
+        let s = state.stability.max(S_MIN);
+        let s_fast = state.stability_fast.max(S_MIN);
+        let d = state.difficulty.clamp(D_MIN, D_MAX);
+
+        let decay1 = -(W[23] * s_fast.powf(W[33] - 0.3)).clamp(0.01, 0.95);
+        let factor1 = ((W[25].ln() / decay1).min(60.0)).exp() - 1.0;
+        let r1 = (1.0 + factor1 * (t / s_fast)).powf(decay1);
+
+        let decay2 = -W[24].clamp(0.01, 0.95);
+        let factor2 = W[26].powf(1.0 / decay2) - 1.0;
+        let d_timescale = ((d - 5.0) * (W[32] - 0.3)).exp();
+        let r2 = (1.0 + factor2 * d_timescale * (t / s)).powf(decay2);
+
+        let weight1 = W[27] * s_fast.powf(-W[29]);
+        let weight2 = W[28] * s.powf(W[30]) * ((d - 5.0) * (W[31] - 0.5)).exp();
+        let retention = (weight1 * r1 + weight2 * r2) / (weight1 + weight2);
+        retention.mul_add(1.0 - 2e-5, 1e-5)
+    }
+
+    fn forgetting_curve_and_derivative(t: f32, state: MemoryState) -> (f32, f32) {
+        let t = t.max(0.0);
+        let s = state.stability.max(S_MIN);
+        let s_fast = state.stability_fast.max(S_MIN);
+        let d = state.difficulty.clamp(D_MIN, D_MAX);
+
+        let decay1 = -(W[23] * s_fast.powf(W[33] - 0.3)).clamp(0.01, 0.95);
+        let factor1 = ((W[25].ln() / decay1).min(60.0)).exp() - 1.0;
+        let b1 = 1.0 + factor1 * (t / s_fast);
+        let r1 = b1.powf(decay1);
+        let dr1_dt = decay1 * b1.powf(decay1 - 1.0) * factor1 / s_fast;
+
+        let decay2 = -W[24].clamp(0.01, 0.95);
+        let factor2 = W[26].powf(1.0 / decay2) - 1.0;
+        let d_timescale = ((d - 5.0) * (W[32] - 0.3)).exp();
+        let b2 = 1.0 + factor2 * d_timescale * (t / s);
+        let r2 = b2.powf(decay2);
+        let dr2_dt = decay2 * b2.powf(decay2 - 1.0) * factor2 * d_timescale / s;
+
+        let weight1 = W[27] * s_fast.powf(-W[29]);
+        let weight2 = W[28] * s.powf(W[30]) * ((d - 5.0) * (W[31] - 0.5)).exp();
+        let weight_sum = (weight1 + weight2).max(1e-9);
+        let retention = (weight1 * r1 + weight2 * r2) / weight_sum;
+        let derivative = (weight1 * dr1_dt + weight2 * dr2_dt) / weight_sum;
+        (retention.mul_add(1.0 - 2e-5, 1e-5), derivative * (1.0 - 2e-5))
+    }
+
+    fn next_interval_bisection(state: MemoryState, desired_retention: f32) -> f32 {
+        let desired_retention = desired_retention.clamp(DR_MIN, DR_MAX);
+        if desired_retention >= DR_MAX {
+            return 0.0;
+        }
+        let mut low = 0.0;
+        let mut high = state.stability.max(state.stability_fast).max(1.0);
+        while forgetting_curve(high, state) > desired_retention && high < S_MAX {
+            high = (high * 2.0).min(S_MAX);
+        }
+        for _ in 0..BISECTION_ITERS {
+            let mid = (low + high) * 0.5;
+            if forgetting_curve(mid, state) > desired_retention {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        ((low + high) * 0.5).clamp(0.0, S_MAX)
+    }
+
+    fn next_interval_for_state(state: MemoryState, desired_retention: f32) -> f32 {
+        let desired_retention = desired_retention.clamp(DR_MIN, DR_MAX);
+        if desired_retention >= DR_MAX {
+            return 0.0;
+        }
+        let state = MemoryState {
+            stability: state.stability.clamp(S_MIN, S_MAX),
+            difficulty: state.difficulty.clamp(D_MIN, D_MAX),
+            stability_fast: state.stability_fast.clamp(S_MIN, S_MAX),
+        };
+        let min_log_t = MIN_T.ln();
+        let max_log_t = S_MAX.ln();
+        let mut log_t = state.stability.max(state.stability_fast).max(MIN_T).ln();
+        for _ in 0..INTERVAL_NEWTON_ITERS {
+            log_t = log_t.clamp(min_log_t, max_log_t);
+            let t = log_t.exp().clamp(MIN_T, S_MAX);
+            let (retrievability, derivative) = forgetting_curve_and_derivative(t, state);
+            let df_du = (derivative * t).min(-1e-12);
+            let step = ((retrievability - desired_retention) / df_du).clamp(-4.0, 4.0);
+            log_t -= step;
+            if !log_t.is_finite() {
+                return next_interval_bisection(state, desired_retention);
+            }
+        }
+        let interval = log_t.exp().clamp(0.0, S_MAX);
+        let retrievability = forgetting_curve(interval, state);
+        if retrievability.is_finite() && (retrievability - desired_retention).abs() <= 1e-3 {
+            interval
+        } else {
+            next_interval_bisection(state, desired_retention)
+        }
+    }
+
+    fn step(delta_t: f32, rating: usize, state: MemoryState, is_first: bool) -> MemoryState {
+        let rating = rating.clamp(1, 4);
+        if is_first && state.stability == 0.0 {
+            let stability = W[rating - 1].clamp(S_MIN, S_MAX);
+            return MemoryState {
+                stability,
+                difficulty: init_difficulty(rating).clamp(D_MIN, D_MAX),
+                stability_fast: (stability * 0.8).clamp(S_MIN, S_MAX),
+            };
+        }
+        let last = MemoryState {
+            stability: state.stability.clamp(S_MIN, S_MAX),
+            difficulty: state.difficulty.clamp(D_MIN, D_MAX),
+            stability_fast: state.stability_fast.clamp(S_MIN, S_MAX),
+        };
+        let delta_t = delta_t.max(0.0);
+        let retrievability = forgetting_curve(delta_t, last);
+        let new_s_slow = stability_for_set(last.stability, last.difficulty, retrievability, rating, 7);
+        let r_fast = fast_component_recall(delta_t, last.stability_fast);
+        let mut new_s_fast = stability_for_set(last.stability_fast, last.difficulty, r_fast, rating, 15);
+        if rating == 1 {
+            new_s_fast = new_s_fast.min(new_s_slow * 0.8);
+        }
+        let new_d = next_difficulty(last.difficulty, rating, retrievability);
+        MemoryState {
+            stability: new_s_slow,
+            difficulty: new_d,
+            stability_fast: new_s_fast.clamp(S_MIN, S_MAX),
+        }
+    }
+
+    impl Fsrs {
+        pub fn next_states_with_elapsed_days(
+            &self,
+            current_memory_state: Option<MemoryState>,
+            desired_retention: f32,
+            days_elapsed: f32,
+        ) -> Result<NextStates, &'static str> {
+            let (base, is_first) = match current_memory_state {
+                Some(s) => (s, false),
+                None => (
+                    MemoryState {
+                        stability: 0.0,
+                        difficulty: 0.0,
+                        stability_fast: 0.0,
+                    },
+                    true,
+                ),
+            };
+            let eval = |rating: usize| -> Result<ItemState, &'static str> {
+                let memory = step(days_elapsed, rating, base, is_first);
+                if !memory.stability.is_finite()
+                    || !memory.difficulty.is_finite()
+                    || !memory.stability_fast.is_finite()
+                {
+                    return Err("invalid FSRS memory state");
+                }
+                let interval = next_interval_for_state(memory, desired_retention);
+                Ok(ItemState { memory, interval })
+            };
+            Ok(NextStates {
+                again: eval(1)?,
+                hard: eval(2)?,
+                good: eval(3)?,
+                easy: eval(4)?,
+            })
+        }
+    }
+}
+
+use fsrs7::{Fsrs as FSRS, MemoryState};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -254,7 +517,7 @@ pub fn review_due_cards(
         clauses.join(" AND ")
     );
 
-    let fsrs = FSRS::default();
+    let fsrs = FSRS;
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(bind), |r| {
         Ok(RawReviewCard {
@@ -351,7 +614,7 @@ pub fn review_submit_rating(
     let now = now_millis();
     let elapsed_days = compute_elapsed_days(card.last_review_at, now);
 
-    let fsrs = FSRS::default();
+    let fsrs = FSRS;
     let prev_state = memory_state_for_card(card.reps, card.stability, card.difficulty);
     let next_states = fsrs
         .next_states_with_elapsed_days(prev_state, DESIRED_RETENTION, elapsed_days as f32)
@@ -545,7 +808,7 @@ fn resolve_course_id_for_flashcard(
     kp_id: Option<&str>,
 ) -> AppResult<String> {
     if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        if cid == RESEARCH_LIBRARY_COURSE_ID {
             return Err(AppError::invalid_input(
                 "Cannot create flashcards in system Research Library container; select a study course",
             ));
@@ -582,7 +845,7 @@ fn resolve_course_id_for_flashcard(
         return match row {
             None => Err(AppError::material_not_found(mid)),
             Some((cid, is_implicit))
-                if is_implicit == 2 || cid == crate::research::RESEARCH_LIBRARY_COURSE_ID =>
+                if is_implicit == 2 || cid == RESEARCH_LIBRARY_COURSE_ID =>
             {
                 Err(AppError::invalid_input(
                     "Cannot create flashcards directly from Research Library PDF without selecting a study course",
@@ -609,7 +872,7 @@ fn resolve_course_id_for_flashcard(
             return Err(AppError::plan_not_found(pid));
         };
         if let Some(cid) = direct_cid {
-            if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID || direct_implicit == Some(2) {
+            if cid == RESEARCH_LIBRARY_COURSE_ID || direct_implicit == Some(2) {
                 return Err(AppError::invalid_input(
                     "Cannot create flashcards in system Research Library container; select a study course",
                 ));
@@ -625,12 +888,12 @@ fn resolve_course_id_for_flashcard(
                  WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
                  ORDER BY CASE WHEN c.is_implicit = 2 OR m.course_id = ?2 THEN 1 ELSE 0 END ASC, pm.ord ASC
                  LIMIT 1",
-                params![pid, crate::research::RESEARCH_LIBRARY_COURSE_ID],
+                params![pid, RESEARCH_LIBRARY_COURSE_ID],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         if let Some((cid, is_implicit)) = pm_row {
-            if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 {
+            if cid == RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 {
                 return Err(AppError::invalid_input(
                     "Cannot create flashcards in system Research Library container; select a study course",
                 ));
@@ -662,7 +925,7 @@ fn resolve_course_id_for_flashcard(
                 "Knowledge point not found: {kid}"
             ))),
             Some((cid, is_implicit))
-                if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 =>
+                if cid == RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 =>
             {
                 Err(AppError::invalid_input(
                     "Cannot create flashcards in system Research Library container; select a study course",
@@ -1116,20 +1379,20 @@ mod tests {
     fn create_flashcard_rejects_research_library_course_and_materials() {
         let dir = tempdir().unwrap();
         let mut conn = open_db(&dir.path().join("create_fc_research.db")).unwrap();
-        crate::research::ensure_research_library_course(&conn).unwrap();
+        crate::db::ensure_research_library_course(&conn).unwrap();
         let study_course = course_create(&conn, "ML Study", None).unwrap();
         let now = now_millis();
         conn.execute(
             "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
              VALUES ('mat_paper_fc', ?1, 'pdf', 'Attention.pdf', 'attn.pdf', 'sha_fc', 'ready', ?2, ?2)",
-            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+            params![RESEARCH_LIBRARY_COURSE_ID, now],
         )
         .unwrap();
 
         let err_direct = create_flashcard(
             &mut conn,
             CreateFlashcardInput {
-                course_id: Some(crate::research::RESEARCH_LIBRARY_COURSE_ID.to_string()),
+                course_id: Some(RESEARCH_LIBRARY_COURSE_ID.to_string()),
                 material_id: None,
                 plan_id: None,
                 kp_id: None,
@@ -1160,13 +1423,13 @@ mod tests {
         conn.execute(
             "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
              VALUES ('kp_res_illegal', ?1, 'mat_paper_fc', 'Illegal KP', 'S', ?2, ?2)",
-            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+            params![RESEARCH_LIBRARY_COURSE_ID, now],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO study_plan (id, title, course_id, created_at, updated_at)
              VALUES ('plan_res_illegal', 'Illegal Plan', ?1, ?2, ?2)",
-            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+            params![RESEARCH_LIBRARY_COURSE_ID, now],
         )
         .unwrap();
 
@@ -1214,5 +1477,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.course_id, study_course.id);
+    }
+
+    #[test]
+    fn pure_rust_fsrs7_matches_reference_default_weights_and_progression() {
+        let fsrs = FSRS;
+        let next = fsrs
+            .next_states_with_elapsed_days(None, DESIRED_RETENTION, 0.0)
+            .unwrap();
+
+        // Exact golden vectors from fsrs 7.0.0 doctest (DEFAULT_PARAMETERS, DR=0.9, elapsed=0)
+        assert!((next.again.memory.stability - 0.1104).abs() < 1e-6);
+        assert!((next.again.memory.difficulty - 6.1686).abs() < 1e-6);
+        assert!((next.again.memory.stability_fast - 0.08832).abs() < 1e-6);
+        assert!((next.again.interval - 3.827_562_6e-5).abs() < 1e-7);
+
+        assert!((next.hard.memory.stability - 2.2395).abs() < 1e-6);
+        assert!((next.hard.memory.difficulty - 5.261_278).abs() < 1e-5);
+        assert!((next.hard.memory.stability_fast - 1.791_600_1).abs() < 1e-5);
+        assert!((next.hard.interval - 0.597_459_8).abs() < 1e-5);
+
+        assert!((next.good.memory.stability - 3.9221).abs() < 1e-6);
+        assert!((next.good.memory.difficulty - 3.530_724_3).abs() < 1e-5);
+        assert!((next.good.memory.stability_fast - 3.13768).abs() < 1e-5);
+        assert!((next.good.interval - 4.777_724_7).abs() < 1e-4);
+
+        assert!((next.easy.memory.stability - 11.7841).abs() < 1e-6);
+        assert!((next.easy.memory.difficulty - 1.0).abs() < 1e-6);
+        assert!((next.easy.memory.stability_fast - 9.427_279).abs() < 1e-5);
+        assert!((next.easy.interval - 53.869_392).abs() < 1e-4);
+
+        // Subsequent review after 5 days with Good should strictly grow stability & interval,
+        // while Again should reduce stability and raise difficulty.
+        let step2 = fsrs
+            .next_states_with_elapsed_days(Some(next.good.memory), DESIRED_RETENTION, 5.0)
+            .unwrap();
+        assert!(step2.good.memory.stability > next.good.memory.stability);
+        assert!(step2.good.interval > next.good.interval);
+        assert!(step2.easy.interval > step2.good.interval);
+        assert!(step2.good.interval > step2.hard.interval);
+        assert!(step2.again.memory.stability < next.good.memory.stability);
+        assert!(step2.again.memory.difficulty > next.good.memory.difficulty);
     }
 }

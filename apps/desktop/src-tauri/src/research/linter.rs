@@ -11,13 +11,7 @@ use crate::research::workbench::{
     list_result_facts,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LintSeverity {
-    Error,
-    Warning,
-    Info,
-}
+pub use crate::epistemic::LintSeverity;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

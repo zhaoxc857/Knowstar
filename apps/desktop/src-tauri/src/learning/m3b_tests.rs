@@ -107,7 +107,7 @@ fn build_state_with_sidecar(
     data_dir: &Path,
     sidecar: Arc<dyn SidecarClient>,
 ) -> Arc<AppState> {
-    let http = reqwest::Client::new();
+    let http = crate::http_client();
     let gateway = LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig {

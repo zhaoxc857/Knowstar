@@ -4346,7 +4346,7 @@ mod tests {
     fn build_agent_test_state(llm_uri: &str) -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let gateway = LlmGateway::with_transport(
             Arc::new(DirectHttpTransport::new(http.clone())),
             RetryConfig::no_retry(),

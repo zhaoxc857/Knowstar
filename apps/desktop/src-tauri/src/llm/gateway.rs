@@ -146,13 +146,25 @@ pub fn compute_backoff_delay(
     }
 
     let ratio = cfg.jitter_ratio.clamp(0.0, 1.0);
-    let jitter_mul = 1.0 - ratio + fastrand::f64() * (2.0 * ratio);
+    let jitter_mul = 1.0 - ratio + jitter_unit_f64() * (2.0 * ratio);
     let jittered = Duration::from_secs_f64((capped.as_secs_f64() * jitter_mul).max(0.0));
     if cfg.max_delay.is_zero() {
         jittered
     } else {
         jittered.min(cfg.max_delay)
     }
+}
+
+fn jitter_unit_f64() -> f64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    let bits = hasher.finish() >> 11;
+    (bits as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
 async fn sleep_with_cancel(delay: Duration, cancel: &CancellationToken) -> AppResult<()> {
@@ -1245,7 +1257,7 @@ mod tests {
 
     fn fast_gateway() -> LlmGateway {
         LlmGateway::with_transport(
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             RetryConfig {
                 max_retries: 2,
                 base_delay: Duration::from_millis(5),
@@ -2210,7 +2222,7 @@ mod tests {
             .await;
 
         let gw = LlmGateway::with_transport(
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             RetryConfig::no_retry(),
             4,
         )
@@ -2324,7 +2336,7 @@ mod tests {
             .await;
 
         let gw = LlmGateway::with_transport(
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             RetryConfig::no_retry(),
             4,
         )

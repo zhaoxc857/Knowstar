@@ -5,9 +5,10 @@ use std::sync::Arc;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tauri::{Emitter, State, ipc::Channel};
+use tauri::{State, ipc::Channel};
 use uuid::Uuid;
 
+use crate::commands::{make_agent_stream_emitter, make_task_emitter};
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::export::preprocess::normalize_knowstar_markdown;
@@ -44,40 +45,7 @@ use crate::research::workbench::{
 use crate::settings;
 use crate::skills::template::resolve_out_lang;
 use crate::state::AppState;
-use crate::tasks::types::{AGENT_STREAM_EVENT_NAME, AgentStreamEmitter, AgentStreamPayload};
-use crate::tasks::{ArtifactDetail, TaskEmitter, TaskEvent, artifact_get};
-
-fn make_workbench_stream_emitter(app: tauri::AppHandle) -> AgentStreamEmitter {
-    Arc::new(move |payload: AgentStreamPayload| {
-        let _ = app.emit(AGENT_STREAM_EVENT_NAME, &payload);
-    })
-}
-
-fn make_workbench_task_emitter(
-    app: tauri::AppHandle,
-    state: Arc<AppState>,
-    on_event: Channel<TaskEvent>,
-) -> TaskEmitter {
-    Arc::new(move |ev: TaskEvent| {
-        let _ = on_event.send(ev.clone());
-        let task_view_opt = match &ev {
-            TaskEvent::Started { task }
-            | TaskEvent::Completed { task, .. }
-            | TaskEvent::Failed { task, .. }
-            | TaskEvent::Cancelled { task } => Some(task.clone()),
-            TaskEvent::StepStarted { task_id, .. }
-            | TaskEvent::StepCompleted { task_id, .. }
-            | TaskEvent::StepFailed { task_id, .. } => state
-                .db
-                .lock()
-                .ok()
-                .and_then(|conn| crate::tasks::repo::get_task_view(&conn, task_id).ok()),
-        };
-        if let Some(view) = task_view_opt {
-            let _ = app.emit("task://updated", &view);
-        }
-    })
-}
+use crate::tasks::{ArtifactDetail, TaskEvent, artifact_get};
 
 // ============================================================================
 // Pure-DB Helpers (Delete Section + Compile Manuscript to Exportable Artifact)
@@ -478,10 +446,7 @@ pub fn research_charter_get(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<Option<ResearchCharter>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     get_charter(&conn, &project_id)
 }
 
@@ -504,10 +469,7 @@ pub fn research_screening_list(
     state: State<'_, Arc<AppState>>,
     input: ScreeningListInput,
 ) -> AppResult<Vec<ResearchScreening>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_screening(&conn, &input.project_id, input.stage)
 }
 
@@ -531,8 +493,8 @@ pub async fn research_run_literature_scout(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<LiteratureScoutRunResult> {
     let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_workbench_stream_emitter(app.clone());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_literature_scout_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
@@ -544,7 +506,7 @@ pub async fn research_approve_scout_checkpoint(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ApproveScoutCheckpointResult> {
     let state_arc = Arc::clone(state.inner());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     approve_literature_scout_checkpoint(&state_arc, input, emit).await
 }
 
@@ -555,10 +517,7 @@ pub fn research_evidence_list(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<Vec<PaperEvidence>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_paper_evidence(&conn, &project_id)
 }
 
@@ -581,10 +540,7 @@ pub fn research_result_facts_list(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<Vec<ResultFact>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_result_facts(&conn, &project_id)
 }
 
@@ -660,10 +616,7 @@ pub fn research_manuscript_list(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<Vec<ManuscriptSection>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_manuscript_sections(&conn, &project_id)
 }
 
@@ -698,10 +651,7 @@ pub fn research_manuscript_lint(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<ManuscriptLintReport> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     run_manuscript_linters(&conn, &project_id)
 }
 
@@ -710,10 +660,7 @@ pub fn research_claim_audits_list(
     state: State<'_, Arc<AppState>>,
     input: ClaimAuditsListInput,
 ) -> AppResult<Vec<ClaimAudit>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_claim_audits(&conn, &input.project_id, input.section_id.as_deref())
 }
 
@@ -725,8 +672,8 @@ pub async fn research_run_claim_auditor(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ClaimAuditorRunResult> {
     let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_workbench_stream_emitter(app.clone());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_claim_citation_auditor_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
@@ -752,8 +699,8 @@ pub async fn research_run_manuscript_drafter(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ManuscriptDrafterRunResult> {
     let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_workbench_stream_emitter(app.clone());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_manuscript_drafter_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
@@ -774,8 +721,8 @@ pub async fn research_run_design_advisor(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<DesignAdvisorRunResult> {
     let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_workbench_stream_emitter(app.clone());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_design_advisor_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
@@ -786,10 +733,7 @@ pub fn research_dataset_specs_list(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<Vec<ResearchDatasetSpec>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_dataset_specs(&conn, &project_id)
 }
 
@@ -826,8 +770,8 @@ pub async fn research_run_dataset_architect(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<DatasetArchitectRunResult> {
     let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_workbench_stream_emitter(app.clone());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_dataset_architect_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
@@ -838,10 +782,7 @@ pub fn research_experiment_plans_list(
     state: State<'_, Arc<AppState>>,
     project_id: String,
 ) -> AppResult<Vec<ResearchExperimentPlan>> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     list_experiment_plans(&conn, &project_id)
 }
 
@@ -878,8 +819,8 @@ pub async fn research_run_experiment_analyst(
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ExperimentAnalystRunResult> {
     let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_workbench_stream_emitter(app.clone());
-    let emit = make_workbench_task_emitter(app, Arc::clone(&state_arc), on_event);
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     run_experiment_analyst_with_stream(&state_arc, input, emit, Some(stream_emit)).await
 }
 
@@ -890,10 +831,7 @@ pub fn research_validate_epistemic(
     state: State<'_, Arc<AppState>>,
     input: EpistemicValidateInput,
 ) -> AppResult<EpistemicValidationReport> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     let app_settings = settings::get_settings(&conn)?;
     let out_lang = resolve_out_lang(input.out_lang.as_deref(), &app_settings)?;
     let obs_refs: Vec<&str> = input
@@ -932,7 +870,7 @@ mod tests {
     fn make_state() -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let llm = Arc::new(LlmGateway::new(http.clone()));
         let state = Arc::new(AppState {
             db: Mutex::new(conn),

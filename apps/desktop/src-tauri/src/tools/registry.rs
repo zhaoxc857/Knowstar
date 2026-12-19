@@ -314,7 +314,7 @@ mod tests {
 
     fn make_test_state() -> Arc<AppState> {
         let conn = open_memory().expect("in-memory db");
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

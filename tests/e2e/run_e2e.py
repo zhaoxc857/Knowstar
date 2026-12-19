@@ -314,7 +314,7 @@ def _run_dry_run(mode: str, milestones: Set[str], tier: str) -> List[StepResult]
         )
     )
 
-    # Cargo check + clippy on rust_e2e crate
+    # Cargo check + clippy on unified rust_e2e crate (all suites compiled into 1 binary)
     results.append(
         _run_step(
             "rust_e2e_cargo_check",
@@ -324,93 +324,9 @@ def _run_dry_run(mode: str, milestones: Set[str], tier: str) -> List[StepResult]
     results.append(
         _run_step(
             "rust_e2e_clippy",
-            ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets", "--all-features"],
+            ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets"],
         )
     )
-
-    # Cargo check M1 rust_e2e tests & driver when mode/milestone includes M1 Rust
-    if "m1" in milestones and mode in ("m1_rust", "full"):
-        results.append(
-            _run_step(
-                "rust_e2e_m1_cargo_check",
-                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m1", "--tests", "--bins"],
-            )
-        )
-
-    m2_cargo_checks = [
-        ("m2a", "m2_a", "m2_gateway_e2e.rs"),
-        ("m2b", "m2_b", "m2_tasks_skills_e2e.rs"),
-        ("m2d", "m2_d", "m2_export_e2e.rs"),
-    ]
-    for ms, feat, target_rs in m2_cargo_checks:
-        if ms in milestones and _rust_test_exists(target_rs):
-            results.append(
-                _run_step(
-                    f"rust_e2e_{ms}_cargo_check",
-                    ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--tests", "--bins"],
-                )
-            )
-    if "m2c" in milestones and "m2b" not in milestones and _rust_test_exists("m2_tasks_skills_e2e.rs"):
-        results.append(
-            _run_step(
-                "rust_e2e_m2c_cargo_check",
-                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m2_b", "--tests", "--bins"],
-            )
-        )
-    if (milestones & {"m2d", "m2"}) and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
-        results.append(
-            _run_step(
-                "rust_e2e_m2_cross_cargo_check",
-                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m2", "--tests", "--bins"],
-            )
-        )
-
-    m3_cargo_checks = [
-        ("m3a", "m3_a", "m3_preview_practice_e2e.rs"),
-        ("m3b", "m3_b", "m3_review_export_e2e.rs"),
-    ]
-    for ms, feat, target_rs in m3_cargo_checks:
-        if ms in milestones and _rust_test_exists(target_rs):
-            results.append(
-                _run_step(
-                    f"rust_e2e_{ms}_cargo_check",
-                    ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--tests", "--bins"],
-                )
-            )
-    if (milestones & M3_MILESTONES) and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
-        results.append(
-            _run_step(
-                "rust_e2e_m3_cross_cargo_check",
-                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m3", "--tests", "--bins"],
-            )
-        )
-
-    for ms, feat, target_rs in (
-        ("r2", "r2", "r2_backend_opt_e2e.rs"),
-        ("m4", "m4", "m4_tutor_e2e.rs"),
-        ("m5", "m5", "m5_skills_e2e.rs"),
-    ):
-        if ms in milestones and _rust_test_exists(target_rs):
-            results.append(
-                _run_step(
-                    f"rust_e2e_{ms}_cargo_check",
-                    ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--tests", "--bins"],
-                )
-            )
-    if "m6" in milestones and _rust_test_exists("m6_release_e2e.rs"):
-        results.append(
-            _run_step(
-                "rust_e2e_m6_cargo_check",
-                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--test", "m6_release_e2e"],
-            )
-        )
-    if "research" in milestones and _rust_test_exists("research_e2e.rs"):
-        results.append(
-            _run_step(
-                "rust_e2e_research_cargo_check",
-                ["cargo", "check", "--manifest-path", str(RUST_E2E_CARGO), "--test", "research_e2e"],
-            )
-        )
 
     # Print Tier 1-4 selection summary without masking unimplemented tests as passes
     selected = [t for t in TESTS if _entry_matches_scope(t, mode, milestones, tier)]
@@ -533,8 +449,8 @@ def main() -> int:
             )
             results.append(_run_step("rust_core_test", ["cargo", "test", "--manifest-path", str(SRC_TAURI_CARGO)]))
             results.append(_run_step("rust_core_clippy", ["cargo", "clippy", "--manifest-path", str(SRC_TAURI_CARGO), "--all-targets"]))
-            results.append(_run_step("rust_e2e_m0", ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "m0_e2e"]))
-            results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets", "--all-features"]))
+            results.append(_run_step("rust_e2e_m0", ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", "m0_e2e::"]))
+            results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets"]))
             results.append(_run_step("sidecar_unit_test", ["uv", "--directory", str(SIDECAR_DIR), "run", "pytest"]))
             results.append(
                 _run_step(
@@ -553,11 +469,8 @@ def main() -> int:
                     )
                 )
             if eff_mode in ("m1_rust", "full"):
-                rust_m1_cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m1", "--test", "m1_e2e"]
-                if args.tier == "1":
-                    rust_m1_cmd.append("t1_m1_")
-                elif args.tier == "2":
-                    rust_m1_cmd.append("t2_m1_")
+                m1_filter = "m1_e2e::t1_m1_" if args.tier == "1" else ("m1_e2e::t2_m1_" if args.tier == "2" else "m1_e2e::")
+                rust_m1_cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", m1_filter]
                 results.append(_run_step("rust_e2e_m1", rust_m1_cmd, extra_env={"RUST_TEST_THREADS": "2"}))
             if eff_mode in ("m1_frontend", "full"):
                 results.append(
@@ -589,19 +502,16 @@ def main() -> int:
                 )
 
             rust_targets = [
-                ("m2a", "m2_a", "m2_gateway_e2e"),
-                ("m2b", "m2_b", "m2_tasks_skills_e2e"),
-                ("m2d", "m2_d", "m2_export_e2e"),
-                ("m3a", "m3_a", "m3_preview_practice_e2e"),
-                ("m3b", "m3_b", "m3_review_export_e2e"),
+                ("m2a", "m2_gateway_e2e"),
+                ("m2b", "m2_tasks_skills_e2e"),
+                ("m2d", "m2_export_e2e"),
+                ("m3a", "m3_preview_practice_e2e"),
+                ("m3b", "m3_review_export_e2e"),
             ]
-            for ms, feat, target in rust_targets:
+            for ms, target in rust_targets:
                 if ms in milestones and _rust_test_exists(f"{target}.rs"):
-                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--test", target]
-                    if args.tier == "1":
-                        cmd.append("t1_")
-                    elif args.tier == "2":
-                        cmd.append("t2_")
+                    suite_filter = f"{target}::t1_" if args.tier == "1" else (f"{target}::t2_" if args.tier == "2" else f"{target}::")
+                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", suite_filter]
                     results.append(_run_step(f"rust_e2e_{ms}", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
             if (milestones & {"m2a", "m2c", "m2d", "m2"}) and (E2E_ROOT / "vitest.m2.config.ts").is_file() and (E2E_ROOT / "frontend" / "m2_views.test.tsx").is_file():
@@ -675,7 +585,7 @@ def main() -> int:
                         )
                     )
                 if "m2" in milestones and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
-                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m2", "--test", "cross_layer_m2_m3_e2e", "_m2_"]
+                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", "cross_layer_m2_m3_e2e::t3_m2_"]
                     results.append(_run_step("rust_e2e_m2_cross", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
             m3_sel = sorted(milestones & M3_MILESTONES)
@@ -689,13 +599,13 @@ def main() -> int:
                         )
                     )
                 if "m3" in milestones and _rust_test_exists("cross_layer_m2_m3_e2e.rs"):
-                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "m3", "--test", "cross_layer_m2_m3_e2e", "_m3_"]
+                    cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", "cross_layer_m2_m3_e2e::t3_m3_"]
                     results.append(_run_step("rust_e2e_m3_cross", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
         # 5. R2, M4, M5 & M6 Tier 1/2/Smoke checks (guarded until milestone implementations land)
         if "r2" in milestones and args.tier in ("1", "2", "all"):
             if "m0" not in milestones:
-                results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets", "--all-features"]))
+                results.append(_run_step("rust_e2e_clippy", ["cargo", "clippy", "--manifest-path", str(RUST_E2E_CARGO), "--all-targets"]))
             r2_sidecar = E2E_ROOT / "sidecar_e2e" / "test_sidecar_r2.py"
             if r2_sidecar.is_file():
                 results.append(
@@ -705,11 +615,8 @@ def main() -> int:
                     )
                 )
             if _rust_test_exists("r2_backend_opt_e2e.rs"):
-                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", "r2", "--test", "r2_backend_opt_e2e"]
-                if args.tier == "1":
-                    cmd.append("t1_")
-                elif args.tier == "2":
-                    cmd.append("t2_")
+                r2_filter = "r2_backend_opt_e2e::t1_" if args.tier == "1" else ("r2_backend_opt_e2e::t2_" if args.tier == "2" else "r2_backend_opt_e2e::")
+                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", r2_filter]
                 results.append(_run_step("rust_e2e_r2", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
             if (E2E_ROOT / "vitest.r2.config.ts").is_file() and (E2E_ROOT / "frontend" / "r2_polish.test.tsx").is_file():
                 results.append(
@@ -730,18 +637,15 @@ def main() -> int:
                     )
                 )
 
-        for ms, feat, rs_file, vitest_cfg, fe_file, integ_file in (
-            ("m4", "m4", "m4_tutor_e2e", "vitest.m4.config.ts", "m4_views.test.tsx", "test_m4_workflows.py"),
-            ("m5", "m5", "m5_skills_e2e", "vitest.m5.config.ts", "m5_views.test.tsx", "test_m5_workflows.py"),
+        for ms, rs_file, vitest_cfg, fe_file, integ_file in (
+            ("m4", "m4_tutor_e2e", "vitest.m4.config.ts", "m4_views.test.tsx", "test_m4_workflows.py"),
+            ("m5", "m5_skills_e2e", "vitest.m5.config.ts", "m5_views.test.tsx", "test_m5_workflows.py"),
         ):
             if ms in milestones:
                 if args.tier in ("1", "2", "all"):
                     if _rust_test_exists(f"{rs_file}.rs"):
-                        cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--features", feat, "--test", rs_file]
-                        if args.tier == "1":
-                            cmd.append("t1_")
-                        elif args.tier == "2":
-                            cmd.append("t2_")
+                        suite_filter = f"{rs_file}::t1_" if args.tier == "1" else (f"{rs_file}::t2_" if args.tier == "2" else f"{rs_file}::")
+                        cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", suite_filter]
                         results.append(_run_step(f"rust_e2e_{ms}", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
                     if (E2E_ROOT / vitest_cfg).is_file() and (E2E_ROOT / "frontend" / fe_file).is_file():
                         results.append(
@@ -773,11 +677,8 @@ def main() -> int:
 
         if "m6" in milestones:
             if args.tier in ("1", "2", "all") and _rust_test_exists("m6_release_e2e.rs"):
-                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "m6_release_e2e"]
-                if args.tier == "1":
-                    cmd.append("t1_")
-                elif args.tier == "2":
-                    cmd.append("t2_")
+                m6_filter = "m6_release_e2e::t1_" if args.tier == "1" else ("m6_release_e2e::t2_" if args.tier == "2" else "m6_release_e2e::")
+                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", m6_filter]
                 results.append(_run_step("rust_e2e_m6", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
 
             if "m0" not in milestones and args.tier in ("1", "all"):
@@ -834,11 +735,8 @@ def main() -> int:
 
         if "research" in milestones and args.tier in ("1", "2", "all"):
             if _rust_test_exists("research_e2e.rs"):
-                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "research_e2e"]
-                if args.tier == "1":
-                    cmd.append("t1_")
-                elif args.tier == "2":
-                    cmd.append("t2_")
+                res_filter = "research_e2e::t1_" if args.tier == "1" else ("research_e2e::t2_" if args.tier == "2" else "research_e2e::")
+                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", res_filter]
                 results.append(_run_step("rust_e2e_research", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
             if (E2E_ROOT / "vitest.research.config.ts").is_file() and (E2E_ROOT / "frontend" / "research_views.test.tsx").is_file():
                 results.append(

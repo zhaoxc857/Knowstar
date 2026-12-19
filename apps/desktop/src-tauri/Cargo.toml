@@ -8,7 +8,7 @@ edition = "2024"
 
 [lib]
 name = "knowstar_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -21,9 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
 bytes = "1"
-fastrand = "2"
 log = "0.4"
-thiserror = "2"
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 sqlite-vec = "0.1.9"
 sha2 = "0.10"
@@ -31,22 +29,20 @@ aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 hmac = "0.12"
 getrandom = "0.2"
-base64 = "0.22"
+base64 = "0.23"
 uuid = { version = "1", features = ["v7", "serde"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["fs", "process", "io-util", "sync", "time", "macros", "rt"] }
 tokio-util = "0.7"
 futures-util = "0.3"
 sys-locale = "0.3"
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 minijinja = { version = "2", features = ["builtins"] }
 serde_yaml_ng = "0.10"
 tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-png = "0.18"
-flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 quick-xml = "0.42"
-fsrs = "7"
 chrono = "0.4"
 
 [build-dependencies]
@@ -56,10 +52,12 @@ tauri-build = { version = "2", features = [] }
 wiremock = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects"] }
 
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }

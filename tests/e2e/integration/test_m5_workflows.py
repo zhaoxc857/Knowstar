@@ -36,8 +36,6 @@ def _run_m5_driver(
         "run",
         "--manifest-path",
         str(RUST_MANIFEST),
-        "--features",
-        "m5",
         "--bin",
         "ks_e2e_driver",
         "--",

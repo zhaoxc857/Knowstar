@@ -7,6 +7,21 @@ use rusqlite::Connection;
 use crate::error::{AppError, AppResult};
 
 pub const LATEST_SCHEMA_VERSION: i32 = 14;
+pub const RESEARCH_LIBRARY_COURSE_ID: &str = "__research_library__";
+
+pub fn ensure_research_library_course(conn: &Connection) -> AppResult<()> {
+    let now = now_millis();
+    conn.execute(
+        "INSERT INTO course (id, title, description, is_implicit, created_at, updated_at, deleted_at)
+         VALUES (?1, 'Research Library', 'System container for Research Hub paper PDFs', 2, ?2, ?2, NULL)
+         ON CONFLICT(id) DO UPDATE SET
+            deleted_at = NULL,
+            is_implicit = 2,
+            updated_at = excluded.updated_at",
+        rusqlite::params![RESEARCH_LIBRARY_COURSE_ID, now],
+    )?;
+    Ok(())
+}
 
 struct Migration {
     version: i32,

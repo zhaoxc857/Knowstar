@@ -14,7 +14,7 @@ use crate::learning::evidence::{
 use crate::learning::mastery::compute_kp_mastery_for_ids;
 use crate::learning::mistakes::normalize_error_type;
 use crate::learning::review::{CreateFlashcardInput, create_flashcard};
-use crate::research::RESEARCH_LIBRARY_COURSE_ID;
+use crate::db::RESEARCH_LIBRARY_COURSE_ID;
 use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput, ToolRegistry};
 
 const MAX_GAP_FLASHCARDS_PER_SESSION: usize = 5;
@@ -2350,7 +2350,7 @@ mod tests {
     use crate::tools::registry::{ToolAccess, ToolContext, ToolRegistry};
 
     fn test_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let llm = LlmGateway::with_transport(
             Arc::new(DirectHttpTransport::new(http.clone())),
             RetryConfig::no_retry(),

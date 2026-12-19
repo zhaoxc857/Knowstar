@@ -2377,7 +2377,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2521,7 +2521,7 @@ mod tests {
 
         assert!(vector_search(&conn, &noise_vec, &eligible_ids, 0).unwrap().is_empty());
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2589,7 +2589,7 @@ mod tests {
         assert!(lexical_search(&conn, "   \t ", &eligible, 10).unwrap().is_empty());
         assert!(lexical_search(&conn, "", &eligible, 10).unwrap().is_empty());
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2663,7 +2663,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2724,7 +2724,7 @@ mod tests {
             .unwrap();
         }
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2812,7 +2812,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2921,7 +2921,7 @@ mod tests {
             embed_calls: AtomicUsize::new(0),
             epoch: AtomicU64::new(1),
         });
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3018,7 +3018,7 @@ mod tests {
             .unwrap();
         }
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3117,7 +3117,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(crate::secrets::MemoryStore::new()),
@@ -3287,7 +3287,7 @@ mod tests {
         let sidecar = Arc::new(FlakyEmbedSidecar {
             fail_embed: AtomicBool::new(true),
         });
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3366,7 +3366,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3447,7 +3447,7 @@ mod tests {
             .unwrap();
         }
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3565,7 +3565,7 @@ mod tests {
         let sidecar_fallback = Arc::new(RerankTestSidecar {
             use_model: AtomicBool::new(false),
         });
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state_fallback = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -3620,7 +3620,7 @@ mod tests {
         let sidecar_model = Arc::new(RerankTestSidecar {
             use_model: AtomicBool::new(true),
         });
-        let http2 = reqwest::Client::new();
+        let http2 = crate::http_client();
         let state_model = Arc::new(AppState {
             db: Mutex::new(conn2),
             secrets: Arc::new(MemoryStore::new()),

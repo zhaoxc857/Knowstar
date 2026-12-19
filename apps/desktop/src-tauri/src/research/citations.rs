@@ -57,7 +57,7 @@ fn short_openalex_id(raw: &str) -> String {
 static SHARED_CITATION_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn build_citation_http() -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::http_client_builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .user_agent("KnowStar/1.0 (mailto:support@knowstar.dev)")
@@ -955,7 +955,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1028,7 +1028,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

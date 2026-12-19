@@ -822,7 +822,7 @@ mod tests {
     use crate::sidecar::DocBlock;
 
     fn test_gateway() -> LlmGateway {
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .pool_max_idle_per_host(0)
             .build()
             .unwrap();
@@ -834,7 +834,7 @@ mod tests {
     }
 
     fn resilient_test_gateway() -> LlmGateway {
-        let client = reqwest::Client::builder()
+        let client = crate::http_client_builder()
             .pool_max_idle_per_host(0)
             .build()
             .unwrap();

@@ -1113,7 +1113,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1173,7 +1173,7 @@ mod tests {
         seed_builtin_skills(&conn).unwrap();
         let server = MockServer::start().await;
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1431,7 +1431,7 @@ mod tests {
         seed_builtin_skills(&conn).unwrap();
         let server = MockServer::start().await;
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1604,7 +1604,7 @@ mod tests {
         seed_builtin_skills(&conn).unwrap();
         let server = MockServer::start().await;
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

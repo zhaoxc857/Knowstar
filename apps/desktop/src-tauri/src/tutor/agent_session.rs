@@ -18,10 +18,9 @@ use crate::llm::{
 };
 use crate::providers;
 use crate::rag::chunker::estimate_tokens;
-use crate::research::epistemic::{
-    EpistemicMode, build_epistemic_contract_block, validate_epistemic_output,
+use crate::epistemic::{
+    EpistemicMode, LintSeverity, build_epistemic_contract_block, validate_epistemic_output,
 };
-use crate::research::linter::LintSeverity;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
@@ -396,7 +395,7 @@ pub struct AgentSessionState {
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
-    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
+    pub epistemic_mode: Option<crate::epistemic::EpistemicMode>,
 }
 
 /// Sanitized frontend-safe view of a specialized agent session.
@@ -430,7 +429,7 @@ pub struct AgentSessionSnapshot {
     pub verified_by_attempt_id: Option<String>,
     pub defense_mode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
+    pub epistemic_mode: Option<crate::epistemic::EpistemicMode>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -458,7 +457,7 @@ pub struct AgentSessionStartInput {
     #[serde(default)]
     pub transfer_context: Option<String>,
     #[serde(default)]
-    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
+    pub epistemic_mode: Option<crate::epistemic::EpistemicMode>,
     #[serde(default)]
     pub out_lang: Option<String>,
     #[serde(default)]
@@ -481,7 +480,7 @@ pub struct AgentSessionSendInput {
     #[serde(default)]
     pub finish_audit: Option<bool>,
     #[serde(default)]
-    pub epistemic_mode: Option<crate::research::epistemic::EpistemicMode>,
+    pub epistemic_mode: Option<crate::epistemic::EpistemicMode>,
     #[serde(default)]
     pub out_lang: Option<String>,
 }
@@ -753,7 +752,7 @@ fn hydrate_candidate_kps_block(
 
     if rows.is_empty()
         && let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty())
-        && cid != crate::research::RESEARCH_LIBRARY_COURSE_ID
+        && cid != crate::db::RESEARCH_LIBRARY_COURSE_ID
     {
         let mut stmt = conn.prepare(
             "SELECT kp.id, kp.title, kp.difficulty
@@ -1167,7 +1166,7 @@ fn pre_hydrate_session_init(
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
-            && mat_course != crate::research::RESEARCH_LIBRARY_COURSE_ID
+            && mat_course != crate::db::RESEARCH_LIBRARY_COURSE_ID
         {
             course_id = Some(mat_course);
         }
@@ -1182,7 +1181,7 @@ fn pre_hydrate_session_init(
                 )
                 .optional()?
                 .flatten()
-            && plan_course != crate::research::RESEARCH_LIBRARY_COURSE_ID
+            && plan_course != crate::db::RESEARCH_LIBRARY_COURSE_ID
         {
             course_id = Some(plan_course);
         }
@@ -1209,7 +1208,7 @@ fn pre_hydrate_session_init(
             pre_hydrated_sections.push(kps_block);
         }
         if let Some(ref cid) = course_id
-            && cid != crate::research::RESEARCH_LIBRARY_COURSE_ID
+            && cid != crate::db::RESEARCH_LIBRARY_COURSE_ID
             && let Some(outline) = hydrate_course_outline_block(conn, cid)?
         {
             pre_hydrated_sections.push(outline);
@@ -1305,7 +1304,7 @@ fn pre_hydrate_session_init(
             target_title = Some(fallback_title.clone());
             target_prompt_text = Some(fallback_title);
             if let Some(ref cid) = course_id
-                && cid != crate::research::RESEARCH_LIBRARY_COURSE_ID
+                && cid != crate::db::RESEARCH_LIBRARY_COURSE_ID
                 && let Some(outline) = hydrate_course_outline_block(conn, cid)?
             {
                 pre_hydrated_sections.push(outline);
@@ -3150,7 +3149,7 @@ mod tests {
     }
 
     fn test_state(conn: Connection, data_dir: &Path) -> Arc<AppState> {
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let llm = LlmGateway::with_transport(
             Arc::new(DirectHttpTransport::new(http.clone())),
             RetryConfig::no_retry(),
@@ -4509,13 +4508,13 @@ mod tests {
         conn.execute(
             "INSERT OR IGNORE INTO course (id, title, is_implicit, created_at, updated_at)
              VALUES (?1, 'Research Library', 2, ?2, ?2)",
-            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+            params![crate::db::RESEARCH_LIBRARY_COURSE_ID, now],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
              VALUES ('mat_res_lib', ?1, 'pdf', 'Arxiv Paper.pdf', '/tmp/arx.pdf', 'sha-arx', 10, 'ready', ?2, ?2)",
-            params![crate::research::RESEARCH_LIBRARY_COURSE_ID, now],
+            params![crate::db::RESEARCH_LIBRARY_COURSE_ID, now],
         )
         .unwrap();
 

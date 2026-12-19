@@ -1,4 +1,3 @@
-#![cfg(any(feature = "m2", feature = "m3"))]
 //! Tier 3 Cross-Layer M2 & M3 Rust E2E Tests.
 //!
 //! M2 cross-layer tests (`*_m2_*`) run under `--features m2`.
@@ -9,14 +8,11 @@ use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 use knowstar_lib::db::open_db;
-#[cfg(feature = "m3")]
 use knowstar_lib::export::anki::{AnkiExportFormat, ExportAnkiRequest, export_anki};
-#[cfg(feature = "m3")]
 use knowstar_lib::export::mindmap::{ExportMindmapRequest, MindmapFormat, export_mindmap};
 use knowstar_lib::export::{
     ExportArtifactRequest, ExportFormat, export_artifact, export_check_tools,
 };
-#[cfg(feature = "m3")]
 use knowstar_lib::learning::{
     AttemptAppealRequest, MistakeListFilter, MistakeUpdateStatusRequest, QuestionSubmitRequest,
     attempt_appeal, knowledge_graph_get, mistake_get, mistake_update_status, mistakes_list,
@@ -34,7 +30,6 @@ use knowstar_lib::sidecar::SidecarManager;
 use knowstar_lib::skills::seed_builtin_skills;
 use knowstar_lib::state::AppState;
 use knowstar_lib::tasks::{RunSkillRequest, noop_emitter, run_skill_task_to_completion};
-#[cfg(feature = "m3")]
 use rusqlite::Connection;
 use rusqlite::params;
 use tempfile::tempdir;
@@ -44,7 +39,6 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::ZipArchive;
 
-#[cfg(feature = "m3")]
 static SIDECAR_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 fn setup_m3_cross_state() -> (tempfile::TempDir, Arc<AppState>) {
@@ -53,7 +47,7 @@ fn setup_m3_cross_state() -> (tempfile::TempDir, Arc<AppState>) {
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
@@ -123,7 +117,6 @@ fn configure_mock_llm(state: &Arc<AppState>, base_url: &str) {
     .unwrap();
 }
 
-#[cfg(feature = "m3")]
 fn seed_course_with_kps(conn: &Connection, title: &str) -> (String, String, String) {
     let course = course_create(conn, title, None).unwrap();
     let kp1 = Uuid::now_v7().to_string();
@@ -149,7 +142,6 @@ fn seed_course_with_kps(conn: &Connection, title: &str) -> (String, String, Stri
     (course.id, kp1, kp2)
 }
 
-#[cfg(feature = "m3")]
 fn seed_ready_material_for_kps(conn: &Connection, course_id: &str, kp_ids: &[&str]) {
     let mat_id = Uuid::now_v7().to_string();
     let sec_id = Uuid::now_v7().to_string();
@@ -196,7 +188,6 @@ fn openai_chat_json(content: &str) -> serde_json::Value {
     })
 }
 
-#[cfg(feature = "m3")]
 #[tokio::test]
 async fn t3_m3_02_diagnostic_quiz_weak_kp_to_tiered_practice() {
     let (_dir, state) = setup_m3_cross_state();
@@ -292,7 +283,6 @@ async fn t3_m3_02_diagnostic_quiz_weak_kp_to_tiered_practice() {
     assert_eq!(inter_qs.len(), 1);
 }
 
-#[cfg(feature = "m3")]
 #[tokio::test]
 async fn t3_m3_04_rubric_appeal_regrade_updates_mistake_and_mastery() {
     let (_dir, state) = setup_m3_cross_state();
@@ -377,7 +367,6 @@ async fn t3_m3_04_rubric_appeal_regrade_updates_mistake_and_mastery() {
     assert!(score_after > score_before, "Mastery score must rise after successful appeal");
 }
 
-#[cfg(feature = "m3")]
 #[tokio::test]
 async fn t3_m3_04_b_appeal_after_classify_resolves_reviewed_mistake_and_mastery() {
     let (_dir, state) = setup_m3_cross_state();
@@ -514,7 +503,6 @@ async fn t3_m3_04_b_appeal_after_classify_resolves_reviewed_mistake_and_mastery(
     assert!((kp_node.mastery_score - 1.0).abs() < 1e-6);
 }
 
-#[cfg(feature = "m3")]
 #[tokio::test]
 async fn t3_m3_06_mistake_notebook_export_md_and_docx() {
     let (dir, state) = setup_m3_cross_state();
@@ -576,7 +564,6 @@ async fn t3_m3_06_mistake_notebook_export_md_and_docx() {
     }
 }
 
-#[cfg(feature = "m3")]
 #[tokio::test]
 async fn t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv() {
     let _permit = SIDECAR_SEM.acquire().await.unwrap();
@@ -664,7 +651,6 @@ async fn t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv() {
     assert!(std::fs::read_to_string(&csv_path).unwrap().contains("Taylor expansion"));
 }
 
-#[cfg(feature = "m3")]
 #[test]
 fn t3_m3_09_knowledge_graph_to_mindmap_exports() {
     let (dir, state) = setup_m3_cross_state();
@@ -705,7 +691,6 @@ fn t3_m3_09_knowledge_graph_to_mindmap_exports() {
     assert!(content.contains("Taylor Expansion") && content.contains("Eigenvalues"));
 }
 
-#[cfg(feature = "m2")]
 #[tokio::test]
 async fn t3_m2_cross_gateway_extract_kp_and_lecture_export_md() {
     let (dir, state) = setup_m3_cross_state();

@@ -82,7 +82,7 @@ fn setup_research_state() -> (tempfile::TempDir, Arc<AppState>) {
     seed_research_skills(&conn).unwrap();
     seed_community_skills(&conn).unwrap();
 
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::with_transport(
         Arc::new(DirectHttpTransport::new(http.clone())),
         RetryConfig::no_retry(),

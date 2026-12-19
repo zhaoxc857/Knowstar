@@ -1,4 +1,3 @@
-#![cfg(feature = "m3_b")]
 //! M3-B Rust Backend E2E Tests: M3-04 (Mistakes + Photo/OCR), M3-05 (Mastery, Graph, Cram, FSRS),
 //! M3-06 (Daily Scheduler + Today's Tasks), M3-07 (Anki .apkg/CSV + Mindmap Markmap/XMind/OPML).
 //!
@@ -51,7 +50,7 @@ fn setup_m3b_state() -> (tempfile::TempDir, Arc<AppState>) {
     std::fs::create_dir_all(&data_dir).unwrap();
     let conn = open_db(&data_dir.join("knowstar.db")).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let http = reqwest::Client::new();
+    let http = knowstar_lib::http_client();
     let llm = Arc::new(LlmGateway::new(http.clone()));
     let state = Arc::new(AppState {
         db: Mutex::new(conn),

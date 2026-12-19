@@ -233,7 +233,7 @@ fn select_platform_asset<'a>(
 }
 
 fn build_http_client(timeout_secs: u64, current_version: &str) -> AppResult<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::http_client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(format!("KnowStar/{current_version}"))
         .build()

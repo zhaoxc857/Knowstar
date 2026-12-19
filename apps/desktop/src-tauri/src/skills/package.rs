@@ -2172,7 +2172,7 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(crate::secrets::MemoryStore::new()),
@@ -2397,7 +2397,7 @@ mod tests {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(crate::secrets::MemoryStore::new()),

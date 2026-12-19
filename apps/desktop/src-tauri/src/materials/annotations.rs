@@ -971,7 +971,7 @@ mod tests {
     use crate::sidecar::SidecarManager;
 
     fn make_test_state(conn: Connection, data_dir: PathBuf) -> AppState {
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

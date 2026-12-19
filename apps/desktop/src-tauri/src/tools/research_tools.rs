@@ -3520,7 +3520,7 @@ mod tests {
     fn test_state() -> (Arc<AppState>, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let llm = Arc::new(LlmGateway::new(http.clone()));
         let state = Arc::new(AppState {
             db: Mutex::new(conn),

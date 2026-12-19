@@ -1012,7 +1012,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
         let course = course_create(&conn, "Clipped Notes", None).unwrap();
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),

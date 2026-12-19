@@ -1270,7 +1270,7 @@ mod tests {
             uri.to_string(),
             "AIza-test".to_string(),
             HashMap::new(),
-            Arc::new(DirectHttpTransport::new(reqwest::Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             Arc::new(Semaphore::new(4)),
             RetryConfig::no_retry(),
         )

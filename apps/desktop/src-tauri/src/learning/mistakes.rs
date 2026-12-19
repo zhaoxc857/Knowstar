@@ -653,7 +653,7 @@ pub async fn mistake_create_from_image(
     if course_id.is_empty() {
         return Err(AppError::invalid_input("courseId cannot be empty"));
     }
-    if course_id == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+    if course_id == crate::db::RESEARCH_LIBRARY_COURSE_ID {
         return Err(AppError::invalid_input(
             "Cannot create study mistakes in system Research Library container",
         ));
@@ -1703,7 +1703,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1837,7 +1837,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1975,7 +1975,7 @@ mod tests {
         assert!(!plan_stems.contains(&"Mistake QK M1"));
         assert!(plan_stems.contains(&"Mistake Standalone"));
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2338,7 +2338,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2457,7 +2457,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2549,7 +2549,7 @@ mod tests {
             .unwrap();
         }
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2616,7 +2616,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2796,7 +2796,7 @@ mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(data_dir.join("mistakes")).unwrap();
         let conn = open_db(&data_dir.join("mistakes_extra.db")).unwrap();
-        crate::research::ensure_research_library_course(&conn).unwrap();
+        crate::db::ensure_research_library_course(&conn).unwrap();
         let course = course_create(&conn, "Rules Export Course", None).unwrap();
         let now = now_millis();
 
@@ -2820,7 +2820,7 @@ mod tests {
         let tiff_uri = mistake_read_image(&conn, &data_dir, "mis_exp_rules").unwrap();
         assert!(tiff_uri.starts_with("data:image/tiff;base64,"), "got {tiff_uri}");
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = Arc::new(AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -2885,7 +2885,7 @@ mod tests {
         let res_lib_err = mistake_create_from_image(
             &state,
             MistakeCreateFromImageRequest {
-                course_id: crate::research::RESEARCH_LIBRARY_COURSE_ID.to_string(),
+                course_id: crate::db::RESEARCH_LIBRARY_COURSE_ID.to_string(),
                 image_path: spoof_png.to_string_lossy().into_owned(),
                 kp_id: None,
                 notes: None,

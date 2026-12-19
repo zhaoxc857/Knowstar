@@ -3,7 +3,7 @@ use std::path::Path;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use flate2::read::ZlibDecoder;
+use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 
@@ -11,7 +11,6 @@ pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 32_768;
 const MAX_RGBA_BYTES: usize = 256 * 1024 * 1024;
 const MAX_TIFF_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PREALLOC_STRIP_BYTES: usize = 64 * 1024;
 
 pub fn read_bounded_local_image(path: &Path) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path)
@@ -103,16 +102,16 @@ pub fn prepare_typst_local_image(
             })
         }
         DetectedFormat::Bmp => {
-            let (width, height, rgba) = decode_bmp_to_rgba(bytes)?;
-            let png_bytes = encode_rgba_png(width, height, &rgba)?;
+            let png_bytes = transcode_raster_to_png(bytes, ImageFormat::Bmp, MAX_RGBA_BYTES)?;
             Ok(PreparedTypstImage {
                 ext: "png",
                 transcoded_png: Some(png_bytes),
             })
         }
         DetectedFormat::Tiff => {
-            let (width, height, rgba) = decode_tiff_to_rgba(bytes)?;
-            let png_bytes = encode_rgba_png(width, height, &rgba)?;
+            validate_tiff_strip_bounds(bytes)?;
+            let png_bytes =
+                transcode_raster_to_png(bytes, ImageFormat::Tiff, MAX_TIFF_DECOMPRESSED_BYTES)?;
             Ok(PreparedTypstImage {
                 ext: "png",
                 transcoded_png: Some(png_bytes),
@@ -198,16 +197,16 @@ pub fn process_typst_data_uri(uri: &str) -> Result<String, String> {
             ))
         }
         DetectedFormat::Bmp => {
-            let (width, height, rgba) = decode_bmp_to_rgba(&bytes)?;
-            let png_bytes = encode_rgba_png(width, height, &rgba)?;
+            let png_bytes = transcode_raster_to_png(&bytes, ImageFormat::Bmp, MAX_RGBA_BYTES)?;
             Ok(format!(
                 "data:image/png;base64,{}",
                 STANDARD.encode(&png_bytes)
             ))
         }
         DetectedFormat::Tiff => {
-            let (width, height, rgba) = decode_tiff_to_rgba(&bytes)?;
-            let png_bytes = encode_rgba_png(width, height, &rgba)?;
+            validate_tiff_strip_bounds(&bytes)?;
+            let png_bytes =
+                transcode_raster_to_png(&bytes, ImageFormat::Tiff, MAX_TIFF_DECOMPRESSED_BYTES)?;
             Ok(format!(
                 "data:image/png;base64,{}",
                 STANDARD.encode(&png_bytes)
@@ -289,26 +288,212 @@ fn check_dimensions(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_png(bytes: &[u8]) -> Result<(), String> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_limits(png::Limits {
-        bytes: MAX_RGBA_BYTES,
-    });
-    let mut reader = decoder
-        .read_info()
-        .map_err(|e| format!("invalid PNG header: {e}"))?;
-    let info = reader.info();
-    check_dimensions(info.width, info.height)?;
-    let buf_size = reader
-        .output_buffer_size()
-        .ok_or_else(|| "PNG buffer size overflow".to_string())?;
-    if buf_size > MAX_RGBA_BYTES {
-        return Err("PNG decoded frame exceeds limit".to_string());
-    }
-    let mut buf = vec![0u8; buf_size];
+fn image_limits(max_alloc: usize) -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(max_alloc as u64);
+    limits
+}
+
+fn decode_raster_bounded(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_alloc: usize,
+) -> Result<DynamicImage, String> {
+    let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
+    dim_reader.limits(image_limits(max_alloc));
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("invalid {format:?} image header: {e}"))?;
+    check_dimensions(w, h)?;
+
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(image_limits(max_alloc));
     reader
-        .next_frame(&mut buf)
-        .map_err(|e| format!("corrupt PNG image data: {e}"))?;
+        .decode()
+        .map_err(|e| format!("corrupt or unsupported {format:?} image data: {e}"))
+}
+
+fn transcode_raster_to_png(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_alloc: usize,
+) -> Result<Vec<u8>, String> {
+    let img = decode_raster_bounded(bytes, format, max_alloc)?;
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|e| format!("failed to encode transcoded PNG: {e}"))?;
+    Ok(png_bytes)
+}
+
+/// Pre-validates TIFF IFD memory bounds and rejects grossly oversized Deflate strip bombs
+/// before handing bytes to the `image`/`tiff` decoder.
+fn validate_tiff_strip_bounds(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 8 {
+        return Err("truncated TIFF header".to_string());
+    }
+    let le = match &bytes[0..4] {
+        b"II\x2A\x00" => true,
+        b"MM\x00\x2A" => false,
+        _ => return Err("invalid TIFF header".to_string()),
+    };
+    let r16 = |off: usize| -> Result<u16, String> {
+        let s = bytes
+            .get(off..off + 2)
+            .ok_or_else(|| "TIFF EOF reading u16".to_string())?;
+        Ok(if le {
+            u16::from_le_bytes([s[0], s[1]])
+        } else {
+            u16::from_be_bytes([s[0], s[1]])
+        })
+    };
+    let r32 = |off: usize| -> Result<u32, String> {
+        let s = bytes
+            .get(off..off + 4)
+            .ok_or_else(|| "TIFF EOF reading u32".to_string())?;
+        Ok(if le {
+            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+        } else {
+            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+        })
+    };
+
+    let ifd_off = usize::try_from(r32(4)?).unwrap_or(usize::MAX);
+    let entry_count = usize::from(r16(ifd_off)?);
+    let entries_end = ifd_off
+        .checked_add(2 + entry_count * 12)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| "truncated TIFF IFD entries".to_string())?;
+
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bps = 1u32;
+    let mut compression = 1u32;
+    let mut spp = 1usize;
+    let mut rows_per_strip: Option<usize> = None;
+    let mut planar = 1u32;
+    let mut strip_byte_counts: Vec<usize> = Vec::new();
+
+    for idx in 0..entry_count {
+        let off = ifd_off + 2 + idx * 12;
+        if off + 12 > entries_end {
+            break;
+        }
+        let tag_id = r16(off)?;
+        let ty = r16(off + 2)?;
+        let count = usize::try_from(r32(off + 4)?).unwrap_or(usize::MAX);
+        let raw = [bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]];
+        if !matches!(tag_id, 256 | 257 | 258 | 259 | 277 | 278 | 279 | 284) {
+            continue;
+        }
+        let elem_size = match ty {
+            1 => 1usize,
+            3 => 2usize,
+            4 => 4usize,
+            _ => continue,
+        };
+        let Some(total) = count.checked_mul(elem_size) else {
+            return Err("TIFF tag count overflow".to_string());
+        };
+        let slice = if total <= 4 {
+            &raw[..total]
+        } else {
+            let val_off = if le {
+                u32::from_le_bytes(raw)
+            } else {
+                u32::from_be_bytes(raw)
+            } as usize;
+            let end = val_off
+                .checked_add(total)
+                .filter(|&e| e <= bytes.len())
+                .ok_or_else(|| format!("TIFF tag {tag_id} out of bounds"))?;
+            &bytes[val_off..end]
+        };
+        let read_val = |chunk: &[u8]| -> u32 {
+            match elem_size {
+                1 => u32::from(chunk[0]),
+                2 => u32::from(if le {
+                    u16::from_le_bytes([chunk[0], chunk[1]])
+                } else {
+                    u16::from_be_bytes([chunk[0], chunk[1]])
+                }),
+                4 => {
+                    if le {
+                        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                    } else {
+                        u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                    }
+                }
+                _ => 0,
+            }
+        };
+        let first = slice.chunks_exact(elem_size).next().map(read_val);
+        match tag_id {
+            256 => width = first.unwrap_or(0),
+            257 => height = first.unwrap_or(0),
+            258 => bps = first.unwrap_or(1),
+            259 => compression = first.unwrap_or(1),
+            277 => spp = first.unwrap_or(1) as usize,
+            278 => rows_per_strip = first.map(|v| v.max(1) as usize),
+            284 => planar = first.unwrap_or(1),
+            279 => {
+                strip_byte_counts = slice
+                    .chunks_exact(elem_size)
+                    .map(|c| read_val(c) as usize)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
+    check_dimensions(width, height)?;
+    let w = width as usize;
+    let h = height as usize;
+    let planes = if planar == 2 { spp } else { 1 };
+    let samples_in_chunk = if planar == 2 { 1 } else { spp };
+    let row_bytes = w
+        .checked_mul(samples_in_chunk)
+        .and_then(|v| v.checked_mul(bps as usize))
+        .ok_or_else(|| "TIFF row stride overflow".to_string())?
+        .div_ceil(8);
+    let total_raw = h
+        .checked_mul(planes)
+        .and_then(|v| v.checked_mul(row_bytes))
+        .ok_or_else(|| "TIFF raw buffer size overflow".to_string())?;
+    let total_rgba = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "TIFF RGBA buffer size overflow".to_string())?;
+    if total_raw > MAX_TIFF_DECOMPRESSED_BYTES || total_rgba > MAX_TIFF_DECOMPRESSED_BYTES {
+        return Err("TIFF decompressed buffer exceeds hard memory limit".to_string());
+    }
+
+    if matches!(compression, 8 | 32946) && !strip_byte_counts.is_empty() {
+        let rps = rows_per_strip.unwrap_or(h).max(1);
+        let strips_per_plane = h.div_ceil(rps);
+        for (idx, &cnt) in strip_byte_counts.iter().enumerate() {
+            let strip_in_plane = idx % strips_per_plane;
+            let rows_in_strip = (h - strip_in_plane * rps).min(rps);
+            let expected_len = rows_in_strip
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "TIFF strip length overflow".to_string())?;
+            // Worst-case valid RFC 1950/1951 deflate stream for `expected_len` bytes cannot exceed
+            // stored-block overhead (5 bytes per 64 KiB) + zlib/Huffman framing (~512 bytes).
+            let max_sane_compressed = expected_len
+                .saturating_add((expected_len / 65_535 + 1) * 5)
+                .saturating_add(512);
+            if cnt > max_sane_compressed {
+                return Err("TIFF deflate strip compressed size exceeds safe bound".to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_png(bytes: &[u8]) -> Result<(), String> {
+    decode_raster_bounded(bytes, ImageFormat::Png, MAX_RGBA_BYTES)?;
     Ok(())
 }
 
@@ -316,808 +501,16 @@ fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("invalid JPEG SOI".to_string());
     }
-    let mut i = 2usize;
-    let mut sof: Option<JpegSof> = None;
-    let mut has_dqt = false;
-    let mut dc_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
-    let mut ac_tables: [Option<JpegHuffTable>; 4] = [None, None, None, None];
-    let mut restart_interval: u16 = 0;
-    let mut saw_sos = false;
-
-    while i < bytes.len() {
-        if bytes[i] != 0xFF {
-            return Err("corrupt JPEG marker alignment".to_string());
-        }
-        while i < bytes.len() && bytes[i] == 0xFF {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return Err("truncated JPEG marker".to_string());
-        }
-        let marker = bytes[i];
-        i += 1;
-
-        if marker == 0xD9 {
-            return if sof.is_some() && saw_sos {
-                Ok(())
-            } else {
-                Err("JPEG ended before SOF/SOS".to_string())
-            };
-        }
-        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
-            continue;
-        }
-        if i + 2 > bytes.len() {
-            return Err("truncated JPEG segment length".to_string());
-        }
-        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > bytes.len() {
-            return Err("invalid JPEG segment length".to_string());
-        }
-        let payload = &bytes[i + 2..i + seg_len];
-
-        match marker {
-            0xDB => {
-                parse_jpeg_dqt(payload)?;
-                has_dqt = true;
-            }
-            0xC4 => {
-                parse_jpeg_dht(payload, &mut dc_tables, &mut ac_tables)?;
-            }
-            0xDD => {
-                if payload.len() != 2 {
-                    return Err("invalid JPEG DRI length".to_string());
-                }
-                restart_interval = u16::from_be_bytes([payload[0], payload[1]]);
-            }
-            0xC0..=0xC2 => {
-                if sof.is_some() {
-                    return Err("duplicate JPEG SOF marker".to_string());
-                }
-                sof = Some(parse_jpeg_sof(marker, payload)?);
-            }
-            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                return Err(format!("unsupported JPEG SOF marker 0x{marker:02X}"));
-            }
-            0xDA => {
-                let sof_info = sof
-                    .as_ref()
-                    .ok_or_else(|| "JPEG SOS before SOF".to_string())?;
-                let scan_components = parse_jpeg_sos(payload, sof_info)?;
-                let ecs_start = i + seg_len;
-                let ecs_end = validate_jpeg_scan(
-                    bytes,
-                    ecs_start,
-                    sof_info,
-                    &scan_components,
-                    has_dqt,
-                    &dc_tables,
-                    &ac_tables,
-                    restart_interval,
-                )?;
-                saw_sos = true;
-                i = ecs_end;
-                continue;
-            }
-            _ => {}
-        }
-
-        i += seg_len;
-    }
-
-    Err("JPEG missing EOI marker".to_string())
-}
-
-#[derive(Clone)]
-struct JpegComponentSpec {
-    id: u8,
-    h_samp: u8,
-    v_samp: u8,
-}
-
-struct JpegSof {
-    marker: u8,
-    precision: u8,
-    width: u32,
-    height: u32,
-    max_h: u8,
-    max_v: u8,
-    components: Vec<JpegComponentSpec>,
-}
-
-struct JpegSosComp {
-    comp_idx: usize,
-    dc_id: usize,
-    ac_id: usize,
-}
-
-struct JpegSosHeader {
-    comps: Vec<JpegSosComp>,
-    ss: u8,
-    se: u8,
-    ah: u8,
-    al: u8,
-}
-
-#[derive(Clone)]
-struct JpegHuffTable {
-    mincode: [i32; 17],
-    maxcode: [i32; 17],
-    valptr: [usize; 17],
-    huffval: Vec<u8>,
-}
-
-impl JpegHuffTable {
-    fn from_bits_and_vals(bits: &[u8; 16], huffval: Vec<u8>) -> Result<Self, String> {
-        let mut space: i32 = 1;
-        for &count in bits {
-            space = space
-                .checked_mul(2)
-                .ok_or_else(|| "JPEG Huffman overflow".to_string())?;
-            space -= i32::from(count);
-            if space < 0 {
-                return Err("JPEG Huffman table violates Kraft inequality".to_string());
-            }
-        }
-        let mut mincode = [0i32; 17];
-        let mut maxcode = [-1i32; 17];
-        let mut valptr = [0usize; 17];
-        let mut code: i32 = 0;
-        let mut idx = 0usize;
-        for len in 1..=16 {
-            let count = usize::from(bits[len - 1]);
-            if count > 0 {
-                valptr[len] = idx;
-                mincode[len] = code;
-                idx += count;
-                code += count as i32;
-                maxcode[len] = code - 1;
-            } else {
-                maxcode[len] = -1;
-            }
-            code <<= 1;
-        }
-        Ok(Self {
-            mincode,
-            maxcode,
-            valptr,
-            huffval,
-        })
-    }
-
-    fn decode(&self, reader: &mut JpegBitReader<'_>) -> Result<u8, String> {
-        let mut code: i32 = 0;
-        for len in 1..=16 {
-            let bit = reader.read_bit()?;
-            code = (code << 1) | i32::from(bit);
-            if self.maxcode[len] >= 0 && code <= self.maxcode[len] {
-                let offset = self.valptr[len] + (code - self.mincode[len]) as usize;
-                return self
-                    .huffval
-                    .get(offset)
-                    .copied()
-                    .ok_or_else(|| "JPEG Huffman symbol index out of range".to_string());
-            }
-        }
-        Err("invalid JPEG Huffman code".to_string())
-    }
-}
-
-struct JpegBitReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    bit_buf: u32,
-    bits_left: u8,
-}
-
-impl<'a> JpegBitReader<'a> {
-    fn new(bytes: &'a [u8], start: usize) -> Self {
-        Self {
-            bytes,
-            pos: start,
-            bit_buf: 0,
-            bits_left: 0,
-        }
-    }
-
-    fn fill_byte(&mut self) -> Result<(), String> {
-        if self.pos >= self.bytes.len() {
-            return Err("truncated JPEG entropy stream".to_string());
-        }
-        let b = self.bytes[self.pos];
-        if b == 0xFF {
-            if self.pos + 1 >= self.bytes.len() {
-                return Err("truncated JPEG marker in entropy stream".to_string());
-            }
-            let next = self.bytes[self.pos + 1];
-            if next == 0x00 {
-                self.pos += 2;
-            } else {
-                return Err("unexpected marker in JPEG entropy stream".to_string());
-            }
-        } else {
-            self.pos += 1;
-        }
-        self.bit_buf = (self.bit_buf << 8) | u32::from(b);
-        self.bits_left += 8;
-        Ok(())
-    }
-
-    fn read_bit(&mut self) -> Result<u8, String> {
-        if self.bits_left == 0 {
-            self.fill_byte()?;
-        }
-        self.bits_left -= 1;
-        Ok(((self.bit_buf >> self.bits_left) & 1) as u8)
-    }
-
-    fn skip_bits(&mut self, mut n: u8) -> Result<(), String> {
-        while n > 0 {
-            if self.bits_left == 0 {
-                self.fill_byte()?;
-            }
-            let take = n.min(self.bits_left);
-            self.bits_left -= take;
-            n -= take;
-        }
-        Ok(())
-    }
-
-    fn reset_at_restart(&mut self, expected_rst: u8) -> Result<(), String> {
-        self.bits_left = 0;
-        self.bit_buf = 0;
-        // Skip optional 0xFF padding before restart marker
-        while self.pos < self.bytes.len()
-            && self.bytes[self.pos] == 0xFF
-            && self.bytes.get(self.pos + 1) == Some(&0xFF)
-        {
-            self.pos += 1;
-        }
-        if self.pos + 1 >= self.bytes.len() || self.bytes[self.pos] != 0xFF {
-            return Err("missing JPEG restart marker".to_string());
-        }
-        let marker = self.bytes[self.pos + 1];
-        if marker != expected_rst {
-            return Err("unexpected JPEG restart marker sequence".to_string());
-        }
-        self.pos += 2;
-        Ok(())
-    }
-}
-
-fn parse_jpeg_dqt(payload: &[u8]) -> Result<(), String> {
-    let mut off = 0usize;
-    if payload.is_empty() {
-        return Err("empty JPEG DQT segment".to_string());
-    }
-    while off < payload.len() {
-        let info = payload[off];
-        off += 1;
-        let pq = info >> 4;
-        let tq = info & 0x0F;
-        if pq > 1 || tq > 3 {
-            return Err("invalid JPEG DQT precision or table id".to_string());
-        }
-        let table_bytes = if pq == 0 { 64 } else { 128 };
-        if off + table_bytes > payload.len() {
-            return Err("truncated JPEG DQT table".to_string());
-        }
-        off += table_bytes;
-    }
+    decode_raster_bounded(bytes, ImageFormat::Jpeg, MAX_RGBA_BYTES)?;
     Ok(())
-}
-
-fn parse_jpeg_dht(
-    payload: &[u8],
-    dc_tables: &mut [Option<JpegHuffTable>; 4],
-    ac_tables: &mut [Option<JpegHuffTable>; 4],
-) -> Result<(), String> {
-    let mut off = 0usize;
-    if payload.is_empty() {
-        return Err("empty JPEG DHT segment".to_string());
-    }
-    while off < payload.len() {
-        if off + 17 > payload.len() {
-            return Err("truncated JPEG DHT header".to_string());
-        }
-        let tc_th = payload[off];
-        off += 1;
-        let tc = tc_th >> 4;
-        let th = usize::from(tc_th & 0x0F);
-        if tc > 1 || th > 3 {
-            return Err("invalid JPEG DHT class or id".to_string());
-        }
-        let mut bits = [0u8; 16];
-        bits.copy_from_slice(&payload[off..off + 16]);
-        off += 16;
-        let total_syms: usize = bits.iter().map(|&b| usize::from(b)).sum();
-        if total_syms > 256 || off + total_syms > payload.len() {
-            return Err("invalid or truncated JPEG DHT symbol table".to_string());
-        }
-        let huffval = payload[off..off + total_syms].to_vec();
-        off += total_syms;
-        let table = JpegHuffTable::from_bits_and_vals(&bits, huffval)?;
-        if tc == 0 {
-            dc_tables[th] = Some(table);
-        } else {
-            ac_tables[th] = Some(table);
-        }
-    }
-    Ok(())
-}
-
-fn parse_jpeg_sof(marker: u8, payload: &[u8]) -> Result<JpegSof, String> {
-    if payload.len() < 6 {
-        return Err("truncated JPEG SOF segment".to_string());
-    }
-    let precision = payload[0];
-    let height = u32::from(u16::from_be_bytes([payload[1], payload[2]]));
-    let width = u32::from(u16::from_be_bytes([payload[3], payload[4]]));
-    let comp_count = usize::from(payload[5]);
-    let precision_ok = match marker {
-        0xC0 => precision == 8,
-        0xC1 | 0xC2 => matches!(precision, 8 | 12),
-        _ => false,
-    };
-    if !precision_ok
-        || !matches!(comp_count, 1 | 3 | 4)
-        || payload.len() != 6 + comp_count * 3
-    {
-        return Err("invalid JPEG SOF parameters".to_string());
-    }
-    check_dimensions(width, height)?;
-    let mut components = Vec::with_capacity(comp_count);
-    let mut max_h = 1u8;
-    let mut max_v = 1u8;
-    for c in 0..comp_count {
-        let base = 6 + c * 3;
-        let id = payload[base];
-        let hv = payload[base + 1];
-        let tq = payload[base + 2];
-        let h_samp = hv >> 4;
-        let v_samp = hv & 0x0F;
-        if !(1..=4).contains(&h_samp) || !(1..=4).contains(&v_samp) || tq > 3 {
-            return Err("invalid JPEG SOF component sampling or quantizer".to_string());
-        }
-        if components.iter().any(|prev: &JpegComponentSpec| prev.id == id) {
-            return Err("duplicate JPEG component id".to_string());
-        }
-        max_h = max_h.max(h_samp);
-        max_v = max_v.max(v_samp);
-        components.push(JpegComponentSpec { id, h_samp, v_samp });
-    }
-    Ok(JpegSof {
-        marker,
-        precision,
-        width,
-        height,
-        max_h,
-        max_v,
-        components,
-    })
-}
-
-fn parse_jpeg_sos(payload: &[u8], sof: &JpegSof) -> Result<JpegSosHeader, String> {
-    if payload.is_empty() {
-        return Err("empty JPEG SOS segment".to_string());
-    }
-    let ns = usize::from(payload[0]);
-    if !(1..=4).contains(&ns)
-        || ns > sof.components.len()
-        || payload.len() != 1 + ns * 2 + 3
-    {
-        return Err("invalid JPEG SOS component count or length".to_string());
-    }
-    let mut comps = Vec::with_capacity(ns);
-    for k in 0..ns {
-        let cs = payload[1 + k * 2];
-        let td_ta = payload[1 + k * 2 + 1];
-        let dc_id = usize::from(td_ta >> 4);
-        let ac_id = usize::from(td_ta & 0x0F);
-        if dc_id > 3 || ac_id > 3 {
-            return Err("invalid JPEG SOS Huffman table selector".to_string());
-        }
-        let comp_idx = sof
-            .components
-            .iter()
-            .position(|c| c.id == cs)
-            .ok_or_else(|| "JPEG SOS references unknown component".to_string())?;
-        comps.push(JpegSosComp {
-            comp_idx,
-            dc_id,
-            ac_id,
-        });
-    }
-    let tail = &payload[1 + ns * 2..];
-    let ss = tail[0];
-    let se = tail[1];
-    let ah = tail[2] >> 4;
-    let al = tail[2] & 0x0F;
-    if ss > se || se > 63 || ah > 13 || al > 13 {
-        return Err("invalid JPEG SOS spectral selection".to_string());
-    }
-    if sof.marker == 0xC2 {
-        if ss == 0 && se != 0 {
-            return Err("invalid progressive JPEG SOS mixing DC and AC".to_string());
-        }
-        if ss > 0 && comps.len() != 1 {
-            return Err("invalid progressive JPEG interleaved AC scan".to_string());
-        }
-        if ah != 0 && ah != al + 1 {
-            return Err("invalid progressive JPEG successive approximation".to_string());
-        }
-    }
-    Ok(JpegSosHeader {
-        comps,
-        ss,
-        se,
-        ah,
-        al,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_jpeg_scan(
-    bytes: &[u8],
-    ecs_start: usize,
-    sof: &JpegSof,
-    sos: &JpegSosHeader,
-    has_dqt: bool,
-    dc_tables: &[Option<JpegHuffTable>; 4],
-    ac_tables: &[Option<JpegHuffTable>; 4],
-    restart_interval: u16,
-) -> Result<usize, String> {
-    let is_huffman_dct = matches!(sof.marker, 0xC0..=0xC2);
-    if is_huffman_dct {
-        if !has_dqt {
-            return Err("JPEG DCT scan missing DQT table".to_string());
-        }
-        for c in &sos.comps {
-            if sos.ss == 0 && sos.ah == 0 && dc_tables[c.dc_id].is_none() {
-                return Err("JPEG scan missing DC Huffman table".to_string());
-            }
-            if sos.se > 0 && ac_tables[c.ac_id].is_none() {
-                return Err("JPEG scan missing AC Huffman table".to_string());
-            }
-        }
-    }
-
-    if matches!(sof.marker, 0xC0 | 0xC1) {
-        if sos.ss != 0 || sos.se != 63 || sos.ah != 0 || sos.al != 0 {
-            return Err("invalid sequential JPEG SOS spectral range".to_string());
-        }
-        let max_dc_cat = if sof.precision <= 8 { 11 } else { 15 };
-        let max_ac_size = if sof.precision <= 8 { 10 } else { 14 };
-        let total_mcus = if sos.comps.len() == 1 {
-            let spec = &sof.components[sos.comps[0].comp_idx];
-            let cw = (sof.width * u32::from(spec.h_samp)).div_ceil(u32::from(sof.max_h));
-            let ch = (sof.height * u32::from(spec.v_samp)).div_ceil(u32::from(sof.max_v));
-            (cw.div_ceil(8) as usize).saturating_mul(ch.div_ceil(8) as usize)
-        } else {
-            let mcu_w = 8 * u32::from(sof.max_h);
-            let mcu_h = 8 * u32::from(sof.max_v);
-            (sof.width.div_ceil(mcu_w) as usize).saturating_mul(sof.height.div_ceil(mcu_h) as usize)
-        };
-
-        let mut reader = JpegBitReader::new(bytes, ecs_start);
-        let rst_int = usize::from(restart_interval);
-        let mut rst_seq = 0u8;
-
-        for mcu_idx in 0..total_mcus {
-            if rst_int > 0 && mcu_idx > 0 && mcu_idx % rst_int == 0 {
-                reader.reset_at_restart(0xD0 + (rst_seq & 7))?;
-                rst_seq = rst_seq.wrapping_add(1);
-            }
-            for sc in &sos.comps {
-                let dc_tbl = dc_tables[sc.dc_id]
-                    .as_ref()
-                    .ok_or_else(|| "missing JPEG DC Huffman table".to_string())?;
-                let ac_tbl = ac_tables[sc.ac_id]
-                    .as_ref()
-                    .ok_or_else(|| "missing JPEG AC Huffman table".to_string())?;
-                let blocks = if sos.comps.len() == 1 {
-                    1usize
-                } else {
-                    let spec = &sof.components[sc.comp_idx];
-                    usize::from(spec.h_samp) * usize::from(spec.v_samp)
-                };
-                for _ in 0..blocks {
-                    let dc_cat = dc_tbl.decode(&mut reader)?;
-                    if dc_cat > max_dc_cat {
-                        return Err("invalid JPEG DC Huffman category".to_string());
-                    }
-                    reader.skip_bits(dc_cat)?;
-
-                    let mut k = 1usize;
-                    while k < 64 {
-                        let rs = ac_tbl.decode(&mut reader)?;
-                        if rs == 0x00 {
-                            break;
-                        }
-                        if rs == 0xF0 {
-                            k += 16;
-                            if k > 64 {
-                                return Err("JPEG AC ZRL exceeds 64 coefficients".to_string());
-                            }
-                            continue;
-                        }
-                        let run = usize::from(rs >> 4);
-                        let size = rs & 0x0F;
-                        if size == 0 || size > max_ac_size {
-                            return Err("invalid JPEG AC Huffman symbol".to_string());
-                        }
-                        k += run + 1;
-                        if k > 64 {
-                            return Err("JPEG AC coefficient overflow".to_string());
-                        }
-                        reader.skip_bits(size)?;
-                    }
-                }
-            }
-        }
-
-        let mut i = reader.pos;
-        while i < bytes.len() {
-            if bytes[i] == 0xFF {
-                if i + 1 >= bytes.len() {
-                    return Err("truncated JPEG entropy stream".to_string());
-                }
-                let next = bytes[i + 1];
-                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
-                    i += 2;
-                    continue;
-                }
-                return Ok(i);
-            }
-            i += 1;
-        }
-        return Err("JPEG missing EOI after scan".to_string());
-    }
-
-    // Progressive / other SOF: scan byte-stuffed entropy stream to next marker
-    let mut i = ecs_start;
-    if i >= bytes.len() {
-        return Err("empty JPEG entropy stream".to_string());
-    }
-    while i < bytes.len() {
-        if bytes[i] == 0xFF {
-            if i + 1 >= bytes.len() {
-                return Err("truncated JPEG entropy stream".to_string());
-            }
-            let next = bytes[i + 1];
-            if next == 0x00 || (0xD0..=0xD7).contains(&next) {
-                i += 2;
-                continue;
-            }
-            if i == ecs_start {
-                return Err("empty JPEG scan payload".to_string());
-            }
-            return Ok(i);
-        }
-        i += 1;
-    }
-    Err("JPEG missing EOI marker".to_string())
 }
 
 fn validate_gif(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 14 || !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
         return Err("invalid GIF header".to_string());
     }
-    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-    check_dimensions(width, height)?;
-    let packed = bytes[10];
-    let mut i = 13usize;
-    if (packed & 0x80) != 0 {
-        let gct_size = 3usize * (1usize << (usize::from(packed & 0x07) + 1));
-        i = i
-            .checked_add(gct_size)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| "truncated GIF global color table".to_string())?;
-    }
-
-    let mut saw_frame = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x3B => {
-                return if saw_frame {
-                    Ok(())
-                } else {
-                    Err("GIF has no image frames".to_string())
-                };
-            }
-            0x21 => {
-                if i + 2 > bytes.len() {
-                    return Err("truncated GIF extension".to_string());
-                }
-                i += 2;
-                i = skip_gif_subblocks(bytes, i)?;
-            }
-            0x2C => {
-                if i + 10 > bytes.len() {
-                    return Err("truncated GIF image descriptor".to_string());
-                }
-                let img_w = u32::from(u16::from_le_bytes([bytes[i + 5], bytes[i + 6]]));
-                let img_h = u32::from(u16::from_le_bytes([bytes[i + 7], bytes[i + 8]]));
-                check_dimensions(img_w, img_h)?;
-                let img_packed = bytes[i + 9];
-                i += 10;
-                if (img_packed & 0x80) != 0 {
-                    let lct_size = 3usize * (1usize << (usize::from(img_packed & 0x07) + 1));
-                    i = i
-                        .checked_add(lct_size)
-                        .filter(|&end| end <= bytes.len())
-                        .ok_or_else(|| "truncated GIF local color table".to_string())?;
-                }
-                if i >= bytes.len() {
-                    return Err("truncated GIF LZW minimum code size".to_string());
-                }
-                let min_code_size = bytes[i];
-                if !(2..=8).contains(&min_code_size) {
-                    return Err("invalid GIF LZW code size".to_string());
-                }
-                i += 1;
-                let expected_pixels = (img_w as usize)
-                    .checked_mul(img_h as usize)
-                    .ok_or_else(|| "GIF pixel count overflow".to_string())?;
-                i = validate_gif_lzw_subblocks(bytes, i, min_code_size, expected_pixels)?;
-                saw_frame = true;
-            }
-            _ => return Err("invalid GIF block introducer".to_string()),
-        }
-    }
-
-    Err("GIF missing trailer".to_string())
-}
-
-fn validate_gif_lzw_subblocks(
-    bytes: &[u8],
-    start: usize,
-    min_code_size: u8,
-    expected_pixels: usize,
-) -> Result<usize, String> {
-    let mut i = start;
-    let mut sub_len = 0usize;
-    let mut sub_pos = 0usize;
-
-    let mut bit_buf: u32 = 0;
-    let mut bit_count: u8 = 0;
-
-    let read_code = |width: u8,
-                     pos: &mut usize,
-                     sub_len: &mut usize,
-                     sub_pos: &mut usize,
-                     bit_buf: &mut u32,
-                     bit_count: &mut u8|
-     -> Result<Option<u16>, String> {
-        while *bit_count < width {
-            if *sub_pos >= *sub_len {
-                if *pos >= bytes.len() {
-                    return Err("truncated GIF sub-block".to_string());
-                }
-                let len = usize::from(bytes[*pos]);
-                *pos += 1;
-                if len == 0 {
-                    return Ok(None);
-                }
-                if *pos + len > bytes.len() {
-                    return Err("GIF sub-block extends past EOF".to_string());
-                }
-                *sub_len = len;
-                *sub_pos = 0;
-            }
-            let b = bytes[*pos + *sub_pos];
-            *sub_pos += 1;
-            if *sub_pos == *sub_len {
-                *pos += *sub_len;
-                *sub_len = 0;
-                *sub_pos = 0;
-            }
-            *bit_buf |= u32::from(b) << *bit_count;
-            *bit_count += 8;
-        }
-        let mask = (1u32 << width) - 1;
-        let code = (*bit_buf & mask) as u16;
-        *bit_buf >>= width;
-        *bit_count -= width;
-        Ok(Some(code))
-    };
-
-    let clear_code = 1u16 << min_code_size;
-    let eoi_code = clear_code + 1;
-    let mut code_size = min_code_size + 1;
-    let mut next_code = eoi_code + 1;
-    let mut old_code: Option<u16> = None;
-    let mut code_len = [1usize; 4096];
-    let mut decoded_pixels = 0usize;
-    let mut saw_eoi = false;
-
-    while let Some(code) = read_code(
-        code_size,
-        &mut i,
-        &mut sub_len,
-        &mut sub_pos,
-        &mut bit_buf,
-        &mut bit_count,
-    )? {
-        if code == clear_code {
-            code_size = min_code_size + 1;
-            next_code = eoi_code + 1;
-            old_code = None;
-            continue;
-        }
-        if code == eoi_code {
-            saw_eoi = true;
-            break;
-        }
-        let entry_len = if code < next_code {
-            if code < clear_code {
-                1usize
-            } else {
-                code_len[usize::from(code)]
-            }
-        } else if code == next_code {
-            let prev = old_code.ok_or_else(|| "invalid initial GIF LZW code".to_string())?;
-            let prev_len = if prev < clear_code {
-                1usize
-            } else {
-                code_len[usize::from(prev)]
-            };
-            prev_len + 1
-        } else {
-            return Err("corrupt GIF LZW code".to_string());
-        };
-
-        decoded_pixels = decoded_pixels.saturating_add(entry_len);
-        if let Some(prev) = old_code
-            && next_code < 4096
-        {
-            let prev_len = if prev < clear_code {
-                1usize
-            } else {
-                code_len[usize::from(prev)]
-            };
-            code_len[usize::from(next_code)] = prev_len + 1;
-            next_code += 1;
-            if next_code == (1u16 << code_size) && code_size < 12 {
-                code_size += 1;
-            }
-        }
-        old_code = Some(code);
-        if decoded_pixels >= expected_pixels {
-            break;
-        }
-    }
-
-    if decoded_pixels < expected_pixels && !saw_eoi {
-        return Err("truncated GIF LZW stream".to_string());
-    }
-    if decoded_pixels < expected_pixels {
-        return Err("GIF LZW stream decoded fewer pixels than frame dimensions".to_string());
-    }
-
-    // Advance past any remaining bytes in the current sub-block and trailing sub-blocks to block terminator
-    if sub_len > 0 {
-        i += sub_len;
-    }
-    skip_gif_subblocks(bytes, i)
-}
-
-fn skip_gif_subblocks(bytes: &[u8], mut i: usize) -> Result<usize, String> {
-    loop {
-        if i >= bytes.len() {
-            return Err("truncated GIF sub-block".to_string());
-        }
-        let len = usize::from(bytes[i]);
-        i += 1;
-        if len == 0 {
-            return Ok(i);
-        }
-        i = i
-            .checked_add(len)
-            .filter(|&end| end <= bytes.len())
-            .ok_or_else(|| "GIF sub-block extends past EOF".to_string())?;
-    }
+    decode_raster_bounded(bytes, ImageFormat::Gif, MAX_RGBA_BYTES)?;
+    Ok(())
 }
 
 fn validate_webp(bytes: &[u8]) -> Result<(), String> {
@@ -1131,1218 +524,8 @@ fn validate_webp(bytes: &[u8]) -> Result<(), String> {
     if riff_size < 4 || riff_end > bytes.len() {
         return Err("truncated WebP RIFF container".to_string());
     }
-
-    let mut i = 12usize;
-    let mut saw_image = false;
-    let mut is_animated = false;
-    let mut saw_anim = false;
-    let mut canvas_dims: Option<(u32, u32)> = None;
-
-    while i + 8 <= riff_end {
-        let fourcc = &bytes[i..i + 4];
-        let chunk_len =
-            u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
-        let payload_start = i + 8;
-        let payload_end = payload_start
-            .checked_add(chunk_len)
-            .filter(|&end| end <= riff_end)
-            .ok_or_else(|| "truncated WebP chunk".to_string())?;
-        let payload = &bytes[payload_start..payload_end];
-
-        match fourcc {
-            b"VP8 " => {
-                validate_vp8_frame(payload, None)?;
-                saw_image = true;
-            }
-            b"VP8L" => {
-                validate_vp8l_frame(payload, None)?;
-                saw_image = true;
-            }
-            b"ALPH" => {
-                validate_webp_alph(payload, canvas_dims)?;
-            }
-            b"VP8X" => {
-                if payload.len() != 10 {
-                    return Err("invalid WebP VP8X chunk size".to_string());
-                }
-                let w = (u32::from(payload[4])
-                    | (u32::from(payload[5]) << 8)
-                    | (u32::from(payload[6]) << 16))
-                    + 1;
-                let h = (u32::from(payload[7])
-                    | (u32::from(payload[8]) << 8)
-                    | (u32::from(payload[9]) << 16))
-                    + 1;
-                check_dimensions(w, h)?;
-                canvas_dims = Some((w, h));
-                is_animated = (payload[0] & 0x02) != 0;
-            }
-            b"ANIM" => {
-                if payload.len() != 6 {
-                    return Err("invalid WebP ANIM chunk size".to_string());
-                }
-                saw_anim = true;
-            }
-            b"ANMF" => {
-                if payload.len() < 16 {
-                    return Err("invalid WebP ANMF chunk size".to_string());
-                }
-                let fw = (u32::from(payload[6])
-                    | (u32::from(payload[7]) << 8)
-                    | (u32::from(payload[8]) << 16))
-                    + 1;
-                let fh = (u32::from(payload[9])
-                    | (u32::from(payload[10]) << 8)
-                    | (u32::from(payload[11]) << 16))
-                    + 1;
-                check_dimensions(fw, fh)?;
-                let frame_data = &payload[16..];
-                let mut j = 0usize;
-                let mut frame_saw_image = false;
-                while j + 8 <= frame_data.len() {
-                    let sub_fourcc = &frame_data[j..j + 4];
-                    let sub_len = u32::from_le_bytes([
-                        frame_data[j + 4],
-                        frame_data[j + 5],
-                        frame_data[j + 6],
-                        frame_data[j + 7],
-                    ]) as usize;
-                    let sub_start = j + 8;
-                    let sub_end = sub_start
-                        .checked_add(sub_len)
-                        .filter(|&end| end <= frame_data.len())
-                        .ok_or_else(|| "truncated WebP ANMF sub-chunk".to_string())?;
-                    let sub_payload = &frame_data[sub_start..sub_end];
-                    match sub_fourcc {
-                        b"VP8 " => {
-                            validate_vp8_frame(sub_payload, Some((fw, fh)))?;
-                            frame_saw_image = true;
-                        }
-                        b"VP8L" => {
-                            validate_vp8l_frame(sub_payload, Some((fw, fh)))?;
-                            frame_saw_image = true;
-                        }
-                        b"ALPH" => {
-                            validate_webp_alph(sub_payload, Some((fw, fh)))?;
-                        }
-                        _ => {}
-                    }
-                    let sub_padded = sub_len + (sub_len & 1);
-                    j = sub_start
-                        .checked_add(sub_padded)
-                        .ok_or_else(|| "WebP ANMF sub-chunk offset overflow".to_string())?;
-                }
-                if !frame_saw_image {
-                    return Err("WebP ANMF frame missing VP8/VP8L chunk".to_string());
-                }
-                saw_image = true;
-            }
-            _ => {}
-        }
-
-        let padded = chunk_len + (chunk_len & 1);
-        i = payload_start
-            .checked_add(padded)
-            .ok_or_else(|| "WebP chunk offset overflow".to_string())?;
-    }
-
-    if is_animated && !saw_anim {
-        return Err("animated WebP VP8X missing ANIM chunk".to_string());
-    }
-    if saw_image {
-        Ok(())
-    } else {
-        Err("WebP missing VP8/VP8L image chunk".to_string())
-    }
-}
-
-struct Vp8BoolDecoder<'a> {
-    data: &'a [u8],
-    pos: usize,
-    range: u32,
-    value: u32,
-    bit_count: i32,
-    eof_bytes: u8,
-}
-
-impl<'a> Vp8BoolDecoder<'a> {
-    fn new(data: &'a [u8]) -> Result<Self, String> {
-        if data.len() < 2 {
-            return Err("truncated VP8 boolean partition".to_string());
-        }
-        let value = (u32::from(data[0]) << 8) | u32::from(data[1]);
-        Ok(Self {
-            data,
-            pos: 2,
-            range: 255,
-            value,
-            bit_count: 0,
-            eof_bytes: 0,
-        })
-    }
-
-    fn read_bool(&mut self, prob: u8) -> Result<u8, String> {
-        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
-        let bigsplit = split << 8;
-        let bit = if self.value >= bigsplit {
-            self.range -= split;
-            self.value -= bigsplit;
-            1u8
-        } else {
-            self.range = split;
-            0u8
-        };
-        while self.range < 128 {
-            self.range <<= 1;
-            self.value <<= 1;
-            self.bit_count += 1;
-            if self.bit_count == 8 {
-                if self.pos < self.data.len() {
-                    self.value |= u32::from(self.data[self.pos]);
-                    self.pos += 1;
-                } else if self.eof_bytes < 2 {
-                    // RFC 6386 §7.3 lookahead buffer can be zero-filled up to 2 bytes at partition EOF
-                    self.eof_bytes += 1;
-                } else {
-                    return Err("truncated VP8 frame header".to_string());
-                }
-                self.bit_count = 0;
-            }
-        }
-        Ok(bit)
-    }
-
-    fn read_literal(&mut self, n: u8) -> Result<u32, String> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | u32::from(self.read_bool(128)?);
-        }
-        Ok(v)
-    }
-}
-
-const VP8_COEFF_BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
-
-const VP8_KF_YMODE_TREE: [i8; 8] = [-4, 2, 4, 6, 0, -1, -2, -3];
-const VP8_KF_YMODE_PROBS: [u8; 4] = [145, 156, 163, 128];
-
-const VP8_KF_UV_MODE_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
-const VP8_KF_UV_MODE_PROBS: [u8; 3] = [142, 114, 183];
-
-const VP8_BMODE_TREE: [i8; 18] = [
-    0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9,
-];
-
-#[rustfmt::skip]
-const VP8_KF_BMODE_PROBS: [[[u8; 9]; 10]; 10] = [
-    [
-        [231, 120, 48, 89, 115, 113, 120, 152, 112],
-        [152, 179, 64, 126, 170, 118, 46, 70, 95],
-        [175, 69, 143, 80, 85, 82, 72, 155, 103],
-        [56, 58, 10, 171, 218, 189, 17, 13, 152],
-        [144, 71, 10, 38, 171, 213, 144, 34, 26],
-        [114, 26, 17, 163, 44, 195, 21, 10, 173],
-        [121, 24, 80, 195, 26, 62, 44, 64, 85],
-        [170, 46, 55, 19, 136, 160, 33, 206, 71],
-        [63, 20, 8, 114, 114, 208, 12, 9, 226],
-        [81, 40, 11, 96, 182, 84, 29, 16, 36],
-    ],
-    [
-        [134, 183, 89, 137, 98, 101, 106, 165, 148],
-        [72, 187, 100, 130, 157, 111, 32, 75, 80],
-        [66, 102, 167, 99, 74, 62, 40, 234, 128],
-        [41, 53, 9, 178, 241, 141, 26, 8, 107],
-        [104, 79, 12, 27, 217, 255, 87, 17, 7],
-        [74, 43, 26, 146, 73, 166, 49, 23, 157],
-        [65, 38, 105, 160, 51, 52, 31, 115, 128],
-        [87, 68, 71, 44, 114, 51, 15, 186, 23],
-        [47, 41, 14, 110, 182, 183, 21, 17, 194],
-        [66, 45, 25, 102, 197, 189, 23, 18, 22],
-    ],
-    [
-        [88, 88, 147, 150, 42, 46, 45, 196, 205],
-        [43, 97, 183, 117, 85, 38, 35, 179, 61],
-        [39, 53, 200, 87, 26, 21, 43, 232, 171],
-        [56, 34, 51, 104, 114, 102, 29, 93, 77],
-        [107, 54, 32, 26, 51, 1, 81, 43, 31],
-        [39, 28, 85, 171, 58, 165, 90, 98, 64],
-        [34, 22, 116, 206, 23, 34, 43, 166, 73],
-        [68, 25, 106, 22, 64, 171, 36, 225, 114],
-        [34, 19, 21, 102, 132, 188, 16, 76, 124],
-        [62, 18, 78, 95, 85, 57, 50, 48, 51],
-    ],
-    [
-        [193, 101, 35, 159, 215, 111, 89, 46, 111],
-        [60, 148, 31, 172, 219, 228, 21, 18, 111],
-        [112, 113, 77, 85, 179, 255, 38, 120, 114],
-        [40, 42, 1, 196, 245, 209, 10, 25, 109],
-        [100, 80, 8, 43, 154, 1, 51, 26, 71],
-        [88, 43, 29, 140, 166, 213, 37, 43, 154],
-        [61, 63, 30, 155, 67, 45, 68, 1, 209],
-        [142, 78, 78, 16, 255, 128, 34, 197, 171],
-        [41, 40, 5, 102, 211, 183, 4, 1, 221],
-        [51, 50, 17, 168, 209, 192, 23, 25, 82],
-    ],
-    [
-        [125, 98, 42, 88, 104, 85, 117, 175, 82],
-        [95, 84, 53, 89, 128, 100, 113, 101, 45],
-        [75, 79, 123, 47, 51, 128, 81, 171, 1],
-        [57, 17, 5, 71, 102, 57, 53, 41, 49],
-        [115, 21, 2, 10, 102, 255, 166, 23, 6],
-        [38, 33, 13, 121, 57, 73, 26, 1, 85],
-        [41, 10, 67, 138, 77, 110, 90, 47, 114],
-        [101, 29, 16, 10, 85, 128, 101, 196, 26],
-        [57, 18, 10, 102, 102, 213, 34, 20, 43],
-        [117, 20, 15, 36, 163, 128, 68, 1, 26],
-    ],
-    [
-        [138, 31, 36, 171, 27, 166, 38, 44, 229],
-        [67, 87, 58, 169, 82, 115, 26, 59, 179],
-        [63, 59, 90, 180, 59, 166, 93, 73, 154],
-        [40, 40, 21, 116, 143, 209, 34, 39, 175],
-        [57, 46, 22, 24, 128, 1, 54, 17, 37],
-        [47, 15, 16, 183, 34, 223, 49, 45, 183],
-        [46, 17, 33, 183, 6, 98, 15, 32, 183],
-        [65, 32, 73, 115, 28, 128, 23, 128, 205],
-        [40, 3, 9, 115, 51, 192, 18, 6, 223],
-        [87, 37, 9, 115, 59, 77, 64, 21, 47],
-    ],
-    [
-        [104, 55, 44, 218, 9, 54, 53, 130, 226],
-        [64, 90, 70, 205, 40, 41, 23, 26, 57],
-        [54, 57, 112, 184, 5, 41, 38, 166, 213],
-        [30, 34, 26, 133, 152, 116, 10, 32, 134],
-        [75, 32, 12, 51, 192, 255, 160, 43, 51],
-        [39, 19, 53, 221, 26, 114, 32, 73, 255],
-        [31, 9, 65, 234, 2, 15, 1, 118, 73],
-        [88, 31, 35, 67, 102, 85, 55, 186, 85],
-        [56, 21, 23, 111, 59, 205, 45, 37, 192],
-        [55, 38, 70, 124, 73, 102, 1, 34, 98],
-    ],
-    [
-        [102, 61, 71, 37, 34, 53, 31, 243, 192],
-        [69, 60, 71, 38, 73, 119, 28, 222, 37],
-        [68, 45, 128, 34, 1, 47, 11, 245, 171],
-        [62, 17, 19, 70, 146, 85, 55, 62, 70],
-        [75, 15, 9, 9, 64, 255, 184, 119, 16],
-        [37, 43, 37, 154, 100, 163, 85, 160, 1],
-        [63, 9, 92, 136, 28, 64, 32, 201, 85],
-        [86, 6, 28, 5, 64, 255, 25, 248, 1],
-        [56, 8, 17, 132, 137, 255, 55, 116, 128],
-        [58, 15, 20, 82, 135, 57, 26, 121, 40],
-    ],
-    [
-        [164, 50, 31, 137, 154, 133, 25, 35, 218],
-        [51, 103, 44, 131, 131, 123, 31, 6, 158],
-        [86, 40, 64, 135, 148, 224, 45, 183, 128],
-        [22, 26, 17, 131, 240, 154, 14, 1, 209],
-        [83, 12, 13, 54, 192, 255, 68, 47, 28],
-        [45, 16, 21, 91, 64, 222, 7, 1, 197],
-        [56, 21, 39, 155, 60, 138, 23, 102, 213],
-        [85, 26, 85, 85, 128, 128, 32, 146, 171],
-        [18, 11, 7, 63, 144, 171, 4, 4, 246],
-        [35, 27, 10, 146, 174, 171, 12, 26, 128],
-    ],
-    [
-        [190, 80, 35, 99, 180, 80, 126, 54, 45],
-        [85, 126, 47, 87, 176, 51, 41, 20, 32],
-        [101, 75, 128, 139, 118, 146, 116, 128, 85],
-        [56, 41, 15, 176, 236, 85, 37, 9, 62],
-        [146, 36, 19, 30, 171, 255, 97, 27, 20],
-        [71, 30, 17, 119, 118, 255, 17, 18, 138],
-        [101, 38, 60, 138, 55, 70, 43, 26, 142],
-        [138, 45, 61, 62, 219, 1, 81, 188, 64],
-        [32, 41, 20, 117, 151, 142, 20, 21, 163],
-        [112, 19, 12, 61, 195, 128, 48, 4, 24],
-    ],
-];
-
-#[rustfmt::skip]
-const VP8_COEFF_UPDATE_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
-    [
-        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[176,246,255,255,255,255,255,255,255,255,255],[223,241,252,255,255,255,255,255,255,255,255],[249,253,253,255,255,255,255,255,255,255,255]],
-        [[255,244,252,255,255,255,255,255,255,255,255],[234,254,254,255,255,255,255,255,255,255,255],[253,255,255,255,255,255,255,255,255,255,255]],
-        [[255,246,254,255,255,255,255,255,255,255,255],[239,253,254,255,255,255,255,255,255,255,255],[254,255,254,255,255,255,255,255,255,255,255]],
-        [[255,248,254,255,255,255,255,255,255,255,255],[251,255,254,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,253,254,255,255,255,255,255,255,255,255],[251,254,254,255,255,255,255,255,255,255,255],[254,255,254,255,255,255,255,255,255,255,255]],
-        [[255,254,253,255,254,255,255,255,255,255,255],[250,255,254,255,254,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-    ],
-    [
-        [[217,255,255,255,255,255,255,255,255,255,255],[225,252,241,253,255,255,254,255,255,255,255],[234,250,241,250,253,255,253,254,255,255,255]],
-        [[255,254,255,255,255,255,255,255,255,255,255],[223,254,254,255,255,255,255,255,255,255,255],[238,253,254,254,255,255,255,255,255,255,255]],
-        [[255,248,254,255,255,255,255,255,255,255,255],[249,254,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,253,255,255,255,255,255,255,255,255,255],[247,254,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,253,254,255,255,255,255,255,255,255,255],[252,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,254,254,255,255,255,255,255,255,255,255],[253,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,254,253,255,255,255,255,255,255,255,255],[250,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-    ],
-    [
-        [[186,251,250,255,255,255,255,255,255,255,255],[234,251,244,254,255,255,255,255,255,255,255],[251,251,243,253,254,255,254,255,255,255,255]],
-        [[255,253,254,255,255,255,255,255,255,255,255],[236,253,254,255,255,255,255,255,255,255,255],[251,253,253,254,254,255,255,255,255,255,255]],
-        [[255,254,254,255,255,255,255,255,255,255,255],[254,254,254,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,254,255,255,255,255,255,255,255,255,255],[254,254,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-    ],
-    [
-        [[248,255,255,255,255,255,255,255,255,255,255],[250,254,252,254,255,255,255,255,255,255,255],[248,254,249,253,255,255,255,255,255,255,255]],
-        [[255,253,253,255,255,255,255,255,255,255,255],[246,253,253,255,255,255,255,255,255,255,255],[252,254,251,254,254,255,255,255,255,255,255]],
-        [[255,254,252,255,255,255,255,255,255,255,255],[248,254,253,255,255,255,255,255,255,255,255],[253,255,254,254,255,255,255,255,255,255,255]],
-        [[255,251,254,255,255,255,255,255,255,255,255],[245,251,254,255,255,255,255,255,255,255,255],[253,253,254,255,255,255,255,255,255,255,255]],
-        [[255,251,253,255,255,255,255,255,255,255,255],[252,253,254,255,255,255,255,255,255,255,255],[255,254,255,255,255,255,255,255,255,255,255]],
-        [[255,252,255,255,255,255,255,255,255,255,255],[249,255,254,255,255,255,255,255,255,255,255],[255,255,254,255,255,255,255,255,255,255,255]],
-        [[255,255,253,255,255,255,255,255,255,255,255],[250,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-        [[255,255,255,255,255,255,255,255,255,255,255],[254,255,255,255,255,255,255,255,255,255,255],[255,255,255,255,255,255,255,255,255,255,255]],
-    ],
-];
-
-#[rustfmt::skip]
-const VP8_DEFAULT_COEFF_PROBS: [[[[u8; 11]; 3]; 8]; 4] = [
-    [
-        [[128,128,128,128,128,128,128,128,128,128,128],[128,128,128,128,128,128,128,128,128,128,128],[128,128,128,128,128,128,128,128,128,128,128]],
-        [[253,136,254,255,228,219,128,128,128,128,128],[189,129,242,255,227,213,255,219,128,128,128],[106,126,227,252,214,209,255,255,128,128,128]],
-        [[1,98,248,255,236,226,255,255,128,128,128],[181,133,238,254,221,234,255,154,128,128,128],[78,134,202,247,198,180,255,219,128,128,128]],
-        [[1,185,249,255,243,255,128,128,128,128,128],[184,150,247,255,236,224,128,128,128,128,128],[77,110,216,255,236,230,128,128,128,128,128]],
-        [[1,101,251,255,241,255,128,128,128,128,128],[170,139,241,252,236,209,255,255,128,128,128],[37,116,196,243,228,255,255,255,128,128,128]],
-        [[1,204,254,255,245,255,128,128,128,128,128],[207,160,250,255,238,128,128,128,128,128,128],[102,103,231,255,211,171,128,128,128,128,128]],
-        [[1,152,252,255,240,255,128,128,128,128,128],[177,135,243,255,234,225,128,128,128,128,128],[80,129,211,255,194,224,128,128,128,128,128]],
-        [[1,1,255,128,128,128,128,128,128,128,128],[246,1,255,128,128,128,128,128,128,128,128],[255,128,128,128,128,128,128,128,128,128,128]],
-    ],
-    [
-        [[198,35,237,223,193,187,162,160,145,155,62],[131,45,198,221,172,176,220,157,252,221,1],[68,47,146,208,149,167,221,162,255,223,128]],
-        [[1,149,241,255,221,224,255,255,128,128,128],[184,141,234,253,222,220,255,199,128,128,128],[81,99,181,242,176,190,249,202,255,255,128]],
-        [[1,129,232,253,214,197,242,196,255,255,128],[99,121,210,250,201,198,255,202,128,128,128],[23,91,163,242,170,187,247,210,255,255,128]],
-        [[1,200,246,255,234,255,128,128,128,128,128],[109,178,241,255,231,245,255,255,128,128,128],[44,130,201,253,205,192,255,255,128,128,128]],
-        [[1,132,239,251,219,209,255,165,128,128,128],[94,136,225,251,218,190,255,255,128,128,128],[22,100,174,245,186,161,255,199,128,128,128]],
-        [[1,182,249,255,232,235,128,128,128,128,128],[124,143,241,255,227,234,128,128,128,128,128],[35,77,181,251,193,211,255,205,128,128,128]],
-        [[1,157,247,255,236,231,255,255,128,128,128],[121,141,235,255,225,227,255,255,128,128,128],[45,99,188,251,195,217,255,224,128,128,128]],
-        [[1,1,251,255,213,255,128,128,128,128,128],[203,1,248,255,255,128,128,128,128,128,128],[137,1,177,255,224,255,128,128,128,128,128]],
-    ],
-    [
-        [[253,9,248,251,207,208,255,192,128,128,128],[175,13,224,243,193,185,249,198,255,255,128],[73,17,171,221,161,179,236,167,255,234,128]],
-        [[1,95,247,253,212,183,255,255,128,128,128],[239,90,244,250,211,209,255,255,128,128,128],[155,77,195,248,188,195,255,255,128,128,128]],
-        [[1,24,239,251,218,219,255,205,128,128,128],[201,51,219,255,196,186,128,128,128,128,128],[69,46,190,239,201,218,255,228,128,128,128]],
-        [[1,191,251,255,255,128,128,128,128,128,128],[223,165,249,255,213,255,128,128,128,128,128],[141,124,248,255,255,128,128,128,128,128,128]],
-        [[1,16,248,255,255,128,128,128,128,128,128],[190,36,230,255,236,255,128,128,128,128,128],[149,1,255,128,128,128,128,128,128,128,128]],
-        [[1,226,255,128,128,128,128,128,128,128,128],[247,192,255,128,128,128,128,128,128,128,128],[240,128,255,128,128,128,128,128,128,128,128]],
-        [[1,134,252,255,255,128,128,128,128,128,128],[213,62,250,255,255,128,128,128,128,128,128],[55,93,255,128,128,128,128,128,128,128,128]],
-        [[128,128,128,128,128,128,128,128,128,128,128],[128,128,128,128,128,128,128,128,128,128,128],[128,128,128,128,128,128,128,128,128,128,128]],
-    ],
-    [
-        [[202,24,213,235,186,191,220,160,240,175,255],[126,38,182,232,169,184,228,174,255,187,128],[61,46,138,219,151,178,240,170,255,216,128]],
-        [[1,112,230,250,199,191,247,159,255,255,128],[166,109,228,252,211,215,255,174,128,128,128],[39,77,162,232,172,180,245,178,255,255,128]],
-        [[1,52,220,246,198,199,249,220,255,255,128],[124,74,191,243,183,193,250,221,255,255,128],[24,71,130,219,154,170,243,182,255,255,128]],
-        [[1,182,225,249,219,240,255,224,128,128,128],[149,150,226,252,216,205,255,171,128,128,128],[28,108,170,242,183,194,254,223,255,255,128]],
-        [[1,81,230,252,204,203,255,192,128,128,128],[123,102,209,247,188,196,255,233,128,128,128],[20,95,153,243,164,173,255,203,128,128,128]],
-        [[1,222,248,255,216,213,128,128,128,128,128],[168,175,246,252,235,205,255,255,128,128,128],[47,116,215,255,211,212,255,255,128,128,128]],
-        [[1,121,236,253,212,214,255,255,128,128,128],[141,84,213,252,201,202,255,219,128,128,128],[42,80,160,240,162,185,255,205,128,128,128]],
-        [[1,1,255,128,128,128,128,128,128,128,128],[244,1,255,128,128,128,128,128,128,128,128],[238,1,255,128,128,128,128,128,128,128,128]],
-    ],
-];
-
-fn read_vp8_tree(dec: &mut Vp8BoolDecoder<'_>, tree: &[i8], probs: &[u8]) -> Result<u8, String> {
-    let mut node = 0usize;
-    loop {
-        let bit = dec.read_bool(probs[node >> 1])? as usize;
-        let next = tree[node + bit];
-        if next <= 0 {
-            return Ok((-next) as u8);
-        }
-        node = next as usize;
-    }
-}
-
-fn decode_vp8_block_tokens(
-    dec: &mut Vp8BoolDecoder<'_>,
-    coeff_probs: &[[[[u8; 11]; 3]; 8]; 4],
-    plane: usize,
-    start_coeff: usize,
-    init_ctx: usize,
-) -> Result<u8, String> {
-    const CAT1_PROBS: [u8; 1] = [159];
-    const CAT2_PROBS: [u8; 2] = [165, 145];
-    const CAT3_PROBS: [u8; 3] = [173, 148, 140];
-    const CAT4_PROBS: [u8; 4] = [176, 155, 140, 135];
-    const CAT5_PROBS: [u8; 5] = [180, 157, 141, 134, 130];
-    const CAT6_PROBS: [u8; 11] = [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
-
-    let mut c = start_coeff;
-    let mut ctx = init_ctx;
-    let mut prev_zero = false;
-    let mut has_nz = 0u8;
-
-    while c < 16 {
-        let probs = &coeff_probs[plane][VP8_COEFF_BANDS[c]][ctx];
-        if !prev_zero && dec.read_bool(probs[0])? == 0 {
-            break;
-        }
-        if dec.read_bool(probs[1])? == 0 {
-            prev_zero = true;
-            ctx = 0;
-            c += 1;
-            continue;
-        }
-        prev_zero = false;
-        has_nz = 1;
-        if dec.read_bool(probs[2])? == 0 {
-            ctx = 1;
-        } else {
-            ctx = 2;
-            if dec.read_bool(probs[3])? == 0 {
-                if dec.read_bool(probs[4])? != 0 {
-                    let _ = dec.read_bool(probs[5])?;
-                }
-            } else if dec.read_bool(probs[6])? == 0 {
-                if dec.read_bool(probs[7])? == 0 {
-                    for &p in &CAT1_PROBS {
-                        let _ = dec.read_bool(p)?;
-                    }
-                } else {
-                    for &p in &CAT2_PROBS {
-                        let _ = dec.read_bool(p)?;
-                    }
-                }
-            } else if dec.read_bool(probs[8])? == 0 {
-                if dec.read_bool(probs[9])? == 0 {
-                    for &p in &CAT3_PROBS {
-                        let _ = dec.read_bool(p)?;
-                    }
-                } else {
-                    for &p in &CAT4_PROBS {
-                        let _ = dec.read_bool(p)?;
-                    }
-                }
-            } else if dec.read_bool(probs[10])? == 0 {
-                for &p in &CAT5_PROBS {
-                    let _ = dec.read_bool(p)?;
-                }
-            } else {
-                for &p in &CAT6_PROBS {
-                    let _ = dec.read_bool(p)?;
-                }
-            }
-        }
-        let _sign = dec.read_bool(128)?;
-        c += 1;
-    }
-
-    Ok(has_nz)
-}
-
-fn validate_vp8_frame(payload: &[u8], expected_dims: Option<(u32, u32)>) -> Result<(), String> {
-    if payload.len() < 10 || payload[3..6] != [0x9D, 0x01, 0x2A] {
-        return Err("invalid WebP VP8 keyframe".to_string());
-    }
-    let frame_tag = u32::from_le_bytes([payload[0], payload[1], payload[2], 0]);
-    if (frame_tag & 1) != 0 {
-        return Err("WebP VP8 frame is not a keyframe".to_string());
-    }
-    let version = (frame_tag >> 1) & 0x07;
-    if version > 3 {
-        return Err("unsupported WebP VP8 profile version".to_string());
-    }
-    let first_part_len = (frame_tag >> 5) as usize;
-    let w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
-    let h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
-    check_dimensions(w, h)?;
-    if let Some((ew, eh)) = expected_dims
-        && (w != ew || h != eh)
-    {
-        return Err("WebP VP8 frame dimensions do not match ANMF".to_string());
-    }
-    let part0_end = 10usize
-        .checked_add(first_part_len)
-        .filter(|&end| first_part_len > 0 && end < payload.len())
-        .ok_or_else(|| "truncated WebP VP8 first partition".to_string())?;
-
-    let mut dec = Vp8BoolDecoder::new(&payload[10..part0_end])?;
-    let color_space = dec.read_literal(1)?;
-    if color_space != 0 {
-        return Err("unsupported WebP VP8 color space".to_string());
-    }
-    let _clamping = dec.read_literal(1)?;
-    let segmentation_enabled = dec.read_literal(1)? == 1;
-    let mut update_mb_seg_map = false;
-    let mut seg_tree_probs = [255u8; 3];
-    if segmentation_enabled {
-        update_mb_seg_map = dec.read_literal(1)? == 1;
-        let update_data = dec.read_literal(1)? == 1;
-        if update_data {
-            let _mode = dec.read_literal(1)?;
-            for _ in 0..4 {
-                if dec.read_literal(1)? == 1 {
-                    let _ = dec.read_literal(8)?;
-                }
-            }
-            for _ in 0..4 {
-                if dec.read_literal(1)? == 1 {
-                    let _ = dec.read_literal(7)?;
-                }
-            }
-        }
-        if update_mb_seg_map {
-            for p in &mut seg_tree_probs {
-                if dec.read_literal(1)? == 1 {
-                    *p = dec.read_literal(8)? as u8;
-                }
-            }
-        }
-    }
-    let _filter_type = dec.read_literal(1)?;
-    let _loop_filter_level = dec.read_literal(6)?;
-    let _sharpness = dec.read_literal(3)?;
-    if dec.read_literal(1)? == 1 && dec.read_literal(1)? == 1 {
-        for _ in 0..8 {
-            if dec.read_literal(1)? == 1 {
-                let _ = dec.read_literal(7)?;
-            }
-        }
-    }
-    let n_part = 1usize << dec.read_literal(2)?;
-    let size_table_bytes = (n_part - 1) * 3;
-    let mut off = part0_end
-        .checked_add(size_table_bytes)
-        .filter(|&end| end <= payload.len())
-        .ok_or_else(|| "truncated WebP VP8 DCT partition table".to_string())?;
-
-    let mut token_decs = Vec::with_capacity(n_part);
-    for p in 0..(n_part - 1) {
-        let b = &payload[part0_end + p * 3..part0_end + p * 3 + 3];
-        let p_size = (u32::from(b[0]) | (u32::from(b[1]) << 8) | (u32::from(b[2]) << 16)) as usize;
-        let part_end = off
-            .checked_add(p_size)
-            .filter(|&end| end < payload.len())
-            .ok_or_else(|| "truncated WebP VP8 DCT partition".to_string())?;
-        token_decs.push(Vp8BoolDecoder::new(&payload[off..part_end])?);
-        off = part_end;
-    }
-    if off >= payload.len() {
-        return Err("missing WebP VP8 final DCT partition".to_string());
-    }
-    token_decs.push(Vp8BoolDecoder::new(&payload[off..])?);
-
-    // Quantization indices (RFC 6386 §9.6)
-    let _y_ac_qi = dec.read_literal(7)?;
-    for _ in 0..5 {
-        if dec.read_literal(1)? == 1 {
-            let _ = dec.read_literal(5)?;
-        }
-    }
-    // Refresh entropy probs (RFC 6386 §9.7)
-    let _refresh_entropy = dec.read_literal(1)?;
-
-    // Token probability updates (RFC 6386 §9.8)
-    let mut coeff_probs = VP8_DEFAULT_COEFF_PROBS;
-    for (i, plane_probs) in coeff_probs.iter_mut().enumerate() {
-        for (j, band_probs) in plane_probs.iter_mut().enumerate() {
-            for (k, ctx_probs) in band_probs.iter_mut().enumerate() {
-                for (l, prob) in ctx_probs.iter_mut().enumerate() {
-                    if dec.read_bool(VP8_COEFF_UPDATE_PROBS[i][j][k][l])? == 1 {
-                        *prob = dec.read_literal(8)? as u8;
-                    }
-                }
-            }
-        }
-    }
-
-    let mb_no_skip_coeff = dec.read_literal(1)? == 1;
-    let prob_skip_false = if mb_no_skip_coeff {
-        dec.read_literal(8)? as u8
-    } else {
-        0
-    };
-
-    let mb_w = w.div_ceil(16) as usize;
-    let mb_h = h.div_ceil(16) as usize;
-    let mb_count = mb_w
-        .checked_mul(mb_h)
-        .ok_or_else(|| "WebP VP8 macroblock count overflow".to_string())?;
-
-    // Partition 0 macroblock prediction modes (RFC 6386 §11)
-    let mut mb_flags = Vec::with_capacity(mb_count);
-    let mut above_bmodes = vec![0u8; mb_w * 4];
-    for mb_y in 0..mb_h {
-        let mut left_bmodes = [0u8; 4];
-        for mb_x in 0..mb_w {
-            if segmentation_enabled && update_mb_seg_map {
-                let b0 = dec.read_bool(seg_tree_probs[0])?;
-                let _ = if b0 == 0 {
-                    dec.read_bool(seg_tree_probs[1])?
-                } else {
-                    dec.read_bool(seg_tree_probs[2])?
-                };
-            }
-            let skip = if mb_no_skip_coeff {
-                dec.read_bool(prob_skip_false)? == 1
-            } else {
-                false
-            };
-            let ymode = read_vp8_tree(&mut dec, &VP8_KF_YMODE_TREE, &VP8_KF_YMODE_PROBS)?;
-            if ymode == 4 {
-                let mut sub = [0u8; 16];
-                for r in 0..4 {
-                    for c in 0..4 {
-                        let above = if r > 0 {
-                            sub[(r - 1) * 4 + c]
-                        } else if mb_y > 0 {
-                            above_bmodes[mb_x * 4 + c]
-                        } else {
-                            0
-                        };
-                        let left = if c > 0 {
-                            sub[r * 4 + c - 1]
-                        } else if mb_x > 0 {
-                            left_bmodes[r]
-                        } else {
-                            0
-                        };
-                        let bmode = read_vp8_tree(
-                            &mut dec,
-                            &VP8_BMODE_TREE,
-                            &VP8_KF_BMODE_PROBS[above as usize][left as usize],
-                        )?;
-                        sub[r * 4 + c] = bmode;
-                    }
-                }
-                for c in 0..4 {
-                    above_bmodes[mb_x * 4 + c] = sub[12 + c];
-                }
-                for r in 0..4 {
-                    left_bmodes[r] = sub[r * 4 + 3];
-                }
-            } else {
-                let bmode = match ymode {
-                    0 => 0u8, // DC_PRED -> B_DC_PRED
-                    1 => 2u8, // V_PRED -> B_VE_PRED
-                    2 => 3u8, // H_PRED -> B_HE_PRED
-                    _ => 1u8, // TM_PRED -> B_TM_PRED
-                };
-                for c in 0..4 {
-                    above_bmodes[mb_x * 4 + c] = bmode;
-                }
-                left_bmodes = [bmode; 4];
-            }
-            let _uvmode = read_vp8_tree(&mut dec, &VP8_KF_UV_MODE_TREE, &VP8_KF_UV_MODE_PROBS)?;
-            mb_flags.push((ymode & 0x07) | (u8::from(skip) << 3));
-        }
-    }
-
-    // DCT token partitions (RFC 6386 §13)
-    let mut above_y2_nz = vec![0u8; mb_w];
-    let mut above_y_nz = vec![0u8; mb_w * 4];
-    let mut above_u_nz = vec![0u8; mb_w * 2];
-    let mut above_v_nz = vec![0u8; mb_w * 2];
-
-    for mb_y in 0..mb_h {
-        let mut left_y2_nz = 0u8;
-        let mut left_y_nz = [0u8; 4];
-        let mut left_u_nz = [0u8; 2];
-        let mut left_v_nz = [0u8; 2];
-        let td = &mut token_decs[mb_y % n_part];
-
-        for mb_x in 0..mb_w {
-            let flags = mb_flags[mb_y * mb_w + mb_x];
-            let ymode = flags & 0x07;
-            let skip = (flags & 0x08) != 0;
-
-            if skip {
-                if ymode != 4 {
-                    above_y2_nz[mb_x] = 0;
-                    left_y2_nz = 0;
-                }
-                for c in 0..4 {
-                    above_y_nz[mb_x * 4 + c] = 0;
-                }
-                left_y_nz = [0; 4];
-                for c in 0..2 {
-                    above_u_nz[mb_x * 2 + c] = 0;
-                    above_v_nz[mb_x * 2 + c] = 0;
-                }
-                left_u_nz = [0; 2];
-                left_v_nz = [0; 2];
-                continue;
-            }
-
-            let (y_plane, y_start) = if ymode != 4 {
-                let ctx = (above_y2_nz[mb_x] + left_y2_nz) as usize;
-                let nz = decode_vp8_block_tokens(td, &coeff_probs, 1, 0, ctx)?;
-                above_y2_nz[mb_x] = nz;
-                left_y2_nz = nz;
-                (0usize, 1usize)
-            } else {
-                (3usize, 0usize)
-            };
-
-            for left_nz in &mut left_y_nz {
-                for c in 0..4 {
-                    let ctx = (above_y_nz[mb_x * 4 + c] + *left_nz) as usize;
-                    let nz = decode_vp8_block_tokens(td, &coeff_probs, y_plane, y_start, ctx)?;
-                    above_y_nz[mb_x * 4 + c] = nz;
-                    *left_nz = nz;
-                }
-            }
-            for left_nz in &mut left_u_nz {
-                for c in 0..2 {
-                    let ctx = (above_u_nz[mb_x * 2 + c] + *left_nz) as usize;
-                    let nz = decode_vp8_block_tokens(td, &coeff_probs, 2, 0, ctx)?;
-                    above_u_nz[mb_x * 2 + c] = nz;
-                    *left_nz = nz;
-                }
-            }
-            for left_nz in &mut left_v_nz {
-                for c in 0..2 {
-                    let ctx = (above_v_nz[mb_x * 2 + c] + *left_nz) as usize;
-                    let nz = decode_vp8_block_tokens(td, &coeff_probs, 2, 0, ctx)?;
-                    above_v_nz[mb_x * 2 + c] = nz;
-                    *left_nz = nz;
-                }
-            }
-        }
-    }
-
+    decode_raster_bounded(bytes, ImageFormat::WebP, MAX_RGBA_BYTES)?;
     Ok(())
-}
-
-fn validate_webp_alph(payload: &[u8], dims: Option<(u32, u32)>) -> Result<(), String> {
-    if payload.is_empty() {
-        return Err("empty WebP ALPH chunk".to_string());
-    }
-    let compression = payload[0] & 0x03;
-    if compression > 1 {
-        return Err("unsupported WebP ALPH compression".to_string());
-    }
-    if let Some((w, h)) = dims {
-        if compression == 0 {
-            let expected = (w as usize).saturating_mul(h as usize);
-            if payload.len() < 1 + expected {
-                return Err("truncated raw WebP ALPH payload".to_string());
-            }
-        } else {
-            let mut reader = Vp8lBitReader::new(&payload[1..]);
-            validate_vp8l_stream(&mut reader, w, h, true)?;
-        }
-    }
-    Ok(())
-}
-
-struct Vp8lBitReader<'a> {
-    data: &'a [u8],
-    byte_pos: usize,
-    bit_buf: u64,
-    bit_count: u8,
-}
-
-impl<'a> Vp8lBitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_pos: 0,
-            bit_buf: 0,
-            bit_count: 0,
-        }
-    }
-
-    fn read_bits(&mut self, n: u8) -> Result<u32, String> {
-        if n == 0 {
-            return Ok(0);
-        }
-        while self.bit_count < n {
-            if self.byte_pos >= self.data.len() {
-                return Err("truncated WebP VP8L bitstream".to_string());
-            }
-            self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_count;
-            self.byte_pos += 1;
-            self.bit_count += 8;
-        }
-        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
-        self.bit_buf >>= n;
-        self.bit_count -= n;
-        Ok(val)
-    }
-}
-
-enum Vp8lHuffTree {
-    Single(u16),
-    Table {
-        nodes: Vec<(i32, i32)>, // (left, right): >=0 child node index, <0 means !(symbol)
-    },
-}
-
-impl Vp8lHuffTree {
-    fn from_code_lengths(lengths: &[u8]) -> Result<Self, String> {
-        let mut nonzero: Vec<(u16, u8)> = Vec::new();
-        let mut max_len = 0u8;
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 15 {
-                return Err("VP8L Huffman code length > 15".to_string());
-            }
-            if len > 0 {
-                nonzero.push((sym as u16, len));
-                max_len = max_len.max(len);
-            }
-        }
-        if nonzero.is_empty() {
-            return Err("empty VP8L Huffman tree".to_string());
-        }
-        if nonzero.len() == 1 {
-            return Ok(Self::Single(nonzero[0].0));
-        }
-        let mut space: i64 = 1i64 << max_len;
-        let mut bl_count = [0u32; 16];
-        for &(_, len) in &nonzero {
-            bl_count[usize::from(len)] += 1;
-            space -= 1i64 << (max_len - len);
-        }
-        if space != 0 {
-            return Err("VP8L Huffman tree is incomplete or oversubscribed".to_string());
-        }
-        let mut next_code = [0u32; 16];
-        let mut code = 0u32;
-        for bits in 1..=usize::from(max_len) {
-            code = (code + bl_count[bits - 1]) << 1;
-            next_code[bits] = code;
-        }
-        let mut nodes = vec![(-1i32, -1i32)];
-        // Build binary prefix tree using sentinel EMPTY = i32::MIN
-        nodes[0] = (i32::MIN, i32::MIN);
-        for &(sym, len) in &nonzero {
-            let c = next_code[usize::from(len)];
-            next_code[usize::from(len)] += 1;
-            let mut cur = 0usize;
-            for step in (0..usize::from(len)).rev() {
-                let bit = ((c >> step) & 1) as usize;
-                let child = if bit == 0 { nodes[cur].0 } else { nodes[cur].1 };
-                if step == 0 {
-                    if child != i32::MIN {
-                        return Err("VP8L Huffman prefix collision".to_string());
-                    }
-                    let leaf = !(i32::from(sym));
-                    if bit == 0 {
-                        nodes[cur].0 = leaf;
-                    } else {
-                        nodes[cur].1 = leaf;
-                    }
-                } else if child == i32::MIN {
-                    let next_idx = nodes.len() as i32;
-                    nodes.push((i32::MIN, i32::MIN));
-                    if bit == 0 {
-                        nodes[cur].0 = next_idx;
-                    } else {
-                        nodes[cur].1 = next_idx;
-                    }
-                    cur = next_idx as usize;
-                } else if child < 0 {
-                    return Err("VP8L Huffman prefix collision".to_string());
-                } else {
-                    cur = child as usize;
-                }
-            }
-        }
-        Ok(Self::Table { nodes })
-    }
-
-    fn decode(&self, reader: &mut Vp8lBitReader<'_>) -> Result<u16, String> {
-        match self {
-            Self::Single(sym) => Ok(*sym),
-            Self::Table { nodes } => {
-                let mut cur = 0usize;
-                loop {
-                    let bit = reader.read_bits(1)?;
-                    let next = if bit == 0 { nodes[cur].0 } else { nodes[cur].1 };
-                    if next == i32::MIN {
-                        return Err("invalid VP8L Huffman code".to_string());
-                    }
-                    if next < 0 {
-                        return Ok((!next) as u16);
-                    }
-                    cur = next as usize;
-                }
-            }
-        }
-    }
-}
-
-fn read_vp8l_huffman_code(
-    reader: &mut Vp8lBitReader<'_>,
-    alphabet_size: usize,
-) -> Result<Vp8lHuffTree, String> {
-    const K_CODE_LENGTH_ORDER: [usize; 19] = [
-        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    ];
-    let simple = reader.read_bits(1)?;
-    if simple == 1 {
-        let num_symbols = reader.read_bits(1)? + 1;
-        let is_first_8bits = reader.read_bits(1)?;
-        let sym0 = reader.read_bits(if is_first_8bits == 1 { 8 } else { 1 })? as usize;
-        if sym0 >= alphabet_size {
-            return Err("VP8L simple Huffman symbol out of range".to_string());
-        }
-        if num_symbols == 1 {
-            return Ok(Vp8lHuffTree::Single(sym0 as u16));
-        }
-        let sym1 = reader.read_bits(8)? as usize;
-        if sym1 >= alphabet_size {
-            return Err("VP8L simple Huffman second symbol out of range".to_string());
-        }
-        let mut lengths = vec![0u8; alphabet_size];
-        lengths[sym0] = 1;
-        lengths[sym1] = 1;
-        return Vp8lHuffTree::from_code_lengths(&lengths);
-    }
-
-    let num_code_lengths = (reader.read_bits(4)? + 4) as usize;
-    let mut cl_lengths = [0u8; 19];
-    for &order_idx in K_CODE_LENGTH_ORDER.iter().take(num_code_lengths) {
-        cl_lengths[order_idx] = reader.read_bits(3)? as u8;
-    }
-    let cl_tree = Vp8lHuffTree::from_code_lengths(&cl_lengths)?;
-
-    let max_symbol = if reader.read_bits(1)? == 1 {
-        let length_nbits = (2 + 2 * reader.read_bits(3)?) as u8;
-        let ms = (2 + reader.read_bits(length_nbits)?) as usize;
-        if ms > alphabet_size {
-            return Err("VP8L max_symbol exceeds alphabet size".to_string());
-        }
-        ms
-    } else {
-        alphabet_size
-    };
-
-    let mut lengths = vec![0u8; alphabet_size];
-    let mut i = 0usize;
-    let mut prev_nonzero = 8u8;
-    while i < max_symbol {
-        let sym = cl_tree.decode(reader)?;
-        match sym {
-            0..=15 => {
-                lengths[i] = sym as u8;
-                if sym > 0 {
-                    prev_nonzero = sym as u8;
-                }
-                i += 1;
-            }
-            16 => {
-                let repeat = (3 + reader.read_bits(2)?) as usize;
-                if i + repeat > max_symbol {
-                    return Err("VP8L Huffman repeat code exceeds max_symbol".to_string());
-                }
-                for l in &mut lengths[i..i + repeat] {
-                    *l = prev_nonzero;
-                }
-                i += repeat;
-            }
-            17 | 18 => {
-                let repeat = if sym == 17 {
-                    (3 + reader.read_bits(3)?) as usize
-                } else {
-                    (11 + reader.read_bits(7)?) as usize
-                };
-                if i + repeat > max_symbol {
-                    return Err("VP8L Huffman zero-repeat exceeds max_symbol".to_string());
-                }
-                i += repeat;
-            }
-            _ => return Err("invalid VP8L code length symbol".to_string()),
-        }
-    }
-    Vp8lHuffTree::from_code_lengths(&lengths)
-}
-
-fn read_vp8l_prefix_val(reader: &mut Vp8lBitReader<'_>, prefix_code: usize) -> Result<usize, String> {
-    if prefix_code < 4 {
-        return Ok(prefix_code + 1);
-    }
-    let extra_bits = ((prefix_code - 2) >> 1) as u8;
-    let offset = (2 + (prefix_code & 1)) << extra_bits;
-    let extra = reader.read_bits(extra_bits)? as usize;
-    Ok(offset + extra + 1)
-}
-
-fn validate_vp8l_frame(payload: &[u8], expected_dims: Option<(u32, u32)>) -> Result<(), String> {
-    if payload.len() < 5 || payload[0] != 0x2F {
-        return Err("invalid WebP VP8L header".to_string());
-    }
-    let version = (payload[4] >> 5) & 0x07;
-    if version != 0 {
-        return Err("unsupported WebP VP8L version".to_string());
-    }
-    let b0 = u32::from(payload[1]);
-    let b1 = u32::from(payload[2]);
-    let b2 = u32::from(payload[3]);
-    let b3 = u32::from(payload[4]);
-    let w = (b0 | ((b1 & 0x3F) << 8)) + 1;
-    let h = ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10)) + 1;
-    check_dimensions(w, h)?;
-    if let Some((ew, eh)) = expected_dims
-        && (w != ew || h != eh)
-    {
-        return Err("WebP VP8L frame dimensions do not match ANMF".to_string());
-    }
-    let mut reader = Vp8lBitReader::new(&payload[5..]);
-    validate_vp8l_stream(&mut reader, w, h, true)?;
-    Ok(())
-}
-
-fn validate_vp8l_stream(
-    reader: &mut Vp8lBitReader<'_>,
-    width: u32,
-    height: u32,
-    is_top_level: bool,
-) -> Result<Option<Vec<u16>>, String> {
-    let mut cur_w = width;
-    if is_top_level {
-        let mut seen_transforms = 0u8;
-        while reader.read_bits(1)? == 1 {
-            let transform_type = reader.read_bits(2)?;
-            if seen_transforms & (1 << transform_type) != 0 {
-                return Err("duplicate WebP VP8L transform".to_string());
-            }
-            seen_transforms |= 1 << transform_type;
-            match transform_type {
-                0 | 1 => {
-                    let size_bits = reader.read_bits(3)? + 2;
-                    let bw = cur_w.div_ceil(1 << size_bits);
-                    let bh = height.div_ceil(1 << size_bits);
-                    let _ = validate_vp8l_stream(reader, bw, bh, false)?;
-                }
-                2 => {}
-                3 => {
-                    let color_table_size = reader.read_bits(8)? + 1;
-                    let _ = validate_vp8l_stream(reader, color_table_size, 1, false)?;
-                    let width_bits = if color_table_size <= 2 {
-                        3
-                    } else if color_table_size <= 4 {
-                        2
-                    } else if color_table_size <= 16 {
-                        1
-                    } else {
-                        0
-                    };
-                    cur_w = cur_w.div_ceil(1 << width_bits);
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    let color_cache_size = if reader.read_bits(1)? == 1 {
-        let bits = reader.read_bits(4)?;
-        if !(1..=11).contains(&bits) {
-            return Err("invalid WebP VP8L color cache bits".to_string());
-        }
-        1usize << bits
-    } else {
-        0usize
-    };
-
-    let (meta_bits, meta_w, meta_groups, num_groups) =
-        if is_top_level && reader.read_bits(1)? == 1 {
-            let h_bits = reader.read_bits(3)? + 2;
-            let mw = cur_w.div_ceil(1 << h_bits);
-            let mh = height.div_ceil(1 << h_bits);
-            let groups = validate_vp8l_stream(reader, mw, mh, false)?
-                .ok_or_else(|| "missing VP8L meta-Huffman map".to_string())?;
-            let max_g = groups.iter().copied().max().unwrap_or(0) as usize;
-            (h_bits, mw, Some(groups), max_g + 1)
-        } else {
-            (0, 0, None, 1usize)
-        };
-
-    let mut groups = Vec::with_capacity(num_groups);
-    for _ in 0..num_groups {
-        let green = read_vp8l_huffman_code(reader, 256 + 24 + color_cache_size)?;
-        let red = read_vp8l_huffman_code(reader, 256)?;
-        let blue = read_vp8l_huffman_code(reader, 256)?;
-        let alpha = read_vp8l_huffman_code(reader, 256)?;
-        let dist = read_vp8l_huffman_code(reader, 40)?;
-        groups.push([green, red, blue, alpha, dist]);
-    }
-
-    let total_pixels = (cur_w as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "VP8L pixel count overflow".to_string())?;
-    let mut meta_out = if is_top_level {
-        None
-    } else {
-        Some(vec![0u16; total_pixels])
-    };
-    let mut pixels = 0usize;
-
-    while pixels < total_pixels {
-        let group_idx = if let Some(ref map) = meta_groups {
-            let x = (pixels as u32) % cur_w;
-            let y = (pixels as u32) / cur_w;
-            let mx = (x >> meta_bits) as usize;
-            let my = (y >> meta_bits) as usize;
-            usize::from(map[my * (meta_w as usize) + mx])
-        } else {
-            0
-        };
-        let trees = &groups[group_idx];
-        let g = trees[0].decode(reader)?;
-        if g < 256 {
-            let r = trees[1].decode(reader)?;
-            let _b = trees[2].decode(reader)?;
-            let _a = trees[3].decode(reader)?;
-            if let Some(ref mut out) = meta_out {
-                out[pixels] = (r << 8) | g;
-            }
-            pixels += 1;
-        } else if g < 256 + 24 {
-            let copy_len = read_vp8l_prefix_val(reader, usize::from(g - 256))?;
-            let dist_sym = trees[4].decode(reader)?;
-            let dist_code = read_vp8l_prefix_val(reader, usize::from(dist_sym))?;
-            let dist = vp8l_distance_from_code(dist_code, cur_w as usize);
-            if dist == 0 || dist > pixels || pixels + copy_len > total_pixels {
-                return Err("invalid WebP VP8L LZ77 back-reference".to_string());
-            }
-            if let Some(ref mut out) = meta_out {
-                for k in 0..copy_len {
-                    out[pixels + k] = out[pixels + k - dist];
-                }
-            }
-            pixels += copy_len;
-        } else {
-            let cache_idx = usize::from(g) - (256 + 24);
-            if cache_idx >= color_cache_size {
-                return Err("VP8L color cache index out of range".to_string());
-            }
-            pixels += 1;
-        }
-    }
-
-    Ok(meta_out)
-}
-
-fn vp8l_distance_from_code(dist_code: usize, width: usize) -> usize {
-    const DISTANCE_MAP: [(i32, i32); 120] = [
-        (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2),
-        (2, 1), (-2, 1), (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3),
-        (3, 1), (-3, 1), (2, 3), (-2, 3), (3, 2), (-3, 2), (0, 4), (4, 0),
-        (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3), (2, 4), (-2, 4),
-        (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
-        (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2),
-        (4, 4), (-4, 4), (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0),
-        (1, 6), (-1, 6), (6, 1), (-6, 1), (2, 6), (-2, 6), (6, 2), (-6, 2),
-        (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6), (6, 3), (-6, 3),
-        (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
-        (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2),
-        (3, 7), (-3, 7), (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5),
-        (8, 0), (4, 7), (-4, 7), (7, 4), (-7, 4), (8, 1), (8, 2), (6, 6),
-        (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5), (8, 4), (6, 7),
-        (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
-    ];
-    if dist_code > 120 {
-        return dist_code - 120;
-    }
-    let (dx, dy) = DISTANCE_MAP[dist_code - 1];
-    let dist = dy * (width as i32) + dx;
-    if dist < 1 { 1 } else { dist as usize }
 }
 
 fn is_xml10_char(ch: char) -> bool {
@@ -2412,32 +595,33 @@ fn validate_svg(bytes: &[u8]) -> Result<(), String> {
                     validate_svg_css_urls(&unescaped)?;
                 }
             }
-            Ok(Event::GeneralRef(e)) => {
-                match e.resolve_char_ref() {
-                    Ok(Some(ch)) => {
-                        if !is_xml10_char(ch) {
-                            return Err(format!(
-                                "disallowed SVG XML 1.0 character reference: U+{:04X}",
-                                ch as u32
-                            ));
-                        }
-                    }
-                    Ok(None) => {
-                        let name: &str = e.as_ref();
-                        if !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos") {
-                            return Err(format!("disallowed SVG XML entity reference: &{name};"));
-                        }
-                    }
-                    Err(err) => {
-                        return Err(format!("invalid SVG numeric character reference: {err}"));
+            Ok(Event::GeneralRef(e)) => match e.resolve_char_ref() {
+                Ok(Some(ch)) => {
+                    if !is_xml10_char(ch) {
+                        return Err(format!(
+                            "disallowed SVG XML 1.0 character reference: U+{:04X}",
+                            ch as u32
+                        ));
                     }
                 }
-            }
+                Ok(None) => {
+                    let name: &str = e.as_ref();
+                    if !matches!(name, "amp" | "lt" | "gt" | "quot" | "apos") {
+                        return Err(format!("disallowed SVG XML entity reference: &{name};"));
+                    }
+                }
+                Err(err) => {
+                    return Err(format!("invalid SVG numeric character reference: {err}"));
+                }
+            },
             Ok(Event::DocType(e)) => {
                 let dtd: &str = e.as_ref();
                 let lower = dtd.to_ascii_lowercase();
                 if dtd.contains('[') || dtd.contains("<!") || lower.contains("system") {
-                    return Err("SVG DOCTYPE internal DTD subset or SYSTEM reference is not allowed".to_string());
+                    return Err(
+                        "SVG DOCTYPE internal DTD subset or SYSTEM reference is not allowed"
+                            .to_string(),
+                    );
                 }
             }
             Ok(Event::CData(e)) => {
@@ -2746,7 +930,9 @@ fn validate_svg_css_urls(css: &str) -> Result<(), String> {
                 .chars()
                 .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '\\'))
         {
-            return Err("SVG CSS url() external or non-fragment reference is not allowed".to_string());
+            return Err(
+                "SVG CSS url() external or non-fragment reference is not allowed".to_string(),
+            );
         }
         pos = i + 1;
         if pos >= lower_bytes.len() {
@@ -2754,928 +940,6 @@ fn validate_svg_css_urls(css: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let expected = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "PNG buffer size overflow".to_string())?;
-    if rgba.len() != expected {
-        return Err("RGBA buffer length mismatch".to_string());
-    }
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| format!("failed to write PNG header: {e}"))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| format!("failed to encode PNG data: {e}"))?;
-    }
-    Ok(out)
-}
-
-fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
-    bytes
-        .get(off..off + 2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]))
-        .ok_or_else(|| "unexpected EOF reading u16".to_string())
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
-    bytes
-        .get(off..off + 4)
-        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| "unexpected EOF reading u32".to_string())
-}
-
-fn read_i32_le(bytes: &[u8], off: usize) -> Result<i32, String> {
-    bytes
-        .get(off..off + 4)
-        .map(|s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-        .ok_or_else(|| "unexpected EOF reading i32".to_string())
-}
-
-fn decode_bmp_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
-        return Err("invalid BMP signature".to_string());
-    }
-    let pixel_offset = usize::try_from(read_u32_le(bytes, 10)?).unwrap_or(usize::MAX);
-    if pixel_offset >= bytes.len() {
-        return Err("invalid BMP pixel offset".to_string());
-    }
-    let dib_size = read_u32_le(bytes, 14)? as usize;
-    if dib_size < 12 || 14usize.saturating_add(dib_size) > bytes.len() {
-        return Err("invalid BMP DIB header".to_string());
-    }
-
-    let (width, raw_height, planes, bpp, compression, clr_used, palette_entry_size) =
-        if dib_size == 12 {
-            let w = i32::from(read_u16_le(bytes, 18)?);
-            let h = i32::from(read_u16_le(bytes, 20)?);
-            let p = read_u16_le(bytes, 22)?;
-            let b = read_u16_le(bytes, 24)?;
-            (w, h, p, b, 0u32, 0u32, 3usize)
-        } else if dib_size >= 40 {
-            let w = read_i32_le(bytes, 18)?;
-            let h = read_i32_le(bytes, 22)?;
-            let p = read_u16_le(bytes, 26)?;
-            let b = read_u16_le(bytes, 28)?;
-            let comp = read_u32_le(bytes, 30)?;
-            let colors = read_u32_le(bytes, 46)?;
-            (w, h, p, b, comp, colors, 4usize)
-        } else {
-            return Err(format!("unsupported BMP DIB header size: {dib_size}"));
-        };
-
-    if width <= 0 || raw_height == 0 || planes != 1 {
-        return Err("invalid BMP dimensions or plane count".to_string());
-    }
-    let w_u32 = width as u32;
-    let h_u32 = raw_height.unsigned_abs();
-    check_dimensions(w_u32, h_u32)?;
-    let w = w_u32 as usize;
-    let h = h_u32 as usize;
-    let top_down = raw_height < 0;
-
-    let mut r_mask = 0x00FF_0000u32;
-    let mut g_mask = 0x0000_FF00u32;
-    let mut b_mask = 0x0000_00FFu32;
-    let mut a_mask = 0u32;
-
-    let mut palette_offset = 14usize + dib_size;
-    if compression == 3 {
-        if !matches!(bpp, 16 | 32) {
-            return Err("BMP BI_BITFIELDS requires 16 or 32 bpp".to_string());
-        }
-        let masks_off = if dib_size >= 52 { 54 } else { 14 + dib_size };
-        if masks_off + 12 > bytes.len() {
-            return Err("truncated BMP bitfield masks".to_string());
-        }
-        r_mask = read_u32_le(bytes, masks_off)?;
-        g_mask = read_u32_le(bytes, masks_off + 4)?;
-        b_mask = read_u32_le(bytes, masks_off + 8)?;
-        if dib_size >= 56 && masks_off + 16 <= bytes.len() {
-            a_mask = read_u32_le(bytes, masks_off + 12)?;
-        }
-        if dib_size == 40 {
-            palette_offset = palette_offset.saturating_add(12);
-        }
-    } else if compression == 0 && bpp == 16 {
-        r_mask = 0x7C00;
-        g_mask = 0x03E0;
-        b_mask = 0x001F;
-    } else if compression == 0 && bpp == 32 && dib_size >= 56 {
-        let maybe_a = read_u32_le(bytes, 66).unwrap_or(0);
-        if maybe_a != 0 {
-            a_mask = maybe_a;
-        }
-    }
-
-    let palette: Vec<[u8; 4]> = if bpp <= 8 {
-        let max_entries = 1usize << bpp;
-        let count = if clr_used == 0 {
-            max_entries
-        } else {
-            (clr_used as usize).min(max_entries)
-        };
-        let end = palette_offset
-            .checked_add(count * palette_entry_size)
-            .filter(|&e| e <= pixel_offset && e <= bytes.len())
-            .ok_or_else(|| "truncated BMP color palette".to_string())?;
-        let mut pal = Vec::with_capacity(count);
-        for chunk in bytes[palette_offset..end].chunks_exact(palette_entry_size) {
-            pal.push([chunk[2], chunk[1], chunk[0], 255]);
-        }
-        pal
-    } else {
-        Vec::new()
-    };
-
-    let mut rgba = vec![0u8; w * h * 4];
-    let pixel_data = &bytes[pixel_offset..];
-
-    match compression {
-        0 | 3 => {
-            if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
-                return Err(format!("unsupported BMP bit depth: {bpp}"));
-            }
-            if compression == 3 && !matches!(bpp, 16 | 32) {
-                return Err("BMP BI_BITFIELDS invalid bpp".to_string());
-            }
-            let row_bits = w
-                .checked_mul(usize::from(bpp))
-                .ok_or_else(|| "BMP row stride overflow".to_string())?;
-            let row_stride = row_bits.div_ceil(32) * 4;
-            let needed = row_stride
-                .checked_mul(h)
-                .ok_or_else(|| "BMP pixel data size overflow".to_string())?;
-            if pixel_data.len() < needed {
-                return Err("truncated BMP pixel data".to_string());
-            }
-
-            let mut any_nonzero_alpha = false;
-            for src_y in 0..h {
-                let dst_y = if top_down { src_y } else { h - 1 - src_y };
-                let row = &pixel_data[src_y * row_stride..(src_y + 1) * row_stride];
-                let dst_row = &mut rgba[dst_y * w * 4..(dst_y + 1) * w * 4];
-
-                match bpp {
-                    1 => {
-                        for x in 0..w {
-                            let idx = usize::from((row[x / 8] >> (7 - (x % 8))) & 1);
-                            let c = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
-                            dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
-                        }
-                    }
-                    4 => {
-                        for x in 0..w {
-                            let byte = row[x / 2];
-                            let idx = usize::from(if x % 2 == 0 { byte >> 4 } else { byte & 0x0F });
-                            let c = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
-                            dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
-                        }
-                    }
-                    8 => {
-                        for x in 0..w {
-                            let idx = usize::from(row[x]);
-                            let c = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
-                            dst_row[x * 4..x * 4 + 4].copy_from_slice(&c);
-                        }
-                    }
-                    16 => {
-                        for x in 0..w {
-                            let v = u32::from(u16::from_le_bytes([row[x * 2], row[x * 2 + 1]]));
-                            let r = extract_mask_channel(v, r_mask);
-                            let g = extract_mask_channel(v, g_mask);
-                            let b = extract_mask_channel(v, b_mask);
-                            let a = if a_mask != 0 {
-                                extract_mask_channel(v, a_mask)
-                            } else {
-                                255
-                            };
-                            dst_row[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, a]);
-                        }
-                    }
-                    24 => {
-                        for x in 0..w {
-                            let base = x * 3;
-                            dst_row[x * 4..x * 4 + 4].copy_from_slice(&[
-                                row[base + 2],
-                                row[base + 1],
-                                row[base],
-                                255,
-                            ]);
-                        }
-                    }
-                    32 => {
-                        for x in 0..w {
-                            let base = x * 4;
-                            let v = u32::from_le_bytes([
-                                row[base],
-                                row[base + 1],
-                                row[base + 2],
-                                row[base + 3],
-                            ]);
-                            let r = extract_mask_channel(v, r_mask);
-                            let g = extract_mask_channel(v, g_mask);
-                            let b = extract_mask_channel(v, b_mask);
-                            let a = if compression == 3 {
-                                if a_mask != 0 {
-                                    extract_mask_channel(v, a_mask)
-                                } else {
-                                    255
-                                }
-                            } else {
-                                let raw_a = row[base + 3];
-                                if raw_a != 0 {
-                                    any_nonzero_alpha = true;
-                                }
-                                raw_a
-                            };
-                            dst_row[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, a]);
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            if bpp == 32 && compression == 0 && !any_nonzero_alpha {
-                for px in rgba.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-            }
-        }
-        1 if bpp == 8 => decode_bmp_rle8(pixel_data, w, h, top_down, &palette, &mut rgba)?,
-        2 if bpp == 4 => decode_bmp_rle4(pixel_data, w, h, top_down, &palette, &mut rgba)?,
-        other => return Err(format!("unsupported BMP compression mode: {other}")),
-    }
-
-    Ok((w_u32, h_u32, rgba))
-}
-
-fn decode_bmp_rle8(
-    data: &[u8],
-    w: usize,
-    h: usize,
-    top_down: bool,
-    palette: &[[u8; 4]],
-    rgba: &mut [u8],
-) -> Result<(), String> {
-    let mut i = 0usize;
-    let mut x = 0usize;
-    let mut y = 0usize;
-    while i + 1 < data.len() {
-        let count = usize::from(data[i]);
-        let val = data[i + 1];
-        i += 2;
-        if count > 0 {
-            let c = palette.get(usize::from(val)).copied().unwrap_or([0, 0, 0, 255]);
-            for _ in 0..count {
-                if x < w && y < h {
-                    let dst_y = if top_down { y } else { h - 1 - y };
-                    let off = (dst_y * w + x) * 4;
-                    rgba[off..off + 4].copy_from_slice(&c);
-                }
-                x += 1;
-            }
-        } else {
-            match val {
-                0 => {
-                    x = 0;
-                    y += 1;
-                }
-                1 => return Ok(()),
-                2 => {
-                    if i + 1 >= data.len() {
-                        return Err("truncated BMP RLE8 delta".to_string());
-                    }
-                    x += usize::from(data[i]);
-                    y += usize::from(data[i + 1]);
-                    i += 2;
-                }
-                abs_len => {
-                    let n = usize::from(abs_len);
-                    if i + n > data.len() {
-                        return Err("truncated BMP RLE8 literal run".to_string());
-                    }
-                    for &idx in &data[i..i + n] {
-                        if x < w && y < h {
-                            let dst_y = if top_down { y } else { h - 1 - y };
-                            let off = (dst_y * w + x) * 4;
-                            let c = palette.get(usize::from(idx)).copied().unwrap_or([0, 0, 0, 255]);
-                            rgba[off..off + 4].copy_from_slice(&c);
-                        }
-                        x += 1;
-                    }
-                    i += n + (n & 1);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn decode_bmp_rle4(
-    data: &[u8],
-    w: usize,
-    h: usize,
-    top_down: bool,
-    palette: &[[u8; 4]],
-    rgba: &mut [u8],
-) -> Result<(), String> {
-    let mut i = 0usize;
-    let mut x = 0usize;
-    let mut y = 0usize;
-    while i + 1 < data.len() {
-        let count = usize::from(data[i]);
-        let val = data[i + 1];
-        i += 2;
-        if count > 0 {
-            let c_hi = palette.get(usize::from(val >> 4)).copied().unwrap_or([0, 0, 0, 255]);
-            let c_lo = palette.get(usize::from(val & 0x0F)).copied().unwrap_or([0, 0, 0, 255]);
-            for k in 0..count {
-                if x < w && y < h {
-                    let dst_y = if top_down { y } else { h - 1 - y };
-                    let off = (dst_y * w + x) * 4;
-                    rgba[off..off + 4].copy_from_slice(if k % 2 == 0 { &c_hi } else { &c_lo });
-                }
-                x += 1;
-            }
-        } else {
-            match val {
-                0 => {
-                    x = 0;
-                    y += 1;
-                }
-                1 => return Ok(()),
-                2 => {
-                    if i + 1 >= data.len() {
-                        return Err("truncated BMP RLE4 delta".to_string());
-                    }
-                    x += usize::from(data[i]);
-                    y += usize::from(data[i + 1]);
-                    i += 2;
-                }
-                abs_len => {
-                    let n = usize::from(abs_len);
-                    let byte_len = n.div_ceil(2);
-                    if i + byte_len > data.len() {
-                        return Err("truncated BMP RLE4 literal run".to_string());
-                    }
-                    for k in 0..n {
-                        let byte = data[i + k / 2];
-                        let idx = usize::from(if k % 2 == 0 { byte >> 4 } else { byte & 0x0F });
-                        if x < w && y < h {
-                            let dst_y = if top_down { y } else { h - 1 - y };
-                            let off = (dst_y * w + x) * 4;
-                            let c = palette.get(idx).copied().unwrap_or([0, 0, 0, 255]);
-                            rgba[off..off + 4].copy_from_slice(&c);
-                        }
-                        x += 1;
-                    }
-                    i += byte_len + (byte_len & 1);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn extract_mask_channel(value: u32, mask: u32) -> u8 {
-    if mask == 0 {
-        return 0;
-    }
-    let shift = mask.trailing_zeros();
-    let max_val = mask >> shift;
-    if max_val == 0 {
-        return 0;
-    }
-    let raw = (value & mask) >> shift;
-    ((u64::from(raw) * 255 + u64::from(max_val) / 2) / u64::from(max_val)) as u8
-}
-
-fn decode_tiff_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    if bytes.len() < 8 {
-        return Err("truncated TIFF header".to_string());
-    }
-    let le = match &bytes[0..4] {
-        b"II\x2A\x00" => true,
-        b"MM\x00\x2A" => false,
-        _ => return Err("invalid TIFF header".to_string()),
-    };
-    let r16 = |off: usize| -> Result<u16, String> {
-        let s = bytes
-            .get(off..off + 2)
-            .ok_or_else(|| "TIFF EOF reading u16".to_string())?;
-        Ok(if le {
-            u16::from_le_bytes([s[0], s[1]])
-        } else {
-            u16::from_be_bytes([s[0], s[1]])
-        })
-    };
-    let r32 = |off: usize| -> Result<u32, String> {
-        let s = bytes
-            .get(off..off + 4)
-            .ok_or_else(|| "TIFF EOF reading u32".to_string())?;
-        Ok(if le {
-            u32::from_le_bytes([s[0], s[1], s[2], s[3]])
-        } else {
-            u32::from_be_bytes([s[0], s[1], s[2], s[3]])
-        })
-    };
-
-    let ifd_off = usize::try_from(r32(4)?).unwrap_or(usize::MAX);
-    if ifd_off + 2 > bytes.len() {
-        return Err("invalid TIFF IFD offset".to_string());
-    }
-    let entry_count = usize::from(r16(ifd_off)?);
-    let entries_end = ifd_off
-        .checked_add(2 + entry_count * 12)
-        .filter(|&e| e <= bytes.len())
-        .ok_or_else(|| "truncated TIFF IFD entries".to_string())?;
-
-    struct IfdTag {
-        ty: u16,
-        count: usize,
-        raw: [u8; 4],
-    }
-
-    let mut tags: std::collections::HashMap<u16, IfdTag> = std::collections::HashMap::new();
-    for idx in 0..entry_count {
-        let off = ifd_off + 2 + idx * 12;
-        if off + 12 > entries_end {
-            break;
-        }
-        let tag_id = r16(off)?;
-        let ty = r16(off + 2)?;
-        let count = usize::try_from(r32(off + 4)?).unwrap_or(usize::MAX);
-        let raw = [bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]];
-        tags.insert(tag_id, IfdTag { ty, count, raw });
-    }
-
-    let read_tag_ints = |tag_id: u16| -> Result<Option<Vec<u32>>, String> {
-        let Some(tag) = tags.get(&tag_id) else {
-            return Ok(None);
-        };
-        let elem_size = match tag.ty {
-            1 => 1usize, // BYTE
-            3 => 2usize, // SHORT
-            4 => 4usize, // LONG
-            _ => return Err(format!("unsupported TIFF tag {tag_id} type {}", tag.ty)),
-        };
-        let total = tag
-            .count
-            .checked_mul(elem_size)
-            .ok_or_else(|| "TIFF tag count overflow".to_string())?;
-        let data: &[u8] = if total <= 4 {
-            &tag.raw[..total]
-        } else {
-            let val_off = if le {
-                u32::from_le_bytes(tag.raw)
-            } else {
-                u32::from_be_bytes(tag.raw)
-            } as usize;
-            let end = val_off
-                .checked_add(total)
-                .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| format!("TIFF tag {tag_id} out of bounds"))?;
-            &bytes[val_off..end]
-        };
-        let mut out = Vec::with_capacity(tag.count);
-        for chunk in data.chunks_exact(elem_size) {
-            let v = match elem_size {
-                1 => u32::from(chunk[0]),
-                2 => u32::from(if le {
-                    u16::from_le_bytes([chunk[0], chunk[1]])
-                } else {
-                    u16::from_be_bytes([chunk[0], chunk[1]])
-                }),
-                4 => {
-                    if le {
-                        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                    } else {
-                        u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-                    }
-                }
-                _ => unreachable!(),
-            };
-            out.push(v);
-        }
-        Ok(Some(out))
-    };
-
-    let width = read_tag_ints(256)?
-        .and_then(|v| v.first().copied())
-        .ok_or_else(|| "TIFF missing ImageWidth".to_string())?;
-    let height = read_tag_ints(257)?
-        .and_then(|v| v.first().copied())
-        .ok_or_else(|| "TIFF missing ImageLength".to_string())?;
-    check_dimensions(width, height)?;
-    let w = width as usize;
-    let h = height as usize;
-
-    let bits_per_sample = read_tag_ints(258)?.unwrap_or_else(|| vec![1]);
-    let compression = read_tag_ints(259)?
-        .and_then(|v| v.first().copied())
-        .unwrap_or(1);
-    let photometric = read_tag_ints(262)?
-        .and_then(|v| v.first().copied())
-        .ok_or_else(|| "TIFF missing PhotometricInterpretation".to_string())?;
-    let samples_per_pixel = read_tag_ints(277)?
-        .and_then(|v| v.first().copied())
-        .unwrap_or(1) as usize;
-    let rows_per_strip = read_tag_ints(278)?
-        .and_then(|v| v.first().copied())
-        .unwrap_or(height)
-        .max(1) as usize;
-    let planar_config = read_tag_ints(284)?
-        .and_then(|v| v.first().copied())
-        .unwrap_or(1);
-    let predictor = read_tag_ints(317)?
-        .and_then(|v| v.first().copied())
-        .unwrap_or(1);
-
-    let bps = *bits_per_sample
-        .first()
-        .ok_or_else(|| "TIFF empty BitsPerSample".to_string())?;
-    if !matches!(bps, 1 | 4 | 8 | 16) || bits_per_sample.iter().any(|&b| b != bps) {
-        return Err(format!("unsupported TIFF BitsPerSample: {bits_per_sample:?}"));
-    }
-    if !matches!(samples_per_pixel, 1..=4) {
-        return Err(format!("unsupported TIFF SamplesPerPixel: {samples_per_pixel}"));
-    }
-    if planar_config != 1 && planar_config != 2 {
-        return Err(format!("unsupported TIFF PlanarConfiguration: {planar_config}"));
-    }
-    if predictor != 1 && predictor != 2 {
-        return Err(format!("unsupported TIFF Predictor: {predictor}"));
-    }
-
-    let strip_offsets = read_tag_ints(273)?
-        .ok_or_else(|| "TIFF missing StripOffsets (tiled TIFF unsupported)".to_string())?;
-    let strip_byte_counts = read_tag_ints(279)?;
-
-    let color_map = if photometric == 3 {
-        let map = read_tag_ints(320)?.ok_or_else(|| "TIFF palette image missing ColorMap".to_string())?;
-        let n = 1usize << bps;
-        if map.len() < 3 * n {
-            return Err("TIFF ColorMap too short".to_string());
-        }
-        Some((map, n))
-    } else {
-        None
-    };
-
-    let planes_count = if planar_config == 2 { samples_per_pixel } else { 1 };
-    let strips_per_plane = h.div_ceil(rows_per_strip);
-    let expected_strips = strips_per_plane * planes_count;
-    if strip_offsets.len() < expected_strips {
-        return Err("TIFF strip count does not match image dimensions".to_string());
-    }
-
-    let samples_in_chunk = if planar_config == 2 { 1 } else { samples_per_pixel };
-    let row_bytes = w
-        .checked_mul(samples_in_chunk)
-        .and_then(|v| v.checked_mul(bps as usize))
-        .ok_or_else(|| "TIFF row stride overflow".to_string())?
-        .div_ceil(8);
-    let total_raw_bytes = h
-        .checked_mul(planes_count)
-        .and_then(|v| v.checked_mul(row_bytes))
-        .ok_or_else(|| "TIFF raw buffer size overflow".to_string())?;
-    let total_rgba_bytes = w
-        .checked_mul(h)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "TIFF RGBA buffer size overflow".to_string())?;
-    if total_raw_bytes > MAX_TIFF_DECOMPRESSED_BYTES
-        || total_rgba_bytes > MAX_TIFF_DECOMPRESSED_BYTES
-    {
-        return Err("TIFF decompressed buffer exceeds hard memory limit".to_string());
-    }
-    let mut raw_image = vec![0u8; total_raw_bytes];
-    let mut cumulative_decompressed = 0usize;
-
-    for plane in 0..planes_count {
-        for strip_idx in 0..strips_per_plane {
-            let flat_idx = plane * strips_per_plane + strip_idx;
-            let off = strip_offsets[flat_idx] as usize;
-            let rows_in_this_strip = (h - strip_idx * rows_per_strip).min(rows_per_strip);
-            let expected_len = rows_in_this_strip
-                .checked_mul(row_bytes)
-                .ok_or_else(|| "TIFF strip length overflow".to_string())?;
-            cumulative_decompressed = cumulative_decompressed
-                .checked_add(expected_len)
-                .filter(|&sum| sum <= MAX_TIFF_DECOMPRESSED_BYTES)
-                .ok_or_else(|| "TIFF decompressed data exceeds hard byte limit".to_string())?;
-            let end = if let Some(ref counts) = strip_byte_counts {
-                let cnt = counts
-                    .get(flat_idx)
-                    .copied()
-                    .ok_or_else(|| "TIFF StripByteCounts length mismatch".to_string())?
-                    as usize;
-                off.checked_add(cnt)
-            } else {
-                off.checked_add(expected_len)
-            }
-            .filter(|&e| e <= bytes.len())
-            .ok_or_else(|| "TIFF strip extends past EOF".to_string())?;
-
-            let compressed = &bytes[off..end];
-            let mut decompressed = match compression {
-                1 => {
-                    if compressed.len() < expected_len {
-                        return Err("truncated uncompressed TIFF strip".to_string());
-                    }
-                    compressed[..expected_len].to_vec()
-                }
-                5 => decode_tiff_lzw(compressed, expected_len)?,
-                8 | 32946 => {
-                    let max_take = expected_len
-                        .min(MAX_TIFF_DECOMPRESSED_BYTES)
-                        .saturating_add(1);
-                    let limit = u64::try_from(max_take).unwrap_or(u64::MAX);
-                    let mut dec = ZlibDecoder::new(compressed).take(limit);
-                    let mut buf = Vec::with_capacity(expected_len.min(MAX_PREALLOC_STRIP_BYTES));
-                    dec.read_to_end(&mut buf)
-                        .map_err(|e| format!("TIFF deflate decode failed: {e}"))?;
-                    if buf.len() > expected_len || buf.len() > MAX_TIFF_DECOMPRESSED_BYTES {
-                        return Err("decompressed TIFF strip exceeds expected length".to_string());
-                    }
-                    buf
-                }
-                32773 => decode_packbits(compressed, expected_len)?,
-                other => return Err(format!("unsupported TIFF compression: {other}")),
-            };
-            if decompressed.len() < expected_len {
-                return Err("decompressed TIFF strip shorter than expected".to_string());
-            }
-            decompressed.truncate(expected_len);
-
-            if predictor == 2 {
-                if bps == 8 {
-                    for row in decompressed.chunks_exact_mut(row_bytes) {
-                        for i in samples_in_chunk..row.len() {
-                            row[i] = row[i].wrapping_add(row[i - samples_in_chunk]);
-                        }
-                    }
-                } else if bps == 16 {
-                    let stride = samples_in_chunk * 2;
-                    for row in decompressed.chunks_exact_mut(row_bytes) {
-                        for i in (stride..row.len()).step_by(2) {
-                            let prev = if le {
-                                u16::from_le_bytes([row[i - stride], row[i - stride + 1]])
-                            } else {
-                                u16::from_be_bytes([row[i - stride], row[i - stride + 1]])
-                            };
-                            let cur = if le {
-                                u16::from_le_bytes([row[i], row[i + 1]])
-                            } else {
-                                u16::from_be_bytes([row[i], row[i + 1]])
-                            };
-                            let sum = cur.wrapping_add(prev);
-                            let b = if le { sum.to_le_bytes() } else { sum.to_be_bytes() };
-                            row[i] = b[0];
-                            row[i + 1] = b[1];
-                        }
-                    }
-                }
-            }
-
-            let plane_base = plane * h * row_bytes;
-            let row_start = strip_idx * rows_per_strip;
-            raw_image[plane_base + row_start * row_bytes
-                ..plane_base + (row_start + rows_in_this_strip) * row_bytes]
-                .copy_from_slice(&decompressed);
-        }
-    }
-
-    let mut rgba = vec![255u8; total_rgba_bytes];
-    let read_sample_u8 = |buf: &[u8], bit_offset: usize| -> u8 {
-        match bps {
-            1 => ((buf[bit_offset / 8] >> (7 - (bit_offset % 8))) & 1) * 255,
-            4 => {
-                let nib = (buf[bit_offset / 8] >> (4 - 4 * ((bit_offset / 4) % 2))) & 0x0F;
-                nib * 17
-            }
-            8 => buf[bit_offset / 8],
-            16 => {
-                let off = bit_offset / 8;
-                let v = if le {
-                    u16::from_le_bytes([buf[off], buf[off + 1]])
-                } else {
-                    u16::from_be_bytes([buf[off], buf[off + 1]])
-                };
-                (v >> 8) as u8
-            }
-            _ => 0,
-        }
-    };
-    let read_sample_index = |buf: &[u8], bit_offset: usize| -> usize {
-        match bps {
-            1 => usize::from((buf[bit_offset / 8] >> (7 - (bit_offset % 8))) & 1),
-            4 => usize::from((buf[bit_offset / 8] >> (4 - 4 * ((bit_offset / 4) % 2))) & 0x0F),
-            8 => usize::from(buf[bit_offset / 8]),
-            16 => {
-                let off = bit_offset / 8;
-                usize::from(if le {
-                    u16::from_le_bytes([buf[off], buf[off + 1]])
-                } else {
-                    u16::from_be_bytes([buf[off], buf[off + 1]])
-                })
-            }
-            _ => 0,
-        }
-    };
-
-    for y in 0..h {
-        for x in 0..w {
-            let dst = (y * w + x) * 4;
-            let sample_at = |s: usize| -> u8 {
-                if planar_config == 2 {
-                    let plane_buf = &raw_image[s * h * row_bytes + y * row_bytes..];
-                    read_sample_u8(plane_buf, x * (bps as usize))
-                } else {
-                    let row_buf = &raw_image[y * row_bytes..];
-                    read_sample_u8(row_buf, (x * samples_per_pixel + s) * (bps as usize))
-                }
-            };
-
-            match photometric {
-                0 | 1 => {
-                    let mut g = sample_at(0);
-                    if photometric == 0 {
-                        g = 255 - g;
-                    }
-                    let a = if samples_per_pixel >= 2 { sample_at(1) } else { 255 };
-                    rgba[dst..dst + 4].copy_from_slice(&[g, g, g, a]);
-                }
-                2 => {
-                    if samples_per_pixel < 3 {
-                        return Err("TIFF RGB image requires >= 3 samples per pixel".to_string());
-                    }
-                    let r = sample_at(0);
-                    let g = sample_at(1);
-                    let b = sample_at(2);
-                    let a = if samples_per_pixel >= 4 { sample_at(3) } else { 255 };
-                    rgba[dst..dst + 4].copy_from_slice(&[r, g, b, a]);
-                }
-                3 => {
-                    let (map, n) = color_map
-                        .as_ref()
-                        .ok_or_else(|| "missing ColorMap".to_string())?;
-                    let idx = if planar_config == 2 {
-                        let plane_buf = &raw_image[y * row_bytes..];
-                        read_sample_index(plane_buf, x * (bps as usize))
-                    } else {
-                        let row_buf = &raw_image[y * row_bytes..];
-                        read_sample_index(row_buf, x * samples_per_pixel * (bps as usize))
-                    };
-                    if idx >= *n {
-                        return Err("TIFF palette index out of range".to_string());
-                    }
-                    let r = (map[idx] >> 8) as u8;
-                    let g = (map[idx + n] >> 8) as u8;
-                    let b = (map[idx + 2 * n] >> 8) as u8;
-                    rgba[dst..dst + 4].copy_from_slice(&[r, g, b, 255]);
-                }
-                other => return Err(format!("unsupported TIFF PhotometricInterpretation: {other}")),
-            }
-        }
-    }
-
-    Ok((width, height, rgba))
-}
-
-fn decode_packbits(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    if expected_len > MAX_TIFF_DECOMPRESSED_BYTES {
-        return Err("TIFF PackBits strip exceeds hard byte limit".to_string());
-    }
-    let mut out = Vec::with_capacity(expected_len.min(MAX_PREALLOC_STRIP_BYTES));
-    let mut i = 0usize;
-    while i < src.len() && out.len() < expected_len {
-        let n = src[i] as i8;
-        i += 1;
-        if n >= 0 {
-            let count = usize::from(n as u8) + 1;
-            if i + count > src.len() {
-                return Err("truncated PackBits literal run".to_string());
-            }
-            if out.len().saturating_add(count) > MAX_TIFF_DECOMPRESSED_BYTES {
-                return Err("TIFF PackBits output exceeds hard byte limit".to_string());
-            }
-            let take = count.min(expected_len - out.len());
-            out.extend_from_slice(&src[i..i + take]);
-            i += count;
-        } else if n != -128 {
-            let count = usize::from((-n) as u8) + 1;
-            if i >= src.len() {
-                return Err("truncated PackBits repeat byte".to_string());
-            }
-            if out.len().saturating_add(count) > MAX_TIFF_DECOMPRESSED_BYTES {
-                return Err("TIFF PackBits output exceeds hard byte limit".to_string());
-            }
-            let take = count.min(expected_len - out.len());
-            out.extend(std::iter::repeat_n(src[i], take));
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn decode_tiff_lzw(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    const CLEAR: u16 = 256;
-    const EOI: u16 = 257;
-
-    if expected_len > MAX_TIFF_DECOMPRESSED_BYTES {
-        return Err("TIFF LZW strip exceeds hard byte limit".to_string());
-    }
-
-    let mut bit_pos = 0usize;
-    let total_bits = src
-        .len()
-        .checked_mul(8)
-        .ok_or_else(|| "TIFF LZW stream bit length overflow".to_string())?;
-    let read_bits = |pos: &mut usize, width: usize| -> Option<u16> {
-        if *pos + width > total_bits {
-            return None;
-        }
-        let mut val = 0u32;
-        for _ in 0..width {
-            let byte = src[*pos / 8];
-            let bit = (byte >> (7 - (*pos % 8))) & 1;
-            val = (val << 1) | u32::from(bit);
-            *pos += 1;
-        }
-        Some(val as u16)
-    };
-
-    let mut table: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
-    table.resize(258, Vec::new());
-    let mut code_bits = 9usize;
-    let mut old_code: Option<u16> = None;
-    let mut out = Vec::with_capacity(expected_len.min(MAX_PREALLOC_STRIP_BYTES));
-
-    while out.len() < expected_len {
-        let Some(code) = read_bits(&mut bit_pos, code_bits) else {
-            break;
-        };
-        if code == EOI {
-            break;
-        }
-        if code == CLEAR {
-            table.truncate(258);
-            code_bits = 9;
-            old_code = None;
-            continue;
-        }
-        let entry: Vec<u8> = if usize::from(code) < table.len() && !table[usize::from(code)].is_empty() {
-            table[usize::from(code)].clone()
-        } else if usize::from(code) == table.len() {
-            let prev = old_code.ok_or_else(|| "invalid TIFF LZW initial code".to_string())?;
-            let mut v = table[usize::from(prev)].clone();
-            let first = *v.first().ok_or_else(|| "empty TIFF LZW entry".to_string())?;
-            v.push(first);
-            v
-        } else {
-            return Err("corrupt TIFF LZW code".to_string());
-        };
-
-        if out.len().saturating_add(entry.len()) > MAX_TIFF_DECOMPRESSED_BYTES {
-            return Err("TIFF LZW decompressed stream exceeds hard byte limit".to_string());
-        }
-        let take = entry.len().min(expected_len - out.len());
-        out.extend_from_slice(&entry[..take]);
-
-        if let Some(prev) = old_code
-            && table.len() < 4096
-        {
-            let mut next_entry = table[usize::from(prev)].clone();
-            next_entry.push(entry[0]);
-            table.push(next_entry);
-            match table.len() {
-                511 => code_bits = 10,
-                1023 => code_bits = 11,
-                2047 => code_bits = 12,
-                _ => {}
-            }
-        }
-        old_code = Some(code);
-    }
-
-    if out.len() == expected_len
-        && (bit_pos / 8).saturating_add(2) < src.len()
-        && let Some(trailing) = read_bits(&mut bit_pos, code_bits)
-        && trailing != EOI
-    {
-        return Err("decompressed TIFF LZW strip exceeds expected length".to_string());
-    }
-
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -3756,6 +1020,50 @@ mod tests {
         0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
+    /// Pure-Rust RFC 1950 + RFC 1951 fixed-Huffman zlib encoder for `total_zeros` zero bytes.
+    fn zlib_compress_zeros(total_zeros: usize) -> Vec<u8> {
+        let mut out = vec![0x78u8, 0x9C];
+        let mut bit_buf = 0u64;
+        let mut bit_cnt = 0u32;
+        let mut push_bits = |bits: u32, count: u32, out: &mut Vec<u8>| {
+            bit_buf |= u64::from(bits) << bit_cnt;
+            bit_cnt += count;
+            while bit_cnt >= 8 {
+                out.push((bit_buf & 0xFF) as u8);
+                bit_buf >>= 8;
+                bit_cnt -= 8;
+            }
+        };
+        // BFINAL=1, BTYPE=01 (fixed Huffman)
+        push_bits(0b011, 3, &mut out);
+        // Literal 0x00 -> 8-bit fixed code 0b0011_0000 MSB-first == 0b0000_1100 LSB-first
+        let mut rem = total_zeros;
+        if rem > 0 {
+            push_bits(0b0000_1100, 8, &mut out);
+            rem -= 1;
+        }
+        // Symbol 285 (length 258, 0 extra bits): 8-bit 0b1100_0101 MSB-first == 0b1010_0011 LSB-first
+        // Distance 0 (dist 1, 0 extra bits): 5-bit 0b00000
+        while rem >= 258 {
+            push_bits(0b1010_0011, 8, &mut out);
+            push_bits(0, 5, &mut out);
+            rem -= 258;
+        }
+        for _ in 0..rem {
+            push_bits(0b0000_1100, 8, &mut out);
+        }
+        // End-of-block symbol 256: 7 zero bits
+        push_bits(0, 7, &mut out);
+        if bit_cnt > 0 {
+            out.push((bit_buf & 0xFF) as u8);
+        }
+        // Adler-32 of `total_zeros` zero bytes: s1 = 1, s2 = total_zeros mod 65521
+        let s2 = (total_zeros % 65_521) as u32;
+        let adler = (s2 << 16) | 1;
+        out.extend_from_slice(&adler.to_be_bytes());
+        out
+    }
+
     #[test]
     fn prepare_typst_local_image_transcodes_bmp_and_tiff_and_rejects_corrupt() {
         let png_res = prepare_typst_local_image(VALID_1X1_PNG, Some("png")).unwrap();
@@ -3778,7 +1086,10 @@ mod tests {
         assert!(prepare_typst_local_image(&VALID_1X1_PNG[..20], Some("png")).is_err());
         assert!(prepare_typst_local_image(b"<svg><unclosed></svg>", Some("svg")).is_err());
         assert!(prepare_typst_local_image(b"<html></html>", Some("svg")).is_err());
-        assert!(prepare_typst_local_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", Some("svg")).is_ok());
+        assert!(
+            prepare_typst_local_image(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", Some("svg"))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3794,7 +1105,12 @@ mod tests {
 
         assert!(process_typst_data_uri("data:image/png;base64,AAAA").is_err());
         assert!(process_typst_data_uri("data:text/html;base64,PGh0bWw+PC9odG1sPg==").is_err());
-        assert!(process_typst_data_uri("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E").is_ok());
+        assert!(
+            process_typst_data_uri(
+                "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E"
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -3823,18 +1139,10 @@ mod tests {
 
     #[test]
     fn tiff_deflate_bomb_is_bounded_and_rejected_fast() {
-        use flate2::Compression;
-        use flate2::write::ZlibEncoder;
-        use std::io::Write;
         use std::time::Instant;
 
         // 16 MiB of zeros compressed into a small zlib stream on a 1x1 RGBA (expected_len = 4) TIFF
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
-        let zeros = vec![0u8; 64 * 1024];
-        for _ in 0..256 {
-            enc.write_all(&zeros).unwrap();
-        }
-        let compressed = enc.finish().unwrap();
+        let compressed = zlib_compress_zeros(16 * 1024 * 1024);
 
         let mut tiff = Vec::new();
         tiff.extend_from_slice(b"II\x2A\x00");
@@ -3900,7 +1208,7 @@ mod tests {
         // Valid progressive JPEG, grayscale JPEG, and animated GIF must still pass
         let valid_cases = [
             ("jpg", "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAAQABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUAQEAAAAAAAAAAAAAAAAAAAAE/9oADAMBAAIQAxAAAAGGGF//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAEFAh//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/AX//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/AX//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAY/Ah//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/IR//2gAMAwEAAgADAAAAEPP/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EH//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EH//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/EB//2Q=="),
-            ("jpg", "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAQABABAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AOIooor/2Q=="),
+            ("jpg", "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAQABABAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oACAEBAAA/AOIooor/2Q=="),
             ("gif", "R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBCgABACwAAAAABAAEAIEA/wAAAAAAAAAAAAAICQABCBxIsCCAgAA7"),
         ];
         for (ext, b64) in valid_cases {

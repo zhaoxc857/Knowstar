@@ -520,7 +520,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -674,7 +674,7 @@ mod tests {
 
         material_delete(&mut conn, "mat_a1").unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -779,7 +779,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -859,7 +859,7 @@ mod tests {
         )
         .unwrap();
 
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1022,7 +1022,7 @@ mod tests {
         .unwrap();
 
         let captured = Arc::new(Mutex::new(None));
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1244,7 +1244,7 @@ mod tests {
         .unwrap();
 
         let captured = Arc::new(Mutex::new(None));
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
@@ -1405,7 +1405,7 @@ mod tests {
         .unwrap();
 
         let captured = Arc::new(Mutex::new(None));
-        let http = reqwest::Client::new();
+        let http = crate::http_client();
         let state = AppState {
             db: Mutex::new(conn),
             secrets: Arc::new(MemoryStore::new()),
